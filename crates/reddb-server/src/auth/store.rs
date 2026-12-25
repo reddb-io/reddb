@@ -3842,12 +3842,15 @@ impl AuthStore {
                     )));
                 }
             }
-            if !self.tenant_admin_may_delegate(granter, &resource, &actions) {
-                return Err(AuthError::Forbidden(format!(
-                    "GRANT denied: `{granter}` can only grant privileges it holds without \
-                     time, network or MFA conditions and without a deny on the same object"
-                )));
-            }
+        }
+        let scope = granter.tenant.as_deref().or(tenant.as_deref());
+        let may_grant = granter.tenant.is_none() && self.may_give_everything(granter, granter_role)
+            || self.may_delegate(granter, scope, &resource, &actions);
+        if !may_grant {
+            return Err(AuthError::Forbidden(format!(
+                "GRANT denied: `{granter}` can only grant privileges it holds without \
+                 time, network or MFA conditions and without a deny on the same object"
+            )));
         }
 
         let mut actions_set = std::collections::BTreeSet::new();
@@ -3913,13 +3916,14 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Whether a tenant administrator holds, for good, everything a grant
+    /// Whether an administrator holds, for good, everything a grant in `tenant`
     /// would pass on. A grant becomes an unconditional policy, so an allow
     /// that depends on time, address or MFA does not count, and any deny that
     /// could touch the object does.
-    fn tenant_admin_may_delegate(
+    fn may_delegate(
         &self,
         granter: &UserId,
+        tenant: Option<&str>,
         resource: &Resource,
         actions: &[Action],
     ) -> bool {
@@ -3929,7 +3933,6 @@ impl AuthStore {
         if !self.iam_authorization_enabled() {
             return true;
         }
-        let tenant = granter.tenant.as_deref();
         // In this mode the Admin role allows what no policy denies.
         let role_allows = self.enforcement_mode() == PolicyEnforcementMode::LegacyRbac;
         let policies = self.effective_policies(granter);
@@ -3990,7 +3993,16 @@ impl AuthStore {
         resource: &Resource,
         actions: &[Action],
     ) -> Result<usize, AuthError> {
-        self.revoke_with_columns(granter, granter_role, principal, resource, actions, None)
+        let scope = granter.tenant.as_deref();
+        self.revoke_with_columns(
+            granter,
+            granter_role,
+            principal,
+            resource,
+            actions,
+            None,
+            scope,
+        )
     }
 
     /// Drop or narrow matching grants from a principal, honouring an optional
@@ -4003,6 +4015,7 @@ impl AuthStore {
         resource: &Resource,
         actions: &[Action],
         columns: Option<&[String]>,
+        scope: Option<&str>,
     ) -> Result<usize, AuthError> {
         if granter_role != Role::Admin {
             return Err(AuthError::Forbidden(format!(
@@ -4016,7 +4029,7 @@ impl AuthStore {
         // comes from the statement text, so without this a tenant admin could
         // strip another tenant's grants. Platform admin (tenant=None) may
         // revoke anywhere. PUBLIC spans tenants, so there each grant's own
-        // tenant decides.
+        // tenant decides, and `scope` is the tenant the statement works for.
         if let GrantPrincipal::User(uid) = principal {
             if granter.tenant.is_some() && granter.tenant != uid.tenant {
                 return Err(AuthError::Forbidden(format!(
@@ -4034,8 +4047,8 @@ impl AuthStore {
                     return true;
                 }
                 if matches!(principal, GrantPrincipal::Public)
-                    && granter.tenant.is_some()
-                    && gr.tenant != granter.tenant
+                    && scope.is_some()
+                    && gr.tenant.as_deref() != scope
                 {
                     return true;
                 }
@@ -4157,8 +4170,8 @@ impl AuthStore {
         false
     }
 
-    /// Compute the set of collection ids a given `(tenant, role)`
-    /// scope can read, consulting the explicit grant table. The result
+    /// Compute the set of collection ids that the user `principal` of
+    /// `tenant` can read, consulting the explicit grant table. The result
     /// is cached for `super::scope_cache::DEFAULT_TTL` (60s) and
     /// invalidated on every GRANT/REVOKE/policy/collection mutation
     /// that could change the answer.
@@ -6131,6 +6144,28 @@ impl AuthStore {
             cache.insert(user.clone(), out.clone());
         }
         out
+    }
+
+    /// The policies that `user` has directly and through its groups, without
+    /// those of everybody.
+    pub(super) fn own_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
+        let groups = self.user_attributes(user).groups;
+        let policies = self.policies.read().unwrap_or_else(|e| e.into_inner());
+        let of_users = self
+            .user_attachments
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let of_groups = self
+            .group_attachments
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        groups
+            .iter()
+            .filter_map(|group| of_groups.get(group))
+            .chain(of_users.get(user))
+            .flatten()
+            .filter_map(|id| policies.get(id).cloned())
+            .collect()
     }
 
     /// Whether `principal` can read or acknowledge the replication log. It holds

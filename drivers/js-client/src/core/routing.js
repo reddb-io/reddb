@@ -332,9 +332,8 @@ export class ClusterRoutingCache {
  */
 export async function connectRouted(uri, options, connectDirect, hooks = {}) {
   rejectEmbeddedUri(uri)
-  const parsed = parseUri(uri)
-  let protocol = { redws: 'ws', redwss: 'wss' }[parsed.kind] ?? parsed.kind
-  if (protocol === 'red' && (options.tls || ['true', '1'].includes(parsed.params?.get('tls')))) protocol = 'reds'
+  const parsed = parseUri(uri, Boolean(options.tls))
+  const protocol = { redws: 'ws', redwss: 'wss' }[parsed.kind] ?? parsed.kind
   const resolved = resolveRoutingOptions(parsed.params, options, protocol)
 
   const credentials = new CredentialPool(mergeAuthFromUri(parsed, options.auth), hooks)

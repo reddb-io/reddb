@@ -1909,6 +1909,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         use crate::ai::parse_provider;
 
+        // Before the rights are read, see `put_ask_answer_cache_payload`.
+        let definitions = self.ddl_epoch();
+
         // ADR 0068 / #1751: `ASK ... PLAN` returns the typed plan (routed
         // intent + candidate query) without executing the candidate and
         // without the synthesis call. It always runs the planner â€” even when
@@ -2301,6 +2304,7 @@ impl RedDBRuntime {
                     ttl,
                     cache_settings.max_entries,
                     &source_dependencies,
+                    definitions,
                     &ask_attempt,
                 );
             }
@@ -4104,11 +4108,18 @@ impl RedDBRuntime {
         ttl: std::time::Duration,
         max_entries: usize,
         source_dependencies: &HashSet<String>,
+        definitions: u64,
         attempt: &AskLlmAttempt,
     ) {
         let bytes = encode_ask_answer_cache_payload(attempt);
-        let inserted =
-            self.put_ask_answer_cache_payload(key, ttl, max_entries, source_dependencies, bytes);
+        let inserted = self.put_ask_answer_cache_payload(
+            key,
+            ttl,
+            max_entries,
+            source_dependencies,
+            definitions,
+            bytes,
+        );
         if inserted {
             self.propagate_ask_answer_cache_attempt(
                 key,
@@ -4120,12 +4131,16 @@ impl RedDBRuntime {
         }
     }
 
+    /// `definitions` is the `ddl_epoch` from before the answer was made. With
+    /// another one now, the rights can have changed while the model was asked,
+    /// and the answer is not kept.
     fn put_ask_answer_cache_payload(
         &self,
         key: &str,
         ttl: std::time::Duration,
         max_entries: usize,
         source_dependencies: &HashSet<String>,
+        definitions: u64,
         bytes: Vec<u8>,
     ) -> bool {
         if max_entries == 0 {
@@ -4178,6 +4193,13 @@ impl RedDBRuntime {
             self.inner
                 .result_blob_cache
                 .invalidate_key(ASK_ANSWER_CACHE_NAMESPACE, &old_key);
+        }
+        // After the answer is stored: a change from here on removes it.
+        if self.ddl_epoch() != definitions {
+            self.inner
+                .result_blob_cache
+                .invalidate_key(ASK_ANSWER_CACHE_NAMESPACE, key);
+            return false;
         }
         true
     }
@@ -4362,6 +4384,7 @@ impl RedDBRuntime {
             std::time::Duration::from_millis(ttl_ms),
             max_entries,
             &source_dependencies,
+            self.ddl_epoch(),
             bytes,
         );
         Ok(())
@@ -7324,6 +7347,46 @@ mod citation_wedge_tests {
             crate::json::Value::Object(cache_entry),
         );
         crate::json::Value::Object(payload)
+    }
+
+    #[test]
+    fn an_answer_from_before_a_change_of_rights_is_not_kept() {
+        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        rt.execute_query("CREATE TABLE incidents (id INT, note TEXT)")
+            .expect("table");
+        let put = |definitions: u64| {
+            rt.put_ask_answer_cache_payload(
+                "key",
+                std::time::Duration::from_secs(60),
+                16,
+                &HashSet::from(["incidents".to_string()]),
+                definitions,
+                b"{}".to_vec(),
+            )
+        };
+        let kept = || {
+            let cache = &rt.inner.result_blob_cache;
+            cache.get(ASK_ANSWER_CACHE_NAMESPACE, "key").is_some()
+        };
+        for change in [
+            "CREATE POLICY own ON incidents USING (id = 1)",
+            "ALTER TABLE incidents ENABLE ROW LEVEL SECURITY",
+            "DROP POLICY own ON incidents",
+            "ALTER TABLE incidents ALTER COLUMN note SET MASKED WITH (FUNCTION = 'default()')",
+        ] {
+            let before = rt.ddl_epoch();
+            assert!(put(before) && kept(), "{change}: nothing changed yet");
+            rt.execute_query(change).expect(change);
+            assert!(!kept(), "{change}: the kept answer goes");
+            assert!(!put(before) && !kept(), "{change}: a late answer too");
+        }
+        // New rows change the sources of an answer, and those are in its key.
+        let before = rt.ddl_epoch();
+        rt.execute_query("INSERT INTO incidents (id) VALUES (1)")
+            .expect("row");
+        assert!(put(before), "an answer beside a write is kept");
+        drop(rt.forget_answers_after());
+        assert!(!put(before) && !kept(), "GRANT, REVOKE and the like");
     }
 
     #[test]

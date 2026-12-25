@@ -3,7 +3,7 @@
 //! privilege gates it dispatches to. Behaviour-preserving move; the free
 //! IAM/policy-column helpers these consume live in [`super::policy_columns`].
 use super::super::execution_context::{
-    current_auth_identity, current_auth_principal, current_tenant,
+    caller_account, current_auth_identity, current_auth_principal, current_tenant, StatementCaller,
 };
 use super::super::*;
 use super::policy_columns::*;
@@ -25,23 +25,24 @@ fn config_entry_resource(collection: &str, key: &str) -> crate::auth::policies::
 
 /// Evaluate `action` on a collection under both names a policy may use for
 /// it, `collection:<name>` and `table:<name>`, plus an optional
-/// model-specific grant. A denial under any of them wins.
+/// model-specific grant. A denial under any of them wins. The statement works
+/// for `tenant`.
 fn collection_verdict(
     auth_store: &crate::auth::store::AuthStore,
     principal: &crate::auth::UserId,
     role: crate::auth::Role,
+    tenant: Option<&str>,
     action: &str,
     collection: &str,
     also: Option<(&str, crate::auth::policies::ResourceRef)>,
 ) -> CollectionVerdict {
     use crate::auth::policies::{evaluate, Decision, Policy, ResourceRef};
 
-    let tenant = principal.tenant.as_deref();
     let in_tenant = |resource: ResourceRef| match tenant {
         Some(tenant) => resource.with_tenant(tenant),
         None => resource,
     };
-    let context = runtime_iam_context(role, tenant);
+    let context = runtime_iam_context(role, principal, tenant);
     let policies = auth_store.effective_policies(principal);
     let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
     let table = legacy_resource_to_iam(
@@ -97,7 +98,7 @@ pub(crate) fn denied_under_other_name(
     other.kind = other_kind.to_string();
     let policies = auth_store.effective_policies(principal);
     let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
-    let context = runtime_iam_context(role, principal.tenant.as_deref());
+    let context = runtime_iam_context(role, principal, resource.tenant.as_deref());
     matches!(
         evaluate(&policies, action, &other, &context),
         Decision::Deny { .. }
@@ -113,28 +114,22 @@ pub(crate) const ASK_ADMINISTRATOR: &str =
 /// CONFIG collection, `GET CONFIG`.
 pub(in crate::runtime) fn keyed_read_permitted(
     auth_store: &crate::auth::store::AuthStore,
-    identity: &(String, crate::auth::Role, Option<String>),
+    (account, role, tenant): &StatementCaller,
     collection: &str,
     key: &str,
     is_config: bool,
 ) -> bool {
-    use crate::auth::privileges::AuthzContext;
-
     if crate::runtime::execution_context::VisitorInsert::active() {
         return false;
     }
-    let (username, role, tenant) = identity;
     if auth_store.iam_authorization_enabled() {
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), username);
         let also = is_config.then(|| ("config:read", config_entry_resource(collection, key)));
-        collection_verdict(auth_store, &principal, *role, "select", collection, also)
-            == CollectionVerdict::Allowed
+        let tenant = tenant.as_deref();
+        collection_verdict(
+            auth_store, account, *role, tenant, "select", collection, also,
+        ) == CollectionVerdict::Allowed
     } else {
-        let ctx = AuthzContext {
-            principal: username,
-            effective_role: *role,
-            tenant: tenant.as_deref(),
-        };
+        let ctx = crate::auth::privileges::AuthzContext::of(account, *role);
         auth_store.role_opens_table(&ctx, collection)
     }
 }
@@ -509,6 +504,8 @@ struct ColumnGate {
     auth_store: std::sync::Arc<crate::auth::store::AuthStore>,
     principal: crate::auth::UserId,
     role: crate::auth::Role,
+    /// The tenant that the statement works for.
+    tenant: Option<String>,
     /// A CONFIG collection: `config:read` can be denied per entry.
     config: bool,
     /// Columns already decided. Rows of one collection repeat their names.
@@ -603,6 +600,7 @@ impl UniversalCollectionReader {
                         &gate.auth_store,
                         &gate.principal,
                         gate.role,
+                        gate.tenant.as_deref(),
                         "select",
                         &self.collection,
                         Some(("config:read", config_entry_resource(&self.collection, key))),
@@ -623,7 +621,7 @@ impl UniversalCollectionReader {
                 self.collection.clone(),
                 [column.to_string()],
             );
-            let context = runtime_iam_context(gate.role, gate.principal.tenant.as_deref());
+            let context = runtime_iam_context(gate.role, &gate.principal, gate.tenant.as_deref());
             let outcome =
                 gate.auth_store
                     .check_column_projection_authz(&gate.principal, &request, &context);
@@ -712,27 +710,17 @@ pub(in crate::runtime) fn not_created_by_own_tenant(
 /// Whose answers `SEMANTIC_CACHE_GET` and `SEMANTIC_CACHE_PUT` work with: one
 /// user's, in one tenant and one namespace.
 pub(in crate::runtime) fn semantic_cache_scope(namespace: &reddb_types::Value) -> String {
-    // A cluster peer sends the name of its user under its own credential, and
-    // ASK can run under another name: both names count.
     let tenant = current_tenant();
-    let user = current_auth_identity()
-        .map(|(user, _)| crate::auth::UserId::from_parts(tenant.as_deref(), &user));
+    let user = current_auth_identity().map(|(user, _)| user);
     let principal = current_auth_principal();
     // A new user with the name of a deleted one has another stamp.
-    let auth_store = crate::runtime::execution_context::statement_runtime()
-        .and_then(|runtime| runtime.auth_store());
-    let accounts =
-        [&principal, &user].map(|id| auth_store.as_ref()?.credential_account_stamp(id.as_ref()?));
+    let account = crate::runtime::execution_context::statement_runtime()
+        .and_then(|runtime| runtime.auth_store())
+        .and_then(|users| users.credential_account_stamp(principal.as_ref()?));
     // The debug form quotes each part, so no part can imitate the next one.
     format!(
         "{:?}",
-        (
-            principal,
-            tenant,
-            user,
-            accounts,
-            namespace.display_string()
-        )
+        (principal, tenant, user, account, namespace.display_string())
     )
 }
 
@@ -1205,23 +1193,14 @@ impl RedDBRuntime {
             return None;
         }
         let (username, role) = current_auth_identity()?;
-        let tenant = current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let principal = caller_account(&username);
         let request = crate::auth::ColumnAccessRequest {
             action: action.to_string(),
             schema: None,
             table: table.to_string(),
             columns: columns(),
         };
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant,
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::auth::now_ms(),
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal.tenant.is_none(),
-        };
+        let ctx = runtime_iam_context(role, &principal, current_tenant().as_deref());
         let outcome = auth_store.check_column_projection_authz(&principal, &request, &ctx);
         Some((username, outcome))
     }
@@ -1318,7 +1297,7 @@ impl RedDBRuntime {
             return Ok(());
         }
         let tenant = current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let principal = caller_account(&username);
         let policies = auth_store.effective_policies(&principal);
         let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
         let denies_reads = policies
@@ -1334,7 +1313,7 @@ impl RedDBRuntime {
         if !denies_reads {
             return Ok(());
         }
-        let context = runtime_iam_context(role, tenant.as_deref());
+        let context = runtime_iam_context(role, &principal, tenant.as_deref());
         let db = self.inner.db.snapshot();
         for collection in collections {
             if crate::runtime::impl_kv::is_red_config_name(collection)
@@ -1418,12 +1397,12 @@ impl RedDBRuntime {
                 .check_grant(ctx, action, &resource)
                 .map_err(|error| error.to_string());
         }
-        let principal = crate::auth::UserId::from_parts(ctx.tenant, ctx.principal);
         let action = legacy_action_to_iam(action);
         match collection_verdict(
             auth_store,
-            &principal,
+            &caller_account(ctx.principal),
             ctx.effective_role,
+            current_tenant().as_deref(),
             action,
             collection,
             also,
@@ -1472,12 +1451,9 @@ impl RedDBRuntime {
             return;
         };
         let tenant = current_tenant();
+        let principal = caller_account(&username);
         if !auth_store.iam_authorization_enabled() {
-            let ctx = AuthzContext {
-                principal: &username,
-                effective_role: role,
-                tenant: tenant.as_deref(),
-            };
+            let ctx = AuthzContext::of(&principal, role);
             collections.retain(|name| {
                 auth_store
                     .check_grant(&ctx, Action::Select, &Resource::table_from_name(name))
@@ -1485,7 +1461,6 @@ impl RedDBRuntime {
             });
             return;
         }
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
         let whole_graph = ["graph:read", "graph:traverse", "graph:algorithm:run"]
             .into_iter()
             .any(|action| {
@@ -1504,6 +1479,7 @@ impl RedDBRuntime {
                 &auth_store,
                 &principal,
                 role,
+                tenant.as_deref(),
                 "select",
                 name,
                 Some(("select", graph)),
@@ -1581,16 +1557,24 @@ impl RedDBRuntime {
         if let (Some(auth_store), Some((username, role))) = (auth_store, current_auth_identity()) {
             if auth_store.iam_authorization_enabled() {
                 let tenant = current_tenant();
-                let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
-                if collection_verdict(&auth_store, &principal, role, "select", collection, None)
-                    != CollectionVerdict::Allowed
-                {
+                let principal = caller_account(&username);
+                let verdict = collection_verdict(
+                    &auth_store,
+                    &principal,
+                    role,
+                    tenant.as_deref(),
+                    "select",
+                    collection,
+                    None,
+                );
+                if verdict != CollectionVerdict::Allowed {
                     return None;
                 }
                 columns = Some(ColumnGate {
                     auth_store,
                     principal,
                     role,
+                    tenant,
                     config: model == Some(crate::catalog::CollectionModel::CONFIG),
                     decided: Default::default(),
                 });
@@ -1634,12 +1618,12 @@ impl RedDBRuntime {
         }
 
         let tenant = current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), username);
+        let principal = caller_account(username);
         let mut resource = crate::auth::policies::ResourceRef::new("collection", collection);
         if let Some(tenant) = tenant.as_deref() {
             resource = resource.with_tenant(tenant);
         }
-        let context = runtime_iam_context(role, tenant.as_deref());
+        let context = runtime_iam_context(role, &principal, tenant.as_deref());
         let policies = auth_store.effective_policies(&principal);
         let policy_refs: Vec<&crate::auth::policies::Policy> =
             policies.iter().map(AsRef::as_ref).collect();
@@ -1932,8 +1916,8 @@ impl RedDBRuntime {
                     if let Some(tenant) = &tenant {
                         resource = resource.with_tenant(tenant.clone());
                     }
-                    let user = crate::auth::UserId::from_parts(tenant.as_deref(), username);
-                    let context = runtime_iam_context(*role, tenant.as_deref());
+                    let user = caller_account(username);
+                    let context = runtime_iam_context(*role, &user, tenant.as_deref());
                     auth_store.check_policy_authz(&user, action, &resource, &context)
                         && (!shared
                             || allowed_for_every_tenant(
@@ -1965,7 +1949,6 @@ impl RedDBRuntime {
     /// that don't touch user data (transaction control, SHOW, SET, etc.).
     fn check_statement_privilege(&self, expr: &reddb_rql::ast::QueryExpr) -> Result<(), String> {
         use crate::auth::privileges::{Action, AuthzContext, Resource};
-        use crate::auth::UserId;
         use reddb_rql::ast::{
             ConfigCommand, KvCommand, ProbabilisticCommand, QueryExpr, TreeCommand,
         };
@@ -2126,12 +2109,14 @@ impl RedDBRuntime {
         };
         let tenant = current_tenant();
 
-        let ctx = AuthzContext {
-            principal: &username,
-            effective_role: role,
-            tenant: tenant.as_deref(),
+        let principal_id = caller_account(&username);
+        let ctx = AuthzContext::of(&principal_id, role);
+        // A name without a tenant means a user of the tenant that the
+        // statement works for, and that can be another person.
+        let is_caller = |user: &reddb_rql::ast::PolicyUserRef| {
+            user.username == principal_id.username
+                && user.tenant.as_deref().or(tenant.as_deref()) == principal_id.tenant.as_deref()
         };
-        let principal_id = UserId::from_parts(tenant.as_deref(), &username);
 
         // Map QueryExpr → (Action, Resource).
         let (action, resource) = match expr {
@@ -2477,8 +2462,7 @@ impl RedDBRuntime {
                 }
                 let self_only = matches!(
                     filter,
-                    Some(reddb_rql::ast::PolicyPrincipalRef::User(u))
-                        if u.username == username && u.tenant.as_deref().or(tenant.as_deref()) == tenant.as_deref()
+                    Some(reddb_rql::ast::PolicyPrincipalRef::User(user)) if is_caller(user)
                 );
                 if self_only {
                     return Ok(());
@@ -2499,9 +2483,7 @@ impl RedDBRuntime {
                 if role == crate::auth::Role::Admin {
                     return Ok(());
                 }
-                if user.username == username
-                    && user.tenant.as_deref().or(tenant.as_deref()) == tenant.as_deref()
-                {
+                if is_caller(user) {
                     return Ok(());
                 }
                 return self.check_policy_management_privilege(
@@ -3379,7 +3361,7 @@ impl RedDBRuntime {
             if auth_store.iam_authorization_enabled() {
                 let iam_action = legacy_action_to_iam(Action::Select);
                 let iam_resource = legacy_resource_to_iam(&nested_resource, tenant.as_deref());
-                let iam_ctx = runtime_iam_context(role, tenant.as_deref());
+                let iam_ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
                 if denied_under_other_name(
                     &auth_store,
                     &principal_id,
@@ -3415,7 +3397,7 @@ impl RedDBRuntime {
         if auth_store.iam_authorization_enabled() {
             let iam_action = legacy_action_to_iam(action);
             let iam_resource = legacy_resource_to_iam(&resource, tenant.as_deref());
-            let iam_ctx = runtime_iam_context(role, tenant.as_deref());
+            let iam_ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
             if denied_under_other_name(&auth_store, &principal_id, role, iam_action, &iam_resource)
                 || !auth_store.check_policy_authz_with_role(
                     &principal_id,
@@ -3463,6 +3445,7 @@ impl RedDBRuntime {
                             outcome.table_resource.name
                         ));
                     }
+                    self.check_update_fields(update).map_err(gate_reason)?;
                 }
 
                 if let Some(columns) = update_returning_columns_for_policy(self, update) {
@@ -3611,7 +3594,7 @@ impl RedDBRuntime {
         table: &str,
         columns: &[String],
     ) -> Result<(), String> {
-        let iam_ctx = runtime_iam_context(role, tenant);
+        let iam_ctx = runtime_iam_context(role, principal, tenant);
         let request =
             crate::auth::ColumnAccessRequest::select(table.to_string(), columns.iter().cloned());
         let outcome = auth_store.check_column_projection_authz(principal, &request, &iam_ctx);
@@ -3638,7 +3621,7 @@ impl RedDBRuntime {
         resource_kind: &str,
         resource_name: &str,
     ) -> Result<(), String> {
-        let ctx = runtime_iam_context(role, tenant);
+        let ctx = runtime_iam_context(role, principal, tenant);
 
         if !auth_store.iam_authorization_enabled() {
             return if role == crate::auth::Role::Admin {
@@ -3699,8 +3682,8 @@ impl RedDBRuntime {
         let (username, role) = current_auth_identity()
             .unwrap_or_else(|| ("anonymous".to_string(), crate::auth::Role::Read));
         let tenant = current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
-        let ctx = runtime_iam_context(role, tenant.as_deref());
+        let principal = caller_account(&username);
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         let gate = crate::auth::managed_config::ManagedConfigGate::new(
             self.inner.config_registry.as_ref(),
         );
@@ -3724,13 +3707,13 @@ impl RedDBRuntime {
             return check_login("write a secret");
         };
         let tenant = current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let principal = caller_account(&username);
         let mut resource =
             crate::auth::policies::ResourceRef::new("secret".to_string(), key.to_string());
         if let Some(tenant) = &tenant {
             resource = resource.with_tenant(tenant.clone());
         }
-        let ctx = runtime_iam_context(role, tenant.as_deref());
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         if auth_store.check_policy_authz_with_role(
             &principal,
             "secret:write",
@@ -3831,7 +3814,7 @@ impl RedDBRuntime {
         }
         let tenant = current_tenant();
         if auth_store.iam_authorization_enabled() {
-            let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+            let principal = caller_account(&username);
             let mut resource = crate::auth::policies::ResourceRef::new(
                 "config".to_string(),
                 iam_resource.to_string(),
@@ -3839,7 +3822,7 @@ impl RedDBRuntime {
             if let Some(tenant) = &tenant {
                 resource = resource.with_tenant(tenant.clone());
             }
-            let ctx = runtime_iam_context(role, tenant.as_deref());
+            let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
             if auth_store.check_policy_authz_with_role(
                 &principal,
                 "config:write",
@@ -3883,13 +3866,13 @@ impl RedDBRuntime {
             return Ok(());
         };
         let tenant = current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let principal = caller_account(&username);
         let mut resource =
             crate::auth::policies::ResourceRef::new("config".to_string(), "*".to_string());
         if let Some(tenant) = &tenant {
             resource = resource.with_tenant(tenant.clone());
         }
-        let ctx = runtime_iam_context(role, tenant.as_deref());
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         if auth_store.check_policy_authz_with_role(&principal, "config:read", &resource, &ctx, role)
         {
             return Ok(());
@@ -4036,7 +4019,7 @@ impl RedDBRuntime {
             _ => principal.username.as_str(),
         };
         let resource = crate::auth::policies::ResourceRef::new("user", target);
-        let ctx = runtime_iam_context(role, principal.tenant.as_deref());
+        let ctx = runtime_iam_context(role, &principal, principal.tenant.as_deref());
         if auth_store.check_policy_authz_with_role(
             &principal,
             "identity:assume",
@@ -4077,7 +4060,7 @@ impl RedDBRuntime {
         };
         let resource =
             crate::auth::policies::ResourceRef::new("tenant", target.unwrap_or("platform"));
-        let ctx = runtime_iam_context(role, None);
+        let ctx = runtime_iam_context(role, &principal, None);
         if auth_store.check_policy_authz_with_role(
             &principal,
             "tenant:assume",
@@ -4107,13 +4090,13 @@ impl RedDBRuntime {
             return Ok(());
         };
         let tenant = current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let principal = caller_account(&username);
         let mut resource =
             crate::auth::policies::ResourceRef::new("kv".to_string(), key.to_string());
         if let Some(tenant) = &tenant {
             resource = resource.with_tenant(tenant.clone());
         }
-        let ctx = runtime_iam_context(role, tenant.as_deref());
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         if auth_store.check_policy_authz_with_role(&principal, "kv:write", &resource, &ctx, role) {
             return Ok(());
         }
@@ -4159,7 +4142,7 @@ impl RedDBRuntime {
         if let Some(t) = tenant {
             resource = resource.with_tenant(t.to_string());
         }
-        let ctx = runtime_iam_context(role, tenant);
+        let ctx = runtime_iam_context(role, principal, tenant);
         if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
             Ok(())
         } else {
@@ -4233,7 +4216,7 @@ impl RedDBRuntime {
         if let Some(t) = tenant {
             resource = resource.with_tenant(t.to_string());
         }
-        let ctx = runtime_iam_context(role, tenant);
+        let ctx = runtime_iam_context(role, principal, tenant);
         if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
             Ok(())
         } else {
@@ -4275,7 +4258,7 @@ impl RedDBRuntime {
         if let Some(t) = tenant {
             resource = resource.with_tenant(t.to_string());
         }
-        let ctx = runtime_iam_context(role, tenant);
+        let ctx = runtime_iam_context(role, principal, tenant);
         if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
             Ok(())
         } else {
@@ -4377,7 +4360,7 @@ impl RedDBRuntime {
         if let Some(t) = tenant {
             resource = resource.with_tenant(t.to_string());
         }
-        let ctx = runtime_iam_context(role, tenant);
+        let ctx = runtime_iam_context(role, principal, tenant);
         if auth_store.check_policy_authz_with_role(principal, action, &resource, &ctx, role) {
             self.inner.audit_log.record(
                 action,

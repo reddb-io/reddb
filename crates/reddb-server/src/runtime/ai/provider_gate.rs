@@ -22,8 +22,10 @@
 //! collections.
 
 use crate::ai::AiProvider;
-use crate::auth::policies::{self as iam_policies, Decision, EvalContext, Policy, ResourceRef};
-use crate::auth::{Role, UserId};
+use crate::auth::policies::{self as iam_policies, Decision, Policy, ResourceRef};
+use crate::auth::UserId;
+use crate::runtime::authz::policy_columns::runtime_iam_context;
+use crate::runtime::execution_context::caller_account;
 use crate::runtime::RedDBRuntime;
 use crate::{RedDBError, RedDBResult};
 
@@ -48,74 +50,48 @@ pub fn enforce(runtime: &RedDBRuntime, provider: &AiProvider) -> RedDBResult<()>
     let Some((username, role)) = crate::runtime::impl_core::current_auth_identity() else {
         return Ok(());
     };
-    let tenant = crate::runtime::impl_core::current_tenant();
-    let user = UserId::from_parts(tenant.as_deref(), &username);
-    // `WITHIN TENANT` and `SET LOCAL TENANT` change the tenant of the
-    // statement, not who logged in. A Deny for either of the two counts.
-    let login =
-        crate::runtime::execution_context::current_auth_principal().filter(|login| *login != user);
+    let principal = caller_account(&username);
     let token = provider.token().to_string();
     let action = format!("ai:provider:{token}");
-    let resource = ResourceRef::new("ai-provider", token.clone());
-    let mut allowed = Vec::new();
-
-    for principal in std::iter::once(user).chain(login) {
-        // A policy names the provider without a tenant, and the evaluator reads
-        // such a name in the current tenant. A provider belongs to none, so
-        // both sides get the tenant of this user.
-        let mut resource = resource.clone();
-        resource.tenant = principal.tenant.clone();
-        let ctx = EvalContext {
-            principal_tenant: principal.tenant.clone(),
-            current_tenant: principal.tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::auth::now_ms(),
-            principal_is_admin_role: role == Role::Admin,
-            principal_is_platform_scoped: principal.tenant.is_none(),
-        };
-        let policies = auth_store.effective_policies(&principal);
-        let refs: Vec<&Policy> = policies.iter().map(|p| p.as_ref()).collect();
+    // A policy names the provider without a tenant, and the evaluator reads
+    // such a name in the current tenant. A provider belongs to none, so both
+    // sides get the tenant of this user.
+    let tenant = principal.tenant.as_deref();
+    let mut resource = ResourceRef::new("ai-provider", token.clone());
+    resource.tenant = principal.tenant.clone();
+    let ctx = runtime_iam_context(role, &principal, tenant);
+    let policies = auth_store.effective_policies(&principal);
+    let refs: Vec<&Policy> = policies.iter().map(|p| p.as_ref()).collect();
+    let (outcome, matched_policy_id, matched_sid) =
         match iam_policies::evaluate(&refs, &action, &resource, &ctx) {
             Decision::Deny {
                 matched_policy_id,
                 matched_sid,
-            } => {
-                record_gate_audit(
-                    runtime,
-                    &principal,
-                    &action,
-                    &resource,
-                    "deny",
-                    Some(matched_policy_id.as_str()),
-                    matched_sid.as_deref(),
-                );
-                return Err(RedDBError::Query(format!(
-                    "policy: principal '{}' is not allowed to use AI provider '{}'",
-                    principal.username, token
-                )));
-            }
+            } => ("deny", matched_policy_id, matched_sid),
             Decision::Allow {
                 matched_policy_id,
                 matched_sid,
-            } => allowed.push((principal, matched_policy_id, matched_sid)),
+            } => ("allow", matched_policy_id, matched_sid),
             // DefaultDeny / AdminBypass: back-compat default-allow. No
             // audit event — the gate did not affect the outcome, and we
             // don't want to spam audit on every AI-touching query in
             // deployments that haven't adopted the gate.
-            Decision::DefaultDeny | Decision::AdminBypass => {}
-        }
-    }
-    for (principal, matched_policy_id, matched_sid) in allowed {
-        record_gate_audit(
-            runtime,
-            &principal,
-            &action,
-            &resource,
-            "allow",
-            Some(matched_policy_id.as_str()),
-            matched_sid.as_deref(),
-        );
+            Decision::DefaultDeny | Decision::AdminBypass => return Ok(()),
+        };
+    record_gate_audit(
+        runtime,
+        &principal,
+        &action,
+        &resource,
+        outcome,
+        Some(matched_policy_id.as_str()),
+        matched_sid.as_deref(),
+    );
+    if outcome == "deny" {
+        return Err(RedDBError::Query(format!(
+            "policy: principal '{}' is not allowed to use AI provider '{}'",
+            principal.username, token
+        )));
     }
     Ok(())
 }

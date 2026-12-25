@@ -10,7 +10,7 @@ use std::sync::Arc;
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
-    set_current_tenant,
+    set_current_auth_principal, set_current_tenant,
 };
 use reddb::{RedDBError, RedDBOptions, RedDBRuntime};
 
@@ -80,7 +80,7 @@ fn as_principal<T>(principal: Principal, f: impl FnOnce() -> T) -> T {
         }
         Principal::TenantAlice(tenant) => {
             set_current_tenant(tenant.to_string());
-            set_current_auth_identity("alice".to_string(), Role::Write);
+            set_current_auth_principal(UserId::from_parts(Some(tenant), "alice"), Role::Write);
             let out = f();
             clear_current_auth_identity();
             clear_current_tenant();

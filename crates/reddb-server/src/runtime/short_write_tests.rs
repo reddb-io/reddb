@@ -289,6 +289,63 @@ fn every_caller_gets_the_answer_of_the_full_executor() {
     }
 }
 
+/// The check of the statement sees no field inside a value that comes as a
+/// parameter, so the short way leaves such a value to the full executor.
+#[test]
+fn a_denied_field_inside_a_value_is_found() {
+    let pair = Pair::with_users(PolicyEnforcementMode::PolicyOnly);
+    for sql in [
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, home JSON, note TEXT)",
+        r#"INSERT INTO notes (id, home, note) VALUES (1, {"size":1}, 'a')"#,
+    ] {
+        pair.setup(None, sql);
+    }
+    for sql in [
+        policy("all", "allow", r#""select","insert","update""#, EVERYTHING).as_str(),
+        "ATTACH POLICY 'all' TO USER ann",
+        policy(
+            "no_city",
+            "deny",
+            r#""insert","update""#,
+            r#""column:*.city""#,
+        )
+        .as_str(),
+    ] {
+        pair.setup(Some(ROOT), sql);
+    }
+    let set = "UPDATE notes SET note = $1 WHERE id = $2";
+    let insert = "INSERT INTO notes (id, home, note) VALUES ($1, $2, $3)";
+    let text = |field: &str| Value::text(format!(r#"{{"{field}":"Lima"}}"#));
+    let json = |field: &str| Value::Json(format!(r#"{{"{field}":"Lima"}}"#).into_bytes());
+    let one = Value::Integer(1);
+
+    assert!(pair.takes_short_way(ANN, set, &[text("size"), one.clone()]));
+    pair.setup(Some(ROOT), "ATTACH POLICY 'no_city' TO USER ann");
+    assert!(pair.takes_short_way(ANN, set, &[Value::text("b"), one.clone()]));
+
+    let mut key = 10;
+    for (field, open) in [("city", false), ("size", true)] {
+        let check = |sql: &str, params: &[Value]| {
+            let answer = pair.run(Some(ANN), sql, params);
+            assert_eq!(answer.is_ok(), open, "{sql} {params:?}: {answer:?}");
+        };
+        check(set, &[text(field), one.clone()]);
+        let set_json = "UPDATE notes SET home = $1 WHERE id = $2";
+        check(set_json, &[json(field), one.clone()]);
+        let literal = format!(r#"UPDATE notes SET note = '{{"{field}":"Lima"}}' WHERE id = 1"#);
+        check(&literal, &[]);
+        for (home, note) in [(json(field), Value::text("a")), (json("size"), text(field))] {
+            key += 1;
+            check(insert, &[Value::Integer(key), home, note]);
+        }
+        key += 1;
+        let literal = format!(
+            r#"INSERT INTO notes (id, home, note) VALUES ($1, $2, '{{"{field}":"Lima"}}')"#
+        );
+        check(&literal, &[Value::Integer(key), json("size")]);
+    }
+}
+
 /// The plan is warm when the change comes, and the next statement counts it.
 #[test]
 fn a_change_of_rights_counts_on_the_next_write() {

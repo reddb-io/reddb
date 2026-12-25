@@ -38,8 +38,8 @@ use crate::runtime::{
     RuntimeQueryResult, RuntimeQueryWeights, RuntimeStats, ScanPage,
 };
 use crate::server::handlers_auth::{
-    api_key_deadline, create_api_key_for, create_user_for, delete_user_for, AccountCaller,
-    AuthCaller,
+    api_key_deadline, create_api_key_for, create_user_for, delete_user_for, revoke_api_key_for,
+    AccountCaller, AuthCaller,
 };
 use crate::storage::unified::devx::refs::{NodeRef, TableRef};
 use crate::storage::unified::{Metadata, MetadataValue};

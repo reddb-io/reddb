@@ -87,22 +87,11 @@ pub fn routing_uri(
         .query_pairs()
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
-    let scheme = uri
-        .trim()
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let protocol = match scheme.as_str() {
+    let uri =
+        crate::conn_string::apply_tls_param(crate::conn_string::normalise_scheme(uri.trim()))?;
+    let protocol = match uri.split(':').next().unwrap_or_default() {
         "red+ws" => "ws",
         "red+wss" => "wss",
-        "red"
-            if parameters
-                .iter()
-                .any(|(key, value)| key == "tls" && matches!(value.as_str(), "true" | "1")) =>
-        {
-            "reds"
-        }
         other => other,
     }
     .to_owned();
@@ -225,6 +214,76 @@ pub fn topology_from_json(value: &Value) -> Option<Topology> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_true_is_the_tls_scheme() {
+        for (plain, secure) in [
+            ("red", "reds"),
+            ("grpc", "grpcs"),
+            ("http", "https"),
+            ("ws", "wss"),
+            ("red+ws", "red+wss"),
+        ] {
+            let expected = crate::parse(&format!("{secure}://db.example:7000")).unwrap();
+            let port = crate::parse(&format!("{secure}://db.example")).unwrap();
+            for value in ["true", "TRUE", "1"] {
+                let uri = format!("{plain}://db.example:7000?token=a&tls={value}");
+                let target = crate::parse(&uri).unwrap();
+                assert_eq!(target, expected, "{uri}");
+                let protocol = routing_uri(&uri, &target).unwrap().protocol;
+                assert_eq!(protocol, secure.trim_start_matches("red+"), "{uri}");
+            }
+            assert_eq!(
+                crate::parse(&format!("{plain}://db.example?tls=true")).unwrap(),
+                port
+            );
+            for scheme in [plain, secure] {
+                assert_eq!(
+                    crate::parse(&format!("{scheme}://db.example:7000?tls=false")),
+                    crate::parse(&format!("{scheme}://db.example:7000"))
+                );
+                for value in ["", "yes", "ture", "require"] {
+                    crate::parse(&format!("{scheme}://db.example:7000?tls={value}"))
+                        .expect_err(value);
+                }
+            }
+            for mode in ["require", "verify-ca", "Verify-Full"] {
+                assert_eq!(
+                    crate::parse(&format!("{plain}://db.example:7000?sslmode={mode}")),
+                    crate::parse(&format!("{secure}://db.example:7000"))
+                );
+            }
+            assert_eq!(
+                crate::parse(&format!("{plain}://db.example:7000?sslmode=disable")),
+                crate::parse(&format!("{plain}://db.example:7000"))
+            );
+            for file in ["ca", "cert", "key"] {
+                let query = format!("db.example:7000?{file}=/x.pem");
+                crate::parse(&format!("{plain}://{query}")).expect_err(file);
+                crate::parse(&format!("{plain}://{query}&tls=true")).expect(file);
+                crate::parse(&format!("{secure}://{query}")).expect(file);
+            }
+            for query in ["sslmode=verify_full", "proto=redss", "proto=pg"] {
+                for scheme in [plain, secure] {
+                    crate::parse(&format!("{scheme}://db.example:7000?{query}")).expect_err(query);
+                }
+            }
+        }
+        assert_eq!(
+            crate::parse("http://db.example:7000?proto=https"),
+            crate::parse("https://db.example:7000")
+        );
+        for (proto, scheme) in [("redwires", "reds"), ("grpcs", "grpcs"), ("https", "https")] {
+            assert_eq!(
+                crate::parse(&format!("red://db.example:7000?proto={proto}")).unwrap(),
+                crate::parse(&format!("{scheme}://db.example:7000")).unwrap()
+            );
+        }
+        assert!(matches!(
+            crate::parse("grpc://one:1,two:2?tls=true").unwrap(),
+            crate::ConnectionTarget::GrpcCluster { primary, .. } if primary.starts_with("https://")
+        ));
+    }
 
     #[test]
     fn discovery_keeps_protocol_and_tls_boundaries() {

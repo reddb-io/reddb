@@ -307,6 +307,19 @@ fn decode_result_cache_payload(
     ))
 }
 
+/// Forgets every plan and every stored answer when it goes, so after a change of
+/// rights and on each way out of it. A change that fails counts too: a statement
+/// can have used the new rights before they were taken back.
+#[must_use]
+pub(crate) struct ForgetAnswers<'a>(&'a RedDBRuntime);
+
+impl Drop for ForgetAnswers<'_> {
+    fn drop(&mut self) {
+        self.0.invalidate_plan_cache();
+        self.0.invalidate_result_cache();
+    }
+}
+
 impl RedDBRuntime {
     pub(super) fn result_cache_range(
         &self,
@@ -985,6 +998,11 @@ impl RedDBRuntime {
 
     pub fn invalidate_result_cache(&self) {
         self.invalidate_result_cache_inner();
+    }
+
+    /// Hold the result while rights change. See [`ForgetAnswers`].
+    pub(crate) fn forget_answers_after(&self) -> ForgetAnswers<'_> {
+        ForgetAnswers(self)
     }
 
     fn invalidate_blob_result_namespace(&self) -> bool {

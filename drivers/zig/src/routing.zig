@@ -71,7 +71,8 @@ pub const Router = struct {
     fn dial(self: *Router, address: []const u8, control: bool) !*root.Conn {
         var target = try root.url.parse(self.allocator, address);
         defer target.deinit(self.allocator);
-        var original = try root.url.parse(self.allocator, self.seed_uri);
+        // Only the credentials of the seed address are used.
+        var original = try root.url.parseWithTls(self.allocator, self.seed_uri, true);
         defer original.deinit(self.allocator);
         var options = self.override orelse root.redwire.ConnectOptions{
             .host = target.host orelse return error.MissingHost,

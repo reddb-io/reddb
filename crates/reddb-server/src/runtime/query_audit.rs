@@ -89,6 +89,8 @@ impl QueryAuditConfig {
 #[derive(Debug, Clone)]
 pub struct QueryAuditEvent {
     pub actor: Option<String>,
+    /// The account of `actor`. `tenant` is the one the statement worked for.
+    pub login: Option<String>,
     pub tenant: Option<String>,
     pub statement_kind: &'static str,
     pub touched_collections: Vec<String>,
@@ -206,12 +208,16 @@ impl QueryAuditStream {
             .min(i64::MAX as i128) as i64;
         let id = Uuid::new_v7().to_string();
 
-        let mut named = HashMap::with_capacity(11);
+        let mut named = HashMap::with_capacity(12);
         named.insert("id".into(), Value::text(id));
         named.insert("ts".into(), Value::Integer(ts_ns));
         named.insert(
             "actor".into(),
             event.actor.map(Value::text).unwrap_or(Value::Null),
+        );
+        named.insert(
+            "login".into(),
+            event.login.map(Value::text).unwrap_or(Value::Null),
         );
         named.insert(
             "tenant".into(),

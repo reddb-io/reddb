@@ -26,8 +26,8 @@ export interface ConnectOptions {
   WebSocketImpl?: new (url: string, protocols?: string | string[]) => object
   /** Authentication credentials for remote transports. */
   auth?: AuthOptions
-  /** TLS options for `reds://` / `grpcs://` connections. */
-  tls?: TlsOptions
+  /** Use TLS, also when the address has no TLS scheme. An object sets the certificates. */
+  tls?: TlsOptions | true
   /** Connection access mode (`'read-only'` defaults `allowPrimaryFallback` to `false`). */
   mode?: ConnectionMode
   /** Topology routing mode (`'auto'`, `'direct'`, or `'single-endpoint'`). */
@@ -642,7 +642,7 @@ export interface ParsedUri {
   originalUri: string
 }
 
-export function parseUri(uri: string): ParsedUri
+export function parseUri(uri: string, tls?: boolean): ParsedUri
 export function deriveLoginUrl(parsed: ParsedUri): string
 
 export const HASH_SLOT_COUNT: 16384

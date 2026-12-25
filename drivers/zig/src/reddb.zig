@@ -149,11 +149,12 @@ pub const Value = redwire.Value;
 /// runs the handshake, and returns an owning pointer to the
 /// connection. Caller drives `.deinit()` to release it.
 pub fn connect(allocator: Allocator, uri: []const u8, override: ?redwire.ConnectOptions) !*Conn {
-    var parsed = try url.parse(allocator, uri);
+    const tls = if (override) |options| options.tls else false;
+    var parsed = try url.parseWithTls(allocator, uri, tls);
     defer parsed.deinit(allocator);
     if (parsed.kind == .embedded) return connectDirect(allocator, uri, override);
     const protocol: []const u8 = switch (parsed.kind) {
-        .redwire => if (override != null and override.?.tls) "reds" else "red",
+        .redwire => "red",
         .redwire_tls => "reds",
         .http => "http",
         .https => "https",
@@ -180,7 +181,8 @@ pub fn connect(allocator: Allocator, uri: []const u8, override: ?redwire.Connect
 
 /// Internal transport factory used by the routing pool; bypasses recursive discovery.
 pub fn connectDirect(allocator: Allocator, uri: []const u8, override: ?redwire.ConnectOptions) !*Conn {
-    var parsed = try url.parse(allocator, uri);
+    const tls = if (override) |options| options.tls else false;
+    var parsed = try url.parseWithTls(allocator, uri, tls);
     defer parsed.deinit(allocator);
 
     const conn = try allocator.create(Conn);
@@ -191,10 +193,9 @@ pub fn connectDirect(allocator: Allocator, uri: []const u8, override: ?redwire.C
                 .host = parsed.host orelse return Error.MissingHost,
                 .port = parsed.port orelse url.defaultPortFor(parsed.kind),
             };
-            opts.tls = opts.tls or parsed.kind == .redwire_tls;
+            opts.tls = parsed.kind == .redwire_tls;
             // Pull host/port from the URI when the caller didn't override.
             if (override == null) {
-                opts.tls = parsed.kind == .redwire_tls;
                 if (parsed.token orelse parsed.api_key) |t| {
                     opts.auth = .{ .bearer = t };
                 } else if (parsed.username) |username| {

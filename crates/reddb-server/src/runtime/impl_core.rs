@@ -2840,9 +2840,8 @@ impl RedDBRuntime {
                 if let Some(refusal) = super::text_comparison::refuse_policy(&self.db(), q, true) {
                     return Err(refusal);
                 }
+                let _answers = self.forget_answers_after();
                 self.store_rls_policy(q)?;
-                self.invalidate_plan_cache();
-                self.invalidate_result_cache();
                 // Issue #120 — surface policy names in the
                 // schema-vocabulary so AskPipeline (#121) can resolve
                 // a policy reference back to its table.
@@ -2862,6 +2861,7 @@ impl RedDBRuntime {
                 if q.name.eq_ignore_ascii_case("__tenant_iso") {
                     return Err(RedDBError::Query("reserved tenant policy name".into()));
                 }
+                let _answers = self.forget_answers_after();
                 let removed = self.remove_rls_policy(&q.table, &q.name)?;
                 if !removed && !q.if_exists {
                     return Err(RedDBError::NotFound(format!(
@@ -2869,8 +2869,6 @@ impl RedDBRuntime {
                         q.name, q.table
                     )));
                 }
-                self.invalidate_plan_cache();
-                self.invalidate_result_cache();
                 // Issue #120 — keep the schema-vocabulary policy
                 // entry in sync.
                 self.schema_vocabulary_apply(

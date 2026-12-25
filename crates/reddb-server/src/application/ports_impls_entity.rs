@@ -504,7 +504,7 @@ fn replace_document_row_body(
     Ok(())
 }
 
-fn document_merge_patch_payload(payload: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
+pub(crate) fn document_merge_patch_payload(payload: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
     use std::borrow::Cow;
     if let JsonValue::Object(object) = payload {
         if object.len() == 1 {
@@ -2349,6 +2349,11 @@ fn batch_columns(input: &CreateRowsBatchInput) -> impl Iterator<Item = &str> {
         .flat_map(|row| row.fields.iter().map(|(name, _)| name.as_str()))
 }
 
+fn batch_fields(input: &CreateRowsBatchInput) -> impl Iterator<Item = (&str, &Value)> + Clone {
+    let fields = input.rows.iter().flat_map(|row| &row.fields);
+    fields.map(|(name, value)| (name.as_str(), value))
+}
+
 fn create_rows_batch_prevalidated_columnar_with_outputs(
     runtime: &RedDBRuntime,
     collection: String,
@@ -2529,6 +2534,11 @@ impl RuntimeEntityPort for RedDBRuntime {
         self.check_insert_columns(
             &input.collection,
             input.fields.iter().map(|(name, _)| name.as_str()),
+        )?;
+        let fields = input.fields.iter();
+        self.check_new_values(
+            &input.collection,
+            fields.map(|(name, value)| (name.as_str(), value)),
         )?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
@@ -2719,6 +2729,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(&input.collection, batch_columns(&input))?;
+        self.check_new_values(&input.collection, batch_fields(&input))?;
         self.check_batch_size(input.rows.len())?;
         self.check_db_size()?;
 
@@ -3038,6 +3049,16 @@ impl RuntimeEntityPort for RedDBRuntime {
 }
 
 impl RedDBRuntime {
+    /// Refuse new rows with values that the caller may not write.
+    fn check_new_values<'a>(
+        &self,
+        collection: &str,
+        fields: impl Iterator<Item = (&'a str, &'a Value)> + Clone,
+    ) -> RedDBResult<()> {
+        crate::reserved_fields::ensure_no_moderation_mark_set(fields.clone(), collection)?;
+        self.check_fields_inserted(collection, fields)
+    }
+
     pub(crate) fn create_document_inner(
         &self,
         input: CreateDocumentInput,
@@ -3046,6 +3067,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
+        self.check_document_inserted(&input.collection, &input.body)?;
         // They can read rows, so before any lock of the write.
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
@@ -3606,6 +3628,13 @@ impl RedDBRuntime {
             return Ok(Vec::new());
         }
         self.check_insert_columns(&collection, column_names.iter().map(String::as_str))?;
+        let columns = || column_names.iter().map(String::as_str);
+        let values = rows.iter().flat_map(|row| columns().zip(row));
+        // Not for every value of a long COPY.
+        if columns().any(crate::reserved_fields::is_moderation_mark) {
+            crate::reserved_fields::ensure_no_moderation_mark_set(values.clone(), &collection)?;
+        }
+        self.check_fields_inserted(&collection, values)?;
         let given_columns = std::sync::Arc::clone(&column_names);
         let (mut column_names, mut rows) = (column_names, rows);
         let columnar = !self.insert_needs_named_rows(&collection)?;
@@ -4681,6 +4710,7 @@ impl RedDBRuntime {
             return Ok((0, Vec::new(), None));
         }
         self.check_insert_columns(&input.collection, batch_columns(&input))?;
+        self.check_new_values(&input.collection, batch_fields(&input))?;
         self.check_batch_size(input.rows.len())?;
         self.check_db_size()?;
 

@@ -86,7 +86,7 @@ const NODE_STREAMING = { createSelectStream, createInputStream }
  * @param {string} [options.auth.password] Password for password login.
  * @param {string} [options.auth.loginUrl] Override URL for the password
  *   exchange (defaults to deriving `/auth/login` from `uri`).
- * @param {object} [options.tls] TLS / mTLS options for redwire(s)://.
+ * @param {object|true} [options.tls] Use TLS, with these TLS / mTLS options.
  * @returns {Promise<RedDB>}
  */
 export async function connect(uri, options = {}) {
@@ -98,7 +98,7 @@ async function connectDirect(uri, options = {}, discovery = false) {
   // binary uses, before the URL parser would map them to kind=embedded.
   rejectEmbeddedUri(uri)
 
-  const parsed = parseUri(uri)
+  const parsed = parseUri(uri, Boolean(options.tls))
 
   // Belt-and-braces: if the parser still produced an embedded kind
   // (e.g. via a URI shape we forgot to enumerate above), reject it.
@@ -185,9 +185,8 @@ async function connectDirect(uri, options = {}, discovery = false) {
 /**
  * Resolve TLS options for a redwire(s) connection. Source order:
  *   1. caller-supplied `options.tls` object.
- *   2. `parsed.kind === 'reds' | 'grpcs'`.
- *   3. `?tls=true` URL param.
- *   4. `?ca=`, `?cert=`, `?key=`, `?servername=`, `?rejectUnauthorized=false`
+ *   2. `parsed.kind === 'reds' | 'grpcs'`; `tls: true` and `?tls=true` lead here too.
+ *   3. `?ca=`, `?cert=`, `?key=`, `?servername=`, `?rejectUnauthorized=false`
  *      URL params (path or PEM string).
  */
 function buildTlsOpts(parsed, callerTls) {
@@ -195,12 +194,7 @@ function buildTlsOpts(parsed, callerTls) {
     return callerTls
   }
   const params = parsed.params
-  const wantsTls =
-    parsed.kind === 'reds'
-    || parsed.kind === 'grpcs'
-    || params?.get?.('tls') === 'true'
-    || params?.get?.('tls') === '1'
-  if (!wantsTls) return null
+  if (parsed.kind !== 'reds' && parsed.kind !== 'grpcs') return null
   return {
     ca: params?.get?.('ca') ?? undefined,
     cert: params?.get?.('cert') ?? undefined,

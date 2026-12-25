@@ -374,6 +374,33 @@ fn a_statement_reads_the_field_it_names() {
     assert!(refused("free", "docs", &["*", "email"]).is_none());
 }
 
+/// `home.city` also reads the JSON in a text, so the text shows the field.
+#[test]
+fn a_text_with_json_in_it_shows_its_fields() {
+    let (runtime, auth) = runtime(true);
+    let deny = statement("deny", &["column:*.city"]);
+    attach(&auth, "clerk", &[statement("allow", &["*"]), deny]);
+    for sql in [
+        r#"INSERT INTO notes DOCUMENT VALUES ({"n":2,"home":"{\"size\":1}","note":"{no json"})"#,
+        r#"INSERT INTO notes DOCUMENT VALUES ({"n":3,"home":" {\"city\":\"Lima\"}"})"#,
+    ] {
+        for column in ["home", "note", "*"] {
+            let read = read(&runtime, "clerk", &format!("SELECT {column} FROM notes"));
+            read.expect("no row has the field yet");
+        }
+        runtime.execute_query(sql).expect(sql);
+    }
+    for (column, open) in [
+        ("home", false),
+        ("*", false),
+        ("home.city", false),
+        ("note", true),
+    ] {
+        let read = read(&runtime, "clerk", &format!("SELECT {column} FROM notes"));
+        assert_eq!(read.is_ok(), open, "{column}: {read:?}");
+    }
+}
+
 /// A generated column shows what it was computed from.
 #[test]
 fn a_generated_column_is_denied_with_its_source() {

@@ -2136,9 +2136,16 @@ impl RedDBRuntime {
     /// execution, so a right that was taken away counts at once. Whatever they
     /// refuse goes to the full executor, which answers with the error.
     ///
+    /// `values` are the ones that `statement` has only parameters for.
+    ///
     /// Call it with the statement lock held and the plan's `ddl_epoch`
     /// compared, and before anything looks for the row.
-    fn caller_may_write(&self, table: &str, statement: Option<&QueryExpr>) -> bool {
+    fn caller_may_write<'a>(
+        &self,
+        table: &str,
+        statement: Option<&QueryExpr>,
+        values: impl Iterator<Item = &'a Value>,
+    ) -> bool {
         let Some((_, role)) = current_auth_identity() else {
             return true;
         };
@@ -2156,6 +2163,7 @@ impl RedDBRuntime {
                 QueryExpr::Insert(insert) => self.check_insert_column_policy(insert).is_ok(),
                 _ => true,
             }
+            && !self.values_need_check(statement, values)
     }
 
     #[inline]
@@ -4812,7 +4820,7 @@ impl RedDBRuntime {
             || plan.manager.has_any_metadata_expiry_versions()
             || plan.manager.column_schema_epoch() != plan.schema_epoch
             || !self.inner.pending_claim_locks.read().is_empty()
-            || !self.caller_may_write(&plan.table, Some(&plan.statement))
+            || !self.caller_may_write(&plan.table, Some(&plan.statement), params.iter())
         {
             return None;
         }
@@ -5474,7 +5482,12 @@ impl RedDBRuntime {
             return None;
         }
         // A plan or a token can come from another caller.
-        if !self.caller_may_write(&plan.table, plan.statement.as_ref()) {
+        let literals = plan.cells.iter().filter_map(|cell| match cell {
+            FastInsertCell::Literal(value) => Some(value),
+            FastInsertCell::Param(_) => None,
+        });
+        let values = params.iter().chain(literals);
+        if !self.caller_may_write(&plan.table, plan.statement.as_ref(), values) {
             return None;
         }
         if params.len() != plan.expected_param_count {

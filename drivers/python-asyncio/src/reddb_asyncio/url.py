@@ -21,7 +21,7 @@ Accepted schemes:
 Accepted query knobs (parsed but mostly informative):
 
 * ``auth=bearer|scram|oauth|anonymous`` — preferred auth method.
-* ``sslmode=require|disable``
+* ``sslmode=require|verify-ca|verify-full|disable``
 * ``timeout_ms=...``
 * ``token=...`` — bearer/api-key.
 * ``ca``, ``cert``, ``key`` — TLS file paths.
@@ -29,6 +29,7 @@ Accepted query knobs (parsed but mostly informative):
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -132,7 +133,6 @@ def parse_uri(uri: str) -> ParsedUri:
 
     qs_raw = parse_qs(parsed.query, keep_blank_values=True)
     flat = _flatten_qs(qs_raw)
-    proto_override = flat.get("proto", "").lower() or None
 
     # Embedded short-circuits when the host is missing.
     if not parsed.hostname and scheme == "red":
@@ -141,19 +141,29 @@ def parse_uri(uri: str) -> ParsedUri:
         return ParsedUri(kind="embedded", original_uri=uri)
 
     # Resolve final transport kind.
+    proto = _kind_from_proto(flat.get("proto", "").lower())
     if scheme in ("http", "https"):
         kind = scheme
     elif scheme == "reds":
         kind = "redwire-tls"
-    elif proto_override:
-        kind = _kind_from_proto(proto_override)
     else:
-        # `red://...` defaults to RedWire plain TCP. ``sslmode=require``
-        # bumps it to TLS, matching libpq behaviour callers expect.
-        if flat.get("sslmode", "").lower() == "require":
-            kind = "redwire-tls"
-        else:
-            kind = "redwire"
+        kind = proto
+
+    # `red://...` defaults to RedWire plain TCP. An address that asks for TLS
+    # gets it or is an error. TLS always checks the certificate and the host name.
+    sslmode = flat.get("sslmode", "").lower()
+    if sslmode not in ("", "disable", "require", "verify-ca", "verify-full"):
+        raise InvalidUri(f"unknown sslmode={sslmode!r}")
+    tls = flat.get("tls", "false").lower()
+    if tls not in ("true", "1", "false", "0"):
+        raise InvalidUri(f"tls={tls!r} must be true or false")
+    if (
+        proto in ("redwire-tls", "https")
+        or sslmode not in ("", "disable")
+        or tls in ("true", "1")
+    ):
+        kind = {"redwire": "redwire-tls", "http": "https"}.get(kind, kind)
+    refuse_tls_files_without_tls(kind, flat)
 
     port = parsed.port if parsed.port is not None else default_port_for(_scheme_for_default(kind))
     username = unquote(parsed.username) if parsed.username else None
@@ -194,8 +204,16 @@ def parse_uri(uri: str) -> ParsedUri:
     )
 
 
+def refuse_tls_files_without_tls(kind: str, given: Mapping[str, Any]) -> None:
+    """``ca``, ``cert`` and ``key`` need TLS, in the address and as options."""
+    if kind in ("redwire", "http"):
+        for name in ("ca", "cert", "key"):
+            if given.get(name) is not None:
+                raise InvalidUri(f"{name} needs TLS: use reds:// or https://, or tls=true")
+
+
 def _kind_from_proto(proto: str) -> str:
-    if proto in ("red", "redwire", "grpc"):
+    if proto in ("", "red", "redwire", "grpc"):
         return "redwire"
     if proto in ("reds", "redwires", "grpcs"):
         return "redwire-tls"

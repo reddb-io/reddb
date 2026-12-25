@@ -65,7 +65,12 @@ class ParsedUri {
 ///
 /// Throws [InvalidUri] for empty / malformed inputs and
 /// [UnsupportedScheme] for schemes the driver doesn't speak.
-ParsedUri parseUri(String uri) {
+///
+/// An address that asks for TLS gets it or is an error: `proto=` with a TLS
+/// transport, `tls=true|1`, `sslmode=` except `disable`. TLS always checks the
+/// certificate and the host name. `ca`, `cert` and `key` need TLS. With [tls]
+/// the connection uses TLS, whatever the address says.
+ParsedUri parseUri(String uri, {bool tls = false}) {
   if (uri.isEmpty) {
     throw InvalidUri('connection URI must be a non-empty string');
   }
@@ -140,19 +145,38 @@ ParsedUri parseUri(String uri) {
     return ParsedUri(kind: 'embedded', originalUri: uri);
   }
 
+  final proto = _kindFromProto((flat['proto'] ?? '').toLowerCase());
   String kind;
   if (scheme == 'http' || scheme == 'https') {
     kind = scheme;
   } else if (scheme == 'reds') {
     kind = 'redwire-tls';
   } else {
-    final proto = (flat['proto'] ?? '').toLowerCase();
-    if (proto.isNotEmpty) {
-      kind = _kindFromProto(proto);
-    } else if ((flat['sslmode'] ?? '').toLowerCase() == 'require') {
-      kind = 'redwire-tls';
-    } else {
-      kind = 'redwire';
+    kind = proto;
+  }
+  final sslmode = (flat['sslmode'] ?? '').toLowerCase();
+  const modes = {'', 'disable', 'require', 'verify-ca', 'verify-full'};
+  if (!modes.contains(sslmode)) {
+    throw InvalidUri("unknown sslmode='$sslmode'");
+  }
+  final tlsValue = (flat['tls'] ?? 'false').toLowerCase();
+  if (!const {'true', '1', 'false', '0'}.contains(tlsValue)) {
+    throw InvalidUri("tls='$tlsValue' must be true or false");
+  }
+  if (tls ||
+      proto == 'redwire-tls' ||
+      proto == 'https' ||
+      (sslmode != '' && sslmode != 'disable') ||
+      tlsValue == 'true' ||
+      tlsValue == '1') {
+    kind = const {'redwire': 'redwire-tls', 'http': 'https'}[kind] ?? kind;
+  }
+  if (kind == 'redwire' || kind == 'http') {
+    for (final name in const ['ca', 'cert', 'key']) {
+      if (flat.containsKey(name)) {
+        throw InvalidUri(
+            '$name needs TLS: use reds:// or https://, or tls=true');
+      }
     }
   }
 
@@ -216,6 +240,7 @@ ParsedUri parseUri(String uri) {
 
 String _kindFromProto(String proto) {
   switch (proto) {
+    case '':
     case 'red':
     case 'redwire':
     case 'grpc':

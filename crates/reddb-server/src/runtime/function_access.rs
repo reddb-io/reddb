@@ -4,11 +4,12 @@
 
 use super::authz::privilege::not_created_by_own_tenant;
 use super::execution_context::{
-    anonymous_request_active, begin_universal_source_read, current_auth_identity, current_tenant,
+    anonymous_request_active, begin_universal_source_read, caller_account, current_auth_identity,
+    current_tenant,
 };
 use super::expr_eval::aggregate_from_args;
 use super::RedDBRuntime;
-use crate::auth::{Role, UserId};
+use crate::auth::Role;
 use crate::storage::RedDB;
 use crate::{RedDBError, RedDBResult};
 use reddb_rql::ast::{QueryExpr, TableQuery};
@@ -243,7 +244,7 @@ impl<'a> Caller<'a> {
         self.runtime
             .check_ddl_object_privilege(
                 &auth_store,
-                &UserId::from_parts(tenant.as_deref(), &username),
+                &caller_account(&username),
                 role,
                 tenant.as_deref(),
                 &username,

@@ -1146,7 +1146,7 @@ fn admin_policies_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option
 }
 
 fn admin_policies_simulate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_iam_simulate(req.body.to_vec()))
+    Some(server.handle_iam_simulate(req.headers, req.body.to_vec()))
 }
 
 fn admin_policies_lint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -1157,7 +1157,7 @@ fn admin_policies_migrate_mode(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
-    Some(server.handle_iam_policy_migrate_mode(req.body.to_vec()))
+    Some(server.handle_iam_policy_migrate_mode(req.headers, req.body.to_vec()))
 }
 
 fn admin_policies_actions(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -1175,13 +1175,13 @@ fn admin_users_effective_permissions(
 fn admin_users_groups_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let user = req.matched.params.get("user")?;
     let group = req.matched.params.get("group")?;
-    Some(server.warn_unsaved_accounts(server.handle_iam_add_user_group(user, group)))
+    Some(server.warn_unsaved_accounts(server.handle_iam_add_user_group(req.headers, user, group)))
 }
 
 fn admin_users_groups_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let user = req.matched.params.get("user")?;
     let group = req.matched.params.get("group")?;
-    Some(server.warn_unsaved_accounts(server.handle_iam_remove_user_group(user, group)))
+    Some(server.warn_unsaved_accounts(server.handle_iam_remove_user_group(req.headers, user, group)))
 }
 
 fn admin_users_policies_attach(

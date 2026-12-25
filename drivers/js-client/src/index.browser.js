@@ -116,7 +116,7 @@ async function connectDirect(uri, options = {}, discovery = false) {
   // the Rust binary use, before the URL parser would map them to kind=embedded.
   rejectEmbeddedUri(uri)
 
-  const parsed = parseUri(uri)
+  const parsed = parseUri(uri, Boolean(options.tls))
 
   // Belt-and-braces: if the parser still produced an embedded kind, reject it.
   if (parsed.kind === 'embedded') {

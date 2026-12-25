@@ -182,3 +182,34 @@ TEST(Url, MissingHostRejected) {
     // host and we throw InvalidUri.
     EXPECT_THROW(parse_uri("red://?proto=https"), RedDBError);
 }
+
+TEST(Url, SslmodeMeansTheTlsScheme) {
+    for (const char* mode : {"require", "verify-ca", "Verify-Full"}) {
+        EXPECT_EQ(parse_uri(std::string("red://host:1?sslmode=") + mode).kind, UrlKind::Reds);
+        EXPECT_EQ(parse_uri(std::string("http://host:1?sslmode=") + mode).kind, UrlKind::Https);
+    }
+    EXPECT_EQ(parse_uri("red://host:1?sslmode=disable").kind, UrlKind::Red);
+    EXPECT_EQ(parse_uri("reds://host:1?sslmode=disable").kind, UrlKind::Reds);
+    EXPECT_EQ(parse_uri("http://host:1?proto=https").kind, UrlKind::Https);
+    EXPECT_EQ(parse_uri("reds://host:1?ca=/x.pem").kind, UrlKind::Reds);
+    EXPECT_EQ(parse_uri("red://host:1?cert=/x.pem&tls=true").kind, UrlKind::Reds);
+    for (const char* uri : {
+             "red://host:1?sslmode=verify_full", "red://host:1?proto=redss",
+             "reds://host:1?proto=redss", "http://host:1?proto=redss",
+             "red://host:1?ca=/x.pem", "http://host:1?cert=/x.pem", "red://host:1?key=/x.pem"}) {
+        EXPECT_THROW(parse_uri(uri), RedDBError) << uri;
+    }
+}
+
+TEST(Url, TlsParameterMeansTheTlsScheme) {
+    for (const char* value : {"true", "TRUE", "1"}) {
+        EXPECT_EQ(parse_uri(std::string("red://host:1?tls=") + value).kind, UrlKind::Reds);
+        EXPECT_EQ(parse_uri(std::string("http://host:1?tls=") + value).kind, UrlKind::Https);
+    }
+    EXPECT_EQ(parse_uri("red://host:1?proto=redwires").kind, UrlKind::Reds);
+    EXPECT_EQ(parse_uri("red://host:1?tls=false").kind, UrlKind::Red);
+    EXPECT_EQ(parse_uri("reds://host:1?tls=false").kind, UrlKind::Reds);
+    for (const char* value : {"yes", "ture", ""}) {
+        EXPECT_THROW(parse_uri(std::string("red://host:1?tls=") + value), RedDBError);
+    }
+}

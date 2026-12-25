@@ -5734,6 +5734,201 @@ mod tests {
         assert!(auth.get_policy("protect-cloud-admin").is_some());
     }
 
+    /// `rich` and the group `bosses` have a policy for everything, the
+    /// administrator `limited` has one for a single table.
+    fn server_with_a_limited_admin() -> (RedDBServer, std::sync::Arc<crate::auth::AuthStore>, String)
+    {
+        let (server, auth) = auth_server(true);
+        auth.create_user("rich", "pw", crate::auth::Role::Write)
+            .unwrap();
+        let limited = issue_token(&auth, None, "limited", crate::auth::Role::Admin);
+        attach_policy_json(
+            &auth,
+            "rich",
+            r#"{"id":"p-boss","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+        );
+        attach_policy_json(
+            &auth,
+            "limited",
+            r#"{"id":"p-narrow","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:plain"]}]}"#,
+        );
+        auth.attach_policy(
+            crate::auth::store::PrincipalRef::Group("bosses".to_string()),
+            "p-boss",
+        )
+        .unwrap();
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        (server, auth, limited)
+    }
+
+    #[test]
+    fn a_limited_admin_gives_no_rights_it_does_not_have() {
+        // Exercise the route without the operator token set by other tests.
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let (server, auth, limited) = server_with_a_limited_admin();
+        let ask = |method: &str, path: &str, body: &str| {
+            let request = request_with_bearer(method, path, body.as_bytes().to_vec(), &limited);
+            let answer = server.route(request);
+            let text = String::from_utf8_lossy(&answer.body).to_string();
+            (answer.status, text)
+        };
+        let sql = |text: &str| ask("POST", "/query", &format!(r#"{{"query":"{text}"}}"#));
+
+        for (method, path, body) in [
+            (
+                "POST",
+                "/auth/api-keys",
+                r#"{"username":"rich","name":"k","role":"read"}"#,
+            ),
+            (
+                "POST",
+                "/auth/users",
+                r#"{"username":"second","password":"pw","role":"admin"}"#,
+            ),
+            ("PUT", "/admin/users/limited/groups/bosses", ""),
+            ("PUT", "/admin/users/limited/groups/empty", ""),
+            (
+                "POST",
+                "/admin/policies/migrate-mode",
+                r#"{"target":"policy_only"}"#,
+            ),
+        ] {
+            let answer = ask(method, path, body);
+            assert_eq!(answer.0, 403, "{path}: {answer:?}");
+        }
+        for text in [
+            "ALTER USER rich PASSWORD 'other'",
+            "ALTER USER rich ENABLE",
+            "ALTER USER limited ADD GROUP bosses",
+            "CREATE USER second WITH PASSWORD 'pw' ROLE admin",
+            "GRANT SELECT ON secret TO limited",
+        ] {
+            let answer = sql(text);
+            assert!(
+                answer.0 == 403 || answer.1.to_lowercase().contains("denied"),
+                "{text}: {answer:?}"
+            );
+        }
+        assert!(auth.get_user(None, "second").is_none());
+        let id = crate::auth::UserId::platform("limited");
+        assert!(auth.user_attributes(&id).groups.is_empty());
+
+        // The work that gives nobody more rights goes on.
+        for (path, body) in [
+            (
+                "/auth/api-keys",
+                r#"{"username":"limited","name":"own","role":"admin"}"#,
+            ),
+            (
+                "/auth/users",
+                r#"{"username":"clerk","password":"pw","role":"write"}"#,
+            ),
+            (
+                "/auth/api-keys",
+                r#"{"username":"clerk","name":"k","role":"write"}"#,
+            ),
+        ] {
+            let answer = ask("POST", path, body);
+            assert_eq!(answer.0, 201, "{body}: {answer:?}");
+        }
+        for text in [
+            "ALTER USER clerk PASSWORD 'other'",
+            "ALTER USER rich DISABLE",
+            "GRANT SELECT ON plain TO clerk",
+        ] {
+            let answer = sql(text);
+            assert_eq!(answer.0, 200, "{text}: {answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_ban_on_accounts_holds_for_the_keys_of_others() {
+        let (server, auth, limited) = server_with_a_limited_admin();
+        attach_policy_json(
+            &auth,
+            "limited",
+            r#"{"id":"p-no-users","version":1,"statements":[{"effect":"deny","actions":["user:*"],"resources":["user:rich"]}]}"#,
+        );
+        let key = |user: &str| {
+            auth.create_api_key(user, "k", crate::auth::Role::Read)
+                .expect("key")
+                .key
+        };
+        let (of_rich, own) = (key("rich"), key("limited"));
+        let revoke = |key: &str| {
+            let path = format!("/auth/api-keys/{key}");
+            server
+                .route(request_with_bearer("DELETE", &path, Vec::new(), &limited))
+                .status
+        };
+        assert_eq!(revoke(&of_rich), 403);
+        assert_eq!(revoke(&own), 200);
+        assert_eq!(revoke(&own), 404);
+        assert!(auth.validate_token_full(&of_rich).is_some());
+    }
+
+    #[test]
+    fn the_admin_token_changes_policies_and_is_named_in_the_audit_log() {
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let (server, auth, limited) = server_with_a_limited_admin();
+        let new = r#"{"id":"p-new","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:plain"]}]}"#;
+        let put = |token: &str| {
+            let body = new.as_bytes().to_vec();
+            let request = request_with_bearer("PUT", "/admin/policies/p-new", body, token);
+            server.route(request).status
+        };
+
+        // Without a configured token, no text stands for it.
+        for value in [None, Some(""), Some("   ")] {
+            match value {
+                Some(value) => std::env::set_var("RED_ADMIN_TOKEN", value),
+                None => std::env::remove_var("RED_ADMIN_TOKEN"),
+            }
+            for token in ["", " ", "admin-secret", limited.as_str()] {
+                assert!(put(token) >= 400, "{value:?}, {token:?}");
+            }
+        }
+        std::env::set_var("RED_ADMIN_TOKEN", "admin-secret");
+        assert_eq!(put("wrong"), 401);
+        assert!(auth.get_policy("p-new").is_none());
+
+        assert_eq!(put("admin-secret"), 200);
+        for (method, path) in [
+            ("PUT", "/admin/users/rich/policies/p-new"),
+            ("PUT", "/admin/users/rich/groups/staff"),
+            ("DELETE", "/admin/users/rich/groups/staff"),
+            ("DELETE", "/admin/users/rich/policies/p-new"),
+            ("DELETE", "/admin/policies/p-new"),
+        ] {
+            let request = request_with_bearer(method, path, Vec::new(), "admin-secret");
+            let answer = server.route(request);
+            assert!(answer.status < 300, "{method} {path}: {}", answer.status);
+        }
+        let log = read_audit_log(&server);
+        for action in [
+            "iam/policy.put",
+            "iam/policy.attach",
+            "iam/group.add",
+            "iam/group.remove",
+            "iam/policy.detach",
+            "iam/policy.drop",
+        ] {
+            assert!(
+                log.lines()
+                    .any(|line| line.contains(action) && line.contains("system:admin_token")),
+                "{action}: {log}"
+            );
+        }
+    }
+
     #[test]
     fn auth_tenants_platform_admin_sees_every_tenant() {
         let (server, auth) = auth_server(true);

@@ -127,8 +127,11 @@ impl RedDBServer {
         let _identity = RequestIdentityGuard::install(Some((principal.clone(), Role::Write)));
         let resource =
             crate::auth::policies::ResourceRef::new("table", name).with_tenant(tenant.to_string());
-        let ctx =
-            crate::runtime::authz::policy_columns::runtime_iam_context(Role::Write, Some(&tenant));
+        let ctx = crate::runtime::authz::policy_columns::runtime_iam_context(
+            Role::Write,
+            &principal,
+            Some(&tenant),
+        );
         if !store.check_policy_authz(&principal, "insert", &resource, &ctx) {
             return Err(forbidden());
         }

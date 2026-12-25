@@ -1,7 +1,10 @@
 package reddb
 
 import (
+	"context"
+	"crypto/x509"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -198,5 +201,58 @@ func TestDeriveLoginURL(t *testing.T) {
 	}
 	if got != "https://other/auth/login" {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestParseURI_TLSParameter(t *testing.T) {
+	for uri, want := range map[string]Kind{
+		"red://host:1?tls=true":       KindRedWires,
+		"red://host:1?tls=TRUE":       KindRedWires,
+		"red://host:1?tls=1":          KindRedWires,
+		"http://host:1?tls=true":      KindHTTPS,
+		"red://host:1?tls=false":      KindRedWire,
+		"reds://host:1?tls=false":     KindRedWires,
+		"red://host:1?proto=redwires": KindRedWires,
+
+		"red://host:1?sslmode=require":      KindRedWires,
+		"red://host:1?sslmode=Verify-Full":  KindRedWires,
+		"http://host:1?sslmode=verify-ca":   KindHTTPS,
+		"red://host:1?sslmode=disable":      KindRedWire,
+		"reds://host:1?sslmode=disable":     KindRedWires,
+		"http://host:1?proto=https":         KindHTTPS,
+		"reds://host:1?ca=/x.pem":           KindRedWires,
+		"red://host:1?cert=/x.pem&tls=true": KindRedWires,
+	} {
+		parsed, err := ParseURI(uri)
+		if err != nil {
+			t.Errorf("%s: %v", uri, err)
+		} else if parsed.Kind != want {
+			t.Errorf("%s: got %v, want %v", uri, parsed.Kind, want)
+		}
+	}
+	for _, value := range []string{"yes", "ture", ""} {
+		if _, err := ParseURI("red://host:1?tls=" + value); err == nil {
+			t.Errorf("tls=%q must be an error", value)
+		}
+	}
+	for _, uri := range []string{
+		"red://host:1?sslmode=verify_full",
+		"reds://host:1?proto=redss",
+		"http://host:1?proto=redss",
+		"red://host:1?ca=/x.pem",
+		"http://host:1?cert=/x.pem",
+		"grpc://host:1?key=/x.pem",
+	} {
+		if _, err := ParseURI(uri); err == nil {
+			t.Errorf("%s must be an error", uri)
+		}
+	}
+}
+
+func TestConnect_TLSConfigNeedsTLS(t *testing.T) {
+	_, err := Connect(context.Background(), "red://127.0.0.1:1",
+		WithTLSConfig(x509.NewCertPool(), nil, "", false))
+	if err == nil || !strings.Contains(err.Error(), "needs TLS") {
+		t.Fatalf("got %v, want an error about TLS", err)
 	}
 }

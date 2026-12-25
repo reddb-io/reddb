@@ -47,7 +47,7 @@ class ConnectOptions {
   }
 }
 
-/// TLS configuration for the RedWire transport.
+/// TLS configuration. `context` and `allowInsecure` also apply to HTTPS.
 class TlsOptions {
   const TlsOptions({
     this.context,

@@ -2,11 +2,14 @@
 //! row by its id (HTTP, gRPC, MCP). `check_change_by_id` has the rules about the
 //! whole collection.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::application::entity::PatchEntityInput;
+use crate::application::ports::document_merge_patch_payload;
 use crate::catalog::CollectionModel;
 use crate::json::Value as JsonValue;
+use crate::runtime::authz::denied_columns::{add_fields, add_fields_and_texts};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
 
 impl RedDBRuntime {
@@ -17,7 +20,13 @@ impl RedDBRuntime {
         let contract = self.db().collection_contract_arc(&input.collection);
         let model = contract.as_ref().map(|contract| contract.declared_model);
         let columns = patched_columns(input, model == Some(CollectionModel::Document));
+        crate::reserved_fields::ensure_not_moderation_mark(
+            columns.iter().map(String::as_str),
+            &input.collection,
+        )?;
         self.check_update_columns(&input.collection, &columns)?;
+        let replaced = replaced_fields(input, model == Some(CollectionModel::Document));
+        self.check_fields_replaced(&input.collection, &replaced)?;
         if model == Some(CollectionModel::KV)
             && columns.iter().any(|name| name.eq_ignore_ascii_case("key"))
         {
@@ -111,17 +120,69 @@ fn add_path(names: &mut BTreeSet<String>, path: &[String], value: Option<&JsonVa
     }
 }
 
-fn add_fields(names: &mut BTreeSet<String>, above: &str, value: &JsonValue) {
-    let JsonValue::Object(fields) = value else {
-        return;
+/// The fields that a patch gives a new value, with all that is inside. Unlike
+/// in [`patched_columns`], a field that only holds the changed one is left out:
+/// `home.zip` in a merge patch leaves `home.city` alone.
+fn replaced_fields(input: &PatchEntityInput, document: bool) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut replace = |path: String, value: Option<&JsonValue>| {
+        if let Some(value) = value {
+            add_fields_and_texts(&mut names, &path, value);
+        }
+        if !path.is_empty() {
+            names.insert(path);
+        }
     };
-    for (field, value) in fields {
-        let name = match above {
-            "" => field.clone(),
-            _ => format!("{above}.{field}"),
+    for operation in &input.operations {
+        let Some((root, path)) = operation.path.split_first() else {
+            continue;
         };
-        add_fields(names, &name, value);
-        names.insert(name);
+        let value = operation.value.as_ref();
+        match root.as_str() {
+            "metadata" => {}
+            "fields" | "named" | "properties" => replace(path.join("."), value),
+            "body" if document && !path.is_empty() => replace(path.join("."), value),
+            _ => replace(root.clone(), value),
+        }
+    }
+    let mut merged = Vec::new();
+    if let Some(JsonValue::Object(fields)) = input.payload.get("fields") {
+        for (name, value) in fields {
+            if document && name == "body" {
+                merged.push(Cow::Borrowed(value));
+            } else {
+                replace(name.clone(), Some(value));
+            }
+        }
+    }
+    if document && input.operations.is_empty() {
+        merged.push(document_merge_patch_payload(&input.payload));
+    }
+    for patch in merged {
+        add_merged(&mut names, "", &patch);
+    }
+    names
+}
+
+/// A merge patch goes into the objects that are there and replaces the rest.
+fn add_merged(names: &mut BTreeSet<String>, above: &str, patch: &JsonValue) {
+    match patch {
+        JsonValue::Object(fields) if above.is_empty() || !fields.is_empty() => {
+            for (field, value) in fields {
+                let name = match above {
+                    "" => field.clone(),
+                    _ => format!("{above}.{field}"),
+                };
+                add_merged(names, &name, value);
+            }
+        }
+        _ if above.is_empty() => {
+            names.insert("body".to_string());
+        }
+        _ => {
+            add_fields_and_texts(names, above, patch);
+            names.insert(above.to_string());
+        }
     }
 }
 

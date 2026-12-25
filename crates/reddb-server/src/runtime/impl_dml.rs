@@ -2866,8 +2866,11 @@ impl RedDBRuntime {
                 denied.resource.kind, denied.resource.name
             )));
         }
-
-        Ok(())
+        let rows = query.values.iter();
+        self.check_fields_inserted(
+            &query.table,
+            rows.flat_map(|row| query.columns.iter().map(String::as_str).zip(row)),
+        )
     }
 
     pub(crate) fn insert_timeseries_point(
@@ -3164,6 +3167,10 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &UpdateQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        crate::reserved_fields::ensure_not_moderation_mark(
+            query.assignment_exprs.iter().map(|(name, _)| name.as_str()),
+            &query.table,
+        )?;
         if let Some(source) = &query.source {
             return self.execute_joined_update(raw_query, query, source);
         }
@@ -3883,6 +3890,7 @@ impl RedDBRuntime {
         } else {
             None
         };
+        let denied = self.denied_in_results(query);
         let mut prepared = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for chunk in ids_to_update.chunks(UPDATE_APPLY_CHUNK_SIZE) {
@@ -3898,6 +3906,9 @@ impl RedDBRuntime {
                 };
                 let assignments =
                     self.materialize_update_assignments_for_entity(query, &entity, &compiled_plan)?;
+                if let Some(denied) = &denied {
+                    denied.check_results(&assignments.dynamic_field_assignments)?;
+                }
                 let applied = self.apply_materialized_update_for_entity(
                     query,
                     entity,
@@ -4106,6 +4117,7 @@ impl RedDBRuntime {
             .flatten();
 
         let stored = StoredRows::of(&self.db(), &query.table);
+        let denied = self.denied_in_results(query);
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for (_, logical_id, _, selected) in &lock_entries {
@@ -4137,6 +4149,9 @@ impl RedDBRuntime {
 
             let assignments =
                 self.materialize_update_assignments_for_entity(query, &entity, compiled_plan)?;
+            if let Some(denied) = &denied {
+                denied.check_results(&assignments.dynamic_field_assignments)?;
+            }
             let applied = self.apply_materialized_update_for_entity(
                 query,
                 entity,
@@ -4374,6 +4389,10 @@ impl RedDBRuntime {
             if metadata_key.is_none() {
                 row_modified_columns.push(column.clone());
             }
+        }
+
+        if let Some(denied) = self.denied_in_results(query) {
+            denied.check_results(&static_field_assignments)?;
         }
 
         let row_modified_columns = dedupe_update_columns(row_modified_columns);

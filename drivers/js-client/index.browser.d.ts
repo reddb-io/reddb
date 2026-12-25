@@ -637,7 +637,7 @@ export interface ParsedUri {
   originalUri: string
 }
 
-export function parseUri(uri: string): ParsedUri
+export function parseUri(uri: string, tls?: boolean): ParsedUri
 export function deriveLoginUrl(parsed: ParsedUri): string
 
 export const HASH_SLOT_COUNT: 16384

@@ -13,9 +13,8 @@
 //!   a scheduled refresh.
 use super::continuous_materialized_view::MaterializedViewOwner;
 use super::execution_context::{
-    anonymous_request_active, capture_current_snapshot, current_auth_identity,
-    current_auth_principal, current_tenant, with_snapshot_bundle, ScopeOverrideGuard,
-    SnapshotBundle, UncachedResults,
+    anonymous_request_active, caller_account, capture_current_snapshot, current_auth_identity,
+    with_snapshot_bundle, ScopeOverrideGuard, SnapshotBundle, UncachedResults,
 };
 use super::within_clause::{FieldOverride, ScopeOverride};
 use super::*;
@@ -815,9 +814,7 @@ impl RedDBRuntime {
                 MaterializedViewOwner::System
             }));
         };
-        let owner = current_auth_principal().unwrap_or_else(|| {
-            crate::auth::UserId::from_parts(current_tenant().as_deref(), &username)
-        });
+        let owner = caller_account(&username);
         // Its refreshes look the user up again: an identity this server does
         // not store could never be refreshed.
         if !auth_store

@@ -4070,18 +4070,14 @@ fn validate_subscription_auth(
         None => return Ok(()),
     };
     let tenant = crate::runtime::impl_core::current_tenant();
-    let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+    let principal = crate::runtime::execution_context::caller_account(&username);
 
     if auth_store.iam_authorization_enabled() {
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::auth::now_ms(),
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal.tenant.is_none(),
-        };
+        let ctx = crate::runtime::authz::policy_columns::runtime_iam_context(
+            role,
+            &principal,
+            tenant.as_deref(),
+        );
         let mut source_resource = crate::auth::policies::ResourceRef::new("table", source);
         if let Some(t) = tenant.as_deref() {
             source_resource = source_resource.with_tenant(t.to_string());
@@ -4119,11 +4115,7 @@ fn validate_subscription_auth(
         return Ok(());
     }
 
-    let ctx = crate::auth::privileges::AuthzContext {
-        principal: &username,
-        effective_role: role,
-        tenant: tenant.as_deref(),
-    };
+    let ctx = crate::auth::privileges::AuthzContext::of(&principal, role);
     auth_store
         .check_grant(
             &ctx,
@@ -4155,7 +4147,7 @@ fn audit_subscription_redact_gap(
         None => return,
     };
     let tenant = crate::runtime::impl_core::current_tenant();
-    let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+    let principal = crate::runtime::execution_context::caller_account(&username);
     let missing = subscription_redact_gap_columns(&auth_store, &principal, source, subscription);
     if missing.is_empty() {
         return;

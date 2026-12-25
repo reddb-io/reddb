@@ -444,17 +444,75 @@ export class RedDBConnection {
   }
 }
 
+/**
+ * True if a parameter asks for TLS: `proto=` with a TLS transport, `tls=true|1`, or
+ * `sslmode=` except `disable`. TLS always checks the certificate and the host name.
+ * An unknown value is an error.
+ */
+function tlsParams(params: URLSearchParams): boolean {
+  const asks = (name: string, yes: string[], no: string[]) => {
+    const value = params.get(name)?.toLowerCase()
+    if (value === undefined || no.includes(value)) return false
+    if (yes.includes(value)) return true
+    throw new RedDBError('INVALID_URI', `unknown ${name}='${value}'. Supported: ${[...yes, ...no].filter(Boolean).join(' | ')}`)
+  }
+  const proto = asks('proto', ['reds', 'redwires', 'grpcs', 'https'], ['', 'red', 'redwire', 'grpc', 'http'])
+  const tls = asks('tls', ['true', '1'], ['false', '0'])
+  const sslmode = asks('sslmode', ['require', 'verify-ca', 'verify-full'], ['', 'disable'])
+  return proto || tls || sslmode
+}
+
+/**
+ * Keeps what the socket does not take yet. Bun drops writes made before the TLS
+ * handshake has ended, and takes only a part when its buffer is full.
+ */
+class SendQueue {
+  private socket: any
+  private waiting: Buffer[] = []
+  private ready: boolean
+
+  constructor(ready: boolean) { this.ready = ready }
+
+  attach(socket: any) { this.socket = socket; this.flush() }
+
+  open() { this.ready = true; this.flush() }
+
+  write(data: Buffer) { this.waiting.push(data); this.flush() }
+
+  flush() {
+    if (!this.ready || !this.socket) return
+    while (this.waiting.length > 0) {
+      const data = this.waiting[0]
+      const written = this.socket.write(data)
+      if (written < 0) throw new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed')
+      if (written < data.length) { this.waiting[0] = data.subarray(written); return }
+      this.waiting.shift()
+    }
+  }
+
+  end() { this.waiting = []; this.socket?.end() }
+}
+
 function parseBunTarget(addr: string, defaultProtocol: 'red' | 'reds') {
   const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(addr) ? addr : `${defaultProtocol}://${addr}`
   const uri = new URL(normalized)
   const port = uri.port || '5050'
   const hostPort = `${uri.hostname}:${port}`
   const token = uri.searchParams.get('token') ?? uri.searchParams.get('apiKey') ?? undefined
-  return { hostPort, params: uri.searchParams, token }
+  const secure = tlsParams(uri.searchParams)
+    || ['reds:', 'grpcs:', 'https:', 'wss:', 'red+wss:'].includes(uri.protocol)
+  return { hostPort, params: uri.searchParams, token, secure }
 }
 
-export async function connect(addr: string, opts: ConnectOptions = {}): Promise<RedDBConnection> {
-  const { hostPort, params, token } = parseBunTarget(addr, 'red')
+/** Connect to `host:port` or a URI. A `reds://` URI uses TLS, like `connectTls`. */
+export async function connect(addr: string, opts: ConnectTlsOptions = {}): Promise<RedDBConnection> {
+  const { hostPort, params, token, secure } = parseBunTarget(addr, 'red')
+  if (secure) return connectTls(addr, opts)
+  const needsTls = ['ca', 'cert', 'key'].find((name) => params.has(name))
+    ?? (['ca', 'rejectUnauthorized'] as const).find((name) => opts[name] !== undefined)
+  if (needsTls) {
+    throw new RedDBError('INVALID_URI', `${needsTls} needs TLS: use reds://, tls=true or connectTls()`)
+  }
   const resolved = resolveRoutingOptions(params, opts, 'red')
   const effectiveToken = opts.token ?? token
   const initial = await connectDirect(hostPort, undefined, effectiveToken, undefined, resolved.mode === 'read-only')
@@ -500,6 +558,11 @@ async function connectDirect(
   }
   const closed = () => fail(new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed'))
 
+  const out = new SendQueue(!tls)
+  const send = (step: () => void) => {
+    try { step() } catch (error) { fail(error as Error) }
+  }
+
   const socket = await Bun.connect({
     hostname: host,
     port,
@@ -514,10 +577,23 @@ async function connectDirect(
       close: closed,
       end: closed,
       open() {},
+      drain() { send(() => out.flush()) },
+      ...(tls ? {
+        handshake(socket: { end(): void }, ok: boolean, refused: Error | null) {
+          if (tls.rejectUnauthorized && (!ok || refused)) {
+            const reason = refused?.message || 'handshake failed'
+            fail(new RedDBError('TLS_REFUSED', `redwire: TLS refused: ${reason}`))
+            socket.end()
+            return
+          }
+          send(() => out.open())
+        },
+      } : {}),
     },
   })
 
-  connRef = new RedDBConnection(socket)
+  out.attach(socket)
+  connRef = new RedDBConnection(out)
   if (earlyFailure) connRef._onError(earlyFailure)
   const abort = () => connRef?._onError(new RedDBError('CLOSED', 'connection canceled'))
   signal?.addEventListener('abort', abort, { once: true })

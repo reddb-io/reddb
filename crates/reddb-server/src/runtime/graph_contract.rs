@@ -40,7 +40,7 @@ impl RedDBRuntime {
             super::execution_context::current_auth_identity(),
         ) {
             let tenant = super::execution_context::current_tenant();
-            let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+            let principal = super::execution_context::caller_account(&username);
             self.check_ddl_collection_privilege(
                 &auth,
                 &principal,

@@ -13,7 +13,7 @@ use std::time::Duration;
 use reddb::auth::{AuthConfig, AuthStore, Role};
 use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
-    set_current_tenant,
+    set_current_auth_principal, set_current_tenant,
 };
 use reddb::{RedDBOptions, RedDBRuntime};
 
@@ -44,7 +44,7 @@ fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
 
 fn as_tenant_user<T>(tenant: &str, name: &str, role: Role, f: impl FnOnce() -> T) -> T {
     set_current_tenant(tenant.to_string());
-    set_current_auth_identity(name.to_string(), role);
+    set_current_auth_principal(reddb::auth::UserId::from_parts(Some(tenant), name), role);
     let out = f();
     clear_current_auth_identity();
     clear_current_tenant();
@@ -1318,11 +1318,9 @@ fn insert_column_policy_denies_tenant_auto_fill_target() {
         }"#,
     );
 
-    set_current_tenant("acme".to_string());
-    let denied = as_user("alice", Role::Write, || {
+    let denied = as_tenant_user("acme", "alice", Role::Write, || {
         rt.execute_query("INSERT INTO events (id) VALUES (1)")
     });
-    clear_current_tenant();
 
     let err = denied.expect_err("auto-filled tenant column should be policy checked");
     assert!(

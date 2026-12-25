@@ -729,6 +729,8 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
     if db.options().read_only {
         return Err(invalid_record());
     }
+    // A record that fails can have changed something already.
+    let _answers = runtime.as_ref().map(|r| r.forget_answers_after());
     match record.entity_kind.as_str() {
         kind if !KINDS.contains(&kind) => return Err(invalid_record()),
         RULES if name.is_empty() => apply_vault(db, runtime.as_ref(), record)?,
@@ -765,10 +767,6 @@ pub(crate) fn apply(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
             }
         },
         _ => return Err(invalid_record()),
-    }
-    if let Some(runtime) = runtime {
-        runtime.invalidate_plan_cache();
-        runtime.invalidate_result_cache_process_only();
     }
     Ok(())
 }

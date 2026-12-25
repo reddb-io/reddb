@@ -49,6 +49,41 @@ where
     Ok(())
 }
 
+/// Refuse a change that names the moderation mark: only the server sets it.
+pub(crate) fn ensure_not_moderation_mark<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    collection: &str,
+) -> crate::RedDBResult<()> {
+    match names.into_iter().find(|name| is_moderation_mark(name)) {
+        Some(name) => Err(reserved_field_error(name, &format!("'{collection}'"))),
+        None => Ok(()),
+    }
+}
+
+/// The same for new rows. A row that passed its review keeps an empty mark, so
+/// a copy of it can have one too.
+pub(crate) fn ensure_no_moderation_mark_set<'a>(
+    fields: impl IntoIterator<Item = (&'a str, &'a reddb_types::Value)>,
+    collection: &str,
+) -> crate::RedDBResult<()> {
+    let set = fields.into_iter().find(|(name, value)| {
+        is_moderation_mark(name)
+            && !match value {
+                reddb_types::Value::Null => true,
+                reddb_types::Value::Text(text) => text.is_empty(),
+                _ => false,
+            }
+    });
+    match set {
+        Some((name, _)) => Err(reserved_field_error(name, &format!("'{collection}'"))),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn is_moderation_mark(name: &str) -> bool {
+    name.eq_ignore_ascii_case(crate::runtime::ai::moderation::MODERATION_STATUS_FIELD)
+}
+
 pub(crate) fn validate_physical_metadata_contracts(
     metadata: &crate::physical::PhysicalMetadataFile,
 ) -> crate::RedDBResult<()> {

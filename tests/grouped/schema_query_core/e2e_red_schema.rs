@@ -10,7 +10,8 @@ use reddb::auth::registry::{ConfigRegistryDraft, EvidenceRequirement, Mutability
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
-    set_current_auth_identity, set_current_connection_id, set_current_tenant,
+    set_current_auth_identity, set_current_auth_principal, set_current_connection_id,
+    set_current_tenant,
 };
 use reddb::storage::StorageDeployPreset;
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -1093,7 +1094,7 @@ fn governance_and_evidence_views_are_queryable_and_minimize_secret_material() {
         CONTROL_EVENT_COLUMNS.map(str::to_string)
     );
 
-    set_current_auth_identity("alice".to_string(), Role::Read);
+    set_current_auth_principal(UserId::scoped("acme", "alice"), Role::Read);
     set_current_tenant("acme".to_string());
     let scoped_events = rt
         .execute_query("SELECT * FROM red.control_events WHERE actor_user_id = 'alice'")

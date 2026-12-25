@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::authz::policy_columns::runtime_iam_context;
 use crate::api::{RedDBError, RedDBResult};
 use crate::storage::RedDB;
 use reddb_types::Value;
@@ -370,6 +371,28 @@ pub(crate) fn current_auth_identity() -> Option<(String, crate::auth::Role)> {
 /// Read the immutable credential principal, independently of mutable scope.
 pub(crate) fn current_auth_principal() -> Option<crate::auth::UserId> {
     CURRENT_AUTH_PRINCIPAL.with(|cell| cell.borrow().clone())
+}
+
+/// The account whose rights count for the work on this thread: the one that
+/// logged in. `WITHIN TENANT`, `SET TENANT` and `SET LOCAL TENANT` say for
+/// which tenant a statement works, so they choose rows and objects. They never
+/// choose the account: `ana` who names `acme` has no right of `acme/ana`, who
+/// is another person.
+///
+/// Whatever installs a caller installs the login with it. `name` is only for
+/// an identity without one, which then counts as a user without a tenant.
+pub(crate) fn caller_account(name: &str) -> crate::auth::UserId {
+    current_auth_principal().unwrap_or_else(|| crate::auth::UserId::platform(name))
+}
+
+/// The caller, for checks that can run on another thread: the account, its
+/// role, and the tenant that the statement works for.
+pub(in crate::runtime) type StatementCaller =
+    (crate::auth::UserId, crate::auth::Role, Option<String>);
+
+fn statement_caller() -> Option<StatementCaller> {
+    let (name, role) = current_auth_identity()?;
+    Some((caller_account(&name), role, current_tenant()))
 }
 
 /// Public probe of the thread-local auth identity for callers outside
@@ -767,8 +790,8 @@ struct StatementValues {
 struct SecretResolver {
     runtime: super::RedDBRuntime,
     values: StatementValues,
-    /// The tenant and the user that `values` belong to.
-    caller: (Option<String>, Option<(String, crate::auth::Role)>),
+    /// Whose `values` they are.
+    caller: Option<StatementCaller>,
     read_secret: std::cell::Cell<bool>,
 }
 
@@ -780,7 +803,7 @@ pub(crate) struct SecretStoreGuard {
 
 impl SecretStoreGuard {
     pub(super) fn install(runtime: &super::RedDBRuntime) -> Self {
-        let caller = (current_tenant(), current_auth_identity());
+        let caller = statement_caller();
         let mut previous = CURRENT_SECRET_RESOLVER.with(|cell| cell.take());
         let whole = previous.as_mut().filter(|whole| whole.caller == caller);
         let lent = whole.is_some();
@@ -856,7 +879,7 @@ pub(crate) fn current_kv_value(path: &str) -> Option<String> {
 struct KvResolver {
     store: Option<Arc<crate::auth::store::AuthStore>>,
     values: Option<HashMap<String, String>>,
-    identity: Option<(String, crate::auth::Role, Option<String>)>,
+    identity: Option<StatementCaller>,
 }
 
 impl KvResolver {
@@ -864,25 +887,16 @@ impl KvResolver {
         let Some(store) = &self.store else {
             return true;
         };
-        let Some((username, role, tenant)) = &self.identity else {
+        let Some((principal, role, tenant)) = &self.identity else {
             return true;
         };
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), username);
         let mut resource =
             crate::auth::policies::ResourceRef::new("kv".to_string(), key.to_string());
         if let Some(tenant) = tenant {
             resource = resource.with_tenant(tenant.clone());
         }
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::auth::now_ms(),
-            principal_is_admin_role: *role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: tenant.is_none(),
-        };
-        store.check_policy_authz_with_role(&principal, "kv:read", &resource, &ctx, *role)
+        let ctx = runtime_iam_context(*role, principal, tenant.as_deref());
+        store.check_policy_authz_with_role(principal, "kv:read", &resource, &ctx, *role)
     }
 }
 
@@ -900,10 +914,7 @@ impl KvStoreGuard {
             cell.replace(Some(KvResolver {
                 store,
                 values: None,
-                identity: current_auth_identity().map(|(username, role)| {
-                    let tenant = current_tenant();
-                    (username, role, tenant)
-                }),
+                identity: statement_caller(),
             }))
         });
         Self {
@@ -1324,7 +1335,7 @@ fn insert_latest_config_value(
 struct ConfigResolver {
     db: Arc<RedDB>,
     store: Option<Arc<crate::auth::store::AuthStore>>,
-    identity: Option<(String, crate::auth::Role, Option<String>)>,
+    identity: Option<StatementCaller>,
     /// An anonymous request on a server with auth enabled (captured with
     /// the identity, on the request thread).
     anonymous: bool,
@@ -1342,7 +1353,7 @@ impl ConfigResolver {
             return false;
         }
         let platform_admin = match &self.identity {
-            Some((_, role, tenant)) => role.can_admin() && tenant.is_none(),
+            Some((account, role, _)) => role.can_admin() && account.tenant.is_none(),
             None => !self.anonymous,
         };
         if self.store.is_none() || platform_admin {
@@ -1402,7 +1413,7 @@ fn config_resource_target(key: &str) -> String {
 /// non-IAM `$config` reads keep working.
 fn config_key_read_allowed(
     store: Option<&Arc<crate::auth::store::AuthStore>>,
-    identity: Option<&(String, crate::auth::Role, Option<String>)>,
+    identity: Option<&StatementCaller>,
     anonymous: bool,
     key: &str,
 ) -> bool {
@@ -1426,26 +1437,17 @@ fn config_key_read_allowed(
     if !store.iam_authorization_enabled() {
         return true;
     }
-    let Some((username, role, tenant)) = identity else {
+    let Some((principal, role, tenant)) = identity else {
         // Under IAM an anonymous request holds no `config:read` grant.
         return !anonymous;
     };
-    let principal = crate::auth::UserId::from_parts(tenant.as_deref(), username);
     let mut resource =
         crate::auth::policies::ResourceRef::new("config".to_string(), config_resource_target(key));
     if let Some(tenant) = tenant {
         resource = resource.with_tenant(tenant.clone());
     }
-    let ctx = crate::auth::policies::EvalContext {
-        principal_tenant: tenant.clone(),
-        current_tenant: tenant.clone(),
-        peer_ip: None,
-        mfa_present: false,
-        now_ms: crate::auth::now_ms(),
-        principal_is_admin_role: *role == crate::auth::Role::Admin,
-        principal_is_platform_scoped: tenant.is_none(),
-    };
-    store.check_policy_authz_with_role(&principal, "config:read", &resource, &ctx, *role)
+    let ctx = runtime_iam_context(*role, principal, tenant.as_deref());
+    store.check_policy_authz_with_role(principal, "config:read", &resource, &ctx, *role)
 }
 
 /// A sensitive config key (see
@@ -1613,10 +1615,7 @@ impl ConfigSnapshotGuard {
         db: Arc<RedDB>,
         store: Option<Arc<crate::auth::store::AuthStore>>,
     ) -> Self {
-        let identity = current_auth_identity().map(|(username, role)| {
-            let tenant = current_tenant();
-            (username, role, tenant)
-        });
+        let identity = statement_caller();
         let previous = CURRENT_CONFIG_RESOLVER.with(|cell| {
             cell.replace(Some(ConfigResolver {
                 db,

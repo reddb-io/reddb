@@ -109,6 +109,9 @@ func parseRedURI(uri string) (*ParsedURI, error) {
 	if err != nil {
 		return nil, err
 	}
+	if kind, err = withTLSParam(kind, params); err != nil {
+		return nil, err
+	}
 
 	port := 0
 	if parsed.Port() != "" {
@@ -175,7 +178,15 @@ func parseRemoteURI(uri string, kind Kind, defaultPort int) (*ParsedURI, error) 
 	if err != nil {
 		return nil, WrapError(CodeUnparseableURI, "failed to parse uri", err)
 	}
+	params := parsed.Query()
+	plain := kind
+	if kind, err = withTLSParam(kind, params); err != nil {
+		return nil, err
+	}
 	port := defaultPort
+	if kind != plain {
+		port = defaultPortFor(kind)
+	}
 	if parsed.Port() != "" {
 		n, perr := strconv.Atoi(parsed.Port())
 		if perr != nil {
@@ -188,7 +199,6 @@ func parseRemoteURI(uri string, kind Kind, defaultPort int) (*ParsedURI, error) 
 		return nil, NewError(CodeUnparseableURI,
 			fmt.Sprintf("uri missing host: %q", uri))
 	}
-	params := parsed.Query()
 	path := ""
 	if parsed.Path != "" && parsed.Path != "/" {
 		path = parsed.Path
@@ -212,6 +222,58 @@ func parseRemoteURI(uri string, kind Kind, defaultPort int) (*ParsedURI, error) 
 		}
 	}
 	return out, nil
+}
+
+// withTLSParam makes sure that an address that asks for TLS gets it or is an
+// error. A TLS transport in `proto=`, `tls=true|1` and every `sslmode=` except
+// `disable` mean the same as the TLS scheme. TLS always checks the certificate
+// and the host name. `ca`, `cert` and `key` need TLS.
+func withTLSParam(kind Kind, params url.Values) (Kind, error) {
+	proto, err := resolveKind(strings.ToLower(params.Get("proto")))
+	if err != nil {
+		return "", err
+	}
+	secure := !isPlain(proto)
+	for _, value := range params["tls"] {
+		switch strings.ToLower(value) {
+		case "true", "1":
+			secure = true
+		case "false", "0":
+		default:
+			return "", NewError(CodeUnparseableURI,
+				fmt.Sprintf("tls=%q must be true or false", value))
+		}
+	}
+	for _, value := range params["sslmode"] {
+		switch strings.ToLower(value) {
+		case "require", "verify-ca", "verify-full":
+			secure = true
+		case "", "disable":
+		default:
+			return "", NewError(CodeUnparseableURI, fmt.Sprintf("unknown sslmode=%q", value))
+		}
+	}
+	if secure {
+		switch kind {
+		case KindRedWire:
+			return KindRedWires, nil
+		case KindHTTP:
+			return KindHTTPS, nil
+		case KindGRPC:
+			return KindGRPCS, nil
+		}
+	}
+	for _, name := range []string{"ca", "cert", "key"} {
+		if params.Has(name) && isPlain(kind) {
+			return "", NewError(CodeUnparseableURI,
+				name+" needs TLS: use a TLS scheme such as reds://, or tls=true")
+		}
+	}
+	return kind, nil
+}
+
+func isPlain(kind Kind) bool {
+	return kind == KindRedWire || kind == KindHTTP || kind == KindGRPC
 }
 
 func resolveKind(proto string) (Kind, error) {

@@ -9,9 +9,10 @@
 //!   `control_event_outcome_for_error`.
 //! - **Methods** — `emit_control_event`, `policy_mutation_control_ctx`,
 //!   `emit_query_audit`.
-use super::execution_context::{current_auth_identity, current_connection_id, current_tenant};
+use super::execution_context::{
+    caller_account, current_auth_identity, current_connection_id, current_tenant,
+};
 use super::*;
-use crate::auth::UserId;
 
 #[derive(Clone)]
 pub(crate) struct QueryControlEventSpec {
@@ -363,7 +364,7 @@ impl RedDBRuntime {
         let principal = current_auth_identity();
         let actor_user = principal
             .as_ref()
-            .map(|(principal, _)| UserId::from_parts(tenant.as_deref(), principal));
+            .map(|(principal, _)| caller_account(principal));
         let actor = actor_user
             .as_ref()
             .map(ActorRef::User)
@@ -436,6 +437,7 @@ impl RedDBRuntime {
             return;
         }
         let actor = current_auth_identity().map(|(principal, _)| principal);
+        let login = (actor.as_deref()).map(|actor| caller_account(actor).to_string());
         let tenant = current_tenant();
         let row_count = if result.statement_type == "select" {
             result.result.records.len() as u64
@@ -446,6 +448,7 @@ impl RedDBRuntime {
             .query_audit
             .emit(crate::runtime::query_audit::QueryAuditEvent {
                 actor,
+                login,
                 tenant,
                 statement_kind: plan.statement_kind,
                 touched_collections: plan.collections.clone(),

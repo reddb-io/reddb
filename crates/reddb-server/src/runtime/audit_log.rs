@@ -160,6 +160,20 @@ impl AuditEvent {
         }
     }
 
+    /// `principal` is often a name alone, and `tenant` the one that the
+    /// statement works for. Together they can look like another account, so
+    /// `detail.login` then says who logged in.
+    fn with_login(self) -> Self {
+        let Some(login) = crate::runtime::execution_context::current_auth_principal() else {
+            return self;
+        };
+        if self.principal.as_ref() != Some(&login.username) || self.tenant == login.tenant {
+            return self;
+        }
+        let login = AuditFieldEscaper::field("login", login.to_string());
+        AuditEventBuilder { inner: self }.field(login).build()
+    }
+
     /// Wrap a pre-structured-API call into the new schema. Used by the
     /// back-compat `record(action, principal, target, result, details)`
     /// path so existing emit sites keep compiling.
@@ -841,6 +855,7 @@ impl AuditLogger {
     /// capacity; falls back to a sync write when full or the writer
     /// thread has shut down.
     pub fn record_event(&self, event: AuditEvent) {
+        let event = event.with_login();
         let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let recovered_event: AuditEvent;
         if let Some(tx) = tx_guard.as_ref() {

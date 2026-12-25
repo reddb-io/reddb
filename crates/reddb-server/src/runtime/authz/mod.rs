@@ -15,6 +15,8 @@
 //! precedent: this `mod.rs` only lists submodules; the central dispatch
 //! in [`super::impl_core`] calls the (unchanged) `pub(crate)` items.
 
+#[cfg(test)]
+mod caller_account_tests;
 pub(crate) mod denied_columns;
 pub(crate) mod policy_columns;
 pub(crate) mod privilege;
