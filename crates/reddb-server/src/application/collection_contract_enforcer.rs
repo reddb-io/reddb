@@ -1025,7 +1025,8 @@ fn current_unix_ms_u64() -> u64 {
 ///
 /// Exclusive collection-wide callers (`lock()`) take `serial` -> `stripe_gate.write()` -> `updates.write()`.
 /// Single-PK striped inserts (`lock_pk_stripe(h)`) take `stripe_gate.read()` -> `stripes[h & 63].lock()` -> `updates.read()`,
-/// allowing concurrent single-row inserts on distinct primary keys to execute in parallel while
+/// and a batch (`lock_pk_stripes`) takes several stripes in ascending order,
+/// allowing concurrent inserts on distinct primary keys to execute in parallel while
 /// strictly serializing duplicate-PK races and fencing against batch/composite/DDL operations.
 pub(crate) struct RowConstraintLock {
     serial: std::sync::Arc<parking_lot::ReentrantMutex<()>>,
@@ -1048,6 +1049,14 @@ pub(crate) struct RowConstraintStripeGuard<'a> {
     // Dropped top-to-bottom (LIFO inverse of acquisition order).
     _updates: parking_lot::RwLockReadGuard<'a, ()>,
     _stripe: parking_lot::MutexGuard<'a, ()>,
+    _stripe_gate: parking_lot::RwLockReadGuard<'a, ()>,
+}
+
+/// The locks of several keys, see [`RowConstraintLock::lock_pk_stripes`].
+pub(crate) struct RowConstraintStripesGuard<'a> {
+    // Dropped top-to-bottom (LIFO inverse of acquisition order).
+    _updates: parking_lot::RwLockReadGuard<'a, ()>,
+    _stripes: Vec<parking_lot::MutexGuard<'a, ()>>,
     _stripe_gate: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
@@ -1096,6 +1105,27 @@ impl RowConstraintLock {
         Some(RowConstraintStripeGuard {
             _updates: updates,
             _stripe: stripe_guard,
+            _stripe_gate: stripe_gate,
+        })
+    }
+
+    /// [`Self::lock_pk_stripe`] for all keys of a batch: bit `i` of `stripes`
+    /// stands for stripe `i`. They are taken in ascending order, so two batches
+    /// never wait for each other.
+    pub(crate) fn lock_pk_stripes(&self, stripes: u64) -> Option<RowConstraintStripesGuard<'_>> {
+        const { assert!(reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES == 64) };
+        if self.serial.is_owned_by_current_thread() {
+            return None;
+        }
+        let stripe_gate = self.stripe_gate.read();
+        let stripe_guards = (0..64)
+            .filter(|stripe| stripes & (1 << stripe) != 0)
+            .map(|stripe| self.stripes[stripe].lock())
+            .collect();
+        let updates = self.updates.read();
+        Some(RowConstraintStripesGuard {
+            _updates: updates,
+            _stripes: stripe_guards,
             _stripe_gate: stripe_gate,
         })
     }
