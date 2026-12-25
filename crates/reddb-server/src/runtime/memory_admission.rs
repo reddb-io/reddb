@@ -258,7 +258,7 @@ impl ClusterCheckpointWindow {
 }
 
 /// Reservations stay charged until a sample taken after their operation finishes.
-/// The mutex serializes sampling and admission, never the mutation itself.
+/// Its mutex is held for these numbers only, never while the pools are counted.
 #[derive(Debug, Default)]
 pub(super) struct MemoryReservations {
     pub(super) reserved_bytes: u64,
@@ -438,36 +438,29 @@ const FIELD_BASE_BYTES: u64 = 64;
 const INDEX_ENTRY_BYTES: u64 = 96;
 
 impl crate::RedDBRuntime {
+    /// Takes no lock while there is plenty of room, and counts every pool
+    /// first when there is not.
     pub(super) fn try_reserve_query_buffer(&self, bytes: usize) -> Option<QueryBufferReservation> {
-        self.refresh_memory_accounting();
+        if !self.last_count_will_do(bytes as u64) {
+            self.refresh_memory_accounting();
+        }
         self.try_reserve_query_buffer_from_sample(bytes)
     }
 
-    /// Lock-free fast path for small materialized read results (`<= 64 KiB`)
-    /// when no storage/index/cache/DDL state has changed since the last exact
-    /// accounting sample and no mutation reservations are pending. Falls back
-    /// to a full [`Self::try_reserve_query_buffer`] refresh whenever anything
-    /// changed or headroom is tight.
+    /// The same for small materialized read results (`<= 64 KiB`): with little
+    /// room they take no lock either when no storage/index/cache/DDL state has
+    /// changed since the last count and no mutation reservations are pending.
     pub(super) fn try_reserve_query_buffer_for_result(
         &self,
         bytes: usize,
     ) -> Option<QueryBufferReservation> {
-        use std::sync::atomic::Ordering;
         const SMALL_RESULT_FAST_MAX_BYTES: usize = 64 * 1024;
         if bytes <= SMALL_RESULT_FAST_MAX_BYTES
-            && !self
-                .inner
-                .accounting_has_pending_reservations
-                .load(Ordering::Acquire)
+            && !self.memory_accounting().has_plenty_of_room(bytes as u64)
+            && self.nothing_changed_since_last_count()
         {
-            let cached = self
-                .inner
-                .last_accounting_fingerprint
-                .load(Ordering::Acquire);
-            if cached != 0 && cached == self.accounting_state_fingerprint() {
-                if let Some(reservation) = self.try_reserve_query_buffer_from_sample(bytes) {
-                    return Some(reservation);
-                }
+            if let Some(reservation) = self.try_reserve_query_buffer_from_sample(bytes) {
+                return Some(reservation);
             }
         }
         self.try_reserve_query_buffer(bytes)
@@ -1530,8 +1523,15 @@ impl crate::RedDBRuntime {
         &self,
         growth_bytes: u64,
     ) -> Option<MemoryReservation<'_>> {
+        // The rows of completed writes are booked twice at most until the next
+        // count, so a lot of them asks for one.
+        let uncounted = self.inner.memory_reservations.lock().completed_bytes;
+        if uncounted > self.memory_accounting().budget().resolved_bytes / 64
+            || !self.last_count_will_do(growth_bytes)
+        {
+            self.refresh_memory_accounting();
+        }
         let mut reservations = self.inner.memory_reservations.lock();
-        self.refresh_memory_accounting_with_reservations(&mut reservations);
         if !self
             .memory_accounting()
             .try_reserve_mutation_growth(growth_bytes)

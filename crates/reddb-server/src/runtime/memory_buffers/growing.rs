@@ -13,7 +13,9 @@ pub(crate) struct GrowingQueryBuffer<'a> {
 impl<'a> GrowingQueryBuffer<'a> {
     /// Call outside storage locks. Later growth uses only the admission ledger.
     pub(crate) fn new(runtime: &'a RedDBRuntime, limit: usize) -> Self {
-        runtime.refresh_memory_accounting();
+        if !runtime.last_count_will_do(0) {
+            runtime.refresh_memory_accounting();
+        }
         Self {
             runtime,
             buffer: None,

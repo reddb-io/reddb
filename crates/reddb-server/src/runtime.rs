@@ -1370,6 +1370,7 @@ struct RuntimeInner {
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
     pub(crate) memory_line: memory_line::MemoryLine,
+    memory_count: memory_accounting::LastCount,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -2415,6 +2416,8 @@ pub(crate) mod materialization_limit;
 pub mod memory_accounting;
 pub(crate) mod memory_admission;
 pub(crate) mod memory_buffers;
+#[cfg(test)]
+mod memory_count_tests;
 pub(crate) mod memory_line;
 pub(crate) mod metric_descriptor_catalog;
 pub(crate) mod mutation;
