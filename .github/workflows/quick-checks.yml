@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
       - name: Check changed whitespace
         run: git diff --check HEAD^ HEAD
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -70,6 +70,8 @@ jobs:
           python -m unittest discover -s scripts -p test_check_images.py
       - name: Verify native release promotion offline
         run: python -B -m unittest discover -s scripts -p test_release_artifacts.py -v
+      - name: Check that the docs name every type and function
+        run: node --test scripts/docs-coverage.test.mjs
       - name: Verify npm platform executable packaging
         run: node --test scripts/npm-platform-packages.test.mjs
       - name: Check PostgreSQL field fixtures against the RedWire JS encoder

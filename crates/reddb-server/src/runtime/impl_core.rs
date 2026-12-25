@@ -127,14 +127,18 @@ fn recursive_cte_values(
 pub(super) use reddb_rql::modes::detect::has_with_prefix;
 
 /// Preserve the CTE definitions when preparing a statement for binding.
-pub(super) fn parse_for_binding(sql: &str) -> RedDBResult<QueryExpr> {
+pub(super) fn parse_for_binding(
+    sql: &str,
+) -> RedDBResult<(QueryExpr, reddb_rql::parser::VectorBindings)> {
     if has_with_prefix(sql) {
-        let parsed =
-            reddb_rql::parser::parse(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
-        crate::storage::query::executors::inline_ctes(parsed)
-            .map_err(|error| RedDBError::Query(error.to_string()))
+        let (parsed, vectors) = reddb_rql::parser::parse_for_binding(sql)
+            .map_err(|error| RedDBError::Query(error.to_string()))?;
+        let query = crate::storage::query::executors::inline_ctes(parsed)
+            .map_err(|error| RedDBError::Query(error.to_string()))?;
+        Ok((query, vectors))
     } else {
-        parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))
+        reddb_rql::modes::parse_multi_for_binding(sql)
+            .map_err(|error| RedDBError::Query(error.to_string()))
     }
 }
 
@@ -685,22 +689,25 @@ impl RedDBRuntime {
         if let Some(result) = self.try_fast_param_update(query, params) {
             return result;
         }
-        let parsed = self.parameterized_query_ast(query)?;
-        let bound = crate::storage::query::user_params::bind(&parsed, params).map_err(|err| {
-            RedDBError::Validation {
-                message: err.to_string(),
-                validation: crate::json!({
-                    "code": "INVALID_PARAMS",
-                    "surface": "query.params",
-                }),
-            }
-        })?;
+        let (parsed, vectors) = self.parameterized_query_ast(query)?;
+        let bound =
+            crate::storage::query::user_params::bind_with_vectors(&parsed, &vectors, params)
+                .map_err(|err| RedDBError::Validation {
+                    message: err.to_string(),
+                    validation: crate::json!({
+                        "code": "INVALID_PARAMS",
+                        "surface": "query.params",
+                    }),
+                })?;
         self.execute_bound_query_expr_in_frame(query, bound)
     }
 
     /// Cache only the unbound parser output. Binding, views, authorization,
     /// configuration and snapshots are resolved anew for every execution.
-    fn parameterized_query_ast(&self, query: &str) -> RedDBResult<QueryExpr> {
+    fn parameterized_query_ast(
+        &self,
+        query: &str,
+    ) -> RedDBResult<(QueryExpr, reddb_rql::parser::VectorBindings)> {
         use crate::storage::query::planner::{CachedPlan, QueryPlan};
 
         // Match `StatementExecutionFrame::prepare_statement` (`B-46` / `B-46b`):
@@ -725,17 +732,16 @@ impl RedDBRuntime {
             .read()
             .peek(&key)
             .filter(|entry| entry.matches_exact_query(query))
-            .map(|entry| entry.plan.original.clone())
+            .map(|entry| (entry.plan.original.clone(), entry.vector_bindings.clone()))
         {
             return Ok(parsed);
         }
-        let parsed = parse_for_binding(query)?;
+        let (parsed, vectors) = parse_for_binding(query)?;
         let plan = QueryPlan::new(parsed.clone(), parsed.clone(), Default::default());
-        self.inner
-            .query_cache
-            .write()
-            .insert(key, CachedPlan::new(plan).with_exact_query(query));
-        Ok(parsed)
+        let mut entry = CachedPlan::new(plan).with_exact_query(query);
+        entry.vector_bindings = vectors.clone();
+        self.inner.query_cache.write().insert(key, entry);
+        Ok((parsed, vectors))
     }
 
     fn execute_bound_query_expr_in_frame(
@@ -1641,9 +1647,7 @@ impl RedDBRuntime {
                 // Login protection: bounds-checked here so an invalid value is
                 // refused instead of being ignored at the next reload.
                 let login_settings = crate::auth::login_config::setting(key).is_some();
-                if login_settings {
-                    crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
-                }
+                crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 let control_events_retention = key == super::control_events_retention::CONFIG_KEY;
                 if control_events_retention {
                     let raw = match value {

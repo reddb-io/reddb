@@ -13,7 +13,8 @@
 # What this does:
 #   For each known secret env var:
 #     - If `${VAR}_FILE` is set and points to a readable file, load the
-#       trimmed file contents into VAR and unset VAR_FILE.
+#       trimmed file contents into VAR and unset VAR_FILE. If it has no
+#       contents, leave both alone: `red` then refuses to start.
 #     - Otherwise, if a file at the conventional /run/secrets/<lowercased>
 #       path exists, fall back to that.
 #   Then exec `red` with the original CMD/ARG list.
@@ -44,7 +45,10 @@ _load_secret() {
     # Explicit *_FILE path takes precedence.
     if [ -n "$file_path" ]; then
         if [ -r "$file_path" ]; then
-            value=$(cat "$file_path" | tr -d '\r' | sed -e 's/[[:space:]]*$//')
+            value=$(cat "$file_path" 2>/dev/null | tr -d '\r' | sed -e 's/[[:space:]]*$//')
+            # An empty file or a folder is an error. `red` reports it and stops,
+            # as long as the setting is still there.
+            [ -n "$value" ] || return 0
             export "$var_name=$value"
             unset "$file_var" 2>/dev/null || true
             return 0

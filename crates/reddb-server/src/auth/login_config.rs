@@ -302,7 +302,7 @@ pub fn touches_settings(key: &str) -> bool {
 }
 
 /// The text of a scalar config value, or `None` for anything else.
-fn value_text(value: &Value) -> Option<String> {
+pub(crate) fn value_text(value: &Value) -> Option<String> {
     match value {
         Value::Text(text) => Some(text.trim().to_string()),
         Value::Integer(n) => Some(n.to_string()),
@@ -369,9 +369,28 @@ impl Setting {
     }
 }
 
-/// Validate a `red.config` write. `Ok(())` for keys that are not
-/// login-protection settings.
+/// Settings that look as if they turned the login on. Only an option of the
+/// server does that.
+pub(crate) const WITHOUT_EFFECT: [&str; 2] = ["auth.enabled", "auth.require_auth"];
+
+/// Whether `value` of the setting `key` asks for a login.
+pub(crate) fn asks_for_login(key: &str, value: &str) -> bool {
+    WITHOUT_EFFECT
+        .iter()
+        .any(|setting| setting.eq_ignore_ascii_case(key))
+        && !["", "false", "off", "no", "0", "null"]
+            .iter()
+            .any(|off| off.eq_ignore_ascii_case(value.trim()))
+}
+
+/// Validate a `red.config` write. `Ok(())` for keys that are neither
+/// login-protection settings nor one of [`WITHOUT_EFFECT`].
 pub fn validate(key: &str, value: &Value) -> Result<(), String> {
+    if value_text(value).is_some_and(|text| asks_for_login(key, &text)) {
+        return Err(format!(
+            "`{key}` can't require a login; start the server with `--require-auth` (with a vault: `--vault --require-auth`)"
+        ));
+    }
     let Some(setting) = setting(key) else {
         return Ok(());
     };
@@ -543,6 +562,31 @@ mod tests {
             .find(|e| e.key == key)
             .expect("setting listed");
         (effective.value.clone(), effective.source)
+    }
+
+    #[test]
+    fn a_setting_cannot_ask_for_a_login() {
+        for key in ["auth.enabled", "auth.require_auth", "AUTH.Require_Auth"] {
+            for value in [
+                Value::Boolean(true),
+                Value::Integer(1),
+                Value::text("true"),
+                Value::text("on"),
+                Value::text("ture"),
+            ] {
+                let error = validate(key, &value).expect_err(key);
+                assert!(error.contains("--require-auth"), "{error}");
+            }
+            for value in [
+                Value::Boolean(false),
+                Value::Integer(0),
+                Value::text(" Off "),
+                Value::Null,
+            ] {
+                assert_eq!(validate(key, &value), Ok(()), "{key} {value:?}");
+            }
+        }
+        assert_eq!(validate("auth.other", &Value::Boolean(true)), Ok(()));
     }
 
     #[test]

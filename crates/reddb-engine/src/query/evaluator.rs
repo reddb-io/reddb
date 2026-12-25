@@ -180,6 +180,7 @@ pub enum EvalError {
     InvalidRegularExpression,
     InvalidTextFunctionArgument(&'static str),
     InvalidArrayFunctionArgument(&'static str),
+    InvalidRoundingArgument(&'static str),
     RegexArgumentType,
     CronFailed(String),
     ExistsFailed(String),
@@ -218,7 +219,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "cast {from:?} -> {to:?} failed: {reason}")
             }
             EvalError::ArithmeticOverflow { op } => {
-                write!(f, "arithmetic overflow in {op:?}")
+                write!(f, "numeric overflow in {op:?}")
             }
             EvalError::DivisionByZero => write!(f, "division by zero"),
             EvalError::InvalidNumericResult { function, reason } => {
@@ -230,7 +231,8 @@ impl std::fmt::Display for EvalError {
                 write!(f, "JSON_PARSE failed to parse JSON: {reason}")
             }
             EvalError::InvalidRegularExpression => f.write_str("invalid regular expression"),
-            EvalError::InvalidTextFunctionArgument(message) => f.write_str(message),
+            EvalError::InvalidTextFunctionArgument(message)
+            | EvalError::InvalidRoundingArgument(message) => f.write_str(message),
             EvalError::RegexArgumentType => f.write_str("operator ~ requires text operands"),
             EvalError::ReadLimitExceeded {
                 required_bytes,
@@ -839,6 +841,15 @@ fn eval_cast(
             return Ok(Value::text(text));
         }
     }
+    if let (Value::Float(_), DataType::Integer | DataType::BigInt) = (&v, target) {
+        return super::runtime::expression::runtime_cast(&v, target).map_err(|_| {
+            EvalError::CastFailed {
+                from: src,
+                to: target,
+                reason: "numeric overflow".to_string(),
+            }
+        });
+    }
     coerce_via_catalog(&v, src, target, None).map_err(|reason| EvalError::CastFailed {
         from: src,
         to: target,
@@ -988,6 +999,9 @@ fn eval_function(
             }
             _ => Err(EvalError::RegexArgumentType),
         };
+    }
+    if let Some(result) = reddb_types::rounding::evaluate(name, &arg_values) {
+        return result.map_err(EvalError::InvalidRoundingArgument);
     }
     let arg_types: Vec<DataType> = arg_values.iter().map(|v| v.data_type()).collect();
 

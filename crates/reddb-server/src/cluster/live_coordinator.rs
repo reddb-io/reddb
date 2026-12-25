@@ -254,6 +254,34 @@ fn parse_leg_range_cuts(raw: &str) -> Result<Vec<LegRangeCut>, String> {
     Ok(sorted)
 }
 
+/// A `CREATE` for the other members of the cluster, which run it without the
+/// caller. They store the same tenant as the owner.
+fn with_its_tenant(sql: &str) -> std::borrow::Cow<'_, str> {
+    let within = sql.trim_start().get(..6);
+    match crate::runtime::mvcc::current_tenant() {
+        Some(tenant) if !within.is_some_and(|word| word.eq_ignore_ascii_case("within")) => {
+            format!("WITHIN TENANT '{}' {sql}", tenant.replace('\'', "''")).into()
+        }
+        _ => sql.into(),
+    }
+}
+
+#[test]
+fn members_learn_the_tenant_of_a_create() {
+    use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
+    let create = "CREATE TABLE orders (id INT)";
+    assert_eq!(with_its_tenant(create), create);
+    let member = crate::RedDBRuntime::in_memory().expect("runtime");
+    set_current_tenant("o'neil".into());
+    let sql = with_its_tenant(create).into_owned();
+    assert_eq!(with_its_tenant(&sql), sql);
+    clear_current_tenant();
+    let run = |sql: &str| member.execute_query_with_params(sql, &[]).expect("create");
+    run(&sql);
+    let owner = member.db().store().get_config("collection_tenants.orders");
+    assert_eq!(owner, Some(Value::text("o'neil")));
+}
+
 fn decode_leg_cut(encoded: &str) -> Result<Option<DecodedLegCut>, String> {
     if !encoded.starts_with(LEG_CUT_ANY_PREFIX) {
         return Ok(None);
@@ -8455,12 +8483,12 @@ impl LiveClusterCoordinator {
         // or ForwardQuery RPC, including the fast-key classifier's no-AST path.
         if crate::runtime::execution_context::current_auth_identity().is_some() {
             let authenticated_expr = if parsed_expr.is_none() {
-                let parsed =
-                    parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
-                Some(if params.is_empty() {
+                let (parsed, vectors) = reddb_rql::modes::parse_multi_for_binding(sql)
+                    .map_err(|error| RedDBError::Query(error.to_string()))?;
+                Some(if params.is_empty() && vectors.searches().is_empty() {
                     parsed
                 } else {
-                    crate::storage::query::user_params::bind(&parsed, params)
+                    crate::storage::query::user_params::bind_with_vectors(&parsed, &vectors, params)
                         .map_err(|error| RedDBError::Query(error.to_string()))?
                 })
             } else {
@@ -8607,9 +8635,10 @@ impl LiveClusterCoordinator {
                 };
                 if !local_only {
                     if is_create {
+                        let sql = with_its_tenant(sql);
                         self.block_on_cluster(self.broadcast_ddl_and_place(
                             &collection,
-                            sql,
+                            &sql,
                             &shard_column,
                             time_bucket_ns,
                         ))??;
@@ -17465,10 +17494,17 @@ where
     let bound_expr = if let Some(expr) = preparsed_expr {
         expr.clone()
     } else {
-        let Ok(expr) = parse_multi(sql) else {
+        let Ok((expr, vectors)) = reddb_rql::modes::parse_multi_for_binding(sql) else {
             return (ClusterStatement::LocalOnly, None);
         };
-        if params.is_empty() {
+        if !vectors.searches().is_empty() {
+            let Ok(bound) =
+                crate::storage::query::user_params::bind_with_vectors(&expr, &vectors, params)
+            else {
+                return (ClusterStatement::LocalOnly, None);
+            };
+            bound
+        } else if params.is_empty() {
             expr
         } else {
             crate::storage::query::user_params::bind(&expr, params).unwrap_or(expr)

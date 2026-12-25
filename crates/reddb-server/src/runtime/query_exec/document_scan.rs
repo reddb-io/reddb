@@ -1865,8 +1865,21 @@ fn execute_borrowed_document_select_core(
     // Full-entity fallback for rows with extra envelope fields, plain JSON bodies, etc.
     // Returns `Ok(Some(rec))` on match, `Ok(None)` on filter miss, `Err(None)` to bail,
     // or `Err(Some(err))` on runtime error.
+    let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let eval_entity_fallback =
         |entity: &UnifiedEntity| -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
+            let prepared = stored.read(entity);
+            let entity = prepared.as_ref();
+            if matches!(prepared, std::borrow::Cow::Owned(_)) {
+                // Its body was JSON text. Now it reads like any other document.
+                match borrow_resident_document_envelope(entity) {
+                    ResidentDocBorrow::Document(doc) => {
+                        return eval_borrowed_select(&doc).map_err(|()| None);
+                    }
+                    ResidentDocBorrow::ModerationHidden => return Ok(None),
+                    ResidentDocBorrow::NeedFullDecode => {}
+                }
+            }
             let Some(record) = runtime_table_record_from_entity_ref(entity) else {
                 return Ok(None);
             };
@@ -2833,9 +2846,20 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         Ok(true)
     };
 
+    let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let process_entity_fallback = |acc: &mut WorkerDocAggTable<'_>,
                                    entity: &UnifiedEntity|
      -> Result<bool, Option<RedDBError>> {
+        let prepared = stored.read(entity);
+        let entity = prepared.as_ref();
+        if matches!(prepared, std::borrow::Cow::Owned(_)) {
+            // Its body was JSON text. Now it reads like any other document.
+            match borrow_resident_document_envelope(entity) {
+                ResidentDocBorrow::Document(doc) => return process_borrowed_doc(acc, &doc),
+                ResidentDocBorrow::ModerationHidden => return Ok(true),
+                ResidentDocBorrow::NeedFullDecode => {}
+            }
+        }
         let Some(record) = runtime_table_record_from_entity_ref(entity) else {
             return Ok(true);
         };
@@ -3420,6 +3444,42 @@ mod tests {
         (dir, runtime)
     }
 
+    #[test]
+    fn b159_plain_document_projection_respects_contract_and_body_precedence() {
+        let (_dir, rt) = make_resident_runtime();
+        rt.execute_query("CREATE DOCUMENT declared_docs").unwrap();
+        let db = rt.db();
+        db.store().create_collection("untyped_rows").unwrap();
+        for table in ["declared_docs", "untyped_rows"] {
+            let body = br#"{"score":42,"profile":{"name":"alice"}}"#.to_vec();
+            insert_raw_document_entity(
+                &rt,
+                table,
+                87,
+                StdHashMap::from([
+                    ("body".to_string(), Value::Json(body.clone())),
+                    ("score".to_string(), Value::Integer(1)),
+                ]),
+            );
+            let manager = db.store().get_collection(table).unwrap();
+            let entity = manager.get(EntityId::new(87)).unwrap();
+            let prepared = crate::runtime::record_search::StoredRows::of(&db, table).read(&entity);
+            let record = runtime_table_record_from_entity_ref(&prepared).unwrap();
+            if table == "declared_docs" {
+                assert_eq!(record.get("score"), Some(&Value::Integer(42)));
+                assert!(matches!(record.get("profile"), Some(Value::Json(_))));
+            } else {
+                assert!(matches!(prepared, std::borrow::Cow::Borrowed(_)));
+                assert_eq!(record.get("score"), Some(&Value::Integer(1)));
+                assert!(record.get("profile").is_none());
+            }
+            assert_eq!(
+                entity.data.as_row().unwrap().get_field("body"),
+                Some(&Value::Json(body))
+            );
+        }
+    }
+
     fn insert_raw_document_entity(
         runtime: &RedDBRuntime,
         collection: &str,
@@ -3573,6 +3633,124 @@ mod tests {
                     .borrowed_rows,
                 10
             );
+        }
+    }
+
+    /// A bitmap knows the numbers 0 to 255. For a range above them it leaves
+    /// every larger number open: 744 of these 1,000 documents, just below the
+    /// 75% at which it gives up. All of them were decoded to return ten.
+    #[test]
+    fn b725_a_range_of_large_numbers_does_not_decode_the_undecided_documents() {
+        use crate::storage::doc_bitmap_cache::{
+            try_scan_document_collection_with_bitmap, DocBitmapScanOutcome,
+        };
+        use reddb_engine::storage::scan_metrics::CountScan;
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _btc = ScopedDocBitmapCacheOverride::force(true);
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
+            .expect("collection");
+        for i in 0..1000i64 {
+            insert_scan_fixture(
+                &rt,
+                i as u64 + 1,
+                &[
+                    ("score", &Value::Integer(i)),
+                    ("name", &Value::text(format!("n{i}"))),
+                ],
+            );
+        }
+        rt.checkpoint().expect("page documents");
+        let db = rt.db();
+        let manager = db
+            .store()
+            .get_collection("catalog_fixture_rows")
+            .expect("manager");
+        let probe = |low: i64, borrowed: bool| {
+            let bound = |op, value| {
+                Box::new(Filter::Compare {
+                    field: FieldRef::TableColumn {
+                        table: String::new(),
+                        column: "score".into(),
+                    },
+                    op,
+                    value: Value::Integer(value),
+                })
+            };
+            let filter = Filter::And(bound(CompareOp::Ge, low), bound(CompareOp::Lt, low + 10));
+            let mut counters = CountScan::default();
+            let outcome = try_scan_document_collection_with_bitmap(
+                &db,
+                &manager,
+                "catalog_fixture_rows",
+                "catalog_fixture_rows",
+                &filter,
+                None,
+                usize::MAX,
+                true,
+                borrowed,
+                Some(&mut counters),
+                |_| true,
+            )
+            .expect("probe");
+            (outcome, counters.decoded)
+        };
+        for _ in 0..2 {
+            probe(13, true);
+        }
+        assert_eq!(probe(13, true), (DocBitmapScanOutcome::Handled, 10));
+        assert_eq!(
+            probe(300, true),
+            (DocBitmapScanOutcome::FallbackToRowScan, 0)
+        );
+        // Without another scan to go to, the bitmap still saves a quarter.
+        assert_eq!(probe(300, false), (DocBitmapScanOutcome::Handled, 744));
+
+        // A changed document stays in memory and has to be found as well.
+        let mut body = Vec::new();
+        document_body_codec::encode(
+            &[
+                ("score", &Value::Integer(305)),
+                ("name", &Value::text("n7")),
+            ],
+            &mut body,
+        )
+        .expect("encode document");
+        let mut changed = StdHashMap::new();
+        changed.insert("body".into(), Value::Json(body));
+        upsert_raw_document_entity(&rt, "catalog_fixture_rows", 8, changed);
+        let by_name = |sql: &str| {
+            let mut rows = query_records(&rt, sql);
+            rows.sort_by_key(|row| format!("{:?}", row.get("name")));
+            rows
+        };
+        for (condition, rows, borrowed) in [
+            ("score >= 13 AND score < 23", 10, false),
+            ("score >= 250 AND score < 260", 10, true),
+            ("score >= 300 AND score < 310", 11, true),
+            ("score > 990 AND score <= 2000", 9, true),
+            ("score = 3 OR score = 700", 2, true),
+            ("NOT (score < 300 OR score >= 310)", 11, true),
+        ] {
+            let sql = format!("SELECT name, score FROM catalog_fixture_rows WHERE {condition}");
+            let count = format!("SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE {condition}");
+            let (expected, expected_count) = {
+                let _off = ScopedBorrowedDocScanOverride::force(false);
+                let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+                (by_name(&sql), query_records(&rt, &count))
+            };
+            assert_eq!(expected.len(), rows, "{condition}");
+            // The first questions can still teach the bitmap.
+            for _ in 0..3 {
+                assert_records_eq(&by_name(&sql), &expected, &sql);
+            }
+            let _ = take_last_borrowed_doc_scan_metrics();
+            assert_records_eq(&by_name(&sql), &expected, &sql);
+            let scan = take_last_borrowed_doc_scan_metrics();
+            assert_eq!(scan.is_some(), borrowed, "{condition}");
+            assert_records_eq(&query_records(&rt, &count), &expected_count, &count);
         }
     }
 

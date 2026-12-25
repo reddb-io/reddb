@@ -17,7 +17,7 @@ use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 use reddb_types::Value;
 use std::collections::BTreeSet;
 
-fn any_part(expr: &Expr, test: impl Fn(&Expr) -> bool) -> bool {
+pub(super) fn any_part(expr: &Expr, test: impl Fn(&Expr) -> bool) -> bool {
     let mut found = false;
     visit_expr(expr, &mut |part| found |= test(part));
     found
@@ -39,15 +39,23 @@ pub(super) fn any_expr(filter: &Filter, test: &dyn Fn(&Expr) -> bool) -> bool {
     }
 }
 
-/// Whether `filter` reads other stored values with the rights of the user who
-/// runs the statement. A scan worker does not know who that is.
+/// Whether `filter` reads other stored values, or asks an AI provider, with the
+/// rights of the user who runs the statement. A scan worker does not know who
+/// that is.
 pub(super) fn reads_as_caller(filter: &Filter) -> bool {
     any_expr(filter, &|expr| {
         any_part(expr, |part| {
             matches!(part, Expr::FunctionCall { name, .. }
-                if ["KV", "CONFIG", "__KV_REF", "SEMANTIC_CACHE_GET", "SEMANTIC_CACHE_PUT"]
-                    .iter()
-                    .any(|known| name.eq_ignore_ascii_case(known))
+                if [
+                    "KV",
+                    "CONFIG",
+                    "__KV_REF",
+                    "SEMANTIC_CACHE_GET",
+                    "SEMANTIC_CACHE_PUT",
+                    "EMBED",
+                ]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
                     || super::function_access::is_checked(name))
         })
     })
@@ -496,9 +504,21 @@ fn declares(db: &RedDB, table: &str, name: &str) -> Option<bool> {
 
 /// Whether a column `name` can come from the FROM of `query`.
 fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
-    let is_name = |column: &String| column.eq_ignore_ascii_case(name);
     match query {
-        QueryExpr::Table(table) => match &table.source {
+        QueryExpr::Table(table) => table_may_read(db, table, name),
+        QueryExpr::Join(join) => join_may_read(db, join, name),
+        _ => true,
+    }
+}
+
+pub(super) fn join_may_read(db: &RedDB, join: &JoinQuery, name: &str) -> bool {
+    is_row_field(name) || may_read(db, &join.left, name) || may_read(db, &join.right, name)
+}
+
+pub(super) fn table_may_read(db: &RedDB, table: &TableQuery, name: &str) -> bool {
+    let is_name = |column: &String| column.eq_ignore_ascii_case(name);
+    is_row_field(name)
+        || match &table.source {
             None | Some(TableSource::Name(_)) => {
                 declares(db, &table.table, name) != Some(false)
                     || db
@@ -515,10 +535,7 @@ fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
                 columns, anchor, ..
             }) => columns.iter().any(is_name) || columns.is_empty() && may_give(db, anchor, name),
             Some(_) => true,
-        },
-        QueryExpr::Join(join) => may_read(db, &join.left, name) || may_read(db, &join.right, name),
-        _ => true,
-    }
+        }
 }
 
 /// Whether the rows of `query` can have a column `name`.

@@ -445,20 +445,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   4. **Only now start the replicas, each with an empty folder.** A replica that was connected
      before the import doesn't get the imported rows, and there is no error. First read
      [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
-- **With the default settings, a new replica only starts while the primary is small**
-  (measured in v1.62.23, not fixed in v1.62.24). With up to 8 MB of rows it started. With
-  10 MB or more it stopped with
+- **Before v1.62.27, a new replica only starts while the primary is small.** With up to 8 MB
+  of rows it started. With 10 MB or more it stopped with
   `encoded message length too large: found … bytes, the limit is: 33554432 bytes`.
-  This also affects a replica that you build again with an empty folder.
-
-  **With up to 700 MB of rows,** set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the
-  primary and on the new replica, and restart the primary once before you start the
-  replica. While the primary sends the copy, it needs free memory of about 11 times the
-  size of the rows. If it doesn't have that much, the operating system can stop it. See
+  This also affects a replica that you build again with an empty folder. Upgrade the primary
+  and the replica. If you can't, see
   [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
-
-  **With more than 700 MB of rows,** we don't advise building a new replica until this is
-  fixed. With 1 GB it failed in 2 of 2 tries, also with this setting.
 - **Don't copy the primary's data folder to make a replica** (measured in v1.62.23). Rows
   that were deleted can come back on it, without an error. Start a new replica with an
   empty folder instead. This is only about replicas: a
@@ -548,9 +540,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **After a crash of the primary, build each replica again, before you promote one.** Stop
   all writes while you do it, or send them from one client only:
-  1. Check that the primary has at most 700 MB of rows and free memory of about 11 times
-     that size. Set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the primary and on the
-     replica, and restart the primary once. See
+  1. Use v1.62.27 or later on the primary and on the replica. With an older version, only a
+     small database can be copied. See
      [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
   2. Stop the replica and move its data folder away. Don't delete it yet.
   3. Start the replica with an empty folder and its other settings unchanged. It copies
@@ -1183,8 +1174,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   your program.
 - **A window function in `ORDER BY` is ignored, so a `DELETE` with `LIMIT` in its
   subquery can remove the wrong rows** (measured in v1.62.23, not fixed in v1.62.24 for
-  `SELECT` and `DELETE`). There is no error. This statement should delete the row with
-  the highest `score`, but it deletes the row that is stored first:
+  `SELECT` and `DELETE`). There is no error. **Later versions refuse it.** This
+  statement should delete the row with the highest `score`, but it deletes the row that
+  is stored first:
 
   ```sql
   DELETE FROM runs WHERE id IN (
@@ -1210,7 +1202,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
   v1.62.23, it changed none. Write the expression again, `ORDER BY ABS(score - 50)`, or
   use the name in an outer `SELECT`:
   `SELECT id FROM (SELECT id, score - 50 AS diff FROM runs) q ORDER BY ABS(diff) LIMIT 1`.
-  The name alone, `ORDER BY diff`, is right.
+  The name alone, `ORDER BY diff`, is right. **Later versions refuse such an expression**
+  when the table can't have a column of that name. In a collection that accepts any
+  field, such as documents, it is still ignored.
+- **`EXISTS` in the `ORDER BY` of a subquery is ignored** (measured in v1.62.23, not
+  fixed in v1.62.24), without an error. With `LIMIT`, a `DELETE` can then remove the
+  wrong row. Later versions refuse it.
+  Sort by a column or a value instead.
 - **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error, and
   `INSERT ... SELECT` stores the `NULL` values. We saw it with `ROW_NUMBER()`,
@@ -1829,23 +1827,17 @@ when `id` has a `BTREE` or `UNIQUE` index.
   restart. To count rows, use `SELECT COUNT(*)` on the collection.
 - **Some changes send no event to a subscribed queue** (measured in v1.62.23, not fixed
   in v1.62.24). The change is stored, and there is no error:
-  - an inserted document, with `INSERT` or over HTTP, one at a time or in bulk;
   - an inserted graph node;
   - `KV DELETE`.
 
-  Later `UPDATE` and `DELETE` statements on documents and graph nodes do send events. A
+  Later `UPDATE` and `DELETE` statements on graph nodes do send events. A
   second `KV PUT` on the same key sends an `insert` event, although the key already
   existed. Tables aren't affected.
 
-  Until this is fixed, let the program that inserts a document also put a message in the
-  queue:
+  Until this is fixed, let the program that makes such a change also put a message in the
+  queue with `QUEUE PUSH`.
 
-  ```sql
-  INSERT INTO people DOCUMENT VALUES ({"no": 1, "name": "Ada"});
-  QUEUE PUSH changes {"op": "insert", "collection": "people", "after": {"no": 1, "name": "Ada"}};
-  ```
-
-  These are two separate statements. If the second one fails, the document is stored
+  These are two separate statements. If the second one fails, the change is stored
   without a message. Your own message also has no `event_id`, so your reader can't use
   that field to detect a repeated message.
 - `EVENTS BACKFILL` can miss rows after a restart or a checkpoint, without an

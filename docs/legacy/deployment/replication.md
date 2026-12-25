@@ -55,55 +55,41 @@ See [how to move them to a primary](../reference/limitations.md#known-issues),
 
 ### Before you start a new replica
 
-**Only do this with up to 700 MB of rows on the primary.** With more rows, we don't
-advise building a new replica until this is fixed.
-
-To estimate the size, multiply the number of rows by the usual size of the values in one
-row. All rows in our tests had about 1,000 characters. We didn't test many small rows, and
-the limit can be lower with them.
+**Use v1.62.27 or later on both servers.** The new replica then gets the database in
+pieces, so its size isn't limited by the size of one message, and no setting is needed.
 
 > **Don't copy the primary's data folder to make a replica.** Rows that were deleted can
 > come back on it, without an error. This is only about replicas: a
 > [stopped copy](../operations/backup.md) is still the right backup of a single server.
 
-**Check the free memory first.** While the primary sends the copy, it needs about 11
-times the size of the rows. If it doesn't have that much free memory, the operating
-system can stop it. We measured this with v1.62.23 on Windows, with both servers on one
-computer:
+- **Free disk space on the primary:** while it sends the copy, it keeps a second copy of the
+  database in the system's folder for temporary files. The new replica needs the usual space
+  for the database.
+- **Several new replicas at once:** the primary serves four at a time. Others wait for up to
+  10 minutes.
+- **If the new replica stops during the copy,** start it again. It begins from the start.
+- **Writes during the copy** reach the replica after it.
 
-| Rows | Time | Peak memory, primary | Peak memory, new replica |
-|------|------|----------------------|--------------------------|
-| 200 MB | 19 s | 2.3 GB | 1.5 GB |
-| 400 MB | 26 s | 4.5 GB | 2.4 GB |
-| 700 MB | 46 s | 7.5 GB | 4.2 GB |
-| 900 MB | 77 s | 9.7 GB | 5.1 GB |
+We measured this with rows of about 1,000 characters, on Linux, with both servers on one
+computer. The primary's memory hardly grew while it sent the copy:
 
-**Then set this on the primary and on the new replica:**
+| Rows | Time | Memory before the copy, primary | Peak during the copy, primary | Peak, new replica |
+|------|------|--------------------------------|-------------------------------|-------------------|
+| 200 MB | 8 s | 601 MB | 643 MB | 358 MB |
+| 1 GB | 33 s | 2.7 GB | 2.7 GB | 1.4 GB |
+| 2 GB | 64 s | 5.3 GB | 5.4 GB | 2.7 GB |
 
-```bash
-REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000
-```
-
-If the primary is already running, restart it once with this setting. Then start the
-replica.
-
-A new replica gets the whole database from the primary in one message. By default, a
-message can have 32 MiB. This message is about twice as large as the data. Don't go by
-the size of `data.rdb`: the newest rows can still be in the files next to it.
-
-Without the setting, a new replica of v1.62.23 started with up to 8 MB of rows on the
-primary. With 10 MB or more, it stopped with this error:
+**With v1.62.26 or older on one of the servers,** the whole database has to fit in one
+message. Without a setting, that works with up to 8 MB of rows. With more, the replica stops
+with this error:
 
 ```text
 encoded message length too large: found … bytes, the limit is: 33554432 bytes
 ```
 
-**Both servers need the setting.** If only the primary has it, the replica stops with
-`decoded message length too large`.
-
-With the setting, it worked in our tests with up to 900 MB of rows. With 1 GB it failed in
-2 of 2 tries, with `h2 protocol error: error reading a body from connection`. The setting
-also raises the limit for [a single row or document](#binary-wal-data-plane).
+Upgrade both servers. If you can't, set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on both and
+restart the primary once. This works with up to 700 MB of rows, and the primary needs free
+memory of about 11 times the size of the rows.
 
 ### Replica
 
@@ -123,7 +109,8 @@ Recommended topology:
 
 ### Authenticated replication
 
-For authenticated primaries, create a dedicated platform principal with only
+For authenticated primaries, create a dedicated platform principal (a user
+without a tenant; a user of a tenant can't replicate) with only
 `cluster:replication:stream` and `cluster:replication:ack` on
 `cluster:replication`. Supply its API key and principal name to the replica with
 `REDDB_REPLICATION_API_KEY` and `REDDB_REPLICATION_USERNAME`, or the corresponding
@@ -154,10 +141,8 @@ snapshot if they differ. Upgrade replicas before the primary so keyed reads
 recognize rows superseded by a replicated transaction.
 
 Snapshot and WAL clients use the same bounded gRPC message size as the server
-(`REDDB_GRPC_MAX_MESSAGE_BYTES`, default 32 MiB). Physical snapshot hex encoding
-increases response size; stores exceeding that limit need an explicitly sized
-limit on both ends or an independently validated recovery path. Raising the
-limit does not replace recovery, restart and failover verification.
+(`REDDB_GRPC_MAX_MESSAGE_BYTES`, default 32 MiB). The first copy of a new replica is
+sent in pieces that fit this limit. Every piece needs the same credentials as the first.
 
 ### Users and access rules
 

@@ -142,6 +142,57 @@ pub(crate) fn plain_select_policy(
     Ok(policy.filter(|policy| !filter_has_subquery(policy)))
 }
 
+/// Whether a condition only tests columns against literals. These conditions also
+/// name the index to use.
+fn is_plain(condition: &Filter) -> bool {
+    match condition {
+        Filter::And(left, right) | Filter::Or(left, right) => is_plain(left) && is_plain(right),
+        Filter::Not(inner) => is_plain(inner),
+        Filter::Compare { .. }
+        | Filter::In { .. }
+        | Filter::Between { .. }
+        | Filter::IsNull(_)
+        | Filter::IsNotNull(_)
+        | Filter::Like { .. }
+        | Filter::StartsWith { .. }
+        | Filter::EndsWith { .. }
+        | Filter::Contains { .. } => true,
+        _ => false,
+    }
+}
+
+/// Join a row policy to the condition of a statement: first the plain conditions
+/// at its start, then the policy, then the rest in the order of the caller.
+pub(crate) fn with_row_policy(condition: Option<Filter>, policy: Filter) -> Filter {
+    fn split(filter: Filter, conditions: &mut Vec<Filter>) {
+        match filter {
+            Filter::And(left, right) => {
+                split(*left, conditions);
+                split(*right, conditions);
+            }
+            other => conditions.push(other),
+        }
+    }
+    let and = |left, right| Filter::And(Box::new(left), Box::new(right));
+    let Some(condition) = condition else {
+        return policy;
+    };
+    if is_plain(&condition) {
+        return and(condition, policy);
+    }
+    let mut conditions = Vec::new();
+    split(condition, &mut conditions);
+    let first = conditions
+        .iter()
+        .position(|condition| !is_plain(condition))
+        .unwrap_or(0);
+    conditions.insert(first, policy);
+    conditions
+        .into_iter()
+        .reduce(and)
+        .expect("it holds the policy")
+}
+
 /// The caller's role as policies name it.
 fn policy_role() -> Option<String> {
     if super::execution_context::VisitorInsert::active() {
@@ -233,6 +284,64 @@ pub(crate) fn entity_passes_rls_action(
         collection,
         collection,
     ))
+}
+
+/// Whether a policy lets the caller store this vector with this metadata.
+pub(crate) fn vector_passes_rls(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    action: reddb_rql::ast::PolicyAction,
+    vector: &crate::storage::unified::entity::UnifiedEntity,
+    metadata: &crate::storage::Metadata,
+) -> RedDBResult<bool> {
+    if !row_policies_limit_caller() || !rls_is_enabled(runtime, collection) {
+        return Ok(true);
+    }
+    let kind = reddb_rql::ast::PolicyTargetKind::Vectors;
+    let Some(filter) = rls_policy_filter_for_kind(runtime, collection, action, kind)? else {
+        return Ok(false);
+    };
+    Ok(crate::runtime::query_exec::evaluate_vector_filter(
+        Some(&runtime.inner.db.snapshot()),
+        vector,
+        metadata,
+        &filter,
+        collection,
+        collection,
+    )
+    .unwrap_or(false))
+}
+
+/// Whether a policy lets the caller store `entity` as the changed version of
+/// `previous`. `metadata` is the new metadata, if the change touches it.
+pub(crate) fn changed_entity_passes_rls(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    previous: crate::storage::EntityId,
+    metadata: Option<&crate::storage::Metadata>,
+) -> RedDBResult<bool> {
+    let action = reddb_rql::ast::PolicyAction::Update;
+    if !matches!(entity.data, crate::storage::EntityData::Vector(_)) {
+        return entity_passes_rls_action(runtime, collection, action, entity);
+    }
+    if !row_policies_limit_caller() || !rls_is_enabled(runtime, collection) {
+        return Ok(true);
+    }
+    // The store still has the old metadata, under the number of the old version.
+    let kept;
+    let metadata = match metadata {
+        Some(metadata) => metadata,
+        None => {
+            kept = runtime
+                .db()
+                .store()
+                .try_get_metadata(collection, previous, usize::MAX)?
+                .unwrap_or_default();
+            &kept
+        }
+    };
+    vector_passes_rls(runtime, collection, action, entity, metadata)
 }
 
 pub(super) fn entity_policy_target_kind(
@@ -413,6 +522,11 @@ pub(crate) fn inject_rls_filters(
         return Ok(None);
     };
 
+    fold_policy(&mut table, combined);
+    Ok(Some(table))
+}
+
+fn fold_policy(table: &mut reddb_rql::ast::TableQuery, combined: Filter) {
     // AND into the caller's existing predicate. The predicate may live
     // in `where_expr` rather than `filter`: `resolve_table_expr_subqueries`
     // nulls `filter` whenever `where_expr` is present (the case for a
@@ -427,17 +541,13 @@ pub(crate) fn inject_rls_filters(
         .filter
         .take()
         .or_else(|| table.where_expr.as_ref().map(expr_to_filter));
-    let new_filter = match existing {
-        Some(existing) => Filter::And(Box::new(existing), Box::new(combined)),
-        None => combined,
-    };
+    let new_filter = with_row_policy(existing, combined);
     // Keep `where_expr` in lock-step with the merged `filter` so
     // whichever the executor consults sees the full predicate.
     if had_where_expr {
         table.where_expr = Some(filter_to_expr(&new_filter));
     }
     table.filter = Some(new_filter);
-    Ok(Some(table))
 }
 
 /// Apply per-table RLS to a `JoinQuery` by folding each side's policy
@@ -445,20 +555,24 @@ pub(crate) fn inject_rls_filters(
 /// at the join layer (rather than mutating the per-side scan filter)
 /// keeps the planner's strategy choice and per-side index selection
 /// undisturbed — the policy predicate uses the qualified `t.col` form
-/// that resolves cleanly against the merged record's keys.
+/// that resolves cleanly against the merged record's keys. A policy that
+/// looks for other spellings of a column needs the row of its own table, so
+/// it stays with the scan of that side.
 ///
-/// Returns `None` when any leaf has RLS enabled and no policy admits
-/// the caller — the join short-circuits to an empty result.
+/// The side of an outer join that may be absent keeps its policy out of the
+/// join: there it would also remove the rows without a match, whose columns of
+/// that side are `NULL`. Every join strategy reads a table with a policy
+/// through that policy, so a hidden row is the same as a missing one.
+///
+/// Returns `None` when a leaf that has to match has RLS enabled and no policy
+/// admits the caller — the join short-circuits to an empty result.
 pub(crate) fn inject_rls_into_join(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
     mut join: reddb_rql::ast::JoinQuery,
 ) -> RedDBResult<Option<reddb_rql::ast::JoinQuery>> {
     let mut policy_filters: Vec<Filter> = Vec::new();
-    if !collect_join_side_policy(runtime, frame, join.left.as_ref(), &mut policy_filters)? {
-        return Ok(None);
-    }
-    if !collect_join_side_policy(runtime, frame, join.right.as_ref(), &mut policy_filters)? {
+    if !collect_join_policies(runtime, frame, &mut join, &mut policy_filters)? {
         return Ok(None);
     }
 
@@ -471,12 +585,29 @@ pub(crate) fn inject_rls_into_join(
         .reduce(|acc, f| Filter::And(Box::new(acc), Box::new(f)))
         .expect("policy_filters non-empty");
 
-    join.filter = Some(match join.filter.take() {
-        Some(existing) => Filter::And(Box::new(existing), Box::new(combined)),
-        None => combined,
-    });
+    join.filter = Some(with_row_policy(join.filter.take(), combined));
 
     Ok(Some(join))
+}
+
+/// Collect the policies of the sides that must match.
+fn collect_join_policies(
+    runtime: &RedDBRuntime,
+    frame: &dyn super::statement_frame::ReadFrame,
+    join: &mut reddb_rql::ast::JoinQuery,
+    out: &mut Vec<reddb_rql::ast::Filter>,
+) -> RedDBResult<bool> {
+    use reddb_rql::ast::JoinType;
+    let (left, right) = match join.join_type {
+        JoinType::Inner | JoinType::Cross => (true, true),
+        JoinType::LeftOuter => (true, false),
+        JoinType::RightOuter => (false, true),
+        JoinType::FullOuter => (false, false),
+    };
+    Ok(
+        (!left || collect_join_side_policy(runtime, frame, join.left.as_mut(), out)?)
+            && (!right || collect_join_side_policy(runtime, frame, join.right.as_mut(), out)?),
+    )
 }
 
 /// For each `Table` leaf reachable through nested joins, append the
@@ -486,7 +617,7 @@ pub(crate) fn inject_rls_into_join(
 fn collect_join_side_policy(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
-    expr: &reddb_rql::ast::QueryExpr,
+    expr: &mut reddb_rql::ast::QueryExpr,
     out: &mut Vec<reddb_rql::ast::Filter>,
 ) -> RedDBResult<bool> {
     use reddb_rql::ast::QueryExpr;
@@ -508,15 +639,14 @@ fn collect_join_side_policy(
             let Some(combined) = select_policy(runtime, &t.table, role_str.as_deref())? else {
                 return Ok(false);
             };
-            out.push(combined);
+            if super::rule_columns::tests_other_spellings(&combined) {
+                fold_policy(t, combined);
+            } else {
+                out.push(combined);
+            }
             Ok(true)
         }
-        QueryExpr::Join(inner) => {
-            Ok(
-                collect_join_side_policy(runtime, frame, inner.left.as_ref(), out)?
-                    && collect_join_side_policy(runtime, frame, inner.right.as_ref(), out)?,
-            )
-        }
+        QueryExpr::Join(inner) => collect_join_policies(runtime, frame, inner, out),
         _ => Ok(true),
     }
 }
@@ -883,7 +1013,7 @@ impl RedDBRuntime {
         kind: PolicyTargetKind,
         binds_exists: bool,
     ) -> RedDBResult<Vec<Filter>> {
-        self.applicable_rls_policies(table, role, action, kind, |policy| {
+        let policies = self.applicable_rls_policies(table, role, action, kind, |policy| {
             // The policy can be older than the type of the column.
             if super::text_comparison::refuse_policy(&self.db(), policy, false).is_some() {
                 return Err(RedDBError::Query(format!(
@@ -892,10 +1022,15 @@ impl RedDBRuntime {
                 )));
             }
             let mut using = self.resolved_rls_policy(policy, binds_exists)?;
+            super::rule_columns::with_statement_names(&self.db(), table, &policy.name, &mut using);
             // Paths that test one row at a time don't know the column types.
             super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
             Ok(using)
-        })
+        })?;
+        Ok(any_of(policies)
+            .map(|policy| super::rule_columns::with_other_spellings(&self.db(), table, policy))
+            .into_iter()
+            .collect())
     }
 
     fn applicable_rls_policies(
@@ -940,5 +1075,126 @@ impl RedDBRuntime {
             None if !self.inner.rls_requires_policy.read().contains(table) => vec![tenant],
             None => Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::masking::tests::{as_user, setup_auth_runtime};
+    use crate::auth::Role;
+
+    /// The answer depends only on the rows that the policy admits.
+    #[test]
+    fn conditions_run_in_a_fixed_order() {
+        const CHECK: &str = "{t}note LIKE '{g}%' AND CAST({t}note AS INT) = 1";
+        let statements = [
+            "SELECT id FROM {n} WHERE {c}",
+            "SELECT id FROM {n} WHERE CAST(note AS INT) = 1 AND note LIKE '{g}%'",
+            "SELECT id FROM {n} WHERE id > 0 AND CASE WHEN note LIKE '{g}%' THEN CAST(note AS INT) ELSE 1 END = 7",
+            "SELECT id FROM {n} WHERE id = 9 OR ({c})",
+            "SELECT COUNT(*) AS n FROM {n} WHERE {c}",
+            "SELECT own.id FROM own JOIN {n} ON own.id = {n}.id WHERE {j}",
+            "SELECT id FROM own WHERE id IN (SELECT id FROM {n} WHERE {c})",
+            "SELECT id FROM own WHERE EXISTS (SELECT 1 FROM {n} WHERE {n}.id = own.id AND {j})",
+            "SELECT id FROM own GROUP BY id HAVING EXISTS (SELECT 1 FROM {n} WHERE {n}.id = own.id AND {j})",
+            "SELECT org FROM {n} GROUP BY org HAVING MIN(CASE WHEN note LIKE '{g}%' THEN CAST(note AS INT) ELSE 1 END) = 1",
+            "SELECT CASE WHEN note LIKE '{g}%' THEN CAST(note AS INT) ELSE 1 END AS n FROM {n}",
+            "SELECT id FROM {n} ORDER BY CASE WHEN note LIKE '{g}%' THEN CAST(note AS INT) ELSE 1 END",
+            "UPDATE {n} SET org = 'a' WHERE {c}",
+            "INSERT INTO {n} (id, org, note, closed) VALUES (1, 'a', 'x', FALSE) ON CONFLICT (id) DO UPDATE SET org = 'a' WHERE {j}",
+            "INSERT INTO {n} (id, org, note, closed) VALUES (2, 'a', 'x', FALSE) ON CONFLICT (id) DO UPDATE SET org = 'a' WHERE {j}",
+            "INSERT INTO {n} (id, org, note, closed) VALUES (3, 'a', 'x', FALSE) ON CONFLICT (id) DO UPDATE SET org = 'a' WHERE {j}",
+            "DELETE FROM {n} WHERE {c}",
+            "DELETE FROM own WHERE EXISTS (SELECT 1 FROM {n} WHERE {n}.id = own.id AND {j})",
+        ];
+        let (runtime, _auth) = setup_auth_runtime();
+        let admin = |sql: &str| {
+            as_user("admin", Role::Admin, || runtime.execute_query(sql)).expect(sql);
+        };
+        admin("CREATE TABLE own (id INT)");
+        admin("INSERT INTO own (id) VALUES (1), (2), (3)");
+        let policies = [
+            ("plain", "org = 'a'"),
+            ("indexed", "org = 'a'"),
+            ("computed", "LOWER(org) = 'a'"),
+            // Unknown for row 3.
+            ("unknown", "NOT closed"),
+        ];
+        for (table, policy) in policies {
+            admin(&format!(
+                "CREATE TABLE {table} (id INT, org TEXT, note TEXT, closed BOOLEAN)"
+            ));
+            admin(&format!(
+                "INSERT INTO {table} (id, org, note, closed) VALUES (1, 'a', 'seen', FALSE), (2, 'b', 'other', TRUE), (3, NULL, 'none', NULL)"
+            ));
+            admin(&format!("CREATE UNIQUE INDEX {table}_id ON {table} (id)"));
+            admin(&format!("CREATE POLICY few ON {table} USING ({policy})"));
+            admin(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"));
+        }
+        let mut wrong = Vec::new();
+        admin("CREATE INDEX by_note ON indexed (note) USING BTREE");
+        for (table, _) in policies {
+            for statement in statements {
+                let answer = |start: &str| {
+                    let sql = statement
+                        .replace("{c}", &CHECK.replace("{t}", ""))
+                        .replace("{j}", &CHECK.replace("{t}", "{n}."))
+                        .replace("{n}", table)
+                        .replace("{g}", start);
+                    as_user("writer", Role::Write, || runtime.execute_query(&sql))
+                        .map(|result| result.result.records.len())
+                        .map_err(|error| error.to_string())
+                };
+                let expected = answer("nothing");
+                for start in ["other", "none"] {
+                    let answered = answer(start);
+                    if answered != expected {
+                        wrong.push(format!("{table}, {start}: {statement}: {answered:?}"));
+                    }
+                }
+                // Elsewhere a value that cannot be computed counts as NULL.
+                let refused = ![
+                    "JOIN",
+                    "HAVING MIN",
+                    "SELECT CASE",
+                    "ORDER BY",
+                    "(2,",
+                    "(3,",
+                ]
+                .iter()
+                .any(|part| statement.contains(part));
+                if answer("seen").is_err() != refused {
+                    wrong.push(format!("{table}: {statement}: {:?}", answer("seen")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+    }
+
+    /// Plain conditions at the start keep their place and still name the index.
+    #[test]
+    fn plain_conditions_stay_before_the_row_policy() {
+        use super::with_row_policy;
+        use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
+        use reddb_types::Value;
+
+        let plain = |column: &str| Filter::IsNotNull(FieldRef::column("", column));
+        let failing = |column: &str| Filter::CompareExpr {
+            lhs: Expr::col(FieldRef::column("", column)),
+            op: CompareOp::Eq,
+            rhs: Expr::lit(Value::Integer(1)),
+        };
+        let and = |left, right| Filter::And(Box::new(left), Box::new(right));
+        let join = |condition| with_row_policy(condition, plain("policy"));
+        assert_eq!(join(None), plain("policy"));
+        let both = and(plain("a"), plain("b"));
+        assert_eq!(join(Some(both.clone())), and(both, plain("policy")));
+        assert_eq!(
+            join(Some(and(plain("a"), and(failing("b"), plain("c"))))),
+            and(
+                and(and(plain("a"), plain("policy")), failing("b")),
+                plain("c")
+            )
+        );
     }
 }

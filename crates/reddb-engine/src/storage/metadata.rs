@@ -394,7 +394,7 @@ pub enum TypedColumn {
 }
 
 /// The metadata fields of one entity, sorted by key.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetadataFields(Box<[(Box<str>, MetadataValue)]>);
 
 impl MetadataFields {

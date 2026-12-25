@@ -11,6 +11,7 @@ use crate::replication::cdc::{
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
 use crate::runtime::continuous_materialized_view as materialized_view;
+use crate::storage::timeseries::hypertable::RowTime;
 use crate::storage::unified::store::RangeCursor;
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
@@ -224,12 +225,8 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
             if let Some(runtime) = &runtime {
                 runtime.sync_table_masking_from_contract(&contract);
             }
-            if let Some(owner) = options.owner {
-                store.try_set_config_tree(
-                    &format!("collection_tenants.{name}"),
-                    &crate::json!(owner),
-                )?;
-            }
+            let created_at = contract.created_at_unix_ms;
+            crate::runtime::set_collection_tenant(&store, name, options.owner, created_at)?;
             if let Some((kind, column)) = options.partition {
                 store.try_set_config_tree(
                     &format!("partition.{name}"),
@@ -300,7 +297,8 @@ fn catalog_already_installed(
     }
     let owner = db
         .store()
-        .try_get_config(&format!("collection_tenants.{name}"))?;
+        .try_get_config(&format!("collection_tenants.{name}"))?
+        .filter(|value| !matches!(value, reddb_types::Value::Null));
     let mut tenant_conflict = false;
     if let Some(column) = &options.tenant_column {
         let marker = db
@@ -313,8 +311,8 @@ fn catalog_already_installed(
     if saved.as_ref().is_some_and(|saved| {
         collection_contract_to_json(saved) != collection_contract_to_json(contract)
     }) || (exists && saved.is_none())
-        || ((exists || owner.is_some())
-            && owner != options.owner.as_deref().map(reddb_types::Value::text))
+        // Without the collection, this is the owner of one that was dropped.
+        || (exists && owner != options.owner.as_deref().map(reddb_types::Value::text))
         || tenant_conflict
     {
         return Err(RedDBError::InvalidOperation(format!(
@@ -1955,6 +1953,11 @@ impl LogicalChangeApplier {
                     }
                 }
 
+                crate::runtime::chunk_list::list_chunks_of_new_rows(
+                    db,
+                    &record.collection,
+                    [&entity],
+                );
                 let exists = previous.iter().any(|old| old.id == entity.id);
                 if exists {
                     let manager = store
@@ -1992,30 +1995,8 @@ impl LogicalChangeApplier {
                 // and rebalanced nodes so promoted owners retain accurate chunk
                 // pruning and columnar sealing metadata without full scans.
                 if let Some(spec) = db.hypertables().get(&record.collection) {
-                    if let crate::storage::EntityData::Row(ref row) = entity.data {
-                        let ts_val = if let Some(ref named) = row.named {
-                            named.get(&spec.time_column)
-                        } else if let Some(ref schema) = row.schema {
-                            schema
-                                .iter()
-                                .position(|c| c == &spec.time_column)
-                                .and_then(|idx| row.columns.get(idx))
-                        } else {
-                            None
-                        };
-                        match ts_val {
-                            Some(&reddb_types::Value::Integer(n))
-                            | Some(&reddb_types::Value::BigInt(n))
-                            | Some(&reddb_types::Value::Timestamp(n))
-                                if n >= 0 =>
-                            {
-                                let _ = db.hypertables().route(&record.collection, n as u64);
-                            }
-                            Some(&reddb_types::Value::UnsignedInteger(n)) => {
-                                let _ = db.hypertables().route(&record.collection, n);
-                            }
-                            _ => {}
-                        }
+                    if let RowTime::At(time) = spec.time_of(&entity, None) {
+                        let _ = db.hypertables().route(&record.collection, time);
                     }
                 }
                 // Publish the visibility floor only after this record's WAL

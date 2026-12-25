@@ -130,6 +130,10 @@ const fn volatile(
 
 const ARGS_INT: &[DataType] = &[DataType::Integer];
 const ARGS_FLOAT: &[DataType] = &[DataType::Float];
+const ARGS_DECIMAL: &[DataType] = &[DataType::Decimal];
+const ARGS_TWO_INTS: &[DataType] = &[DataType::Integer, DataType::Integer];
+const ARGS_FLOAT_INT: &[DataType] = &[DataType::Float, DataType::Integer];
+const ARGS_DECIMAL_INT: &[DataType] = &[DataType::Decimal, DataType::Integer];
 const ARGS_BIGINT: &[DataType] = &[DataType::BigInt];
 const ARGS_ARRAY: &[DataType] = &[DataType::Array];
 const ARGS_ARRAY_INT: &[DataType] = &[DataType::Array, DataType::Integer];
@@ -269,8 +273,14 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     scalar("ABS", ARGS_INT, DataType::Integer),
     scalar("ABS", ARGS_FLOAT, DataType::Float),
     scalar("ROUND", ARGS_FLOAT, DataType::Float),
+    scalar("ROUND", ARGS_DECIMAL, DataType::Decimal),
+    scalar("ROUND", ARGS_TWO_INTS, DataType::Integer),
+    scalar("ROUND", ARGS_FLOAT_INT, DataType::Float),
+    scalar("ROUND", ARGS_DECIMAL_INT, DataType::Decimal),
     scalar("FLOOR", ARGS_FLOAT, DataType::Float),
+    scalar("FLOOR", ARGS_DECIMAL, DataType::Decimal),
     scalar("CEIL", ARGS_FLOAT, DataType::Float),
+    scalar("CEIL", ARGS_DECIMAL, DataType::Decimal),
     scalar("SQRT", ARGS_FLOAT, DataType::Float),
     scalar("POWER", ARGS_TWO_FLOATS, DataType::Float),
     scalar("POW", ARGS_TWO_FLOATS, DataType::Float),

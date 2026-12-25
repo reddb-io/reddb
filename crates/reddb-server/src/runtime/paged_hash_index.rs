@@ -30,11 +30,6 @@ pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX, PROBE_RO
 /// Number of cache-line-padded shards for the paged HASH overlay (`M-14`).
 const OVERLAY_SHARDS: usize = 64;
 
-/// Per-shard touched threshold below which the global cap cannot be reached
-/// unless another shard already tripped `near_cap`.
-const OVERLAY_TOUCHED_FAST_CHECK_THRESHOLD: usize =
-    (OVERLAY_TOUCHED_MAX / OVERLAY_SHARDS).saturating_sub(2048);
-
 #[repr(align(128))]
 struct CacheAligned<T>(T);
 
@@ -132,7 +127,6 @@ struct OverlayTouchedInner {
 #[derive(Default)]
 struct OverlayTouchedShard {
     inner: parking_lot::RwLock<OverlayTouchedInner>,
-    touched_len: std::sync::atomic::AtomicUsize,
     bytes: std::sync::atomic::AtomicUsize,
 }
 
@@ -158,6 +152,16 @@ fn overlay_id_shard(id: EntityId) -> usize {
     (id.raw().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
 }
 
+/// Empties a map and gives back the memory a large load left in it.
+fn release_map<K, V>(map: &mut std::collections::HashMap<K, V>) {
+    const KEPT_CAPACITY: usize = 4_096;
+    if map.capacity() > KEPT_CAPACITY {
+        *map = std::collections::HashMap::new();
+    } else {
+        map.clear();
+    }
+}
+
 #[inline]
 fn sub_atomic_sat(atom: &std::sync::atomic::AtomicUsize, delta: usize) {
     let _ = atom.fetch_update(
@@ -174,7 +178,7 @@ fn sub_atomic_sat(atom: &std::sync::atomic::AtomicUsize, delta: usize) {
 /// disk base has length 8 and its `i64::from_le_bytes` value lies inside
 /// `[published_min, published_max]` (or the base is empty when
 /// `published_min > published_max`). Any non-8-byte key, scan-required row,
-/// overflow, or reopen over an existing non-empty disk base permanently clears
+/// or reopen over an existing non-empty disk base permanently clears
 /// `published_exact` so callers conservatively fall back to the published tree.
 #[repr(align(128))]
 struct OverlayI64Bounds {
@@ -204,8 +208,14 @@ impl Default for OverlayI64Bounds {
 /// buckets (`M-14`) so concurrent point reads, single writes, updates, and
 /// parallel multi-row batch inserts never serialize on a single overlay lock.
 ///
-/// Lock hierarchy (deadlock-free): `overflow_lock` -> `touched[0..64]` ->
-/// `postings[0..64]`. Never acquire `touched` while holding `postings`.
+/// Nothing here limits the number of rows, and no lookup depends on it staying
+/// small. Every row an insert or update adds is resident too, in memory several
+/// times larger, and that memory makes a checkpoint due, which empties this.
+/// `memory_bytes` counts towards the process budget. A fixed limit of a million
+/// rows turned each lookup into a walk over the collection during large loads.
+///
+/// Lock hierarchy (deadlock-free): `touched[0..64]` -> `postings[0..64]`.
+/// Never acquire `touched` while holding `postings`.
 struct OverlayHash {
     postings: Box<[OverlayPostingsShard; OVERLAY_SHARDS]>,
     touched: Box<[OverlayTouchedShard; OVERLAY_SHARDS]>,
@@ -213,18 +223,10 @@ struct OverlayHash {
     /// disk base yet, so it answers lookups alone until the first
     /// publication. Cleared with the overlay.
     holds_every_row: CacheAligned<std::sync::atomic::AtomicBool>,
-    /// Too many rows changed without a publication: the overlay stopped
-    /// tracking and every lookup scans until the next one rebuilds it.
-    overflowed: CacheAligned<std::sync::atomic::AtomicBool>,
-    /// Set once any shard approaches `OVERLAY_TOUCHED_MAX / OVERLAY_SHARDS` so
-    /// subsequent admissions sum all 64 shard counts for an exact cap check.
-    near_cap: CacheAligned<std::sync::atomic::AtomicBool>,
     /// Total rows across all shards in `scan_required`.
     scan_required_count: CacheAligned<std::sync::atomic::AtomicUsize>,
     /// Conservative published/overlay 8-byte key envelope (`B-35a`).
     i64_bounds: OverlayI64Bounds,
-    /// Serializes the rare overflow transition across all 64 shards.
-    overflow_lock: parking_lot::Mutex<()>,
 }
 
 impl Default for OverlayHash {
@@ -247,11 +249,8 @@ impl Default for OverlayHash {
             postings,
             touched,
             holds_every_row: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
-            overflowed: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
-            near_cap: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
             scan_required_count: CacheAligned(std::sync::atomic::AtomicUsize::new(0)),
             i64_bounds: OverlayI64Bounds::default(),
-            overflow_lock: parking_lot::Mutex::new(()),
         }
     }
 }
@@ -261,17 +260,12 @@ const OVERLAY_POSTING_BYTES: usize = 96;
 const OVERLAY_ROW_BYTES: usize = 48;
 const OVERLAY_ID_BYTES: usize = std::mem::size_of::<EntityId>();
 
-/// Rows one index tracks between publications. Past this the overlay gives up
-/// rather than grow without bound on a node that never checkpoints.
-const OVERLAY_TOUCHED_MAX: usize = 1_000_000;
-
 impl OverlayHash {
     /// True while postings plus this overlay answer a lookup on their own.
     #[inline]
     fn is_authoritative(&self) -> bool {
         use std::sync::atomic::Ordering;
-        !self.overflowed.0.load(Ordering::Acquire)
-            && self.scan_required_count.0.load(Ordering::Acquire) == 0
+        self.scan_required_count.0.load(Ordering::Acquire) == 0
     }
 
     #[inline]
@@ -415,56 +409,6 @@ impl OverlayHash {
         self.i64_bounds.published_exact.load(Ordering::Acquire)
     }
 
-    #[inline]
-    fn is_overflowed(&self) -> bool {
-        self.overflowed.0.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    #[inline]
-    fn total_touched_count(&self) -> usize {
-        self.touched
-            .iter()
-            .map(|s| s.touched_len.load(std::sync::atomic::Ordering::Relaxed))
-            .sum()
-    }
-
-    fn trigger_overflow(&self) {
-        use std::sync::atomic::Ordering;
-        let _guard = self.overflow_lock.lock();
-        if self.overflowed.0.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.invalidate_i64_bounds();
-        self.holds_every_row.0.store(false, Ordering::Release);
-        self.near_cap.0.store(false, Ordering::Relaxed);
-        for t in self.touched.iter() {
-            let mut inner = t.inner.write();
-            inner.touched.clear();
-            inner.scan_required.clear();
-            t.touched_len.store(0, Ordering::Relaxed);
-            t.bytes.store(0, Ordering::Relaxed);
-        }
-        self.scan_required_count.0.store(0, Ordering::Release);
-        for p in self.postings.iter() {
-            p.map.write().clear();
-            p.bytes.store(0, Ordering::Relaxed);
-        }
-    }
-
-    /// Check whether adding a brand-new row to `t_shard` would exceed `OVERLAY_TOUCHED_MAX`.
-    #[inline]
-    fn would_overflow_for_new_row(&self, local_len: usize) -> bool {
-        use std::sync::atomic::Ordering;
-        if local_len >= OVERLAY_TOUCHED_FAST_CHECK_THRESHOLD {
-            self.near_cap.0.store(true, Ordering::Relaxed);
-            return self.total_touched_count() >= OVERLAY_TOUCHED_MAX;
-        }
-        if self.near_cap.0.load(Ordering::Relaxed) {
-            return self.total_touched_count() >= OVERLAY_TOUCHED_MAX;
-        }
-        false
-    }
-
     fn remove_current_in_shard(
         &self,
         t_inner: &mut OverlayTouchedInner,
@@ -479,9 +423,6 @@ impl OverlayHash {
         let Some(previous) = t_inner.touched.remove(&entity_id) else {
             return;
         };
-        t_shard
-            .touched_len
-            .store(t_inner.touched.len(), Ordering::Relaxed);
         sub_atomic_sat(&t_shard.bytes, OVERLAY_ROW_BYTES);
         let Some(key) = previous else {
             return;
@@ -504,24 +445,11 @@ impl OverlayHash {
 
     fn insert(&self, key: Vec<u8>, entity_id: EntityId) {
         use std::sync::atomic::Ordering;
-        if self.overflowed.0.load(Ordering::Acquire) {
-            return;
-        }
         // Record bounds BEFORE publishing into `postings`/`touched` so any
         // concurrent checkpoint that captures this row observes its key range.
         self.note_overlay_key(&key);
         let t_shard = &self.touched[overlay_id_shard(entity_id)];
         let mut t_inner = t_shard.inner.write();
-        if self.overflowed.0.load(Ordering::Acquire) {
-            return;
-        }
-        if !t_inner.touched.contains_key(&entity_id)
-            && self.would_overflow_for_new_row(t_inner.touched.len())
-        {
-            drop(t_inner);
-            self.trigger_overflow();
-            return;
-        }
         self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
         let key_len = key.len();
         let p_shard = &self.postings[overlay_key_shard(&key)];
@@ -541,35 +469,16 @@ impl OverlayHash {
         }
         t_inner.touched.insert(entity_id, Some(key));
         t_shard
-            .touched_len
-            .store(t_inner.touched.len(), Ordering::Relaxed);
-        t_shard
             .bytes
             .fetch_add(OVERLAY_ROW_BYTES + key_len, Ordering::Relaxed);
     }
 
     fn remove(&self, entity_id: EntityId) {
         use std::sync::atomic::Ordering;
-        if self.overflowed.0.load(Ordering::Acquire) {
-            return;
-        }
         let t_shard = &self.touched[overlay_id_shard(entity_id)];
         let mut t_inner = t_shard.inner.write();
-        if self.overflowed.0.load(Ordering::Acquire) {
-            return;
-        }
-        if !t_inner.touched.contains_key(&entity_id)
-            && self.would_overflow_for_new_row(t_inner.touched.len())
-        {
-            drop(t_inner);
-            self.trigger_overflow();
-            return;
-        }
         self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
         t_inner.touched.insert(entity_id, None);
-        t_shard
-            .touched_len
-            .store(t_inner.touched.len(), Ordering::Relaxed);
         t_shard
             .bytes
             .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
@@ -577,22 +486,9 @@ impl OverlayHash {
 
     fn require_scan(&self, entity_id: EntityId) {
         use std::sync::atomic::Ordering;
-        if self.overflowed.0.load(Ordering::Acquire) {
-            return;
-        }
         self.invalidate_i64_bounds();
         let t_shard = &self.touched[overlay_id_shard(entity_id)];
         let mut t_inner = t_shard.inner.write();
-        if self.overflowed.0.load(Ordering::Acquire) {
-            return;
-        }
-        if !t_inner.touched.contains_key(&entity_id)
-            && self.would_overflow_for_new_row(t_inner.touched.len())
-        {
-            drop(t_inner);
-            self.trigger_overflow();
-            return;
-        }
         self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
         if t_inner.scan_required.insert(entity_id) {
             self.scan_required_count.0.fetch_add(1, Ordering::AcqRel);
@@ -601,9 +497,6 @@ impl OverlayHash {
                 .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
         }
         t_inner.touched.insert(entity_id, None);
-        t_shard
-            .touched_len
-            .store(t_inner.touched.len(), Ordering::Relaxed);
         t_shard
             .bytes
             .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
@@ -620,15 +513,11 @@ impl OverlayHash {
         key_bytes_max: usize,
     ) {
         use std::sync::atomic::Ordering;
-        if ranges.is_empty() || self.overflowed.0.load(Ordering::Acquire) {
+        if ranges.is_empty() {
             return;
         }
         self.note_overlay_packed_batch(buf, ranges);
-        // Check if any key exceeds key_bytes_max or would approach the global cap;
-        // if so, fall back to per-row insert/require_scan for exact cap semantics.
-        if self.near_cap.0.load(Ordering::Relaxed)
-            || ranges.iter().any(|&(s, e)| e - s > key_bytes_max)
-        {
+        if ranges.iter().any(|&(s, e)| e - s > key_bytes_max) {
             for (&(start, end), &id) in ranges.iter().zip(ids.iter()) {
                 let key = &buf[start..end];
                 if key.len() > key_bytes_max {
@@ -656,20 +545,6 @@ impl OverlayHash {
             }
             let t_shard = &self.touched[shard_idx];
             let mut t_inner = t_shard.inner.write();
-            if self.overflowed.0.load(Ordering::Acquire) {
-                return;
-            }
-            if t_inner.touched.len() + (pos - run_start) >= OVERLAY_TOUCHED_FAST_CHECK_THRESHOLD {
-                self.near_cap.0.store(true, Ordering::Relaxed);
-                drop(t_inner);
-                for &(_, idx) in &by_id[run_start..] {
-                    let (start, end) = ranges[idx];
-                    self.insert(buf[start..end].to_vec(), ids[idx]);
-                }
-                // Still publish postings for any entries inserted before this run.
-                by_id.truncate(run_start);
-                break;
-            }
             let mut added_bytes = 0usize;
             for &(_, idx) in &by_id[run_start..pos] {
                 let eid = ids[idx];
@@ -682,9 +557,6 @@ impl OverlayHash {
                 added_bytes += OVERLAY_ROW_BYTES + key.len();
                 t_inner.touched.insert(eid, Some(key));
             }
-            t_shard
-                .touched_len
-                .store(t_inner.touched.len(), Ordering::Relaxed);
             if added_bytes > 0 {
                 t_shard.bytes.fetch_add(added_bytes, Ordering::Relaxed);
             }
@@ -709,9 +581,6 @@ impl OverlayHash {
             }
             let p_shard = &self.postings[shard_idx];
             let mut p_map = p_shard.map.write();
-            if self.overflowed.0.load(Ordering::Acquire) {
-                return;
-            }
             let mut added_bytes = 0usize;
             for &(_, idx) in &by_key[run_start..kpos] {
                 let (start, end) = ranges[idx];
@@ -792,32 +661,28 @@ impl OverlayHash {
         use std::sync::atomic::Ordering;
         self.fold_overlay_bounds_into_published();
         self.holds_every_row.0.store(false, Ordering::Release);
-        self.overflowed.0.store(false, Ordering::Release);
-        self.near_cap.0.store(false, Ordering::Relaxed);
         for t in self.touched.iter() {
             let mut inner = t.inner.write();
-            inner.touched.clear();
+            release_map(&mut inner.touched);
             inner.scan_required.clear();
-            t.touched_len.store(0, Ordering::Relaxed);
             t.bytes.store(0, Ordering::Relaxed);
         }
         self.scan_required_count.0.store(0, Ordering::Release);
         for p in self.postings.iter() {
-            p.map.write().clear();
+            release_map(&mut p.map.write());
             p.bytes.store(0, Ordering::Relaxed);
         }
     }
 
     fn retain_deferred(&self, rows: &std::collections::HashSet<EntityId>) {
         use std::sync::atomic::Ordering;
-        let was_overflowed = self.overflowed.0.load(Ordering::Acquire);
         self.fold_overlay_bounds_into_published();
         self.holds_every_row.0.store(false, Ordering::Release);
         let mut retained_touched: Vec<(EntityId, Option<Vec<u8>>)> = Vec::new();
         let mut retained_scan: Vec<EntityId> = Vec::new();
         for t in self.touched.iter() {
             let mut inner = t.inner.write();
-            for (id, key) in inner.touched.drain() {
+            for (id, key) in std::mem::take(&mut inner.touched) {
                 if rows.contains(&id) {
                     retained_touched.push((id, key));
                 }
@@ -827,22 +692,13 @@ impl OverlayHash {
                     retained_scan.push(id);
                 }
             }
-            t.touched_len.store(0, Ordering::Relaxed);
             t.bytes.store(0, Ordering::Relaxed);
         }
         self.scan_required_count.0.store(0, Ordering::Release);
         for p in self.postings.iter() {
-            p.map.write().clear();
+            release_map(&mut p.map.write());
             p.bytes.store(0, Ordering::Relaxed);
         }
-        self.near_cap.0.store(false, Ordering::Relaxed);
-        if was_overflowed {
-            // An overlay that stopped tracking cannot say what the deferred
-            // rows' keys are: lookups keep scanning.
-            self.overflowed.0.store(true, Ordering::Release);
-            return;
-        }
-        self.overflowed.0.store(false, Ordering::Release);
         for (id, key) in retained_touched {
             match key {
                 Some(key) => self.insert(key, id),
@@ -2437,38 +2293,26 @@ impl RuntimeHashIndex {
         #[cfg(test)]
         SCANNING_LOOKUPS.with(|count| count.set(count.get() + 1));
 
-        // Count first, then admit exactly the candidate allocation. Reserving
-        // the whole decode ceiling made a one-row primary-key lookup fail when
-        // the bounded store still had enough headroom for its actual result.
-        let mut candidate_count = 0usize;
-        scan(&mut |entity| {
-            if matches(entity)? {
-                candidate_count = candidate_count.saturating_add(1);
-            }
-            Ok(())
-        })?;
-        let candidate_bytes = candidate_count.saturating_mul(std::mem::size_of::<EntityId>());
-        let output = runtime
-            .try_reserve_query_buffer(candidate_bytes)
+        // One pass. The allocation grows with the matches, each step admitted
+        // first: reserving the whole decode ceiling made a one-row primary-key
+        // lookup fail when the bounded store had enough headroom for its result.
+        let mut output = runtime
+            .try_reserve_query_buffer(0)
             .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(candidate_count).map_err(read_error)?;
+        let mut ids: Vec<EntityId> = Vec::new();
         scan(&mut |entity| {
             if matches(entity)? {
-                if ids.len() == candidate_count {
-                    return Err(read_error(
-                        "HASH candidate set changed while publication was fenced",
-                    ));
+                if ids.len() == ids.capacity() {
+                    let more = ids.len().max(8);
+                    if !output.try_grow(more.saturating_mul(std::mem::size_of::<EntityId>())) {
+                        return Err(read_error("HASH candidates exceed shared memory budget"));
+                    }
+                    ids.try_reserve_exact(more).map_err(read_error)?;
                 }
                 ids.push(entity.id);
             }
             Ok(())
         })?;
-        if ids.len() != candidate_count {
-            return Err(read_error(
-                "HASH candidate set changed while publication was fenced",
-            ));
-        }
         // A replacement may be reached through both base and overlay. Sorting
         // in place avoids another set allocation and retains all physical MVCC IDs.
         ids.sort_unstable();
@@ -2650,7 +2494,7 @@ impl RedDBRuntime {
                 }
                 true
             });
-            overlay.set_holds_every_row(no_rows_on_disk(&manager) && !overlay.is_overflowed());
+            overlay.set_holds_every_row(no_rows_on_disk(&manager));
         }
         let retired_len = retired.len();
         prepared.hash.install_paged(
@@ -3489,24 +3333,102 @@ mod tests {
         assert!(overlay.memory_bytes() > 0);
     }
 
+    /// More rows than a fast server loads before its first checkpoint ends.
+    const LARGE_LOAD_ROWS: u64 = 1_200_000;
+
     #[test]
-    fn overlay_gives_up_instead_of_growing_without_bound() {
+    fn overlay_keeps_every_row_of_a_large_load() {
         let overlay = OverlayHash::default();
-        for id in 0..OVERLAY_TOUCHED_MAX as u64 {
+        for id in 0..LARGE_LOAD_ROWS {
             overlay.insert(id.to_be_bytes().to_vec(), EntityId::new(id + 1));
         }
-        assert!(overlay.is_authoritative());
-        // A row already tracked may still change.
         overlay.remove(EntityId::new(1));
         assert!(overlay.is_authoritative());
-        // One more row past the cap: stop tracking, release everything, and
-        // send lookups to the scan until a publication rebuilds the overlay.
-        overlay.insert(b"over".to_vec(), EntityId::new(u64::MAX));
-        assert!(!overlay.is_authoritative());
-        assert!(overlay.touched_is_empty() && overlay.postings_is_empty());
-        overlay.insert(b"later".to_vec(), EntityId::new(7));
-        overlay.require_scan(EntityId::new(8));
-        assert!(overlay.touched_is_empty() && overlay.scan_required_is_empty());
+        for id in [0, 1, LARGE_LOAD_ROWS - 1, LARGE_LOAD_ROWS] {
+            let expected: Vec<EntityId> = (id > 0 && id < LARGE_LOAD_ROWS)
+                .then(|| EntityId::new(id + 1))
+                .into_iter()
+                .collect();
+            overlay.with_postings(&id.to_be_bytes(), |ids| assert_eq!(ids, expected));
+        }
+        assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
+        // A checkpoint gives the memory back, except for the rows it left out.
+        overlay.retain_deferred(&std::collections::HashSet::from([EntityId::new(2)]));
+        assert!(overlay.is_authoritative());
+        overlay.with_postings(&1_u64.to_be_bytes(), |ids| {
+            assert_eq!(ids, [EntityId::new(2)]);
+        });
+        overlay.with_postings(&2_u64.to_be_bytes(), |ids| assert!(ids.is_empty()));
+        assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
+        overlay.clear_all();
+        assert_eq!(overlay.memory_bytes(), 0);
+    }
+
+    /// A load can add more than a million rows while its first checkpoint is
+    /// still being prepared. The rows of that load are only added to the primary
+    /// key's index here: what a key lookup reads does not depend on them.
+    #[test]
+    fn a_large_load_before_the_first_checkpoint_never_walks_the_collection() {
+        let directory = tempfile::tempdir().expect("large load fixture");
+        let options = RedDBOptions::persistent(directory.path().join("loading.rdb"))
+            .with_memory_budget(1024 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(options)
+        })
+        .expect("disk-resident runtime");
+        for sql in [
+            "CREATE TABLE loading (id INTEGER PRIMARY KEY, code TEXT)",
+            "CREATE UNIQUE INDEX loading_code ON loading (code) USING HASH",
+            "INSERT INTO loading (id, code) VALUES (1, 'a'), (2, 'b')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        const BATCH: u64 = 10_000;
+        const FIRST: u64 = 1 << 40;
+        for batch in 0..LARGE_LOAD_ROWS / BATCH {
+            let numbers = batch * BATCH..(batch + 1) * BATCH;
+            let ids: Vec<EntityId> = numbers.clone().map(|n| EntityId::new(FIRST + n)).collect();
+            let rows: Vec<Vec<reddb_types::Value>> = numbers
+                .map(|n| vec![reddb_types::Value::Integer((FIRST + n) as i64)])
+                .collect();
+            runtime
+                .index_store_ref()
+                .hash
+                .paged_overlay_insert_columnar_batch("loading", &ids, &["id".to_string()], &rows);
+        }
+        let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
+        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
+        assert_eq!(rows("SELECT code FROM loading WHERE id = 2"), 1);
+        assert_eq!(rows("SELECT id FROM loading WHERE code = 'absent'"), 0);
+        runtime
+            .execute_query("INSERT INTO loading (id, code) VALUES (3, 'c'), (4, 'd')")
+            .expect("new keys");
+        for (duplicate, sql) in [
+            (
+                "primary key",
+                "INSERT INTO loading (id, code) VALUES (1, 'e')",
+            ),
+            (
+                "primary key",
+                "INSERT INTO loading (id, code) VALUES (4, 'e')",
+            ),
+            (
+                "unique index",
+                "INSERT INTO loading (id, code) VALUES (5, 'b')",
+            ),
+        ] {
+            assert!(runtime.execute_query(sql).is_err(), "{duplicate}: {sql}");
+        }
+        assert_eq!(
+            SCANNING_LOOKUPS.with(std::cell::Cell::get),
+            before,
+            "a lookup by key walked the collection"
+        );
+        assert_eq!(rows("SELECT id FROM loading"), 4);
     }
 
     #[test]
@@ -3563,8 +3485,12 @@ mod tests {
         "runtime::paged_hash_index::tests::rows_replayed_after_a_crash_are_found_by_key";
 
     fn replay_runtime(path: &std::path::Path) -> RedDBRuntime {
+        replay_runtime_with(path, 64)
+    }
+
+    fn replay_runtime_with(path: &std::path::Path, budget_mib: u64) -> RedDBRuntime {
         let options = RedDBOptions::persistent(path)
-            .with_memory_budget(64 * 1024 * 1024)
+            .with_memory_budget(budget_mib * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
@@ -3699,6 +3625,77 @@ mod tests {
             "a lookup walked the replayed rows"
         );
         assert_eq!(rows("SELECT id FROM loaded"), 4);
+    }
+
+    const LONG_REPLAY_CHILD: &str = "REDDB_HASH_LONG_REPLAY_PATH";
+    const LONG_REPLAY_TEST: &str =
+        "runtime::paged_hash_index::tests::a_replay_that_saves_in_the_middle_leaves_usable_indexes";
+
+    #[test]
+    fn a_replay_that_saves_in_the_middle_leaves_usable_indexes() {
+        const ROWS: usize = 2_000;
+        if let Some(path) = std::env::var_os(LONG_REPLAY_CHILD) {
+            // More rows than the next start keeps in memory, only in the WAL.
+            let runtime = replay_runtime_with(std::path::Path::new(&path), 1024);
+            runtime
+                .execute_query("CREATE TABLE long_replay (id INTEGER PRIMARY KEY, note TEXT)")
+                .expect("table");
+            let note = "x".repeat(8 * 1024);
+            for first in (0..ROWS).step_by(100) {
+                let rows: Vec<_> = (first..first + 100)
+                    .map(|id| format!("({id}, '{note}')"))
+                    .collect();
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO long_replay (id, note) VALUES {}",
+                        rows.join(",")
+                    ))
+                    .expect("rows");
+            }
+            std::process::exit(0);
+        }
+        let directory = tempfile::tempdir().expect("replay fixture");
+        let path = directory.path().join("long-replay.rdb");
+        drop(replay_runtime(&path));
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", LONG_REPLAY_TEST, "--nocapture"])
+            .env(LONG_REPLAY_CHILD, &path)
+            .status()
+            .expect("writer child");
+        assert!(status.success(), "writer child failed: {status}");
+
+        let runtime = replay_runtime(&path);
+        assert!(
+            runtime.db().store().replay_checkpoint_flushes() > 0,
+            "the replay has to save in the middle for this test"
+        );
+        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
+        let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
+        for id in [0, ROWS / 2, ROWS - 1] {
+            assert_eq!(
+                rows(&format!("SELECT id FROM long_replay WHERE id = {id}")),
+                1
+            );
+            assert!(
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO long_replay (id, note) VALUES ({id}, 'twice')"
+                    ))
+                    .is_err(),
+                "the primary key must still see row {id}"
+            );
+        }
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO long_replay (id, note) VALUES ({ROWS}, 'new')"
+            ))
+            .expect("a new key is admitted");
+        assert_eq!(
+            SCANNING_LOOKUPS.with(std::cell::Cell::get),
+            before,
+            "a lookup walked the table"
+        );
+        assert_eq!(rows("SELECT id FROM long_replay"), ROWS + 1);
     }
 
     const RANGE_REPLAY_CHILD: &str = "REDDB_RANGE_OVERLAY_REPLAY_PATH";

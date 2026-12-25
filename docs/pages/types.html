@@ -4,6 +4,19 @@
 <h2 id="type-reference">Column types by category</h2>
 <p>Choose a type to jump to its example. Select <strong>Run example</strong> and compare the output with the highlighted value. Try another input in the console. Examples that create collections or use a server include separate instructions.</p>
 {{typeIndex}}
+<h2 id="type-names">Type names from other databases</h2>
+<p>You can keep many type names from an existing schema. RedDB maps each one to a column type. A name it doesn’t know, such as <code>TINYINT</code> or <code>DATETIME</code>, is an error.</p>
+<p>Some declared limits aren’t checked. <code>VARCHAR(3)</code> stores longer text, <code>SMALLINT</code> stores 64-bit numbers and <code>NUMERIC(10,2)</code> keeps up to four decimal places. Add a <code>CHECK</code> or validate in your application if the limit matters. A length on <a href="{{page:types/primitives}}#a-vector-in-a-table"><code>VECTOR</code></a> is checked.</p>
+{{typeNames}}
+<h2 id="comparisons">Compare values in a query</h2>
+<p>You can compare most columns with plain text, as in <code>WHERE origin = 'LIS'</code> or <code>WHERE departs = '2024-01-15'</code>. RedDB reads the text as the column’s type. These types need another form.</p>
+<div class="table-scroll"><table><thead><tr><th scope="col">Column</th><th scope="col">Write</th></tr></thead><tbody>
+<tr><td><a href="{{page:types/temporal}}#cron">Cron</a></td><td><code>schedule = CRON('0 6 * * 1')</code></td></tr>
+<tr><td><a href="{{page:types/primitives}}#json">Json</a></td><td>One field at a time, as in <code>guide.gate = 'B3'</code></td></tr>
+<tr><td><a href="{{page:types/primitives}}#array">Array</a></td><td><code>12 = ANY(seats)</code> to find one element, or <code>seats[1] = 12</code> for the first</td></tr>
+<tr><td><a href="{{page:types/primitives}}#vector">Vector</a></td><td><code>position = CAST([1,0] AS VECTOR)</code></td></tr>
+</tbody></table></div>
+<p>Convert values in the query with <a href="{{page:functions}}#choosing-values"><code>CAST</code></a>.</p>
 <h2 id="airport-country-codes">Country codes and local currencies</h2>
 <p>Galeão (<code>GIG</code>) and Guarulhos (<code>GRU</code>) serve different cities in Brazil. Both airports have the same <code>COUNTRY2</code> value (<code>BR</code>), <code>COUNTRY3</code> value (<code>BRA</code>) and local <code>CURRENCY</code> (<code>BRL</code>). Run the query to compare them with Heathrow and Orlando. The fare lab quotes all routes in EUR.</p>
 {{example:locale}}

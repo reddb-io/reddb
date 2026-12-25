@@ -2628,6 +2628,7 @@ type MutationTestHook = std::sync::Arc<dyn Fn(&str, MutationTestPhase) + Send + 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MutationTestPhase {
+    BeforeUpdateTableLock,
     DmlTargetScanCandidate,
     DmlTargetSelectionStarted,
     DmlTargetsSelected,
@@ -5706,16 +5707,18 @@ impl IndexStore {
         let new_fields = self.bound_fields(collection, new_fields);
         let new_fields = new_fields.as_ref();
 
+        // The new version first: an INSERT that checks a primary key beside
+        // this update must never find the key without any version.
+        if !new_fields.is_empty() {
+            self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
+            self.hash
+                .paged_overlay_insert(collection, new_id, new_fields);
+        }
         if !old_fields.is_empty() {
             self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
             self.hash
                 .paged_overlay_delete(collection, old_id, old_fields);
             self.hash.note_paged_retired(collection, old_id);
-        }
-        if !new_fields.is_empty() {
-            self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
-            self.hash
-                .paged_overlay_insert(collection, new_id, new_fields);
         }
 
         let is_document = self.is_document_collection(collection);

@@ -306,6 +306,95 @@ fn dlq_move_uses_dedicated_action() {
 }
 
 #[test]
+fn a_move_needs_the_right_to_push_into_the_target() {
+    let (rt, store, _dir) = runtime_with_auth();
+    setup_queue(&rt, "jobs");
+    setup_queue(&rt, "other");
+    as_user("admin", Role::Admin, || {
+        rt.execute_query("QUEUE PUSH jobs 'a'").unwrap();
+    });
+    attach_alice_policy(
+        &store,
+        "queue-own",
+        r#"[
+            {"effect":"allow","actions":["queue:*"],"resources":["queue:jobs"]},
+            {"effect":"allow","actions":["queue:peek"],"resources":["queue:other"]}
+        ]"#,
+    );
+    let moved = || {
+        as_user("alice", Role::Write, || {
+            rt.execute_query("QUEUE MOVE FROM jobs TO other")
+        })
+    };
+    let peek = |queue: &str| {
+        let sql = format!("QUEUE PEEK {queue}");
+        let answer = as_user("alice", Role::Write, || rt.execute_query(&sql)).unwrap();
+        answer.result.records.len()
+    };
+
+    let err = err_string(moved());
+    assert!(err.contains("action=`queue:enqueue`"), "got {err}");
+    assert!(err.contains("resource=`queue:other`"), "got {err}");
+    assert_eq!((peek("jobs"), peek("other")), (1, 0));
+
+    attach_alice_policy(
+        &store,
+        "queue-target",
+        r#"[
+            {"effect":"allow","actions":["queue:enqueue"],"resources":["queue:other"]}
+        ]"#,
+    );
+    moved().unwrap();
+    assert_eq!((peek("jobs"), peek("other")), (0, 1));
+}
+
+#[test]
+fn a_dead_letter_queue_needs_the_right_to_push_into_it() {
+    let (rt, store, _dir) = runtime_with_auth();
+    setup_queue(&rt, "jobs");
+    setup_queue(&rt, "other");
+    attach_alice_policy(
+        &store,
+        "queue-own",
+        r#"[
+            {"effect":"allow","actions":["create","alter"],"resources":["collection:jobs*"]},
+            {"effect":"allow","actions":["queue:*"],"resources":["queue:jobs*"]}
+        ]"#,
+    );
+    let run = |sql: &str| as_user("alice", Role::Write, || rt.execute_query(sql));
+
+    for sql in [
+        "CREATE QUEUE jobs_a WITH DLQ other",
+        "CREATE QUEUE IF NOT EXISTS jobs_a WITH DLQ other",
+        "ALTER QUEUE jobs SET DLQ other",
+        "CREATE QUEUE jobs_a WITH DLQ missing",
+    ] {
+        let err = err_string(run(sql));
+        assert!(err.contains("action=`queue:enqueue`"), "{sql}: {err}");
+    }
+    // Nothing happens to a queue that is there, so an application that runs
+    // this at every start needs no more rights than before.
+    run("CREATE QUEUE IF NOT EXISTS jobs WITH DLQ other").unwrap();
+    // The own ones, also when the server creates the second.
+    run("CREATE QUEUE jobs_a WITH DLQ jobs_a_failed").unwrap();
+    run("ALTER QUEUE jobs SET DLQ jobs_a_failed").unwrap();
+
+    attach_alice_policy(
+        &store,
+        "queue-target",
+        r#"[
+            {"effect":"allow","actions":["queue:enqueue"],"resources":["queue:other","queue:missing"]}
+        ]"#,
+    );
+    run("CREATE QUEUE jobs_b WITH DLQ other").unwrap();
+    // The right to push doesn't include creating it.
+    let err = err_string(run("CREATE QUEUE jobs_c WITH DLQ missing"));
+    assert!(err.contains("create"), "got {err}");
+    let store = rt.db().store();
+    assert!(store.get_collection("missing").is_none() && store.get_collection("jobs_c").is_none());
+}
+
+#[test]
 fn queue_wildcard_grants_every_operation() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");

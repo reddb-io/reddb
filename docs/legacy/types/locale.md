@@ -92,7 +92,7 @@ Query helpers:
 - `MONEY_MINOR(balance)`
 - `MONEY_SCALE(balance)`
 
-See [Scalar Functions](/query/scalar-functions.md#financial-functions).
+See [Scalar Functions](/query/scalar-functions.md#units).
 
 ## Example: Multi-Locale Product Catalog
 

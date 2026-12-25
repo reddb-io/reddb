@@ -192,6 +192,9 @@ pub struct AuthStore {
     /// the data file directly, outside the commit WAL, so a serverless WAL
     /// archive must publish a generation to capture them.
     vault_persist_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Set while [`Self::as_one_change`] runs: whether something changed that
+    /// is not saved yet. Only the thread that holds the change lock uses it.
+    waiting_change: parking_lot::Mutex<Option<bool>>,
     /// Existing operator credential; bootstrap must preserve this seal.
     provided_certificate: Option<String>,
     /// Certificate-based keypair for token signing and vault seal.
@@ -288,6 +291,32 @@ pub struct AuthStore {
     /// user-map write lock; a login compares it around its out-of-lock
     /// grant write so a revocation that lands in between wins.
     durable_revocations: parking_lot::Mutex<HashMap<UserId, u64>>,
+    unsaved_logins: parking_lot::Mutex<UnsavedLogins>,
+}
+
+/// Logins whose file could not be written, for example on a full disk. They
+/// work like saved ones and end when the server stops.
+#[derive(Default)]
+struct UnsavedLogins {
+    /// By the key of the session, never by its token.
+    grants: HashMap<String, SessionGrant>,
+    /// Whether the log already says that logins are not saved.
+    reported: bool,
+}
+
+impl UnsavedLogins {
+    /// One entry is a few hundred bytes.
+    const MAX: usize = 1_024;
+
+    /// Returns whether there was room.
+    fn keep(&mut self, key: &str, grant: &SessionGrant, now: u128) -> bool {
+        self.grants.retain(|_, grant| grant.expires_ms > now);
+        if self.grants.len() >= Self::MAX {
+            return false;
+        }
+        self.grants.insert(key.to_string(), grant.clone());
+        true
+    }
 }
 
 /// An admitted login attempt. Settle it with
@@ -639,6 +668,7 @@ impl AuthStore {
             runtime: RwLock::new(None),
             account_changes: tokio::sync::watch::Sender::new(()),
             vault_persist_hook: RwLock::new(None),
+            waiting_change: parking_lot::Mutex::new(None),
             provided_certificate: None,
             keypair: RwLock::new(None),
             vault_kv: RwLock::new(HashMap::new()),
@@ -668,6 +698,7 @@ impl AuthStore {
             login_settings: parking_lot::RwLock::new(Arc::new(resolved.effective)),
             password_verifications: AtomicU64::new(0),
             durable_revocations: parking_lot::Mutex::new(HashMap::new()),
+            unsaved_logins: parking_lot::Mutex::default(),
         }
     }
 
@@ -1002,7 +1033,8 @@ impl AuthStore {
     /// automatically persisted to the vault pages via the pager.
     pub fn with_vault(config: AuthConfig, pager: Arc<Pager>) -> Result<Self, AuthError> {
         let certificate = crate::utils::env_with_file_fallback("REDDB_CERTIFICATE");
-        let passphrase = crate::utils::env_with_file_fallback("REDDB_VAULT_PASSPHRASE");
+        let passphrase =
+            crate::utils::secret_from_env("REDDB_VAULT_PASSPHRASE").map_err(AuthError::Internal)?;
         match (certificate, passphrase) {
             (Some(_), Some(_)) => Err(AuthError::Internal(
                 "set either REDDB_CERTIFICATE or REDDB_VAULT_PASSPHRASE, not both".into(),
@@ -1491,15 +1523,14 @@ impl AuthStore {
         let Some(pager) = self.pager() else {
             return Ok(());
         };
+        if let Some(changed) = self.waiting_change.lock().as_mut() {
+            *changed = true;
+            return Ok(());
+        }
         let sealed = match self.save_vault(&pager, runtime.as_ref()) {
             Ok(sealed) => sealed,
             Err(error) => {
-                // Undo the change: go back to what is saved.
-                if !Vault::has_saved_state(&pager) {
-                    self.restore_from_vault(VaultState::default());
-                } else if let Err(error) = self.load_vault(&pager) {
-                    tracing::error!(err = %error, "could not undo a user change");
-                }
+                self.undo_unsaved(&pager);
                 return Err(error);
             }
         };
@@ -1515,6 +1546,54 @@ impl AuthStore {
             runtime.publish_vault(&sealed);
         }
         Ok(())
+    }
+
+    /// Go back to what is saved.
+    fn undo_unsaved(&self, pager: &Pager) {
+        if !Vault::has_saved_state(pager) {
+            self.restore_from_vault(VaultState::default());
+        } else if let Err(error) = self.load_vault(pager) {
+            tracing::error!(err = %error, "could not undo a user change");
+        }
+    }
+
+    /// Make several changes of users or rights with one save at the end. If
+    /// one of them or the save fails, none of them stays.
+    pub(crate) fn as_one_change<T>(
+        &self,
+        change: impl FnOnce() -> Result<T, AuthError>,
+    ) -> Result<T, AuthError> {
+        /// Also ends the wait after a panic, or nothing would be saved again.
+        struct Waiting<'a>(&'a parking_lot::Mutex<Option<bool>>);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                *self.0.lock() = None;
+            }
+        }
+
+        self.refuse_on_replica()?;
+        let store = self.data_store();
+        let _change = lock_changes(&store);
+        let pager = self.pager().filter(|_| self.is_vault_backed());
+        // Without a store there is no lock that keeps other changes out.
+        let (Some(pager), Some(_)) = (pager, &store) else {
+            return change();
+        };
+        if self.waiting_change.lock().is_some() {
+            return change();
+        }
+        *self.waiting_change.lock() = Some(false);
+        let waiting = Waiting(&self.waiting_change);
+        let result = change();
+        let changed = *self.waiting_change.lock() == Some(true);
+        drop(waiting);
+        if changed {
+            match &result {
+                Ok(_) => self.persist_to_vault()?,
+                Err(_) => self.undo_unsaved(&pager),
+            }
+        }
+        result
     }
 
     fn save_vault(
@@ -3086,19 +3165,25 @@ impl AuthStore {
         drop(users);
         if let Some((registry, grant, revocations)) = durable_grant {
             let (owner, key) = session_keys(&session.token).expect("new durable session token");
-            registry
-                .update(owner, |grants| {
-                    grants.retain(|_, grant| grant.expires_ms > now);
-                    grants.insert(key.clone(), grant.clone());
-                    true
-                })
-                .map_err(AuthError::Internal)?;
+            let saved = registry.update(owner, |grants| {
+                grants.retain(|_, grant| grant.expires_ms > now);
+                grants.insert(key.clone(), grant.clone());
+                true
+            });
+            match saved {
+                Ok(_) => self.report_saved_login(),
+                Err(error) if registry.is_local() => {
+                    self.keep_unsaved_login(&key, &grant, now, error)?
+                }
+                Err(error) => return Err(AuthError::Internal(error)),
+            }
             // A disable, role change, password change or delete revoked the
             // principal's grants after the read above but before this write
             // landed. Its revocation must win: otherwise re-enabling the
             // account (same stamp, same role) would resurrect this grant.
             // A revocation after this point clears the grant itself.
             if self.durable_revocation_count(&id) != revocations {
+                self.unsaved_logins.lock().grants.remove(&key);
                 registry
                     .update(owner, |grants| grants.remove(&key).is_some())
                     .map_err(AuthError::Internal)?;
@@ -3165,7 +3250,10 @@ impl AuthStore {
         if token.starts_with("rs_") {
             if let Some(registry) = self.credential_registry.read().as_ref() {
                 let (owner, key) = session_keys(token)?;
-                let grant = registry.get(owner, &key).ok()??;
+                let grant = match registry.get(owner, &key) {
+                    Ok(Some(grant)) => grant,
+                    _ => self.unsaved_logins.lock().grants.get(&key).cloned()?,
+                };
                 if grant.expires_ms <= now_ms() {
                     return None;
                 }
@@ -3622,9 +3710,11 @@ impl AuthStore {
             self.credential_registry.read().as_ref(),
             session_keys(token),
         ) {
-            registry
-                .update(owner, |grants| grants.remove(&key).is_some())
-                .map_err(AuthError::Internal)?;
+            if self.unsaved_logins.lock().grants.remove(&key).is_none() {
+                registry
+                    .update(owner, |grants| grants.remove(&key).is_some())
+                    .map_err(AuthError::Internal)?;
+            }
         }
         if let Some(session) = self.sessions.write().map_err(lock_err)?.remove(token) {
             if self.take_counted_session(token) {
@@ -3645,6 +3735,10 @@ impl AuthStore {
     /// Purge expired sessions (housekeeping).
     pub fn purge_expired_sessions(&self) -> usize {
         let now = now_ms();
+        self.unsaved_logins
+            .lock()
+            .grants
+            .retain(|_, grant| grant.expires_ms > now);
         if let Ok(mut sessions) = self.sessions.write() {
             let expired: Vec<Session> = sessions
                 .values()
@@ -4339,15 +4433,41 @@ impl AuthStore {
                 .lock()
                 .entry(id.clone())
                 .or_default() += 1;
+            // First the ones in memory: this cannot fail.
+            self.unsaved_logins.lock().grants.retain(|_, grant| {
+                UserId::from_parts(grant.tenant.as_deref(), &grant.username) != *id
+            });
             registry
-                .update(&owner_key(id), |grants| {
-                    let changed = !grants.is_empty();
-                    grants.clear();
-                    changed
-                })
+                .clear(&owner_key(id))
                 .map_err(AuthError::Internal)?;
         }
         Ok(())
+    }
+
+    fn keep_unsaved_login(
+        &self,
+        key: &str,
+        grant: &SessionGrant,
+        now: u128,
+        error: String,
+    ) -> Result<(), AuthError> {
+        let mut unsaved = self.unsaved_logins.lock();
+        if !unsaved.keep(key, grant, now) {
+            return Err(AuthError::Internal(error));
+        }
+        if !std::mem::replace(&mut unsaved.reported, true) {
+            tracing::warn!(
+                %error,
+                "logins cannot be saved. They work until the server stops, then these users must log in again. Check the free disk space"
+            );
+        }
+        Ok(())
+    }
+
+    fn report_saved_login(&self) {
+        if std::mem::take(&mut self.unsaved_logins.lock().reported) {
+            tracing::info!("logins are saved again");
+        }
     }
 
     /// Drop every live session belonging to `uid` (tenant + username match
@@ -5682,9 +5802,48 @@ impl AuthStore {
         out
     }
 
+    /// Delete the policies of a GRANT that belong to nobody. An older version
+    /// left one behind when a GRANT failed halfway.
+    pub(crate) fn delete_unattached_grant_policies(
+        &self,
+        revoker_tenant: Option<&str>,
+    ) -> Result<(), AuthError> {
+        let store = self.data_store();
+        let _change = lock_changes(&store);
+        let mut left: Vec<String> = self
+            .policies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|policy| policy.id.starts_with("_grant_"))
+            .filter(|policy| revoker_tenant.is_none() || policy.tenant.as_deref() == revoker_tenant)
+            .map(|policy| policy.id.clone())
+            .collect();
+        for ids in self
+            .user_attachments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            left.retain(|id| !ids.contains(id));
+        }
+        for ids in self
+            .group_attachments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            left.retain(|id| !ids.contains(id));
+        }
+        for id in &left {
+            self.delete_policy(id)?;
+        }
+        Ok(())
+    }
+
     /// Delete synthetic policies produced by SQL GRANT translation.
     /// REVOKE uses this to keep the IAM lane and the legacy grant table
-    /// in lock-step.
+    /// in lock-step. Returns how many were removed.
     ///
     /// `revoker_tenant` is the tenant of a tenant administrator: PUBLIC spans
     /// tenants, and only the grants of that tenant are theirs to remove.
@@ -5694,7 +5853,7 @@ impl AuthStore {
         resource: &Resource,
         actions: &[Action],
         revoker_tenant: Option<&str>,
-    ) -> usize {
+    ) -> Result<usize, AuthError> {
         let attached = match principal {
             GrantPrincipal::User(uid) => self
                 .user_attachments
@@ -5716,7 +5875,7 @@ impl AuthStore {
                 .unwrap_or_default(),
         };
         if attached.is_empty() {
-            return 0;
+            return Ok(0);
         }
 
         let mut delete_ids = Vec::new();
@@ -5740,13 +5899,10 @@ impl AuthStore {
             }
         }
 
-        let mut deleted = 0usize;
-        for id in delete_ids {
-            if self.delete_policy(&id).is_ok() {
-                deleted += 1;
-            }
+        for id in &delete_ids {
+            self.delete_policy(id)?;
         }
-        deleted
+        Ok(delete_ids.len())
     }
 
     /// Apply the `REDDB_POLICY_BREAK_GLASS` recovery path: install or
@@ -5964,6 +6120,22 @@ impl AuthStore {
             cache.insert(user.clone(), out.clone());
         }
         out
+    }
+
+    /// Whether `principal` can read or acknowledge the replication log. It holds
+    /// the rows of every tenant, so no policy gives it to a user with a tenant.
+    pub(crate) fn may_replicate(&self, principal: &UserId, action: &str) -> bool {
+        principal.tenant.is_none()
+            && matches!(
+                self.simulate(
+                    principal,
+                    action,
+                    &ResourceRef::new("cluster", "replication"),
+                    SimCtx::default(),
+                )
+                .decision,
+                iam_policies::Decision::Allow { .. } | iam_policies::Decision::AdminBypass
+            )
     }
 
     /// Run the policy simulator for a principal. Synthesises an
@@ -6257,6 +6429,9 @@ impl AuthStore {
     /// Snapshot policies + attachments into the vault KV. Called
     /// after every mutation.
     fn persist_iam_to_kv(&self) -> Result<(), AuthError> {
+        // The list and its save belong together.
+        let store = self.data_store();
+        let _change = lock_changes(&store);
         self.vault_kv_replace("red.iam.", self.iam_kv_entries())
     }
 
@@ -8729,6 +8904,7 @@ mod tests {
         struct Gate {
             state: Mutex<(bool, bool)>, // (arrived, released)
             cv: Condvar,
+            full: AtomicBool,
         }
         struct Gated(Arc<Gate>);
 
@@ -8768,6 +8944,9 @@ mod tests {
                 k: &str,
                 c: ConditionalPut,
             ) -> Result<BackendObjectVersion, BackendError> {
+                if self.0.full.load(Ordering::SeqCst) {
+                    return Err(BackendError::Transport("no space left".into()));
+                }
                 if std::thread::current().name() == Some("racing-login") {
                     let mut st = self.0.state.lock().unwrap();
                     if !st.1 {
@@ -8868,6 +9047,116 @@ mod tests {
                 store.validate_token(&session.token).is_none(),
                 "grant written after the demotion's revocation validates again after re-promotion"
             );
+        }
+
+        /// A login works while its file cannot be written, and everything that
+        /// ends a saved login ends this one too.
+        #[test]
+        fn a_login_works_while_the_disk_is_full() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("creds").to_str().unwrap().to_string();
+            let gate = Arc::new(Gate::default());
+            let start = || {
+                Some(Arc::new(CredentialRegistry::Local {
+                    backend: Arc::new(Gated(Arc::clone(&gate))),
+                    root: root.clone(),
+                    cache: Default::default(),
+                }))
+            };
+            let store = AuthStore::new(test_config());
+            *store.credential_registry.write() = start();
+            let id = UserId::platform("gail");
+            let full = |full: bool| gate.full.store(full, Ordering::SeqCst);
+            let works = |session: &Session| store.validate_token(&session.token).is_some();
+            let unsaved = || store.unsaved_logins.lock().grants.len();
+
+            type End = fn(&AuthStore, &Session);
+            let ends: [(&str, End); 6] = [
+                ("logout", |store, session| {
+                    store.revoke_session(&session.token).unwrap()
+                }),
+                ("own password", |store, _| {
+                    store.change_password("gail", "pw", "new").unwrap()
+                }),
+                ("password by an administrator", |store, _| {
+                    let id = UserId::platform("gail");
+                    store.set_password_by_admin(&id, "new").unwrap()
+                }),
+                ("DISABLE", |store, _| {
+                    let id = UserId::platform("gail");
+                    store.set_user_enabled(&id, false).unwrap();
+                    store.set_user_enabled(&id, true).unwrap();
+                }),
+                ("role", |store, _| {
+                    store.change_role("gail", Role::Read).unwrap();
+                    store.change_role("gail", Role::Write).unwrap();
+                }),
+                ("deleted and created again", |store, _| {
+                    store.delete_user("gail").unwrap();
+                    store.create_user("gail", "pw", Role::Write).unwrap();
+                }),
+            ];
+            for (name, end) in ends {
+                store.create_user("gail", "pw", Role::Write).unwrap();
+                full(false);
+                let saved = store.authenticate("gail", "pw").unwrap();
+                full(true);
+                let session = store.authenticate("gail", "pw").expect(name);
+                assert!(works(&saved) && works(&session), "{name}");
+                assert_eq!(unsaved(), 1, "{name}");
+                end(&store, &session);
+                assert!(!works(&session), "{name}");
+                assert_eq!(unsaved(), 0, "{name}");
+                assert_eq!(works(&saved), name == "logout", "{name}: the saved one");
+                store.delete_user("gail").unwrap();
+            }
+
+            store.create_user("gail", "pw", Role::Write).unwrap();
+            let session = store.authenticate("gail", "pw").unwrap();
+            let expire = |at: u128| {
+                for grant in store.unsaved_logins.lock().grants.values_mut() {
+                    grant.expires_ms = at;
+                }
+            };
+            expire(1);
+            assert!(!works(&session), "expired");
+            store.purge_expired_sessions();
+            assert_eq!(unsaved(), 0);
+
+            // Another start knows only what is saved.
+            let session = store.authenticate("gail", "pw").unwrap();
+            assert!(works(&session));
+            store.unsaved_logins.lock().grants.clear();
+            assert!(!works(&session));
+
+            // There is a limit, and room again once logins have expired.
+            let now = now_ms();
+            let grant = SessionGrant {
+                account: None,
+                username: "other".into(),
+                tenant: None,
+                role: "read".into(),
+                expires_ms: now + 60_000,
+            };
+            for number in 0..UnsavedLogins::MAX {
+                let key = number.to_string();
+                assert!(store.unsaved_logins.lock().keep(&key, &grant, now));
+            }
+            assert!(store.authenticate("gail", "pw").is_err());
+            assert_eq!(unsaved(), UnsavedLogins::MAX);
+            expire(1);
+            store.authenticate("gail", "pw").expect("room again");
+            assert_eq!(unsaved(), 1);
+
+            // With space again, logins are saved.
+            full(false);
+            assert!(store.unsaved_logins.lock().reported);
+            let session = store.authenticate("gail", "pw").unwrap();
+            assert!(!store.unsaved_logins.lock().reported);
+            *store.credential_registry.write() = start();
+            store.unsaved_logins.lock().grants.clear();
+            assert!(works(&session), "saved");
+            store.set_user_enabled(&id, false).unwrap();
         }
 
         /// Password change: the stamp (SCRAM salt) changes, so the late grant

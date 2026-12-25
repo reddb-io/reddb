@@ -25,7 +25,7 @@
 //! SELECT show_chunks('metrics');
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -39,7 +39,9 @@ use super::retention::parse_duration_ns;
 use crate::storage::engine::PageLocation;
 use crate::storage::unified::column_block::{write_column_block, ColumnBlockError, ColumnInput};
 use crate::storage::unified::segment_codec::ColumnSemantics;
+use crate::storage::{EntityData, UnifiedEntity};
 use reddb_types::types::DataType;
+use reddb_types::Value;
 
 /// Spec declared by `CREATE HYPERTABLE`.
 #[derive(Debug, Clone)]
@@ -61,6 +63,10 @@ pub struct HypertableSpec {
     /// to say the same thing at CREATE time without a separate
     /// `add_retention_policy` call.
     pub default_ttl_ns: Option<u64>,
+    /// Every stored row has its chunk in the list, so a query may skip what the
+    /// list doesn't cover. The lists of versions before v1.62.26 can miss the
+    /// chunks that were new when the server crashed.
+    pub chunks_complete: bool,
 }
 
 impl HypertableSpec {
@@ -74,6 +80,50 @@ impl HypertableSpec {
             time_column: time_column.into(),
             chunk_interval_ns: chunk_interval_ns.max(1),
             default_ttl_ns: None,
+            chunks_complete: false,
+        }
+    }
+
+    /// For a collection without rows: its list misses nothing.
+    pub fn with_complete_chunks(mut self) -> Self {
+        self.chunks_complete = true;
+        self
+    }
+
+    /// The time of a stored row on the axis of the chunks. `schema` names the
+    /// columns of a row that doesn't carry their names itself.
+    pub(crate) fn time_of(&self, entity: &UnifiedEntity, schema: Option<&[String]>) -> RowTime {
+        let row = match &entity.data {
+            EntityData::TimeSeries(point) => return self.on_axis(point.timestamp_ns),
+            EntityData::Row(row) => row,
+            _ => return RowTime::Missing,
+        };
+        let names = row.schema.as_ref().map(|names| names.as_slice()).or(schema);
+        if row.named.is_none() && names.is_none() {
+            return RowTime::NoChunk;
+        }
+        let column = || {
+            let at = names?
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&self.time_column))?;
+            row.columns.get(at)
+        };
+        match row.get_field(&self.time_column).or_else(column) {
+            Some(Value::Integer(time) | Value::BigInt(time) | Value::Timestamp(time)) => {
+                u64::try_from(*time).map_or(RowTime::NoChunk, |time| self.on_axis(time))
+            }
+            Some(Value::UnsignedInteger(time)) => self.on_axis(*time),
+            None | Some(Value::Null) => RowTime::Missing,
+            Some(_) => RowTime::NoChunk,
+        }
+    }
+
+    /// Queries compare the bounds of a chunk as signed numbers.
+    fn on_axis(&self, time: u64) -> RowTime {
+        if i64::try_from(self.chunk_end_exclusive(time)).is_ok() {
+            RowTime::At(time)
+        } else {
+            RowTime::NoChunk
         }
     }
 
@@ -239,6 +289,61 @@ impl ChunkMeta {
             Some(expiry) => now_ns >= expiry,
             None => false,
         }
+    }
+}
+
+/// Where a row stands on the time axis of its hypertable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowTime {
+    At(u64),
+    /// No range of times finds this row.
+    Missing,
+    /// A range can find this row, but no chunk can hold it: a time before 1970,
+    /// a number with a fraction, a text.
+    NoChunk,
+}
+
+struct StoredChunk {
+    end_ns_exclusive: u64,
+    rows: u64,
+    min_ts_ns: u64,
+    max_ts_ns: u64,
+}
+
+/// The chunks of some rows, by their start.
+#[derive(Default)]
+pub(crate) struct StoredChunks {
+    chunks: BTreeMap<u64, StoredChunk>,
+    rows_without_chunk: bool,
+}
+
+impl StoredChunks {
+    pub(crate) fn add(
+        &mut self,
+        spec: &HypertableSpec,
+        row: &UnifiedEntity,
+        schema: Option<&[String]>,
+    ) {
+        let timestamp_ns = match spec.time_of(row, schema) {
+            RowTime::At(time) => time,
+            RowTime::Missing => return,
+            RowTime::NoChunk => {
+                self.rows_without_chunk = true;
+                return;
+            }
+        };
+        let chunk = self
+            .chunks
+            .entry(spec.chunk_start(timestamp_ns))
+            .or_insert_with(|| StoredChunk {
+                end_ns_exclusive: spec.chunk_end_exclusive(timestamp_ns),
+                rows: 0,
+                min_ts_ns: timestamp_ns,
+                max_ts_ns: timestamp_ns,
+            });
+        chunk.rows += 1;
+        chunk.min_ts_ns = chunk.min_ts_ns.min(timestamp_ns);
+        chunk.max_ts_ns = chunk.max_ts_ns.max(timestamp_ns);
     }
 }
 
@@ -408,6 +513,8 @@ struct RegistryInner {
     columnar_blocks: BTreeMap<(String, u64), Arc<SealedColumnBlock>>,
     sql_projections: BTreeMap<String, Arc<SqlProjection>>,
     projection_seals: BTreeMap<String, reddb_file::physical_metadata::ProjectionSeal>,
+    /// The hypertables with a row whose time no chunk can hold.
+    rows_without_chunk: BTreeSet<String>,
 }
 
 impl RegistryInner {
@@ -582,6 +689,7 @@ impl HypertableRegistry {
         };
         guard.projection_seals.remove(&spec.name);
         guard.sql_projections.remove(&spec.name);
+        guard.rows_without_chunk.remove(&spec.name);
         guard.specs.insert(spec.name.clone(), spec);
     }
 
@@ -636,6 +744,82 @@ impl HypertableRegistry {
             .or_insert_with(|| ChunkMeta::new(id.clone(), end));
         meta.observe(timestamp_ns);
         Some(id)
+    }
+
+    /// List the chunks of rows that are about to be stored, without counting
+    /// the rows. If this came after the storing, a checkpoint in between would
+    /// save the rows with a list that doesn't have their chunk.
+    pub(crate) fn list_rows<'a>(
+        &self,
+        spec: &HypertableSpec,
+        rows: impl IntoIterator<Item = &'a UnifiedEntity>,
+        schema: Option<&[String]>,
+    ) {
+        let mut found = StoredChunks::default();
+        for row in rows {
+            found.add(spec, row, schema);
+        }
+        for chunk in found.chunks.values_mut() {
+            chunk.rows = 0;
+        }
+        self.add_stored_chunks(&spec.name, &found);
+    }
+
+    /// Add the chunks of rows that are in the storage. The rows of a chunk that
+    /// is on the list already can be counted there, so its count only grows to
+    /// the number of rows found.
+    pub(crate) fn add_stored_chunks(&self, hypertable: &str, found: &StoredChunks) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let inner = &mut *guard;
+        if found.rows_without_chunk {
+            if let Some(spec) = inner.specs.get_mut(hypertable) {
+                spec.chunks_complete = false;
+                inner.rows_without_chunk.insert(hypertable.to_string());
+            }
+        }
+        let mut changed = false;
+        for (&start_ns, stored) in &found.chunks {
+            let meta = inner
+                .chunks
+                .entry((hypertable.to_string(), start_ns))
+                .or_insert_with(|| {
+                    let id = ChunkId {
+                        hypertable: hypertable.to_string(),
+                        start_ns,
+                    };
+                    ChunkMeta::new(id, stored.end_ns_exclusive)
+                });
+            changed |= meta.row_count < stored.rows
+                || stored.min_ts_ns < meta.min_ts_ns
+                || meta.max_ts_ns < stored.max_ts_ns;
+            meta.row_count = meta.row_count.max(stored.rows);
+            meta.min_ts_ns = meta.min_ts_ns.min(stored.min_ts_ns);
+            meta.max_ts_ns = meta.max_ts_ns.max(stored.max_ts_ns);
+        }
+        if changed {
+            inner.projection_seals.remove(hypertable);
+            // The list says where rows are. It doesn't change what is known
+            // about the saved ones.
+            inner.forget_resident_projection(hypertable);
+        }
+    }
+
+    /// See [`HypertableSpec::chunks_complete`]. It stays `false` while the
+    /// table can have a row that no chunk holds.
+    pub(crate) fn set_chunks_complete(&self, hypertable: &str) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.rows_without_chunk.contains(hypertable) {
+            return;
+        }
+        if let Some(spec) = guard.specs.get_mut(hypertable) {
+            spec.chunks_complete = true;
+        }
     }
 
     /// Return every chunk for `hypertable`, oldest-first.

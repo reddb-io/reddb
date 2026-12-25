@@ -307,6 +307,58 @@ impl Drop for ContextGuard {
     }
 }
 
+/// Without parentheses these names read every collection, and the answer had one
+/// row for each stored record.
+#[test]
+fn session_names_without_parentheses_return_one_value() {
+    let _guard = ContextGuard;
+    clear_current_tenant();
+    clear_current_auth_identity();
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE people (id INTEGER, user TEXT)");
+    exec(
+        &rt,
+        "INSERT INTO people (id, user) VALUES (1, 'bob'), (2, 'eve'), (3, 'mallory')",
+    );
+    exec(
+        &rt,
+        "INSERT INTO notes DOCUMENT VALUES ({\"user\": \"trent\"})",
+    );
+    exec(&rt, "SET TENANT 'globex'");
+    set_current_auth_identity("alice".to_string(), Role::Read);
+    for (name, expected) in [
+        ("CURRENT_USER", "alice"),
+        ("current_user", "alice"),
+        ("SESSION_USER", "alice"),
+        ("USER", "alice"),
+        ("CURRENT_ROLE", "read"),
+        ("CURRENT_TENANT", "globex"),
+        ("UPPER(CURRENT_USER)", "ALICE"),
+    ] {
+        assert_eq!(
+            scalar(&rt, &format!("SELECT {name} AS value")),
+            Value::text(expected),
+            "{name}"
+        );
+    }
+    let both = exec(&rt, "SELECT CURRENT_USER, current_role");
+    assert_eq!(both.result.columns, ["CURRENT_USER", "current_role"]);
+    assert_eq!(both.result.records.len(), 1);
+    let user = exec(&rt, "SELECT user");
+    assert_eq!(user.result.columns, ["user"]);
+    assert_eq!(user.result.records.len(), 1);
+
+    // With a source it is the column.
+    assert_eq!(
+        scalar(&rt, "SELECT user AS value FROM people WHERE id = 2"),
+        Value::text("eve")
+    );
+    assert_eq!(
+        scalar(&rt, "SELECT id AS value FROM people WHERE user = 'bob'"),
+        Value::Integer(1)
+    );
+}
+
 #[test]
 fn volatile_session_and_password_functions_use_runtime_context() {
     let _guard = ContextGuard;
@@ -426,6 +478,109 @@ const CONTEXT_FUNCTIONS: &[&str] = &[
 ];
 
 const UUID_FUNCTIONS: &[&str] = &["GEN_RANDOM_UUID", "UUIDV7", "UUID_V7"];
+
+#[test]
+fn round_keeps_the_given_places_in_every_part_of_a_query() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE TABLE rounded (id INTEGER, f FLOAT, d DECIMAL, n INTEGER)",
+    );
+    exec(
+        &rt,
+        "INSERT INTO rounded (id, f, d, n) VALUES
+         (1, 2.345, 2.345, 1250), (2, 2.341, 2.341, 1249), (3, NULL, NULL, NULL)",
+    );
+
+    for (sql, expected) in [
+        ("SELECT ROUND(2.345, 2) AS value", Value::Float(2.35)),
+        ("SELECT ROUND(1234, -2) AS value", Value::Integer(1200)),
+        ("SELECT ROUND(2.345, NULL) AS value", Value::Null),
+        (
+            "SELECT ROUND(f, 2) AS value FROM rounded WHERE id = 1",
+            Value::Float(2.35),
+        ),
+        (
+            "SELECT ROUND(d, 2) AS value FROM rounded WHERE id = 1",
+            Value::Decimal(23_500),
+        ),
+        (
+            "SELECT ROUND(d) AS value FROM rounded WHERE id = 1",
+            Value::Decimal(20_000),
+        ),
+        (
+            "SELECT CEIL(d) AS value FROM rounded WHERE id = 1",
+            Value::Decimal(30_000),
+        ),
+        (
+            "SELECT ROUND(n, -2) AS value FROM rounded WHERE id = 1",
+            Value::Integer(1300),
+        ),
+        (
+            "SELECT ROUND(f, 2) AS value FROM rounded WHERE id = 3",
+            Value::Null,
+        ),
+        (
+            "SELECT id AS value FROM rounded WHERE ROUND(f, 2) = 2.35",
+            Value::Integer(1),
+        ),
+        (
+            "SELECT id AS value FROM rounded WHERE ROUND(n, -2) = 1200",
+            Value::Integer(2),
+        ),
+        (
+            "SELECT ROUND(a.f, 2) AS value FROM rounded a JOIN rounded b ON a.id = b.id
+             WHERE a.id = 1",
+            Value::Float(2.35),
+        ),
+    ] {
+        assert_eq!(scalar(&rt, sql), expected, "{sql}");
+    }
+
+    // Both rows round to 2.3, so the second key decides.
+    let sql = "SELECT id FROM rounded WHERE id < 3 ORDER BY ROUND(f, 1), id DESC";
+    let ids: Vec<_> = exec(&rt, sql)
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("id").cloned())
+        .collect();
+    assert_eq!(
+        ids,
+        [Some(Value::Integer(2)), Some(Value::Integer(1))],
+        "{sql}"
+    );
+
+    for sql in [
+        "SELECT ROUND(2.345, 1.5) AS value",
+        "SELECT ROUND(f, 1.5) AS value FROM rounded",
+        "SELECT id FROM rounded WHERE ROUND(f, 1.5) = 2.0",
+        "SELECT id FROM rounded ORDER BY ROUND(f, 1.5)",
+        "SELECT ROUND(a.f, 1.5) AS value FROM rounded a JOIN rounded b ON a.id = b.id",
+    ] {
+        let error = rt.execute_query(sql).expect_err(sql).to_string();
+        assert!(
+            error.contains("ROUND: the second argument must be a whole number"),
+            "{sql}: {error}"
+        );
+    }
+
+    // Text is refused when the view is read, not when it is stored.
+    exec(&rt, "CREATE TABLE labels (id INTEGER, label TEXT)");
+    exec(&rt, "INSERT INTO labels (id, label) VALUES (1, 'low')");
+    exec(
+        &rt,
+        "CREATE VIEW rounded_labels AS SELECT ROUND(label, 2) AS value FROM labels",
+    );
+    let error = rt
+        .execute_query("SELECT * FROM rounded_labels")
+        .expect_err("text is not a number")
+        .to_string();
+    assert!(
+        error.contains("ROUND: the first argument must be a number"),
+        "{error}"
+    );
+}
 
 #[test]
 fn every_catalog_function_has_a_public_sql_contract() {

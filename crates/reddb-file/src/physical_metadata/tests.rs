@@ -707,6 +707,7 @@ fn physical_metadata_core_contracts_round_trip() {
             sum_exact: false,
             value_types: Some(SealedValueTypes::Mixed),
         }),
+        chunks_complete: true,
         chunks: vec![PersistedPhysicalHypertableChunk {
             start_ns: 38,
             end_ns_exclusive: 39,
@@ -742,8 +743,11 @@ fn physical_metadata_core_contracts_round_trip() {
         })
     );
     legacy.as_object_mut().unwrap().remove("projection_seal");
+    legacy.as_object_mut().unwrap().remove("chunks_complete");
     let old = decode_persisted_physical_hypertable_json(&legacy.to_string()).unwrap();
     assert_eq!(old.projection_seal, None);
+    assert!(decoded_hypertable.chunks_complete);
+    assert!(!old.chunks_complete);
     assert_eq!(
         decoded_hypertable.chunks[0].columnar_page,
         Some(PhysicalPageLocation {

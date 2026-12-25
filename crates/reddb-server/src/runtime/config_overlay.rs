@@ -129,6 +129,31 @@ pub fn apply_config_file(store: &UnifiedStore, path: &str) -> usize {
     written
 }
 
+/// The first setting that asks for a login, with the place that holds it: a
+/// stored value, or the configuration file. Neither turns the login on.
+pub(crate) fn setting_that_asks_for_login(
+    store: &UnifiedStore,
+    path: &str,
+) -> Option<(String, &'static str)> {
+    use crate::auth::login_config::{asks_for_login, value_text, WITHOUT_EFFECT};
+    for key in WITHOUT_EFFECT {
+        let value = store.get_config(key).and_then(|value| value_text(&value));
+        if value.is_some_and(|value| asks_for_login(key, &value)) {
+            return Some((key.to_string(), "the stored settings"));
+        }
+    }
+    let file = std::fs::read_to_string(path).ok()?;
+    let mut settings = Vec::new();
+    flatten_json("", &crate::serde_json::from_str(&file).ok()?, &mut settings);
+    settings.into_iter().find_map(|(key, value)| {
+        let value = match &value {
+            JsonValue::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        asks_for_login(&key, &value).then_some((key, "the configuration file"))
+    })
+}
+
 /// Single-pass presence check so `apply_config_file` doesn't rescan
 /// red.config for every key.
 fn key_already_present(store: &UnifiedStore, key: &str) -> bool {
@@ -239,6 +264,37 @@ mod tests {
             Some(Value::UnsignedInteger(25))
         );
         assert!(coerce_env_value("storage.wal.max_interval_ms", "fast").is_none());
+    }
+
+    #[test]
+    fn a_setting_that_asks_for_a_login_is_found() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("config.json");
+        let path = path.to_str().expect("path");
+        let store = UnifiedStore::new();
+        let found = || setting_that_asks_for_login(&store, path);
+        assert_eq!(found(), None, "no file");
+        for (text, setting) in [
+            ("not JSON", None),
+            (
+                r#"{"auth": {"enabled": false, "require_auth": "off"}}"#,
+                None,
+            ),
+            (
+                r#"{"auth": {"require_auth": true}}"#,
+                Some("auth.require_auth"),
+            ),
+            (r#"{"auth.enabled": "yes"}"#, Some("auth.enabled")),
+        ] {
+            std::fs::write(path, text).expect("file");
+            let expected = setting.map(|name| (name.to_string(), "the configuration file"));
+            assert_eq!(found(), expected, "{text}");
+        }
+        store.set_config_tree("auth.require_auth", &crate::json!(false));
+        assert_eq!(found().map(|found| found.1), Some("the configuration file"));
+        store.set_config_tree("auth.require_auth", &crate::json!(true));
+        let expected = ("auth.require_auth".to_string(), "the stored settings");
+        assert_eq!(found(), Some(expected));
     }
 
     #[test]

@@ -2187,7 +2187,8 @@ fn compact_row_from_entity(
     }
     let row = entity.data.as_row()?;
 
-    let group_val = resolve_row_column(row, request.group_col_name, request.group_col_idx)
+    let group_val = row
+        .get_field_at(request.group_col_idx, request.group_col_name)
         .unwrap_or(&Value::Null);
     let (group_kind, group_raw) = match group_val {
         Value::Null => (GROUP_KIND_NULL, 0i64),
@@ -2207,7 +2208,7 @@ fn compact_row_from_entity(
         .zip(request.agg_col_indices.iter())
         .enumerate()
     {
-        if let Some(val) = resolve_row_column(row, col_name, col_idx) {
+        if let Some(val) = row.get_field_at(col_idx, col_name) {
             match val {
                 Value::Null => {}
                 Value::Integer(n) | Value::BigInt(n) => {
@@ -2244,22 +2245,6 @@ fn compact_row_from_entity(
         val_bits,
         flags,
     })
-}
-
-#[inline]
-fn resolve_row_column<'a>(
-    row: &'a reddb_engine::storage::entity::RowData,
-    col_name: &str,
-    col_idx: Option<usize>,
-) -> Option<&'a Value> {
-    if let Some(idx) = col_idx {
-        if row.named.is_none() {
-            if let Some(v) = row.columns.get(idx) {
-                return Some(v);
-            }
-        }
-    }
-    row.get_field(col_name)
 }
 
 fn resolve_repaired_base_row(

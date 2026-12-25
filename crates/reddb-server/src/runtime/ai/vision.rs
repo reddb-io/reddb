@@ -317,6 +317,7 @@ fn fetch_http_image(url: &str) -> RedDBResult<Vec<u8>> {
         .timeout_send_request(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(120)))
+        .max_redirects(0)
         .build()
         .into();
 

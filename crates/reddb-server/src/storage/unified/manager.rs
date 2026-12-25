@@ -321,8 +321,11 @@ mod tests {
             (
                 "runtime/search_graph.rs",
                 include_str!("../../runtime/search_graph.rs"),
-                0,
-                "search graph preparation uses snapshot visitors and gated hydration",
+                1,
+                "documented exception: the read of a whole graph also visits the rows on \
+                 disk. read_row keeps a row only if it is visible in the captured \
+                 snapshot; a replaced version only maps its old physical ID to a node \
+                 that is visible itself",
             ),
             (
                 "runtime/impl_search.rs",
