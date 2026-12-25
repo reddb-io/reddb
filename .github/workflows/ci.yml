@@ -10,7 +10,7 @@ env:
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 jobs:
   cut:
-    name: Long cut
+    name: Long cut, all lanes ahead
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -31,3 +31,8 @@ jobs:
             echo "turn $turn"
             cargo test --locked --profile release-fast -p reddb-io-server --lib -- --ignored --nocapture measure_a_cut_with_a_long_log 2>&1 | grep -E "CUT|panicked|test result|^error|assert|left|right"
           done
+      - name: Tests of the log
+        shell: bash
+        run: |
+          cargo test --locked --profile release-fast -p reddb-io-server --lib -- store::commit::tests checkpoint_wal wal_lane lanes 2>&1 | tee all.txt | grep -E "^test .*FAILED|panicked at|test result|^error" | cut -c1-300
+          grep -q "test result: ok" all.txt

@@ -818,6 +818,15 @@ impl CheckpointWalBoundary {
     fn primary_end(&self) -> u64 {
         self.lane_ends[0]
     }
+
+    /// Where the frames after the boundary begin in the WAL of a lane.
+    fn lane_end(&self, lane: usize) -> u64 {
+        if lane < self.lane_count {
+            self.lane_ends[lane]
+        } else {
+            reddb_file::WAL_FILE_HEADER_BYTES as u64
+        }
+    }
 }
 
 /// The WAL that replaces the live one at a cut: the frames the cut keeps, in
@@ -901,6 +910,55 @@ impl Drop for RetainedWal {
             let _ = std::fs::remove_file(&self.temporary);
         }
     }
+}
+
+/// The WAL that replaces the one of a secondary lane at a cut. Such a lane has
+/// neither page nor runtime frames, so everything behind the boundary is kept.
+/// Its file is removed unless it became the live one.
+struct RetainedLane {
+    temporary: PathBuf,
+    writer: Option<WalWriter>,
+    /// Everything between the boundary and this offset is copied.
+    until: u64,
+}
+
+impl RetainedLane {
+    fn writer(&mut self) -> io::Result<&mut WalWriter> {
+        self.writer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("retained WAL lane has no writer"))
+    }
+
+    /// Copy from where the last copy ended up to `end`, which is on disk.
+    fn copy_until(&mut self, lane_path: &Path, end: u64) -> io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut source = std::fs::File::open(lane_path)?;
+        source.seek(SeekFrom::Start(self.until))?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        while self.until < end {
+            let length = usize::try_from((end - self.until).min(buffer.len() as u64))
+                .map_err(|_| io::Error::other("invalid secondary WAL frame length"))?;
+            source.read_exact(&mut buffer[..length])?;
+            self.writer()?.append_bytes(&buffer[..length])?;
+            self.until += length as u64;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RetainedLane {
+    fn drop(&mut self) {
+        if self.writer.take().is_some() {
+            let _ = std::fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+/// What [`StoreCommitCoordinator::copy_wal_ahead`] copied for a cut.
+pub(super) struct CopiedWal {
+    primary: RetainedWal,
+    /// By lane. `None` for the primary, and for a lane with little to copy.
+    lanes: Vec<Option<RetainedLane>>,
 }
 
 pub(crate) struct StoreCommitCoordinator {
@@ -2553,7 +2611,7 @@ impl StoreCommitCoordinator {
         &self,
         boundary: CheckpointWalBoundary,
         runtime_snapshots_durable: bool,
-        ahead: Option<RetainedWal>,
+        ahead: Option<CopiedWal>,
     ) -> io::Result<Option<super::checkpoint_wal::KeptWalFrames>> {
         if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
             return Ok(None);
@@ -2570,36 +2628,57 @@ impl StoreCommitCoordinator {
         &self,
         boundary: CheckpointWalBoundary,
         runtime_snapshots_durable: bool,
-    ) -> Option<RetainedWal> {
-        /// The cut copies this much itself without anyone noticing.
+    ) -> Option<CopiedWal> {
+        /// The cut copies this much of a lane itself without anyone noticing.
         const LEFT_TO_THE_CUT: u64 = 64 * 1024;
         const ROUNDS_MAX: usize = 4;
         // Frames from before the boundary are kept: that is for the cut.
         if !runtime_snapshots_durable && self.runtime_wal_state.load(Ordering::Acquire) != 1 {
             return None;
         }
-        let copied = (|| -> io::Result<Option<RetainedWal>> {
-            let mut retained: Option<RetainedWal> = None;
-            for _ in 0..ROUNDS_MAX {
-                let end = self.primary().wal.lock().durable_lsn();
+        let copied = (|| -> io::Result<Option<CopiedWal>> {
+            let mut ahead = CopiedWal {
+                primary: self.begin_retained_wal(boundary, false)?,
+                lanes: self.lanes.iter().map(|_| None).collect(),
+            };
+            for round in 0..ROUNDS_MAX {
+                let ends: Vec<u64> = self
+                    .lanes
+                    .iter()
+                    .map(|lane| lane.wal.lock().durable_lsn())
+                    .collect();
                 if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
                     return Ok(None);
                 }
-                let mut ahead = match retained.take() {
-                    Some(ahead) if end.saturating_sub(ahead.until) < LEFT_TO_THE_CUT => {
-                        return Ok(Some(ahead));
-                    }
-                    Some(ahead) => ahead,
-                    None => self.begin_retained_wal(boundary, false)?,
-                };
-                if end < ahead.until {
-                    return Ok(Some(ahead));
+                let mut copied = false;
+                let left = ends[0].saturating_sub(ahead.primary.until);
+                if left >= LEFT_TO_THE_CUT || (round == 0 && left > 0) {
+                    ahead.primary.copy_until(&self.wal_path, ends[0])?;
+                    ahead.primary.writer()?.sync()?;
+                    copied = true;
                 }
-                ahead.copy_until(&self.wal_path, end)?;
-                ahead.writer()?.sync()?;
-                retained = Some(ahead);
+                for (idx, lane) in self.lanes.iter().enumerate().skip(1) {
+                    let from = match &ahead.lanes[idx] {
+                        Some(copy) => copy.until,
+                        None => boundary.lane_end(idx),
+                    };
+                    if ends[idx].saturating_sub(from) < LEFT_TO_THE_CUT {
+                        continue;
+                    }
+                    let mut copy = match ahead.lanes[idx].take() {
+                        Some(copy) => copy,
+                        None => self.begin_retained_lane(&lane.wal_path, from)?,
+                    };
+                    copy.copy_until(&lane.wal_path, ends[idx])?;
+                    copy.writer()?.sync()?;
+                    ahead.lanes[idx] = Some(copy);
+                    copied = true;
+                }
+                if !copied {
+                    break;
+                }
             }
-            Ok(retained)
+            Ok(Some(ahead))
         })();
         copied.unwrap_or_else(|error| {
             // Read while another cut replaced the file, or a real fault: the
@@ -2613,8 +2692,14 @@ impl StoreCommitCoordinator {
         &self,
         boundary: CheckpointWalBoundary,
         runtime_snapshots_durable: bool,
-        ahead: Option<RetainedWal>,
+        ahead: Option<CopiedWal>,
     ) -> io::Result<super::checkpoint_wal::KeptWalFrames> {
+        let (ahead, mut lanes_ahead) = match ahead {
+            Some(copied) if copied.primary.boundary == boundary => {
+                (Some(copied.primary), copied.lanes)
+            }
+            _ => (None, Vec::new()),
+        };
         let mut kept = vec![Vec::new(); self.lanes.len()];
         self.check_write_error()?;
         // Exclusive epoch write locks in strict ascending lane order `0..K`.
@@ -2764,16 +2849,18 @@ impl StoreCommitCoordinator {
         // Truncate or retain post-boundary tail frames on all secondary lanes `1..K`.
         let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         for (idx, lane) in self.lanes.iter().enumerate().skip(1) {
-            let lane_boundary = if idx < boundary.lane_count {
-                boundary.lane_ends[idx]
-            } else {
-                header_len
-            };
+            let lane_boundary = boundary.lane_end(idx);
             let mut lane_wal = lane.wal.lock();
             if lane_boundary != lane_wal.current_lsn() {
                 any_rewrite = true;
                 let end = lane_wal.current_lsn();
-                self.retain_secondary_lane_wal(&lane.wal_path, &mut lane_wal, lane_boundary)?;
+                let ahead = lanes_ahead.get_mut(idx).and_then(Option::take);
+                self.retain_secondary_lane_wal(
+                    &lane.wal_path,
+                    &mut lane_wal,
+                    lane_boundary,
+                    ahead,
+                )?;
                 kept[idx].push((lane_boundary, end, header_len));
             } else if lane_wal.current_lsn() > header_len || lane_wal.durable_lsn() > header_len {
                 if let Err(err) = lane_wal.truncate() {
@@ -2824,15 +2911,46 @@ impl StoreCommitCoordinator {
         lane_path: &Path,
         wal: &mut WalWriter,
         boundary: u64,
+        ahead: Option<RetainedLane>,
     ) -> io::Result<()> {
-        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut retained = match ahead {
+            Some(ahead) => ahead,
+            None => self.begin_retained_lane(lane_path, boundary)?,
+        };
+        retained.copy_until(lane_path, wal.current_lsn())?;
+        retained.writer()?.sync()?;
+        retained.writer()?.rename_to(lane_path)?;
+        *wal = retained
+            .writer
+            .take()
+            .ok_or_else(|| io::Error::other("retained WAL lane has no writer"))?;
+        Ok(())
+    }
+
+    /// An empty WAL of the same format beside the live one of a lane.
+    fn begin_retained_lane(&self, lane_path: &Path, boundary: u64) -> io::Result<RetainedLane> {
         static NEXT_LANE_TEMP: AtomicU64 = AtomicU64::new(0);
+        let (temporary, writer) = self.begin_retained_file(lane_path, &NEXT_LANE_TEMP)?;
+        Ok(RetainedLane {
+            temporary,
+            writer: Some(writer),
+            until: boundary,
+        })
+    }
+
+    /// Create the file a cut fills, with the header of the WAL at `live`.
+    fn begin_retained_file(
+        &self,
+        live: &Path,
+        number: &AtomicU64,
+    ) -> io::Result<(PathBuf, WalWriter)> {
+        use std::io::{Read, Write};
         let temporary = reddb_file::unified_wal_retain_temp_path(
-            lane_path,
+            live,
             reddb_file::host::instance_id(),
-            NEXT_LANE_TEMP.fetch_add(1, Ordering::Relaxed),
+            number.fetch_add(1, Ordering::Relaxed),
         )
-        .ok_or_else(|| io::Error::other("secondary WAL filename missing"))?;
+        .ok_or_else(|| io::Error::other("WAL filename missing"))?;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -2841,44 +2959,28 @@ impl StoreCommitCoordinator {
             options.mode(0o600);
         }
         let mut temp_file = options.open(&temporary)?;
-        let result = (|| -> io::Result<()> {
-            let mut source = std::fs::File::open(lane_path)?;
+        let writer = (|| -> io::Result<WalWriter> {
             let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
-            source.read_exact(&mut header)?;
-            let decoded_header = reddb_file::decode_wal_file_header(&header)
+            std::fs::File::open(live)?.read_exact(&mut header)?;
+            let decoded = reddb_file::decode_wal_file_header(&header)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            let mut retained = if decoded_header.version == reddb_file::WAL_FILE_VERSION_V4 {
+            if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
                 drop(temp_file);
-                WalWriter::open_preallocated_with_target(&temporary, self.prealloc_target_bytes)?
+                WalWriter::open_preallocated_with_target(&temporary, self.prealloc_target_bytes)
             } else {
                 temp_file.write_all(&header)?;
                 temp_file.sync_all()?;
                 drop(temp_file);
-                WalWriter::open(&temporary)?
-            };
-            let end = wal.current_lsn();
-            if boundary < end {
-                source.seek(SeekFrom::Start(boundary))?;
-                let mut buffer = [0u8; 64 * 1024];
-                let mut remaining = end - boundary;
-                while remaining > 0 {
-                    let length = usize::try_from(remaining.min(buffer.len() as u64))
-                        .map_err(|_| io::Error::other("invalid secondary WAL frame length"))?;
-                    source.read_exact(&mut buffer[..length])?;
-                    retained.append_bytes(&buffer[..length])?;
-                    remaining -= length as u64;
-                }
+                WalWriter::open(&temporary)
             }
-            drop(source);
-            retained.sync()?;
-            retained.rename_to(lane_path)?;
-            *wal = retained;
-            Ok(())
         })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
+        match writer {
+            Ok(writer) => Ok((temporary, writer)),
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                Err(error)
+            }
         }
-        result
     }
 
     /// Keep later logical writes and any runtime frames absent from the snapshot. The
@@ -2920,27 +3022,12 @@ impl StoreCommitCoordinator {
         boundary: CheckpointWalBoundary,
         retain_runtime: bool,
     ) -> io::Result<RetainedWal> {
-        use std::io::{Read, Write};
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let temporary = reddb_file::unified_wal_retain_temp_path(
-            &self.wal_path,
-            reddb_file::host::instance_id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
-        )
-        .ok_or_else(|| io::Error::other("WAL filename missing"))?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut temp_file = options.open(&temporary)?;
-        // From here on the file goes with `retained`, whatever fails.
-        let mut retained = RetainedWal {
+        let (temporary, writer) = self.begin_retained_file(&self.wal_path, &NEXT_TEMP)?;
+        Ok(RetainedWal {
             boundary,
             temporary,
-            writer: None,
+            writer: Some(writer),
             until: if retain_runtime {
                 reddb_file::WAL_FILE_HEADER_BYTES as u64
             } else {
@@ -2949,24 +3036,7 @@ impl StoreCommitCoordinator {
             retain_runtime,
             has_runtime: false,
             frames: Vec::new(),
-        };
-        let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
-        std::fs::File::open(&self.wal_path)?.read_exact(&mut header)?;
-        let decoded = reddb_file::decode_wal_file_header(&header)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        retained.writer = Some(if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
-            drop(temp_file);
-            WalWriter::open_preallocated_with_target(
-                &retained.temporary,
-                self.prealloc_target_bytes,
-            )?
-        } else {
-            temp_file.write_all(&header)?;
-            temp_file.sync_all()?;
-            drop(temp_file);
-            WalWriter::open(&retained.temporary)?
-        });
-        Ok(retained)
+        })
     }
 
     fn release_completed_ownership_wal(&self) -> io::Result<()> {
