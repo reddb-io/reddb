@@ -298,6 +298,25 @@ pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
 }
 
+impl DeferredStoreWalActions {
+    /// The first collection for which `wanted` holds and whose rows change.
+    pub(crate) fn changed_collection(&self, wanted: impl Fn(&str) -> bool) -> Option<&str> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                StoreWalAction::UpsertEntityRecord { collection, .. }
+                | StoreWalAction::DeleteEntityRecord { collection, .. }
+                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. } => {
+                    Some(collection.as_str())
+                }
+                _ => None,
+            })
+            .find(|collection| wanted(collection))
+    }
+}
+
 pub(crate) struct StoreWalCaptureGuard<'a> {
     active: bool,
     session: Option<&'a crate::storage::embedded::EmbeddedCommitSession>,
@@ -6190,6 +6209,20 @@ impl UnifiedStore {
             }
         });
         DeferredFsyncScope { store: self, owned }
+    }
+
+    /// Runs `f` outside the [`DeferredFsyncScope`] of this thread, so what it
+    /// logs is on disk when it returns. The leader of a group needs this: it
+    /// answers for the writes of other threads.
+    pub(crate) fn without_deferred_fsyncs<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Vec<DeferredGroupedFsync>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DEFERRED_GROUPED_FSYNCS.with(|cell| *cell.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow_mut().take()));
+        f()
     }
 
     pub(crate) fn complete_deferred_fsyncs(

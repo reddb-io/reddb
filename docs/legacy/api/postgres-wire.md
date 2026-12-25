@@ -5,8 +5,8 @@ pgAdmin, DBeaver, the JDBC driver, `pgx`, `asyncpg` — can connect
 without any RedDB-specific client.
 
 > [!WARNING]
-> In a cluster, create the table first and write only with SQL over `POST /query`.
-> Other writes [can be lost](../reference/limitations.md#known-issues).
+> In a cluster, create the table first, and write with SQL. Calls without SQL
+> [are refused there](../reference/limitations.md#known-issues).
 
 ## Starting the PG listener
 
@@ -42,6 +42,24 @@ DELETE FROM users WHERE id = 1;
 ROLLBACK TO SAVEPOINT s1;
 COMMIT;
 ```
+
+## Reads in a cluster
+
+This is about a `SELECT` on one table in a cluster with several writing servers.
+
+| | Every server has a copy of the whole table | A server has only a part of it |
+|---|---|---|
+| Outside a transaction | works | works |
+| `BEGIN ISOLATION LEVEL READ COMMITTED` | works | works |
+| `BEGIN` (it uses `REPEATABLE READ`), `SERIALIZABLE` | works for statements without parameters | refused with an error, except a read by key on the server that owns the row |
+
+- **With parameters, use `READ COMMITTED` or no transaction.**
+- After a refused read, send `ROLLBACK`.
+- Writes between `BEGIN` and `COMMIT` are refused in a cluster.
+- In a plain `BEGIN`, a read by key works, but a row that was confirmed a moment ago on another
+  server can be missing for a short time. Use `READ COMMITTED` if you need it at once.
+- **Many drivers send `BEGIN` themselves.** Set the isolation level of the driver to
+  `READ COMMITTED`.
 
 ## Authentication
 

@@ -822,7 +822,7 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
     );
     store.insert(
         "total_entities".to_string(),
-        JsonValue::Number(stats.store.total_entities as f64),
+        crate::presentation::catalog_json::count_json(stats.store.total_entities),
     );
     store.insert(
         "total_memory_bytes".to_string(),
@@ -830,7 +830,7 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
     );
     store.insert(
         "cross_ref_count".to_string(),
-        JsonValue::Number(stats.store.cross_ref_count as f64),
+        crate::presentation::catalog_json::count_json(stats.store.cross_ref_count),
     );
 
     let mut object = Map::new();

@@ -76,7 +76,9 @@ use super::aggregate::{base_function_name, is_aggregate_function, NativeAggregat
 use super::{is_universal_query_source, project_runtime_record_with_db, TableQuery};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::fast_hash::FastHashMap;
-use crate::runtime::join_filter::{evaluate_runtime_filter_result_with_db, resolve_runtime_field};
+use crate::runtime::join_filter::{
+    evaluate_runtime_filter_result_with_db, resolve_runtime_field, with_absent_fields,
+};
 use crate::runtime::runtime_table_record_from_entity_ref;
 use crate::RedDB;
 
@@ -2883,6 +2885,18 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             acc.matched_count += 1;
             return Ok(true);
         }
+        let record = with_absent_fields(
+            Some(db),
+            &record,
+            Some(table_name),
+            Some(table_alias),
+            |visit| {
+                let aggregated = agg_fallback_fields.iter().map(|(_, field)| field);
+                for field in group_field_refs.iter().chain(aggregated) {
+                    visit(field);
+                }
+            },
+        );
         let state = if group_count == 0 {
             &mut acc.scalar_state
         } else {

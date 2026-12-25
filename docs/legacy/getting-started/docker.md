@@ -217,9 +217,9 @@ the Compose contract visible. The server needs the certificate at every start.
       retries: 3
 ```
 
-`red health` exits non-zero when the port doesn't accept a connection. It sends no
-request, so it doesn't notice a server that no longer answers. To check that too, ask
-`/health/live` from outside the container.
+`red health --http` waits up to two seconds for HTTP 200 from `/health/live`.
+It can succeed while RedDB is still opening the database. Wait for `/health/ready`
+to return 200 before sending queries.
 Compose marks the container `unhealthy` after three consecutive failures.
 Adjust `interval` based on your platform's pull-image latency.
 
@@ -284,11 +284,11 @@ Then log in again.
    docker compose -f docker-compose.vault.yml up -d
    ```
 
-4. Verify health:
+4. Check readiness. If the database is still opening, wait and try again.
 
    ```bash
    docker compose -f docker-compose.vault.yml exec reddb \
-     red health --http --bind 127.0.0.1:5000
+     red health ready --http --bind 127.0.0.1:5000
    ```
 
    Then log in and compare the number of rows of a few tables.
@@ -471,13 +471,14 @@ to `docker exec` for debugging.
 The default image declares:
 
 ```dockerfile
-HEALTHCHECK --interval=10s --timeout=5s --retries=3 \
-  CMD red health --http --bind 127.0.0.1:5000 || exit 1
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
 ```
 
-`red health` checks whether the port accepts a connection. Use `red doctor` when you want
-the heavier operator check against `/admin/status` and `/metrics`; it applies
-operator-tunable thresholds, exits `0|1|2`, and needs a token if the server has an
+This checks liveness. For traffic, use [readiness](../reference/health.md#during-recovery).
+
+Use `red doctor` to check `/admin/status` and `/metrics` against the thresholds you set.
+It exits `0`, `1` or `2` and needs a token if the server has an
 administrator. Don't use it as a health check that restarts the container. See
 [`docs/api/cli.md#red-doctor`](../api/cli.md#red-doctor).
 

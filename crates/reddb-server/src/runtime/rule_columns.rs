@@ -371,12 +371,22 @@ pub(super) fn evaluate(
     }
     let mut renamed = None;
     for name in names {
-        if field_resolution::resolve_runtime_field(record, &FieldRef::column("", name), None, None)
+        let path = field_resolution::parse_runtime_document_path(name);
+        // The NULL of a field whose object the row lacks is no value of it.
+        let absent = path.len() > 1
+            && record.get(&path[0]).is_none()
+            && matches!(record.get(name), Some(Value::Null));
+        if !absent
+            && field_resolution::resolve_runtime_field(
+                record,
+                &FieldRef::column("", name),
+                None,
+                None,
+            )
             .is_some()
         {
             continue;
         }
-        let path = field_resolution::parse_runtime_document_path(name);
         let Some((column, inside)) = path.split_first() else {
             continue;
         };
@@ -581,6 +591,36 @@ mod tests {
                 ids(&runtime, &format!("SELECT id FROM {name} WHERE id > 1")),
                 [11, 21],
                 "{name}"
+            );
+        }
+    }
+
+    /// The object has another spelling, and the document has a field of the
+    /// same name as the one inside it.
+    #[test]
+    fn a_policy_finds_an_object_in_another_spelling_beside_a_field() {
+        let (runtime, _auth) = setup_auth_runtime();
+        let admin = |sql: &str| {
+            as_user("admin", Role::Admin, || runtime.execute_query(sql)).expect(sql);
+        };
+        for (name, policy) in [
+            ("negated", "NOT (box.state = 'shut')"),
+            ("filled", "COALESCE(box.state, 'open') = 'open'"),
+        ] {
+            admin(&format!("CREATE DOCUMENT {name}"));
+            for (id, state, inside) in [(1, "open", "shut"), (2, "shut", "open")] {
+                admin(&format!(
+                    r#"INSERT INTO {name} DOCUMENT VALUES ({{"id": {id}, "state": "{state}", "BOX": {{"state": "{inside}"}}}})"#
+                ));
+            }
+            admin(&format!(
+                "CREATE POLICY few ON DOCUMENTS OF {name} USING ({policy})"
+            ));
+            admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
+            assert_eq!(
+                ids(&runtime, &format!("SELECT id FROM {name}")),
+                [2],
+                "{policy}"
             );
         }
     }

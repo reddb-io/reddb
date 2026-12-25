@@ -138,7 +138,7 @@ The reason after the path is one of: `the data file does not exist`, `the data p
 Install or inspect a systemd unit.
 
 ```bash
-red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--path /var/lib/reddb/data.rdb]
+red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--path /var/lib/reddb/data.rdb] [--vault --require-auth --certificate-file /etc/reddb/certificate]
 ```
 
 | Flag | Short | Default | Description |
@@ -153,6 +153,24 @@ red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.
 | `--http` | | | Enable HTTP API in the service |
 | `--grpc-bind` | | | Explicit gRPC bind address |
 | `--http-bind` | | | Explicit HTTP bind address |
+| `--vault` | | | Keep users in the encrypted vault |
+| `--require-auth` | | | Require a login |
+| `--certificate-file` | | | Full path of the file with the vault certificate. The unit contains only the path |
+
+To require a login, use `--vault`, `--require-auth` and `--certificate-file` together. The service
+cannot read a certificate below `/home`, `/root`, `/run/user`, `/tmp` or `/var/tmp`.
+
+On a new installation, if the certificate file is missing or empty, `install` writes the unit and
+leaves the service stopped. Follow the printed steps to create the first administrator and save
+the certificate before starting the service.
+
+If the service is already running, `install` restarts it with the new options. This closes existing
+connections. If the requested certificate file is missing or empty, the command leaves the running
+process and its unit unchanged.
+
+After starting the service, `install` checks that the same process is still running five seconds
+later. If the check fails, run the `journalctl` command shown in the error. The new unit remains
+in place. Run `install` again with the previous options to restore them.
 
 Examples:
 
@@ -392,19 +410,36 @@ red status --path ./data.rdb
 
 ## red health
 
-Check whether a port of the server accepts a connection. The exit code is `0` if it does
-and `1` if not. The command sends no request. To check whether the server answers, ask
-`GET /health/live` or `GET /health/ready`.
+Use the first two commands to check whether the process answers. Use the third to
+decide when to send queries.
 
 ```bash
-red health [--bind host:port] [--grpc|--http]
+red health --http --bind 127.0.0.1:5000
+red health --grpc --bind 127.0.0.1:55055
+red health ready --http --bind 127.0.0.1:5000
 ```
 
-| Flag | Short | Description |
-|:-----|:------|:------------|
-| `--bind` | `-b` | Server address. Defaults to `127.0.0.1:5050` when no transport is selected |
-| `--grpc` | | Check the gRPC port |
-| `--http` | | Check the HTTP port |
+The command exits `0` on success and `1` on failure. The two-second limit covers
+name lookup, connection, handshake and reply together.
+
+| Command | What counts as success |
+|:--------|:-----------------------|
+| `red health --http` | HTTP 200 from `GET /health/live` |
+| `red health --grpc` | A successful `Health` RPC or the temporary liveness reply during recovery |
+| `red health ready --http` | HTTP 200 from `GET /health/ready` |
+
+The gRPC check asks only whether the listener answers. RedDB replies `alive`
+without collecting database diagnostics.
+The `ready` command uses HTTP, even when you supply `--grpc`.
+
+The dedicated plain HTTP and gRPC ports can answer liveness checks while the
+database is still opening. Readiness can time out then. To check startup separately, use
+[`GET /health/startup`](../reference/health.md#during-recovery).
+
+Use `--bind` (`-b`) to change the address. The commands above show the defaults
+for HTTP and gRPC. Without a transport flag, `red health` uses `127.0.0.1:5050`.
+RedWire and PostgreSQL can reject its HTTP request by closing the connection.
+That can count as a sign of life. Use an explicit transport to check the reply.
 
 ## red doctor
 

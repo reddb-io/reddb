@@ -674,7 +674,8 @@ impl RedDBServer {
             .admin_use_cases()
             .rebuild_indexes(collection.as_deref())
         {
-            Ok(indexes) => {
+            Ok(mut indexes) => {
+                self.runtime.leave_out_index_counts(&mut indexes);
                 json_response(200, crate::presentation::admin_json::indexes_json(&indexes))
             }
             Err(err) => json_error(400, err.to_string()),
@@ -766,7 +767,8 @@ impl RedDBServer {
         if name.trim().is_empty() {
             return json_error(400, "collection name cannot be empty");
         }
-        let snapshot = self.runtime.catalog();
+        let mut snapshot = self.runtime.catalog();
+        self.runtime.leave_out_row_counts(&mut snapshot);
         let descriptor = match snapshot.collections.iter().find(|c| c.name == name) {
             Some(d) => d,
             None => {
@@ -833,14 +835,22 @@ impl RedDBServer {
         let store = self.runtime.db().store();
         match store.get_collection(name) {
             Some(manager) => {
-                let count = manager.count();
+                let count =
+                    if crate::runtime::rls_injection::caller_reads_a_part(&self.runtime, name) {
+                        crate::catalog::COUNT_LEFT_OUT
+                    } else {
+                        manager.count()
+                    };
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
                 object.insert(
                     "collection".to_string(),
                     JsonValue::String(name.to_string()),
                 );
-                object.insert("entity_count".to_string(), JsonValue::Number(count as f64));
+                object.insert(
+                    "entity_count".to_string(),
+                    crate::presentation::catalog_json::count_json(count),
+                );
                 if let Some(default_ttl_ms) = self.runtime.db().collection_default_ttl_ms(name) {
                     object.insert(
                         "default_ttl_ms".to_string(),
@@ -1082,8 +1092,12 @@ mod b146_tests {
                     ),
                 ] {
                     let (status, text) = call(&f.server, token, method, path, body);
+                    // For a statement the engine checks the role.
+                    let by_role = path == "/query"
+                        && status == 400
+                        && text.contains("permission denied: principal=");
                     assert!(
-                        refused(status),
+                        refused(status) || by_role,
                         "{who}: {method} {path} {body}: {status} {text}"
                     );
                     assert!(
