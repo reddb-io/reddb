@@ -122,19 +122,18 @@ fn child(path: &Path, stage: &str, fault: &str) {
                 .map(|entry| u64::from(entry.page_id) * PAGE_SIZE as u64);
             assert!(home.is_some(), "recovery must contain the catalog root");
             let clear = Some(reddb_engine::storage::pager_io::dwb_zone_offset());
+            let faults = pager::PagerFaults::of_next_open();
             match fault {
-                "home-empty" => pager::test_fail_next_pager_write(home, 0),
-                "home-partial" => pager::test_fail_next_pager_write(home, 17),
+                "home-empty" => faults.fail_next_write(home, 0),
+                "home-partial" => faults.fail_next_write(home, 17),
                 // Recovery fences Ready in both superblocks before homes.
-                "home-sync" => {
-                    pager::test_fail_pager_sync_after(reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT)
-                }
-                "clear-empty" => pager::test_fail_next_pager_write(clear, 0),
-                "clear-partial" => pager::test_fail_next_pager_write(clear, 17),
+                "home-sync" => faults.fail_sync_after(reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT),
+                "clear-empty" => faults.fail_next_write(clear, 0),
+                "clear-partial" => faults.fail_next_write(clear, 17),
                 // Ready headers, home barrier, then Consumed headers precede clear.
-                "clear-sync" => pager::test_fail_pager_sync_after(
-                    2 * reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT + 1,
-                ),
+                "clear-sync" => {
+                    faults.fail_sync_after(2 * reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT + 1)
+                }
                 _ => panic!("unknown recovery fault {fault}"),
             }
             let error = match open(path) {
