@@ -77,6 +77,8 @@ def case(name, red, large):
         text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read()[mark:])
         after = metrics(); print("  METRICS", json.dumps({k: round(v - before.get(k, 0), 3) for k, v in after.items() if v != before.get(k, 0)}), flush=True)
         if large: gaps(text, seen, end - SECONDS)
+        print("  LONG LINES", *[l[:420] for l in text.splitlines() if re.search(r"B1016 checkpoint us=[0-9]{6,}|held_ms=[0-9]{4,}|WARN|ERROR|checkpoint held", l)][:60], sep="
+    ", flush=True)
         num = lambda pattern: [int(x) for x in re.findall(pattern, text)]
         inside = [tuple(map(int, x)) for x in re.findall(r"B1016 rows=\d+ rows_locked_ms=(\d+) prepared_ms=(\d+) fence_ms=(\d+)", text)]; ended = [tuple(map(int, x)) for x in re.findall(r"B1016 written_ms=(\d+) indexed_ms=(\d+)", text)]
         gate = [(int(a), int(b)) for a, b in re.findall(r"B1016 gate waited_ms=(\d+) held_ms=(\d+)", text)]
