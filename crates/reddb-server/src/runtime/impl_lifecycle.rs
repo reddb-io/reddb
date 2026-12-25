@@ -579,6 +579,7 @@ impl RedDBRuntime {
                 memory_reservations: parking_lot::Mutex::new(
                     super::memory_admission::MemoryReservations::default(),
                 ),
+                memory_count: super::memory_accounting::LastCount::default(),
                 last_accounting_fingerprint: AtomicU64::new(0),
                 accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),

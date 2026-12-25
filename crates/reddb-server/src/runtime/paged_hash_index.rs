@@ -824,6 +824,15 @@ impl HashProjection {
         if entity.xmax != 0 {
             return Ok(None);
         }
+        self.key_of_any_version(entity, bytes_max)
+    }
+    /// The key of `entity`, also when an update or a deletion has stamped it.
+    /// Whether the stamp counts is up to the reader.
+    fn key_of_any_version(
+        &self,
+        entity: &UnifiedEntity,
+        bytes_max: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         match (&entity.kind, &entity.data) {
             (EntityKind::TableRow { .. }, EntityData::Row(row)) => {
                 if let Some(named) = &row.named {
@@ -1473,6 +1482,18 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
     }
 
+    fn overlay_adopt_raw(&self, key: &[u8], entity_id: EntityId) {
+        if key.len() <= self.projection.key_bytes_max && !self.overlay.is_touched(entity_id) {
+            self.overlay.insert(key.to_vec(), entity_id);
+        }
+    }
+
+    fn overlay_adopt(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
+        if let Ok(Some(key)) = self.projection.raw_key_from_fields(entity_id, fields) {
+            self.overlay_adopt_raw(&key, entity_id);
+        }
+    }
+
     fn overlay_delete_raw(&self, entity_id: EntityId) {
         self.overlay.remove(entity_id);
     }
@@ -1691,7 +1712,7 @@ impl RuntimeHashIndex {
         }
         Ok(self
             .projection
-            .raw_key(entity, read_bytes_max)
+            .key_of_any_version(entity, read_bytes_max)
             .map_err(storage_error)?
             .as_deref()
             == Some(key))
@@ -1807,6 +1828,9 @@ impl RuntimeHashIndex {
                 }
             });
             match resident {
+                Some(Ok(ProbeOutcome::Fenced)) if self.overlay.is_touched(*id) => {
+                    return Ok(Unfenced::Retry);
+                }
                 Some(Ok(ProbeOutcome::Fenced)) => return Ok(Unfenced::Fenced),
                 Some(Ok(ProbeOutcome::Matched(matched_id))) => {
                     ids.try_reserve(1).map_err(read_error)?;
@@ -1819,7 +1843,11 @@ impl RuntimeHashIndex {
                     .map_err(storage_error)?
                 {
                     Some(entity) if position < untouched_published && entity.xmax != 0 => {
-                        return Ok(Unfenced::Fenced);
+                        return Ok(if self.overlay.is_touched(*id) {
+                            Unfenced::Retry
+                        } else {
+                            Unfenced::Fenced
+                        });
                     }
                     Some(entity) => {
                         if matches(&entity)? {
@@ -1853,21 +1881,14 @@ impl RuntimeHashIndex {
         runtime: &RedDBRuntime,
         limit: usize,
     ) -> Result<(super::memory_admission::QueryBufferReservation, usize), HashIndexError> {
-        use std::sync::atomic::Ordering;
         let scratch = limit.saturating_mul(self.projection.probe_workspace_factor());
         if !runtime
-            .inner
-            .accounting_has_pending_reservations
-            .load(Ordering::Acquire)
+            .memory_accounting()
+            .has_plenty_of_room(scratch as u64)
+            && runtime.nothing_changed_since_last_count()
         {
-            let cached = runtime
-                .inner
-                .last_accounting_fingerprint
-                .load(Ordering::Acquire);
-            if cached != 0 && cached == runtime.accounting_state_fingerprint() {
-                if let Some(reservation) = runtime.try_reserve_query_buffer_from_sample(scratch) {
-                    return Ok((reservation, limit));
-                }
+            if let Some(reservation) = runtime.try_reserve_query_buffer_from_sample(scratch) {
+                return Ok((reservation, limit));
             }
         }
         runtime
@@ -1897,12 +1918,11 @@ impl RuntimeHashIndex {
         limit: usize,
         visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<Option<()>, HashIndexError> {
-        let store = runtime.db().store();
         let (_scratch, read_bytes_max) = self.reserve_index_probe_fast(runtime, limit)?;
         let matches = |entity: &UnifiedEntity| self.matches_probe_key(entity, key, read_bytes_max);
         for _ in 0..UNFENCED_ATTEMPTS {
             match self.unfenced_lookup_entities(
-                &store,
+                runtime,
                 manager,
                 key,
                 &matches,
@@ -1919,7 +1939,7 @@ impl RuntimeHashIndex {
 
     fn unfenced_lookup_entities(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        runtime: &RedDBRuntime,
         manager: &crate::storage::unified::SegmentManager,
         key: &[u8],
         matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
@@ -1929,6 +1949,7 @@ impl RuntimeHashIndex {
         use std::sync::atomic::Ordering;
         const MULTI_CANDIDATE_INLINE_MAX: usize = 8;
 
+        let store = runtime.db().store();
         let generation = self.generation.0.load(Ordering::Acquire);
         if (generation & 1) != 0 {
             return Ok(UnfencedEntities::Retry);
@@ -1953,7 +1974,7 @@ impl RuntimeHashIndex {
                 (0usize, Vec::new())
             } else {
                 let Some(index) =
-                    self.resolve_published_secondary_for_candidates(store, manager, generation)
+                    self.resolve_published_secondary_for_candidates(&store, manager, generation)
                 else {
                     return Ok(UnfencedEntities::Fallback);
                 };
@@ -1996,6 +2017,19 @@ impl RuntimeHashIndex {
         if candidates.is_empty() {
             return Ok(UnfencedEntities::Done);
         }
+        // The writer of a stamped row commits after its new row is in the
+        // overlay. While it has not committed, the stamped row is the answer:
+        // `visit` accepts a row by the same transaction state.
+        let replaced = |entity: &UnifiedEntity| {
+            entity.xmax != 0 && !runtime.snapshot_manager().is_active(entity.xmax)
+        };
+        let after_replaced = |id: EntityId| {
+            if self.overlay.is_touched(id) {
+                UnfencedEntities::Retry
+            } else {
+                UnfencedEntities::Fallback
+            }
+        };
 
         // Common single-candidate path (PK / unique point lookups): verify and
         // deliver `&UnifiedEntity` directly with zero extra `Vec` allocation,
@@ -2008,7 +2042,7 @@ impl RuntimeHashIndex {
                 Done,
             }
             let resident = manager.get_with(id, |entity| {
-                if is_published && entity.xmax != 0 {
+                if is_published && replaced(entity) {
                     Ok(SingleOutcome::Fallback)
                 } else {
                     if matches(entity)? {
@@ -2018,13 +2052,11 @@ impl RuntimeHashIndex {
                 }
             });
             return match resident {
-                Some(Ok(SingleOutcome::Fallback)) => Ok(UnfencedEntities::Fallback),
+                Some(Ok(SingleOutcome::Fallback)) => Ok(after_replaced(id)),
                 Some(Ok(SingleOutcome::Done)) => Ok(UnfencedEntities::Done),
                 Some(Err(err)) => Err(err),
                 None => match manager.try_get(id, read_bytes_max).map_err(storage_error)? {
-                    Some(entity) if is_published && entity.xmax != 0 => {
-                        Ok(UnfencedEntities::Fallback)
-                    }
+                    Some(entity) if is_published && replaced(&entity) => Ok(after_replaced(id)),
                     Some(entity) => {
                         if matches(&entity)? {
                             let _ = visit(&entity);
@@ -2069,7 +2101,7 @@ impl RuntimeHashIndex {
                 Skipped,
             }
             let resident = manager.get_with(id, |entity| {
-                if is_published && entity.xmax != 0 {
+                if is_published && replaced(entity) {
                     Ok(MultiOutcome::Fallback)
                 } else if matches(entity)? {
                     Ok(MultiOutcome::Matched(entity.clone()))
@@ -2078,7 +2110,7 @@ impl RuntimeHashIndex {
                 }
             });
             match resident {
-                Some(Ok(MultiOutcome::Fallback)) => return Ok(UnfencedEntities::Fallback),
+                Some(Ok(MultiOutcome::Fallback)) => return Ok(after_replaced(id)),
                 Some(Ok(MultiOutcome::Matched(entity))) => {
                     retained_bytes = retained_bytes.saturating_add(
                         crate::storage::unified::memory_size::entity_bytes(&entity),
@@ -2091,8 +2123,8 @@ impl RuntimeHashIndex {
                 Some(Ok(MultiOutcome::Skipped)) => {}
                 Some(Err(err)) => return Err(err),
                 None => match manager.try_get(id, read_bytes_max).map_err(storage_error)? {
-                    Some(entity) if is_published && entity.xmax != 0 => {
-                        return Ok(UnfencedEntities::Fallback);
+                    Some(entity) if is_published && replaced(&entity) => {
+                        return Ok(after_replaced(id));
                     }
                     Some(entity) => {
                         if matches(&entity)? {
@@ -3301,6 +3333,204 @@ mod tests {
             assert_eq!(visible(key), rows, "{key} after publication");
         }
         assert_eq!(scans(), before);
+    }
+
+    /// An `UPDATE` stamps the old row before it waits for the disk. A read of
+    /// this row must not wait for the publication lock and walk the collection.
+    #[test]
+    fn a_key_whose_row_is_being_changed_is_read_without_walking_the_collection() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        let directory = tempfile::tempdir().expect("changed row fixture");
+        let path = directory.path().join("changed.rdb");
+        {
+            let seed = replay_runtime(&path);
+            for sql in [
+                "CREATE TABLE changed (id INTEGER PRIMARY KEY, code INTEGER, n INTEGER)",
+                "CREATE INDEX changed_code ON changed (code) USING HASH",
+                "INSERT INTO changed (id, code, n) VALUES (1, 10, 0), (2, 20, 0), (3, 30, 0)",
+            ] {
+                seed.execute_query(sql).expect(sql);
+            }
+            seed.flush().expect("publish the base");
+        }
+        let runtime = replay_runtime(&path);
+        let by_id = "SELECT n FROM changed WHERE id = $1";
+        let by_code = "SELECT n FROM changed WHERE code = $1";
+        // What another connection reads, the walks this takes, and whether a
+        // read by the primary key took the short way. The long way reads the
+        // table while a writer is active.
+        let read = |sql: &str, key: i64| {
+            runtime.invalidate_result_cache();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        set_current_connection_id(77);
+                        let records = runtime
+                            .execute_query_with_params(sql, &[Value::Integer(key)])
+                            .expect(sql)
+                            .result
+                            .records;
+                        let numbers: Vec<_> =
+                            records.iter().map(|row| row.get("n").cloned()).collect();
+                        let (short_way, _) =
+                            crate::runtime::impl_fast_path::fast_point_lookup_test_counters();
+                        let walks = SCANNING_LOOKUPS.with(std::cell::Cell::get);
+                        (numbers, walks, sql == by_id && short_way == 1)
+                    })
+                    .join()
+                    .expect("reader")
+            })
+        };
+        let found = |n: i64| (vec![Some(Value::Integer(n))], 0, true);
+        let found_by_code = |n: i64| (vec![Some(Value::Integer(n))], 0, false);
+        assert_eq!(read(by_id, 1), found(0));
+
+        // The one-row way: logged, not committed.
+        let (logged, is_logged) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let runtime = &runtime;
+            let writer = scope.spawn(move || {
+                crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || {
+                    logged.send(()).expect("test waits");
+                    let _ = may_go_on.recv_timeout(std::time::Duration::from_secs(20));
+                })));
+                runtime.execute_query_with_params(
+                    "UPDATE changed SET n = n + 1 WHERE id = $1",
+                    &[Value::Integer(1)],
+                )
+            });
+            is_logged
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the update took the one-row way");
+            assert_eq!(read(by_id, 1), found(0), "while the update waits");
+            assert_eq!(
+                read(by_code, 10),
+                found_by_code(0),
+                "while the update waits"
+            );
+            go_on.send(()).expect("writer waits");
+            let updated = writer.join().expect("writer").expect("update");
+            assert_eq!(updated.affected_rows, 1);
+        });
+        assert_eq!(read(by_id, 1), found(1));
+        assert_eq!(read(by_code, 10), found_by_code(1));
+
+        // An open transaction.
+        set_current_connection_id(5);
+        for sql in [
+            "BEGIN",
+            "UPDATE changed SET n = 7 WHERE id = 2",
+            "DELETE FROM changed WHERE id = 3",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        // The index already names the new version of this row only, so this read
+        // may take the long way. Its answer is the same.
+        assert_eq!(read(by_id, 2).0, found(0).0, "beside an open transaction");
+        assert_eq!(read(by_id, 3), found(0), "beside an open transaction");
+        runtime.execute_query("COMMIT").expect("commit");
+        assert_eq!(read(by_id, 2), found(7));
+        assert_eq!(read(by_id, 3).0, Vec::new());
+    }
+
+    /// The index now offers a row whose writer has not finished. Which version
+    /// a read by key returns still depends on its own snapshot alone.
+    #[test]
+    fn a_read_by_key_beside_a_waiting_write_follows_its_snapshot() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        const OLD: u64 = 78;
+        const NEW: u64 = 77;
+        const WRITER: u64 = 5;
+        let directory = tempfile::tempdir().expect("snapshot fixture");
+        let path = directory.path().join("snapshot.rdb");
+        {
+            let seed = replay_runtime(&path);
+            for sql in [
+                "CREATE TABLE seen (id INTEGER PRIMARY KEY, code INTEGER, n INTEGER)",
+                "CREATE INDEX seen_code ON seen (code) USING HASH",
+                "INSERT INTO seen (id, code, n) VALUES (1, 10, 0), (2, 20, 0)",
+            ] {
+                seed.execute_query(sql).expect(sql);
+            }
+            seed.flush().expect("publish the base");
+        }
+        let runtime = replay_runtime(&path);
+        let run = |connection: u64, sql: &str| {
+            set_current_connection_id(connection);
+            runtime.execute_query(sql).expect(sql);
+        };
+        // The numbers of the row, found by its primary key and by its code.
+        let read = |connection: u64, id: i64, code: i64| {
+            set_current_connection_id(connection);
+            runtime.invalidate_result_cache();
+            let [by_id, by_code] = [("id", id), ("code", code)].map(|(column, key)| {
+                let sql = format!("SELECT n FROM seen WHERE {column} = $1");
+                let answer = runtime
+                    .execute_query_with_params(&sql, &[Value::Integer(key)])
+                    .expect(&sql);
+                let rows = answer.result.records.iter();
+                rows.map(|row| row.get("n").cloned()).collect::<Vec<_>>()
+            });
+            assert_eq!(by_id, by_code, "connection {connection}, row {id}");
+            by_id
+        };
+        let found = |n: i64| vec![Some(Value::Integer(n))];
+        let nothing: Vec<Option<Value>> = Vec::new();
+
+        // A transaction that begins while the update waits for the disk.
+        let (logged, is_logged) = channel();
+        let (go_on, may_go_on) = channel::<()>();
+        std::thread::scope(|scope| {
+            let runtime = &runtime;
+            let writer = scope.spawn(move || {
+                crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || {
+                    logged.send(()).expect("test waits");
+                    let _ = may_go_on.recv_timeout(Duration::from_secs(20));
+                })));
+                runtime.execute_query_with_params(
+                    "UPDATE seen SET n = n + 1 WHERE id = $1",
+                    &[Value::Integer(1)],
+                )
+            });
+            is_logged
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the update took the one-row way");
+            run(OLD, "BEGIN");
+            assert_eq!(read(OLD, 1, 10), found(0), "while the update waits");
+            assert_eq!(read(NEW, 1, 10), found(0), "while the update waits");
+            go_on.send(()).expect("writer waits");
+            writer.join().expect("writer").expect("update");
+        });
+        assert_eq!(read(OLD, 1, 10), found(0), "the snapshot is older");
+        assert_eq!(read(NEW, 1, 10), found(1));
+
+        // Writes of a transaction, before and after it commits.
+        for sql in [
+            "BEGIN",
+            "UPDATE seen SET n = 7 WHERE id = 2",
+            "INSERT INTO seen (id, code, n) VALUES (4, 40, 9)",
+        ] {
+            run(WRITER, sql);
+        }
+        for reader in [OLD, NEW] {
+            assert_eq!(read(reader, 2, 20), found(0), "before the commit");
+            assert_eq!(read(reader, 4, 40), nothing, "before the commit");
+        }
+        assert_eq!(read(WRITER, 2, 20), found(7), "its own write");
+        assert_eq!(read(WRITER, 4, 40), found(9), "its own write");
+        run(WRITER, "COMMIT");
+        assert_eq!(read(OLD, 2, 20), found(0), "the snapshot is older");
+        assert_eq!(read(OLD, 4, 40), nothing, "the snapshot is older");
+        assert_eq!(read(NEW, 2, 20), found(7));
+        assert_eq!(read(NEW, 4, 40), found(9));
+
+        run(OLD, "COMMIT");
+        for (id, code, n) in [(1, 10, 1), (2, 20, 7), (4, 40, 9)] {
+            assert_eq!(read(OLD, id, code), found(n), "a new snapshot");
+        }
     }
 
     #[test]
