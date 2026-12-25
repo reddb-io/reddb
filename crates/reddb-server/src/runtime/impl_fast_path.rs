@@ -114,6 +114,23 @@ pub(crate) struct FastParamUpdatePlan {
     statement: QueryExpr,
 }
 
+impl FastParamUpdatePlan {
+    /// Whether nobody has replaced version `id` since it was read. `cold` is
+    /// what `try_get_cold_with_metadata` gave for it, if it came from disk.
+    /// Ask under the publication lock: nobody else replaces a version then. If
+    /// another writer was first, the full executor reports the conflict.
+    fn is_still_current(
+        &self,
+        id: crate::storage::unified::EntityId,
+        cold: &Option<(Option<crate::storage::Metadata>, u64)>,
+    ) -> bool {
+        match cold {
+            Some((_, revision)) => self.manager.is_cold_unchanged(id, *revision),
+            None => self.manager.get_with(id, |old| old.xmax == 0) == Some(true),
+        }
+    }
+}
+
 /// `INSERT INTO <table> (<columns>) VALUES (...)` and no other clause.
 fn is_plain_row_insert(insert: &reddb_rql::ast::InsertQuery) -> bool {
     insert.entity_type == reddb_rql::ast::InsertEntityType::Row
@@ -1693,6 +1710,10 @@ thread_local! {
     /// committed. A hook of the index store turns the fast way off.
     pub(crate) static FAST_UPDATE_LOGGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Called when a fast update of this thread has read its row and not yet
+    /// locked the store to replace it.
+    pub(crate) static FAST_UPDATE_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether the text before `WHERE` selects the plain row.
@@ -2103,14 +2124,11 @@ impl RedDBRuntime {
 
     #[inline]
     fn fast_param_update_context_eligible(&self) -> bool {
-        // An UPDATE in a transaction needs its snapshot and its undo record. On
-        // a primary the full executor logs the new version and the record for
-        // the replicas as one write, so a crash keeps both or neither (B-452).
+        // An UPDATE in a transaction needs its snapshot and its undo record.
         !self
             .inner
             .transaction_state
             .in_transaction(current_connection_id())
-            && self.primary_replication().is_none()
             && self.fast_param_insert_context_eligible()
     }
 
@@ -5087,16 +5105,28 @@ impl RedDBRuntime {
         // Install into SegmentManager & enqueue into WAL under `vault_publication_lock`,
         // then IMMEDIATELY drop `vault_publication_lock` BEFORE waiting on `fdatasync`
         // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
-        let persist_res = {
-            let publication = store.lock_publication_for_collection(&plan.table);
-            // Under this lock nobody else replaces a version. Another writer may
-            // have done it since the row was read: the full executor then
-            // reports the conflict.
-            let still_current = match &cold_old_hint {
-                Some((_, revision)) => plan.manager.is_cold_unchanged(old_id, *revision),
-                None => plan.manager.get_with(old_id, |old| old.xmax == 0) == Some(true),
+        #[cfg(test)]
+        if let Some(pause) = FAST_UPDATE_READ.take() {
+            pause();
+        }
+        let mut records = self.statement_records(1);
+        let persist_res = if let Some(records) = &mut records {
+            let logged = self.log_point_update_with_record(
+                plan,
+                old_version,
+                new_version,
+                cold_old_hint,
+                coerced_pk.as_ref(),
+                xid,
+            );
+            let Some(logged) = logged else {
+                snap_mgr.rollback(xid);
+                return None;
             };
-            if !still_current {
+            logged.map(|last_lsn| records.last_lsn = last_lsn)
+        } else {
+            let publication = store.lock_publication_for_collection(&plan.table);
+            if !plan.is_still_current(old_id, &cold_old_hint) {
                 drop(publication);
                 snap_mgr.rollback(xid);
                 return None;
@@ -5120,6 +5150,7 @@ impl RedDBRuntime {
                 }
                 Err(error) => Err(error),
             }
+            .map_err(|error| RedDBError::Internal(error.to_string()))
         };
         if let Err(error) = persist_res {
             let _ = self.revive_versioned_update(
@@ -5130,7 +5161,7 @@ impl RedDBRuntime {
                 0,
                 topology_lock.read_recursive(),
             );
-            return Some(Err(RedDBError::Internal(error.to_string())));
+            return Some(Err(error));
         }
 
         #[cfg(test)]
@@ -5178,6 +5209,11 @@ impl RedDBRuntime {
             None,
         );
         self.invalidate_result_cache_for_table(&plan.table);
+        if let Some(records) = records {
+            if let Err(error) = records.send() {
+                return Some(Err(error));
+            }
+        }
         self.note_table_write_with_ranges(&plan.table, true);
         #[cfg(test)]
         FAST_PARAM_UPDATE_HITS.with(|hits| hits.set(hits.get() + 1));
@@ -5188,6 +5224,69 @@ impl RedDBRuntime {
             "update",
             "runtime-dml-fast",
         )))
+    }
+
+    /// On a primary: stores the new version of a row and logs what the replicas
+    /// get for it in the same batch, so a crash keeps both or neither (B-452).
+    ///
+    /// Returns the position of the record when the batch is on disk. After an
+    /// error the caller takes the row back. `None`: another writer has replaced
+    /// the old version since it was read, and nothing was changed here.
+    fn log_point_update_with_record(
+        &self,
+        plan: &FastParamUpdatePlan,
+        old_version: crate::storage::UnifiedEntity,
+        new_version: crate::storage::UnifiedEntity,
+        cold_old_hint: Option<(Option<crate::storage::Metadata>, u64)>,
+        key: &Value,
+        xid: u64,
+    ) -> Option<RedDBResult<u64>> {
+        let store = self.inner.db.snapshot().store();
+        let (old_id, new_id) = (old_version.id, new_version.id);
+        let mut replaced = false;
+        let install = || {
+            if !plan.is_still_current(old_id, &cold_old_hint) {
+                replaced = true;
+                return Err(RedDBError::Internal("the row was replaced".into()));
+            }
+            store
+                .install_versioned_table_row_update_enqueued_with_cold_hint(
+                    &plan.table,
+                    old_version,
+                    new_version,
+                    None,
+                    cold_old_hint,
+                )
+                .map(drop)
+                .map_err(|error| RedDBError::Internal(error.to_string()))
+        };
+        let record = |_: &()| -> RedDBResult<Vec<crate::replication::cdc::ChangeRecord>> {
+            let row = plan
+                .manager
+                .get(new_id)
+                .ok_or_else(|| RedDBError::Internal("the updated row is missing".into()))?;
+            // An UPDATE with an assignment to the key does not come here, so
+            // the key of the old version is the one of the statement.
+            let previous_key = [(
+                plan.expected_row_schema[plan.pk_col_idx].clone(),
+                key.clone(),
+            )];
+            let mut record = self.prebuilt_record(
+                0,
+                crate::replication::cdc::ChangeOperation::Update,
+                &plan.table,
+                &row,
+                "row",
+                None,
+                &previous_key,
+            )?;
+            self.capture_publication(&mut record);
+            Ok(vec![record])
+        };
+        let logged = self
+            .change_rows_with_records(xid, None, install, record)
+            .and_then(|((), last_lsn)| last_lsn);
+        (!replaced).then_some(logged)
     }
 
     /// Compiled zero-parse fast path for parameterized relational
