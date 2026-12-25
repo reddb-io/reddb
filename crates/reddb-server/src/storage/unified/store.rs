@@ -585,7 +585,8 @@ mod impl_pages;
 pub(crate) use checkpoint_delta::{
     copy_wait_for_rows, volume_checkpoint_deferral_enabled, AnnouncedRowsScope,
     CheckpointDeferralStats, FirstPublicationHandoff, ReaderDeferral, SavedPoint,
-    VolumeDeltaHandoff, VolumeDeltaTelemetry, DEFERRING_READER_PATIENCE, ROWS_NOT_ANNOUNCED,
+    VolumeDeltaHandoff, VolumeDeltaTelemetry, COPY_WAIT_MAX, DEFERRING_READER_PATIENCE,
+    ROWS_NOT_ANNOUNCED,
 };
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{

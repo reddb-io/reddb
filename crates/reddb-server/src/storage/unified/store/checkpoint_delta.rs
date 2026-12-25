@@ -514,7 +514,7 @@ const CHANGES_OF_A_COPY_MIN: usize = crate::storage::unified::segment::CHECKPOIN
 const MEMORY_FOR_A_CHANGE_OF_A_COPY: u64 = 512;
 
 /// The longest a statement waits so that the copy of its table gets ahead.
-pub(super) const COPY_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+pub(crate) const COPY_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(100);
 /// One with many rows waits for each of them. Four clients that load 20,000
 /// rows in a statement write 260,000 rows a second, more than a copy does, and
 /// 100 milliseconds of each changed nothing: the memory was used up first, and
