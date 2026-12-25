@@ -23,6 +23,8 @@ use reddb_engine::storage::btree::BTreeError;
 use reddb_engine::storage::collection_read::{CollectionRead, EncodedRecord, PagedCollection};
 use reddb_engine::storage::metadata_codec::serialize_paged_entity_record_with_compression;
 
+#[cfg(test)]
+use super::checkpoint_cold_append::BEFORE_THE_TREES_CHANGE;
 use super::checkpoint_cold_append::{classified_row, key_posting, posting};
 use super::checkpoint_delta::{readers_leave, without_excluded_deletions};
 use super::checkpoint_slices::{ChangedSince, ListedDelta, SliceOutcome, READER_WAIT};
@@ -845,8 +847,15 @@ impl UnifiedStore {
             // of a row that it writes came after the row was read, and stays.
             &removed_rows,
             |source, removed| {
-                let exchanged =
-                    self.exchange_with_base(tree, keys, piece, source, &removed_rows, removed);
+                let exchanged = self.exchange_with_base(
+                    name,
+                    tree,
+                    keys,
+                    piece,
+                    source,
+                    &removed_rows,
+                    removed,
+                );
                 let published = matches!(exchanged, Ok(SliceOutcome::Written(_))).then(|| {
                     let now = tree.root_page_id();
                     if let Some(summary) = self.recovery_xid_summary.write().as_mut() {
@@ -872,8 +881,11 @@ impl UnifiedStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(unused_variables))]
     fn exchange_with_base(
         &self,
+        name: &str,
         tree: &Arc<BTree>,
         keys: &PublishedKeyIndex,
         piece: &mut Piece,
@@ -899,8 +911,12 @@ impl UnifiedStore {
             return Ok(SliceOutcome::Stopped("a removed row is there again"));
         }
         #[cfg(test)]
-        if let Some(hook) = super::checkpoint_cold_append::BEFORE_THE_TREES_CHANGE.take() {
-            hook();
+        if let Some((table, hook)) = BEFORE_THE_TREES_CHANGE.take() {
+            if table == name {
+                hook();
+            } else {
+                BEFORE_THE_TREES_CHANGE.set(Some((table, hook)));
+            }
         }
         // A lookup that began before may still come for an index tree. No other
         // one can: the base has a new revision, and the map of the trees is

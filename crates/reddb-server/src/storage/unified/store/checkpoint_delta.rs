@@ -4052,7 +4052,6 @@ impl UnifiedStore {
                 backing_wait,
                 prepared_delta,
                 adopted_prewrite,
-                None,
             );
         }
         // A collection with no base yet got one deferred by its previous
