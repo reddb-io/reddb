@@ -1471,11 +1471,111 @@ mod tests {
         );
     }
 
-    /// A checkpoint waits for a scan of a large table it is about to write
-    /// before it holds any writer. It used to wait only with the writers
-    /// held, for 25 microseconds a row, and then copied the table.
+    /// Who may commit when several transactions write one row, and when the
+    /// commit reads the whole collection to find that out.
     #[test]
-    fn a_commit_walks_each_collection_it_wrote_once() {
+    fn a_commit_reads_the_collection_only_for_a_contested_row() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
+        // `w1` writes the row as client 1. Client 1 commits last, if it can.
+        let cases = [
+            ("nobody else", "b1 w1", true, Some(0)),
+            ("twice", "b1 w1 u1", true, Some(0)),
+            ("a savepoint", "b1 u1 s1 u1 t1 w1", true, Some(0)),
+            ("rolled back before", "b2 u2 r2 b1 w1", true, Some(0)),
+            ("rolled back after", "b1 w1 b2 u2 r2", true, Some(0)),
+            ("committed before", "u2 b1 w1", true, Some(0)),
+            ("rolled back, wrote first", "b2 u2 b1 w1 r2", true, None),
+            ("open, wrote first", "b2 u2 b1 w1", true, None),
+            ("statement since the beginning", "b1 u2 w1", false, None),
+            ("commit since the beginning", "b1 b2 u2 c2 w1", false, None),
+            ("began before", "b2 b1 u2 c2 w1", false, None),
+            ("committed first, wrote last", "b1 w1 b2 u2 c2", false, None),
+            (
+                "committed first, wrote first",
+                "b1 b2 u2 w1 c2",
+                false,
+                None,
+            ),
+            ("one of three", "b1 w1 b2 u2 b3 u3 c2 r3", false, None),
+            ("after a savepoint", "b1 s1 u1 t1 u2 w1", false, None),
+        ];
+        let models = [
+            ("CREATE TABLE d (code INTEGER PRIMARY KEY, v INTEGER)", ""),
+            ("CREATE DOCUMENT d", "DOCUMENT "),
+        ];
+        for (create, document) in models {
+            for (name, steps, commits, walks) in cases {
+                for write in [
+                    "UPDATE d SET v = 1 WHERE code = 5",
+                    "DELETE FROM d WHERE code = 5",
+                ] {
+                    let case = format!("{create}, {name}, {write}");
+                    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+                    set_current_connection_id(9);
+                    runtime.execute_query(create).unwrap();
+                    for code in 0..10 {
+                        let row = if document.is_empty() {
+                            format!("INSERT INTO d (code, v) VALUES ({code}, 0)")
+                        } else {
+                            format!(r#"INSERT INTO d DOCUMENT VALUES ({{"code":{code},"v":0}})"#)
+                        };
+                        runtime.execute_query(&row).unwrap();
+                    }
+                    let mut refused = false;
+                    let mut found = 0;
+                    for step in steps.split(' ').chain(["c1"]) {
+                        let client: u64 = step[1..].parse().unwrap();
+                        set_current_connection_id(client);
+                        let update = format!("UPDATE d SET v = {client} WHERE code = 5");
+                        let sql = match &step[..1] {
+                            "b" => "BEGIN",
+                            "s" => "SAVEPOINT s",
+                            "t" => "ROLLBACK TO SAVEPOINT s",
+                            "c" => "COMMIT",
+                            "r" => "ROLLBACK",
+                            "u" => &update,
+                            _ => write,
+                        };
+                        if client == 1 && refused {
+                            continue;
+                        }
+                        let before = COMMIT_CONFLICT_WALKS.with(|walks| walks.get());
+                        let answer = runtime.execute_query(sql);
+                        found = COMMIT_CONFLICT_WALKS.with(|walks| walks.get()) - before;
+                        if client == 1 && answer.is_err() {
+                            refused = true;
+                            let _ = runtime.execute_query("ROLLBACK");
+                        } else {
+                            answer.unwrap_or_else(|error| panic!("{case}: {step}: {error}"));
+                        }
+                    }
+                    assert_eq!(refused, !commits, "{case}");
+                    if let Some(walks) = walks {
+                        assert_eq!(found, walks, "{case}");
+                    }
+                    set_current_connection_id(9);
+                    let read = |sql: &str| runtime.execute_query(sql).unwrap().result.records;
+                    let row = read("SELECT v FROM d WHERE code = 5");
+                    let value = row
+                        .first()
+                        .map(|row| row.get("v").unwrap().display_string());
+                    let expected = match (commits, write.starts_with("UPDATE")) {
+                        (true, true) => Some("1".to_string()),
+                        (true, false) => None,
+                        (false, _) => Some("2".to_string()),
+                    };
+                    assert_eq!(value, expected, "{case}");
+                    let rows = 9 + usize::from(expected.is_some());
+                    assert_eq!(read("SELECT code FROM d").len(), rows, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Several rows of several tables, none of them contested.
+    #[test]
+    fn a_commit_of_many_rows_reads_no_collection() {
         use crate::runtime::mvcc::set_current_connection_id;
         use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
@@ -1500,8 +1600,8 @@ mod tests {
         };
 
         // Four hundred rows of one table and a hundred of another, updated
-        // and deleted: the commit looks for other versions of those rows with
-        // one walk of each table, not one for each row.
+        // and deleted. Nobody else wrote one of them, so the commit looks for
+        // no other versions.
         set_current_connection_id(41);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1515,7 +1615,7 @@ mod tests {
             .unwrap();
         let before = walks();
         runtime.execute_query("COMMIT").unwrap();
-        assert_eq!(walks() - before, 2, "one walk for each written table");
+        assert_eq!(walks() - before, 0, "a walk without a contested row");
         set_current_connection_id(42);
         assert_eq!(
             count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 1"),
