@@ -3090,6 +3090,47 @@ impl RedDBRuntime {
         self.drop_collection_storage(raw_query, name, label)
     }
 
+    /// The refusal of a statement that removes stored values at once, inside a
+    /// transaction. No `ROLLBACK` could bring them back.
+    pub(super) fn removal_in_transaction(&self, expr: &QueryExpr) -> Option<RedDBError> {
+        self.current_xid()?;
+        let model = polymorphic_resolver::model_name;
+        let refusal = |what: &str| {
+            let statement = format!("DROP {}", what.to_uppercase());
+            Some(RedDBError::InvalidOperation(no_rollback(&statement)))
+        };
+        let (what, collection) = match expr {
+            QueryExpr::DropVcsRef(drop) => {
+                return refusal(match drop.kind {
+                    VcsRefKind::Branch => "branch",
+                    VcsRefKind::Tag => "tag",
+                })
+            }
+            QueryExpr::DropTable(drop) => ("table", &drop.name),
+            QueryExpr::DropGraph(drop) => ("graph", &drop.name),
+            QueryExpr::DropVector(drop) => ("vector", &drop.name),
+            QueryExpr::DropDocument(drop) => ("document", &drop.name),
+            QueryExpr::DropTimeSeries(drop) => ("timeseries", &drop.name),
+            QueryExpr::DropQueue(drop) => ("queue", &drop.name),
+            QueryExpr::DropKv(drop) => (model(drop.model), &drop.name),
+            QueryExpr::DropCollection(drop) => (drop.model.map_or("collection", model), &drop.name),
+            QueryExpr::DropTree(drop) => ("tree", &drop.collection),
+            QueryExpr::AlterTable(alter)
+                if alter
+                    .operations
+                    .iter()
+                    .any(|operation| matches!(operation, AlterOperation::DropColumn(_))) =>
+            {
+                ("column", &alter.name)
+            }
+            _ => return None,
+        };
+        // Without the collection there is nothing to lose. `DROP TABLE IF
+        // EXISTS` starts many a migration of an empty database.
+        self.db().store().get_collection(collection)?;
+        refusal(what)
+    }
+
     pub fn execute_truncate(
         &self,
         raw_query: &str,
@@ -3145,6 +3186,16 @@ impl RedDBRuntime {
                     self.execute_queue_command(raw_query, &purge)
                 })
             });
+        }
+
+        // It removes the stored rows themselves, and no ROLLBACK could bring
+        // them back.
+        if self.current_xid().is_some() {
+            return Err(RedDBError::InvalidOperation(format!(
+                "{}, or use DELETE FROM {}",
+                no_rollback("TRUNCATE"),
+                query.name
+            )));
         }
 
         // Count before wiping so we can emit the aggregated truncate event.
@@ -3533,6 +3584,13 @@ fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::Col
 
         ai_policy: None,
     }
+}
+
+fn no_rollback(statement: &str) -> String {
+    format!(
+        "{statement} is not supported inside an explicit transaction, because a ROLLBACK can't \
+         undo it. Run it outside the transaction"
+    )
 }
 
 fn apply_alter_operations_to_contract(
@@ -4321,6 +4379,208 @@ mod tests {
             .execute_query("INSERT INTO clean (id, holder) VALUES ('a', 'again')")
             .expect_err("a duplicate of a row on disk");
         assert!(error.to_string().contains("idx_clean_id"), "{error}");
+    }
+
+    /// `ROLLBACK` did not bring the rows back (B-871).
+    #[test]
+    fn truncate_in_a_transaction_is_refused_and_keeps_the_rows() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        for (kind, fill, read) in [
+            (
+                "TABLE",
+                &[
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY) WITH EVENTS TO sent",
+                    "INSERT INTO t (id) VALUES (1), (2) SUPPRESS EVENTS",
+                ][..],
+                "SELECT * FROM t",
+            ),
+            (
+                "DOCUMENT",
+                &[
+                    "CREATE DOCUMENT t",
+                    r#"INSERT INTO t DOCUMENT VALUES ({"id":1}), ({"id":2})"#,
+                    "ALTER TABLE t ENABLE EVENTS TO sent",
+                ],
+                "SELECT * FROM t",
+            ),
+            (
+                "QUEUE",
+                &[
+                    "CREATE QUEUE sent",
+                    "CREATE QUEUE t",
+                    "QUEUE PUSH t 'a'",
+                    "QUEUE PUSH t 'b'",
+                ],
+                "QUEUE PEEK t 10",
+            ),
+        ] {
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                let result = runtime.execute_query(sql);
+                clear_current_connection_id();
+                result
+            };
+            let found = |sql: &str| run(2, sql).expect(sql).result.records.len();
+            for sql in fill {
+                run(2, sql).expect(sql);
+            }
+            let truncate = format!("TRUNCATE {kind} t");
+            for steps in [
+                &[truncate.as_str(), "ROLLBACK"][..],
+                &[
+                    "SAVEPOINT s",
+                    &truncate,
+                    "ROLLBACK TO SAVEPOINT s",
+                    "COMMIT",
+                ],
+            ] {
+                run(1, "BEGIN").expect("begin");
+                for sql in steps {
+                    let result = run(1, sql);
+                    if *sql == truncate && kind != "QUEUE" {
+                        let error = result.expect_err(sql).to_string();
+                        assert!(error.contains("inside an explicit transaction"), "{error}");
+                        assert!(error.contains("DELETE FROM t"), "{error}");
+                    } else {
+                        result.expect(sql);
+                    }
+                }
+                assert_eq!(found(read), 2, "{kind}: {steps:?}");
+                assert_eq!(found("QUEUE PEEK sent 10"), 0, "{kind}: {steps:?}");
+            }
+            run(1, &truncate).expect("without a transaction");
+            assert_eq!(found(read), 0, "{kind}");
+        }
+    }
+
+    /// `ROLLBACK` did not bring them back (B-876).
+    #[test]
+    fn drop_in_a_transaction_is_refused_and_keeps_the_values() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let run = |connection: u64, sql: &str| {
+            set_current_connection_id(connection);
+            let result = runtime.execute_query(sql);
+            clear_current_connection_id();
+            result
+        };
+        for (fill, read, drops) in [
+            (
+                &[
+                    "CREATE TABLE t (id INT, n INT)",
+                    "INSERT INTO t (id, n) VALUES (1, 7)",
+                ][..],
+                "SELECT n FROM t WHERE n = 7",
+                &[
+                    "ALTER TABLE t DROP COLUMN n",
+                    "ALTER TABLE t ADD COLUMN m INT, DROP COLUMN n",
+                    "DROP COLLECTION t",
+                    "DROP TABLE IF EXISTS t",
+                    "DROP TABLE t",
+                ][..],
+            ),
+            (
+                &[
+                    "CREATE DOCUMENT d",
+                    r#"INSERT INTO d DOCUMENT VALUES ({"id":1})"#,
+                ],
+                "SELECT id FROM d WHERE id = 1",
+                &["DROP DOCUMENT d"],
+            ),
+            (
+                &["CREATE QUEUE q", "QUEUE PUSH q 'a'"],
+                "QUEUE PEEK q 10",
+                &["DROP QUEUE q"],
+            ),
+            (
+                &[
+                    "CREATE GRAPH g",
+                    "INSERT INTO g NODE (label, name) VALUES ('ana', 'Ana')",
+                ],
+                "SELECT * FROM g",
+                &["DROP GRAPH g"],
+            ),
+            (
+                &[
+                    "CREATE VECTOR v DIM 2 METRIC cosine",
+                    "INSERT INTO v VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
+                ],
+                "SELECT * FROM v",
+                &["DROP VECTOR v"],
+            ),
+        ] {
+            for sql in fill {
+                run(2, sql).expect(sql);
+            }
+            let found = || run(2, read).expect(read).result.records.len();
+            for &drop in drops {
+                for steps in [
+                    &["BEGIN", drop, "ROLLBACK"][..],
+                    &[
+                        "BEGIN",
+                        "SAVEPOINT s",
+                        drop,
+                        "ROLLBACK TO SAVEPOINT s",
+                        "COMMIT",
+                    ],
+                ] {
+                    for sql in steps {
+                        let result = run(1, sql);
+                        if *sql == drop {
+                            let error = result.expect_err(sql).to_string();
+                            assert!(error.contains("outside the transaction"), "{error}");
+                            // As the drivers' prepared statements run it.
+                            let parsed = reddb_rql::parser::parse(sql).expect(sql).query;
+                            set_current_connection_id(1);
+                            let prepared = runtime.execute_prepared_query(sql, parsed);
+                            clear_current_connection_id();
+                            let prepared = prepared.expect_err(sql).to_string();
+                            // Some definitions can't be prepared at all.
+                            assert!(
+                                prepared == error
+                                    || prepared.contains("execution does not support"),
+                                "{prepared}"
+                            );
+                        } else {
+                            result.expect(sql);
+                        }
+                    }
+                    assert_eq!(found(), 1, "{steps:?}");
+                }
+            }
+            let drop = drops.last().expect("statement");
+            run(1, drop).expect(drop);
+            assert!(run(2, read).is_err(), "{drop}");
+        }
+        for sql in [
+            "CREATE TABLE kept (id INT)",
+            "ALTER TABLE kept SET VERSIONED = true",
+            "INSERT INTO kept (id) VALUES (1)",
+            "CHECKPOINT 'start'",
+            "CREATE BRANCH 'side'",
+            "CREATE TAG 'first'",
+            "BEGIN",
+        ] {
+            run(1, sql).expect(sql);
+        }
+        for sql in ["DROP BRANCH 'side'", "DROP TAG 'first'"] {
+            let error = run(1, sql).expect_err(sql).to_string();
+            assert!(error.contains("outside the transaction"), "{error}");
+        }
+        for sql in ["ROLLBACK", "DROP BRANCH 'side'", "DROP TAG 'first'"] {
+            run(1, sql).expect(sql);
+        }
+        for sql in [
+            "BEGIN",
+            "DROP TABLE IF EXISTS missing",
+            "CREATE TABLE missing (id INT)",
+            "INSERT INTO missing (id) VALUES (1)",
+            "ALTER TABLE missing ADD COLUMN n INT",
+            "COMMIT",
+        ] {
+            run(1, sql).expect(sql);
+        }
     }
 
     struct TruncateCase {

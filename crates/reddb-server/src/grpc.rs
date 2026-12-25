@@ -1285,6 +1285,13 @@ mod grpc_query_value_tests {
             .await
             .expect("complete batch");
         assert_eq!(rows(), 2);
+
+        for removal in ["DROP TABLE orders", "TRUNCATE TABLE orders"] {
+            RedDb::batch_query(&service, batch(&["BEGIN", removal, "COMMIT"]))
+                .await
+                .expect_err(removal);
+            assert_eq!(rows(), 2, "{removal}");
+        }
     }
 
     #[tokio::test]
