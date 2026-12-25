@@ -64,11 +64,11 @@ thread_local! {
 /// How long a delta waits for a lookup in progress to let go of a tree. A
 /// lookup does not wait for the checkpoint, so it ends well inside this. A
 /// scan does not, and its tree is published again.
-const READER_PIN_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+pub(super) const READER_PIN_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Whether the readers `pinned` reports have left within [`READER_PIN_WAIT`].
-pub(super) fn readers_leave(mut pinned: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + READER_PIN_WAIT;
+/// Whether the readers `pinned` reports have left within `wait`.
+pub(super) fn readers_leave(wait: std::time::Duration, mut pinned: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + wait;
     while pinned() {
         if std::time::Instant::now() >= deadline {
             return false;
