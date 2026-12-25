@@ -135,6 +135,21 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
         && matches!(rt.vcs_is_versioned(&c.name), Ok(false))
 }
 
+/// `false` when the table has changed since its columns were saved. Needs no
+/// publication lock: a change can only turn the answer from `true` to `false`,
+/// and [`Manifest::load`] checks again under the lock.
+pub(super) fn may_be_current(
+    store: &crate::storage::unified::UnifiedStore,
+    name: &str,
+    manager: &SegmentManager,
+) -> bool {
+    if manager.has_backing() {
+        manager.clean_backing_cut().is_some()
+    } else {
+        store.published_segments(name).as_ref() == Some(&manager.checkpoint_revisions())
+    }
+}
+
 impl Manifest {
     pub fn load(db: &RedDB, c: &CollectionContract, manager: &SegmentManager) -> Option<Self> {
         let identity = source(db, c, manager)?;

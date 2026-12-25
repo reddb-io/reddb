@@ -509,7 +509,11 @@ fn cold_cache_count(runtime: &RedDBRuntime, sql: &str) -> bool {
         && table.order_by.is_empty()
         && current_tenant().is_none()
         && !runtime.is_rls_enabled(&table.table)
-        && store.try_resident_row_count(&table.table, None).is_some()
+        // Activating the cache needs the publication lock. While another
+        // statement holds it, the count answers without the cache.
+        && store.vault_publication_lock.try_lock().is_none_or(|_publication| {
+            store.try_resident_row_count(&table.table, None).is_some()
+        })
 }
 
 impl StatementExecutionFrame {
