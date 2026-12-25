@@ -3872,6 +3872,7 @@ mod receipt_tests {
         assert_eq!(primary.current_logical_lsn(), lsn_before_dup);
 
         // Reopen to confirm all 101 rows + secondary index survive cleanly.
+        drop(primary);
         drop(store);
         drop(rt);
         let reopened = RedDBRuntime::with_options(

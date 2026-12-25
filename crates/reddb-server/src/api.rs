@@ -918,10 +918,14 @@ impl RedDBOptions {
     }
 
     pub(crate) fn supports_disk_residency(&self) -> bool {
-        self.mode == StorageMode::Persistent
-            && self.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
+        // Experiment for B-880, not for a release: also a primary and a replica.
+        let single = self.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
             && self.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile
-            && self.replication.role == crate::replication::ReplicationRole::Standalone
+            && self.replication.role == crate::replication::ReplicationRole::Standalone;
+        let replicated = option_env!("B880_MEMORY").is_none()
+            && self.replication.role != crate::replication::ReplicationRole::Standalone;
+        self.mode == StorageMode::Persistent
+            && (single || replicated)
             && self.remote_backend.is_none()
             && self.remote_backend_atomic.is_none()
     }

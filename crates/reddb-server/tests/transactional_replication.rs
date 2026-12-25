@@ -1099,6 +1099,7 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
     assert_eq!(after_dur, after_cur);
 
     // Clean drop + reopen must preserve every record in both WAL segment and spool.
+    drop(repl);
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
     assert_eq!(logical_records(&reopened).len(), 20);
