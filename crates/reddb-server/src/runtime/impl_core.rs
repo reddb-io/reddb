@@ -2693,7 +2693,7 @@ impl RedDBRuntime {
                 }
                 // `DROP TABLE` removes it, and without its contract the rows
                 // of this refresh would stop the next one.
-                self.ensure_materialized_view_backing(&q.name)?;
+                self.restore_backing_of_a_view(&q.name, &view)?;
                 // Execute the underlying query fresh.
                 match self.run_materialized_view_body(&q.name, &view.query, owner) {
                     Ok(inner_result) => {

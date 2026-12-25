@@ -942,6 +942,30 @@ impl RedDBRuntime {
             && !view_ownership(db.store().as_ref(), Some(&[name]))?.is_empty())
     }
 
+    /// Make the collection of `view` again if somebody dropped it as a table.
+    pub(super) fn restore_backing_of_a_view(
+        &self,
+        name: &str,
+        view: &Arc<reddb_rql::ast::CreateViewQuery>,
+    ) -> RedDBResult<()> {
+        let db = self.inner.db.snapshot();
+        if db.store().get_collection(name).is_some() && db.collection_contract_arc(name).is_some() {
+            return Ok(());
+        }
+        // `DROP MATERIALIZED VIEW` removes the view first and the collection
+        // after that. One made for a view that is gone would keep its name.
+        // `CREATE MATERIALIZED VIEW` writes with the lock of the views held, so
+        // that one comes before the locks of the store.
+        let views = self.inner.views.read();
+        if views
+            .get(name)
+            .is_some_and(|current| Arc::ptr_eq(current, view))
+        {
+            self.ensure_materialized_view_backing(name)?;
+        }
+        Ok(())
+    }
+
     /// When a view is loaded: note whether [`Self::restore_contract_of_a_view`]
     /// has to look at it.
     pub(super) fn note_altered_view(&self, name: &str) {
