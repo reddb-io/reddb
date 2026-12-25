@@ -1,5 +1,12 @@
 # @reddb-io/sdk
 
+## 1.62.28
+
+### Patch Changes
+
+- 8f52c83: When many clients load large `INSERT`s at once, the changed rows between two checkpoints no longer pass what a checkpoint can write as changes. Then it copied the whole table, with every writer waiting. An `INSERT` without room now also waits for the rows that other running `INSERT`s have announced.
+- 5d139a1: `INSERT INTO <graph> EDGE` finds nodes by their label again after the restart of a primary. It was refused with "no graph node with label" for every node written before the restart.
+
 ## 1.62.27
 
 ### Patch Changes

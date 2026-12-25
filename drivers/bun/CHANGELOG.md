@@ -1,5 +1,11 @@
 # @reddb-io/client-bun
 
+## 1.62.28
+
+### Patch Changes
+
+- @reddb-io/client@1.62.28
+
 ## 1.62.27
 
 ### Patch Changes
