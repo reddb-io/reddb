@@ -356,9 +356,12 @@ fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
             }
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    let first = 10_000 + gap * 2_000;
                     let mut workload = workload.lock().expect("workload");
-                    workload.add(first..first + 2_000, 100);
+                    // Each of them small enough to use all of the room.
+                    for part in 0..4 {
+                        let first = 10_000 + gap * 2_000 + part * 500;
+                        workload.add(first..first + 500, 100);
+                    }
                 });
             });
         }
@@ -372,6 +375,89 @@ fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
     assert_eq!(take_republished_collections(), Vec::<String>::new());
     drop(in_flight);
     let rows = workload.lock().expect("workload").rows.clone();
+    check(&store, &rows, "after the checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
+/// Statements of many rows leave a part of the room behind the slices to the
+/// small ones: the third of them waits for the end of the list, and an
+/// `UPDATE` of one row beside it does not.
+#[test]
+fn large_statements_leave_room_behind_the_slices_to_small_ones() {
+    const ROWS: i64 = 40_000;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("slices.rdb"));
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.insert(0..ROWS);
+    store.checkpoint().expect("first checkpoint");
+    let paged = store.db().store();
+    let in_flight = paged
+        .claim_volume_delta_handoff_for_test("scores")
+        .expect("no checkpoint in flight");
+    workload.add(0..5_000, 100);
+    let workload = Arc::new(Mutex::new(workload));
+    let third = Arc::new(Mutex::new(None));
+    let hook = {
+        let workload = Arc::clone(&workload);
+        let third = Arc::clone(&third);
+        let store = store.clone();
+        let mut first_gap = true;
+        move || {
+            if !std::mem::take(&mut first_gap) {
+                return;
+            }
+            let paged = store.db().store();
+            let waits = || paged.volume_delta_telemetry().handoff_headroom_waits;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut workload = workload.lock().expect("workload");
+                    workload.add(10_000..12_000, 100);
+                    workload.add(12_000..14_000, 100);
+                });
+            });
+            assert_eq!(waits(), 0, "two of them have room");
+            let large = {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .execute_query(
+                            "UPDATE scores SET score = score + 100                              WHERE id >= 14000 AND id < 16000",
+                        )
+                        .expect("third large statement");
+                })
+            };
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while waits() == 0 {
+                assert!(!large.is_finished(), "the third one took the room");
+                assert!(std::time::Instant::now() < limit, "it never waited");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| workload.lock().expect("workload").add(20_000..20_001, 100));
+            });
+            assert_eq!(waits(), 1, "the statement of one row waited too");
+            *third.lock().expect("third") = Some(large);
+        }
+    };
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    take_republished_collections();
+    store.checkpoint().expect("checkpoint in slices");
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
+    let large = third.lock().expect("third").take();
+    large
+        .expect("a gap between two slices")
+        .join()
+        .expect("third large statement");
+    assert_eq!(take_republished_collections(), Vec::<String>::new());
+    drop(in_flight);
+    let mut rows = workload.lock().expect("workload").rows.clone();
+    for (_, score) in rows.range_mut(14_000..16_000) {
+        *score += 100;
+    }
     check(&store, &rows, "after the checkpoint");
     store.graceful_shutdown(false).expect("shutdown");
 }
