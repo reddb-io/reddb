@@ -2,7 +2,7 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
-      new: { description: The changed version, type: choice, options: [05973cd6e, 305fcc100], default: 05973cd6e }
+      new: { description: The changed version, type: choice, options: [c3674db8d, 305fcc100], default: c3674db8d }
 permissions:
   contents: read
 env:
