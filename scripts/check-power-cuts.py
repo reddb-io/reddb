@@ -8,9 +8,13 @@ they ended. For a moment between two flushes, a real disk holds everything befor
 two, and any part of what came after it. So one recording gives as many power cuts as we want,
 also the ones between the blocks of one write, which a kill can never show.
 
-16 clients write rows of their own, one statement after the other. After a cut the server has to
+32 clients write rows of their own, one statement after the other. After a cut the server has to
 start, and each client's rows have to be exactly what its first m statements leave, for an m that
 is not smaller than the number of answers it had before the cut.
+
+With --damage there is no cut inside a write. One block of the log that was already flushed gets a
+wrong bit, or is empty although later blocks of the same log are not. Then the server may refuse to
+start, or it may not need that block any more, but it must never start without confirmed rows.
 
 Needs Linux, root without a password and the module `dm-log-writes`.
 """
@@ -22,7 +26,7 @@ spec.loader.exec_module(crash)
 Options = collections.namedtuple("Options", "binary env preload")
 Entry = collections.namedtuple("Entry", "sector count flags mark at")
 
-CLIENTS, SPAN, SECTOR = 16, 10_000_000, 512
+CLIENTS, SPAN, SECTOR = 32, 10_000_000, 512
 MAGIC, FLUSH, FUA, DISCARD, MARK = 0x6A736677736872, 1, 2, 4, 8
 SETUP = [
     "CREATE TABLE item (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, ver INTEGER NOT NULL, v INTEGER NOT NULL, note TEXT NOT NULL)",
@@ -222,6 +226,53 @@ class Player:
                 missing += 1
         return missing
 
+    def damage(self, target, folder):
+        """Change one written block of a log. Returns what was done, or None if there is no such block."""
+        def ask(request):
+            return subprocess.run(["debugfs", "-R", request, str(target)], capture_output=True, text=True).stdout
+        logs = [name for name in ask(f"ls -p {folder}").split("/") if "-uwal" in name]
+        place = {}
+        for name in logs:
+            for number, block in enumerate(int(b) for b in ask(f"blocks {folder}/{name}").split()):
+                if block:
+                    place[block] = (name, number)
+        written, last = {}, {}
+        for number in range(self.at - 1, -1, -1):
+            entry = self.entries[number]
+            if entry.flags & (MARK | DISCARD) or not entry.count or entry.sector // 8 not in place:
+                continue
+            for sector in range(entry.sector, entry.sector + entry.count):
+                name, block = place.get(sector // 8, (None, 0))
+                if name:
+                    at = block * 8 + sector % 8
+                    written.setdefault(sector, (name, at))
+                    last[name] = max(last.get(name, 0), at)
+            if len(written) > 4000:
+                break
+        with open(target, "r+b") as image:
+            for sector in self.rng.sample(sorted(written), min(len(written), 200)):
+                name, at = written[sector]
+                image.seek(sector * SECTOR)
+                old = bytearray(image.read(SECTOR))
+                if not any(old):
+                    continue
+                later = [s for s, (n, a) in written.items() if n == name and at + 64 < a]
+                how = self.rng.choice(["bit", "empty"]) if any(self.filled(image, s) for s in later[:50]) else "bit"
+                if how == "empty":
+                    old = bytes(SECTOR)
+                else:
+                    byte = self.rng.choice([i for i, value in enumerate(old) if value])
+                    old[byte] ^= 1 << self.rng.randrange(8)
+                image.seek(sector * SECTOR)
+                image.write(old)
+                return {"damage": how, "log": name, "block": at, "of": last[name]}
+        return None
+
+    @staticmethod
+    def filled(image, sector):
+        image.seek(sector * SECTOR)
+        return any(image.read(SECTOR))
+
     def cut(self, last_flush, moment, unit, target):
         with open(self.solid, "r+b") as image:
             for entry in self.entries[self.at:last_flush + 1]:
@@ -250,6 +301,7 @@ class Main:
         self.work = pathlib.Path(o.dir).resolve() / f"cuts-{o.seed}"
         self.work.mkdir(parents=True)
         self.options = Options(str(pathlib.Path(o.binary).resolve()), o.env, None)
+        self.bad = ("wrong rows",) if o.damage else ("refuses to start", "wrong rows")
         self.marks, self.kept = [[0] * CLIENTS], 0
 
     def marking(self, recording, clients, stop):
@@ -322,7 +374,9 @@ class Main:
 
     def one(self, number, player, begin, moment, clients, folder, target):
         unit = self.rng.choice([512, 4096])
-        parts = player.cut(begin, moment, unit, target)
+        parts = player.cut(begin, begin + 1 if self.o.damage else moment, unit, target)
+        if self.o.damage:
+            parts = player.damage(target, "/db")
         seen = next((int(e.mark) for e in reversed(player.entries[:begin + 1]) if e.mark and e.mark.isdigit()), 0)
         least = [0] * CLIENTS if self.o.no_floor else self.marks[seen]
         found = {"cut": number, "after entry": begin, "to": moment, "pieces of": unit, "writes": parts, "answers before": sum(least)}
@@ -341,7 +395,8 @@ class Main:
                 server.launch()
                 line = server.wait_ready()
             except RuntimeError as error:
-                self.keep(server.folder, logs)
+                if not self.o.damage:
+                    self.keep(server.folder, logs)
                 return found | {"result": "refuses to start", "why": str(error)[-700:]}
             found["start, s"] = round(time.monotonic() - began, 2)
             wrong = []
@@ -349,7 +404,7 @@ class Main:
                 m, why = fits(client.done, have, least[client.c])
                 if m is None:
                     wrong.append(f"client {client.c}: {why}")
-            said = [l for l in crash.COLOR.sub("", server.log.read_text(errors="replace")).split("\n") if " WARN " in l or " ERROR " in l]
+            said = [l for l in crash.COLOR.sub("", server.log.read_text(errors="replace")).split("\n") if (" WARN " in l or " ERROR " in l) and "trust authentication" not in l]
             if said:
                 found["log"] = said[0][:300]
             if wrong:
@@ -374,11 +429,11 @@ class Main:
             results.append(found)
             tally[found["result"]] += 1
             words[found.get("log", "")[28:110]] += 1
-            if found["result"] != "ok":
+            if found["result"] in self.bad or found["result"] == "file system":
                 print("!!", json.dumps(found)[:1100], flush=True)
             elif number % 25 == 0:
                 print(json.dumps(found)[:500], flush=True)
-            if tally["refuses to start"] + tally["wrong rows"] >= self.o.enough or time.monotonic() > limit:
+            if sum(tally[b] for b in self.bad) >= self.o.enough or time.monotonic() > limit:
                 print(f"stopped after {number + 1} cuts", flush=True)
                 break
         for path in (recording.base, recording.log, target):
@@ -386,7 +441,7 @@ class Main:
         (self.work / "result.json").write_text(json.dumps(results, indent=1))
         print("first warning after a start:", dict(words.most_common(8)))
         print("RESULT:", dict(tally), f"seed {self.o.seed}", flush=True)
-        bad = tally["refuses to start"] + tally["wrong rows"]
+        bad = sum(tally[b] for b in self.bad)
         if self.o.must_find:
             print("found, as it must" if bad else "NOT AS EXPECTED: nothing found")
             return 0 if bad else 1
@@ -407,6 +462,7 @@ if __name__ == "__main__":
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--no-floor", action="store_true", help="for a server that confirms before the flush")
     parser.add_argument("--must-find", action="store_true")
+    parser.add_argument("--damage", action="store_true", help="damage the log instead of cutting the power inside a write")
     options = parser.parse_args()
     options.seed = options.seed if options.seed is not None else random.randrange(1 << 30)
     sys.exit(Main(options).run())
