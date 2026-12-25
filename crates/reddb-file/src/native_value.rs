@@ -174,6 +174,17 @@ pub enum BorrowedGroupValue<'a> {
     Unsupported,
 }
 
+/// A stored number with its own type, read without heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BorrowedNumber {
+    Null,
+    Int(i64),
+    BigInt(i64),
+    Float(f64),
+    /// Anything else, including unsigned integers and decimals.
+    Other,
+}
+
 /// Checked cursor shared by value decoding and the logical entity adapter.
 pub struct NativeReader<'a, 'p> {
     data: &'a [u8],
@@ -341,6 +352,30 @@ impl<'a, 'p> NativeReader<'a, 'p> {
             other => {
                 self.skip_value_after_tag(other)?;
                 Ok(None)
+            }
+        }
+    }
+    /// Read a native integer or float without losing its type.
+    #[inline]
+    pub fn read_number(&mut self) -> RdbFileResult<BorrowedNumber> {
+        let tag = self.byte()?;
+        match tag {
+            0 => Ok(BorrowedNumber::Null),
+            2 => Ok(BorrowedNumber::Int(i64::from_le_bytes(self.fixed()?))),
+            43 => Ok(BorrowedNumber::BigInt(i64::from_le_bytes(self.fixed()?))),
+            4 => Ok(BorrowedNumber::Float(f64::from_le_bytes(self.fixed()?))),
+            0xd9 | 0xda => {
+                let n = self.variable_u64()?;
+                let n = ((n >> 1) as i64) ^ -((n & 1) as i64);
+                Ok(if tag == 0xd9 {
+                    BorrowedNumber::BigInt(n)
+                } else {
+                    BorrowedNumber::Int(n)
+                })
+            }
+            other => {
+                self.skip_value_after_tag(other)?;
+                Ok(BorrowedNumber::Other)
             }
         }
     }

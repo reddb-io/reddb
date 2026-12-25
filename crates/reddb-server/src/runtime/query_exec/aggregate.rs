@@ -3836,8 +3836,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         || !query.distinct_on.is_empty()
         || !query.grouping_sets.is_empty()
         || query.sessionize.is_some()
-        || query.filter.is_some()
-        || query.where_expr.is_some()
         || query.having.is_some()
         || query.having_expr.is_some()
         || query.expand.is_some()
@@ -3873,6 +3871,15 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let schema_cols = manager.column_schema();
+    let Some(conditions) = fast_integer_conditions(
+        db,
+        query,
+        table_name,
+        table_alias,
+        schema_cols.as_deref().map(|cols| cols.as_slice()),
+    ) else {
+        return Ok(None);
+    };
 
     let mut outputs = Vec::with_capacity(projections.len());
     let mut saw_group_projection = false;
@@ -4034,12 +4041,42 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
             }
         }
+        // A condition on a summed column shares its slot, so the query also
+        // shares the cached projection of the same query without a condition.
+        let mut projected_slots = numeric_slots;
+        let mut compared_slots = 0u8;
+        let mut ranges = Vec::with_capacity(conditions.len());
+        for condition in &conditions {
+            let name = condition.accessor.name.as_str();
+            let slot = match agg_col_names[..projected_slots]
+                .iter()
+                .position(|column| *column == name)
+            {
+                Some(slot) => slot,
+                None if projected_slots < agg_col_names.len() => {
+                    let slot = projected_slots;
+                    agg_col_names[slot] = name;
+                    agg_col_indices[slot] = condition.accessor.schema_idx.map(usize::from);
+                    projected_slots += 1;
+                    slot
+                }
+                None => return Ok(None),
+            };
+            compared_slots |= 1u8 << slot;
+            ranges.push(crate::storage::elastic_projection::ProjectedRange {
+                slot,
+                low: condition.low,
+                high: condition.high,
+            });
+        }
         let spec = reddb_engine::storage::entity_codec::GroupAggProjectionSpec {
             group_col_name: group_accessor.name.as_str(),
             group_col_idx: group_accessor.schema_idx.map(usize::from),
             agg_col_names,
             agg_col_indices,
-            agg_slot_count: numeric_slots,
+            agg_slot_count: projected_slots,
+            compared_slots,
+            exact_slots: 0,
         };
         let budget_active = crate::runtime::function_budget::active();
         if budget_active {
@@ -4052,7 +4089,9 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         // SSI, policy, TTL, masking, moderation, branch, and completeness proof
         // passes, and the cost gate + runtime prefix posting budget confirm
         // covering streaming beats elastic/hash.
-        if numeric_slots <= crate::runtime::paged_btree_index::COVERING_BTREE_MAX_AGG_SLOTS {
+        if ranges.is_empty()
+            && numeric_slots <= crate::runtime::paged_btree_index::COVERING_BTREE_MAX_AGG_SLOTS
+        {
             if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
                 if let Some(res) = try_execute_covering_btree_ordered_agg(
                     db,
@@ -4084,7 +4123,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         // tight linear serial scan) without touching `backing.source`, B-tree
         // leaves, or `RER2` decoding. Any miss, first observation, or pressure
         // freeze falls straight through to the exact projected reader below.
-        if numeric_slots <= crate::storage::elastic_projection::MAX_ELASTIC_AGG_SLOTS {
+        if projected_slots <= crate::storage::elastic_projection::MAX_ELASTIC_AGG_SLOTS {
             if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
                 if !rt.is_rls_enabled(table_name) {
                     let proj_cache = std::sync::Arc::clone(&rt.inner.memory_accounting)
@@ -4093,8 +4132,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         collection: table_name,
                         group_col_name: group_accessor.name.as_str(),
                         group_col_idx: group_accessor.schema_idx.map(usize::from),
-                        agg_col_names: &agg_col_names[..numeric_slots],
-                        agg_col_indices: &agg_col_indices[..numeric_slots],
+                        agg_col_names: &agg_col_names[..projected_slots],
+                        agg_col_indices: &agg_col_indices[..projected_slots],
                         schema_fingerprint: crate::storage::elastic_projection::schema_fingerprint(
                             schema_cols.as_deref().map(|cols| cols.as_slice()),
                         ),
@@ -4113,6 +4152,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         &manager,
                         snapshot.as_ref(),
                         &req,
+                        numeric_slots,
+                        &ranges,
                         morsel_plan.workers,
                         !budget_active,
                         max_groups,
@@ -4125,6 +4166,16 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                 cancel.check()?;
                             }
                             elastic_scanned = elastic_scanned.wrapping_add(1);
+                            match crate::storage::elastic_projection::row_in_ranges(
+                                &row.raw, &ranges,
+                            ) {
+                                Some(true) => {}
+                                Some(false) => return Ok(true),
+                                None => {
+                                    elastic_bail = true;
+                                    return Ok(false);
+                                }
+                            }
                             if !elastic_table.update_borrowed_group(
                                 row.group_value,
                                 &row.agg_f64,
@@ -4317,6 +4368,12 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 scanned = scanned.wrapping_add(1);
                 match item {
                     reddb_engine::storage::manager::ProjectedGroupScanItem::Projected(row) => {
+                        if !ranges
+                            .iter()
+                            .all(|range| range.admits_projected(row.agg_values[range.slot]))
+                        {
+                            return true;
+                        }
                         match table.update_borrowed_group(
                             row.group_value,
                             &row.agg_values,
@@ -4334,6 +4391,16 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         }
                     }
                     reddb_engine::storage::manager::ProjectedGroupScanItem::Entity(entity) => {
+                        for condition in &conditions {
+                            match condition.admits(entity) {
+                                Some(true) => {}
+                                Some(false) => return true,
+                                None => {
+                                    bail = true;
+                                    return false;
+                                }
+                            }
+                        }
                         let Some(group_val) = group_accessor.get_value(entity) else {
                             bail = true;
                             return false;
@@ -4416,6 +4483,9 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
                 }
             }
+            all_direct &= conditions
+                .iter()
+                .all(|condition| condition.accessor.schema_idx.is_some());
             if all_direct {
                 let mut table = FastSingleGroupTable::new(
                     manager.count().min(max_groups).min(1024),
@@ -4449,6 +4519,16 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     {
                         bail = true;
                         return false;
+                    }
+                    for condition in &conditions {
+                        match condition.admits(entity) {
+                            Some(true) => {}
+                            Some(false) => return true,
+                            None => {
+                                bail = true;
+                                return false;
+                            }
+                        }
                     }
                     let mut agg_refs =
                         [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
@@ -4494,6 +4574,11 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 }
             }
         }
+    }
+
+    // The parallel paths below read every row and know no conditions.
+    if !conditions.is_empty() {
+        return Ok(None);
     }
 
     // When a tight `stream.executor.max_materialized_rows` ceiling is smaller
@@ -6244,6 +6329,95 @@ fn projection_matches_group_col(projection: &Projection, group_col: &str) -> boo
     }
 }
 
+/// `low <= column <= high` on a column that is declared as an integer.
+struct FastIntegerCondition {
+    accessor: FastEntityAccessor,
+    low: i64,
+    high: i64,
+}
+
+impl FastIntegerCondition {
+    /// `None` when the stored value is no integer: only the full reader
+    /// compares those.
+    #[inline]
+    fn admits(&self, entity: &crate::storage::UnifiedEntity) -> Option<bool> {
+        let value = self.accessor.get_value(entity);
+        crate::storage::elastic_projection::ProjectedRange {
+            slot: 0,
+            low: self.low,
+            high: self.high,
+        }
+        .admits_value(value.as_deref())
+    }
+}
+
+/// The conditions of `query` as integer ranges, one per column. No conditions
+/// give an empty list; any condition of another form gives `None`.
+fn fast_integer_conditions(
+    db: &RedDB,
+    query: &TableQuery,
+    table_name: &str,
+    table_alias: &str,
+    schema_cols: Option<&[String]>,
+) -> Option<Vec<FastIntegerCondition>> {
+    use super::filter_compiled::EntityFieldKind;
+
+    if query.filter.is_none() && query.where_expr.is_none() {
+        return Some(Vec::new());
+    }
+    if db
+        .runtime
+        .get()
+        .and_then(|weak| weak.upgrade())
+        .is_some_and(|rt| rt.is_rls_enabled(table_name))
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    let contract = db.collection_contract(table_name)?;
+    let mut conditions: Vec<FastIntegerCondition> = Vec::new();
+    let mut pending = vec![&filter];
+    while let Some(part) = pending.pop() {
+        if let Filter::And(left, right) = part {
+            pending.push(right);
+            pending.push(left);
+            continue;
+        }
+        let (field, low, high) = table_scan::bounds(part)?;
+        let accessor = build_fast_entity_accessor(field, table_name, table_alias, schema_cols)?;
+        if !matches!(
+            accessor.fallback,
+            EntityFieldKind::RowField(_) | EntityFieldKind::RowFieldFast { .. }
+        ) {
+            return None;
+        }
+        let declared = contract
+            .declared_columns
+            .iter()
+            .find(|column| column.name == accessor.name)?;
+        if !matches!(
+            declared.data_type.trim().to_ascii_lowercase().as_str(),
+            "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int64" | "int32"
+        ) {
+            return None;
+        }
+        if let Some(known) = conditions
+            .iter_mut()
+            .find(|known| known.accessor.name == accessor.name)
+        {
+            known.low = known.low.max(low);
+            known.high = known.high.min(high);
+        } else {
+            conditions.push(FastIntegerCondition {
+                accessor,
+                low,
+                high,
+            });
+        }
+    }
+    Some(conditions)
+}
+
 fn build_fast_numeric_agg_output(
     projection: &Projection,
     table_name: &str,
@@ -7438,6 +7612,7 @@ impl FastSingleGroupTable {
 mod parallel_group_by_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
+    use std::collections::HashMap;
 
     fn mk_runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory())
@@ -8011,6 +8186,868 @@ mod parallel_group_by_tests {
                 "expected MaterializationLimitExceeded, got {err:?}"
             );
         }
+    }
+
+    /// The same question through the fast reader and, with `HAVING`, through
+    /// the full reader.
+    fn assert_filtered_group_by(rt: &RedDBRuntime, stage: &str, condition: &str, fast: u64) {
+        let select = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                      FROM sales WHERE";
+        let hits_before = super::fast_single_col_numeric_agg_hits();
+        let got = rt
+            .execute_query(&format!("{select} {condition} GROUP BY grp ORDER BY grp"))
+            .unwrap_or_else(|e| panic!("{stage}: `{condition}`: {e}"));
+        assert_eq!(
+            super::fast_single_col_numeric_agg_hits() - hits_before,
+            fast,
+            "{stage}: `{condition}` took another path"
+        );
+        let want = rt
+            .execute_query(&format!(
+                "{select} {condition} GROUP BY grp HAVING COUNT(*) > 0 ORDER BY grp"
+            ))
+            .unwrap();
+        let rows = |result: &crate::runtime::RuntimeQueryResult| {
+            result
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    ["grp", "cnt", "total", "mean"].map(|column| record.get(column).cloned())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&got), rows(&want), "{stage}: `{condition}`");
+    }
+
+    const FILTERED_GROUP_BY_CONDITIONS: [&str; 9] = [
+        "amount >= 30",
+        "amount > 30 AND amount < 90",
+        "amount BETWEEN 30 AND 90",
+        "amount = 30",
+        "amount >= 90 AND amount < 30",
+        "other <= 5",
+        "amount >= 30 AND other < 7",
+        "grp >= 3",
+        "grp >= 3 AND other >= 2",
+    ];
+
+    fn seed_filtered_group_by(rt: &RedDBRuntime, rows: i64) {
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query(
+            "CREATE TABLE sales (id INT PRIMARY KEY, grp INT, amount INT, other INT, name TEXT)",
+        )
+        .unwrap();
+        for start in (0..rows).step_by(1000) {
+            let values: Vec<String> = (start..(start + 1000).min(rows))
+                .map(|id| {
+                    let or_null = |null: bool, value: i64| {
+                        if null {
+                            "NULL".to_string()
+                        } else {
+                            value.to_string()
+                        }
+                    };
+                    format!(
+                        "({id}, {}, {}, {}, 'n{}')",
+                        or_null(id % 251 == 0, id % 13),
+                        or_null(id % 97 == 0, (id * 7) % 130 - 20),
+                        or_null(id % 89 == 0, id % 11),
+                        id % 5
+                    )
+                })
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO sales (id, grp, amount, other, name) VALUES {}",
+                values.join(",")
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn filtered_group_by_in_memory_matches_the_full_reader() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        seed_filtered_group_by(&rt, 3_000);
+        for condition in FILTERED_GROUP_BY_CONDITIONS {
+            assert_filtered_group_by(&rt, "in memory", condition, 1);
+        }
+    }
+
+    #[test]
+    fn filtered_group_by_on_saved_rows_matches_the_full_reader() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("filtered-group-by.rdb");
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            seed_filtered_group_by(&rt, 17_000);
+            rt.checkpoint().unwrap();
+        }
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        let stats = || rt.inner.memory_accounting.elastic_sql_projections().stats();
+
+        // The first pass reads the saved rows, the second builds the cached
+        // projection and the third reads it.
+        for pass in 0..3 {
+            for condition in FILTERED_GROUP_BY_CONDITIONS {
+                assert_filtered_group_by(&rt, &format!("saved, pass {pass}"), condition, 1);
+            }
+        }
+        let built = stats();
+        assert!(built.hits > 0, "no query used the cache: {built:?}");
+
+        // Changed, new and deleted rows on top of the saved ones.
+        rt.execute_query("UPDATE sales SET amount = amount + 40 WHERE id < 300")
+            .unwrap();
+        rt.execute_query("UPDATE sales SET amount = NULL WHERE id BETWEEN 400 AND 420")
+            .unwrap();
+        rt.execute_query("DELETE FROM sales WHERE id BETWEEN 500 AND 700")
+            .unwrap();
+        rt.execute_query(
+            "INSERT INTO sales (id, grp, amount, other, name) VALUES \
+             (90001, 3, 30, 1, 'x'), (90002, 99, 31, 6, 'x'), (90003, NULL, NULL, NULL, 'x')",
+        )
+        .unwrap();
+        for pass in 0..3 {
+            for condition in FILTERED_GROUP_BY_CONDITIONS {
+                assert_filtered_group_by(&rt, &format!("changed, pass {pass}"), condition, 1);
+            }
+        }
+
+        rt.checkpoint().unwrap();
+        for pass in 0..3 {
+            for condition in FILTERED_GROUP_BY_CONDITIONS {
+                assert_filtered_group_by(&rt, &format!("saved again, pass {pass}"), condition, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_group_by_shares_the_cache_of_the_plain_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shared-projection.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 5_000);
+        rt.checkpoint().unwrap();
+        let stats = || rt.inner.memory_accounting.elastic_sql_projections().stats();
+        let plain = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales GROUP BY grp";
+        for _ in 0..3 {
+            rt.execute_query(plain).unwrap();
+        }
+        let before = stats();
+        assert_eq!(before.cached_entries, 1, "{before:?}");
+        rt.execute_query(
+            "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales \
+             WHERE amount >= 30 GROUP BY grp",
+        )
+        .unwrap();
+        let after = stats();
+        assert_eq!(after.cached_entries, 1, "{after:?}");
+        assert_eq!(after.hits, before.hits + 1, "{after:?}");
+    }
+
+    #[test]
+    fn other_conditions_keep_the_full_reader() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        seed_filtered_group_by(&rt, 2_000);
+        for condition in [
+            "name = 'n1'",
+            "amount <> 30",
+            "amount >= 30 OR other = 1",
+            "amount IS NULL",
+            "amount >= other",
+            "amount >= 9007199254740993",
+            "amount >= 30 AND name = 'n1'",
+        ] {
+            assert_filtered_group_by(&rt, "full reader", condition, 0);
+        }
+    }
+
+    #[test]
+    fn connections_build_a_projection_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("one-build.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 17_000);
+        rt.checkpoint().unwrap();
+        let sql = "SELECT grp, COUNT(*) AS cnt FROM sales WHERE amount >= 30 GROUP BY grp";
+        let count = |rt: &RedDBRuntime| -> i64 {
+            rt.execute_query(sql)
+                .unwrap()
+                .result
+                .records
+                .iter()
+                .map(|record| match record.get("cnt") {
+                    Some(reddb_types::Value::Integer(n)) => *n,
+                    other => panic!("count: {other:?}"),
+                })
+                .sum()
+        };
+        let want = (0..17_000i64)
+            .filter(|id| id % 97 != 0 && (id * 7) % 130 - 20 >= 30)
+            .count() as i64;
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..10 {
+                        assert_eq!(count(&rt), want);
+                    }
+                });
+            }
+        });
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert_eq!(stats.cached_entries, 1, "{stats:?}");
+        assert_eq!(stats.builds, 1, "{stats:?}");
+    }
+
+    #[test]
+    fn cached_numbers_keep_their_value_and_type() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("typed-projection.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query(
+            "CREATE TABLE typed (id INT PRIMARY KEY, grp TEXT, price FLOAT, big BIGINT)",
+        )
+        .unwrap();
+        for start in (0..3_000i64).step_by(1000) {
+            let values: Vec<String> = (start..start + 1000)
+                .map(|id| {
+                    let price = match id % 4 {
+                        0 => "NULL".to_string(),
+                        1 => format!("{}.0", id % 50),
+                        2 => format!("-{}.25", id % 50),
+                        _ => format!("{}.5", id % 50),
+                    };
+                    let big = if id % 3 == 0 {
+                        9_007_199_254_740_993 + id
+                    } else {
+                        id
+                    };
+                    format!("({id}, 'g{}', {price}, {big})", id % 7)
+                })
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO typed (id, grp, price, big) VALUES {}",
+                values.join(",")
+            ))
+            .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        let ask = |tail: &str| {
+            let result = rt
+                .execute_query(&format!(
+                    "SELECT grp, MIN(price) AS low, MAX(price) AS top, MIN(big) AS small,                      MAX(big) AS large FROM typed GROUP BY grp {tail}"
+                ))
+                .unwrap();
+            let mut rows: Vec<String> = result
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    format!(
+                        "{:?}",
+                        ["grp", "low", "top", "small", "large"].map(|column| record.get(column))
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let want = ask("HAVING COUNT(*) > 0");
+        assert_eq!(want.len(), 7);
+        for pass in 0..4 {
+            assert_eq!(ask(""), want, "pass {pass}");
+        }
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert!(stats.hits > 0, "no query used the cache: {stats:?}");
+    }
+
+    #[test]
+    fn a_projection_that_cannot_be_built_is_not_tried_on_every_query() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("failing-projection.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query("CREATE TABLE prices (id INT PRIMARY KEY, grp INT, price DECIMAL)")
+            .unwrap();
+        for start in (0..2_000i64).step_by(1000) {
+            let values: Vec<String> = (start..start + 1000)
+                .map(|id| format!("({id}, {}, {}.25)", id % 5, id % 90))
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO prices (id, grp, price) VALUES {}",
+                values.join(",")
+            ))
+            .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        for _ in 0..40 {
+            let result = rt
+                .execute_query(
+                    "SELECT grp, COUNT(*) AS cnt, SUM(price) AS total FROM prices GROUP BY grp",
+                )
+                .unwrap();
+            assert_eq!(result.result.records.len(), 5);
+        }
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert_eq!(stats.builds, 0, "{stats:?}");
+        assert!(
+            (2..=7).contains(&stats.fallback_unsupported_value),
+            "{stats:?}"
+        );
+    }
+
+    /// Counts, sums and filtered counts per group, from the rows themselves.
+    fn assert_totals_from_rows(rt: &RedDBRuntime, group_type: &str, value_type: &str, odd: usize) {
+        let odd_group = "a rather long group name ".repeat(200);
+        rt.execute_query("DROP TABLE IF EXISTS mixed").unwrap();
+        rt.execute_query(&format!(
+            "CREATE TABLE mixed (id INT PRIMARY KEY, grp {group_type}, amount {value_type})"
+        ))
+        .unwrap();
+        let mut want: HashMap<String, (i64, i128)> = HashMap::new();
+        let mut rows = Vec::new();
+        for id in 0..2_500usize {
+            let text = group_type == "TEXT";
+            let (group, amount) = match (id == odd, text) {
+                (true, true) => (odd_group.clone(), 5),
+                (true, false) => ("4".to_string(), 9_007_199_254_740_993i64),
+                (false, _) => ((id % 6).to_string(), (id % 90) as i64),
+            };
+            let total = want.entry(group.clone()).or_default();
+            total.0 += 1;
+            total.1 += i128::from(amount);
+            let group = if text { format!("'{group}'") } else { group };
+            rows.push(format!("({id}, {group}, {amount})"));
+        }
+        for part in rows.chunks(500) {
+            rt.execute_query(&format!(
+                "INSERT INTO mixed (id, grp, amount) VALUES {}",
+                part.join(",")
+            ))
+            .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        let conditions = if value_type.starts_with("UNSIGNED") {
+            vec![""]
+        } else {
+            vec!["", "WHERE amount >= 0"]
+        };
+        for condition in conditions {
+            for pass in 0..4 {
+                let result = rt
+                    .execute_query(&format!(
+                        "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM mixed \
+                         {condition} GROUP BY grp"
+                    ))
+                    .unwrap();
+                let got: HashMap<String, (i64, i128)> = result
+                    .result
+                    .records
+                    .iter()
+                    .map(|record| {
+                        let number = |column: &str| match record.get(column) {
+                            Some(Value::Integer(n) | Value::BigInt(n)) => i128::from(*n),
+                            Some(Value::UnsignedInteger(n)) => i128::from(*n),
+                            other => panic!("{column}: {other:?}"),
+                        };
+                        let group = match record.get("grp") {
+                            Some(Value::Text(text)) => text.to_string(),
+                            _ => number("grp").to_string(),
+                        };
+                        (group, (number("cnt") as i64, number("total")))
+                    })
+                    .collect();
+                assert!(
+                    got == want,
+                    "{group_type}/{value_type}, odd row {odd}, `{condition}`, pass {pass}"
+                );
+            }
+        }
+    }
+
+    /// One row in a block needs the full reader, all others do not.
+    #[test]
+    fn one_unusual_row_in_a_block_keeps_totals_exact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("one-unusual-row.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        for odd in [0, 700, 1_023, 1_024, 2_499] {
+            assert_totals_from_rows(&rt, "INT", "BIGINT", odd);
+            assert_totals_from_rows(&rt, "INT", "UNSIGNED INTEGER", odd);
+            assert_totals_from_rows(&rt, "TEXT", "BIGINT", odd);
+        }
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert!(stats.hits > 0, "no query used the cache: {stats:?}");
+    }
+
+    /// Every statement moves one row to another group, so all groups together
+    /// keep their count and sum in every state that a reader may see.
+    #[test]
+    fn cached_totals_stay_constant_beside_writers() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("beside-writers.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 12_000);
+        rt.checkpoint().unwrap();
+        let ask = || {
+            let result = rt
+                .execute_query(
+                    "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales \
+                     WHERE amount >= 30 GROUP BY grp",
+                )
+                .unwrap();
+            let sum = |column: &str| -> i64 {
+                result
+                    .result
+                    .records
+                    .iter()
+                    .map(|record| match record.get(column) {
+                        Some(Value::Integer(n)) => *n,
+                        other => panic!("{column}: {other:?}"),
+                    })
+                    .sum()
+            };
+            (sum("cnt"), sum("total"))
+        };
+        let want = ask();
+        let stop = AtomicBool::new(false);
+        let (reads, writes) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for writer in 0..2i64 {
+                let (rt, stop, writes) = (&rt, &stop, &writes);
+                scope.spawn(move || {
+                    let started = std::time::Instant::now();
+                    let mut step = writer;
+                    while !stop.load(Ordering::Relaxed)
+                        && started.elapsed() < std::time::Duration::from_secs(60)
+                    {
+                        step += 2;
+                        let id = (step * 7_919) % 12_000;
+                        rt.execute_query(&format!(
+                            "UPDATE sales SET grp = {} WHERE id = {id}",
+                            step % 13
+                        ))
+                        .unwrap();
+                        writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let started = std::time::Instant::now();
+                        while started.elapsed() < std::time::Duration::from_secs(4) {
+                            let got = ask();
+                            if got != want {
+                                stop.store(true, Ordering::Relaxed);
+                                panic!("a reader saw {got:?} instead of {want:?}");
+                            }
+                            reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                rt.checkpoint().unwrap();
+            }
+            let results: Vec<_> = readers.into_iter().map(|reader| reader.join()).collect();
+            stop.store(true, Ordering::Relaxed);
+            for result in results {
+                result.unwrap();
+            }
+        });
+        assert_eq!(ask(), want);
+        let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        println!(
+            "{} reads beside {} updates: {stats:?}",
+            reads.load(Ordering::Relaxed),
+            writes.load(Ordering::Relaxed)
+        );
+        assert!(stats.repairs > 0, "{stats:?}");
+        assert!(stats.hits > stats.fallbacks, "{stats:?}");
+    }
+
+    const ALL_AMOUNTS: &str = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales \
+         WHERE amount >= -1000000 GROUP BY grp";
+    const LARGE_AMOUNTS: &str = "SELECT grp, COUNT(*) AS cnt, SUM(amount) AS total FROM sales \
+         WHERE amount >= 30 GROUP BY grp";
+
+    fn run_sql(rt: &RedDBRuntime, sql: &str) -> u64 {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .affected_rows
+    }
+
+    /// `COUNT(*)` and `SUM(amount)` over all groups of the answer.
+    fn count_and_sum(rt: &RedDBRuntime, sql: &str) -> (i64, i64) {
+        let answer = rt
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let mut totals = (0, 0);
+        for record in &answer.result.records {
+            let number = |name: &str| match record.get(name) {
+                Some(Value::Integer(number) | Value::BigInt(number)) => *number,
+                Some(Value::UnsignedInteger(number)) => *number as i64,
+                Some(Value::Float(number)) => *number as i64,
+                other => panic!("{name}: {other:?}"),
+            };
+            totals.0 += number("cnt");
+            totals.1 += number("total");
+        }
+        totals
+    }
+
+    /// Runs `work` on its own thread and connection.
+    fn on_connection<T: Send + 'static>(
+        connection: u64,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        std::thread::spawn(move || {
+            crate::runtime::mvcc::set_current_connection_id(connection);
+            let result = work();
+            crate::runtime::mvcc::clear_current_connection_id();
+            result
+        })
+    }
+
+    /// A change of any schema gives the queries a new key. The projection of
+    /// the old one must not stay in memory.
+    #[test]
+    fn a_new_schema_replaces_the_cached_projections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("new-schema.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 5_000);
+        rt.checkpoint().unwrap();
+        let mut answers = Vec::new();
+        for turn in 0..3 {
+            run_sql(&rt, &format!("CREATE TABLE other_{turn} (id INT)"));
+            for _ in 0..3 {
+                answers.push(count_and_sum(&rt, LARGE_AMOUNTS));
+            }
+            let stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+            assert_eq!(stats.cached_entries, 1, "turn {turn}: {stats:?}");
+        }
+        answers.dedup();
+        assert_eq!(answers.len(), 1, "{answers:?}");
+    }
+
+    /// A change that comes while a query repairs the cache is hidden from that
+    /// query, and the next one shows it.
+    #[test]
+    fn a_change_during_a_repair_shows_in_the_next_query() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("change-during-repair.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed_filtered_group_by(&rt, 12_000);
+        run_sql(&rt, "UPDATE sales SET amount = 1000 WHERE id IN (1, 2, 14)");
+        rt.checkpoint().unwrap();
+        let cache = || rt.inner.memory_accounting.elastic_sql_projections();
+        for _ in 0..3 {
+            count_and_sum(&rt, ALL_AMOUNTS);
+        }
+        let (rows, mut sum) = count_and_sum(&rt, ALL_AMOUNTS);
+        assert!(cache().stats().hits > 0, "{:?}", cache().stats());
+
+        // The statements of another connection, and what they add to the sum.
+        let changes: [(&'static [&'static str], i64); 6] = [
+            (&["UPDATE sales SET amount = 2000 WHERE id = 1"], 1_000),
+            (
+                &[
+                    "UPDATE sales SET amount = 5000 WHERE id = 1",
+                    "VACUUM sales",
+                ],
+                3_000,
+            ),
+            (
+                &[
+                    "BEGIN",
+                    "UPDATE sales SET amount = 9000 WHERE id = 1",
+                    "ROLLBACK",
+                ],
+                0,
+            ),
+            (
+                &[
+                    "BEGIN",
+                    "DELETE FROM sales WHERE id = 1",
+                    "INSERT INTO sales (id, grp, amount, other, name) VALUES (20001, 1, 4000, 1, 'n1')",
+                    "COMMIT",
+                ],
+                -1_000,
+            ),
+            (
+                &[
+                    "BEGIN",
+                    "UPDATE sales SET amount = amount - 500 WHERE id = 20001",
+                    "UPDATE sales SET amount = amount + 500 WHERE id = 2",
+                    "COMMIT",
+                ],
+                0,
+            ),
+            // NULL leaves the range of the condition.
+            (&["UPDATE sales SET amount = NULL WHERE id = 14"], -1_000),
+        ];
+        for (turn, (statements, difference)) in changes.into_iter().enumerate() {
+            // Something to repair.
+            run_sql(&rt, "UPDATE sales SET amount = amount + 1 WHERE id = 27");
+            sum += 1;
+            let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (other, done) = (rt.clone(), std::sync::Arc::clone(&changed));
+            cache().test_hooks.set_change_after_cut(move || {
+                let (finished, is_finished) = std::sync::mpsc::channel();
+                let writer = on_connection(73_400, move || {
+                    for sql in statements {
+                        run_sql(&other, sql);
+                    }
+                    let _ = finished.send(());
+                });
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    is_finished.recv_timeout(std::time::Duration::from_secs(60))
+                {
+                    panic!("{statements:?} waits for the reader");
+                }
+                writer.join().expect("the other connection");
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let during = count_and_sum(&rt, ALL_AMOUNTS);
+            assert!(
+                changed.load(std::sync::atomic::Ordering::SeqCst),
+                "turn {turn}: no repair, {:?}",
+                cache().stats()
+            );
+            assert_eq!(during, (rows, sum), "turn {turn}: the query beside it");
+            sum += difference;
+            let left = i64::from(turn == 5);
+            for _ in 0..2 {
+                assert_eq!(
+                    count_and_sum(&rt, ALL_AMOUNTS),
+                    (rows - left, sum),
+                    "turn {turn}: the next query"
+                );
+            }
+        }
+
+        // The test can fail: a query that does not wait for the change list
+        // gives the old sum.
+        run_sql(&rt, "UPDATE sales SET amount = amount + 1 WHERE id = 27");
+        let ignore = |on| {
+            cache()
+                .test_hooks
+                .ignore_changes
+                .store(on, std::sync::atomic::Ordering::SeqCst)
+        };
+        ignore(true);
+        assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), (rows - 1, sum));
+        ignore(false);
+        assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), (rows - 1, sum + 1));
+    }
+
+    /// Readers beside writers that never change the count or the sum of a
+    /// committed state, with new segments, `VACUUM` and checkpoints between.
+    #[test]
+    fn the_cache_shows_whole_transactions_beside_writers() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache-beside-writers.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        // Few rows: a transaction reads the whole table for each statement.
+        seed_filtered_group_by(&rt, 2_000);
+        // Pairs of the same group: one of the two always has 100, the other 0.
+        run_sql(&rt, "UPDATE sales SET grp = 1, amount = 100 WHERE id < 100");
+        run_sql(
+            &rt,
+            "UPDATE sales SET grp = 1, amount = 0 WHERE id BETWEEN 100 AND 199",
+        );
+        rt.checkpoint().unwrap();
+        // Rows that are only in memory.
+        for start in (12_000..13_000).step_by(500) {
+            let values: Vec<String> = (start..start + 500)
+                .map(|id| format!("({id}, {}, 50, 1, 'n1')", id % 13))
+                .collect();
+            run_sql(
+                &rt,
+                &format!(
+                    "INSERT INTO sales (id, grp, amount, other, name) VALUES {}",
+                    values.join(",")
+                ),
+            );
+        }
+        let table = rt.db().store().get_collection("sales").expect("sales");
+        table.force_seal().expect("seal");
+        for sql in [ALL_AMOUNTS, LARGE_AMOUNTS] {
+            for _ in 0..3 {
+                count_and_sum(&rt, sql);
+            }
+        }
+        let all = count_and_sum(&rt, ALL_AMOUNTS);
+        let large = count_and_sum(&rt, LARGE_AMOUNTS);
+        let before = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert!(before.hits > 0, "{before:?}");
+
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let conflicts = std::sync::Arc::new(AtomicU64::new(0));
+        // Repeats a transaction until the end and tells it which turn it is and
+        // whether the last one was stored. Returns how many were.
+        let transactions =
+            |connection: u64, statements: fn(u64) -> Vec<String>, end: &'static str| {
+                let (rt, stop, conflicts) = (rt.clone(), stop.clone(), conflicts.clone());
+                on_connection(connection, move || {
+                    let mut stored = 0u64;
+                    while !stop.load(Ordering::Acquire) {
+                        run_sql(&rt, "BEGIN");
+                        let written = statements(stored)
+                            .iter()
+                            .try_for_each(|sql| rt.execute_query(sql).map(|_| ()))
+                            .and_then(|()| rt.execute_query(end).map(|_| ()));
+                        match written {
+                            Ok(()) => stored += 1,
+                            Err(error) => {
+                                assert!(error.to_string().contains("conflict"), "{error}");
+                                conflicts.fetch_add(1, Ordering::Relaxed);
+                                let _ = rt.execute_query("ROLLBACK");
+                            }
+                        }
+                    }
+                    stored
+                })
+            };
+        let writers = [
+            // Moves the 100 of a pair to the other row, and later back.
+            transactions(
+                73_501,
+                |turn| {
+                    let pair = turn % 100;
+                    let (from, to) = if turn / 100 % 2 == 0 {
+                        (pair, pair + 100)
+                    } else {
+                        (pair + 100, pair)
+                    };
+                    vec![
+                        format!("UPDATE sales SET amount = 0 WHERE id = {from}"),
+                        format!("UPDATE sales SET amount = 100 WHERE id = {to}"),
+                    ]
+                },
+                "COMMIT",
+            ),
+            transactions(
+                73_502,
+                |turn| {
+                    let first = 200 + turn * 4 % 400;
+                    vec![
+                        format!(
+                            "UPDATE sales SET amount = 1000 WHERE id BETWEEN {first} AND {}",
+                            first + 3
+                        ),
+                        format!("DELETE FROM sales WHERE id = {}", first + 1),
+                    ]
+                },
+                "ROLLBACK",
+            ),
+            // Replaces a row with a new one of the same amount and group.
+            transactions(
+                73_503,
+                |turn| {
+                    let old = 12_000 + turn;
+                    vec![
+                        format!("DELETE FROM sales WHERE id = {old}"),
+                        format!(
+                            "INSERT INTO sales (id, grp, amount, other, name) \
+                             VALUES ({}, 1, 50, 1, 'n1')",
+                            old + 1_000
+                        ),
+                    ]
+                },
+                "COMMIT",
+            ),
+        ];
+        let maintenance = {
+            let (rt, stop) = (rt.clone(), stop.clone());
+            on_connection(73_510, move || {
+                let mut turn = 0;
+                while !stop.load(Ordering::Acquire) {
+                    turn += 1;
+                    rt.db()
+                        .store()
+                        .get_collection("sales")
+                        .expect("sales")
+                        .force_seal()
+                        .expect("seal");
+                    // `VACUUM` stops writers while it builds the indexes again.
+                    if turn % 40 == 0 {
+                        run_sql(&rt, "VACUUM sales");
+                    }
+                    if turn % 40 == 20 {
+                        rt.checkpoint().unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let ends = Instant::now() + Duration::from_secs(6);
+        let readers: Vec<_> = (0..3)
+            .map(|reader| {
+                let rt = rt.clone();
+                on_connection(73_520 + reader, move || {
+                    let mut reads = 0;
+                    let mut check = |place: &str| {
+                        assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), all, "{place}: all");
+                        assert_eq!(count_and_sum(&rt, LARGE_AMOUNTS), large, "{place}: large");
+                        reads += 2;
+                    };
+                    while Instant::now() < ends {
+                        if reader > 0 {
+                            check("outside a transaction");
+                            continue;
+                        }
+                        run_sql(&rt, "BEGIN");
+                        check("first in a transaction");
+                        std::thread::sleep(Duration::from_millis(60));
+                        check("again in a transaction");
+                        run_sql(&rt, "COMMIT");
+                    }
+                    reads
+                })
+            })
+            .collect();
+        let reads: Vec<_> = readers.into_iter().map(|reader| reader.join()).collect();
+        stop.store(true, Ordering::Release);
+        let stored: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+        maintenance.join().expect("maintenance");
+        let after = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        println!(
+            "reads {reads:?}, transactions {stored:?}, conflicts {}, {after:?}",
+            conflicts.load(Ordering::Relaxed)
+        );
+        for reader in reads {
+            assert!(reader.expect("reader") > 0);
+        }
+        for writer in stored {
+            assert!(writer.expect("writer") > 0);
+        }
+        assert!(after.hits > before.hits, "{after:?}");
+        assert!(
+            after.checked_snapshot_scans > before.checked_snapshot_scans,
+            "no reader met a change: {after:?}"
+        );
+        assert_eq!(count_and_sum(&rt, ALL_AMOUNTS), all, "at the end");
+        assert_eq!(count_and_sum(&rt, LARGE_AMOUNTS), large, "at the end");
     }
 
     #[test]
