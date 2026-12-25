@@ -1253,17 +1253,19 @@ impl RedDB {
                 "acquired publication lock"
             );
         }
-        self.flush_local_data(false, None, deferral, None)?;
+        self.flush_local_data(false, None, deferral, None, None)?;
         self.finish_local_flush()
     }
 
     /// The caller owns publication through the first durable data cut. It
-    /// retires its runtime overlays and releases publication in finish_cut.
+    /// retires its runtime overlays and releases publication in finish_cut,
+    /// which runs before the pages are written when `release_early` allows it.
     pub(crate) fn flush_local_after_runtime_snapshots(
         &self,
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
+        release_early: bool,
         finish_cut: impl FnOnce(),
     ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.paged_mode || self.options.read_only {
@@ -1271,8 +1273,15 @@ impl RedDB {
             finish_cut();
             return Ok(());
         }
-        self.flush_local_data(true, prepared, deferral, repack_collection)?;
-        finish_cut();
+        let mut finish_cut = Some(finish_cut);
+        let mut finish = || {
+            if let Some(finish) = finish_cut.take() {
+                finish();
+            }
+        };
+        let release: Option<&mut dyn FnMut()> = release_early.then_some(&mut finish);
+        self.flush_local_data(true, prepared, deferral, repack_collection, release)?;
+        finish();
         self.finish_local_flush()
     }
 
@@ -1282,6 +1291,7 @@ impl RedDB {
         prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
+        release: Option<&mut dyn FnMut()>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
@@ -1304,12 +1314,13 @@ impl RedDB {
                     "metadata-publication",
                 );
                 let row_blocks = self.append_only_block_policies()?;
-                self.store.persist_checkpoint(
+                self.store.persist_checkpoint_releasing(
                     runtime_snapshots_durable,
                     prepared,
                     deferral,
                     repack_collection,
                     &row_blocks,
+                    release,
                 )?;
             } else if embedded_single_file_selected(&self.options) {
                 self.write_embedded_snapshot(path, "flush")?;

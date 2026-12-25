@@ -439,7 +439,8 @@ fn verify_catalog_digest(pager: &Pager, digest: [u8; 32]) -> Result<(), PagerErr
 
 fn publish_paged_metadata(pager: &Pager, meta_data: &[u8]) -> Result<(), PagerError> {
     let _ownership = pager.lock_ownership_mutations();
-    let retired = switch_paged_catalog(pager, meta_data, Vec::new(), &[])?;
+    let (root, retired) = prepare_catalog_root(pager, meta_data, Vec::new(), &[])?;
+    publish_catalog_root(pager, root)?;
     if !retired.is_empty() {
         pager.free_already_retired_pages(&retired)?;
         pager.sync()?;
@@ -450,12 +451,12 @@ fn publish_paged_metadata(pager: &Pager, meta_data: &[u8]) -> Result<(), PagerEr
 // Caller holds the pager ownership fence until the old pages have been freed.
 // The old catalog, replaced trees and deferred pages all lose their references
 // at the same durable root switch. Journal the complete set before that switch.
-fn switch_paged_catalog(
+fn prepare_catalog_root(
     pager: &Pager,
     meta_data: &[u8],
     mut retired: Vec<u32>,
     released_deferred: &[u32],
-) -> Result<Vec<u32>, PagerError> {
+) -> Result<(CatalogRoot, Vec<u32>), PagerError> {
     let preparing = std::time::Instant::now();
     retired.extend(existing_overflow_chain(pager)?);
     let previous_root = pager.manifest_page_id()?;
@@ -482,9 +483,27 @@ fn switch_paged_catalog(
             prefix.parse().expect("catalog home prefix"),
         );
     }
-    // Publish only after all children, data pages and proof paths are durable.
+    let root = CatalogRoot {
+        reference: reddb_file::page_proof::PageReference {
+            page_id: root,
+            digest,
+        },
+        prepare_ms: preparing.elapsed().as_millis() as u64,
+    };
+    Ok((root, retired))
+}
+
+/// A catalog written to the page cache that no superblock names yet.
+struct CatalogRoot {
+    reference: reddb_file::page_proof::PageReference,
+    prepare_ms: u64,
+}
+
+/// Name a prepared catalog in the superblock. Publish only after all children,
+/// data pages and proof paths are durable.
+fn publish_catalog_root(pager: &Pager, root: CatalogRoot) -> Result<(), PagerError> {
+    let prepare_ms = root.prepare_ms;
     let started = std::time::Instant::now();
-    let prepare_ms = started.duration_since(preparing).as_millis() as u64;
     pager.sync()?;
     let sync_ms = started.elapsed().as_millis() as u64;
     #[cfg(test)]
@@ -493,10 +512,7 @@ fn switch_paged_catalog(
     if std::env::var_os("REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION").is_some() {
         std::process::exit(197);
     }
-    pager.publish_manifest_reference(reddb_file::page_proof::PageReference {
-        page_id: root,
-        digest,
-    })?;
+    pager.publish_manifest_reference(root.reference)?;
     let publish_ms = (started.elapsed().as_millis() as u64).saturating_sub(sync_ms);
     if prepare_ms + sync_ms + publish_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
         tracing::info!(
@@ -510,7 +526,29 @@ fn switch_paged_catalog(
     if std::env::var_os("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION").is_some() {
         std::process::exit(198);
     }
-    Ok(retired)
+    Ok(())
+}
+
+/// What a checkpoint still has to do once its catalog is in the page cache:
+/// write the pages, name the catalog, and release what it replaced.
+struct PreparedCatalog {
+    root: CatalogRoot,
+    /// Addresses of the retired trees the catalog lists, and of those it
+    /// releases. Only the publication removes an entry, so they stay valid.
+    listed: std::collections::HashSet<usize>,
+    released: std::collections::HashSet<usize>,
+    reclaim: Vec<u32>,
+    released_pages: Vec<u32>,
+    retained_pages: Vec<u32>,
+    catalog_epoch: u64,
+    xid_summary: Option<super::recovery_xid::RecoveryXidSummary>,
+    retired_ms: u64,
+    proofs_ms: u64,
+    resume_ms: u64,
+    prepare_ms: u64,
+    trees: usize,
+    #[cfg(test)]
+    retires_trees: bool,
 }
 
 fn build_meta_page1_with_overflow(
@@ -903,6 +941,31 @@ impl UnifiedStore {
         reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
         known_counts: &HashMap<String, u64>,
     ) -> Result<(), StoreError> {
+        let prepared = self.prepare_catalog(
+            pager,
+            metadata,
+            collections,
+            live,
+            keys,
+            reserved,
+            known_counts,
+        )?;
+        self.publish_catalog(pager, prepared)
+    }
+
+    /// Everything of a publication that reads the store: the caller holds the
+    /// writers. Nothing the superblock names changes here.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_catalog(
+        &self,
+        pager: &Pager,
+        metadata: &mut Vec<u8>,
+        collections: &HashMap<String, Arc<SegmentManager>>,
+        live: &HashMap<String, Arc<BTree>>,
+        keys: &HashMap<String, PublishedKeyIndex>,
+        reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
+        known_counts: &HashMap<String, u64>,
+    ) -> Result<PreparedCatalog, StoreError> {
         // Publication is most of what a checkpoint costs the writers on a store
         // with many collections; its own steps say where that time goes.
         let mut lap_started = std::time::Instant::now();
@@ -1216,9 +1279,56 @@ impl UnifiedStore {
         let resume_ms = lap();
         #[cfg(test)]
         let retires_trees = !reclaim.is_empty();
-        let reclaim = switch_paged_catalog(pager, metadata, reclaim, &released_pages)
+        let (root, reclaim) = prepare_catalog_root(pager, metadata, reclaim, &released_pages)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        let catalog_switch_ms = lap();
+        let address = |entry: &RetiredBTree| Arc::as_ptr(&entry.tree) as usize;
+        Ok(PreparedCatalog {
+            root,
+            listed: retired.iter().map(address).collect(),
+            released: remove
+                .iter()
+                .map(|&index| address(&retired[index]))
+                .collect(),
+            reclaim,
+            released_pages,
+            retained_pages,
+            catalog_epoch,
+            xid_summary: next_xid_summary,
+            retired_ms,
+            proofs_ms,
+            resume_ms,
+            prepare_ms: lap(),
+            trees: live.len(),
+            #[cfg(test)]
+            retires_trees,
+        })
+    }
+
+    /// Write the pages of a prepared catalog and name it in the superblock.
+    /// The caller holds the pager's ownership; writers may run.
+    fn publish_catalog(&self, pager: &Pager, prepared: PreparedCatalog) -> Result<(), StoreError> {
+        let PreparedCatalog {
+            root,
+            listed,
+            released,
+            reclaim,
+            released_pages,
+            retained_pages,
+            catalog_epoch,
+            xid_summary,
+            retired_ms,
+            proofs_ms,
+            resume_ms,
+            prepare_ms,
+            trees,
+            #[cfg(test)]
+            retires_trees,
+        } = prepared;
+        let started = std::time::Instant::now();
+        publish_catalog_root(pager, root)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        let catalog_switch_ms = prepare_ms + started.elapsed().as_millis() as u64;
+        let releasing = std::time::Instant::now();
         // PAGE_RESULT_CACHE_FILE_VERSION predates the disk-resident cache
         // catalog. Publish the complete resume metadata first, then promote
         // the header so the next boot may trust and reuse its derived roots.
@@ -1235,7 +1345,7 @@ impl UnifiedStore {
                 )
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         }
-        *self.recovery_xid_summary.write() = next_xid_summary;
+        *self.recovery_xid_summary.write() = xid_summary;
         self.ownership_catalog_epoch
             .store(catalog_epoch, Ordering::Release);
         #[cfg(test)]
@@ -1248,12 +1358,10 @@ impl UnifiedStore {
             );
             std::process::exit(184);
         }
-        let mut index = 0;
-        retired.retain_mut(|entry| {
-            let keep = !remove.contains(&index);
-            entry.published = true;
-            index += 1;
-            keep
+        self.retired_btrees.lock().retain_mut(|entry| {
+            let address = Arc::as_ptr(&entry.tree) as usize;
+            entry.published |= listed.contains(&address);
+            !released.contains(&address)
         });
         if !reclaim.is_empty() {
             pager
@@ -1287,7 +1395,7 @@ impl UnifiedStore {
             );
             std::process::exit(185);
         }
-        let release_ms = lap();
+        let release_ms = releasing.elapsed().as_millis() as u64;
         self.volume_deltas
             .record_publication_phases(proofs_ms, catalog_switch_ms, release_ms);
         if retired_ms + proofs_ms + resume_ms + catalog_switch_ms + release_ms
@@ -1299,7 +1407,7 @@ impl UnifiedStore {
                 resume_ms,
                 catalog_switch_ms,
                 release_ms,
-                trees = live.len(),
+                trees,
                 "checkpoint publication"
             );
         } else {
@@ -1309,7 +1417,7 @@ impl UnifiedStore {
                 resume_ms,
                 catalog_switch_ms,
                 release_ms,
-                trees = live.len(),
+                trees,
                 "checkpoint publication"
             );
         }
@@ -1540,10 +1648,44 @@ impl UnifiedStore {
         if self.resident.paged_registry_dirty.load(Ordering::Acquire) {
             return self.flush_paged_registry();
         }
+        // A writer that runs while a checkpoint writes its pages has none of
+        // its own: they are all that checkpoint's, and no other page can be
+        // changed until it ends. The record of the write is in the WAL.
+        if self.commit.is_some() && self.late_pages.load(Ordering::Acquire) {
+            return self.ensure_pager_writeback_available();
+        }
 
         pager
             .flush()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
+    }
+
+    /// Wait, with the writers going on, until a checkpoint that released them
+    /// has written its pages.
+    pub(crate) fn wait_for_late_pages(&self) {
+        if let Some(pager) = &self.pager {
+            while self.late_pages.load(Ordering::Acquire) {
+                drop(pager.lock_ownership_mutations());
+            }
+        }
+    }
+
+    /// The publication fence for work that needs the pager's ownership lock as
+    /// well. Waiting for a checkpoint's pages under the fence would hold every
+    /// writer until they are on disk.
+    pub(crate) fn lock_publication_for_pages(
+        &self,
+    ) -> super::publication_fence::PublicationFenceGuard<'_> {
+        if self.vault_publication_lock.is_owned_by_current_thread() {
+            return self.vault_publication_lock.lock();
+        }
+        loop {
+            self.wait_for_late_pages();
+            let publication = self.vault_publication_lock.lock();
+            if !self.late_pages.load(Ordering::Acquire) {
+                return publication;
+            }
+        }
     }
 
     pub(crate) fn flush_paged_registry(&self) -> Result<(), StoreError> {
@@ -1568,7 +1710,7 @@ impl UnifiedStore {
         if self.is_read_only() {
             return Ok(());
         }
-        let _vault_guard = self.vault_publication_lock.lock();
+        let _vault_guard = self.lock_publication_for_pages();
         let Some(pager) = &self.pager else {
             return Ok(());
         };
@@ -1837,6 +1979,7 @@ impl UnifiedStore {
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
+            late_pages: std::sync::atomic::AtomicBool::new(false),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit: None,
@@ -2117,6 +2260,7 @@ impl UnifiedStore {
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
+            late_pages: std::sync::atomic::AtomicBool::new(false),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
             detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit,
@@ -3414,6 +3558,7 @@ impl UnifiedStore {
                 pass_scope,
                 &HashMap::new(),
                 true,
+                None,
             )?;
             for _ in 0..2 {
                 let has_retired = !self.retired_btrees.lock().is_empty();
@@ -3574,6 +3719,40 @@ impl UnifiedStore {
             scope,
             row_blocks,
             true,
+            None,
+        )
+    }
+
+    /// As `persist_checkpoint`, calling `release` once every change is in the
+    /// page cache and in the live handles, before the pages are written. The
+    /// caller releases the writers there. `release` may never be called.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn persist_checkpoint_releasing(
+        &self,
+        runtime_snapshots_durable: bool,
+        prepared: Option<&PreparedPrimary>,
+        deferral: super::checkpoint_delta::ReaderDeferral,
+        repack_collection: Option<&str>,
+        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+        release: Option<&mut dyn FnMut()>,
+    ) -> Result<(), StoreError> {
+        if repack_collection.is_some() {
+            return self.persist_checkpoint(
+                runtime_snapshots_durable,
+                prepared,
+                deferral,
+                repack_collection,
+                row_blocks,
+            );
+        }
+        self.persist_checkpoint_scoped(
+            runtime_snapshots_durable,
+            prepared,
+            deferral,
+            RepackScope::None,
+            row_blocks,
+            true,
+            release,
         )
     }
 
@@ -3590,6 +3769,7 @@ impl UnifiedStore {
             RepackScope::None,
             &HashMap::new(),
             false,
+            None,
         )
     }
 
@@ -3601,6 +3781,7 @@ impl UnifiedStore {
         repack_scope: RepackScope<'_>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
         truncate_wal: bool,
+        release: Option<&mut dyn FnMut()>,
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
@@ -3637,7 +3818,7 @@ impl UnifiedStore {
         };
         let prepared = prepared.or(auto_prepared.as_ref());
         let timing = CheckpointPhase::start("publication_lock", "");
-        let _vault_guard = self.vault_publication_lock.lock();
+        let vault_guard = self.lock_publication_for_pages();
         self.volume_deltas.begin_checkpoint_phase_accum();
         drop(timing);
         // Writers wait from here to the end. Each lap is one phase of that
@@ -4364,8 +4545,42 @@ impl UnifiedStore {
                 self.volume_deltas.note_off_lock_overflow_reclaimed(count);
             }
         }
+        // The pages are written while writers run when every base can be
+        // installed before them, or left as it is for a reader: from the
+        // cut on, what a writer adds belongs to the next checkpoint. Until
+        // the catalog is durable the whole WAL is kept, so a crash replays
+        // these changes over the previous one.
+        let release = release.filter(|_| {
+            let wait = super::checkpoint_delta::ReaderWaits::new(false);
+            let possible = truncate_wal
+                && checkpoint.is_some()
+                && deferred_for_readers.is_empty()
+                && collections.iter().all(|(name, manager)| {
+                    if checkpoint_versions
+                        .get(name)
+                        .is_some_and(|version| version.has_unprojected_rows)
+                    {
+                        return false;
+                    }
+                    // Asking a base whose lock is reserved here would wait for it.
+                    if !replaced.contains(name)
+                        || reservations.contains_key(name)
+                        || !manager.has_backing()
+                    {
+                        return true;
+                    }
+                    let reservation = manager.reserve_backing(wait.next());
+                    let reserved = reservation.is_some();
+                    reservations.extend(reservation.map(|base| (name.clone(), base)));
+                    reserved
+                });
+            if !possible && reader_waits.is_none() {
+                reservations.clear();
+            }
+            possible
+        });
         let timing = CheckpointPhase::start("publish", "");
-        self.publish_reclaimable_trees(
+        let mut unpublished = Some(self.prepare_catalog(
             pager,
             &mut meta_data,
             &collections,
@@ -4373,7 +4588,11 @@ impl UnifiedStore {
             &rebuilt_keys,
             &reservations,
             &known_entity_counts,
-        )?;
+        )?);
+        if release.is_none() {
+            let prepared = unpublished.take().expect("catalog prepared above");
+            self.publish_catalog(pager, prepared)?;
+        }
         drop(timing);
         let publication_ms = phase();
         #[cfg(test)]
@@ -4410,7 +4629,10 @@ impl UnifiedStore {
             .lock()
             .retain(|name, _| deferred_for_readers.contains(name));
 
-        if let Some((commit, epoch, boundary)) = checkpoint {
+        let mut unfinished = None;
+        if release.is_some() {
+            unfinished = checkpoint;
+        } else if let Some((commit, epoch, boundary)) = checkpoint {
             commit
                 .finish_page_ownership_epoch(self, epoch)
                 .map_err(StoreError::Io)?;
@@ -4451,7 +4673,14 @@ impl UnifiedStore {
         // The epoch is finished and nothing below allocates. Installing a base
         // waits for its readers, and a reader that has to load a page waits for
         // the epoch while holding the base: release it before waiting for them.
-        drop(ownership_guard);
+        // With the writers released first, no installation below waits without
+        // bound, and the epoch goes on until the pages are written.
+        let ownership_guard = if release.is_some() {
+            Some(ownership_guard)
+        } else {
+            drop(ownership_guard);
+            None
+        };
         if let Some(limit) = self.config.resident_memory_bytes_max {
             let mut versions = self.checkpoint_versions.write();
             for (name, manager) in collections.iter() {
@@ -4521,17 +4750,22 @@ impl UnifiedStore {
                                 self.format_version(),
                                 read_max,
                             )
-                        } else if let Some(wait) = backing_wait().filter(|_| {
-                            // A base may be left as it is when this checkpoint
-                            // changed it in place (it already reads what was
-                            // published), or when the collection has none yet
-                            // (its rows are all resident; a delta is refused
-                            // until it has one, see `sparse_checkpoint_tree`).
-                            // A replaced tree over an existing base was locked
-                            // above or deferred; one that was not is installed
-                            // whatever it waits for.
-                            !manager.has_backing() || !replaced.contains(name)
-                        }) {
+                        } else if let Some(wait) = backing_wait()
+                            .or(release
+                                .is_some()
+                                .then(|| super::checkpoint_delta::deferrable_backing_wait(false)))
+                            .filter(|_| {
+                                // A base may be left as it is when this checkpoint
+                                // changed it in place (it already reads what was
+                                // published), or when the collection has none yet
+                                // (its rows are all resident; a delta is refused
+                                // until it has one, see `sparse_checkpoint_tree`).
+                                // A replaced tree over an existing base was locked
+                                // above or deferred; one that was not is installed
+                                // whatever it waits for.
+                                !manager.has_backing() || !replaced.contains(name)
+                            })
+                        {
                             match manager.publish_checkpoint_backing_within(
                                 wait,
                                 cut,
@@ -4612,6 +4846,60 @@ impl UnifiedStore {
             );
         }
 
+        let (Some(release), Some(prepared), Some((commit, epoch, boundary))) =
+            (release, unpublished, unfinished)
+        else {
+            return Ok(());
+        };
+        drop(reservations);
+        drop(unchanged_bases);
+        drop(cross_refs);
+        drop(btree_indices);
+        drop(collections);
+        drop(pending_vault_versions);
+        struct LatePages<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for LatePages<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        // Ends before the ownership lock does, whatever ends it.
+        let late_pages = LatePages(&self.late_pages);
+        late_pages.0.store(true, Ordering::Release);
+        drop(vault_guard);
+        release();
+        let writing = std::time::Instant::now();
+        self.publish_catalog(pager, prepared)?;
+        #[cfg(test)]
+        checkpoint_kill_point("published");
+        commit
+            .finish_page_ownership_epoch(self, epoch)
+            .map_err(StoreError::Io)?;
+        ownership.active = false;
+        drop(late_pages);
+        drop(ownership_guard);
+        let written_ms = writing.elapsed().as_millis() as u64;
+        // Writers wait once more, for the cut alone. Another checkpoint that
+        // ran first has cut the WAL itself.
+        let cutting = std::time::Instant::now();
+        let _writers = self.vault_publication_lock.lock();
+        let _ownership = pager.lock_ownership_mutations();
+        if self.ownership_active_epoch.load(Ordering::Acquire) == 0 {
+            if let Some(kept) = commit
+                .truncate_behind_writers(boundary, runtime_snapshots_durable)
+                .map_err(StoreError::Io)?
+            {
+                self.follow_wal_cut(&kept);
+            }
+        }
+        #[cfg(test)]
+        checkpoint_kill_point("cut");
+        tracing::info!(
+            written_ms,
+            cut_ms = cutting.elapsed().as_millis() as u64,
+            wal_bytes = self.wal_bytes(),
+            "checkpoint wrote its pages while writers ran"
+        );
         Ok(())
     }
 
