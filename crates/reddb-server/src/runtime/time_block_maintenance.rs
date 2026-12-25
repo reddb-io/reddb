@@ -745,12 +745,10 @@ mod tests {
         add(0..20_000);
         add(BLOCK..BLOCK + 18_000);
         let mut worker = worker();
-        let waiting = rt.hypertables_waiting_for_blocks().len();
-        let (may, sealed) = (rt.may_pack_time_blocks(), rt.columnar_chunk_count("cpu"));
-        assert!(
-            pass(&mut worker, &rt).is_some(),
-            "{waiting} waiting, allowed: {may}, {sealed} packed"
-        );
+        // The checkpoint can have packed the finished block already.
+        save_by_volume(&rt);
+        pass(&mut worker, &rt);
+        assert!(rt.hypertables_waiting_for_blocks().is_empty());
         assert_eq!(rt.columnar_chunk_count("cpu"), 1);
 
         // The newest rows come in two ways: only in memory, and saved by volume.
