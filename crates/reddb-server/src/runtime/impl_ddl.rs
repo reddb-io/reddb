@@ -841,9 +841,8 @@ impl RedDBRuntime {
             .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        // Eagerly materialise the per-collection turbo state so the
-        // TurboExtent (when the store is paged) is reserved at CREATE
-        // time rather than on the first INSERT. Failures are swallowed
+        // Eagerly materialise the per-collection turbo state, so the first
+        // INSERT finds an index that is ready. Failures are swallowed
         // — the lazy path in `turbo_state` retries on next access.
         let _ = self.inner.db.snapshot().turbo_state(&query.name);
         self.invalidate_result_cache();

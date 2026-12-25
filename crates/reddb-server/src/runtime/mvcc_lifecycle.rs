@@ -119,17 +119,8 @@ impl RedDBRuntime {
         });
         let Some(batch) = batch else { return };
         let mut index = batch.state.index.write();
-        let mut extent = batch.state.extent.lock();
         for (id, dense) in batch.rows {
             index.insert_slice(id, &dense);
-            if let Some(cache) = extent.as_mut() {
-                if let Err(error) = cache.append(&index.encode_for_extent(&dense)) {
-                    // The entity batch is durable. Discard the derived cache
-                    // on an uncertain write and rebuild from entities on open.
-                    *extent = None;
-                    tracing::warn!(%error, "discarding failed Turbo extent after vector batch");
-                }
-            }
         }
     }
 }
