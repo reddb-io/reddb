@@ -166,7 +166,7 @@ fn native_values_and_casts() {
         (binary(BinOp::Add, literal(Value::Null), integer(1)), None),
         (
             binary(BinOp::Eq, literal(Value::Null), literal(Value::Null)),
-            Some(Value::Boolean(true)),
+            Some(Value::Null),
         ),
         (
             binary(
