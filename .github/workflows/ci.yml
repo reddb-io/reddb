@@ -26,7 +26,7 @@ jobs:
       - shell: bash
         run: |
           set +e
-          cargo test --locked --test e2e_txcommitbatch_explicit_tx > explicit.txt 2>&1; a=$?
+          cargo test --locked --test grouped_sql_core -- e2e_txcommitbatch_explicit_tx > explicit.txt 2>&1; a=$?
           cargo test --locked --test grouped_mvcc_transactions -- e2e_txcommitbatch_wal > wal.txt 2>&1; b=$?
           cargo test --locked --test grouped_mvcc_transactions -- e2e_transactional_reservation_recipe > recipe.txt 2>&1; c=$?
           cargo test --locked --test grouped_mvcc_transactions > all.txt 2>&1; d=$?
