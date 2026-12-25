@@ -9,9 +9,9 @@ defaults:
     shell: bash
 jobs:
   mix:
-    name: Mix after writes, ${{ matrix.name }}
+    name: Mix after long writes, ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

@@ -190,9 +190,9 @@ def size(process):
 
 
 found, programs = {}, dict(PROGRAMS)
-STEPS = [("mix, fresh", "15,10"), ("UPDATE", "100,0"), ("INSERT", "0,100"), ("mix after both", "15,10"), ("mix after 60 s of rest", "15,10"), ("mix after a restart", "15,10")]
+STEPS = [("mix, fresh", "15,10"), ("UPDATE", "100,0"), ("INSERT", "0,100"), ("mix after both", "15,10"), ("INSERT, long", "0,100"), ("mix after 1.5 million more rows", "15,10"), ("mix after 60 s of rest", "15,10")]
 names = list(programs)
-for turn, name in enumerate(names + names[::-1]):
+for turn, name in enumerate(names):
     red = programs[name]
     shutil.rmtree(WORK, True)
     print("PROGRAM", turn, name, subprocess.run([red, "--version"], capture_output=True, text=True).stdout.strip()[:200], flush=True)
@@ -205,7 +205,7 @@ for turn, name in enumerate(names + names[::-1]):
             began = time.time()
             process = again(red, process)
             print("  started again in", round(time.time() - began, 1), "s", flush=True)
-        result, all_ = run(process, token, load, 48, 12, first, form="$1")
+        result, all_ = run(process, token, load, 48, 60 if "long" in step else 12, first, form="$1")
         first += all_
         found.setdefault((step, name), []).append(result)
         print("CASE", turn, name, step, json.dumps(result), size(process), flush=True)
@@ -217,5 +217,5 @@ print("SUMMARY: statements/s and CPU us for each statement; 3 cores, 48 connecti
 for step, _ in STEPS:
     for name in names:
         rs = found[step, name]
-        print(f"{step:24} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']}" for r in rs), flush=True)
+        print(f"{step:32} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']}" for r in rs), flush=True)
 print("END", flush=True)
