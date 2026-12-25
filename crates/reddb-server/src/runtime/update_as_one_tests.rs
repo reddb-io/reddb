@@ -399,16 +399,23 @@ fn a_freed_row_without_index_entries_is_still_found() {
     }
 }
 
-/// So many rows that the log batch gives them up before it is written. A
-/// start without a save, and one after a save, find all of them.
+/// More rows than a save writes as a delta. The log batch gives them up before
+/// it is written.
+const MORE_THAN_A_DELTA: i64 =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 100;
+
+/// A start without a save, and one after a save, find all rows.
 #[test]
 fn an_update_whose_log_batch_is_freed_is_in_the_file() {
-    const ROWS: i64 = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 100;
+    const ROWS: i64 = MORE_THAN_A_DELTA;
     for is_primary in [false, true] {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("batch.rdb");
         let options = || {
-            let options = RedDBOptions::persistent(&path).with_auto_checkpoint(0);
+            // Otherwise the statement asks for a save itself.
+            let options = RedDBOptions::persistent(&path)
+                .with_auto_checkpoint(0)
+                .with_background_work(false);
             if is_primary {
                 options.with_replication(ReplicationConfig::primary())
             } else {
@@ -431,4 +438,47 @@ fn an_update_whose_log_batch_is_freed_is_in_the_file() {
             }
         }
     }
+}
+
+/// Nobody sends another statement, and no save by time is due.
+fn saved_without_another_statement(is_primary: bool) {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut options =
+        RedDBOptions::persistent(directory.path().join("save.rdb")).with_auto_checkpoint(0);
+    if is_primary {
+        options = options.with_replication(ReplicationConfig::primary());
+    }
+    let runtime = table(options, MORE_THAN_A_DELTA, &[]);
+    runtime.checkpoint().expect("save");
+    let store = runtime.db().store();
+    let asked = || store.volume_delta_telemetry().handoff_enqueued;
+
+    let before = asked();
+    assert_eq!(on(&runtime, 1, "UPDATE t SET v = 7 WHERE id < 10"), Ok(10));
+    assert_eq!(asked(), before, "ten rows ask for no save");
+    let copied = store.get_collection("t").expect("table").count() as u64;
+    assert!(store.claim_save_after("t", copied).is_some());
+    assert!(store.claim_save_after("t", copied / 100).is_none());
+    let before = asked();
+
+    assert_eq!(on(&runtime, 1, ADD_ONE), Ok(MORE_THAN_A_DELTA as u64));
+    let started = std::time::Instant::now();
+    while store.mutations_since_checkpoint("t") > 0 {
+        assert!(started.elapsed().as_secs() < 60, "the rows are not saved");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(asked() > before);
+    let changed = numbers(&runtime, 2, "SELECT id FROM t WHERE v = 1", "id").len();
+    assert_eq!(changed as i64, MORE_THAN_A_DELTA - 10);
+}
+
+#[test]
+fn a_large_update_is_saved_without_another_statement() {
+    saved_without_another_statement(false);
+}
+
+/// A primary has no limit for the rows in memory that could ask for the save.
+#[test]
+fn a_large_update_is_saved_without_another_statement_on_a_primary() {
+    saved_without_another_statement(true);
 }
