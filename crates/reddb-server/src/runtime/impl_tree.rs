@@ -2337,7 +2337,7 @@ mod tests {
         check(&runtime, "after a restart");
         runtime.execute_query("VACUUM").expect("vacuum");
         check(&runtime, "after VACUUM");
-        assert!(stored(&runtime, "together_6").is_empty());
+        assert!(shape(&runtime, "together_6").1.is_empty());
         runtime.checkpoint().expect("checkpoint");
         drop(runtime);
         check(&open(), "after a checkpoint and a restart");

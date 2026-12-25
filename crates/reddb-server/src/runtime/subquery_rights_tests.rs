@@ -62,6 +62,16 @@ fn ok(runtime: &RedDBRuntime, name: &str, statement: &str) -> String {
     run(runtime, name, statement).unwrap_or_else(|error| panic!("{name} {statement}: {error}"))
 }
 
+fn add_people(runtime: &RedDBRuntime, insert: &str) {
+    for (n, name, email) in [(1, "Boss", BOSS), (2, "Ana", RAW)] {
+        let insert = insert
+            .replace("{n}", &n.to_string())
+            .replace("{name}", name)
+            .replace("{email}", email);
+        ok(runtime, "admin", &insert);
+    }
+}
+
 fn setup((_, create, insert): (&str, &str, &str), policy: Option<&str>) -> RedDBRuntime {
     let (runtime, auth) = setup_auth_runtime();
     for name in ["trusted", "narrow", "stranger"] {
@@ -77,13 +87,7 @@ fn setup((_, create, insert): (&str, &str, &str), policy: Option<&str>) -> RedDB
             "ALTER TABLE t ADD COLUMN email TEXT MASKED WITH EMAIL",
         );
     }
-    for (n, name, email) in [(1, "Boss", BOSS), (2, "Ana", RAW)] {
-        let insert = insert
-            .replace("{n}", &n.to_string())
-            .replace("{name}", name)
-            .replace("{email}", email);
-        ok(&runtime, "admin", &insert);
-    }
+    add_people(&runtime, insert);
     for (view, select) in &SOURCES[1..] {
         ok(
             &runtime,
@@ -330,16 +334,45 @@ fn exists_reads_no_more_of_the_outer_row_than_a_condition_on_it() {
     });
 }
 
+/// Runs a DELETE on `t`. Returns its answer and whether Boss and Ana are left,
+/// and puts both back.
+fn delete_people(
+    runtime: &RedDBRuntime,
+    (_, _, insert): (&str, &str, &str),
+    policy: Option<&str>,
+    user: &str,
+    delete: &str,
+) -> (Result<String, String>, [bool; 2]) {
+    let left = || {
+        let rows = ok(runtime, "admin", "SELECT name FROM t");
+        ["Boss", "Ana"].map(|name| rows.contains(name))
+    };
+    let answer = run(runtime, user, delete);
+    ok(runtime, "admin", "ALTER TABLE t DISABLE ROW LEVEL SECURITY");
+    let people = left();
+    ok(runtime, "admin", "DELETE FROM t WHERE n > 0");
+    assert_eq!(left(), [false, false], "{delete}");
+    add_people(runtime, insert);
+    assert_eq!(left(), [true, true], "{delete}");
+    if policy.is_some() {
+        ok(runtime, "admin", "ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+    }
+    (answer, people)
+}
+
 #[test]
 fn a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller() {
     let mut wrong = Vec::new();
     let mut refused = Vec::new();
+    let mut cases = 0;
     for create in CREATE {
         for policy in POLICIES {
+            // Every database costs seconds, so all cases share it.
+            let runtime = setup(create, policy);
             for user in USERS {
-                let runtime = setup(create, policy);
                 for (source, _) in SOURCES {
                     for not in ["", "NOT "] {
+                        cases += 1;
                         ok(&runtime, "admin", "DELETE FROM side WHERE n > 0");
                         ok(&runtime, "admin", SIDE);
                         assert!(
@@ -382,29 +415,18 @@ fn a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller() {
                 // Its own rows, chosen by a column that the caller may not see.
                 for not in ["", "NOT "] {
                     for (field, guess) in [("t.n", "g.n"), ("t.email", "g.v")] {
-                        let runtime = setup(create, policy);
+                        cases += 1;
                         let sql = format!(
-                            "DELETE FROM t WHERE {not}EXISTS \
-                             (SELECT 1 FROM guess g WHERE {guess} = {field})"
+                            "DELETE FROM t WHERE {not}EXISTS (SELECT 1 FROM guess g WHERE {guess} = {field})"
                         );
-                        let answer = run(&runtime, user, &sql);
                         let values = format!("'{BOSS}', '{RAW}'");
                         let list = if field == "t.n" { "1, 2" } else { &values };
-                        let other = setup(create, policy);
-                        let plain = run(
-                            &other,
-                            user,
-                            &format!(
-                                "DELETE FROM t WHERE {} {not}IN ({list})",
-                                field.trim_start_matches("t.")
-                            ),
+                        let plain = format!(
+                            "DELETE FROM t WHERE {} {not}IN ({list})",
+                            field.trim_start_matches("t.")
                         );
-                        let left = |runtime: &RedDBRuntime| {
-                            ok(runtime, "admin", "ALTER TABLE t DISABLE ROW LEVEL SECURITY");
-                            let rows = ok(runtime, "admin", "SELECT name FROM t");
-                            ["Boss", "Ana"].map(|name| rows.contains(name))
-                        };
-                        let (got, right) = (left(&runtime), left(&other));
+                        let (answer, got) = delete_people(&runtime, create, policy, user, &sql);
+                        let (plain, right) = delete_people(&runtime, create, policy, user, &plain);
                         let place = format!("{}, {policy:?}, {user}, {sql}", create.0);
                         if answer.is_err() && plain.is_ok() {
                             refused.push(format!("{place}: {answer:?}"));
@@ -418,6 +440,7 @@ fn a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller() {
             }
         }
     }
+    assert_eq!(cases, 192);
     println!("{} refused\n{}", refused.len(), refused.join("\n"));
     assert!(
         wrong.is_empty(),

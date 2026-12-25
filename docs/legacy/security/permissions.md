@@ -290,15 +290,15 @@ that the value exists.
 ### The first GRANT on a server
 
 Until a server has its first grant or access policy, most rights come from the
-role of each user. The first grant or policy ends that: from then on, users can
-only do what a grant or a policy allows. `UNMASK` is the exception, because it
-opens no object. It never changes the rights of others.
+role of each user, and the roles `read`, `write` and `admin` can read every column.
+The first grant or policy ends that: from then on, also after you delete the last
+policy, users can only do what a grant or a policy allows. `UNMASK` is the
+exception, because it opens no object. It never changes the rights of others.
 
 The administrator can lose rights too. An administrator has no policy if you
 created it with `POST /auth/bootstrap`, or with `REDDB_USERNAME` and
 `REDDB_PASSWORD` but without the preset `production`. In v1.62.23:
 
-- It can't `SELECT` from tables, even before the first grant or policy.
 - A first access policy locks it out, for example with
   `CREATE POLICY '<id>' AS '...'` or `PUT /admin/policies/<id>`. It can't even attach
   that policy. A row policy (`CREATE POLICY ... ON ... USING ...`) doesn't do this.

@@ -1391,6 +1391,7 @@ impl UnifiedStore {
         // bulk insertion assigns sequence identities used by checkpoint proofs.
         let t0 = trace.then(std::time::Instant::now);
         let ids = manager.bulk_insert(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let t_manager = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.register_entity_ids(&ids);
 
@@ -1637,6 +1638,7 @@ impl UnifiedStore {
             super::secret_guard::ensure_protected(collection, entity)?;
         }
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
@@ -1695,6 +1697,7 @@ impl UnifiedStore {
         }
         let publication = self.lock_publication_for_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();

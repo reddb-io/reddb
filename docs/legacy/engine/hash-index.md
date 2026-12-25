@@ -13,11 +13,8 @@ O(1) exact-match lookups using an in-memory hash table. Significantly faster tha
 
 ```sql
 CREATE INDEX idx_email ON users (email) USING HASH
-CREATE UNIQUE INDEX idx_api_key ON tokens ("key") USING HASH
+CREATE UNIQUE INDEX idx_api_key ON tokens (key) USING HASH
 ```
-
-Put names like `key` in quotes. Without them, the `UNIQUE` index
-[accepts duplicates](/reference/limitations.md#known-issues).
 
 ## How It Works
 

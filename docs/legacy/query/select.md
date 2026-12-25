@@ -339,6 +339,6 @@ security receive NULL for physical storage counters.
 > [!NOTE]
 > Row results include the public RedDB ID envelope fields `rid`, `collection`,
 > `kind`, `tenant`, `created_at`, and `updated_at`. For ordinary table rows,
-> `kind` is `row`.
+> `kind` is `row`. On a view, [ask for `rid` by name](views.md#the-rid-of-a-row).
 
 See [SQL quotation rules and migration](sql-quoting.md) for double-quoted identifiers, single-quoted text, and unchanged JSON quoting.
