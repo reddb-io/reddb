@@ -121,9 +121,10 @@ proxy.** An additional address serves only a part of the routes: `/query` and
 `/collections/*` answer `404` there, and `/metrics` answers `404` on the admin
 address. Without these variables, no additional address opens.
 
-The metrics address also serves the API for reading and writing metric samples. **On a
-server without a required login, anyone who can reach the port can use it, even if
-`RED_ADMIN_TOKEN` is set.** Open the port only to your monitoring network, or require a login.
+The metrics address serves only `/metrics`, `/health/*` and `/ready/*`, so nobody can read or
+write data there. The API for metric samples (`/api/v1/query`, `/api/v1/query_range` and
+`/api/v1/write`) answers only on the public address. `/metrics` still names your collections:
+open the port only to your monitoring network, or set `RED_ADMIN_TOKEN`.
 
 ## Operations
 

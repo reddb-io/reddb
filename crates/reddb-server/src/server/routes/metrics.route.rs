@@ -2,7 +2,7 @@ use crate::server::route_catalog::{
     RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteMethod,
     RouteMiddleware, RouteRegistry, RouteRequest, RouteStability,
 };
-use crate::server::routes::common::{METRICS_SURFACES, STANDARD_MIDDLEWARE};
+use crate::server::routes::common::{METRICS_SURFACES, PUBLIC_SURFACES, STANDARD_MIDDLEWARE};
 use crate::server::*;
 
 const OPS_READ_CLUSTER_MIDDLEWARE: &[RouteMiddleware] = &[
@@ -26,7 +26,9 @@ const PROM_COMPAT: RouteGroupDefaults = RouteGroupDefaults {
     family: "prometheus",
     audience: RouteAudience::CompatibilityAdapter,
     auth: RouteAuth::UserRequired,
-    surfaces: METRICS_SURFACES,
+    // Not on the metrics address: it is open to more machines than the main
+    // one, and these routes read and store samples.
+    surfaces: PUBLIC_SURFACES,
     stability: RouteStability::Compatibility,
     middlewares: STANDARD_MIDDLEWARE,
 };

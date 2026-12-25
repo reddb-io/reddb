@@ -78,15 +78,10 @@ DELETE FROM orders WHERE id IN (2, 3);
   Two settings never come from the file: set the durability mode with `REDDB_DURABILITY`, and
   the limit for slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`. For the slow queries,
   `SHOW CONFIG` shows the stored value, which the server doesn't use.
-- **On a server with policies, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
-  `RED_ADMIN_TOKEN` is set,** even with the right token. A database that
-  you created with `red bootstrap` already has a policy. In this state, policies can't be
-  changed over HTTP either. Change them with SQL, or start the server without
-  `RED_ADMIN_TOKEN`.
-
-  If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset. Read these
-  addresses with the login or an API key of an administrator without a tenant.
-  [Example for Prometheus](../operations/monitoring.md#prometheus-with-a-login).
+- **On a server that requires a login and has policies, policies can't be changed over HTTP if
+  `RED_ADMIN_TOKEN` is set.** `/admin/policies` then asks for that token, but a change also needs
+  the right of a user. Change them with SQL, or start the server without `RED_ADMIN_TOKEN`.
+  A database that you created with `red bootstrap` already has a policy.
 - **`AS OF` works only in a `SELECT` that reads one table directly.** In a subquery, a `WITH`
   query, a `UNION`, a view, `CREATE TABLE ... AS SELECT` or `INSERT INTO ... SELECT` it is an
   error, and nothing changes. In a `JOIN` it is a syntax error. Read the old values first, and
