@@ -30,6 +30,12 @@ CHANGES = {
     "ALTER TABLE": ("ALTER TABLE other{w} ADD COLUMN c{n} INTEGER", "ALTER TABLE other{w} DROP COLUMN c{n}"),
     "rows and a new table": ("INSERT INTO other{w} (id) VALUES ({n})", "CREATE TABLE made{n} (id INTEGER PRIMARY KEY)",
                              "INSERT INTO made{n} (id) VALUES (1)"),
+    # Half of these are about the table that is read.
+    "CREATE and DROP INDEX": ("CREATE INDEX i{n} ON other{w} (id)", "CREATE INDEX k{n} ON kept (grp)", "DROP INDEX i{n} ON other{w}", "DROP INDEX k{n} ON kept"),
+    "CREATE and DROP POLICY": ("CREATE POLICY p{n} ON other{w} FOR SELECT USING (id > 0)", "CREATE POLICY k{n} ON kept FOR SELECT USING (id >= 0)",
+                               "DROP POLICY p{n} ON other{w}", "DROP POLICY k{n} ON kept"),
+    "CREATE and DROP VIEW": ("CREATE VIEW v{n} AS SELECT id FROM other{w}", "CREATE VIEW k{n} AS SELECT id, word FROM kept WHERE grp = 3",
+                             "DROP VIEW v{n}", "DROP VIEW k{n}"),
 }
 
 
@@ -40,7 +46,7 @@ class Turn:
         slug = "".join(c if c.isalnum() else "-" for c in name) + f"-{turn}"
         self.folder, logs = work / f"db-{slug}", work / f"logs-{slug}"
         logs.mkdir(parents=True)
-        self.server = base.Server(options, self.folder, logs)
+        self.server = base.Server(options, self.folder, logs, role=("--role", "primary") if options.primary else ())
 
     def client(self, what, number):
         rng, n = random.Random(f"{self.o.seed}/{self.name}/{what}/{number}"), number
@@ -104,6 +110,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--turns", type=int, default=3, help="for each kind of change, each with a new server")
+    parser.add_argument("--primary", action="store_true", help="the server is a primary without a replica")
+    parser.add_argument("--only", action="append", choices=list(CHANGES), help="this kind of change; can be repeated")
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--seed", type=int, default=random.SystemRandom().randrange(1 << 31))
     parser.add_argument("--dir", default="crash-safety")
@@ -114,7 +122,7 @@ def main():
     found, bad = collections.defaultdict(list), 0
     print(f"seed {options.seed}, {options.turns} turns of {options.seconds} s, {READERS} readers, {WRITERS} writers", flush=True)
     for turn in range(options.turns):
-        for name in CHANGES:
+        for name in options.only or CHANGES:
             one = Turn(options, name, turn, work)
             result = one.run()
             bad += result != "ok"
