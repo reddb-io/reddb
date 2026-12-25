@@ -1,5 +1,5 @@
 ---
-"@reddb-io/cli": patch
+"@reddb-io/cli": minor
 ---
 
 A replica that is gone for good can be removed.
