@@ -117,17 +117,15 @@ pub(crate) fn create_document_reply(
     request: JsonCreateRequest,
 ) -> Result<EntityReply, Status> {
     let payload = parse_json_payload(&request.payload_json)?;
-    let body = payload
-        .get("body")
-        .cloned()
-        .unwrap_or_else(|| payload.clone());
+    let (body, metadata) = crate::application::patch_payload::new_document(&payload)
+        .map_err(entity_error_to_status)?;
 
     runtime
         .entity_use_cases()
         .create_document(crate::application::CreateDocumentInput {
             collection: request.collection,
             body,
-            metadata: Vec::new(),
+            metadata,
             node_links: Vec::new(),
             vector_links: Vec::new(),
         })
@@ -149,6 +147,9 @@ pub(crate) fn create_kv_reply(
         .map_err(entity_error_to_status)?;
     let tags = crate::application::entity_payload::json_string_array_field(&payload, "tags")
         .map_err(Status::invalid_argument)?;
+    let ttl_ms =
+        crate::application::patch_payload::lifetime_of_a_key(&payload, &["key", "value", "tags"])
+            .map_err(entity_error_to_status)?;
 
     let ops = crate::runtime::impl_kv::KvAtomicOps::new(&runtime.runtime);
     runtime
@@ -156,7 +157,7 @@ pub(crate) fn create_kv_reply(
         .check_write(crate::runtime::write_gate::WriteKind::Dml)
         .and_then(|()| runtime.runtime.check_direct_write())
         .map_err(entity_error_to_status)?;
-    ops.set_with_tags(&request.collection, &key, value, None, &tags, false)
+    ops.set_with_tags(&request.collection, &key, value, ttl_ms, &tags, false)
         .map(|(_, id)| EntityReply {
             ok: true,
             id: id.raw(),
