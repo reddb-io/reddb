@@ -1819,6 +1819,91 @@ mod tests {
         assert_eq!(count(&replica, "notes"), Some(1));
     }
 
+    /// A change of another server comes in while a local transaction has
+    /// changed the same row. The transaction came second.
+    #[test]
+    fn a_change_of_another_server_is_before_an_open_transaction() {
+        const LOCAL: u64 = 71;
+        for (create, into) in [
+            (
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+                "INSERT INTO t (id, n) VALUES",
+            ),
+            ("CREATE DOCUMENT t", "INSERT INTO t DOCUMENT VALUES"),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let (primary, _users) = open(
+                &directory.path().join("primary.rdb"),
+                ReplicationConfig::primary(),
+            );
+            let (replica, _copied) = open_on_disk(&directory.path().join("replica.rdb"));
+            let applier = LogicalChangeApplier::new(0);
+            let rows: Vec<_> = (0..200)
+                .map(|id| match create.contains("DOCUMENT") {
+                    false => format!("({id}, 0)"),
+                    true => format!(r#"({{"id": {id}, "n": 0}})"#),
+                })
+                .collect();
+            clear_current_connection_id();
+            for sql in [create.to_string(), format!("{into} {}", rows.join(", "))] {
+                primary.execute_query(&sql).expect(&sql);
+            }
+            follow(&primary, &replica, &applier);
+            // Both servers count their rows on from here. Without these rows a
+            // local version of a row would get the number of an incoming one.
+            let own: Vec<_> = (0..5_000).map(|id| format!("({id})")).collect();
+            for sql in [
+                "CREATE TABLE own (id INTEGER)".to_string(),
+                format!("INSERT INTO own (id) VALUES {}", own.join(", ")),
+            ] {
+                replica.execute_query(&sql).expect("rows of the replica");
+            }
+            let mut row = 0;
+            for change in ["UPDATE t SET n = 10", "DELETE FROM t"] {
+                for local in [
+                    "UPDATE t SET n = 20",
+                    "UPDATE t SET n = n + 1",
+                    "DELETE FROM t",
+                ] {
+                    for save in [false, true] {
+                        for end in ["COMMIT", "ROLLBACK"] {
+                            row += 1;
+                            let case = format!("{create}: {change}, {local}, {save}, {end}");
+                            set_current_connection_id(LOCAL);
+                            let read = format!("SELECT n FROM t WHERE id = {row}");
+                            for sql in ["BEGIN", &read, &format!("{local} WHERE id = {row}")] {
+                                replica.execute_query(sql).expect(sql);
+                            }
+                            clear_current_connection_id();
+                            let change = format!("{change} WHERE id = {row}");
+                            primary.execute_query(&change).expect(&change);
+                            follow(&primary, &replica, &applier);
+                            if save {
+                                replica.checkpoint().expect("checkpoint");
+                            }
+                            set_current_connection_id(LOCAL);
+                            let ended = replica.execute_query(end);
+                            clear_current_connection_id();
+                            assert_eq!(ended.is_ok(), end == "ROLLBACK", "{case}");
+                            let values = |runtime: &RedDBRuntime| -> Vec<_> {
+                                let rows = answer(runtime, &read).into_iter();
+                                rows.map(|row| row[0].as_ref().and_then(Value::as_integer))
+                                    .collect()
+                            };
+                            let expected = if change.starts_with("DELETE") {
+                                vec![]
+                            } else {
+                                vec![Some(10)]
+                            };
+                            assert_eq!(values(&primary), expected, "{case}, primary");
+                            assert_eq!(values(&replica), expected, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn dropped_and_emptied_collections_follow_the_primary() {
         let directory = tempfile::tempdir().expect("directory");

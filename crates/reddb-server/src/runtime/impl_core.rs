@@ -2227,7 +2227,10 @@ impl RedDBRuntime {
                                 undo?;
                                 return Err(err);
                             }
-                            if let Err(err) = self.prepare_pending_vault_writes(conn_id, ctx) {
+                            if let Err(err) = self
+                                .prepare_pending_vault_writes(conn_id, ctx)
+                                .and_then(|()| self.restore_pending_write_stamps(conn_id))
+                            {
                                 drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
@@ -2239,7 +2242,6 @@ impl RedDBRuntime {
                                 undo?;
                                 return Err(err);
                             }
-                            self.restore_pending_write_stamps(conn_id);
                             if let Err(err) = self.flush_pending_store_wal_actions(conn_id) {
                                 drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
@@ -4595,7 +4597,7 @@ impl RedDBRuntime {
         let mut reverted = 0usize;
         let store = self.db().store();
         for candidate in candidates {
-            let (collection, old_id, new_id, xid, previous_xmax) = &candidate;
+            let (collection, old_id, new_id, xid, previous_xmax, _) = &candidate;
             let topology_lock = self.index_store_ref().collection_topology_lock(collection);
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
