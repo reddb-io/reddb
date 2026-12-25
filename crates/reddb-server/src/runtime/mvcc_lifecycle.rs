@@ -2307,7 +2307,8 @@ impl RedDBRuntime {
     }
 
     /// Marks `collection` while one of its writers that lists what it closes
-    /// changes its index entries. Only the rows of a table are listed.
+    /// changes its index entries. Only the versions of rows and documents are
+    /// listed.
     pub(crate) fn begin_row_mutation(
         &self,
         collection: &str,
@@ -2316,9 +2317,7 @@ impl RedDBRuntime {
         if self
             .db()
             .collection_contract_arc(collection)
-            .is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::TABLE
-            })
+            .is_some_and(|contract| super::closed_rows::lists_versions_of(contract.declared_model))
         {
             indexes.begin_listed_mutation(collection)
         } else {

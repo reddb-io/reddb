@@ -99,14 +99,20 @@ fn integer_range<'a>(filter: &'a Filter, table: &str) -> Option<(&'a str, RangeI
     }
 }
 
-/// The entries of the indexes of the declared table `table` that can match
-/// `filter`, or `None` if no index helps.
-pub(super) fn table_index_candidates(
+/// The entries of the indexes of the declared table or of the document
+/// collection `table` that can match `filter`, or `None` if no index helps.
+pub(super) fn index_candidates(
     runtime: &RedDBRuntime,
     table: &str,
+    documents: bool,
     filter: &Filter,
 ) -> RedDBResult<Option<HashCandidates>> {
-    DmlTargetScan::with_update_target(runtime, table, Some(filter), None, UpdateTarget::Rows)
+    let target = if documents {
+        UpdateTarget::Documents
+    } else {
+        UpdateTarget::Rows
+    };
+    DmlTargetScan::with_update_target(runtime, table, Some(filter), None, target)
         .lookup_index(filter)
 }
 
@@ -342,17 +348,23 @@ impl<'a> DmlTargetScan<'a> {
 
         // The indexes alone cannot answer. Together with the versions that the
         // writers of this table closed they can.
+        let model = self.listed_model();
         if can_retry
             && !reads_tags
             && self.limit.is_none()
-            && self.declares_table()
+            && !self.live_table_rows
+            && model.is_some()
             && query_exec::runtime_indexes_queryable(self.table, index_store)
         {
             if let (Some(context), Some(filter)) = (snapshot.as_ref(), self.filter) {
                 let rows = manager.count();
                 let candidates =
                     super::closed_rows::candidates(index_store, context, self.table, rows, || {
-                        self.lookup_index(filter)
+                        if model == Some(crate::catalog::CollectionModel::Document) {
+                            self.lookup_document_index(filter)
+                        } else {
+                            self.lookup_index(filter)
+                        }
                     });
                 if let Some(ids) = candidates {
                     return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
@@ -583,45 +595,12 @@ impl<'a> DmlTargetScan<'a> {
         &self,
         filter: &Filter,
     ) -> RedDBResult<Option<crate::storage::unified::hash_index::HashCandidates>> {
-        let index_store = self.runtime.index_store_ref();
-        let db = self.runtime.db();
-        let documents = matches!(self.target, Some(UpdateTarget::Documents));
-        if !documents || document_hash_key_is_exact(filter) {
-            if let Some(found) =
-                query_exec::find_equality_index(&db, filter, self.table, index_store, documents)
-            {
-                // `(grp, day)` of a BTREE names a part of the rows of `grp`.
-                if index_store.paged_btree_narrows(self.table, filter, &found.index.columns) {
-                    if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
-                        return Ok(Some(ids));
-                    }
-                }
-                return found.rows(self.table, index_store).map(Some);
-            }
-            if matches!(filter, Filter::In { .. }) {
-                if let Some(ids) =
-                    query_exec::try_hash_eq_lookup(&db, filter, self.table, index_store)?
-                {
-                    return Ok(Some(ids));
-                }
-            }
+        if matches!(self.target, Some(UpdateTarget::Documents)) {
+            return self.lookup_document_index(filter);
         }
-        if documents {
-            if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
-                return Ok(Some(ids));
-            }
-            if let Some(ids) =
-                query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)?
-            {
-                return Ok(Some(ids));
-            }
-            // HASH-only index on a schemaless JSON numeric field: probe both
-            // exact integer and f64 encodings so `WHERE score = 10` matches
-            // both `10` and `10.0` documents without a full scan (`B-41`).
-            if let Some(ids) = self.document_numeric_hash_eq_lookup(filter, index_store)? {
-                return Ok(Some(ids));
-            }
-            return Ok(None);
+        let index_store = self.runtime.index_store_ref();
+        if let Some(ids) = self.lookup_equality_index(filter, false)? {
+            return Ok(Some(ids));
         }
         if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
             return Ok(Some(ids));
@@ -630,6 +609,51 @@ impl<'a> DmlTargetScan<'a> {
             return Ok(Some(ids));
         }
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
+    }
+
+    fn lookup_equality_index(
+        &self,
+        filter: &Filter,
+        documents: bool,
+    ) -> RedDBResult<Option<HashCandidates>> {
+        let index_store = self.runtime.index_store_ref();
+        let db = self.runtime.db();
+        if let Some(found) =
+            query_exec::find_equality_index(&db, filter, self.table, index_store, documents)
+        {
+            // `(grp, day)` of a BTREE names a part of the rows of `grp`.
+            if index_store.paged_btree_narrows(self.table, filter, &found.index.columns) {
+                if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+                    return Ok(Some(ids));
+                }
+            }
+            return found.rows(self.table, index_store).map(Some);
+        }
+        if matches!(filter, Filter::In { .. }) {
+            return query_exec::try_hash_eq_lookup(&db, filter, self.table, index_store);
+        }
+        Ok(None)
+    }
+
+    fn lookup_document_index(&self, filter: &Filter) -> RedDBResult<Option<HashCandidates>> {
+        let index_store = self.runtime.index_store_ref();
+        if document_hash_key_is_exact(filter) {
+            if let Some(ids) = self.lookup_equality_index(filter, true)? {
+                return Ok(Some(ids));
+            }
+        }
+        if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+            return Ok(Some(ids));
+        }
+        if let Some(ids) =
+            query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)?
+        {
+            return Ok(Some(ids));
+        }
+        // HASH-only index on a schemaless JSON numeric field: probe both
+        // exact integer and f64 encodings so `WHERE score = 10` matches
+        // both `10` and `10.0` documents without a full scan (`B-41`).
+        self.document_numeric_hash_eq_lookup(filter, index_store)
     }
 
     /// `column IN (...)`, alone or as one of the conditions of an `AND`, through
@@ -777,17 +801,23 @@ impl<'a> DmlTargetScan<'a> {
         Ok(Some(combined.into()))
     }
 
-    /// Whether the target holds the rows of a declared table and nothing else.
-    fn declares_table(&self) -> bool {
-        matches!(self.target, None | Some(UpdateTarget::Rows))
-            && (self.declared_table
-                || self
-                    .runtime
-                    .db()
-                    .collection_contract_arc(self.table)
-                    .is_some_and(|contract| {
-                        contract.declared_model == crate::catalog::CollectionModel::TABLE
-                    }))
+    /// The model of the collection if the target is all its rows or all its
+    /// documents, and the writers list the versions of them that they close.
+    fn listed_model(&self) -> Option<crate::catalog::CollectionModel> {
+        use crate::catalog::CollectionModel;
+        let model = if self.declared_table {
+            CollectionModel::TABLE
+        } else {
+            let db = self.runtime.db();
+            db.collection_contract_arc(self.table)?.declared_model
+        };
+        let whole = match self.target {
+            None => true,
+            Some(UpdateTarget::Rows) => model == CollectionModel::TABLE,
+            Some(UpdateTarget::Documents) => model == CollectionModel::Document,
+            Some(_) => false,
+        };
+        (whole && super::closed_rows::lists_versions_of(model)).then_some(model)
     }
 
     fn try_integer_primary_key_range(
@@ -1495,7 +1525,10 @@ mod tests {
                     MutationTestPhase::DmlTargetSelectionStarted if explicit => {
                         let ctx = crate::runtime::impl_core::capture_current_snapshot()
                             .expect("explicit transaction snapshot");
-                        assert!(ctx.manager.real_writer_of_began_after(&ctx.snapshot, table));
+                        assert!(
+                            !ctx.manager.real_writer_of_began_after(&ctx.snapshot, table),
+                            "the targets are chosen under the lock, from what is committed then"
+                        );
                     }
                     MutationTestPhase::DmlIndexLookupStarted => {
                         lookups.fetch_add(1, Ordering::Relaxed);
@@ -1564,14 +1597,13 @@ mod tests {
     }
 
     #[test]
-    fn b787_explicit_document_update_keeps_its_snapshot_and_rolls_back() {
+    fn b787_explicit_document_update_uses_the_index_and_rolls_back() {
         let rt = document_counters();
         exec(&rt, "BEGIN");
         let (affected, probes, visits) =
             update_waiting_for_peer(&rt, &["UPDATE counters SET n = n + 10 WHERE id = 900"]);
         assert_eq!(affected, 2);
-        assert_eq!(probes, 0);
-        assert!(visits >= 4);
+        assert_eq!((probes, visits), (1, 0));
         exec(&rt, "ROLLBACK");
         assert_eq!(
             document_values(&rt),
@@ -1580,7 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn b787_active_document_writer_still_forces_a_scan() {
+    fn b787_active_document_writer_does_not_force_a_scan() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         let rt = document_counters();
         set_current_connection_id(787_002);
@@ -1607,7 +1639,7 @@ mod tests {
         exec(&rt, "ROLLBACK");
         clear_current_connection_id();
         assert_eq!(affected, 2);
-        assert!(visits.load(Ordering::Relaxed) >= 4);
+        assert_eq!(visits.load(Ordering::Relaxed), 0);
         assert_eq!(
             document_values(&rt),
             [(1, 700, 11), (2, 700, 21), (3, 800, 30), (4, 900, 40)]
