@@ -136,6 +136,8 @@ impl RedDBRuntime {
     /// `inner.materialized_views`) directly — no write paths run, so
     /// rehydrate does not re-persist what it just read.
     ///
+    /// The regular views come after them, from their own place.
+    ///
     /// Malformed rows (missing `name`/`source_sql`, parse errors) are
     /// skipped with a `SchemaCorruption` operator event so a single
     /// bad entry does not block startup.
@@ -156,6 +158,7 @@ impl RedDBRuntime {
                 loaded => loaded?,
             }
         }
+        self.load_saved_views();
         // A rehydrated view shape may differ from any plans the cache
         // bootstrapped before this method ran — flush to be safe.
         self.invalidate_plan_cache();

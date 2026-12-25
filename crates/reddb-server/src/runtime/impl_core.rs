@@ -2518,8 +2518,8 @@ impl RedDBRuntime {
             }
             // Views — CREATE [MATERIALIZED] VIEW (Phase 2.1 PG parity).
             //
-            // The view definition is stored in-memory on RuntimeInner (not
-            // persisted). SELECTs that reference the view name will substitute
+            // The view definition is stored in-memory on RuntimeInner, and on
+            // disk for the next start. SELECTs that reference the view name will substitute
             // the stored `QueryExpr` via `resolve_view_reference` during
             // planning (same entry point used by table-name resolution).
             //
@@ -2541,6 +2541,12 @@ impl RedDBRuntime {
                 if redefines {
                     self.check_masked_source_stays(&q.name)?;
                 }
+                let store = self.inner.db.snapshot().store();
+                // Only one definition changes at a time, on disk and in memory.
+                // The view may replace one with rows: the locks of their
+                // table come before the store lock.
+                let locks = self.locks_to_change(&q.name);
+                let held = locks.lock();
                 let mut views = self.inner.views.write();
                 if views.contains_key(&q.name) && !q.or_replace {
                     if q.if_not_exists {
@@ -2580,14 +2586,19 @@ impl RedDBRuntime {
                             retention_duration_ms: q.retention_duration_ms,
                             owner,
                         };
-                    let store = self.inner.db.snapshot().store();
                     crate::runtime::continuous_materialized_view::persist_descriptor(
                         store.as_ref(),
                         &descriptor,
                     )?;
+                    views.insert(q.name.clone(), Arc::new(q.clone()));
+                    drop(views);
+                    // It may have replaced a regular view.
+                    self.forget_saved_view(&q.name)?;
+                } else {
+                    drop(views);
+                    self.define_view(q, query)?;
                 }
-                views.insert(q.name.clone(), Arc::new(q.clone()));
-                drop(views);
+                drop(held);
 
                 // Materialized view: register cache slot (data is empty until REFRESH).
                 if q.materialized {
@@ -2633,27 +2644,17 @@ impl RedDBRuntime {
             }
             QueryExpr::DropView(ref q) => {
                 self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-                let mut views = self.inner.views.write();
-                let removed = views.remove(&q.name);
-                let existed = removed.is_some();
-                drop(views);
+                // Its rows go too: the locks of their table come before the
+                // store lock.
+                let locks = self.locks_to_change(&q.name);
+                let held = locks.lock();
+                let saved = self.forget_saved_view(&q.name)?;
+                let existed = self.inner.views.write().remove(&q.name).is_some() || saved;
                 if q.materialized || existed {
-                    // Try the materialised cache too — silent if absent.
-                    self.inner.materialized_views.write().remove(&q.name);
-                    // The stored rows go before the record of their owner,
-                    // so nobody can read them without it.
-                    if self.holds_rows_of_a_view(&q.name)? {
-                        self.drop_materialized_view_backing(&q.name)?;
-                    }
-                    // Issue #593 slice 9a — remove any persisted
-                    // catalog row. Idempotent: a no-op when the view
-                    // was never materialized (no row was ever written).
-                    let store = self.inner.db.snapshot().store();
-                    crate::runtime::continuous_materialized_view::remove_by_name(
-                        store.as_ref(),
-                        &q.name,
-                    )?;
+                    // Nothing happens here for a view without rows.
+                    self.forget_materialized_view(&q.name)?;
                 }
+                drop(held);
                 // Drop any plan / result cache entries that baked the
                 // view body into their QueryExpr.
                 self.invalidate_plan_cache();
@@ -2722,7 +2723,9 @@ impl RedDBRuntime {
                         let row_count = entities.len() as u64;
                         let store = self.inner.db.snapshot().store();
                         // The rows belong to the definition that produced
-                        // them, not to one that replaced it meanwhile.
+                        // them, not to one that replaced it meanwhile. `CREATE`
+                        // and `DROP VIEW` take the locks in this order too.
+                        let publication = store.vault_publication_lock.lock();
                         let views = self.inner.views.read();
                         let definition = match self.primary_replication() {
                             Some(_) => super::continuous_materialized_view::load(&store, &q.name)?,
@@ -2739,6 +2742,7 @@ impl RedDBRuntime {
                             Err("the view was replaced or dropped during the refresh".to_string())
                         };
                         drop(views);
+                        drop(publication);
                         let serialized_records = match refreshed {
                             Ok(records) => records,
                             Err(msg) => {
