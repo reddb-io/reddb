@@ -1284,6 +1284,111 @@ async fn a_cut_with_a_copy_on_each_side_loses_no_write() {
     assert_eq!(a_cut_in_two_sides(["n1", "n2"]).await, 0);
 }
 
+/// The leader no longer hears the mirror on `n2` and gives its place to the
+/// spare node `n1`. The owner still reaches `n2` and confirms with it alone,
+/// because `n4` gets its rows late. Then the owner dies: the new copy must
+/// have every confirmed row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_copy_leaves_every_confirmed_write() {
+    let times = Times::from_env();
+    let mut bad = 0;
+    for round in 1..=rounds() {
+        let cluster = Cluster::start_with(None, &["n2", "n4"], Some(4)).await;
+        let link = |from, to| &cluster.links[&(from, to)];
+        // `n2` starts no election while it does not hear the leader.
+        for node in [0, 2, 3] {
+            cluster.sups[node].start_background_loop(&tokio::runtime::Handle::current());
+        }
+        let load = Load::start(&cluster.coords[2]);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        link(0, 1).hold();
+        link(1, 0).hold();
+        let held = Instant::now();
+        tokio::time::sleep(Duration::from_millis(
+            times.failover_ms.saturating_sub(1_000),
+        ))
+        .await;
+        link(2, 3).hold();
+
+        let limit = Duration::from_millis(times.failover_ms + 30_000);
+        let replaced = || !cluster.holders_known_to(0).contains(&1);
+        let copying = || {
+            let active = cluster.coords[0].active_backfills.lock();
+            active.iter().any(|(node, _, _)| node == "n1")
+        };
+        while !copying() && !replaced() && held.elapsed() < limit {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let copy_ms = held.elapsed().as_millis();
+        // The leader hears a second later that the rows are copied.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        link(0, 2).hold();
+        let answered = Instant::now();
+        while !replaced() && answered.elapsed() < Duration::from_millis(1_000) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        link(0, 2).release();
+        while !replaced() && held.elapsed() < limit {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let replaced_ms = replaced().then(|| held.elapsed().as_millis());
+
+        link(2, 0).hold();
+        cluster.sups[2].stop();
+        let (mut confirmed, _) = load.stop().await;
+        cluster.servers[2].abort();
+        let before = confirmed.len();
+        link(0, 1).release();
+        link(1, 0).release();
+        let open_ms = cluster
+            .write_until_confirmed(0, 1_000_000_000, &mut confirmed)
+            .await;
+        let (owner, epoch) = cluster.owner();
+        let equal = cluster.settle_nodes(&[0, 3]).await;
+        let missing = [0, 3].map(|node| confirmed.difference(&cluster.ids(node)).count());
+        println!(
+            "ROUND {round} replaced copy_ms={copy_ms} replaced_ms={replaced_ms:?} \
+             open_ms={open_ms:?} owner={owner} epoch={epoch} confirmed={before} equal={equal} \
+             missing={missing:?}"
+        );
+        assert!(replaced_ms.is_some(), "nobody took the place of the mirror");
+        bad += usize::from(open_ms.is_none() || !equal || missing != [0, 0]);
+        cluster.stop().await;
+    }
+    println!("SUM replaced: {bad} rounds lost rows or ended with different copies");
+    assert_eq!(bad, 0);
+}
+
+/// The spare node that was to replace a dead mirror is gone too, after the
+/// owner began to write to it. The next spare node takes the place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_copy_that_dies_early_does_not_stop_the_writes() {
+    let cluster = Cluster::start_with(None, &["n2", "n4"], Some(5)).await;
+    cluster.insert(1).await.unwrap();
+    let gone = cluster.links[&(2, 4)].url.clone();
+    cluster.coords[2].range_write_lock(TABLE, 1).lock().pending = Some((1, gone));
+    for node in [1, 4] {
+        cluster.sups[node].stop();
+        cluster.servers[node].abort();
+        for ((_, to), link) in &cluster.links {
+            if *to == node {
+                link.hold();
+            }
+        }
+    }
+    for node in [0, 2, 3] {
+        cluster.sups[node].start_background_loop(&tokio::runtime::Handle::current());
+    }
+    let mut confirmed = BTreeSet::from([1]);
+    let open_ms = cluster.write_until_confirmed(2, 2, &mut confirmed).await;
+    println!("ROUND 1 early open_ms={open_ms:?}");
+    assert!(open_ms.is_some());
+    assert_eq!(cluster.owner(), ("n3".to_owned(), 1));
+    assert!(cluster.settle_nodes(&[0, 2, 3]).await);
+    assert!(cluster.ids(0).is_superset(&confirmed));
+    cluster.stop().await;
+}
+
 /// The answers of the voters were on their way for a second. The leader's
 /// lease counts from its question, because they may have elected another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

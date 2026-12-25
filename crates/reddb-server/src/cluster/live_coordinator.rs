@@ -5937,11 +5937,13 @@ impl LiveClusterCoordinator {
 
     /// Ask `source_node_id` (either local or via `BackfillRange` RPC) to stream
     /// a full fenced range snapshot of `(collection, range_id)` to `target_node_id`.
+    /// With `replaced`, the owner also makes the target a mirror in the place of
+    /// this node. An empty name fills a vacant place.
     async fn backfill_range_from_source(
         self: &Arc<Self>,
         expected: &RangeOwnership,
         target_node_id: &str,
-        fill_version: Option<u64>,
+        replaced: Option<&str>,
         handoff_revision: Option<u64>,
     ) -> RedDBResult<(u64, u64)> {
         let collection = expected.collection().as_str();
@@ -5988,16 +5990,19 @@ impl LiveClusterCoordinator {
             collection: collection.to_string(),
             range_id,
             target_node_id: target_node_id.to_string(),
-            target_grpc_addr: if fill_version.is_some() {
+            target_grpc_addr: if replaced.is_some() {
                 String::new()
             } else {
                 target_peer.grpc_addr
             },
-            expected_catalog_version: fill_version.unwrap_or_default(),
+            replace_mirror_id: replaced.unwrap_or_default().to_owned(),
+            expected_catalog_version: replaced
+                .map(|_| expected.version().value())
+                .unwrap_or_default(),
             ..Default::default()
         };
         if source_node_id == self.config.node_id {
-            if fill_version.is_some() {
+            if replaced.is_some() {
                 return self.replace_hot_mirror(&req).await;
             }
             if handoff_revision.is_some() {
@@ -6042,7 +6047,7 @@ impl LiveClusterCoordinator {
             })?;
         // A legacy source can only perform the copy. Never publish that
         // snapshot as a mirror without the owner's joint-write barrier.
-        if !reply.ok || (fill_version.is_some() && !reply.mirror_replaced) {
+        if !reply.ok || (replaced.is_some() && !reply.mirror_replaced) {
             return Err(RedDBError::Internal(format!(
                 "remote BackfillRange {collection}/{range_id} failed: {}",
                 reply.error
@@ -6166,7 +6171,8 @@ impl LiveClusterCoordinator {
         // only remaining quorum partner if another owner dies during rejoin.
         #[derive(Clone)]
         enum Repair {
-            Add(Vec<NodeIdentity>),
+            /// The mirror that the new one replaces, empty for a vacant place.
+            Add(String),
             CatchUp {
                 owner_lsn: u64,
                 reported: Option<u64>,
@@ -6252,11 +6258,18 @@ impl LiveClusterCoordinator {
                     .cloned();
                 if let Some(candidate) = candidate {
                     *replica_load.entry(candidate.clone()).or_insert(0) += 1;
-                    repairs.push((
-                        (candidate, coll_name, rid),
-                        range,
-                        Repair::Add(live_mirrors),
-                    ));
+                    // Without a vacant place the new mirror takes the place of
+                    // one silent mirror. Others that are silent stay listed: a
+                    // takeover has to count the copies that may have rows.
+                    let vacant = range.hot_mirror_replicas().len() + 1
+                        < range.placement().replication_factor();
+                    let replaced = range
+                        .hot_mirror_replicas()
+                        .iter()
+                        .find(|rep| !vacant && !live_mirrors.contains(rep))
+                        .map(node_id_from_identity)
+                        .unwrap_or_default();
+                    repairs.push(((candidate, coll_name, rid), range, Repair::Add(replaced)));
                     continue;
                 }
             }
@@ -6325,9 +6338,7 @@ impl LiveClusterCoordinator {
         } else {
             0
         };
-        let catalog_writer = tokio::sync::Mutex::new(());
         let transfer = |(key, range, repair): ((String, String, u64), RangeOwnership, Repair)| {
-            let writer = &catalog_writer;
             async move {
                 let (replica, collection, rid) = &key;
                 let valid = || {
@@ -6364,16 +6375,16 @@ impl LiveClusterCoordinator {
                 }
                 let owner = node_id_from_identity(range.owner());
                 let start = Instant::now();
-                // A vacancy created by failover is filled on the owner.
-                // Only the owner can compare the snapshot with its current
-                // LSN and start joint writes under the same range lock.
-                let fill_version = (matches!(&repair, Repair::Add(_))
-                    && range.compressed_archive_replicas().is_empty()
-                    && range.hot_mirror_replicas().len() + 1
-                        < range.placement().replication_factor())
-                .then(|| range.version().value());
+                // The owner adds the mirror. Only the owner can compare the
+                // snapshot with its current LSN and start joint writes under
+                // the same range lock. It may also still confirm writes with
+                // the replaced mirror, which only this leader does not hear.
+                let replaced = match &repair {
+                    Repair::Add(replaced) => Some(replaced.as_str()),
+                    Repair::CatchUp { .. } => None,
+                };
                 let result = self
-                    .backfill_range_from_source(&range, replica, fill_version, None)
+                    .backfill_range_from_source(&range, replica, replaced, None)
                     .await;
                 self.lag_first_seen.lock().remove(&key);
                 if let Err(error) = result {
@@ -6385,46 +6396,17 @@ impl LiveClusterCoordinator {
                 }
                 let copy_ms = start.elapsed().as_millis() as u64;
                 match repair {
-                    Repair::Add(_) if fill_version.is_some() => {
+                    Repair::Add(replaced) => {
                         self.sync_from_supervisor_log();
-                        tracing::info!(
-                            target: "reddb::cluster", %collection, range_id = *rid, %owner,
-                            added_replica = %replica, copy_ms, "self-healing restored hot-mirror replica"
-                        );
-                    }
-                    Repair::Add(mut mirrors) => {
-                        let _guard = writer.lock().await;
-                        if !valid() {
-                            return;
-                        }
-                        mirrors.push(node_identity_for_id(replica));
-                        let event = ClusterCatalogEvent::UpdateRange {
-                            range: WireRangeOwnership::from_range(&range.update_replicas(mirrors)),
-                        };
-                        let Ok(payload) = serde_json::to_vec(&event) else {
-                            return;
-                        };
-                        let reply = self
-                            .supervisor
-                            .propose_to_leader(
-                                DurableControlPlaneKind::OwnershipTransition,
-                                payload,
-                            )
-                            .await;
-                        if !matches!(reply, Ok(ref r) if r.committed) {
-                            tracing::warn!(
-                                target: "reddb::cluster", %collection, range_id = *rid,
-                                added_replica = %replica, ?reply, "self-healing UpdateRange proposal failed"
-                            );
-                            return;
-                        }
-                        self.sync_from_supervisor_log();
-                        if replacement_members > range.placement().replication_factor() {
+                        if !replaced.is_empty()
+                            && replacement_members > range.placement().replication_factor()
+                        {
                             self.managed.note_displacement(collection);
                         }
                         tracing::info!(
                             target: "reddb::cluster", %collection, range_id = *rid, %owner,
-                            added_replica = %replica, copy_ms, "self-healing restored hot-mirror replica"
+                            added_replica = %replica, %replaced, copy_ms,
+                            "self-healing restored hot-mirror replica"
                         );
                     }
                     Repair::CatchUp {

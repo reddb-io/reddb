@@ -169,9 +169,8 @@ fn replacement(
     to: &NodeIdentity,
 ) -> Option<RangeOwnership> {
     let mut replicas = range.hot_mirror_replicas().to_vec();
-    if range.shard_key_mode() != ShardKeyMode::Hash
-        || !range.compressed_archive_replicas().is_empty()
-        || replicas.len() + 1 != range.placement().replication_factor()
+    if !range.compressed_archive_replicas().is_empty()
+        || replicas.len() + 1 < range.placement().replication_factor()
         || range.role_of(to) != RangeRole::NoCopy
     {
         return None;
@@ -205,7 +204,8 @@ fn next_mirror_move(
     for range in catalog.entries() {
         let name = range.collection().as_str();
         let rid = range.range_id().value();
-        if filter.is_some_and(|f| !f.is_empty() && f != name)
+        if range.shard_key_mode() != ShardKeyMode::Hash
+            || filter.is_some_and(|f| !f.is_empty() && f != name)
             || attempted.get(name).is_some_and(|ids| ids.contains(&rid))
         {
             continue;
@@ -319,7 +319,7 @@ impl LiveClusterCoordinator {
             }
             let target = &coord.config.node_id;
             let result = coord
-                .backfill_range_from_source(&range, target, Some(range.version().value()), None)
+                .backfill_range_from_source(&range, target, Some(""), None)
                 .await;
             let range_id = range.range_id().value();
             match result {
@@ -506,6 +506,10 @@ impl LiveClusterCoordinator {
                 // An earlier proposal timed out. Re-propose the same target
                 // without resetting a replica that is receiving live deltas.
                 if addr != target.grpc_addr {
+                    // The first target is gone. The log decides between its
+                    // proposal and the current placement. Until then every
+                    // write still needs both sets.
+                    self.resolve_handoff(&range);
                     return Err(stale());
                 }
                 (
