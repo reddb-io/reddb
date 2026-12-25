@@ -948,6 +948,15 @@ impl<V: Vfs> WalWriter<V> {
         Ok(start)
     }
 
+    /// Take nothing more: records that callers wait for are gone. Not every
+    /// failed append says so by itself, one that finds no room for the reserve
+    /// does not.
+    pub(crate) fn refuse_writes(&mut self, error: &io::Error) {
+        if self.file.write_error.is_none() {
+            self.file.write_error = Some(io::Error::new(error.kind(), error.to_string()));
+        }
+    }
+
     /// Rewind the writer's LSN counter to a specific value. Used
     /// by the lock-free append path to resync the writer with the
     /// externally-tracked `next_lsn` after a drain batch; the

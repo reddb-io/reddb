@@ -2487,7 +2487,7 @@ impl StoreCommitCoordinator {
             state.pending_statements = 0;
             state.pending_wal_bytes = 0;
             state.first_pending_at = None;
-            state.last_error = None;
+            // `last_error` stays: another write can have failed since the sync.
             cond.notify_all();
         }
         Ok(())
@@ -2595,6 +2595,9 @@ impl StoreCommitCoordinator {
         for lane in &self.lanes {
             _epochs.push(lane.queue.epoch.write());
         }
+        // A flush that held one of the locks until now can have failed. A new
+        // generation would tell its callers that their records are safe.
+        self.check_write_error()?;
         if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
             return Err(io::Error::other(
                 "checkpoint belongs to a previous WAL generation",
@@ -2611,16 +2614,18 @@ impl StoreCommitCoordinator {
                 if wave.start_lsn != wal.current_lsn() {
                     return Err(io::Error::other("WAL queue offset differs from writer"));
                 }
-                wal.append_bytes(&wave.bytes)?;
+                if let Err(error) = wal.append_bytes(&wave.bytes) {
+                    wal.refuse_writes(&error);
+                    return Err(error);
+                }
                 if wave.max_tx_id > 0 {
                     lane.durable_commit_seq
                         .fetch_max(wave.max_tx_id, Ordering::Release);
                 }
                 lane.queue.recycle_ping_pong_buf(wave.bytes);
             }
-            if had_wave || wal.current_lsn() > wal.durable_lsn() {
-                wal.sync()?;
-            }
+            // With nothing to sync this still hears of an earlier failure.
+            wal.sync()?;
             synced_ends[idx] = wal.current_lsn();
         }
         let synced_end = synced_ends[0];
@@ -4002,10 +4007,13 @@ impl StoreCommitCoordinator {
     ) -> io::Result<u64> {
         if wave.is_empty() {
             let mut wal = wal_mutex.lock();
-            if wal.durable_lsn() < wal.current_lsn() {
-                #[cfg(test)]
-                let started = probe.map(|_| Instant::now());
-                wal.sync()?;
+            let unsynced = wal.durable_lsn() < wal.current_lsn();
+            #[cfg(test)]
+            let started = probe.map(|_| Instant::now());
+            // Also with nothing to sync: after a failed write this is the only
+            // place where a caller whose record it had hears of the error.
+            wal.sync()?;
+            if unsynced {
                 #[cfg(test)]
                 if let (Some(probe), Some(started)) = (probe, started) {
                     probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
@@ -4022,7 +4030,10 @@ impl StoreCommitCoordinator {
             let mut wal = wal_mutex.lock();
             #[cfg(test)]
             let started = probe.map(|_| Instant::now());
-            wal.append_bytes_and_sync(&bytes)?;
+            if let Err(error) = wal.append_bytes_and_sync(&bytes) {
+                wal.refuse_writes(&error);
+                return Err(error);
+            }
             #[cfg(test)]
             if let (Some(probe), Some(started)) = (probe, started) {
                 probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
@@ -6922,6 +6933,129 @@ mod tests {
             .expect_err("a failed WAL cannot accept another async commit");
         assert!(error.to_string().contains("reopen required"));
         assert!(!coordinator.primary().queue.has_pending());
+    }
+
+    fn coordinator_in(directory: &Path, mode: DurabilityMode) -> Arc<StoreCommitCoordinator> {
+        let path = directory.join("data.wal");
+        let coordinator = StoreCommitCoordinator::open(path, mode, GroupCommitOptions::default());
+        Arc::new(coordinator.expect("coordinator"))
+    }
+
+    fn commits_in(directory: &Path) -> Vec<u64> {
+        let records = WalReader::open(directory.join("data.wal")).expect("log");
+        let records = records.iter().map_while(Result::ok);
+        records
+            .filter_map(|(_, record)| match record {
+                WalRecord::Commit { tx_id } => Some(tx_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A checkpoint waits for the lock of a flush, and the flush fails. The
+    /// disk has room again right after it. No caller may hear that the lost
+    /// record is safe, not by the new generation either.
+    #[test]
+    fn a_checkpoint_behind_a_failed_flush_confirms_no_lost_record() {
+        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
+            // A log with a record that a checkpoint keeps is written anew.
+            for keeps_a_record in [false, true] {
+                let directory = tempfile::tempdir().expect("temporary WAL directory");
+                let coordinator = coordinator_in(directory.path(), mode);
+                coordinator
+                    .append_single_record(WalRecord::Commit { tx_id: 1 })
+                    .expect("first record");
+                if keeps_a_record {
+                    coordinator
+                        .append_single_record(WalRecord::ProbabilisticDelta {
+                            kind: 1,
+                            operation: 1,
+                            name: "visitors".into(),
+                            operands: vec![vec![1]],
+                        })
+                        .expect("kept record");
+                }
+                let generation = coordinator.wal_generation.load(Ordering::Acquire);
+                let boundary = coordinator.checkpoint_boundary();
+                let lane = coordinator.primary();
+                let lease = lane.queue.epoch.read();
+                let record = WalRecord::Commit { tx_id: 2 }.encode();
+                let lost = lane.queue.enqueue_bytes(&record, 2);
+                let checkpoint = {
+                    let coordinator = Arc::clone(&coordinator);
+                    std::thread::spawn(move || coordinator.truncate_through(boundary, false))
+                };
+                // Once it waits for the lock, nobody else gets a new lease.
+                let end = Instant::now() + Duration::from_secs(30);
+                while lane.queue.epoch.try_read().is_some() {
+                    assert!(Instant::now() < end, "the checkpoint does not come");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                lane.wal.lock().test_fail_flush_after(1);
+                coordinator
+                    .wait_until_durable_on_lane(0, lost, record.len() as u64, false, None)
+                    .expect_err("no write");
+                drop(lease);
+                let checkpoint = checkpoint.join().expect("checkpoint");
+                checkpoint.expect_err("a checkpoint over a lost record");
+                assert_eq!(
+                    coordinator.wal_generation.load(Ordering::Acquire),
+                    generation
+                );
+                // One that comes back for its record late.
+                coordinator
+                    .flush_lane_queue_inline(lane, lost, generation)
+                    .expect_err("a lost record");
+                // There is room again. The log still takes nothing.
+                coordinator
+                    .append_single_record(WalRecord::Commit { tx_id: 3 })
+                    .expect_err("a write behind a lost record");
+                coordinator.force_sync().expect_err("sync");
+                coordinator.sync_pending().expect_err("sync");
+                coordinator.truncate().expect_err("another checkpoint");
+                drop(coordinator);
+                assert_eq!(commits_in(directory.path()), [1]);
+                let reopened = coordinator_in(directory.path(), mode);
+                reopened
+                    .append_single_record(WalRecord::Commit { tx_id: 4 })
+                    .expect("a write after the start");
+            }
+        }
+    }
+
+    /// The error of the lane can be missing: a sync that ended before the write
+    /// failed cleared it. Only the log itself knows it then, and a caller must
+    /// not ask it in a circle for good.
+    #[test]
+    fn a_waiter_hears_of_a_failed_write_when_the_lane_forgot_it() {
+        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
+            let directory = tempfile::tempdir().expect("temporary WAL directory");
+            let coordinator = coordinator_in(directory.path(), mode);
+            coordinator.primary().wal.lock().test_fail_flush_after(1);
+            coordinator
+                .append_single_record(WalRecord::Commit { tx_id: 1 })
+                .expect_err("no write");
+            let forget = || coordinator.primary().state.0.lock().last_error = None;
+            let target = coordinator.primary().queue.pending.lock().next_lsn;
+            assert!(coordinator.primary().state.0.lock().durable_lsn < target);
+            forget();
+            let (send, receive) = std::sync::mpsc::channel();
+            let waiter = Arc::clone(&coordinator);
+            std::thread::spawn(move || {
+                let _ = send.send(waiter.wait_until_durable_on_lane(0, target, 1, false, None));
+            });
+            let answer = receive.recv_timeout(Duration::from_secs(30));
+            answer.expect("a circle").expect_err("a lost record");
+            forget();
+            coordinator.force_sync().expect_err("sync");
+            forget();
+            let generation = coordinator.wal_generation.load(Ordering::Acquire);
+            coordinator.truncate().expect_err("checkpoint");
+            assert_eq!(
+                coordinator.wal_generation.load(Ordering::Acquire),
+                generation
+            );
+        }
     }
 
     #[test]
