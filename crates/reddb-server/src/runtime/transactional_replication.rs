@@ -4,6 +4,7 @@
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::runtime::execution_context::current_connection_id;
+use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
 use crate::storage::unified::{DeferredStoreWalActions, EntityData, RowData};
 use reddb_engine::storage::store_wal::StoreWalAction;
 use std::sync::atomic::Ordering;
@@ -2032,6 +2033,45 @@ impl RedDBRuntime {
         self.finish_logged_records(logged)
     }
 
+    /// Changes rows on a primary, outside a transaction, and logs them in one
+    /// batch with their records for the replicas: a crash keeps both or neither.
+    ///
+    /// `change` changes the rows in memory. If it fails, it must leave nothing
+    /// behind. `records` makes the records from the changed rows. No checkpoint
+    /// sees the rows without their records. The wait for the disk comes after
+    /// the store lock, so other writers share it. `xid` is the transaction of
+    /// the rows, or 0 if they need none. `outer` is a hold of the store lock
+    /// that the caller has already: it ends together with the one in here.
+    ///
+    /// Returns what `change` did, and the position of the last record once it
+    /// is on disk. If that is an error, the rows are changed in memory only,
+    /// and the caller has to take them back.
+    pub(super) fn change_rows_with_records<T>(
+        &self,
+        xid: u64,
+        outer: Option<PublicationFenceGuard<'_>>,
+        change: impl FnOnce() -> RedDBResult<T>,
+        records: impl FnOnce(&T) -> RedDBResult<Vec<ChangeRecord>>,
+    ) -> RedDBResult<(T, RedDBResult<u64>)> {
+        let store = self.inner.db.snapshot().store();
+        let storage = store.vault_publication_lock.lock();
+        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+        let changed = change();
+        let actions = capture.finish();
+        let changed = changed?;
+        let logged = records(&changed)
+            .and_then(|records| self.log_rows_and_records(actions, records, 0))
+            .inspect(|_| {
+                if xid != 0 {
+                    self.snapshot_manager().note_logged(xid);
+                }
+            });
+        drop(storage);
+        drop(outer);
+        let last_lsn = logged.and_then(|logged| self.finish_logged_records(logged));
+        Ok((changed, last_lsn))
+    }
+
     /// Puts rows (`actions`) and their records for the replicas into the log
     /// as one batch, so a crash keeps both or neither. The rows must have been
     /// staged under the same hold of `vault_publication_lock`.
@@ -3351,6 +3391,259 @@ mod receipt_tests {
             assert_eq!(published.last(), Some(&(base + 2)));
             assert_eq!(published.first() == Some(&(base + 1)), !earlier_fails);
         }
+    }
+
+    fn one_row_update_table(rt: &RedDBRuntime) {
+        rt.execute_query("CREATE TABLE counted (id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER)")
+            .unwrap();
+        rt.execute_query("CREATE INDEX counted_grp ON counted (grp) USING BTREE")
+            .unwrap();
+        rt.execute_query("INSERT INTO counted (id, grp, n) VALUES (1, 10, 0), (2, 20, 0)")
+            .unwrap();
+    }
+
+    fn counted(rt: &RedDBRuntime, condition: &str) -> Vec<reddb_types::Value> {
+        let sql = format!("SELECT n FROM counted WHERE {condition}");
+        let records = rt.execute_query(&sql).expect(&sql).result.records;
+        records
+            .iter()
+            .map(|row| row.get("n").expect("n").clone())
+            .collect()
+    }
+
+    fn records_since(rt: &RedDBRuntime, since: u64) -> Vec<ChangeRecord> {
+        let primary = rt.primary_replication().unwrap();
+        primary.sync_durable_projections().unwrap();
+        let spool = primary.logical_wal_spool.as_ref().unwrap();
+        let records = spool.read_since(since, 100).unwrap();
+        records
+            .iter()
+            .map(|(_, bytes)| ChangeRecord::decode(bytes).unwrap())
+            .collect()
+    }
+
+    /// An `UPDATE` of one row by its key takes the short way on a primary too.
+    /// A replica gets the same from it as from the long way.
+    #[test]
+    fn a_primary_updates_one_row_the_short_way_and_a_replica_gets_the_same() {
+        use reddb_types::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("primary.rdb");
+        let rt = b406_open_primary(&path);
+        let replica = b91_open_replica(&directory.path().join("replica.rdb"));
+        one_row_update_table(&rt);
+        let (applied, _) = b91_apply_spool_to_replica(&rt, &replica, 0);
+        let store = rt.db().store();
+        let base = rt.primary_logical_head_lsn();
+        assert_eq!(applied, base);
+
+        let fsyncs = store.wal_fsync_count();
+        let by_parameter = rt
+            .try_fast_param_update(
+                "UPDATE counted SET n = $1 WHERE id = $2",
+                &[Value::Integer(5), Value::Integer(1)],
+            )
+            .expect("the short way")
+            .unwrap();
+        assert_eq!(by_parameter.affected_rows, 1);
+        let by_literal = rt
+            .execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
+            .unwrap();
+        assert_eq!(by_literal.engine, "runtime-dml-fast");
+        assert!(store.wal_fsync_count() - fsyncs <= 2, "one write each");
+        let long_way = rt
+            .execute_query("UPDATE counted SET n = 6 WHERE grp = 20")
+            .unwrap();
+        assert_eq!(long_way.engine, "runtime-dml");
+
+        let records = records_since(&rt, base);
+        let lsns: Vec<u64> = records.iter().map(|record| record.lsn).collect();
+        assert_eq!(lsns, [base + 1, base + 2, base + 3]);
+        for record in &records {
+            assert_eq!(record.operation, ChangeOperation::Update);
+            assert_eq!(record.collection, "counted");
+            assert_eq!(record.entity_kind, "row");
+            assert_eq!(record.term, records[2].term);
+            assert!(record.entity_bytes.is_some());
+            assert_eq!(record.metadata, records[2].metadata);
+            assert!(record.old_key.is_none());
+            assert!(record.publication.is_none() && record.refresh_records.is_none());
+        }
+        let row = |record: &ChangeRecord| {
+            let bytes = record.entity_bytes.as_ref().unwrap();
+            UnifiedStore::deserialize_entity(bytes, store.format_version()).unwrap()
+        };
+        assert_eq!(row(&records[0]).logical_id(), row(&records[1]).logical_id());
+        assert_ne!(row(&records[0]).id, row(&records[1]).id);
+
+        b91_apply_spool_to_replica(&rt, &replica, applied);
+        let check = |rt: &RedDBRuntime, server: &str| {
+            for condition in ["id = 1", "id = 2", "grp = 10", "grp = 20"] {
+                assert_eq!(
+                    counted(rt, condition),
+                    [Value::Integer(6)],
+                    "{server}, {condition}"
+                );
+            }
+            assert_eq!(counted(rt, "id > 0").len(), 2, "{server}");
+        };
+        check(&rt, "primary");
+        check(&replica, "replica");
+        drop(store);
+        drop(rt);
+        check(&b406_open_primary(&path), "primary after a restart");
+    }
+
+    /// The short way logs the row and its record together: a kill right after
+    /// that keeps both.
+    #[test]
+    fn a_kill_after_the_short_way_keeps_the_row_and_its_record() {
+        use reddb_types::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let files = directory.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let rt = b406_open_primary(&files.join("killed.rdb"));
+        one_row_update_table(&rt);
+        rt.primary_replication()
+            .unwrap()
+            .sync_durable_projections()
+            .unwrap();
+        let base = rt.primary_logical_head_lsn();
+        let crashed = directory.path().join("crashed");
+        let (from, to) = (files.clone(), crashed.clone());
+        crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || b406_copy(&from, &to))));
+        rt.execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
+            .unwrap();
+        assert!(crashed.exists(), "the short way");
+
+        let restarted = b406_open_primary(&crashed.join("killed.rdb"));
+        assert_eq!(counted(&restarted, "id = 1"), [Value::Integer(1)]);
+        let records = records_since(&restarted, base);
+        assert_eq!(records[0].lsn, base + 1);
+        assert_eq!(records[0].operation, ChangeOperation::Update);
+        assert_eq!(records[0].collection, "counted");
+    }
+
+    /// An `UPDATE` that fails halfway leaves the old row and no record.
+    #[test]
+    fn a_failed_update_the_short_way_leaves_no_record() {
+        use reddb_types::Value;
+        for phase in [1, 2] {
+            let directory = tempfile::tempdir().unwrap();
+            let rt = b406_open_primary(&directory.path().join("failed.rdb"));
+            one_row_update_table(&rt);
+            let base = rt.primary_logical_head_lsn();
+            let update = || rt.execute_query("UPDATE counted SET n = n + 1 WHERE id = 1");
+            rt.db()
+                .store()
+                .test_fail_versioned_update_phase
+                .store(phase, Ordering::SeqCst);
+            update().expect_err("injected");
+            assert_eq!(rt.primary_logical_head_lsn(), base);
+            for condition in ["id = 1", "grp = 10"] {
+                assert_eq!(
+                    counted(&rt, condition),
+                    [Value::Integer(0)],
+                    "phase {phase}"
+                );
+            }
+            assert_eq!(update().unwrap().engine, "runtime-dml-fast");
+            assert_eq!(counted(&rt, "id = 1"), [Value::Integer(1)]);
+            let records = records_since(&rt, base);
+            assert_eq!(records.len(), 1, "phase {phase}");
+            assert_eq!(records[0].lsn, base + 1);
+        }
+    }
+
+    /// `ack_n` holds the answer of the short way back until the replica has
+    /// the change: it waits for the position of that change.
+    #[test]
+    fn the_short_way_waits_for_the_replicas_of_the_commit_policy() {
+        use crate::replication::CommitPolicy;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("waits.rdb"));
+        one_row_update_table(&rt);
+        let base = rt.primary_logical_head_lsn();
+        let (answer, lsn) = rt.with_commit_lsn(|| {
+            rt.execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
+                .unwrap()
+        });
+        assert_eq!(answer.engine, "runtime-dml-fast");
+        assert_eq!(lsn, base + 1);
+        let waiter = &rt.primary_replication().unwrap().commit_waiter;
+        waiter.record_replica_ack("replica", base);
+        std::thread::scope(|scope| {
+            let (sent, confirmed) = std::sync::mpsc::channel();
+            let rt = &rt;
+            scope.spawn(move || {
+                let kept = rt.enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1));
+                sent.send(kept.is_ok()).unwrap();
+            });
+            let early = confirmed.recv_timeout(std::time::Duration::from_millis(100));
+            assert!(early.is_err(), "confirmed without the replica");
+            waiter.record_replica_ack("replica", lsn);
+            assert!(confirmed.recv().unwrap());
+        });
+    }
+
+    /// A primary keeps all rows in memory. When a new version does not fit,
+    /// the short way leaves the statement to the long way, which refuses it.
+    #[test]
+    fn the_short_way_asks_for_memory_on_a_primary() {
+        use reddb_types::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("memory.rdb"));
+        one_row_update_table(&rt);
+        let update = || {
+            rt.try_fast_param_update(
+                "UPDATE counted SET n = $1 WHERE id = $2",
+                &[Value::Integer(5), Value::Integer(1)],
+            )
+        };
+        let base = rt.primary_logical_head_lsn();
+        let mut full = Vec::new();
+        let mut bytes = rt.memory_accounting().budget().resolved_bytes;
+        while bytes > 0 {
+            match rt.try_reserve_memory_growth(bytes) {
+                Some(part) => full.push(part),
+                None => bytes /= 2,
+            }
+        }
+        assert!(update().is_none(), "the short way without memory");
+        assert_eq!(rt.primary_logical_head_lsn(), base);
+
+        drop(full);
+        update().expect("the short way").unwrap();
+        assert_eq!(counted(&rt, "id = 1"), [Value::Integer(5)]);
+        assert_eq!(rt.primary_logical_head_lsn(), base + 1);
+    }
+
+    /// A primary that lost its lease refuses the short way like every write.
+    #[test]
+    fn a_primary_without_its_lease_refuses_the_short_way() {
+        use crate::runtime::write_gate::LeaseGateState;
+        use reddb_types::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("lease.rdb"));
+        one_row_update_table(&rt);
+        let base = rt.primary_logical_head_lsn();
+        let update = || {
+            rt.try_fast_param_update(
+                "UPDATE counted SET n = $1 WHERE id = $2",
+                &[Value::Integer(5), Value::Integer(1)],
+            )
+            .expect("the short way")
+        };
+        rt.write_gate().set_lease_state(LeaseGateState::NotHeld);
+        update().expect_err("no lease");
+        assert_eq!(counted(&rt, "id = 1"), [Value::Integer(0)]);
+        assert_eq!(rt.primary_logical_head_lsn(), base);
+
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        rt.write_gate().grant_lease_until(later);
+        update().unwrap();
+        assert_eq!(counted(&rt, "id = 1"), [Value::Integer(5)]);
+        assert_eq!(rt.primary_logical_head_lsn(), base + 1);
     }
 
     /// B-554: a scan publishes a finished write and keeps it in the tracker

@@ -159,7 +159,7 @@ impl RedDBRuntime {
     }
 
     /// Whether the rows of this server can't leave its memory.
-    fn keeps_rows_in_memory(&self) -> bool {
+    pub(super) fn keeps_rows_in_memory(&self) -> bool {
         let store = self.db().store();
         store.config().resident_memory_bytes_max.is_none()
     }
@@ -183,6 +183,20 @@ impl RedDBRuntime {
             return Ok(());
         }
         self.check_memory_line_slowly(collection, growth)
+    }
+
+    /// The same question from a short way, which leaves the refusal and its
+    /// message to the full executor.
+    pub(super) fn is_below_memory_line(&self, collection: &str, growth: u64) -> bool {
+        let counted = self.memory_accounting().admission_committed_bytes();
+        let accepted_until = self
+            .inner
+            .memory_line
+            .accepted_until
+            .load(Ordering::Acquire);
+        counted.saturating_add(growth) <= accepted_until
+            || super::impl_ddl::is_system_schema_name(collection)
+            || self.measure_memory_line(growth, false)
     }
 
     #[cold]
