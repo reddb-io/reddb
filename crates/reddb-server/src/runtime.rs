@@ -2260,6 +2260,7 @@ mod foreign_key;
 mod function_access;
 mod graph_contract;
 mod hybrid_search;
+pub(crate) use hybrid_search::search_field_value;
 pub(crate) use record_search::StoredRows;
 mod impl_index_integrity;
 mod impl_scrub;
