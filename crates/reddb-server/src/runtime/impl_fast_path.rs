@@ -5233,7 +5233,7 @@ impl RedDBRuntime {
                 new_id,
                 xid,
                 0,
-                topology_lock.read_recursive(),
+                topology_lock.read(),
             );
             return Some(Err(error));
         }
