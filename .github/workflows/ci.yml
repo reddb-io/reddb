@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  refresh:
-    name: Refresh and a kill
+  locks:
+    name: View locks
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 1f4fb93d3397075a76e245ee434c627431651422
+          ref: f28bb0a43d6b588433be550227f2dd88439d4af7
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,17 +37,20 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Crashes
+      - name: Lock order
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test transactional_replication
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(lock_order)'
+      - name: Again
+        if: always()
+        run: for i in 1 2 3 4 5 6 7 8 9 10; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_materialized_view) | test(views_defined_twice_at_once)' || exit 1; done
       - name: Views
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(view) | test(refresh) | test(lock_order)'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(view) | test(refresh) | test(lock_order) | test(access_rules)'
       - name: Views from outside
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'kind(test) & (test(view) | test(refresh) | binary(/view/))'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'kind(test) & (test(view) | test(refresh))'
   clippy:
-    name: Refresh Clippy
+    name: View locks Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -55,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 1f4fb93d3397075a76e245ee434c627431651422
+          ref: f28bb0a43d6b588433be550227f2dd88439d4af7
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
@@ -75,7 +78,7 @@ jobs:
         if: always()
         run: cargo clippy --locked --all -- -D warnings
   before:
-    name: Test without the repair
+    name: Without the repair
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -83,7 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 45b066a8fef6113684564677d05faa13a82dc0ff
+          ref: 094b1326530eb4f3d0632cd4e956cf8bd9892347
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -101,6 +104,6 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Crashes
+      - name: Lock order
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test transactional_replication -E 'test(a_refresh_and_its_record)'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_materialized_view) | test(views_defined_twice_at_once)'
