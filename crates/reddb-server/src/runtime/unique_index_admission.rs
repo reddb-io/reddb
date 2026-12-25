@@ -283,7 +283,8 @@ impl RedDBRuntime {
     }
 
     /// The row other than `exclude` that reserves `key` in `index`, and the
-    /// entries met before it whose versions reserve nothing any more.
+    /// entries met before it whose versions reserve nothing any more. A version
+    /// that this transaction closed is not among them: a ROLLBACK needs it.
     fn unique_key_holder(
         &self,
         index: &RegisteredIndex,
@@ -320,10 +321,12 @@ impl RedDBRuntime {
             return Ok((conflict, Vec::new()));
         }
         let pocket = index.hash_lookup_name();
-        let candidates = self
-            .index_store_ref()
-            .hash_lookup(&index.collection, &pocket, key)
-            .map_err(RedDBError::Internal)?;
+        let holders = || {
+            self.index_store_ref()
+                .hash_lookup(&index.collection, &pocket, key)
+                .map_err(RedDBError::Internal)
+        };
+        let mut candidates = holders()?;
         #[cfg(test)]
         if let Some(pause) = KEY_HOLDERS_FOUND.take() {
             pause();
@@ -339,25 +342,44 @@ impl RedDBRuntime {
         let read_bytes_max = read_workspace
             .as_ref()
             .map_or(usize::MAX, |(_, limit)| *limit);
+        let mut passed = Vec::new();
         let mut stale = Vec::new();
-        for id in candidates {
-            if exclude == Some(id) {
-                continue;
-            }
-            if let Some(entity) = store.try_get(&index.collection, id, read_bytes_max)? {
-                if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids) {
-                    if snapshots.is_active(entity.xmin) && !own_xids.contains(&entity.xmin) {
-                        return Err(RedDBError::Query(format!(
-                            "serialization conflict: unique index '{}' is owned by active transaction {}; retry after it resolves",
-                            index.name, entity.xmin
-                        )));
-                    }
-                    return Ok((Some(id), stale));
+        loop {
+            let mut gone = false;
+            for &id in candidates.iter() {
+                if exclude == Some(id) || passed.contains(&id) {
+                    continue;
                 }
+                passed.push(id);
+                if let Some(entity) = store.try_get(&index.collection, id, read_bytes_max)? {
+                    if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids) {
+                        if snapshots.is_active(entity.xmin) && !own_xids.contains(&entity.xmin) {
+                            return Err(crate::runtime::insert_wait::key_owned_by(entity.xmin, format!(
+                                "serialization conflict: unique index '{}' is owned by active transaction {}; retry after it resolves",
+                                index.name, entity.xmin
+                            )));
+                        }
+                        return Ok((Some(id), stale));
+                    }
+                    if own_xids.contains(&entity.xmax) {
+                        continue;
+                    }
+                } else {
+                    gone = true;
+                }
+                stale.push(id);
             }
-            stale.push(id);
+            if !gone {
+                return Ok((None, stale));
+            }
+            // An undo that ran meanwhile removes the version it undoes, after
+            // the version before it has the key again: look once more.
+            let now = holders()?;
+            if now == candidates {
+                return Ok((None, stale));
+            }
+            candidates = now;
         }
-        Ok((None, stale))
     }
 
     /// A row in the disk base that reserves a declared `PRIMARY KEY`/`UNIQUE`

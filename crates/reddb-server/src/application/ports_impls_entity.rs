@@ -1750,8 +1750,9 @@ impl RedDBRuntime {
     pub(crate) fn flush_applied_entity_mutation(
         &self,
         applied: &AppliedEntityMutation,
+        records: Option<crate::runtime::transactional_replication::StatementRecords<'_>>,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<u64> {
         let store = self.db().store();
         if applied.context_index_dirty {
             store
@@ -1828,24 +1829,16 @@ impl RedDBRuntime {
                         .filter(|(col, _)| indexed_cols.contains(col))
                         .cloned()
                         .collect();
-                    if !old_index_fields.is_empty() {
-                        self.index_store_ref()
-                            .index_entity_delete(
-                                &applied.collection,
-                                old_version.id,
-                                &old_index_fields,
-                            )
-                            .map_err(crate::RedDBError::Internal)?;
-                    }
-                    if !new_index_fields.is_empty() {
-                        self.index_store_ref()
-                            .index_entity_insert(
-                                &applied.collection,
-                                applied.entity.id,
-                                &new_index_fields,
-                            )
-                            .map_err(crate::RedDBError::Internal)?;
-                    }
+                    self.index_store_ref()
+                        .index_entity_replace_version(
+                            &applied.collection,
+                            old_version.id,
+                            applied.entity.id,
+                            &old_index_fields,
+                            &new_index_fields,
+                            || self.snapshot_manager().is_active(applied.entity.xmin),
+                        )
+                        .map_err(crate::RedDBError::Internal)?;
                 } else {
                     let decision = crate::storage::engine::hot_update::decide(
                         &crate::storage::engine::hot_update::HotUpdateInputs {
@@ -1886,6 +1879,10 @@ impl RedDBRuntime {
             &applied.collection,
             crate::runtime::MutationTestPhase::BeforeEvents,
         );
+        if let Some(records) = records {
+            // They were logged with the row. Only the event is missing.
+            return records.announce_update(&applied.collection, &applied.entity, changed_columns);
+        }
         self.cdc_emit_prebuilt_with_columns(
             crate::replication::cdc::ChangeOperation::Update,
             &applied.collection,
@@ -1895,8 +1892,7 @@ impl RedDBRuntime {
             true,
             changed_columns,
             &applied.pre_mutation_fields,
-        )?;
-        Ok(())
+        )
     }
 
     pub(crate) fn apply_loaded_patch_entity(
@@ -1906,6 +1902,7 @@ impl RedDBRuntime {
         payload: JsonValue,
         operations: Vec<PatchEntityOperation>,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        send_events: bool,
     ) -> RedDBResult<CreateEntityOutput> {
         let applied =
             self.apply_loaded_patch_entity_core(collection, entity, payload, operations)?;
@@ -1930,13 +1927,30 @@ impl RedDBRuntime {
                 .map_or(applied.id, |entity| entity.id)],
         )?;
         let _reservation = self.admit_entity_mutation(&applied)?;
-        self.persist_applied_entity_mutations(std::slice::from_ref(&applied))?;
+        let mut records = self.statement_records(1);
+        if let Some(records) = &mut records {
+            self.persist_updates_with_records(
+                std::slice::from_ref(&applied),
+                |_, _, _| "entity",
+                records,
+            )?;
+        } else {
+            self.persist_applied_entity_mutations(std::slice::from_ref(&applied))?;
+        }
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             &applied.collection,
             crate::runtime::MutationTestPhase::StoragePublished,
         );
-        self.flush_applied_entity_mutation(&applied, topology_guard)?;
+        let lsn = self.flush_applied_entity_mutation(&applied, records, topology_guard)?;
+        // An event names the changed columns. A patch can change none.
+        if send_events && !applied.modified_columns.is_empty() {
+            self.emit_update_events_for_collection(
+                &applied.collection,
+                std::slice::from_ref(&applied),
+                &[lsn],
+            )?;
+        }
         // The reply carries fields the caller did not write.
         let shown = self
             .denied_columns(&applied.collection)
@@ -3131,7 +3145,14 @@ impl RedDBRuntime {
                 id.raw()
             )));
         }
-        self.apply_loaded_patch_entity(collection, entity, payload, operations, topology_guard)
+        self.apply_loaded_patch_entity(
+            collection,
+            entity,
+            payload,
+            operations,
+            topology_guard,
+            reviewed.is_none(),
+        )
     }
 
     fn delete_entity_inner(
@@ -3190,7 +3211,11 @@ impl RedDBRuntime {
                 id: input.id,
             });
         }
-        if self.vcs_is_versioned(&input.collection)?
+        // The outcome of a review is no change by a user, so it sends no event.
+        let send_events =
+            reviewed.is_none() && self.collection_has_delete_subscriptions(&input.collection);
+        if send_events
+            || self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
         {
             if self
@@ -3208,11 +3233,14 @@ impl RedDBRuntime {
                 &[entity.id],
                 topology_guard,
                 None,
-                false,
+                send_events,
                 false,
             )?;
             if deleted.affected > 0 {
                 self.invalidate_result_cache();
+            }
+            if send_events {
+                self.emit_delete_events(&input.collection, &deleted)?;
             }
             return Ok(DeleteEntityOutput {
                 deleted: deleted.affected > 0,

@@ -53,7 +53,7 @@ impl RedDBRuntime {
         Ok(Some(key))
     }
 
-    fn latest_metadata_for(
+    pub(super) fn latest_metadata_for(
         &self,
         collection: &str,
         entity_id: u64,
@@ -129,10 +129,7 @@ impl RedDBRuntime {
         entity_id: u64,
         entity_kind: &str,
     ) -> RedDBResult<u64> {
-        let lsn = self
-            .inner
-            .cdc
-            .emit(operation, collection, entity_id, entity_kind);
+        let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
 
         // Append to logical WAL replication buffer (if primary mode)
         if self.primary_replication().is_some() {
@@ -195,7 +192,7 @@ impl RedDBRuntime {
         }
 
         // Reserve all CDC LSNs under one lock regardless of replication mode.
-        let lsns = self.inner.cdc.emit_batch_same_collection(
+        let lsns = self.log_changes(
             operation,
             collection,
             entity_kind,
@@ -286,10 +283,7 @@ impl RedDBRuntime {
         replaced_id: Option<EntityId>,
         old_key: Option<Vec<(String, String)>>,
     ) -> RedDBResult<u64> {
-        let lsn = self
-            .inner
-            .cdc
-            .emit(operation, collection, entity_id, entity_kind);
+        let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
         // Perf: prior to this we called `invalidate_result_cache()`
         // which wipes EVERY cached query, across every table, under
         // a write lock — turning each INSERT into a serialisation
@@ -469,49 +463,106 @@ impl RedDBRuntime {
         }
 
         let public_id = entity.logical_id().raw();
-        let lsn = self.inner.cdc.emit_with_columns(
+        let lsn = self.log_change(
             operation,
             collection,
-            public_id,
             entity_kind,
+            public_id,
             changed_columns,
         );
 
         if self.primary_replication().is_some() {
-            let store = self.inner.db.snapshot().store();
-            let record = ChangeRecord {
-                term: self.current_replication_term(),
+            let record = self.prebuilt_record(
                 lsn,
-                timestamp: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
                 operation,
-                collection: collection.to_string(),
-                entity_id: entity.id.raw(),
-                entity_kind: entity_kind.to_string(),
-                entity_bytes: Some(UnifiedStore::serialize_entity(
-                    entity,
-                    store.format_version(),
-                )),
-                metadata: metadata
-                    .map(metadata_to_json)
-                    .map(server_json_to_wire_json)
-                    .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
-                publication: None,
-                old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
-                    self.published_old_key(collection, previous_fields)?
-                } else {
-                    None
-                },
-                refresh_records: None,
-                range_id: None,
-                ownership_epoch: None,
-            };
+                collection,
+                entity,
+                entity_kind,
+                metadata,
+                previous_fields,
+            )?;
             self.stage_or_publish_logical_record(record)?;
         }
 
         Ok(lsn)
+    }
+
+    /// What a replica gets for `entity` as it is now.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prebuilt_record(
+        &self,
+        lsn: u64,
+        operation: crate::replication::cdc::ChangeOperation,
+        collection: &str,
+        entity: &UnifiedEntity,
+        entity_kind: &str,
+        metadata: Option<&crate::storage::Metadata>,
+        previous_fields: &[(String, reddb_types::Value)],
+    ) -> RedDBResult<ChangeRecord> {
+        let store = self.inner.db.snapshot().store();
+        Ok(ChangeRecord {
+            term: self.current_replication_term(),
+            lsn,
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            operation,
+            collection: collection.to_string(),
+            entity_id: entity.id.raw(),
+            entity_kind: entity_kind.to_string(),
+            entity_bytes: Some(UnifiedStore::serialize_entity(
+                entity,
+                store.format_version(),
+            )),
+            metadata: metadata
+                .map(metadata_to_json)
+                .map(server_json_to_wire_json)
+                .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
+            publication: None,
+            old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
+                self.published_old_key(collection, previous_fields)?
+            } else {
+                None
+            },
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        })
+    }
+
+    /// What replicas get for rows of `collection` that a statement deletes.
+    pub(super) fn deletion_records(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        old_keys: &HashMap<EntityId, Vec<(String, String)>>,
+    ) -> Vec<ChangeRecord> {
+        let term = self.current_replication_term();
+        let timestamp = crate::utils::now_unix_millis();
+        let mut records: Vec<_> = ids
+            .iter()
+            .map(|id| ChangeRecord {
+                term,
+                lsn: 0,
+                timestamp,
+                operation: crate::replication::cdc::ChangeOperation::Delete,
+                collection: collection.to_string(),
+                entity_id: id.raw(),
+                entity_kind: "entity".into(),
+                entity_bytes: None,
+                metadata: self.latest_metadata_for(collection, id.raw()),
+                publication: None,
+                old_key: old_keys.get(id).cloned(),
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            })
+            .collect();
+        for record in &mut records {
+            self.capture_publication(record);
+        }
+        records
     }
 
     pub(crate) fn cdc_emit_prebuilt_batch<'a, I>(
@@ -564,13 +615,7 @@ impl RedDBRuntime {
         let mut records = Vec::with_capacity(items.len());
         for (collection, entity, metadata) in items {
             let public_id = entity.logical_id().raw();
-            let lsn = self.inner.cdc.emit_with_columns(
-                operation,
-                collection,
-                public_id,
-                entity_kind,
-                None,
-            );
+            let lsn = self.log_change(operation, collection, entity_kind, public_id, None);
             records.push(ChangeRecord {
                 term,
                 lsn,
