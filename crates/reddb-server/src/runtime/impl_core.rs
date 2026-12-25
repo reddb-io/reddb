@@ -2408,6 +2408,7 @@ impl RedDBRuntime {
             // once we have a proper mutating-function dispatch path; for now the
             // DDL just establishes the catalog entry so clients don't error.
             QueryExpr::CreateSchema(ref q) => {
+                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
                 // `DROP SCHEMA` leaves an empty value.
@@ -2433,6 +2434,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropSchema(ref q) => {
+                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
                 let stored = store.try_get_config(&key)?;
@@ -2457,6 +2459,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::CreateSequence(ref q) => {
+                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let start_key = format!("{base}.start");
@@ -2494,6 +2497,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropSequence(ref q) => {
+                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let existed = store.get_config(&format!("{base}.start")).is_some();
@@ -2522,6 +2526,7 @@ impl RedDBRuntime {
             // Materialized views additionally allocate a slot in
             // `MaterializedViewCache`; a REFRESH repopulates that slot.
             QueryExpr::CreateView(ref q) => {
+                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 let owner = if q.materialized {
                     self.materialized_view_owner()?
                 } else {
@@ -2627,6 +2632,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropView(ref q) => {
+                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 let mut views = self.inner.views.write();
                 let removed = views.remove(&q.name);
                 let existed = removed.is_some();
@@ -2666,6 +2672,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::RefreshMaterializedView(ref q) => {
+                self.check_write(crate::runtime::write_gate::WriteKind::Maintenance)?;
                 // Look up the view definition, execute its underlying query,
                 // and stash the serialized result in the materialised cache.
                 let (view, owner) = self.materialized_view_to_refresh(&q.name)?;
