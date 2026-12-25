@@ -8,9 +8,9 @@ env:
   PYTHONIOENCODING: utf8
 jobs:
   primary:
-    name: Checkpoints on a primary
+    name: Start of a primary
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -21,7 +21,8 @@ jobs:
           github-token: ${{ github.token }}
       - run: |
           cd pkg && chmod +x red-one && cp ../probe/*.py . && sha256sum red-one && nproc
-          python3 -u primary-checkpoints.py 1000000 $PWD/red-one 2>&1 | tee result.txt
+          sudo apt-get update -q; sudo apt-get install -yq linux-tools-common linux-tools-$(uname -r) >/dev/null; perf --version
+          python3 -u primary-start.py 1000000 $PWD/red-one 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
