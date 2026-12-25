@@ -50,13 +50,6 @@ use tonic::transport::Endpoint;
 const TABLE: &str = "cross_xport_envelope";
 const SQL: &str = "SELECT id, name FROM cross_xport_envelope WHERE id = $1";
 
-fn pick_free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("seed bind");
-    let port = listener.local_addr().expect("seed local_addr").port();
-    drop(listener);
-    port
-}
-
 /// Issue an HTTP/1.1 POST against the running HTTP listener and parse
 /// the JSON body. Kept inline so the test does not depend on the
 /// support harness used by other e2e files (which would otherwise
@@ -164,8 +157,9 @@ async fn cross_transport_select_envelope_matches() {
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(http_runtime).serve_in_background_on(http_listener);
 
-    // --- gRPC listener (tokio task; tonic owns the listener).
-    let grpc_port = pick_free_port();
+    // --- gRPC listener (tokio task).
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_bind = format!("127.0.0.1:{grpc_port}");
     let grpc_runtime = runtime.clone();
     let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
@@ -178,11 +172,13 @@ async fn cross_transport_select_envelope_matches() {
         auth_store,
     );
     tokio::spawn(async move {
-        let _ = grpc_server.serve().await;
+        grpc_server
+            .serve_on(grpc_listener)
+            .await
+            .expect("gRPC server");
     });
 
-    // --- RedWire listener (tokio task; the listener is pre-bound so
-    //     we don't race the port between pick_free_port and bind).
+    // --- RedWire listener (tokio task).
     //     `start_redwire_listener_on` pulls the auth store from the
     //     runtime — our runtime has none, so the listener accepts
     //     anonymous like the rest of the redwire smoke tests.
@@ -276,7 +272,8 @@ async fn cross_transport_select_envelope_matches() {
 #[tokio::test]
 async fn grpc_connector_document_update_reports_and_applies_affected_row() {
     let (_db, runtime) = support::persistent_runtime("grpc-document-update-affected-row");
-    let grpc_port = pick_free_port();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_bind = format!("127.0.0.1:{grpc_port}");
     let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(
@@ -288,7 +285,10 @@ async fn grpc_connector_document_update_reports_and_applies_affected_row() {
         auth_store,
     );
     tokio::spawn(async move {
-        let _ = grpc_server.serve().await;
+        grpc_server
+            .serve_on(grpc_listener)
+            .await
+            .expect("gRPC server");
     });
     await_tcp(grpc_port).await;
 
