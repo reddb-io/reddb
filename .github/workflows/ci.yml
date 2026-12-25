@@ -77,7 +77,7 @@ jobs:
           case "$CASE" in
             probe-kinds)
               gh release download v1.62.26 -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-v1.62.26 && chmod +x bin/red-v1.62.26 && bin/red-v1.62.26 --version
-              for red in red-v1.62.26 red; do echo "######## $red"; python3 -u scripts/probe-kinds.py --binary "bin/$red" --dir out; done
+              for red in red-v1.62.26 red; do echo "######## $red"; python3 -u scripts/probe-edges.py --binary "bin/$red" --dir out; done
               exit 0 ;;
             only-*)     # only-sketch_node or only-sketch_node-old, for the published version
               which="${CASE#only-}"
