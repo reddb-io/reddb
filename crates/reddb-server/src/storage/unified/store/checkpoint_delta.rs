@@ -595,6 +595,9 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     /// Rows that running statements will add to a collection and that are not
     /// in its mutation journal yet.
     announced_rows: HashMap<String, usize>,
+    /// Announced rows taken back so far, because they are in the journal now
+    /// or will never be.
+    announced_rows_ended: u64,
     /// Keyed by monotonic unique `staging_id` (NEVER by collection name alone)
     /// so overlapping `prepare_paced_primary` calls on the same collection
     /// (e.g. background first publication + explicit `runtime.checkpoint()`)
@@ -619,6 +622,16 @@ pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
     staging_in_flight_count: std::sync::atomic::AtomicUsize,
     state: parking_lot::Mutex<VolumeDeltaTracker>,
     changed: parking_lot::Condvar,
+}
+
+impl VolumeDeltaTelemetry {
+    fn note_headroom_wait(&mut self, waited: std::time::Duration) {
+        let waited_ms = waited.as_millis() as u64;
+        self.handoff_headroom_wait_ms_max = self.handoff_headroom_wait_ms_max.max(waited_ms);
+        self.handoff_headroom_wait_ms_total = self
+            .handoff_headroom_wait_ms_total
+            .saturating_add(waited_ms);
+    }
 }
 
 impl VolumeDeltaCoordinator {
@@ -780,16 +793,43 @@ impl VolumeDeltaCoordinator {
         }
     }
 
-    /// Announces rows and returns how many others had announced before.
-    fn announce_rows(&self, collection: &str, rows: usize) -> usize {
+    fn announced_rows_ended(&self) -> u64 {
+        self.state.lock().announced_rows_ended
+    }
+
+    /// Announces rows if they fit into `room` next to those others announced.
+    /// `room` was read when `ended` rows had been taken back: the ones since
+    /// then may be in the journal without having been counted there.
+    fn announce_rows(
+        self: &Arc<Self>,
+        collection: &str,
+        rows: usize,
+        room: usize,
+        ended: u64,
+    ) -> Result<AnnouncedRows, NoRoom> {
         let mut state = self.state.lock();
-        if let Some(announced) = state.announced_rows.get_mut(collection) {
-            let others = *announced;
-            *announced += rows;
-            return others;
+        let others = state.announced_rows.get(collection).copied().unwrap_or(0);
+        let since = usize::try_from(state.announced_rows_ended - ended).unwrap_or(usize::MAX);
+        if rows > room {
+            return Err(NoRoom::ForChanges);
         }
-        state.announced_rows.insert(collection.to_owned(), rows);
-        0
+        if others.saturating_add(since) > room - rows {
+            return Err(if since > 0 {
+                NoRoom::CountAgain
+            } else {
+                NoRoom::ForAnnounced
+            });
+        }
+        if let Some(announced) = state.announced_rows.get_mut(collection) {
+            *announced += rows;
+        } else {
+            state.announced_rows.insert(collection.to_owned(), rows);
+        }
+        Ok(AnnouncedRows {
+            coordinator: Arc::clone(self),
+            collection: collection.to_owned(),
+            rows,
+        })
     }
 
     fn take_back_announced_rows(&self, collection: &str, rows: usize) {
@@ -800,6 +840,24 @@ impl VolumeDeltaCoordinator {
                 state.announced_rows.remove(collection);
             }
         }
+        state.announced_rows_ended += rows as u64;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Waits until announced rows are taken back, or a checkpoint of the
+    /// collection begins or ends.
+    fn wait_for_announced_rows(&self, collection: &str, ended: u64, max_wait: std::time::Duration) {
+        let mut state = self.state.lock();
+        let in_flight = state.in_flight.contains(collection);
+        state.telemetry.handoff_headroom_waits += 1;
+        let started = std::time::Instant::now();
+        let deadline = started + max_wait;
+        while state.announced_rows_ended == ended
+            && state.in_flight.contains(collection) == in_flight
+            && !self.changed.wait_until(&mut state, deadline).timed_out()
+        {}
+        state.telemetry.note_headroom_wait(started.elapsed());
     }
 
     pub(super) fn try_claim(&self, collection: &str) -> bool {
@@ -1123,13 +1181,7 @@ impl VolumeDeltaCoordinator {
                 break;
             }
         }
-        let waited_ms = started.elapsed().as_millis() as u64;
-        state.telemetry.handoff_headroom_wait_ms_max =
-            state.telemetry.handoff_headroom_wait_ms_max.max(waited_ms);
-        state.telemetry.handoff_headroom_wait_ms_total = state
-            .telemetry
-            .handoff_headroom_wait_ms_total
-            .saturating_add(waited_ms);
+        state.telemetry.note_headroom_wait(started.elapsed());
     }
 
     pub(crate) fn telemetry(&self) -> VolumeDeltaTelemetry {
@@ -1141,6 +1193,16 @@ thread_local! {
     /// What the statement of this thread has announced.
     static ANNOUNCED_ROWS: std::cell::RefCell<Option<AnnouncedRows>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Why the rows of a statement cannot be announced.
+enum NoRoom {
+    /// The changed rows alone leave too little: a checkpoint has to write them.
+    ForChanges,
+    /// Other statements have announced theirs, and are writing them now.
+    ForAnnounced,
+    /// Rows were taken back while the changed ones were being counted.
+    CountAgain,
 }
 
 /// Rows a statement is about to insert. Taken back when dropped: also after
@@ -1167,6 +1229,11 @@ pub(crate) struct AnnouncedRowsScope(Option<AnnouncedRows>);
 impl AnnouncedRowsScope {
     pub(crate) fn enter() -> Self {
         Self(ANNOUNCED_ROWS.with(|slot| slot.borrow_mut().take()))
+    }
+
+    /// The statement around this one has announced rows that are not written.
+    pub(crate) fn inside_one_with_rows(&self) -> bool {
+        self.0.as_ref().is_some_and(|announced| announced.rows > 0)
     }
 }
 
@@ -2220,8 +2287,9 @@ impl UnifiedStore {
 
     /// Announces the rows an `INSERT` is about to add to `collection`, as soon
     /// as the next checkpoint can still write all of them without copying the
-    /// collection. Waits for a checkpoint that is on its way, for at most
-    /// `max_wait`. Returns false if there is no room and nothing to wait for.
+    /// collection. Waits for a checkpoint that is on its way and for the rows
+    /// other statements have announced, together for at most `max_wait`.
+    /// Returns false if there is no room and nothing to wait for.
     ///
     /// The journal holds `CHECKPOINT_MUTATIONS_MAX` rows. A statement looks at
     /// it before it writes, so without this the rows of all statements that
@@ -2249,32 +2317,87 @@ impl UnifiedStore {
         }
         let started = std::time::Instant::now();
         loop {
-            let room = self.delta_room(collection);
-            let limit = room
-                .rows
-                .saturating_sub(STATEMENT_ROWS_RESERVED)
-                .max(room.writers_wait);
+            // Before the changed rows are counted: a row leaves the announced
+            // ones after it is in the journal, so none is missed.
+            let ended = self.volume_deltas.announced_rows_ended();
+            let limit = self.announced_rows_limit(collection);
+            let room = self
+                .rows_of_next_delta(collection, &manager)
+                .map(|changed| limit.saturating_sub(changed));
             // One that needs more than that would find no room in any journal.
             let rows = rows.min(limit / 2);
-            // Announced first: of two statements at once, one sees the other.
-            let others = self.volume_deltas.announce_rows(collection, rows);
-            let announced = AnnouncedRows {
-                coordinator: Arc::clone(&self.volume_deltas),
-                collection: collection.to_owned(),
+            let refused = match self.volume_deltas.announce_rows(
+                collection,
                 rows,
+                room.unwrap_or(usize::MAX),
+                ended,
+            ) {
+                Ok(announced) => {
+                    ANNOUNCED_ROWS.with(|slot| *slot.borrow_mut() = Some(announced));
+                    return true;
+                }
+                Err(refused) => refused,
             };
-            let changed = self.rows_of_next_delta(collection, &manager);
-            if changed.is_none_or(|changed| changed + others + rows <= limit) {
-                ANNOUNCED_ROWS.with(|slot| *slot.borrow_mut() = Some(announced));
-                return true;
-            }
-            drop(announced);
             let left = max_wait.saturating_sub(started.elapsed());
-            if left.is_zero() || !self.volume_deltas.is_in_flight(collection) {
+            if left.is_zero() {
                 return false;
             }
-            self.volume_deltas.wait_while_in_flight(collection, left);
+            match refused {
+                NoRoom::CountAgain => {}
+                NoRoom::ForAnnounced => {
+                    self.volume_deltas
+                        .wait_for_announced_rows(collection, ended, left);
+                }
+                NoRoom::ForChanges if self.volume_deltas.is_in_flight(collection) => {
+                    self.volume_deltas.wait_while_in_flight(collection, left);
+                }
+                NoRoom::ForChanges => return false,
+            }
         }
+    }
+
+    /// For a statement that goes on although [`Self::admit_rows`] found no
+    /// room: the next one still has to see its rows.
+    pub(crate) fn announce_rows_without_room(&self, collection: &str, rows: usize) {
+        if ANNOUNCED_ROWS.with(|slot| slot.borrow().is_some()) {
+            return;
+        }
+        let collection = Self::canonical_collection(collection);
+        let rows = rows.min(self.announced_rows_limit(collection) / 2);
+        let ended = self.volume_deltas.announced_rows_ended();
+        if let Ok(announced) = self
+            .volume_deltas
+            .announce_rows(collection, rows, usize::MAX, ended)
+        {
+            ANNOUNCED_ROWS.with(|slot| *slot.borrow_mut() = Some(announced));
+        }
+    }
+
+    /// Changed and announced rows a collection may have together.
+    fn announced_rows_limit(&self, collection: &str) -> usize {
+        let room = self.delta_room(collection);
+        room.rows
+            .saturating_sub(STATEMENT_ROWS_RESERVED)
+            .max(room.writers_wait)
+    }
+
+    /// Whether a checkpoint of the collection is on its way, or one has been
+    /// published since `saved`.
+    pub(crate) fn checkpoint_makes_room(
+        &self,
+        collection: &str,
+        saved: &Option<Vec<(u64, u64)>>,
+    ) -> bool {
+        let collection = Self::canonical_collection(collection);
+        self.volume_deltas.is_in_flight(collection) || self.saved_segments(collection) != *saved
+    }
+
+    /// The point the changes of a collection are counted from.
+    pub(crate) fn saved_segments(&self, collection: &str) -> Option<Vec<(u64, u64)>> {
+        let versions = self.checkpoint_versions.read();
+        versions
+            .get(Self::canonical_collection(collection))
+            .map(|saved| saved.segments.clone())
     }
 
     /// Changed rows the next checkpoint of a collection has to write, or more
@@ -2320,17 +2443,13 @@ impl UnifiedStore {
     #[cfg(test)]
     pub(crate) fn next_checkpoint_is_a_delta_for_test(&self, collection: &str) -> bool {
         let manager = self.get_collection(collection).expect("collection");
-        let saved = || {
-            let versions = self.checkpoint_versions.read();
-            versions.get(collection).map(|saved| saved.segments.clone())
-        };
         loop {
-            let before = saved();
+            let before = self.saved_segments(collection);
             if self.checkpoint_pending_rows(collection, &manager).is_some() {
                 return true;
             }
             // A checkpoint that ended in between has made room.
-            if saved() == before {
+            if self.saved_segments(collection) == before {
                 return false;
             }
         }
