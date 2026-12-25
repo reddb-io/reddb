@@ -65,8 +65,15 @@ impl TextSearchBuilder {
         self,
         store: &Arc<UnifiedStore>,
         snapshot: Option<&crate::runtime::execution_context::SnapshotContext>,
+        stored: &crate::runtime::StoredRows,
         allowed: impl FnMut(&super::super::super::entity::UnifiedEntity) -> bool,
     ) -> Result<QueryResult, ExecutionError> {
-        super::super::execution::execute_text_query_filtered(self, store, snapshot, allowed)
+        super::super::execution::execute_text_query_filtered(
+            self,
+            store,
+            snapshot,
+            Some(stored),
+            allowed,
+        )
     }
 }
