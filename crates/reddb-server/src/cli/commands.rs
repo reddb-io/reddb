@@ -261,7 +261,7 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "pitr-restore",
       summary: "Restore a database to a specific point in time from snapshots + WAL archive",
-      usage: "red pitr-restore --target-time UNIX_MS --dest PATH --snapshot-prefix DIR --wal-prefix DIR",
+      usage: "red pitr-restore --target-time UNIX_MS --dest PATH --snapshot-prefix DIR --wal-prefix DIR [--allow-incomplete]",
       flags: pitr_restore_flags(),
     },
     CommandDef {
@@ -914,6 +914,8 @@ fn pitr_restore_flags() -> Vec<FlagSchema> {
             .with_description("Recovery target — UNIX ms (0 = latest available)"),
         FlagSchema::new("dest")
             .with_description("Destination database file path for the restored DB"),
+        FlagSchema::boolean("allow-incomplete")
+            .with_description("Restore what is there, even if a part of the backup is missing"),
         FlagSchema::new("snapshot-prefix")
             .with_description("Directory (or remote prefix) holding .snapshot files"),
         FlagSchema::new("wal-prefix")

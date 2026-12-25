@@ -3110,6 +3110,7 @@ impl StoreCommitCoordinator {
         }
         let end_lsn = incomplete_wal_tail.unwrap_or_else(|| tail_records.next_record_lsn());
         drop(tail_records);
+        store.check_collection_models()?;
         if let Some(valid_lsn) = incomplete_wal_tail {
             coordinator.truncate_incomplete_tail(valid_lsn)?;
             store.carry_replayed_rows_past_tail_cut(
@@ -3444,6 +3445,7 @@ impl StoreCommitCoordinator {
 
         if !flush_state.ownership_recovered {
             let final_lsn = incomplete_wal_tail.unwrap_or_else(|| records.next_record_lsn());
+            store.check_collection_models()?;
             if let (Some(coordinator), Some(valid_lsn)) = (coordinator, incomplete_wal_tail) {
                 coordinator.truncate_incomplete_tail(valid_lsn)?;
                 store.carry_replayed_rows_past_tail_cut(
@@ -3760,6 +3762,7 @@ impl StoreCommitCoordinator {
             NEXT_STORE_TX_ID.fetch_max(max_replayed_tx_id.saturating_add(1), Ordering::AcqRel);
         }
 
+        store.check_collection_models()?;
         // Truncate any incomplete torn tail frame on every lane independently.
         let mut primary_final_lsn = None;
         for cursor in &cursors {

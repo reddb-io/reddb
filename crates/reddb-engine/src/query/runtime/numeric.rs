@@ -1,79 +1,21 @@
 //! Native projection scalar arithmetic and coercion, separate from typed evaluation.
+use reddb_rql::ast::BinOp;
 use reddb_types::Value;
 
-/// Resolve a single scalar argument from a function's arg list.
-/// Evaluate an arithmetic binary operator on two values. Promotes
-/// heterogeneous numeric operands to Float when either side is Float;
-/// preserves Integer when both sides are Integer. Non-numeric operands
-/// and zero divisors collapse to `Value::Null` so queries keep running
-/// — SQL-style "erroring on bad arithmetic" is the job of the type
-/// system v2 (Fase 3), not Fase 1.3.
+/// The arithmetic of the scalar functions `ADD`, `SUB`, `MUL`, `DIV` and `MOD`.
+/// They can't report an error: `NULL` when an operand is no number, when the
+/// divisor is zero, or when the result doesn't fit.
 pub fn arith_binop(op: &str, a: Value, b: Value) -> Value {
-    if let Some(value) = timestamp_ms_arith(op, &a, &b) {
-        return value;
-    }
-
-    if op == "DIV" {
-        if let Some(result) = super::super::evaluator::divide_signed_integers(&a, &b) {
-            return result.unwrap_or(Value::Null);
-        }
-    }
-    if let Some(exact) = super::expression::lowered_arithmetic(op)
-        .and_then(|op| super::expression::exact_integer_arith(op, &a, &b))
-    {
-        return Value::Integer(exact);
-    }
-
-    let (lhs, rhs) = match (value_as_number(&a), value_as_number(&b)) {
-        (Some(l), Some(r)) => (l, r),
-        _ => return Value::Null,
+    let op = match op {
+        "DIV" => BinOp::Div,
+        _ => match super::expression::lowered_arithmetic(op) {
+            Some(op) => op,
+            None => return Value::Null,
+        },
     };
-    let force_float = matches!(op, "DIV") || lhs.is_float || rhs.is_float;
-    let out = match op {
-        "ADD" => lhs.as_f64() + rhs.as_f64(),
-        "SUB" => lhs.as_f64() - rhs.as_f64(),
-        "MUL" => lhs.as_f64() * rhs.as_f64(),
-        "DIV" => {
-            if rhs.as_f64() == 0.0 {
-                return Value::Null;
-            }
-            lhs.as_f64() / rhs.as_f64()
-        }
-        "MOD" => {
-            if rhs.as_f64() == 0.0 {
-                return Value::Null;
-            }
-            lhs.as_f64() % rhs.as_f64()
-        }
-        _ => return Value::Null,
-    };
-    if force_float {
-        Value::Float(out)
-    } else {
-        Value::Integer(out as i64)
-    }
-}
-
-fn timestamp_ms_arith(op: &str, a: &Value, b: &Value) -> Option<Value> {
-    match (op, a, b) {
-        ("ADD", Value::TimestampMs(ts), rhs) => Some(Value::TimestampMs(
-            ts.checked_add(duration_ms_operand(rhs)?)?,
-        )),
-        ("ADD", lhs, Value::TimestampMs(ts)) => Some(Value::TimestampMs(
-            ts.checked_add(duration_ms_operand(lhs)?)?,
-        )),
-        ("SUB", Value::TimestampMs(ts), rhs) => Some(Value::TimestampMs(
-            ts.checked_sub(duration_ms_operand(rhs)?)?,
-        )),
-        _ => None,
-    }
-}
-
-fn duration_ms_operand(value: &Value) -> Option<i64> {
-    match value {
-        Value::Integer(value) | Value::BigInt(value) | Value::Duration(value) => Some(*value),
-        Value::UnsignedInteger(value) => i64::try_from(*value).ok(),
-        _ => None,
+    match super::expression::arith(op, a, b) {
+        Ok(Some(value)) => value,
+        _ => Value::Null,
     }
 }
 
@@ -137,43 +79,7 @@ pub fn value_as_number(v: &Value) -> Option<NumOperand> {
     }
 }
 
-/// Convert a `Value` to a new `Value` of the requested `DataType`. Used
-/// by the CAST scalar function. Covers the common numeric/text/boolean
-/// paths directly (so `CAST(123 AS TEXT)` doesn't round-trip through the
-/// schema coercion layer) and falls back to `schema::coerce::coerce`
-/// on the value's `display_string()` for everything else — that reuses
-/// the battle-tested input validators we already have for INSERT.
+/// The scalar function `CAST`: `NULL` when the value has no form in `target`.
 pub fn cast_value_to(src: &Value, target: reddb_types::DataType) -> Value {
-    use reddb_types::types::DataType as DT;
-    match (src, target) {
-        (Value::Null, _) => Value::Null,
-        (Value::Json(_), DT::Json) => src.clone(),
-        (Value::Text(text), DT::Json) => {
-            reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
-        }
-        // The display form of a text has quotes.
-        (Value::Text(_), DT::Text) => src.clone(),
-        (v, DT::Text) => Value::text(
-            reddb_types::coerce::sql_timestamp_text(v).unwrap_or_else(|| v.display_string()),
-        ),
-        (Value::Integer(n), DT::Float) => Value::Float(*n as f64),
-        (Value::Integer(n), DT::BigInt) => Value::BigInt(*n),
-        (Value::Integer(n), DT::UnsignedInteger) if *n >= 0 => Value::UnsignedInteger(*n as u64),
-        (Value::UnsignedInteger(n), DT::Integer) if *n <= i64::MAX as u64 => {
-            Value::Integer(*n as i64)
-        }
-        (Value::UnsignedInteger(n), DT::Float) => Value::Float(*n as f64),
-        (Value::Float(f), DT::Integer) => Value::Integer(*f as i64),
-        (Value::Float(f), DT::UnsignedInteger) if *f >= 0.0 => Value::UnsignedInteger(*f as u64),
-        (Value::Boolean(b), DT::Integer) => Value::Integer(if *b { 1 } else { 0 }),
-        (Value::Integer(n), DT::Boolean) => Value::Boolean(*n != 0),
-        (Value::Text(s), target) => match reddb_types::coerce::coerce(s, target, None) {
-            Ok(v) => v,
-            Err(_) => Value::Null,
-        },
-        (v, target) => match reddb_types::coerce::coerce(&v.display_string(), target, None) {
-            Ok(v) => v,
-            Err(_) => Value::Null,
-        },
-    }
+    super::expression::runtime_cast(src, target).unwrap_or(Value::Null)
 }

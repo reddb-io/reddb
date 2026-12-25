@@ -287,16 +287,23 @@ fn checkpoint_and_recovery_crash_matrix() {
         store.persist().unwrap();
         panic!("checkpoint failpoint was not reached");
     }
-    run_checkpoint_crash_matrix(false);
+    run_checkpoint_crash_matrix(false, &[false, true]);
+}
+
+// The cold matrix has 192 samples and took about 250 s of its 300 s on a good
+// runner. Each half covers every pair of faults, 96 samples.
+#[test]
+fn cold_checkpoint_and_recovery_crash_matrix_strict() {
+    run_checkpoint_crash_matrix(true, &[false]);
 }
 
 #[test]
-fn cold_checkpoint_and_recovery_crash_matrix() {
-    run_checkpoint_crash_matrix(true);
+fn cold_checkpoint_and_recovery_crash_matrix_grouped() {
+    run_checkpoint_crash_matrix(true, &[true]);
 }
 
-fn run_checkpoint_crash_matrix(disk_residency: bool) {
-    for grouped in [false, true] {
+fn run_checkpoint_crash_matrix(disk_residency: bool, commit_modes: &[bool]) {
+    for &grouped in commit_modes {
         for checkpoint in CHECKPOINT_FAULTS {
             for recovery in RECOVERY_FAULTS {
                 let directory = tempfile::tempdir().unwrap();
