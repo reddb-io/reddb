@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use super::impl_primary_replica_file::NewCopyError;
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
@@ -119,6 +121,70 @@ impl ReplicaHealthWriter {
         self.pending.send_replace(false);
         drop(self.pending);
         let _ = self.task.await;
+    }
+}
+
+/// Status of a replica that can't continue from its own position.
+#[cfg(not(target_family = "wasm"))]
+const COPYING_AGAIN: &str = concat!(
+    "the primary no longer has all changes that this replica needs, ",
+    "so it copies everything again and shows old data until then"
+);
+
+/// Wait before a replica copies everything again after a copy that it couldn't
+/// switch to. The next copy can be as bad, and each one costs a full transfer.
+#[cfg(not(target_family = "wasm"))]
+const WAIT_AFTER_A_BAD_COPY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A replica that needs an update asks this often whether it still needs a copy.
+#[cfg(not(target_family = "wasm"))]
+const WAIT_FOR_AN_UPDATE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a replica remembers about the copies that it couldn't use, until a copy
+/// succeeds or the server restarts.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct UnusableCopies {
+    failures: u32,
+    needs_update: Option<String>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl UnusableCopies {
+    /// Twice as long after each failure.
+    fn next_wait(
+        &mut self,
+        first: std::time::Duration,
+        longest: std::time::Duration,
+    ) -> std::time::Duration {
+        let wait = first.saturating_mul(1 << self.failures.min(16));
+        self.failures = self.failures.saturating_add(1);
+        wait.min(longest)
+    }
+
+    /// The state and the message to report, and the time to wait.
+    fn note(
+        &mut self,
+        error: &NewCopyError,
+        poll_ms: u64,
+    ) -> (&'static str, String, std::time::Duration) {
+        let first = std::time::Duration::from_millis(poll_ms.max(250));
+        let minutes = |minutes: u64| std::time::Duration::from_secs(60 * minutes);
+        let longest = match error {
+            NewCopyError::NeedsUpdate(_) => {
+                let message = error.to_string();
+                tracing::error!(target: "reddb::replication::rebootstrap", "{message}");
+                self.needs_update = Some(message.clone());
+                return ("update_required", message, WAIT_FOR_AN_UPDATE);
+            }
+            NewCopyError::Interrupted(_) => minutes(1),
+            NewCopyError::Failed(_) => minutes(15),
+        };
+        (
+            "rebootstrap_error",
+            format!("failed to stage basebackup rebootstrap: {error}"),
+            self.next_wait(first, longest),
+        )
     }
 }
 
@@ -2871,6 +2937,25 @@ mod tests {
     }
 
     #[test]
+    fn copies_that_fail_are_fetched_less_and_less_often() {
+        let seconds = |wait: std::time::Duration| wait.as_secs_f32();
+        let mut copies = UnusableCopies::default();
+        let full_disk = NewCopyError::Failed(RedDBError::Internal("disk full".into()));
+        let waits: Vec<f32> = (0..14)
+            .map(|_| seconds(copies.note(&full_disk, 100).2))
+            .collect();
+        assert_eq!(waits[..4], [0.25, 0.5, 1.0, 2.0]);
+        assert_eq!(waits[13], 15.0 * 60.0);
+        assert!(copies.needs_update.is_none());
+
+        let mut copies = UnusableCopies::default();
+        let lost = NewCopyError::Interrupted("connection reset".into());
+        let last = (0..40).map(|_| copies.note(&lost, 100)).last();
+        let (state, _, wait) = last.expect("last failure");
+        assert_eq!((state, seconds(wait)), ("rebootstrap_error", 60.0));
+    }
+
+    #[test]
     fn rebootstrap_ready_message_treats_reclone_as_executed_reclone_basebackup() {
         assert_eq!(
             rebootstrap_ready_message(reddb_file::ReplicaCatchupMode::Reclone, 42),
@@ -3545,6 +3630,33 @@ impl RedDBRuntime {
         generated
     }
 
+    /// The state to report after a failed switch to a new copy, and the time to
+    /// wait. Only a copy that is still there can be tried again.
+    #[cfg(not(target_family = "wasm"))]
+    fn state_after_failed_switch(
+        &self,
+        copies: &mut UnusableCopies,
+        poll_ms: u64,
+    ) -> (&'static str, std::time::Duration) {
+        let db = self.db();
+        let data_path = db.options().data_path.as_ref();
+        if data_path.is_some_and(|path| {
+            reddb_file::layout::rebootstrap_ready_marker_path(path).exists()
+                && reddb_file::layout::rebootstrap_pending_path(path).exists()
+        }) {
+            (
+                "rebootstrap_ready",
+                std::time::Duration::from_millis(poll_ms.max(250)),
+            )
+        } else {
+            let an_hour = std::time::Duration::from_secs(60 * 60);
+            (
+                "rebootstrap_error",
+                copies.next_wait(WAIT_AFTER_A_BAD_COPY, an_hour),
+            )
+        }
+    }
+
     fn persist_replication_health(
         &self,
         state: &str,
@@ -3859,9 +3971,10 @@ impl RedDBRuntime {
                         );
                     }
                     Err(err) => {
+                        let (state, message, _) = UnusableCopies::default().note(&err, poll_ms);
                         self.persist_replication_health_with_catchup_mode(
-                            "rebootstrap_error",
-                            &format!("failed to stage reclone basebackup: {err}"),
+                            state,
+                            &message,
                             None,
                             None,
                             Some(reddb_file::ReplicaCatchupMode::Reclone),
@@ -3948,6 +4061,7 @@ impl RedDBRuntime {
             let mut bidi_stream_supported = None;
             let mut active_stream: Option<ActiveBinaryWalStream> = None;
             let mut needs_reconnect = false;
+            let mut unusable_copies = UnusableCopies::default();
             // A crash or transport failure can leave the local durable cursor
             // ahead of the primary slot. Reconcile it before awaiting or
             // applying more WAL, and retain it until the primary accepts the ACK.
@@ -4171,7 +4285,34 @@ impl RedDBRuntime {
                                 == "rebootstrap_ready"
                             {
                                 Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
+                            } else if let Some(message) = &unusable_copies.needs_update {
+                                persist_health(
+                                    "update_required",
+                                    message,
+                                    current_lsn,
+                                    oldest_available_lsn,
+                                );
+                                if !cancellable_sleep(
+                                    WAIT_FOR_AN_UPDATE,
+                                    &stopped,
+                                    &shutdown_notify,
+                                )
+                                .await
+                                {
+                                    break 'replay;
+                                }
+                                continue;
                             } else {
+                                // Copying takes a while, and until then reads see old data.
+                                persist_health_with_catchup(
+                                    "rebootstrap_required",
+                                    &format!(
+                                        "{COPYING_AGAIN} (replication slot invalidated: {reason})"
+                                    ),
+                                    current_lsn,
+                                    oldest_available_lsn,
+                                    Some(catchup_mode),
+                                );
                                 match self
                                     .stage_primary_replica_rebootstrap_from_snapshot(
                                         &mut client,
@@ -4185,15 +4326,17 @@ impl RedDBRuntime {
                                         prefetched = None;
                                         await_data = false;
                                         needs_reconnect = true;
+                                        let (state, message, wait) =
+                                            unusable_copies.note(&err, poll_ms);
                                         persist_health_with_catchup(
-                                            "rebootstrap_error",
-                                            &format!("failed to stage basebackup rebootstrap: {err}"),
+                                            state,
+                                            &message,
                                             current_lsn,
                                             oldest_available_lsn,
                                             Some(catchup_mode),
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
@@ -4214,6 +4357,7 @@ impl RedDBRuntime {
                                 .await
                                 {
                                     Ok(Ok(outcome)) => {
+                                        unusable_copies = UnusableCopies::default();
                                         if let Some(ref sw) = stage_wal_worker {
                                             let _ = sw.drain().await;
                                         }
@@ -4269,8 +4413,15 @@ impl RedDBRuntime {
                                         continue;
                                     }
                                     Ok(Err(err)) => {
+                                        tracing::warn!(
+                                            target: "reddb::replication::rebootstrap",
+                                            error = %err,
+                                            checkpoint_lsn,
+                                            "this replica cannot switch to its new copy yet and still shows old data"
+                                        );
+                                        let (state, wait) = self.state_after_failed_switch(&mut unusable_copies, poll_ms);
                                         persist_health_with_catchup(
-                                            "rebootstrap_ready",
+                                            state,
                                             &format!(
                                                 "{} (online swap deferred: {err})",
                                                 rebootstrap_ready_message(
@@ -4283,7 +4434,7 @@ impl RedDBRuntime {
                                             Some(catchup_mode),
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
@@ -4294,15 +4445,16 @@ impl RedDBRuntime {
                                         continue;
                                     }
                                     Err(err) => {
+                                        let (state, wait) = self.state_after_failed_switch(&mut unusable_copies, poll_ms);
                                         persist_health_with_catchup(
-                                            "rebootstrap_ready",
+                                            state,
                                             &format!("online swap task failed: {err}"),
                                             current_lsn,
                                             oldest_available_lsn,
                                             Some(catchup_mode),
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
@@ -4349,7 +4501,30 @@ impl RedDBRuntime {
                                 == "rebootstrap_ready"
                             {
                                 Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
+                            } else if let Some(message) = &unusable_copies.needs_update {
+                                persist_health(
+                                    "update_required",
+                                    message,
+                                    current_lsn,
+                                    oldest_available_lsn,
+                                );
+                                if !cancellable_sleep(
+                                    WAIT_FOR_AN_UPDATE,
+                                    &stopped,
+                                    &shutdown_notify,
+                                )
+                                .await
+                                {
+                                    break 'replay;
+                                }
+                                continue;
                             } else {
+                                persist_health(
+                                    "rebootstrap_required",
+                                    COPYING_AGAIN,
+                                    current_lsn,
+                                    oldest_available_lsn,
+                                );
                                 match self
                                     .stage_primary_replica_rebootstrap_from_snapshot(
                                         &mut client,
@@ -4363,14 +4538,16 @@ impl RedDBRuntime {
                                         prefetched = None;
                                         await_data = false;
                                         needs_reconnect = true;
+                                        let (state, message, wait) =
+                                            unusable_copies.note(&err, poll_ms);
                                         persist_health(
-                                            "rebootstrap_error",
-                                            &format!("failed to stage basebackup rebootstrap: {err}"),
+                                            state,
+                                            &message,
                                             current_lsn,
                                             oldest_available_lsn,
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
@@ -4391,6 +4568,7 @@ impl RedDBRuntime {
                                 .await
                                 {
                                     Ok(Ok(outcome)) => {
+                                        unusable_copies = UnusableCopies::default();
                                         if let Some(ref sw) = stage_wal_worker {
                                             let _ = sw.drain().await;
                                         }
@@ -4445,8 +4623,15 @@ impl RedDBRuntime {
                                         continue;
                                     }
                                     Ok(Err(err)) => {
+                                        tracing::warn!(
+                                            target: "reddb::replication::rebootstrap",
+                                            error = %err,
+                                            checkpoint_lsn,
+                                            "this replica cannot switch to its new copy yet and still shows old data"
+                                        );
+                                        let (state, wait) = self.state_after_failed_switch(&mut unusable_copies, poll_ms);
                                         persist_health(
-                                            "rebootstrap_ready",
+                                            state,
                                             &format!(
                                                 "basebackup staged at checkpoint_lsn={checkpoint_lsn}; online swap deferred: {err}"
                                             ),
@@ -4454,7 +4639,7 @@ impl RedDBRuntime {
                                             oldest_available_lsn,
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )
@@ -4465,14 +4650,15 @@ impl RedDBRuntime {
                                         continue;
                                     }
                                     Err(err) => {
+                                        let (state, wait) = self.state_after_failed_switch(&mut unusable_copies, poll_ms);
                                         persist_health(
-                                            "rebootstrap_ready",
+                                            state,
                                             &format!("online swap task failed: {err}"),
                                             current_lsn,
                                             oldest_available_lsn,
                                         );
                                         if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms.max(250)),
+                                            wait,
                                             &stopped,
                                             &shutdown_notify,
                                         )

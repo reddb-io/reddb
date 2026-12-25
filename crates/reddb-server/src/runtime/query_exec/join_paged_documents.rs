@@ -279,6 +279,7 @@ fn load_documents(
     let rids: Vec<_> = postings.iter().map(|(_, rid)| *rid).collect();
     let schema = manager.column_schema();
     let resolver = TableRowMvccReadResolver::current_statement();
+    let stored = crate::runtime::record_search::StoredRows::of(&db, collection);
     let mut records = Vec::with_capacity(postings.len());
     let mut found = 0;
     let mut projected_records = 0;
@@ -296,6 +297,8 @@ fn load_documents(
             return true;
         }
         let record_started = measure.then(Instant::now);
+        let row = stored.read(entity);
+        let entity = row.as_ref();
         let record = projected
             .and_then(|columns| runtime_document_record_from_entity_ref_projected(entity, columns))
             .filter(has_numeric_identity);

@@ -80,7 +80,8 @@ impl ParamValue {
             JsonValue::Bool(value) => Ok(Self::Bool(*value)),
             JsonValue::Integer(value) => Ok(Self::Int64(*value)),
             JsonValue::Number(n) if !n.is_finite() => Err("non-finite JSON number".to_string()),
-            JsonValue::Number(n) => Ok(json_i64(value).map_or(Self::Float64(*n), Self::Int64)),
+            // `2.0` stays a float: `5 / $1` is 2.5 and not 2.
+            JsonValue::Number(n) => Ok(Self::Float64(*n)),
             JsonValue::Decimal(value) => Ok(Self::DecimalText(value.clone())),
             JsonValue::String(value) => Ok(Self::Text(value.clone())),
             JsonValue::Array(items) => {
@@ -166,6 +167,10 @@ impl ParamValue {
     /// envelopes as JSON. Row insertion historically accepts those objects
     /// as document values rather than rejecting the request as a bind error.
     pub fn decode_json_lossy(value: &crate::json::Value) -> Self {
+        // Row fields such as a timestamp can arrive as `1700000000000.0`.
+        if let (crate::json::Value::Number(_), Some(whole)) = (value, json_i64(value)) {
+            return Self::Int64(whole);
+        }
         Self::decode_json(value)
             .unwrap_or_else(|_| Self::Json(crate::json::to_vec(value).unwrap_or_default()))
     }
@@ -262,6 +267,7 @@ enum ParamBinding {
 struct PreparedStatement {
     sql: String,
     shape: QueryExpr,
+    vectors: reddb_rql::parser::VectorBindings,
     parameter_count: usize,
     binding: ParamBinding,
     ddl_epoch: u64,
@@ -345,8 +351,9 @@ impl PreparedRegistry {
         let ddl_epoch = runtime.ddl_epoch();
         // Each run applies the scope of a `WITHIN` prefix from the text.
         let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
-        let parsed = super::impl_core::parse_for_binding(statement)?;
-        let indices = user_params::collect_indices(&parsed);
+        let (parsed, vectors) = super::impl_core::parse_for_binding(statement)?;
+        let mut indices = user_params::collect_indices(&parsed);
+        indices.extend(vectors.indices());
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
             let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
             user_params::validate(&indices, parameter_count)
@@ -354,6 +361,7 @@ impl PreparedRegistry {
             return Ok(PreparedStatement {
                 sql: sql.to_string(),
                 shape: parsed,
+                vectors,
                 parameter_count,
                 binding: ParamBinding::UserPlaceholders,
                 ddl_epoch,
@@ -372,6 +380,7 @@ impl PreparedRegistry {
         Ok(PreparedStatement {
             sql: sql.to_string(),
             shape,
+            vectors,
             parameter_count,
             binding,
             ddl_epoch,
@@ -651,7 +660,7 @@ impl<'a> QueryRequestExecutor<'a> {
                 };
                 let expr = match prepared.binding {
                     ParamBinding::UserPlaceholders => {
-                        user_params::bind(&prepared.shape, &params)
+                        user_params::bind_with_vectors(&prepared.shape, &prepared.vectors, &params)
                             .map_err(|error| RedDBError::Query(error.to_string()))?
                     }
                     // A shape with no slots is already executable. Statement
@@ -1041,7 +1050,10 @@ fn check_session_read_only_sql_with_params(
     let parsed = if prepared.is_some() {
         None
     } else {
-        parse_client_statement(inner)
+        // Only inspect the kind here. Execution still requires all bindings.
+        super::impl_core::parse_for_binding(inner)
+            .ok()
+            .map(|(expr, _)| expr)
     };
     let expr = prepared.or(parsed.as_ref());
     if expr.is_some_and(is_read_only_query_expr) {

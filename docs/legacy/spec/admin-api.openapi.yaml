@@ -125,6 +125,7 @@ components:
         to_lsn: { type: integer, format: int64 }
         to_timestamp_ms: { type: integer, format: int64, description: "Unix milliseconds; 0 = restore to latest" }
         snapshot_id: { type: integer, format: int64 }
+        allow_incomplete: { type: boolean, default: false, description: "Restore what is there, even if a part of the backup is missing" }
 
     ReadonlyRequest:
       type: object

@@ -30,25 +30,43 @@ pub(crate) fn create(
     })
 }
 
-/// [`create`] for a caller that has not checked whether it may write the key.
-pub(crate) fn create_checked(
+/// `INSERT INTO <kv> KV` with one pair. Like `KV PUT`, it replaces the value of
+/// a key that exists, so a key never has two rows.
+pub(crate) fn create_or_replace(
     runtime: &RedDBRuntime,
     input: CreateKvInput,
 ) -> RedDBResult<CreateEntityOutput> {
-    let vault = runtime
-        .db()
+    let db = runtime.db();
+    super::impl_kv::reject_red_config_kv(&input.collection)?;
+    if db
         .collection_contract_arc(&input.collection)
-        .is_some_and(|contract| contract.declared_model == CollectionModel::VAULT);
-    if !vault && super::rls_injection::rls_is_enabled(runtime, &input.collection) {
-        super::kv_read::KvReadResolver::for_rest_kv(runtime, &input.collection)?
-            .check_write(&input.key, true)?;
+        .is_some_and(|contract| contract.declared_model == CollectionModel::VAULT)
+    {
+        return create(runtime, input, None);
     }
-    create(runtime, input, None)
+    CollectionContractWriteEnforcer::new(runtime, &db, &input.collection)
+        .ensure_model(CollectionModel::KV)?;
+    let (_, id) = super::impl_kv::KvAtomicOps::new(runtime).set_with_tags_and_metadata(
+        &input.collection,
+        &input.key,
+        input.value,
+        None,
+        &[],
+        false,
+        input.metadata,
+    )?;
+    Ok(CreateEntityOutput {
+        id,
+        entity: db.store().get(&input.collection, id),
+    })
 }
 
 /// Insert a multi-row `INSERT INTO <kv> KV (key, value) VALUES ...` batch in a
 /// single `MutationEngine::apply` / `bulk_insert` WAL commit (`B-59`) instead
 /// of issuing one WAL `fdatasync` per row.
+///
+/// The batch holds the locks of all its keys, as `KV PUT` holds the one of its
+/// key, from the look for existing rows until its own rows are stored.
 pub(crate) fn create_batch(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -64,10 +82,18 @@ pub(crate) fn create_batch(
     let vault = db
         .collection_contract_arc(collection)
         .is_some_and(|contract| contract.declared_model == CollectionModel::VAULT);
+    let mut _keys = Vec::new();
+    let mut latest = None;
     if vault {
         contract.ensure_model(CollectionModel::VAULT)?;
     } else {
         contract.ensure_model(CollectionModel::KV)?;
+        let ops = super::impl_kv::KvAtomicOps::new(runtime);
+        _keys = runtime
+            .inner
+            .rmw_locks
+            .lock_all(collection, inputs.iter().map(|input| input.key.as_str()));
+        latest = ops.read_latest()?;
         if super::rls_injection::rls_is_enabled(runtime, collection) {
             let resolver = super::kv_read::KvReadResolver::for_rest_kv(runtime, collection)?;
             for input in &inputs {
@@ -113,11 +139,16 @@ pub(crate) fn create_batch(
         // `SELECT` never observe duplicate live versions and `ROLLBACK` /
         // `SAVEPOINT` restores prior committed rows cleanly (`B-83`).
         if versioned || has_duplicate_keys || has_existing_key {
-            let ops = super::impl_kv::KvAtomicOps::new(runtime);
+            // Each pair takes its own view, to see the pairs before it.
+            drop(latest.take());
             let store = db.store();
             let mut outputs = Vec::with_capacity(inputs.len());
             for input in inputs {
-                let (_, id) = ops.set_with_tags_and_metadata(
+                runtime.checkpoint_before_statement_for(
+                    super::memory_admission::WritePaceScope::Collection(collection),
+                )?;
+                let (_, id) = ops.set_holding_key(
+                    CollectionModel::KV,
                     collection,
                     &input.key,
                     input.value,
@@ -137,6 +168,9 @@ pub(crate) fn create_batch(
             }
             return Ok(outputs);
         }
+    }
+    if !vault {
+        runtime.record_pending_kv_keys(collection, inputs.iter().map(|input| input.key.as_str()));
     }
     let mut rows = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -168,6 +202,7 @@ pub(crate) fn create_batch(
     } else {
         apply()?
     };
+    drop(latest);
     let store = db.store();
     Ok(result
         .ids
@@ -276,5 +311,347 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    use crate::runtime::execution_context::set_current_connection_id;
+    use crate::runtime::impl_kv::KvAtomicOps;
+    use std::sync::Arc;
+
+    fn servers() -> Vec<(&'static str, RedDBRuntime)> {
+        let primary = crate::replication::ReplicationConfig::primary();
+        [
+            ("alone", crate::RedDBOptions::in_memory()),
+            (
+                "primary",
+                crate::RedDBOptions::in_memory().with_replication(primary),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, options)| {
+            let runtime = RedDBRuntime::with_options(options).expect("open");
+            runtime.execute_query("CREATE KV pairs").expect("catalog");
+            (name, runtime)
+        })
+        .collect()
+    }
+
+    fn run_as(connection: u64, runtime: &RedDBRuntime, sql: &str) -> RedDBResult<()> {
+        set_current_connection_id(connection);
+        runtime.execute_query(sql).map(|_| ())
+    }
+
+    /// The rows of a key, in no order.
+    fn rows_of(runtime: &RedDBRuntime, key: &str) -> Vec<Value> {
+        runtime
+            .execute_query(&format!("SELECT value FROM pairs WHERE key = '{key}'"))
+            .expect("rows")
+            .result
+            .records
+            .iter()
+            .map(|record| record.get("value").expect("value").clone())
+            .collect()
+    }
+
+    fn value_of(runtime: &RedDBRuntime, key: &str) -> Option<Value> {
+        KvAtomicOps::new(runtime)
+            .get(CollectionModel::KV, "pairs", key)
+            .expect("read")
+    }
+
+    /// As an older server could leave it: every value has its own row.
+    fn store_rows(runtime: &RedDBRuntime, key: &str, values: &[i64]) {
+        for value in values {
+            runtime
+                .mutation_engine()
+                .apply(
+                    "pairs".into(),
+                    vec![crate::runtime::mutation::MutationRow {
+                        fields: vec![
+                            ("key".into(), Value::text(key)),
+                            ("value".into(), Value::Integer(*value)),
+                        ],
+                        metadata: Vec::new(),
+                        node_links: Vec::new(),
+                        vector_links: Vec::new(),
+                    }],
+                )
+                .expect("a row of its own");
+        }
+        assert_eq!(rows_of(runtime, key).len(), values.len());
+    }
+
+    #[test]
+    fn an_insert_waits_for_its_keys_and_replaces_what_was_stored_meanwhile() {
+        let inserts = [
+            "INSERT INTO pairs KV (key, value) VALUES ('b', 5)",
+            "INSERT INTO pairs KV (key, value) VALUES ('c', 5), ('b', 5), ('a', 5)",
+        ];
+        for (server, runtime) in servers() {
+            let mut round = 0;
+            for sql in inserts {
+                // An idle transaction keeps the view from before the wait.
+                for idle in [false, true] {
+                    round += 1;
+                    let place = format!("{server}, {sql}, idle transaction {idle}");
+                    run_as(1, &runtime, "DELETE FROM pairs").expect("start empty");
+                    if idle {
+                        run_as(2, &runtime, "BEGIN").expect("idle transaction");
+                    }
+                    let lock = runtime.inner.rmw_locks.lock_for("pairs", "b");
+                    let gate = lock.lock();
+                    let alone = Arc::strong_count(&lock);
+                    let waiter = {
+                        let runtime = runtime.clone();
+                        std::thread::spawn(move || run_as(10 + round, &runtime, sql))
+                    };
+                    while Arc::strong_count(&lock) == alone && !waiter.is_finished() {
+                        std::thread::yield_now();
+                    }
+                    // Not a part of the idle transaction.
+                    set_current_connection_id(1);
+                    KvAtomicOps::new(&runtime)
+                        .incr_locked(CollectionModel::KV, "pairs", "b", 70, None)
+                        .expect("the writer in front");
+                    drop(gate);
+                    waiter.join().expect("thread").expect(sql);
+                    if idle {
+                        run_as(2, &runtime, "COMMIT").expect("end");
+                    }
+                    assert_eq!(rows_of(&runtime, "b"), [Value::Integer(5)], "{place}");
+                    assert_eq!(value_of(&runtime, "b"), Some(Value::Integer(5)), "{place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batches_with_the_same_keys_in_any_order_store_each_key_once() {
+        // The last three names share one lock.
+        let keys = [
+            "a", "b", "c", "row:10", "row:9", "row:7", "row:07", "row:+7",
+        ];
+        for (server, runtime) in servers() {
+            let writers: Vec<_> = (0..8_usize)
+                .map(|writer| {
+                    let runtime = runtime.clone();
+                    std::thread::spawn(move || {
+                        for round in 0..40_usize {
+                            let step = [1, 3, 5, 7][(writer + round) % 4];
+                            let pairs: Vec<_> = (0..keys.len())
+                                .map(|at| keys[(writer + at * step) % keys.len()])
+                                .take(2 + round % 7)
+                                .map(|key| format!("('{key}', {writer})"))
+                                .collect();
+                            let connection = 100 + writer as u64;
+                            let sql = if round % 5 == 4 {
+                                format!("KV PUT pairs.{} = {writer}", ["a", "b", "c"][round % 3])
+                            } else {
+                                format!(
+                                    "INSERT INTO pairs KV (key, value) VALUES {}",
+                                    pairs.join(", ")
+                                )
+                            };
+                            run_as(connection, &runtime, &sql).expect(&sql);
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("writer");
+            }
+            for key in keys {
+                let rows = rows_of(&runtime, key);
+                assert_eq!(rows.len(), 1, "{server}: rows of {key}: {rows:?}");
+                assert_eq!(value_of(&runtime, key).as_ref(), rows.first(), "{server}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_keeps_the_last_value_of_a_key_that_it_names_twice() {
+        for (server, runtime) in servers() {
+            let sql = "INSERT INTO pairs KV (key, value) VALUES ('a', 1), ('b', 2), ('a', 3)";
+            for turn in 1..=2 {
+                run_as(1, &runtime, sql).expect(sql);
+                assert_eq!(
+                    rows_of(&runtime, "a"),
+                    [Value::Integer(3)],
+                    "{server} {turn}"
+                );
+                assert_eq!(
+                    rows_of(&runtime, "b"),
+                    [Value::Integer(2)],
+                    "{server} {turn}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_removes_every_row_of_a_key_that_was_stored_twice() {
+        let put = "KV PUT pairs.one = 9";
+        let insert = "INSERT INTO pairs KV (key, value) VALUES ('one', 9)";
+        let batch = "INSERT INTO pairs KV (key, value) VALUES ('new', 9), ('one', 9)";
+        for (server, runtime) in servers() {
+            for in_transaction in [false, true] {
+                for sql in [put, insert, batch, "KV DELETE pairs.one"] {
+                    let place = format!("{server}, {sql}, in a transaction: {in_transaction}");
+                    run_as(1, &runtime, "DELETE FROM pairs").expect("start empty");
+                    store_rows(&runtime, "one", &[1, 2, 3]);
+                    store_rows(&runtime, "other", &[4]);
+                    if in_transaction {
+                        run_as(1, &runtime, "BEGIN").expect("begin");
+                        run_as(1, &runtime, sql).expect(sql);
+                        run_as(1, &runtime, "ROLLBACK").expect("rollback");
+                        assert_eq!(rows_of(&runtime, "one").len(), 3, "{place}, undone");
+                        run_as(1, &runtime, "BEGIN").expect("begin");
+                    }
+                    run_as(1, &runtime, sql).expect(sql);
+                    if in_transaction {
+                        run_as(1, &runtime, "COMMIT").expect("commit");
+                    }
+                    let left = (sql != "KV DELETE pairs.one").then_some(Value::Integer(9));
+                    assert_eq!(value_of(&runtime, "one"), left, "{place}");
+                    assert_eq!(rows_of(&runtime, "one"), Vec::from_iter(left), "{place}");
+                    assert_eq!(rows_of(&runtime, "other"), [Value::Integer(4)], "{place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_that_was_stored_twice_is_cleaned_after_a_restart_too() {
+        let dir = tempfile::tempdir().expect("directory");
+        let options = crate::RedDBOptions::persistent(dir.path().join("twice.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+        let keys = ["put", "insert", "gone"];
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
+            runtime.execute_query("CREATE KV pairs").expect("catalog");
+            for key in keys {
+                store_rows(&runtime, key, &[1, 2]);
+            }
+            runtime.checkpoint().expect("checkpoint");
+        }
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("open again");
+            for key in keys {
+                assert_eq!(rows_of(&runtime, key).len(), 2, "{key}");
+            }
+            for sql in [
+                "KV PUT pairs.put = 9",
+                "INSERT INTO pairs KV (key, value) VALUES ('insert', 9), ('new', 9)",
+                "KV DELETE pairs.gone",
+            ] {
+                run_as(1, &runtime, sql).expect(sql);
+            }
+        }
+        for checkpoint in [false, true] {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("after a restart");
+            for key in ["put", "insert", "new"] {
+                assert_eq!(rows_of(&runtime, key), [Value::Integer(9)], "{key}");
+            }
+            assert!(rows_of(&runtime, "gone").is_empty());
+            assert_eq!(value_of(&runtime, "gone"), None);
+            if !checkpoint {
+                runtime.checkpoint().expect("checkpoint");
+            }
+        }
+    }
+
+    #[test]
+    fn a_commit_is_refused_when_another_writer_stored_the_same_key() {
+        let put = "KV PUT pairs.one = 1";
+        let batch = "INSERT INTO pairs KV (key, value) VALUES ('one', 1), ('m', 1)";
+        let insert = "INSERT INTO pairs KV (key, value) VALUES ('one', 1)";
+        for (server, runtime) in servers() {
+            for exists in [false, true] {
+                for mine in [put, batch, insert] {
+                    for other in ["KV PUT pairs.one = 2", "KV INCR pairs.one BY 7"] {
+                        for other_in_transaction in [false, true] {
+                            let place = format!(
+                                "{server}, key exists: {exists}, {mine}, {other}, in a transaction: {other_in_transaction}"
+                            );
+                            run_as(1, &runtime, "DELETE FROM pairs").expect("start empty");
+                            if exists {
+                                run_as(1, &runtime, "KV PUT pairs.one = 0").expect("known key");
+                            }
+                            run_as(1, &runtime, "BEGIN").expect("begin");
+                            run_as(1, &runtime, mine).expect(mine);
+                            if other_in_transaction {
+                                run_as(2, &runtime, "BEGIN").expect("begin");
+                            }
+                            run_as(2, &runtime, other).expect(other);
+                            if other_in_transaction {
+                                run_as(2, &runtime, "COMMIT").expect("the first commit");
+                            }
+                            let stored = value_of(&runtime, "one");
+                            let error = run_as(1, &runtime, "COMMIT").expect_err(&place);
+                            assert!(error.to_string().contains("conflict"), "{place}: {error}");
+                            assert_eq!(value_of(&runtime, "one"), stored, "{place}");
+                            assert_eq!(rows_of(&runtime, "one"), Vec::from_iter(stored), "{place}");
+                            assert!(rows_of(&runtime, "m").is_empty(), "{place}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_commit_ignores_other_keys_and_writes_that_were_undone() {
+        for (server, runtime) in servers() {
+            for sql in [
+                "BEGIN",
+                "KV PUT pairs.mine = 1",
+                "INSERT INTO pairs KV (key, value) VALUES ('mine', 2), ('mine2', 2)",
+                "SAVEPOINT s",
+                "KV PUT pairs.shared = 1",
+                "ROLLBACK TO SAVEPOINT s",
+            ] {
+                run_as(1, &runtime, sql).expect(sql);
+            }
+            run_as(2, &runtime, "KV PUT pairs.shared = 5").expect("another writer");
+            run_as(2, &runtime, "BEGIN").expect("begin");
+            run_as(2, &runtime, "KV PUT pairs.mine = 6").expect("another transaction");
+            run_as(2, &runtime, "ROLLBACK").expect("undone");
+            run_as(1, &runtime, "COMMIT").expect("no conflict");
+            for (key, value) in [("mine", 2), ("mine2", 2), ("shared", 5)] {
+                assert_eq!(rows_of(&runtime, key), [Value::Integer(value)], "{server}");
+            }
+        }
+    }
+
+    /// `COMMIT` and `KV PUT` of the same new key at the same moment.
+    #[test]
+    fn commits_and_puts_of_a_new_key_leave_one_row() {
+        for (server, runtime) in servers() {
+            for round in 0..60 {
+                let gate = Arc::new(std::sync::Barrier::new(3));
+                let writers: Vec<_> = (0..3_u64)
+                    .map(|writer| {
+                        let (runtime, gate) = (runtime.clone(), Arc::clone(&gate));
+                        std::thread::spawn(move || {
+                            let put = format!("KV PUT pairs.k{round} = {writer}");
+                            if writer == 0 {
+                                gate.wait();
+                                run_as(10, &runtime, &put).expect(&put);
+                                return;
+                            }
+                            run_as(10 + writer, &runtime, "BEGIN").expect("begin");
+                            run_as(10 + writer, &runtime, &put).expect(&put);
+                            gate.wait();
+                            // Refused or not: both are right.
+                            let _ = run_as(10 + writer, &runtime, "COMMIT");
+                        })
+                    })
+                    .collect();
+                for writer in writers {
+                    writer.join().expect("writer");
+                }
+                let rows = rows_of(&runtime, &format!("k{round}"));
+                assert_eq!(rows.len(), 1, "{server}, round {round}: {rows:?}");
+            }
+        }
     }
 }

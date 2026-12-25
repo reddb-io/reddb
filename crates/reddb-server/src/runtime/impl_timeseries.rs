@@ -176,7 +176,8 @@ impl RedDBRuntime {
                     query.name.clone(),
                     ht.time_column.clone(),
                     ht.chunk_interval_ns,
-                );
+                )
+                .with_complete_chunks();
                 if let Some(ttl) = ht.default_ttl_ns {
                     spec = spec.with_ttl_ns(ttl);
                 }
@@ -187,7 +188,8 @@ impl RedDBRuntime {
                     query.name.clone(),
                     "timestamp",
                     DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS,
-                );
+                )
+                .with_complete_chunks();
                 if let Some(ttl_ms) = query.retention_ms {
                     spec = spec.with_ttl_ns(ttl_ms.saturating_mul(1_000_000));
                 }
@@ -1605,13 +1607,6 @@ fn set_row_field(row: &mut crate::storage::RowData, name: &str, value: Value) {
     if let Some(named) = &mut row.named {
         named.insert(name.to_string(), value);
     }
-}
-
-pub(crate) fn hydrate_timeseries_entity(
-    store: &crate::storage::unified::UnifiedStore,
-    entity: &UnifiedEntity,
-) -> UnifiedEntity {
-    hydrate_timeseries_entity_ref(store, entity).into_owned()
 }
 
 /// Ordinary rows and already hydrated points require no owned entity copy.

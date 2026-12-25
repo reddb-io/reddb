@@ -11,6 +11,7 @@ use crate::replication::cdc::{
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
 use crate::runtime::continuous_materialized_view as materialized_view;
+use crate::storage::timeseries::hypertable::RowTime;
 use crate::storage::unified::store::RangeCursor;
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
@@ -1791,13 +1792,17 @@ impl LogicalChangeApplier {
                         // Target collection existed but no such entity —
                         // the delete found nothing to remove.
                         metrics.record(ApplyErrorKind::Miss);
-                        tracing::warn!(
-                            target: "reddb::replication::apply",
-                            lsn = record.lsn,
-                            collection = %record.collection,
-                            entity_id = record.entity_id,
-                            "replica delete found no matching entity; recorded apply miss (non-fatal divergence signal)"
-                        );
+                        // Normal for a message that was consumed before the
+                        // primary logged its insert.
+                        if record.entity_kind != "queue_message" {
+                            tracing::warn!(
+                                target: "reddb::replication::apply",
+                                lsn = record.lsn,
+                                collection = %record.collection,
+                                entity_id = record.entity_id,
+                                "replica delete found no matching entity; recorded apply miss (non-fatal divergence signal)"
+                            );
+                        }
                     }
                     Err(crate::storage::StoreError::CollectionNotFound(name)) => {
                         // The whole collection is absent on the replica —
@@ -1952,6 +1957,11 @@ impl LogicalChangeApplier {
                     }
                 }
 
+                crate::runtime::chunk_list::list_chunks_of_new_rows(
+                    db,
+                    &record.collection,
+                    [&entity],
+                );
                 let exists = previous.iter().any(|old| old.id == entity.id);
                 if exists {
                     let manager = store
@@ -1989,30 +1999,8 @@ impl LogicalChangeApplier {
                 // and rebalanced nodes so promoted owners retain accurate chunk
                 // pruning and columnar sealing metadata without full scans.
                 if let Some(spec) = db.hypertables().get(&record.collection) {
-                    if let crate::storage::EntityData::Row(ref row) = entity.data {
-                        let ts_val = if let Some(ref named) = row.named {
-                            named.get(&spec.time_column)
-                        } else if let Some(ref schema) = row.schema {
-                            schema
-                                .iter()
-                                .position(|c| c == &spec.time_column)
-                                .and_then(|idx| row.columns.get(idx))
-                        } else {
-                            None
-                        };
-                        match ts_val {
-                            Some(&reddb_types::Value::Integer(n))
-                            | Some(&reddb_types::Value::BigInt(n))
-                            | Some(&reddb_types::Value::Timestamp(n))
-                                if n >= 0 =>
-                            {
-                                let _ = db.hypertables().route(&record.collection, n as u64);
-                            }
-                            Some(&reddb_types::Value::UnsignedInteger(n)) => {
-                                let _ = db.hypertables().route(&record.collection, n);
-                            }
-                            _ => {}
-                        }
+                    if let RowTime::At(time) = spec.time_of(&entity, None) {
+                        let _ = db.hypertables().route(&record.collection, time);
                     }
                 }
                 // Publish the visibility floor only after this record's WAL
@@ -2712,6 +2700,26 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    /// Only the primary can know whether the row is really gone.
+    #[test]
+    fn a_replica_refuses_an_insert_without_its_row() {
+        let (db, path) = open_db();
+        let applier = LogicalChangeApplier::new(0);
+        for operation in [ChangeOperation::Insert, ChangeOperation::Update] {
+            let mut change = delete_record(1, "users", 50);
+            change.operation = operation;
+            applier
+                .apply(&db, &change, ApplyMode::Replica)
+                .expect_err("the replica must stop");
+        }
+        assert_eq!(applier.last_applied_lsn(), 0);
+        applier
+            .apply(&db, &delete_record(1, "users", 50), ApplyMode::Replica)
+            .expect("the repaired record");
+        assert_eq!(applier.last_applied_lsn(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
     }
 
     fn open_db() -> (RedDB, std::path::PathBuf) {

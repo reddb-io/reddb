@@ -141,6 +141,14 @@ pub(crate) fn try_evaluate_scalar_function_with_db(
                 &resolved,
             )
         }
+        _ if args.len() > 1 && matches!(function, "ROUND" | "FLOOR" | "CEIL") => {
+            let resolved: Vec<Value> = (0..args.len())
+                .map(|i| resolve_scalar_arg(args, i, source).unwrap_or(Value::Null))
+                .collect();
+            reddb_types::rounding::evaluate(function, &resolved)
+                .transpose()
+                .map_err(|message| crate::RedDBError::Query(message.into()))
+        }
         _ => Ok(dispatch_scalar_function(db, name, args, source)),
     }
 }
@@ -419,8 +427,12 @@ fn evaluate_native_scalar_function(
         ),
         "PG_ADVISORY_LOCK" => {
             let key = value_as_i64(&resolve_scalar_arg(args, 0, source)?)?;
-            crate::auth::locks::global()
-                .acquire(key, crate::runtime::impl_core::current_connection_id());
+            // Without the lock, the statement fails at its next check.
+            crate::auth::locks::global().acquire(
+                key,
+                crate::runtime::impl_core::current_connection_id(),
+                || crate::runtime::query_budget::charge(0).is_ok(),
+            );
             Some(Value::Null)
         }
         "PG_TRY_ADVISORY_LOCK" => {

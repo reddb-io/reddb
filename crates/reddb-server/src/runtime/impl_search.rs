@@ -421,6 +421,9 @@ impl RedDBRuntime {
         table: &TableQuery,
     ) -> Option<(usize, usize)> {
         let spec = self.inner.db.snapshot().hypertables().get(&table.table)?;
+        if !spec.chunks_complete {
+            return None;
+        }
         let chunks = self
             .inner
             .db
@@ -1194,6 +1197,9 @@ impl RedDBRuntime {
             execution_time_us: 0,
             explanation: format!("Text search for '{query}'"),
         };
+        // The fields that no collection declares and no row has had so far.
+        let mut unknown_fields = fields.clone().unwrap_or_default();
+        let mut saw_a_row = false;
         // One collection at a time: a graph or time-series row does not name
         // its collection, and row policies depend on it.
         for collection in collection_scope.unwrap_or_else(|| store.list_collections()) {
@@ -1207,14 +1213,35 @@ impl RedDBRuntime {
             if let Some(limit) = limit {
                 builder = builder.limit(limit);
             }
+            let mut columns = None;
+            if !unknown_fields.is_empty() && self.search_collection_visible(&collection) {
+                columns = store
+                    .get_collection(&collection)
+                    .and_then(|manager| manager.column_schema());
+                if let Some(contract) = self.inner.db.snapshot().collection_contract(&collection) {
+                    unknown_fields.retain(|field| {
+                        let mut declared = contract.declared_columns.iter();
+                        !declared.any(|column| column.name == *field)
+                    });
+                }
+            }
+            let columns = columns.as_deref().map(Vec::as_slice);
+            let stored = super::StoredRows::of(&self.inner.db.snapshot(), &collection);
             let found = builder
-                .execute_filtered(&store, snapshot.as_ref(), |entity| {
-                    self.search_entity_allowed(
+                .execute_filtered(&store, snapshot.as_ref(), &stored, |entity| {
+                    if !self.search_entity_allowed(
                         &collection,
                         entity,
                         snapshot.as_ref(),
                         &mut rls_cache,
-                    ) && search_result_accepted(entity, &entity_types, &capabilities)
+                    ) {
+                        return false;
+                    }
+                    saw_a_row = true;
+                    unknown_fields.retain(|field| {
+                        super::search_field_value(entity, columns, field).is_none()
+                    });
+                    search_result_accepted(entity, &entity_types, &capabilities)
                 })
                 .map_err(|err| {
                     // Keep the error of an exceeded query limit.
@@ -1228,6 +1255,14 @@ impl RedDBRuntime {
             if let Some(limit) = limit {
                 result.matches.truncate(limit);
             }
+        }
+        // Without this, a typo looks like a search that finds nothing. Only
+        // rows that the caller may read count, so the answer tells nothing else.
+        if saw_a_row && !unknown_fields.is_empty() {
+            return Err(RedDBError::Query(format!(
+                "none of the searched rows has the field `{}`",
+                unknown_fields.join("` or `")
+            )));
         }
         result.execution_time_us = started.elapsed().as_micros() as u64;
         for item in &mut result.matches {
@@ -6638,7 +6673,7 @@ mod render_prompt_tests {
 #[cfg(test)]
 mod h3_cover_agreement_tests {
     use super::explain_h3_cover_is_enumerable;
-    use crate::runtime::query_exec::table::h3_cover_cells_for_geo_predicate;
+    use crate::geo::h3::radius_cover_cells;
 
     /// `EXPLAIN` must announce the H3 index route exactly when the executor
     /// actually takes it. These two decided the cover independently until they
@@ -6651,8 +6686,7 @@ mod h3_cover_agreement_tests {
         for res in [0u8, 5, 7, 9, 12, 15] {
             for radius_km in [0.0, 0.05, 1.0, 25.0, 500.0, 20_000.0, f64::NAN] {
                 let explained = explain_h3_cover_is_enumerable(lat, lon, radius_km, res);
-                let executed =
-                    !h3_cover_cells_for_geo_predicate(lat, lon, radius_km, res).is_empty();
+                let executed = radius_cover_cells(lat, lon, radius_km, res).is_some();
                 assert_eq!(
                     explained, executed,
                     "EXPLAIN/executor disagree at res {res}, radius {radius_km} km"
@@ -7833,8 +7867,7 @@ mod search_scan_tests {
     fn b326_text_search_finds_rows_on_disk() {
         let directory = tempfile::tempdir().expect("temporary database");
         let path = directory.path().join("search.rdb");
-        // Text search does not look into documents.
-        const MODELS: [&str; 4] = ["faces", "links", "people", "settings"];
+        const MODELS: [&str; 5] = ["faces", "links", "notes", "people", "settings"];
         let check = |runtime: &RedDBRuntime, stage: &str| {
             assert_eq!(
                 collections(text(runtime, "needle", None, 25)),
@@ -7882,7 +7915,7 @@ mod search_scan_tests {
             "UPDATE people SET name = 'needle' WHERE name = 'hay'",
         );
         execute(&runtime, "DELETE FROM links WHERE label = 'needle'");
-        let changed = ["faces", "people", "people", "settings"];
+        let changed = ["faces", "notes", "people", "people", "settings"];
         for stage in ["disk and memory", "on disk again"] {
             assert_eq!(
                 collections(text(&runtime, "needle", None, 25)),
@@ -7934,8 +7967,7 @@ mod search_scan_tests {
                 .map(|found| (collection_of(&runtime, found.entity.id), 0));
             collections(found.collect())
         };
-        // Text search does not look into documents.
-        assert_eq!(search(None, None), ["links", "people", "settings"]);
+        assert_eq!(search(None, None), ["links", "notes", "people", "settings"]);
         assert_eq!(search(None, Some(2)).len(), 2);
         assert_eq!(search(Some(&["graph_node"]), Some(1)), ["links"]);
         for query in [
@@ -7944,8 +7976,207 @@ mod search_scan_tests {
         ] {
             execute(&runtime, query);
         }
-        assert_eq!(search(None, None), ["people", "settings"]);
+        assert_eq!(search(None, None), ["notes", "people", "settings"]);
         assert!(search(Some(&["graph_node"]), Some(1)).is_empty());
+    }
+
+    /// B-344: the text of a document was never searched.
+    #[test]
+    fn b344_text_search_looks_inside_documents() {
+        for binary in [true, false] {
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            for query in [
+                &format!("SET CONFIG storage.binary_document_body = {binary}"),
+                "CREATE DOCUMENT papers",
+                "INSERT INTO papers DOCUMENT VALUES ({\"title\":\"Zebra crossing\",\"n\":1})",
+                "INSERT INTO papers DOCUMENT VALUES ({\"n\":2,\"author\":{\"name\":\"Ana\",\"pets\":[\"zebra\",{\"kind\":\"okapi\"}]}})",
+                "INSERT INTO papers DOCUMENT VALUES ({\"n\":3,\"title\":\"horse\"})",
+                "CREATE TABLE cells (details JSON)",
+                "INSERT INTO cells (details) VALUES ({\"deep\":[\"okapi\"]})",
+            ] {
+                execute(&runtime, query);
+            }
+            let count =
+                |word: &str, collection: &str| text(&runtime, word, Some(&[collection]), 25).len();
+            assert_eq!(count("zebra", "papers"), 2, "{binary}");
+            assert_eq!(count("okapi", "papers"), 1, "{binary}");
+            assert_eq!(count("okapi", "cells"), 1, "{binary}");
+            // The name of a field is not text.
+            assert_eq!(count("author", "papers"), 0, "{binary}");
+        }
+    }
+
+    /// The names of the rows that `SEARCH TEXT` finds, the best first.
+    fn found_names(runtime: &RedDBRuntime, search: &str) -> Vec<String> {
+        let found = runtime.execute_query(search).expect(search);
+        let rows = found.result.records.iter();
+        rows.map(|row| {
+            let Some(Value::UnsignedInteger(rid)) = row.get("entity_id") else {
+                panic!("{search}: {row:?}");
+            };
+            let entity = runtime.db().store().get("words", EntityId::new(*rid));
+            let entity = entity.expect("found row");
+            let name = entity.data.as_row().and_then(|row| row.get_field("name"));
+            name.and_then(Value::as_text).expect("name").to_string()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn b833_fuzzy_text_search_finds_words_with_wrong_letters() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for query in [
+            "CREATE TABLE words (name TEXT)",
+            "INSERT INTO words (name) VALUES ('Machine-Learning, part 1'), ('machine tools'), ('hay')",
+            "INSERT INTO words (name) VALUES ('machne lerning'), ('cat'), ('Straße'), ('replication')",
+        ] {
+            execute(&runtime, query);
+        }
+        let fuzzy = |words: &str| {
+            let search = format!("SEARCH TEXT '{words}' IN words LIMIT 10 FUZZY");
+            found_names(&runtime, &search)
+        };
+        // The words as they are written come first, although they are stored later.
+        assert_eq!(
+            fuzzy("machne lerning"),
+            [
+                "machne lerning",
+                "Machine-Learning, part 1",
+                "machine tools"
+            ]
+        );
+        assert_eq!(
+            found_names(&runtime, "SEARCH TEXT 'machne lerning' IN words LIMIT 10"),
+            ["machne lerning"]
+        );
+        // The limit doesn't push an exact hit out.
+        assert_eq!(
+            found_names(&runtime, "SEARCH TEXT 'machne' IN words LIMIT 1 FUZZY"),
+            ["machne lerning"]
+        );
+        // One wrong letter from 4 letters on, two from 8 on.
+        assert_eq!(fuzzy("tolls"), ["machine tools"]);
+        assert!(fuzzy("tollz").is_empty());
+        assert_eq!(fuzzy("strase"), ["Straße"]);
+        assert_eq!(fuzzy("replikazion"), ["replication"]);
+        assert!(fuzzy("replikazjon").is_empty());
+        assert!(fuzzy("cut").is_empty());
+        assert_eq!(fuzzy("cat"), ["cat", "replication"], "part of a word");
+        assert!(fuzzy("?!").is_empty());
+    }
+
+    fn text_in_fields(
+        runtime: &RedDBRuntime,
+        query: &str,
+        collections: Option<&[&str]>,
+        fields: &[&str],
+    ) -> Result<usize, String> {
+        runtime
+            .search_text(
+                query.into(),
+                owned(collections),
+                None,
+                None,
+                owned(Some(fields)),
+                Some(25),
+                false,
+            )
+            .map(|found| found.matches.len())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn b834_text_search_looks_only_in_the_named_fields() {
+        for binary in [true, false] {
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            for query in [
+                &format!("SET CONFIG storage.binary_document_body = {binary}"),
+                "CREATE TABLE books (title TEXT, notes TEXT, isbn TEXT)",
+                "INSERT INTO books (title, notes) VALUES ('red fox', 'hay')",
+                "INSERT INTO books (title, notes) VALUES ('hay', 'red fox'), ('red', 'fox')",
+                "INSERT INTO papers DOCUMENT VALUES ({\"title\":\"red fox\",\"author\":{\"name\":\"Ana\"}})",
+                "INSERT INTO papers DOCUMENT VALUES ({\"title\":\"Ana\",\"author\":{\"name\":\"Bia\"}})",
+                "INSERT INTO net NODE (label, node_type, title) VALUES ('fox', 'n', 'hay')",
+                "INSERT INTO net NODE (label, node_type, title) VALUES ('hay', 'n', 'fox')",
+            ] {
+                execute(&runtime, query);
+            }
+            let count = |query: &str, collection: &str, fields: &[&str]| {
+                text_in_fields(&runtime, query, Some(&[collection]), fields)
+            };
+            assert_eq!(count("fox", "books", &[]), Ok(3), "{binary}");
+            assert_eq!(count("fox", "books", &["title"]), Ok(1), "{binary}");
+            assert_eq!(count("fox", "books", &["notes"]), Ok(2), "{binary}");
+            assert_eq!(count("fox", "books", &["title", "notes"]), Ok(3));
+            // The name of the collection isn't the text of a field.
+            assert_eq!(count("books", "books", &["title"]), Ok(0));
+            assert_eq!(count("ana", "papers", &["title"]), Ok(1), "{binary}");
+            assert_eq!(count("ana", "papers", &["author"]), Ok(1), "{binary}");
+            assert_eq!(count("ana", "papers", &["author.name"]), Ok(1), "{binary}");
+            assert_eq!(count("fox", "net", &["label"]), Ok(1), "{binary}");
+            assert_eq!(count("fox", "net", &["title"]), Ok(1), "{binary}");
+        }
+    }
+
+    #[test]
+    fn b834_a_field_that_no_row_has_is_an_error() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for query in [
+            "CREATE TABLE books (title TEXT, isbn TEXT)",
+            "INSERT INTO books (title) VALUES ('red fox')",
+            "CREATE TABLE empty (title TEXT)",
+            "CREATE DOCUMENT papers",
+        ] {
+            execute(&runtime, query);
+        }
+        let count = |collections: &[&str], fields: &[&str]| {
+            text_in_fields(&runtime, "fox", Some(collections), fields)
+        };
+        let error = count(&["books"], &["title", "titel"]).expect_err("a typo");
+        assert!(error.contains("has the field `titel`"), "{error}");
+        // A declared column without values, and a collection without rows.
+        assert_eq!(count(&["books"], &["isbn"]), Ok(0));
+        assert_eq!(count(&["empty"], &["titel"]), Ok(0));
+        assert_eq!(count(&["papers"], &["name"]), Ok(0));
+
+        // One collection that has the field is enough.
+        execute(
+            &runtime,
+            "INSERT INTO papers DOCUMENT VALUES ({\"name\":\"fox\",\"secret\":\"x\",\"n\":2})",
+        );
+        execute(
+            &runtime,
+            "INSERT INTO papers DOCUMENT VALUES ({\"name\":\"fox\",\"n\":1})",
+        );
+        assert_eq!(count(&["books", "papers"], &["name"]), Ok(2));
+
+        // A field of a hidden row reads like one that doesn't exist.
+        assert_eq!(count(&["papers"], &["secret"]), Ok(0));
+        execute(&runtime, "CREATE POLICY own ON papers USING (n = 1)");
+        execute(&runtime, "ALTER TABLE papers ENABLE ROW LEVEL SECURITY");
+        let hidden = count(&["papers"], &["secret"]).expect_err("hidden");
+        assert_eq!(
+            hidden,
+            count(&["papers"], &["nothing"])
+                .expect_err("unknown")
+                .replace("nothing", "secret")
+        );
+    }
+
+    /// A search would tell what a masked field contains.
+    #[test]
+    fn b344_masked_documents_stay_out_of_a_clients_search() {
+        use crate::runtime::masking::tests::{as_user, setup_auth_runtime, setup_documents};
+        for binary in [true, false] {
+            let (runtime, _auth) = setup_auth_runtime();
+            setup_documents(&runtime, binary);
+            as_user("analyst", crate::auth::Role::Read, || {
+                for word in ["alice", "4111", "Rio"] {
+                    let found = text(&runtime, word, None, 25);
+                    assert!(found.is_empty(), "{binary} {word}: {found:?}");
+                }
+            });
+        }
     }
 
     #[test]

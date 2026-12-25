@@ -206,8 +206,8 @@ pub fn all_commands() -> Vec<CommandDef> {
     },
     CommandDef {
       name: "status",
-      summary: "Show replication status",
-      usage: "red status [--bind 0.0.0.0:6380]",
+      summary: "Show the uptime and size of a server or of a local file",
+      usage: "red status [--bind 127.0.0.1:5000 | --path ./data.rdb]",
       flags: status_flags(),
     },
     CommandDef {
@@ -230,8 +230,8 @@ pub fn all_commands() -> Vec<CommandDef> {
     },
     CommandDef {
       name: "auth",
-      summary: "Manage authentication (users, tokens, roles)",
-      usage: "red auth <subcommand>",
+      summary: "Manage the users and logins of a running server",
+      usage: "red auth <bootstrap|create-user|list-users|login> [--bind 127.0.0.1:5000]",
       flags: auth_flags(),
     },
     CommandDef {
@@ -261,7 +261,7 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "pitr-restore",
       summary: "Restore a database to a specific point in time from snapshots + WAL archive",
-      usage: "red pitr-restore --target-time UNIX_MS --dest PATH --snapshot-prefix DIR --wal-prefix DIR",
+      usage: "red pitr-restore --target-time UNIX_MS --dest PATH --snapshot-prefix DIR --wal-prefix DIR [--allow-incomplete]",
       flags: pitr_restore_flags(),
     },
     CommandDef {
@@ -571,18 +571,18 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("log-dir").with_description(
             "Directory for rotating log files (defaults to the parent of --path / ./logs)",
         ),
-        FlagSchema::new("log-level")
-            .with_description(
-                "Log level filter — trace / debug / info / warn / error, or a RUST_LOG expression",
-            )
-            .with_default("info"),
+        FlagSchema::new("log-level").with_description(
+            "Log level filter — trace / debug / info / warn / error, or a RUST_LOG expression \
+             (red.config: logging.level; default: info)",
+        ),
         FlagSchema::new("log-format")
-            .with_description("Log output format")
-            .with_choices(&["pretty", "json"])
-            .with_default("pretty"),
-        FlagSchema::new("log-keep-days")
-            .with_description("Number of rotated log files to keep")
-            .with_default("14"),
+            .with_description(
+                "Log output format (red.config: logging.format; default: pretty)",
+            )
+            .with_choices(&["pretty", "json"]),
+        FlagSchema::new("log-keep-days").with_description(
+            "Number of rotated log files to keep (red.config: logging.keep_days; default: 14)",
+        ),
         FlagSchema::boolean("no-log-file")
             .with_description("Disable rotating file logs (stderr only)"),
         FlagSchema::new("http-max-handlers").with_description(
@@ -595,18 +595,14 @@ fn server_flags() -> Vec<FlagSchema> {
              requests wait FIFO (env: REDDB_HTTP_EXECUTION_WORKERS; \
              red.config: http.execution_workers; default: num_cpus)",
         ),
-        FlagSchema::new("http-handler-timeout-ms")
-            .with_description(
-                "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
-             red.config: http.handler_timeout_ms)",
-            )
-            .with_default("30000"),
-        FlagSchema::new("http-retry-after-secs")
-            .with_description(
-                "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
-             red.config: http.retry_after_secs; clamped to [1, 30])",
-            )
-            .with_default("5"),
+        FlagSchema::new("http-handler-timeout-ms").with_description(
+            "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
+             red.config: http.handler_timeout_ms; default: 30000)",
+        ),
+        FlagSchema::new("http-retry-after-secs").with_description(
+            "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
+             red.config: http.retry_after_secs; clamped to [1, 30]; default: 5)",
+        ),
         FlagSchema::new("http-max-inflight-per-principal").with_description(
             "Max concurrent in-flight HTTP requests per principal; over-cap requests \
              get a structured 429 (env: REDDB_HTTP_MAX_INFLIGHT_PER_PRINCIPAL; \
@@ -663,18 +659,14 @@ fn replica_flags() -> Vec<FlagSchema> {
              requests wait FIFO (env: REDDB_HTTP_EXECUTION_WORKERS; \
              red.config: http.execution_workers; default: num_cpus)",
         ),
-        FlagSchema::new("http-handler-timeout-ms")
-            .with_description(
-                "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
-                 red.config: http.handler_timeout_ms)",
-            )
-            .with_default("30000"),
-        FlagSchema::new("http-retry-after-secs")
-            .with_description(
-                "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
-                 red.config: http.retry_after_secs; clamped to [1, 30])",
-            )
-            .with_default("5"),
+        FlagSchema::new("http-handler-timeout-ms").with_description(
+            "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
+             red.config: http.handler_timeout_ms; default: 30000)",
+        ),
+        FlagSchema::new("http-retry-after-secs").with_description(
+            "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
+             red.config: http.retry_after_secs; clamped to [1, 30]; default: 5)",
+        ),
         FlagSchema::new("http-max-inflight-per-principal").with_description(
             "Max concurrent in-flight HTTP requests per principal; over-cap requests \
              get a structured 429 (env: REDDB_HTTP_MAX_INFLIGHT_PER_PRINCIPAL; \
@@ -780,8 +772,7 @@ fn query_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of a running server"),
         FlagSchema::new("path").with_description("Open a local .rdb file in embedded mode"),
         FlagSchema::new("param")
             .with_short('p')
@@ -914,6 +905,8 @@ fn pitr_restore_flags() -> Vec<FlagSchema> {
             .with_description("Recovery target — UNIX ms (0 = latest available)"),
         FlagSchema::new("dest")
             .with_description("Destination database file path for the restored DB"),
+        FlagSchema::boolean("allow-incomplete")
+            .with_description("Restore what is there, even if a part of the backup is missing"),
         FlagSchema::new("snapshot-prefix")
             .with_description("Directory (or remote prefix) holding .snapshot files"),
         FlagSchema::new("wal-prefix")
@@ -966,7 +959,13 @@ fn salvage_flags() -> Vec<FlagSchema> {
 }
 
 fn status_flags() -> Vec<FlagSchema> {
-    data_target_flags(Some('p'))
+    let mut flags = data_target_flags(Some('p'));
+    flags.push(
+        FlagSchema::new("token")
+            .with_short('t')
+            .with_description("Login token (env: RED_ADMIN_TOKEN)"),
+    );
+    flags
 }
 
 fn inspect_flags() -> Vec<FlagSchema> {
@@ -1053,8 +1052,11 @@ fn auth_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of the server")
+            .with_default("127.0.0.1:5000"),
+        FlagSchema::new("token")
+            .with_short('t')
+            .with_description("Login token of an administrator (env: RED_ADMIN_TOKEN)"),
         FlagSchema::new("password")
             .with_short('p')
             .with_description("User password"),
@@ -1062,12 +1064,9 @@ fn auth_flags() -> Vec<FlagSchema> {
             .with_short('r')
             .with_description("User role")
             .with_choices(&["read", "write", "admin"]),
-        FlagSchema::new("name")
-            .with_short('n')
-            .with_description("API key name"),
         FlagSchema::new("user")
             .with_short('u')
-            .with_description("Target username"),
+            .with_description("Username"),
     ]
 }
 
@@ -1090,6 +1089,14 @@ fn admin_flags() -> Vec<FlagSchema> {
             .with_description("Skip destructive-command confirmation"),
         FlagSchema::boolean("if-exists")
             .with_description("Suppress errors for a missing collection"),
+        FlagSchema::new("limit-entries").with_description("Most entries of one cache sweep"),
+        FlagSchema::new("limit-millis").with_description("Most milliseconds of one cache sweep"),
+        FlagSchema::new("namespace").with_description("Cache namespace of compare-and-set"),
+        FlagSchema::new("key").with_description("Cache key of compare-and-set"),
+        FlagSchema::new("value").with_description("File with the new value of compare-and-set"),
+        FlagSchema::new("new-version").with_description("New version of compare-and-set"),
+        FlagSchema::new("expected-version")
+            .with_description("Write only if the cache has this version (compare-and-set)"),
     ]
 }
 
@@ -1120,8 +1127,7 @@ fn data_target_flags(path_short: Option<char>) -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of a running server"),
         path,
     ]
 }

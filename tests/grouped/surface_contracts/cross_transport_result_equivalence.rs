@@ -32,7 +32,7 @@ use reddb::auth::AuthConfig;
 use reddb::grpc::proto::red_db_client::RedDbClient;
 use reddb::grpc::proto::QueryRequest;
 use reddb::server::RedDBServer;
-use reddb::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+use reddb::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb::wire::redwire::start_redwire_listener_on;
 use reddb::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
 use reddb_types::Value as StorageValue;
@@ -56,13 +56,6 @@ const SELECT_SQL_REDWIRE: &str = "SELECT id, label FROM xport_equiv_1354 WHERE i
 /// Transport-independent normalized result: (column names, rows-as-strings).
 type NormResult = (Vec<String>, Vec<Vec<String>>);
 type DocumentCrudTrace = Vec<(&'static str, NormResult)>;
-
-fn pick_free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("port pick bind");
-    let port = l.local_addr().expect("port pick addr").port();
-    drop(l);
-    port
-}
 
 /// POST a JSON body to an HTTP/1.1 server and return the parsed response body.
 fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> serde_json::Value {
@@ -583,7 +576,8 @@ async fn cross_transport_select_results_are_equivalent() {
     let http = drive_http(http_addr);
 
     // --- gRPC
-    let grpc_port = pick_free_port();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
         bind_addr: format!("127.0.0.1:{grpc_port}"),
         tls: None,
@@ -591,7 +585,10 @@ async fn cross_transport_select_results_are_equivalent() {
     let grpc_auth = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(runtime.as_ref().clone(), grpc_opts, grpc_auth);
     tokio::spawn(async move {
-        let _ = grpc_server.serve().await;
+        grpc_server
+            .serve_on(grpc_listener)
+            .await
+            .expect("gRPC server");
     });
     let grpc = drive_grpc(grpc_port).await;
 
@@ -609,21 +606,22 @@ async fn cross_transport_select_results_are_equivalent() {
     let redwire = drive_redwire(wire_addr).await;
 
     // --- PG-wire
-    let pg_port = pick_free_port();
+    let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind PG wire");
+    let pg_addr = pg_listener.local_addr().expect("PG wire address");
     let pg_cfg = PgWireConfig {
-        bind_addr: format!("127.0.0.1:{pg_port}"),
+        bind_addr: pg_addr.to_string(),
         ..PgWireConfig::default()
     };
     tokio::spawn({
         let rt = Arc::clone(&runtime);
         async move {
-            let _ = start_pg_wire_listener(pg_cfg, rt).await;
+            start_pg_wire_listener_on(pg_listener, pg_cfg, rt)
+                .await
+                .expect("PG wire server");
         }
     });
-    await_tcp(pg_port).await;
-    let pg_addr: SocketAddr = format!("127.0.0.1:{pg_port}")
-        .parse()
-        .expect("pg addr parse");
     let pgwire = drive_pgwire(pg_addr).await;
 
     // --- Assert equivalence across all five transports
@@ -687,7 +685,8 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
 
     // --- gRPC
-    let grpc_port = pick_free_port();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
         bind_addr: format!("127.0.0.1:{grpc_port}"),
         tls: None,
@@ -695,7 +694,10 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     let grpc_auth = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(runtime.as_ref().clone(), grpc_opts, grpc_auth);
     tokio::spawn(async move {
-        let _ = grpc_server.serve().await;
+        grpc_server
+            .serve_on(grpc_listener)
+            .await
+            .expect("gRPC server");
     });
     await_tcp(grpc_port).await;
 
@@ -713,21 +715,22 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     await_tcp(wire_addr.port()).await;
 
     // --- PG-wire
-    let pg_port = pick_free_port();
+    let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind PG wire");
+    let pg_addr = pg_listener.local_addr().expect("PG wire address");
     let pg_cfg = PgWireConfig {
-        bind_addr: format!("127.0.0.1:{pg_port}"),
+        bind_addr: pg_addr.to_string(),
         ..PgWireConfig::default()
     };
     tokio::spawn({
         let rt = Arc::clone(&runtime);
         async move {
-            let _ = start_pg_wire_listener(pg_cfg, rt).await;
+            start_pg_wire_listener_on(pg_listener, pg_cfg, rt)
+                .await
+                .expect("PG wire server");
         }
     });
-    await_tcp(pg_port).await;
-    let pg_addr: SocketAddr = format!("127.0.0.1:{pg_port}")
-        .parse()
-        .expect("pg addr parse");
 
     let embedded = run_embedded_document_crud(&runtime, "doc_crud_embedded");
     let http = run_http_document_crud(http_addr, "doc_crud_http");
@@ -778,7 +781,8 @@ async fn cross_transport_bigint_results_are_equivalent() {
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
 
     // gRPC
-    let grpc_port = pick_free_port();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
         bind_addr: format!("127.0.0.1:{grpc_port}"),
         tls: None,
@@ -786,7 +790,10 @@ async fn cross_transport_bigint_results_are_equivalent() {
     let grpc_auth = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(runtime.as_ref().clone(), grpc_opts, grpc_auth);
     tokio::spawn(async move {
-        let _ = grpc_server.serve().await;
+        grpc_server
+            .serve_on(grpc_listener)
+            .await
+            .expect("gRPC server");
     });
     await_tcp(grpc_port).await;
 
@@ -804,21 +811,22 @@ async fn cross_transport_bigint_results_are_equivalent() {
     await_tcp(wire_addr.port()).await;
 
     // PG-wire
-    let pg_port = pick_free_port();
+    let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind PG wire");
+    let pg_addr = pg_listener.local_addr().expect("PG wire address");
     let pg_cfg = PgWireConfig {
-        bind_addr: format!("127.0.0.1:{pg_port}"),
+        bind_addr: pg_addr.to_string(),
         ..PgWireConfig::default()
     };
     tokio::spawn({
         let rt = Arc::clone(&runtime);
         async move {
-            let _ = start_pg_wire_listener(pg_cfg, rt).await;
+            start_pg_wire_listener_on(pg_listener, pg_cfg, rt)
+                .await
+                .expect("PG wire server");
         }
     });
-    await_tcp(pg_port).await;
-    let pg_addr: SocketAddr = format!("127.0.0.1:{pg_port}")
-        .parse()
-        .expect("pg addr parse");
 
     let embedded = drive_embedded_sql(&runtime, sql);
     let http = drive_http_sql(http_addr, sql);

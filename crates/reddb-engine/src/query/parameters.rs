@@ -7,8 +7,12 @@
 //! type checker, which runs on the substituted literals downstream.
 
 use crate::query::planning::shape::bind_user_param_query;
-use reddb_rql::ast::{Expr, QueryExpr, SearchCommand, Span};
+use reddb_rql::ast::{
+    Expr, HybridQuery, JoinQuery, QueryExpr, SearchCommand, Span, VectorQuery, VectorSource,
+};
+use reddb_rql::parser::{VectorBindings, VectorParameters};
 use reddb_rql::sql_lowering::{expr_to_filter, fold_expr_to_value};
+use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
 use reddb_types::Value;
 
 /// One parameter placeholder found in the parsed query AST.
@@ -358,13 +362,28 @@ fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
                 out.push(idx);
             }
         }
-        QueryExpr::Join(q) => out.extend([q.limit_param, q.offset_param].into_iter().flatten()),
+        QueryExpr::Join(q) => {
+            out.extend([q.limit_param, q.offset_param].into_iter().flatten());
+            collect_non_expr_indices(&q.left, out);
+            collect_non_expr_indices(&q.right, out);
+        }
+        QueryExpr::Vector(q) => collect_vector_indices(q, out),
+        QueryExpr::Hybrid(q) => {
+            collect_non_expr_indices(&q.structured, out);
+            collect_vector_indices(&q.vector, out);
+        }
         QueryExpr::Ask(q) => {
             if let Some(idx) = q.question_param {
                 out.push(idx);
             }
         }
         _ => {}
+    }
+}
+
+fn collect_vector_indices(query: &VectorQuery, out: &mut Vec<usize>) {
+    if let VectorSource::Subquery(inner) = &query.query_vector {
+        out.extend(collect_indices(inner));
     }
 }
 
@@ -408,6 +427,54 @@ pub fn bind(expr: &QueryExpr, params: &[Value]) -> Result<QueryExpr, UserParamEr
     let indices = collect_indices(expr);
     validate(&indices, params.len())?;
     bind_validated_parameters(expr, params, !indices.is_empty())
+}
+
+/// Bind a parsed template before it can be planned or executed. The AST and
+/// its vector operands share one positional namespace, including in joins.
+pub fn bind_with_vectors(
+    expr: &QueryExpr,
+    vectors: &VectorBindings,
+    params: &[Value],
+) -> Result<QueryExpr, UserParamError> {
+    if vectors.searches().is_empty() {
+        return bind(expr, params);
+    }
+    let mut indices = collect_indices(expr);
+    let ordinary = !indices.is_empty();
+    indices.extend(vectors.indices());
+    validate(&indices, params.len())?;
+    let mut bound = bind_validated_parameters(expr, params, ordinary)?;
+    let mut searches = vectors.searches().iter();
+    fill_searches(&mut bound, &mut searches, params)?;
+    if searches.next().is_some() {
+        return Err(UserParamError::UnsupportedShape);
+    }
+    Ok(bound)
+}
+
+/// Visit in parser order, finishing a source before the enclosing search.
+fn fill_searches(
+    expr: &mut QueryExpr,
+    searches: &mut std::slice::Iter<'_, VectorParameters>,
+    params: &[Value],
+) -> Result<(), UserParamError> {
+    let vector = match expr {
+        QueryExpr::Vector(vector) => vector,
+        QueryExpr::Hybrid(hybrid) => {
+            fill_searches(&mut hybrid.structured, searches, params)?;
+            &mut hybrid.vector
+        }
+        QueryExpr::Join(join) => {
+            fill_searches(&mut join.left, searches, params)?;
+            return fill_searches(&mut join.right, searches, params);
+        }
+        _ => return Ok(()),
+    };
+    if let VectorSource::Subquery(inner) = &mut vector.query_vector {
+        fill_searches(inner, searches, params)?;
+    }
+    let slots = searches.next().ok_or(UserParamError::UnsupportedShape)?;
+    fill_vector_parameters(vector, slots, params)
 }
 
 /// The local executor owns the parsed AST. Validate even with no supplied
@@ -475,6 +542,18 @@ fn bind_validated_parameters(
         }
     }
 
+    if let QueryExpr::Vector(vector) = expr {
+        return Ok(QueryExpr::Vector(bind_vector_subquery(vector, params)?));
+    }
+
+    if let QueryExpr::Hybrid(hybrid) = expr {
+        return Ok(QueryExpr::Hybrid(HybridQuery {
+            structured: Box::new(bind_available_parameters(&hybrid.structured, params)?),
+            vector: bind_vector_subquery(&hybrid.vector, params)?,
+            ..hybrid.clone()
+        }));
+    }
+
     // SEARCH SIMILAR $N has its parameter slot outside the `Expr`
     // tree — handle it here rather than threading the binds through
     // the planner's shape binder, which only knows about `Expr` slots.
@@ -512,7 +591,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -596,7 +675,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -639,7 +718,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -684,7 +763,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -731,7 +810,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -776,7 +855,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -820,7 +899,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -861,7 +940,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -903,7 +982,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -947,7 +1026,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -1118,34 +1197,33 @@ fn bind_validated_parameters(
     // SELECT LIMIT / OFFSET $N — the planner's Expr-tree binder doesn't
     // see these slots (they live on TableQuery, not inside any Expr).
     if let QueryExpr::Join(join) = expr {
-        if join.limit_param.is_some() || join.offset_param.is_some() {
-            let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(expr, params) else {
-                return Err(UserParamError::UnsupportedShape);
-            };
-            for (index, slot, name) in [
-                (bound.limit_param.take(), &mut bound.limit, "JOIN LIMIT"),
-                (bound.offset_param.take(), &mut bound.offset, "JOIN OFFSET"),
-            ] {
-                if let Some(index) = index {
-                    let value = params.get(index).ok_or(UserParamError::Arity {
-                        expected: index + 1,
-                        got: params.len(),
-                    })?;
-                    *slot = match value {
-                        Value::Null => None,
-                        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                        Value::UnsignedInteger(n) => Some(*n),
-                        _ => {
-                            return Err(UserParamError::TypeMismatch {
-                                slot: name,
-                                got: value_variant_name(value),
-                            })
-                        }
-                    };
-                }
+        let expr = QueryExpr::Join(bind_joined_vector_searches(join, params)?);
+        let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(&expr, params) else {
+            return Err(UserParamError::UnsupportedShape);
+        };
+        for (index, slot, name) in [
+            (bound.limit_param.take(), &mut bound.limit, "JOIN LIMIT"),
+            (bound.offset_param.take(), &mut bound.offset, "JOIN OFFSET"),
+        ] {
+            if let Some(index) = index {
+                let value = params.get(index).ok_or(UserParamError::Arity {
+                    expected: index + 1,
+                    got: params.len(),
+                })?;
+                *slot = match &whole_number(value) {
+                    Value::Null => None,
+                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                    Value::UnsignedInteger(n) => Some(*n),
+                    _ => {
+                        return Err(UserParamError::TypeMismatch {
+                            slot: name,
+                            got: value_variant_name(value),
+                        })
+                    }
+                };
             }
-            return Ok(QueryExpr::Join(bound));
         }
+        return Ok(QueryExpr::Join(bound));
     }
     // Run the Expr-tree bind first, then substitute the non-Expr slots
     // post-hoc. Mirrors the SearchCommand::Similar pattern above.
@@ -1162,7 +1240,7 @@ fn bind_validated_parameters(
                     expected: idx + 1,
                     got: params.len(),
                 })?;
-                let n = match value {
+                let n = match &whole_number(value) {
                     Value::Null => None,
                     Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
                     Value::UnsignedInteger(n) => Some(*n),
@@ -1187,7 +1265,7 @@ fn bind_validated_parameters(
                     expected: idx + 1,
                     got: params.len(),
                 })?;
-                let n = match value {
+                let n = match &whole_number(value) {
                     Value::Null => None,
                     Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
                     Value::UnsignedInteger(n) => Some(*n),
@@ -1214,9 +1292,194 @@ fn bind_validated_parameters(
     bind_user_param_query(expr, params).ok_or(UserParamError::UnsupportedShape)
 }
 
+/// The binder of joins only knows the parameters inside expressions, so the
+/// vector searches of a join get their values first.
+fn bind_joined_vector_searches(
+    join: &JoinQuery,
+    params: &[Value],
+) -> Result<JoinQuery, UserParamError> {
+    let mut bound = join.clone();
+    for side in [&mut bound.left, &mut bound.right] {
+        match side.as_mut() {
+            QueryExpr::Vector(vector) => *vector = bind_vector_subquery(vector, params)?,
+            QueryExpr::Join(inner) => *inner = bind_joined_vector_searches(inner, params)?,
+            _ => {}
+        }
+    }
+    Ok(bound)
+}
+
+/// Put the given values in the places of a vector search that parameters fill.
+fn bind_vector_subquery(
+    query: &VectorQuery,
+    params: &[Value],
+) -> Result<VectorQuery, UserParamError> {
+    let mut bound = query.clone();
+    if let VectorSource::Subquery(inner) = &mut bound.query_vector {
+        **inner = bind_available_parameters(inner, params)?;
+    }
+    Ok(bound)
+}
+
+fn fill_vector_parameters(
+    bound: &mut VectorQuery,
+    slots: &VectorParameters,
+    params: &[Value],
+) -> Result<(), UserParamError> {
+    let value = |index: usize| {
+        params.get(index).ok_or(UserParamError::Arity {
+            expected: index + 1,
+            got: params.len(),
+        })
+    };
+    let mismatch = |slot, value: &Value| {
+        Err(UserParamError::TypeMismatch {
+            slot,
+            got: value_variant_name(value),
+        })
+    };
+    if let Some(index) = slots.vector {
+        bound.query_vector = match value(index)? {
+            Value::Vector(vector) => VectorSource::Literal(vector.clone()),
+            other => return mismatch("VECTOR SEARCH SIMILAR TO parameter must be a vector", other),
+        };
+    }
+    if let Some(index) = slots.limit {
+        bound.k = match &whole_number(value(index)?) {
+            Value::Integer(n) | Value::BigInt(n) if *n > 0 => *n as usize,
+            Value::UnsignedInteger(n) if *n > 0 => *n as usize,
+            other => {
+                return mismatch(
+                    "VECTOR SEARCH LIMIT parameter must be a whole number above 0",
+                    other,
+                )
+            }
+        };
+    }
+    if let Some(index) = slots.threshold {
+        bound.threshold = Some(match filter_parameter_value(value(index)?) {
+            Ok(MetadataValue::Float(n)) => n as f32,
+            Ok(MetadataValue::Integer(n)) => n as f32,
+            _ => {
+                return mismatch(
+                    "VECTOR SEARCH THRESHOLD parameter must be a number",
+                    value(index)?,
+                )
+            }
+        });
+    }
+    let mut remaining = slots.filter.as_slice();
+    if let Some(filter) = &mut bound.filter {
+        bind_filter_parameters(filter, &mut 0, &mut remaining, params)?;
+    }
+    if !remaining.is_empty() {
+        return Err(UserParamError::UnsupportedShape);
+    }
+    Ok(())
+}
+
+/// `next` counts the values from the left, as the parser did. `slots` are the
+/// ones that are still to be filled.
+fn bind_filter_parameters(
+    filter: &mut MetadataFilter,
+    next: &mut usize,
+    slots: &mut &[(usize, usize)],
+    params: &[Value],
+) -> Result<(), UserParamError> {
+    let mut parameter = || {
+        let position = *next;
+        *next += 1;
+        let (slot, index) = *slots.first()?;
+        if slot != position {
+            return None;
+        }
+        *slots = &slots[1..];
+        Some(params.get(index).ok_or(UserParamError::Arity {
+            expected: index + 1,
+            got: params.len(),
+        }))
+    };
+    match filter {
+        MetadataFilter::Eq(_, value)
+        | MetadataFilter::Ne(_, value)
+        | MetadataFilter::Gt(_, value)
+        | MetadataFilter::Gte(_, value)
+        | MetadataFilter::Lt(_, value)
+        | MetadataFilter::Lte(_, value) => {
+            if let Some(given) = parameter() {
+                *value = filter_parameter_value(given?)?;
+            }
+        }
+        MetadataFilter::In(_, values) | MetadataFilter::NotIn(_, values) => {
+            for value in values {
+                if let Some(given) = parameter() {
+                    *value = filter_parameter_value(given?)?;
+                }
+            }
+        }
+        MetadataFilter::Contains(_, text) => {
+            if let Some(given) = parameter() {
+                *text = match given? {
+                    Value::Text(given) => given.to_string(),
+                    other => {
+                        return Err(UserParamError::TypeMismatch {
+                            slot: "VECTOR SEARCH CONTAINS parameter must be a text",
+                            got: value_variant_name(other),
+                        })
+                    }
+                };
+            }
+        }
+        MetadataFilter::And(filters) | MetadataFilter::Or(filters) => {
+            for filter in filters {
+                bind_filter_parameters(filter, next, slots, params)?;
+            }
+        }
+        MetadataFilter::Not(filter) => bind_filter_parameters(filter, next, slots, params)?,
+        MetadataFilter::StartsWith(..)
+        | MetadataFilter::EndsWith(..)
+        | MetadataFilter::GeoRadius { .. }
+        | MetadataFilter::Exists(_)
+        | MetadataFilter::NotExists(_) => {}
+    }
+    Ok(())
+}
+
+/// The same kinds of values that can be written in the text. `NULL` is not one
+/// of them: `<> NULL` would find every vector.
+fn filter_parameter_value(value: &Value) -> Result<MetadataValue, UserParamError> {
+    Ok(match value {
+        Value::Text(text) => MetadataValue::String(text.to_string()),
+        Value::Integer(n) | Value::BigInt(n) => MetadataValue::Integer(*n),
+        Value::UnsignedInteger(n) if i64::try_from(*n).is_ok() => MetadataValue::Integer(*n as i64),
+        Value::Float(n) => MetadataValue::Float(*n),
+        // JSON sends a number with many digits so. In the text it is a float.
+        Value::DecimalText(n) if n.parse::<f64>().is_ok() => {
+            MetadataValue::Float(n.parse().unwrap_or_default())
+        }
+        Value::Boolean(value) => MetadataValue::Bool(*value),
+        other => {
+            return Err(UserParamError::TypeMismatch {
+                slot: "VECTOR SEARCH WHERE parameter must be a text, a number or a boolean",
+                got: value_variant_name(other),
+            })
+        }
+    })
+}
+
 /// One-shot helper matching the parameter-contract ADR wording.
 pub fn bind_parameters(expr: &QueryExpr, params: &[Value]) -> Result<QueryExpr, BindError> {
     bind(expr, params)
+}
+
+/// JSON clients can write a count as `10.0`, which arrives as a float.
+fn whole_number(value: &Value) -> Value {
+    match value {
+        Value::Float(n) if n.fract() == 0.0 && n.abs() <= (1u64 << f64::MANTISSA_DIGITS) as f64 => {
+            Value::Integer(*n as i64)
+        }
+        other => other.clone(),
+    }
 }
 
 fn value_variant_name(value: &Value) -> &'static str {
@@ -1664,6 +1927,162 @@ mod tests {
         assert_eq!(limit, 5);
     }
 
+    fn bind_search(sql: &str, params: &[Value]) -> Result<QueryExpr, UserParamError> {
+        let (parsed, vectors) = reddb_rql::parser::parse_for_binding(sql).expect(sql);
+        bind_with_vectors(&parsed.query, &vectors, params)
+    }
+
+    #[test]
+    fn vector_search_parameters_give_the_same_query_as_values_in_the_text() {
+        let vector = Value::Vector(vec![0.5, -1.0]);
+        let cases: [(&str, &str, Vec<Value>); 8] = [
+            (
+                "VECTOR SEARCH v SIMILAR TO $1",
+                "VECTOR SEARCH v SIMILAR TO [0.5, -1.0]",
+                vec![vector.clone()],
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO ? WHERE a = ? THRESHOLD ? LIMIT ?",
+                "VECTOR SEARCH v SIMILAR TO [0.5, -1.0] WHERE a = 'x' THRESHOLD 0.25 LIMIT 3",
+                vec![vector.clone(), Value::text("x"), Value::Float(0.25), Value::Integer(3)],
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO $3 WHERE (a <> 'k' OR b >= $2) AND c IN (1, $1, $2) AND d CONTAINS $4 K = $1",
+                "VECTOR SEARCH v SIMILAR TO [0.5, -1.0] WHERE (a <> 'k' OR b >= 2.5) AND c IN (1, 7, 2.5) AND d CONTAINS 'mid' K = 7",
+                vec![Value::Integer(7), Value::Float(2.5), vector.clone(), Value::text("mid")],
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = $1 AND b NOT IN ($2, 'z') AND c < $1 MODE APPROXIMATE",
+                "VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = -4 AND b NOT IN (true, 'z') AND c < -4 MODE APPROXIMATE",
+                vec![Value::Integer(-4), Value::Boolean(true)],
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO [0.5] WHERE a > $1 THRESHOLD $1",
+                "VECTOR SEARCH v SIMILAR TO [0.5] WHERE a > 0.25 THRESHOLD 0.25",
+                vec![Value::DecimalText("0.25".into())],
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO (SELECT e FROM t WHERE id = $1 LIMIT $2) LIMIT $2",
+                "VECTOR SEARCH v SIMILAR TO (SELECT e FROM t WHERE id = 9 LIMIT 1) LIMIT 1",
+                vec![Value::Integer(9), Value::Integer(1)],
+            ),
+            (
+                "HYBRID SELECT * FROM t WHERE id = $1 VECTOR SEARCH v SIMILAR TO $2 WHERE a = $3 FUSION RRF(60)",
+                "HYBRID SELECT * FROM t WHERE id = 9 VECTOR SEARCH v SIMILAR TO [0.5, -1.0] WHERE a = 'x' FUSION RRF(60)",
+                vec![Value::Integer(9), vector.clone(), Value::text("x")],
+            ),
+            (
+                "FROM t JOIN VECTOR SEARCH v SIMILAR TO $1 WHERE a = $2 AS near ON t.id = near.entity_id LIMIT 4",
+                "FROM t JOIN VECTOR SEARCH v SIMILAR TO [0.5, -1.0] WHERE a = 'x' AS near ON t.id = near.entity_id LIMIT 4",
+                vec![vector.clone(), Value::text("x")],
+            ),
+        ];
+        for (with_parameters, with_values, params) in cases {
+            let bound = bind_search(with_parameters, &params).expect(with_parameters);
+            let clean = |query: &QueryExpr| strip_spans(&format!("{query:?}"));
+            assert_eq!(
+                clean(&bound),
+                clean(&parse(with_values)),
+                "{with_parameters}"
+            );
+        }
+    }
+
+    /// The two texts have different lengths, so their positions differ.
+    fn strip_spans(debug: &str) -> String {
+        let mut out = String::new();
+        let mut rest = debug;
+        while let Some(at) = rest.find("Span {") {
+            out.push_str(&rest[..at]);
+            let mut depth = 0;
+            let end = rest[at..]
+                .char_indices()
+                .find_map(|(i, c)| {
+                    depth += i32::from(c == '{') - i32::from(c == '}');
+                    (c == '}' && depth == 0).then_some(at + i + 1)
+                })
+                .expect("a span ends");
+            rest = &rest[end..];
+        }
+        out + rest
+    }
+
+    #[test]
+    fn vector_slots_follow_their_join_source_and_survive_rebinding() {
+        let sql = "FROM (VECTOR SEARCH a SIMILAR TO [0.5]) AS x \
+                   JOIN VECTOR SEARCH b SIMILAR TO $2 WHERE num = $1 AS y ON x.entity_id = y.entity_id";
+        let (parsed, slots) = reddb_rql::parser::parse_for_binding(sql).expect(sql);
+        assert_eq!(slots.searches().len(), 2);
+        for year in [-2, 3, -4] {
+            let values = [Value::Integer(year), Value::Vector(vec![0.75])];
+            let bound = bind_with_vectors(&parsed.query, &slots, &values).expect(sql);
+            let text = sql.replace("$1", &year.to_string()).replace("$2", "[0.75]");
+            assert_eq!(
+                strip_spans(&format!("{bound:?}")),
+                strip_spans(&format!("{:?}", parse(&text)))
+            );
+        }
+    }
+
+    #[test]
+    fn vector_search_refuses_values_of_the_wrong_type() {
+        let vector = Value::Vector(vec![0.5]);
+        for (sql, params, message) in [
+            (
+                "VECTOR SEARCH v SIMILAR TO $1",
+                vec![Value::Null],
+                "SIMILAR TO parameter must be a vector (got null)",
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO $1",
+                vec![Value::text("[0.5]")],
+                "SIMILAR TO parameter must be a vector (got text)",
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO $1 LIMIT $2",
+                vec![vector.clone(), Value::Integer(0)],
+                "LIMIT parameter must be a whole number above 0 (got integer)",
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO $1 THRESHOLD $2",
+                vec![vector.clone(), Value::text("1")],
+                "THRESHOLD parameter must be a number (got text)",
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO $1 WHERE a <> $2",
+                vec![vector.clone(), Value::Null],
+                "WHERE parameter must be a text, a number or a boolean (got null)",
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO $1 WHERE a CONTAINS $2",
+                vec![vector.clone(), Value::Integer(1)],
+                "CONTAINS parameter must be a text (got integer)",
+            ),
+            (
+                "FROM t JOIN VECTOR SEARCH v SIMILAR TO $1 AS near ON t.id = near.entity_id",
+                vec![Value::Null],
+                "SIMILAR TO parameter must be a vector (got null)",
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO $1",
+                vec![vector.clone(), Value::Integer(1)],
+                "expects 1, got 2",
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO $1 LIMIT $2",
+                vec![vector.clone()],
+                "expects 2, got 1",
+            ),
+        ] {
+            let error = bind_search(sql, &params).expect_err(sql).to_string();
+            assert!(error.contains(message), "{sql}: {error}");
+        }
+        assert!(parse_multi("VECTOR SEARCH v SIMILAR TO $1 WHERE a = ?").is_err());
+        // Only the last filter counts, so $1 has no place.
+        let twice = parse("VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = $1 WHERE b = 2");
+        assert_eq!(collect_indices(&twice), Vec::<usize>::new());
+    }
+
     #[test]
     fn bind_search_similar_limit_param() {
         // Issue #361: `LIMIT $N` binds an integer parameter.
@@ -1681,6 +2100,22 @@ mod tests {
         assert_eq!(limit, 25);
         assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
         assert_eq!(min_score_param, None);
+    }
+
+    #[test]
+    fn a_limit_takes_a_whole_float_only() {
+        let q = parse("SELECT * FROM t LIMIT $1 OFFSET $2");
+        let QueryExpr::Table(bound) = bind(&q, &[Value::Float(5.0), Value::Float(2.0)]).unwrap()
+        else {
+            panic!("expected a table query");
+        };
+        assert_eq!((bound.limit, bound.offset), (Some(5), Some(2)));
+        assert!(bind(&q, &[Value::Float(5.5), Value::Integer(0)]).is_err());
+        assert!(bind(&q, &[Value::Float(-5.0), Value::Integer(0)]).is_err());
+
+        let q = parse("SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings LIMIT $1");
+        assert!(bind(&q, &[Value::Float(5.0)]).is_ok());
+        assert!(bind(&q, &[Value::Float(0.5)]).is_err());
     }
 
     #[test]

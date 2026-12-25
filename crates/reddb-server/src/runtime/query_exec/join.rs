@@ -18,6 +18,7 @@ use crate::runtime::record_search::{
     JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
 };
 use crate::runtime::text_comparison::bind_join_filter;
+use crate::runtime::where_subquery::join_may_read;
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
 use reddb_engine::query::parameters::visit_expr;
@@ -169,6 +170,10 @@ pub(crate) fn execute_runtime_canonical_join_query(
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
+    // A grouped join accepts only a column, a name or a position (`sort_keys`).
+    validate_sort_keys(&query.order_by, &query.return_items, |name| {
+        !query.group_by.is_empty() || join_may_read(&runtime.inner.db.snapshot(), query, name)
+    })?;
     let _own = join_own_columns::enter(runtime, query);
     if join_own_columns::current().is_empty() {
         if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
@@ -461,7 +466,7 @@ fn join_aggregate_argument(
                     filter,
                 })
             }
-            ("COUNT" | "SUM" | "AVG" | "SUM_DISTINCT", [argument]) => {
+            ("COUNT" | "SUM" | "AVG" | "SUM_DISTINCT" | "MIN" | "MAX", [argument]) => {
                 let expression = expression
                     .cloned()
                     .or_else(|| projection_to_expr(argument).map(|(expr, _)| expr));
@@ -476,7 +481,7 @@ fn join_aggregate_argument(
         }
     }
     Err(RedDBError::Query(
-        "join aggregates support grouping columns, COUNT(*) or COUNT(expression), and SUM, SUM(DISTINCT) or AVG of a numeric expression"
+        "join aggregates support grouping columns, COUNT(*) or COUNT(expression), MIN or MAX of an expression, and SUM, SUM(DISTINCT) or AVG of a numeric expression"
             .into(),
     ))
 }
@@ -896,13 +901,27 @@ fn aggregate_join_records(
         .filter(|slot| matches!(slot, ProjSlot::SumDistinct(_)))
         .count();
     let sum_distinct_offset = numeric_slots + count_slots;
+    let min_slots = plan
+        .proj_slots
+        .iter()
+        .filter(|slot| matches!(slot, ProjSlot::Min(_)))
+        .count();
+    let max_slots = plan
+        .proj_slots
+        .iter()
+        .filter(|slot| matches!(slot, ProjSlot::Max(_)))
+        .count();
+    let min_offset = sum_distinct_offset + sum_distinct_slots;
+    let max_offset = min_offset + min_slots;
     let sensitivity_index = |slot: &ProjSlot| match *slot {
         ProjSlot::SumCount(index) => Some(index),
         ProjSlot::CountOnly(index) => Some(numeric_slots + index),
         ProjSlot::SumDistinct(index) => Some(sum_distinct_offset + index),
+        ProjSlot::Min(index) => Some(min_offset + index),
+        ProjSlot::Max(index) => Some(max_offset + index),
         _ => None,
     };
-    let mut sensitive = vec![false; sum_distinct_offset + sum_distinct_slots];
+    let mut sensitive = vec![false; max_offset + max_slots];
     for (slot, input) in plan.proj_slots.iter().zip(output.arguments(arguments)) {
         if let Some(index) = sensitivity_index(slot) {
             for argument in input.expressions() {
@@ -1055,6 +1074,14 @@ fn aggregate_join_records(
                     } else if func == "SUM_DISTINCT" {
                         if let Some(index) = plan.sum_distinct_slot(args) {
                             sensitive = group.sensitive[sum_distinct_offset + index];
+                        }
+                    } else if func == "MIN" {
+                        if let Some(index) = plan.min_slot(args) {
+                            sensitive = group.sensitive[min_offset + index];
+                        }
+                    } else if func == "MAX" {
+                        if let Some(index) = plan.max_slot(args) {
+                            sensitive = group.sensitive[max_offset + index];
                         }
                     } else if let Some(index) = plan.sum_count_slot(args) {
                         if let Some(total) = group.integer_sums[index] {
@@ -1776,9 +1803,7 @@ pub(crate) fn project_runtime_join_record_with_db(
                 super::super::join_filter::try_evaluate_embed(args, source)?
             }
             Projection::Function(name, args) => {
-                super::super::join_filter::try_evaluate_scalar_function_with_db(
-                    db, name, args, source,
-                )?
+                super::super::expr_eval::try_evaluate_projection_function(db, name, args, source)?
             }
             Projection::All => None,
             Projection::Window { .. } => None,
@@ -3581,20 +3606,20 @@ fn evaluate_runtime_join_filter_leaf(
             // scope — join-scoped field references embed their own
             // table qualifier, so the walker resolves them via
             // resolve_runtime_field's qualified-column path.
-            let l = super::super::expr_eval::evaluate_runtime_expr_with_db(
+            let l = super::super::expr_eval::try_evaluate_runtime_expr_with_db(
                 db,
                 lhs,
                 record,
                 left_table_name,
                 left_table_alias,
-            );
-            let r = super::super::expr_eval::evaluate_runtime_expr_with_db(
+            )?;
+            let r = super::super::expr_eval::try_evaluate_runtime_expr_with_db(
                 db,
                 rhs,
                 record,
                 left_table_name,
                 left_table_alias,
-            );
+            )?;
             match (l, r) {
                 (Some(lv), Some(rv)) => {
                     let lv = literal_beside_number(lhs, lv, (rhs, &rv));

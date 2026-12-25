@@ -12,18 +12,18 @@ fn flush_local_only_qualification_phase(started: &std::time::Instant, name: &str
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn write_optional_snapshot_sidecar(
-    json: &crate::json::Value,
-    field: &str,
+    bytes: Option<&[u8]>,
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(value_hex) = json.get(field).and_then(crate::json::Value::as_str) else {
+    let Some(bytes) = bytes else {
         return Ok(());
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, hex::decode(value_hex)?)?;
+    std::fs::write(path, bytes)?;
     Ok(())
 }
 
@@ -399,10 +399,17 @@ impl RedDB {
 
     fn resolve_remote_bootstrap_key(
         options: &RedDBOptions,
+        prefer_last_copy: bool,
     ) -> Result<Option<String>, crate::storage::backend::BackendError> {
         let Some(backend) = &options.remote_backend else {
             return Ok(options.remote_key.clone());
         };
+        // Every online backup uploads this file first, so it is never older.
+        if let Some(key) = options.remote_key.as_ref().filter(|_| prefer_last_copy) {
+            if backend.exists(key)? {
+                return Ok(Some(key.clone()));
+            }
+        }
         let head_key = Self::remote_head_key(options);
         if let Some(head) = crate::storage::wal::load_backup_head(backend.as_ref(), &head_key)? {
             return Ok(Some(head.snapshot_key));
@@ -436,55 +443,55 @@ impl RedDB {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let mut request = request_auth.request(crate::grpc::proto::Empty {});
-        request.metadata_mut().insert(
-            "x-reddb-replica-id",
-            replica_id.parse().map_err(|_| "invalid replica identity")?,
+        let folder = local_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(folder)?;
+        // A replica that was stopped during the copy leaves its part behind.
+        let prefix = format!(
+            "{}.first-copy-",
+            local_path.file_name().unwrap_or_default().to_string_lossy()
         );
-        let payload = runtime.block_on(async move {
+        for entry in std::fs::read_dir(folder)?.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // Publish the image last. Its presence tells the next boot it can skip bootstrap.
+        let mut image = tempfile::Builder::new()
+            .prefix(&prefix)
+            .tempfile_in(folder)?;
+        let copy = runtime.block_on(async {
             use crate::grpc::proto::red_db_client::RedDbClient;
             let max_message_bytes = crate::transport::grpc_max_message_bytes();
             let mut client = RedDbClient::connect(endpoint)
                 .await?
                 .max_decoding_message_size(max_message_bytes)
                 .max_encoding_message_size(max_message_bytes);
-            let response = client.replication_snapshot(request).await?;
-            Ok::<String, Box<dyn std::error::Error>>(response.into_inner().payload)
+            crate::replication::replica::fetch_first_copy(
+                &mut client,
+                replica_id,
+                request_auth,
+                image.as_file_mut(),
+            )
+            .await
         })?;
-
-        let json = crate::json::from_str::<crate::json::Value>(&payload)?;
-        let Some(snapshot_hex) = json
-            .get("snapshot_hex")
-            .and_then(crate::json::Value::as_str)
-        else {
+        let Some(copy) = copy else {
             return Ok(None);
         };
-        let snapshot_lsn = json
-            .get("snapshot_lsn")
-            .and_then(crate::json::Value::as_u64)
+        let snapshot_lsn = copy
+            .snapshot_lsn
             .ok_or("replication snapshot omitted its WAL position")?;
-
-        let bytes = hex::decode(snapshot_hex)?;
-        if let Some(parent) = local_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Publish the image last. Its presence tells the next boot it can skip bootstrap.
-        let mut image = tempfile::NamedTempFile::new_in(
-            local_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?;
-        std::io::Write::write_all(image.as_file_mut(), &bytes)?;
         image.as_file().sync_all()?;
 
         let metadata_binary_path =
             crate::physical::PhysicalMetadataFile::metadata_binary_path_for(local_path);
-        write_optional_snapshot_sidecar(&json, "metadata_binary_hex", &metadata_binary_path)?;
+        write_optional_snapshot_sidecar(copy.metadata_binary.as_deref(), &metadata_binary_path)?;
 
         let metadata_json_path =
             crate::physical::PhysicalMetadataFile::metadata_path_for(local_path);
-        write_optional_snapshot_sidecar(&json, "metadata_json_hex", &metadata_json_path)?;
+        write_optional_snapshot_sidecar(copy.metadata_json.as_deref(), &metadata_json_path)?;
         image.persist_noclobber(local_path)?;
         Ok(Some(snapshot_lsn))
     }
@@ -675,6 +682,8 @@ impl RedDB {
                     .ok()
                     .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
                     .unwrap_or(true);
+                let allow_incomplete = std::env::var("RED_RESTORE_INCOMPLETE")
+                    .is_ok_and(|value| matches!(value.trim(), "1" | "true"));
                 let mut restored_via_pitr = false;
                 if auto_restore_requested {
                     let target_time_ms = std::env::var("RED_RESTORE_TO_TIMESTAMP")
@@ -688,9 +697,34 @@ impl RedDB {
                         Arc::clone(backend),
                         snapshot_prefix,
                         wal_prefix,
-                    );
-                    match recovery.restore_to(target_time_ms, &local_path) {
+                    )
+                    .with_head_key(options.default_backup_head_key())
+                    .with_last_copy(options.remote_key.clone())
+                    .allow_incomplete(allow_incomplete);
+                    // Only a store without a usable backup may fall back to the single
+                    // file. After any other error that would be older data without a word.
+                    let restored = match recovery.plan_restore(target_time_ms) {
+                        Ok(plan) => {
+                            let report =
+                                recovery
+                                    .execute_restore(&plan, &local_path)
+                                    .map_err(|err| {
+                                        // The next start must not use a part of a backup.
+                                        let _ = std::fs::remove_file(&local_path);
+                                        format!("restore from the remote store failed: {err}")
+                                    })?;
+                            Ok(report)
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match restored {
                         Ok(report) => {
+                            if let Some(warning) = &report.warning {
+                                tracing::warn!(
+                                    target: "reddb::serverless::auto_restore",
+                                    "{warning}"
+                                );
+                            }
                             tracing::info!(
                                 target: "reddb::serverless::auto_restore",
                                 snapshot_used = report.snapshot_used,
@@ -717,12 +751,25 @@ impl RedDB {
                 }
 
                 if !restored_via_pitr {
-                    let remote_key = Self::resolve_remote_bootstrap_key(options)
-                        .map_err(|e| format!("remote bootstrap key resolution failed: {e}"))?;
+                    let remote_key =
+                        Self::resolve_remote_bootstrap_key(options, !auto_restore_requested)
+                            .map_err(|e| format!("remote bootstrap key resolution failed: {e}"))?;
                     if let Some(key) = remote_key {
                         // Download from remote to local cache
                         match backend.download(&key, &local_path) {
                             Ok(true) => { /* downloaded successfully */ }
+                            // The description of the newest backup names this file.
+                            Ok(false)
+                                if !allow_incomplete
+                                    && options.remote_key.as_ref() != Some(&key) =>
+                            {
+                                return Err(format!(
+                                    "the newest backup, `{key}`, is missing. Look for it first. \
+                                     To start with an empty database instead, set \
+                                     RED_RESTORE_INCOMPLETE=true"
+                                )
+                                .into());
+                            }
                             Ok(false) => { /* doesn't exist remotely, will create fresh */ }
                             Err(e) => {
                                 return Err(format!("remote backend download failed: {e}").into());
@@ -1177,6 +1224,15 @@ impl RedDB {
     /// shutdown / checkpoint paths where the runtime decides whether
     /// the remote upload is allowed (lease, dry-run, read-only).
     pub fn flush_local_only(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.flush_local_only_with(Default::default())
+    }
+
+    /// `flush_local_only`, which may leave a collection a reader holds where
+    /// the previous checkpoint published it.
+    pub(crate) fn flush_local_only_with(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if self.options.read_only {
             return Ok(());
         }
@@ -1197,7 +1253,7 @@ impl RedDB {
                 "acquired publication lock"
             );
         }
-        self.flush_local_data(false, None, Default::default(), None)?;
+        self.flush_local_data(false, None, deferral, None)?;
         self.finish_local_flush()
     }
 

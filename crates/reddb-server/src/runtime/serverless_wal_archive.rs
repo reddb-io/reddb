@@ -135,6 +135,81 @@ pub struct RestoredStream {
     pub frames_replayed: u64,
     pub bytes_downloaded: u64,
     pub duration: Duration,
+    /// When the generation was made. The segments after it are newer.
+    pub generation_created_at_ms: u64,
+}
+
+impl RestoredStream {
+    /// The local files already hold `head` through `end`.
+    pub(crate) fn already_local(
+        data_path: PathBuf,
+        head: &reddb_file::ServerlessSnapshotHead,
+        end: reddb_file::ServerlessStreamPosition,
+    ) -> Self {
+        Self {
+            data_path,
+            generation_wal_lsn: head
+                .generation
+                .as_ref()
+                .map_or(0, |generation| generation.wal_lsn),
+            last_lsn: end.last_lsn,
+            last_sha256: end.last_sha256,
+            segments_replayed: 0,
+            frames_replayed: 0,
+            bytes_downloaded: 0,
+            duration: Duration::ZERO,
+            generation_created_at_ms: 0,
+        }
+    }
+}
+
+/// When the generation that `head` names was made, if that can be read.
+pub(crate) fn generation_created_at_ms(
+    backend: &dyn AtomicRemoteBackend,
+    head: &reddb_file::ServerlessSnapshotHead,
+) -> Option<u64> {
+    let bytes = download_bytes(backend, &head.generation.as_ref()?.manifest_key).ok()??;
+    let manifest = reddb_file::decode_serverless_generation_manifest_json(&bytes).ok()?;
+    Some(manifest.created_at_ms)
+}
+
+/// Last stream LSN that the writer of `epoch` has archived.
+pub(crate) fn last_archived_lsn(
+    backend: &dyn AtomicRemoteBackend,
+    database_key: &str,
+    epoch: u64,
+) -> Result<Option<u64>, String> {
+    let prefix = reddb_file::serverless_wal_epoch_prefix(database_key, epoch);
+    Ok(backend
+        .list(&prefix)
+        .map_err(|err| format!("list {prefix}: {err}"))?
+        .into_iter()
+        .filter_map(|key| reddb_file::parse_serverless_wal_segment_key(&key))
+        .filter(|(segment_epoch, _, _)| *segment_epoch == epoch)
+        .map(|(_, _, last)| last)
+        .max())
+}
+
+/// First stream LSN after everything in the bucket. A new stream starts there,
+/// so that the segments it replaces are deleted with their generation.
+pub(crate) fn first_free_lsn(
+    backend: &dyn AtomicRemoteBackend,
+    database_key: &str,
+    head: Option<&reddb_file::ServerlessSnapshotHead>,
+) -> Result<u64, String> {
+    let prefix = reddb_file::serverless_wal_prefix(database_key);
+    let in_generation = head
+        .and_then(|head| head.generation.as_ref())
+        .map_or(0, |generation| generation.wal_lsn);
+    backend
+        .list(&prefix)
+        .map_err(|err| format!("list {prefix}: {err}"))?
+        .into_iter()
+        .filter_map(|key| reddb_file::parse_serverless_wal_segment_key(&key))
+        .map(|(_, _, last)| last)
+        .fold(in_generation, u64::max)
+        .checked_add(1)
+        .ok_or_else(|| "the archive stream LSN overflows".to_string())
 }
 
 /// Rebuild the local files of `head`'s generation in `target_dir` and append
@@ -340,6 +415,7 @@ pub fn restore_generation(
         frames_replayed,
         bytes_downloaded,
         duration: started.elapsed(),
+        generation_created_at_ms: manifest.created_at_ms,
     })
 }
 
@@ -426,14 +502,16 @@ impl ServerlessWalArchive {
         tap: Arc<WalArchiveTap>,
         epoch: u64,
         config: ServerlessArchiveConfig,
+        start_lsn: u64,
         restored: Option<&RestoredStream>,
     ) -> Self {
         let database_key = publication.database_key().to_string();
         let metrics = ServerlessArchiveMetrics::default();
+        // Everything before the start is in the generation of the claim.
+        metrics
+            .last_archived_lsn
+            .store(start_lsn.saturating_sub(1), Ordering::Release);
         if let Some(restored) = restored {
-            metrics
-                .last_archived_lsn
-                .store(restored.last_lsn, Ordering::Release);
             metrics
                 .generation_wal_lsn
                 .store(restored.generation_wal_lsn, Ordering::Release);
@@ -590,6 +668,7 @@ impl ServerlessWalArchive {
             let sha256 = reddb_file::sha256_file_hex(&file.path)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             self.put_immutable(&file.path, &key)?;
+            reddb_file::serverless_local_crash_point("generation_partly_uploaded");
             if file.role == reddb_file::ServerlessGenerationFileRole::Data {
                 data_key = Some(key.clone());
             }
@@ -1073,6 +1152,43 @@ impl ServerlessWalArchive {
         let threads = std::mem::take(&mut *self.threads.lock().expect("poisoned archive threads"));
         for handle in threads {
             let _ = handle.join();
+        }
+    }
+
+    /// The backup at a stop, made or refused, adds an entry to the event log in
+    /// the database after the flush. Without it in the archive, the stop would
+    /// not be clean.
+    pub(crate) fn archive_last_writes(&self, runtime: &RedDBRuntime) {
+        if let Err(err) = self.archive_tick(runtime, true) {
+            tracing::warn!(
+                target: "reddb::serverless::archive",
+                error = %err,
+                "could not archive the last writes of the stop"
+            );
+        }
+    }
+
+    /// Tell the data folder that the bucket holds everything in it. Without
+    /// this note the next start uploads the whole database again.
+    pub(crate) fn note_clean_stop(&self, runtime: &RedDBRuntime) {
+        // Between that and now the server itself can have written something.
+        if runtime.db().store().capture_wal_archive_frames().is_err() || self.out_of_wal_pending() {
+            return;
+        }
+        let covered = self
+            .metrics
+            .last_archived_lsn
+            .load(Ordering::Acquire)
+            .max(self.metrics.generation_wal_lsn.load(Ordering::Acquire));
+        let Some(end) = self.tap.sealed_end().filter(|end| end.last_lsn <= covered) else {
+            return;
+        };
+        if let Err(err) = self.publication.note_clean_stop(Some(end)) {
+            tracing::warn!(
+                target: "reddb::serverless::archive",
+                error = %err,
+                "could not note the clean stop next to the local data"
+            );
         }
     }
 

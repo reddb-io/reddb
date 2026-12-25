@@ -398,10 +398,14 @@ For any setting, RedDB checks in order:
 3. **Hardcoded default**
 
 **When the server starts, a setting stored in the database wins over the config file**
-(`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file only fills in settings
-that are not stored yet, and a new database stores its own default for most settings at its
-first start. **So don't use the file for backups, the log or the durability.**
-[See what to use instead](../reference/limitations.md#known-issues).
+(`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file sets the values of a new
+database at its first start. Later it only fills in settings that are not stored yet. The log
+names the settings of the file that don't count. To change a stored value, use `SET CONFIG`.
+The file can't set the durability: use `REDDB_DURABILITY`.
+
+**Up to v1.62.26, the file doesn't set most settings, not even for a new database.** Don't use
+it for backups or the log there:
+[see what to use instead](../reference/limitations.md#known-issues).
 
 ### AI & LLM (`ai.*` inside `red.config`)
 
@@ -585,7 +589,7 @@ They only work for a database in a single file without a vault. Set `backup.enab
 | `backup.backend` | `local` | Not used to choose the store. Set `RED_BACKEND` instead |
 | `wal.archive.enabled` | `false` | Not used |
 | `wal.archive.retention_hours` | `168` | Not used yet |
-| `wal.archive.prefix` | `wal/` | Remote key prefix for WAL segments |
+| `wal.archive.prefix` | `wal/` next to the backups | Where a primary stores its log with every backup. The value `wal/` counts as not set |
 
 ### Settings without an effect
 

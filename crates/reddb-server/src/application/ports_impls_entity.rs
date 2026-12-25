@@ -1499,7 +1499,13 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let store = self.db().store();
+        let db = self.db();
+        crate::runtime::chunk_list::list_chunks_of_new_rows(
+            &db,
+            &applied[0].collection,
+            applied.iter().map(|item| &item.entity),
+        );
+        let store = db.store();
         // Fence the in-memory change and its WAL append together. Otherwise a
         // checkpoint can copy a new transaction's rows or truncate a concurrent
         // autocommit's WAL before those rows belong to its frozen generation.
@@ -2309,6 +2315,9 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
         })
         .collect();
 
+    if hypertable_ts_col_idx.is_some() {
+        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, &collection, &entities);
+    }
     let ids = store
         .bulk_insert(&collection, entities)
         .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
@@ -2738,7 +2747,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
-        crate::runtime::kv_write::create_checked(self, input)
+        crate::runtime::kv_write::create_or_replace(self, input)
     }
 
     fn create_timeseries_point(
@@ -3069,6 +3078,7 @@ impl RedDBRuntime {
             .index_store_ref()
             .begin_indexed_mutation(&input.collection);
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
+        self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
@@ -3136,6 +3146,7 @@ impl RedDBRuntime {
             .index_store_ref()
             .begin_indexed_mutation(&input.collection);
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
+        self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
@@ -3817,6 +3828,10 @@ impl RedDBRuntime {
         // `row_constraint_lock` (`B-35a`) so post-checkpoint batches never hold
         // table locks across B-tree seeks or pin index trees during checkpoints.
         let pk_published_precheck = pk_hash_index.precheck_published_packed(&pk_buf, &pk_ranges);
+
+        if hypertable_ts_col_idx.is_some() {
+            crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, &entities);
+        }
 
         // ── PHASE 2: MICRO-CRITICAL SECTION (~20 µs) ────────────────────────
         let constraint_lock =

@@ -11,7 +11,7 @@ pub mod time;
 
 pub(crate) use env_secret::{
     check_protecting_switches, check_secret_files, empty_admin_token_setting, guarding_secret,
-    secret_from_env,
+    ignored_variable_warnings, secret_from_env,
 };
 pub use env_secret::{conflicting_secret_env, env_with_file_fallback};
 pub use hardware_envelope::{

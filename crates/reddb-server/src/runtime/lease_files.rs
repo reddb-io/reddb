@@ -8,11 +8,24 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use reddb_file::{
-    choose_serverless_start, install_serverless_copy, serverless_incoming_path,
-    ServerlessLocalState, ServerlessSnapshotHead, ServerlessStart,
+    arrange_serverless_incoming, choose_serverless_start, install_serverless_copy,
+    serverless_incoming_dir, serverless_incoming_path, ServerlessIncoming, ServerlessLocalState,
+    ServerlessSnapshotHead, ServerlessStart, ServerlessStreamPosition,
 };
 
-use crate::storage::backend::RemoteBackend;
+use crate::runtime::serverless_wal_archive::{
+    generation_created_at_ms, last_archived_lsn, restore_generation, RestoredStream,
+};
+use crate::storage::backend::{AtomicRemoteBackend, RemoteBackend};
+
+/// What the remote head names.
+#[derive(Clone, Copy)]
+pub(super) enum RemoteCopy<'a> {
+    /// One database file.
+    Snapshot(&'a dyn RemoteBackend),
+    /// All files of a database, and the write log archived since.
+    Generation(&'a dyn AtomicRemoteBackend),
+}
 
 /// Why the data folder can't be used for this start.
 #[derive(Debug)]
@@ -35,27 +48,30 @@ pub(super) enum Refused {
 /// opens the local files itself and reports what is wrong with them.
 ///
 /// `newer_rows` of a refusal is set here only.
+///
+/// Returns where the archived write log of a generation continues. `None`: the
+/// local files are newer than the archive, so they start a new generation.
 pub(super) fn prepare_data_folder(
-    backend: &dyn RemoteBackend,
+    copy: RemoteCopy<'_>,
     head: &ServerlessSnapshotHead,
     data_path: &Path,
     replays_log: bool,
     needs_folder: bool,
-) -> Result<(), Refused> {
+) -> Result<Option<RestoredStream>, Refused> {
     let state = load(data_path).map_err(folder)?;
     let has_newer_rows = data_path.exists()
         && !state
             .as_ref()
             .is_some_and(|state| state.has_nothing_of_its_own(data_path));
-    prepare(backend, head, data_path, state, replays_log, needs_folder).map_err(|refused| {
-        match refused {
+    prepare(copy, head, data_path, state, replays_log, needs_folder).map_err(
+        |refused| match refused {
             Refused::Folder { why, .. } => Refused::Folder {
                 why,
                 newer_rows: has_newer_rows,
             },
             refused => refused,
-        }
-    })
+        },
+    )
 }
 
 fn folder(why: String) -> Refused {
@@ -66,14 +82,41 @@ fn folder(why: String) -> Refused {
 }
 
 fn prepare(
-    backend: &dyn RemoteBackend,
+    copy: RemoteCopy<'_>,
     head: &ServerlessSnapshotHead,
     data_path: &Path,
     state: Option<ServerlessLocalState>,
     replays_log: bool,
     needs_folder: bool,
-) -> Result<(), Refused> {
-    let start = choose_serverless_start(data_path, state.as_ref(), head, replays_log);
+) -> Result<Option<RestoredStream>, Refused> {
+    let mut start = choose_serverless_start(data_path, state.as_ref(), head, replays_log);
+    let mut end = None;
+    let local = matches!(start, ServerlessStart::Local { .. });
+    if let (true, RemoteCopy::Generation(backend), Some(state)) = (local, copy, &state) {
+        let ours = head
+            .claim_id
+            .as_ref()
+            .is_some_and(|claim| state.claims.contains(claim));
+        // A claim that isn't in the head didn't succeed, so nothing was
+        // written after it.
+        end = state.stream.filter(|_| {
+            state.copy_of.as_ref() == Some(head)
+                && (!ours || state.has_nothing_of_its_own(data_path))
+        });
+        // The head stays the same while its writer archives more.
+        let more_archived = match end {
+            Some(end) => archived_after(backend, head, end.last_lsn).map_err(Refused::Start)?,
+            None => !ours,
+        };
+        if more_archived {
+            end = None;
+            start = ServerlessStart::Remote {
+                reason: "more was archived after the local files were loaded",
+                set_aside: !state.has_nothing_of_its_own(data_path),
+                replay_log: false,
+            };
+        }
+    }
     let (reason, set_aside, replay_log) = match start {
         ServerlessStart::Local { reason } => {
             if !needs_folder {
@@ -81,11 +124,22 @@ fn prepare(
                     folder(format!("{} can't be written: {err}", data_path.display()))
                 })?;
             }
+            let mut age = String::new();
+            if let RemoteCopy::Generation(backend) = copy {
+                if let Some(created) = generation_created_at_ms(backend, head) {
+                    age = format!(". {}", age_of_copy(created));
+                }
+                if end.is_none() {
+                    age.push_str(". The local data replaces it now");
+                }
+            }
             tell(&format!(
-                "started with the local data in {}: {reason}",
+                "started with the local data in {}: {reason}{age}",
                 data_path.display()
             ));
-            return Ok(());
+            return Ok(
+                end.map(|end| RestoredStream::already_local(data_path.to_path_buf(), head, end))
+            );
         }
         ServerlessStart::Remote {
             reason,
@@ -99,16 +153,20 @@ fn prepare(
             .map_err(|err| folder(format!("create {}: {err}", parent.display())))?;
     }
     let _lock = lock_local_files(data_path)?;
-    let key = &head.snapshot_key;
-    let incoming = serverless_incoming_path(data_path);
-    let _ = std::fs::remove_file(&incoming);
-    if let Err(refused) = fetch(backend, key, &incoming) {
-        let _ = std::fs::remove_file(&incoming);
+    let key = match (&copy, &head.generation) {
+        (RemoteCopy::Generation(_), Some(generation)) => &generation.manifest_key,
+        _ => &head.snapshot_key,
+    };
+    let fetched = match copy {
+        RemoteCopy::Snapshot(backend) => fetch_file(backend, key, data_path),
+        RemoteCopy::Generation(backend) => fetch_generation(backend, head, data_path),
+    };
+    let (incoming, restored) = fetched.map_err(|refused| {
         let unchanged = format!(
             "The local files in {} were not changed",
             data_path.display()
         );
-        return Err(match refused {
+        match refused {
             Refused::Folder { why: err, .. } => folder(format!(
                 "the remote copy '{key}' could not be stored next to the local data, which needs \
                  room for both: {err}. {unchanged}"
@@ -116,8 +174,8 @@ fn prepare(
             Refused::Start(err) => {
                 Refused::Start(format!("the remote copy '{key}': {err}. {unchanged}"))
             }
-        });
-    }
+        }
+    })?;
 
     let name = format!(
         "{}.set-aside-{}-{}",
@@ -129,6 +187,7 @@ fn prepare(
         data_path,
         &mut state.unwrap_or_default(),
         head,
+        &incoming,
         set_aside.then_some(name),
         replay_log,
     )
@@ -148,11 +207,72 @@ fn prepare(
         ),
         None => "No local changes were replaced".to_string(),
     };
+    let mut notes = String::new();
+    if let Some(restored) = &restored {
+        notes = format!(
+            ". {}. {} archived parts of the write log were added to it",
+            age_of_copy(restored.generation_created_at_ms),
+            restored.segments_replayed
+        );
+        let elsewhere = temporary_copies(data_path);
+        if !elsewhere.is_empty() {
+            // Up to v1.62.26 every restart with an archive ran in such a folder.
+            notes.push_str(&format!(
+                ". Earlier starts left temporary folders behind, which CAN HOLD NEWER CONFIRMED \
+                 ROWS: {}",
+                elsewhere.join(", ")
+            ));
+        }
+    }
     tell(&format!(
-        "started with the remote copy '{key}' in {}: {reason}. {former}",
+        "started with the remote copy '{key}' in {}: {reason}. {former}{notes}",
         data_path.display()
     ));
-    Ok(())
+    Ok(restored)
+}
+
+fn archived_after(
+    backend: &dyn AtomicRemoteBackend,
+    head: &ServerlessSnapshotHead,
+    lsn: u64,
+) -> Result<bool, String> {
+    let writer = head
+        .generation
+        .as_ref()
+        .and_then(|generation| generation.wal_epochs.last());
+    match writer {
+        Some(writer) => Ok(
+            last_archived_lsn(backend, &head.database_key, writer.epoch)?
+                .is_some_and(|last| last > lsn),
+        ),
+        None => Ok(false),
+    }
+}
+
+fn age_of_copy(created_at_ms: u64) -> String {
+    let seconds = crate::utils::now_unix_millis().saturating_sub(created_at_ms) / 1000;
+    format!("The remote copy was made {seconds} s ago")
+}
+
+/// Folders of starts that did not use the data folder.
+fn temporary_copies(data_path: &Path) -> Vec<String> {
+    let name = reddb_file::layout::data_file_name(data_path);
+    let mut folders: Vec<String> = std::fs::read_dir(reddb_file::host::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("reddb-ephemeral-")
+        })
+        .map(|entry| entry.path())
+        .filter(|folder| folder.join(&name).is_file())
+        .map(|folder| folder.display().to_string())
+        .collect();
+    folders.sort();
+    folders
 }
 
 /// A new process can start before the one it replaces has ended. That one may
@@ -223,6 +343,57 @@ fn load(data_path: &Path) -> Result<Option<ServerlessLocalState>, String> {
             reddb_file::serverless_local_state_path(data_path).display()
         )
     })
+}
+
+/// Store the generation and its archived write log next to the local files.
+fn fetch_generation(
+    backend: &dyn AtomicRemoteBackend,
+    head: &ServerlessSnapshotHead,
+    data_path: &Path,
+) -> Result<(ServerlessIncoming, Option<RestoredStream>), Refused> {
+    let dir = serverless_incoming_dir(data_path);
+    let _ = std::fs::remove_dir_all(&dir);
+    let fetched = restore_generation(backend, head, &dir).and_then(|restored| {
+        let incoming = arrange_serverless_incoming(&dir, &restored.data_path, data_path)
+            .map_err(|err| err.to_string())?;
+        Ok((incoming, restored))
+    });
+    match fetched {
+        Ok((incoming, mut restored)) => {
+            restored.data_path = data_path.to_path_buf();
+            let stream = Some(ServerlessStreamPosition {
+                last_lsn: restored.last_lsn,
+                last_sha256: restored.last_sha256,
+            });
+            let incoming = ServerlessIncoming {
+                data_path: incoming,
+                stream,
+            };
+            Ok((incoming, Some(restored)))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(folder(err))
+        }
+    }
+}
+
+fn fetch_file(
+    backend: &dyn RemoteBackend,
+    key: &str,
+    data_path: &Path,
+) -> Result<(ServerlessIncoming, Option<RestoredStream>), Refused> {
+    let incoming = serverless_incoming_path(data_path);
+    let _ = std::fs::remove_file(&incoming);
+    if let Err(refused) = fetch(backend, key, &incoming) {
+        let _ = std::fs::remove_file(&incoming);
+        return Err(refused);
+    }
+    let incoming = ServerlessIncoming {
+        data_path: incoming,
+        stream: None,
+    };
+    Ok((incoming, None))
 }
 
 /// Download the copy and make sure that it is a whole database file, before

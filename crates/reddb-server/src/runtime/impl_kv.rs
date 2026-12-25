@@ -6,6 +6,7 @@
 use crate::application::ports::RuntimeEntityPort;
 use crate::catalog::CollectionModel;
 use crate::storage::unified::{Metadata, MetadataValue};
+use reddb_rql::ast::PolicyAction;
 use reddb_types::encoding::hex;
 
 use super::impl_config_secret::show_secrets_allows_key;
@@ -296,6 +297,31 @@ impl<'a> KvAtomicOps<'a> {
         };
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _rmw_guard = rmw_lock.lock();
+        self.set_holding_key(
+            model,
+            collection,
+            key,
+            value,
+            ttl_ms,
+            tags,
+            if_not_exists,
+            metadata,
+        )
+    }
+
+    /// The caller holds the lock of the key.
+    pub(super) fn set_holding_key(
+        &self,
+        model: crate::catalog::CollectionModel,
+        collection: &str,
+        key: &str,
+        value: reddb_types::Value,
+        ttl_ms: Option<u64>,
+        tags: &[String],
+        if_not_exists: bool,
+        metadata: Vec<(String, MetadataValue)>,
+    ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+        let vault_model = model == crate::catalog::CollectionModel::VAULT;
         let _latest = (!vault_model)
             .then(|| self.read_latest())
             .transpose()?
@@ -371,7 +397,16 @@ impl<'a> KvAtomicOps<'a> {
         }
 
         self.check_key_write(model, collection, key, !if_not_exists)?;
-        let existing = self.get_entry(model, collection, key)?;
+        // `IF NOT EXISTS` only asks for a row that the caller sees.
+        let action = if if_not_exists {
+            PolicyAction::Select
+        } else {
+            PolicyAction::Update
+        };
+        let mut rows = self.rows_to_remove(model, collection, key, action)?;
+        let existing = rows
+            .first()
+            .and_then(|row| kv_value_from_entity(row).map(|value| (value, row.id)));
         let was_present = existing.is_some();
 
         if if_not_exists && was_present {
@@ -399,18 +434,21 @@ impl<'a> KvAtomicOps<'a> {
         // continues to use the single-WAL-batch atomic replacement fast path.
         let in_txn = self.runtime.current_xid().is_some();
         let mvcc_versioned = versioned || in_txn;
-        let prior_versioned_entity = if mvcc_versioned && was_present {
-            self.get_entity(model, collection, key)?
-        } else {
-            None
-        };
-        let atomic = super::kv_write::atomic_available(self.runtime, collection)?;
-        let previous = atomic
-            .then(|| existing.as_ref().map(|(_, id)| *id))
-            .flatten();
-        if was_present && !mvcc_versioned && !atomic {
-            self.delete_unlocked(model, collection, key)?;
+        if in_txn {
+            self.runtime
+                .record_pending_kv_keys(collection, std::iter::once(key));
         }
+        let atomic = super::kv_write::atomic_available(self.runtime, collection)?;
+        if !mvcc_versioned && !atomic && !rows.is_empty() {
+            self.delete_unlocked(model, collection, key, PolicyAction::Update)?;
+            rows.clear();
+        }
+        // The new row replaces the newest one. Others are left from a server
+        // that stored a key twice.
+        let older_rows = rows.split_off(rows.len().min(1));
+        let prior = rows.pop();
+        let previous = prior.as_ref().filter(|_| atomic).map(|row| row.id);
+        let prior_versioned_entity = prior.filter(|_| mvcc_versioned);
 
         if let Some(ttl_metadata) = ttl_metadata(ttl_ms) {
             metadata.extend(ttl_metadata.fields);
@@ -478,6 +516,9 @@ impl<'a> KvAtomicOps<'a> {
                     }
                 }
             }
+        }
+        if !older_rows.is_empty() {
+            self.remove_rows(collection, older_rows, mvcc_versioned)?;
         }
         if model == crate::catalog::CollectionModel::KV
             && !kv_tag_index_shed_for_backed(&self.runtime.db().store(), collection)
@@ -577,9 +618,11 @@ impl<'a> KvAtomicOps<'a> {
             }
         }
         if model == CollectionModel::VAULT {
-            self.delete_unlocked(model, collection, key)
+            self.delete_unlocked(model, collection, key, PolicyAction::Delete)
         } else {
-            self.with_kv_txn_wal_capture(|| self.delete_unlocked(model, collection, key))
+            self.with_kv_txn_wal_capture(|| {
+                self.delete_unlocked(model, collection, key, PolicyAction::Delete)
+            })
         }
     }
 
@@ -588,6 +631,7 @@ impl<'a> KvAtomicOps<'a> {
         model: crate::catalog::CollectionModel,
         collection: &str,
         key: &str,
+        action: PolicyAction,
     ) -> RedDBResult<bool> {
         self.ensure_declared_model(model, collection)?;
         if model == CollectionModel::VAULT {
@@ -601,24 +645,62 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(existed);
         }
 
-        // Versioned KV — and ANY explicit transaction (`B-83`) — tombstones the
-        // prior visible version (`set_xmax`) instead of physically deleting it,
-        // so concurrent snapshots stay isolated and ROLLBACK / ROLLBACK TO
-        // SAVEPOINT restores the original row and TTL intact.
+        let rows = self.rows_to_remove(model, collection, key, action)?;
+        let Some(newest) = rows.first() else {
+            return Ok(false);
+        };
+        let (id, value) = (newest.id, kv_value_from_entity(newest));
+        let versioned = self.is_versioned_collection(model, collection)?
+            || self.runtime.current_xid().is_some();
+        if !self.remove_rows(collection, rows, versioned)? {
+            return Ok(false);
+        }
+        if model == crate::catalog::CollectionModel::KV {
+            self.runtime.inner.kv_tag_index.remove(collection, key);
+            self.runtime.record_kv_watch_event(
+                crate::replication::cdc::ChangeOperation::Delete,
+                collection,
+                key,
+                id.raw(),
+                value.as_ref().map(reddb_types::Value::to_json),
+                None,
+            );
+            self.runtime.inner.kv_stats.incr_deletes();
+        }
+        Ok(true)
+    }
+
+    /// Remove the rows of one key. Versioned KV — and ANY explicit transaction
+    /// (`B-83`) — tombstones the prior visible version (`set_xmax`) instead of
+    /// physically deleting it, so concurrent snapshots stay isolated and
+    /// ROLLBACK / ROLLBACK TO SAVEPOINT restores the original row and TTL intact.
+    fn remove_rows(
+        &self,
+        collection: &str,
+        rows: Vec<crate::storage::UnifiedEntity>,
+        versioned: bool,
+    ) -> RedDBResult<bool> {
+        if !versioned {
+            let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+            let deleted = self
+                .runtime
+                .delete_kv_entities_autocommit_atomic(collection, &ids)?;
+            let store = self.runtime.inner.db.snapshot().store();
+            for id in &deleted {
+                store.context_index().remove_entity(*id);
+            }
+            return Ok(!deleted.is_empty());
+        }
         let in_txn = self.runtime.current_xid().is_some();
-        if self.is_versioned_collection(model, collection)? || in_txn {
-            let Some(entity) = self.get_entity(model, collection, key)? else {
-                return Ok(false);
-            };
+        let xid = self.runtime.current_xid().unwrap_or_else(|| {
+            let mgr = self.runtime.snapshot_manager();
+            let xid = mgr.begin();
+            mgr.commit(xid);
+            xid
+        });
+        let epoch = self.runtime.vcs_writer_epoch(collection)?;
+        for entity in rows {
             let id = entity.id;
-            let value = kv_value_from_entity(&entity);
-            let xid = self.runtime.current_xid().unwrap_or_else(|| {
-                let mgr = self.runtime.snapshot_manager();
-                let xid = mgr.begin();
-                mgr.commit(xid);
-                xid
-            });
-            let epoch = self.runtime.vcs_writer_epoch(collection)?;
             let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
             if !in_txn
                 && self.runtime.primary_replication().is_some()
@@ -644,45 +726,8 @@ impl<'a> KvAtomicOps<'a> {
                     );
                 }
             }
-            self.runtime.inner.kv_tag_index.remove(collection, key);
-            self.runtime.record_kv_watch_event(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                key,
-                id.raw(),
-                value.as_ref().map(reddb_types::Value::to_json),
-                None,
-            );
-            self.runtime.inner.kv_stats.incr_deletes();
-            return Ok(true);
         }
-
-        let found = self.get_entry(model, collection, key)?;
-        if let Some((value, id)) = found {
-            let store = self.runtime.inner.db.snapshot().store();
-            let deleted = !self
-                .runtime
-                .delete_kv_entities_autocommit_atomic(collection, &[id])?
-                .is_empty();
-            if deleted {
-                store.context_index().remove_entity(id);
-                if model == crate::catalog::CollectionModel::KV {
-                    self.runtime.inner.kv_tag_index.remove(collection, key);
-                    self.runtime.record_kv_watch_event(
-                        crate::replication::cdc::ChangeOperation::Delete,
-                        collection,
-                        key,
-                        id.raw(),
-                        Some(reddb_types::Value::to_json(&value)),
-                        None,
-                    );
-                    self.runtime.inner.kv_stats.incr_deletes();
-                }
-            }
-            Ok(deleted)
-        } else {
-            Ok(false)
-        }
+        Ok(true)
     }
 
     fn delete_existing_for_replace_unlocked(
@@ -889,7 +934,8 @@ impl<'a> KvAtomicOps<'a> {
         let current: i64 = match existing.as_ref() {
             None => 0,
             Some((reddb_types::Value::Integer(n), _)) => *n,
-            Some((reddb_types::Value::Float(f), _)) => *f as i64,
+            Some((reddb_types::Value::Float(f), _)) => reddb_types::types::f64_to_i64(*f)
+                .ok_or_else(|| RedDBError::Internal(format!("INCR overflow: {f} + {by}")))?,
             Some((other, _)) => {
                 return Err(RedDBError::Internal(format!(
                     "INCR on non-integer value: {:?}",
@@ -1533,7 +1579,9 @@ impl<'a> KvAtomicOps<'a> {
     /// The caller holds the lock of its key. A command outside of a transaction
     /// took its view before it waited for that lock. Until the guard is dropped
     /// it reads what the writer before it stored.
-    fn read_latest(&self) -> RedDBResult<Option<super::execution_context::CurrentSnapshotGuard>> {
+    pub(super) fn read_latest(
+        &self,
+    ) -> RedDBResult<Option<super::execution_context::CurrentSnapshotGuard>> {
         // Without a statement view, each read takes a new one.
         let Some(mut view) = super::impl_core::capture_current_snapshot() else {
             return Ok(None);
@@ -1579,6 +1627,18 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<()> {
         super::kv_read::KvReadResolver::for_keyed_model(self.runtime, model, collection)?
             .check_write(key, replaces)
+    }
+
+    /// See [`super::kv_read::KvReadResolver::rows_to_remove`].
+    fn rows_to_remove(
+        &self,
+        model: crate::catalog::CollectionModel,
+        collection: &str,
+        key: &str,
+        action: PolicyAction,
+    ) -> RedDBResult<Vec<crate::storage::UnifiedEntity>> {
+        super::kv_read::KvReadResolver::for_keyed_model(self.runtime, model, collection)?
+            .rows_to_remove(key, action)
     }
 
     fn get_entity(

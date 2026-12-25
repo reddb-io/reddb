@@ -789,6 +789,14 @@ impl CompiledAggPlan {
             &aggregate_storage_key(arguments),
         )
     }
+
+    pub fn min_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(AggStorageGroup::Min, &aggregate_storage_key(arguments))
+    }
+
+    pub fn max_slot(&self, arguments: &[Projection]) -> Option<usize> {
+        self.slot_for(AggStorageGroup::Max, &aggregate_storage_key(arguments))
+    }
 }
 
 /// Vec-indexed replacement for the old HashMap-based `AggState`.
@@ -1018,10 +1026,9 @@ fn update_extreme_value_slot<H: AggregateHost>(
 }
 
 pub fn sum_f64_to_value(f: f64) -> Value {
-    if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
-        Value::Integer(f as i64)
-    } else {
-        Value::Float(f)
+    match reddb_types::types::f64_to_i64(f) {
+        Some(whole) if f.fract() == 0.0 => Value::Integer(whole),
+        _ => Value::Float(f),
     }
 }
 

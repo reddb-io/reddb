@@ -941,13 +941,10 @@ fn json_value_to_storage_value(value: &JsonValue) -> Value {
         JsonValue::Null => Value::Null,
         JsonValue::Bool(b) => Value::Boolean(*b),
         JsonValue::Integer(n) => Value::Integer(*n),
-        JsonValue::Number(n) => {
-            if n.fract().abs() < f64::EPSILON {
-                Value::Integer(*n as i64)
-            } else {
-                Value::Float(*n)
-            }
-        }
+        JsonValue::Number(n) => match reddb_types::types::f64_to_i64(*n) {
+            Some(whole) if n.fract() == 0.0 => Value::Integer(whole),
+            _ => Value::Float(*n),
+        },
         JsonValue::Decimal(n) => Value::DecimalText(n.clone()),
         JsonValue::String(s) => Value::text(s.clone()),
         JsonValue::Array(_) | JsonValue::Object(_) => match json_to_vec(value) {
