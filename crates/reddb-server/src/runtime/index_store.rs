@@ -4646,13 +4646,15 @@ impl IndexStore {
             .cloned()
     }
 
-    /// The indexes whose columns all have one of these equalities, with the key
-    /// under which such rows are filed.
+    /// The indexes whose columns all have one of these equalities, with the keys
+    /// under which such rows are filed. An equality is a column and its keys.
     pub(crate) fn equality_indexes(
         &self,
         collection: &str,
-        equalities: &[(&str, &Value)],
+        equalities: &[(&str, &[Vec<u8>])],
     ) -> Vec<super::query_exec::EqualityIndex> {
+        /// Three columns whose literals have four keys each.
+        const KEYS_MAX: usize = 64;
         self.registry
             .read()
             .values()
@@ -4664,20 +4666,35 @@ impl IndexStore {
                     }
             })
             .filter_map(|index| {
-                let mut values = Vec::with_capacity(index.columns.len());
+                let mut of_columns = Vec::with_capacity(index.columns.len());
                 for column in &index.columns {
-                    let (_, value) = equalities.iter().find(|(name, _)| name == column)?;
-                    values.push(value_to_bytes(value));
+                    let (_, keys) = equalities.iter().find(|(name, _)| name == column)?;
+                    of_columns.push(*keys);
                 }
-                let key = match values.len() {
-                    1 => values.pop()?,
-                    _ => values.iter().fold(Vec::new(), |mut key, value| {
-                        append_composite_key_part(&mut key, value);
-                        key
-                    }),
+                let keys = if let [keys] = of_columns.as_slice() {
+                    keys.to_vec()
+                } else {
+                    let combinations = of_columns.iter().map(|keys| keys.len()).product::<usize>();
+                    if combinations > KEYS_MAX {
+                        return None;
+                    }
+                    let mut joined = vec![Vec::new()];
+                    for keys in of_columns {
+                        joined = joined
+                            .iter()
+                            .flat_map(|start| {
+                                keys.iter().map(move |part| {
+                                    let mut key = start.clone();
+                                    append_composite_key_part(&mut key, part);
+                                    key
+                                })
+                            })
+                            .collect();
+                    }
+                    joined
                 };
                 let index = index.clone();
-                Some(super::query_exec::EqualityIndex { key, index })
+                Some(super::query_exec::EqualityIndex { keys, index })
             })
             .collect()
     }
