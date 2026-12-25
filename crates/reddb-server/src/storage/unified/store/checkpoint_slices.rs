@@ -19,7 +19,7 @@ use super::checkpoint_exchange::{Build, Piece};
 use super::commit::StoreCommitCoordinator;
 use super::*;
 
-/// Changed rows that are left to the checkpoint itself, which writes them with
+/// New and changed rows that are left to the checkpoint itself, which writes them with
 /// the writers stopped. Shared by the collections that have any: 16 of them
 /// with 512 rows each were 100 to 200 milliseconds.
 const LEFT_ROWS: usize = 512;
@@ -406,13 +406,9 @@ impl UnifiedStore {
         rows.extend(manager.backing_removed_rows());
         rows.sort_unstable();
         rows.dedup();
-        // Rows behind the last one of the base are prepared while writers run,
-        // and go in many at a time. A slice of them costs four times as much.
-        let trees = self.btree_indices.read();
-        let last = trees.get(name)?.last_key().ok()??;
-        drop(trees);
-        let changed = rows.partition_point(|id| id.raw().to_be_bytes()[..] <= last[..]);
-        if changed < sliced_from || self.delta_not_ready(name, manager, &rows).is_some() {
+        // A base without a row gets its first ones from the checkpoint.
+        self.btree_indices.read().get(name)?.last_key().ok()??;
+        if rows.len() < sliced_from || self.delta_not_ready(name, manager, &rows).is_some() {
             return None;
         }
         let revisions = manager.checkpoint_revisions();
