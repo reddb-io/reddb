@@ -40,28 +40,3 @@ jobs:
           fi
           grep -E "^test |test result|^error" old.log | cut -c1-200
           grep -q "test result: FAILED" old.log
-  drill:
-    name: Stop, continue and kill, 15 times
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Build
-        run: cargo test --locked -p reddb-io --features backend-s3 --test serverless_wal_archive --no-run
-      - name: Whole file
-        run: cargo test --locked -p reddb-io --features backend-s3 --test serverless_wal_archive
-      - name: The drill
-        if: ${{ !cancelled() }}
-        run: |
-          failed=0
-          for round in $(seq 15); do
-            echo "round $round"
-            cargo test --locked -q -p reddb-io --features backend-s3 --test serverless_wal_archive -- --exact kill9_during_writes_restores_an_exact_committed_prefix --nocapture > round.log 2>&1 || { failed=$((failed+1)); tail -120 round.log; }
-            grep -E "kill -9:|trying again" round.log | cut -c1-300 || true
-          done
-          echo "failed rounds: $failed"
-          test "$failed" = 0
