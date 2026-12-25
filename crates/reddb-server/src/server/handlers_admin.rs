@@ -211,7 +211,8 @@ impl RedDBServer {
     /// the runtime is read_only / replica so live writes can't race
     /// the swap. Body fields are optional:
     /// `{"to_lsn": u64, "to_timestamp_ms": u64, "snapshot_id": str}`.
-    /// Empty body restores to latest.
+    /// Empty body restores to latest. `"allow_incomplete": true` restores
+    /// what is there, even if a part of the backup is missing.
     pub(crate) fn handle_admin_restore(&self, body: Vec<u8>) -> HttpResponse {
         if !self.runtime.write_gate().is_read_only() {
             return json_error(
@@ -229,24 +230,28 @@ impl RedDBServer {
         };
         let snapshot_prefix = db.options().default_snapshot_prefix();
         let wal_prefix = db.options().default_wal_archive_prefix();
-        let target_time_ms = if body.is_empty() {
-            0u64
+        let (target_time_ms, allow_incomplete) = if body.is_empty() {
+            (0u64, false)
         } else {
             match crate::serde_json::from_slice::<crate::serde_json::Value>(&body) {
-                Ok(v) => v
-                    .get("to_timestamp_ms")
-                    .and_then(|n| n.as_u64())
-                    .or_else(|| {
-                        v.get("to_timestamp")
-                            .and_then(|n| n.as_u64())
-                            .map(|s| s.saturating_mul(1000))
-                    })
-                    .unwrap_or(0),
+                Ok(v) => (
+                    v.get("to_timestamp_ms")
+                        .and_then(|n| n.as_u64())
+                        .or_else(|| {
+                            v.get("to_timestamp")
+                                .and_then(|n| n.as_u64())
+                                .map(|s| s.saturating_mul(1000))
+                        })
+                        .unwrap_or(0),
+                    v.get("allow_incomplete").and_then(|allow| allow.as_bool()) == Some(true),
+                ),
                 Err(err) => return json_error(400, format!("invalid JSON body: {err}")),
             }
         };
         let recovery =
-            crate::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix);
+            crate::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
+                .with_head_key(db.options().default_backup_head_key())
+                .allow_incomplete(allow_incomplete);
         match recovery.restore_to(target_time_ms, &local_path) {
             Ok(report) => {
                 let mut details = Map::new();
@@ -270,6 +275,9 @@ impl RedDBServer {
                     "recovered_to_time".to_string(),
                     JsonValue::Number(report.recovered_to_time as f64),
                 );
+                if let Some(warning) = report.warning {
+                    details.insert("warning".to_string(), JsonValue::String(warning));
+                }
                 self.runtime.audit_log().record(
                     "admin/restore",
                     "operator",
