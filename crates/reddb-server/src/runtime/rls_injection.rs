@@ -559,18 +559,20 @@ fn fold_policy(table: &mut reddb_rql::ast::TableQuery, combined: Filter) {
 /// looks for other spellings of a column needs the row of its own table, so
 /// it stays with the scan of that side.
 ///
-/// Returns `None` when any leaf has RLS enabled and no policy admits
-/// the caller — the join short-circuits to an empty result.
+/// The side of an outer join that may be absent keeps its policy out of the
+/// join: there it would also remove the rows without a match, whose columns of
+/// that side are `NULL`. Every join strategy reads a table with a policy
+/// through that policy, so a hidden row is the same as a missing one.
+///
+/// Returns `None` when a leaf that has to match has RLS enabled and no policy
+/// admits the caller — the join short-circuits to an empty result.
 pub(crate) fn inject_rls_into_join(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
     mut join: reddb_rql::ast::JoinQuery,
 ) -> RedDBResult<Option<reddb_rql::ast::JoinQuery>> {
     let mut policy_filters: Vec<Filter> = Vec::new();
-    if !collect_join_side_policy(runtime, frame, join.left.as_mut(), &mut policy_filters)? {
-        return Ok(None);
-    }
-    if !collect_join_side_policy(runtime, frame, join.right.as_mut(), &mut policy_filters)? {
+    if !collect_join_policies(runtime, frame, &mut join, &mut policy_filters)? {
         return Ok(None);
     }
 
@@ -586,6 +588,26 @@ pub(crate) fn inject_rls_into_join(
     join.filter = Some(with_row_policy(join.filter.take(), combined));
 
     Ok(Some(join))
+}
+
+/// Collect the policies of the sides that must match.
+fn collect_join_policies(
+    runtime: &RedDBRuntime,
+    frame: &dyn super::statement_frame::ReadFrame,
+    join: &mut reddb_rql::ast::JoinQuery,
+    out: &mut Vec<reddb_rql::ast::Filter>,
+) -> RedDBResult<bool> {
+    use reddb_rql::ast::JoinType;
+    let (left, right) = match join.join_type {
+        JoinType::Inner | JoinType::Cross => (true, true),
+        JoinType::LeftOuter => (true, false),
+        JoinType::RightOuter => (false, true),
+        JoinType::FullOuter => (false, false),
+    };
+    Ok(
+        (!left || collect_join_side_policy(runtime, frame, join.left.as_mut(), out)?)
+            && (!right || collect_join_side_policy(runtime, frame, join.right.as_mut(), out)?),
+    )
 }
 
 /// For each `Table` leaf reachable through nested joins, append the
@@ -624,12 +646,7 @@ fn collect_join_side_policy(
             }
             Ok(true)
         }
-        QueryExpr::Join(inner) => {
-            Ok(
-                collect_join_side_policy(runtime, frame, inner.left.as_mut(), out)?
-                    && collect_join_side_policy(runtime, frame, inner.right.as_mut(), out)?,
-            )
-        }
+        QueryExpr::Join(inner) => collect_join_policies(runtime, frame, inner, out),
         _ => Ok(true),
     }
 }
