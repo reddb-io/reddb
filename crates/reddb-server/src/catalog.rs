@@ -10,7 +10,8 @@ use crate::physical::{
 };
 use crate::storage::queue::QueueMode;
 use crate::storage::unified::UnifiedStore;
-use crate::storage::{EntityKind, SegmentManager, UnifiedEntity};
+use crate::storage::{SegmentManager, UnifiedEntity};
+use reddb_engine::storage::entity::EntityKinds;
 use reddb_types::Value;
 
 pub use reddb_engine::catalog::{
@@ -747,11 +748,7 @@ fn collection_contract<'a>(
 
 #[derive(Default)]
 struct CollectionObservations {
-    has_table: bool,
-    has_graph: bool,
-    has_vector: bool,
-    has_timeseries: bool,
-    has_queue: bool,
+    kinds: EntityKinds,
     entities: usize,
     cross_refs: usize,
 }
@@ -760,30 +757,21 @@ impl CollectionObservations {
     fn observe(&mut self, entity: &UnifiedEntity) {
         self.entities += 1;
         self.cross_refs += entity.cross_refs().len();
-        match &entity.kind {
-            EntityKind::TableRow { .. } => self.has_table = true,
-            EntityKind::GraphNode(_) | EntityKind::GraphEdge(_) => self.has_graph = true,
-            EntityKind::Vector { .. } => self.has_vector = true,
-            EntityKind::TimeSeriesPoint(_) => self.has_timeseries = true,
-            EntityKind::QueueMessage { .. } => self.has_queue = true,
-        }
+        self.kinds.insert(EntityKinds::of(&entity.kind));
     }
 
     fn finish(self) -> (CollectionModel, usize, usize) {
-        let model = match (
-            self.has_table,
-            self.has_graph,
-            self.has_vector,
-            self.has_timeseries,
-            self.has_queue,
-        ) {
-            (false, true, false, false, false) => CollectionModel::GRAPH,
-            (false, false, true, false, false) => CollectionModel::Vector,
-            (false, false, false, true, false) => CollectionModel::TIME_SERIES,
-            (false, false, false, false, true) => CollectionModel::Queue,
-            _ => CollectionModel::TABLE,
-        };
-        (model, self.entities, self.cross_refs)
+        (model_of(self.kinds), self.entities, self.cross_refs)
+    }
+}
+
+fn model_of(kinds: EntityKinds) -> CollectionModel {
+    match kinds {
+        EntityKinds::GRAPH => CollectionModel::GRAPH,
+        EntityKinds::VECTOR => CollectionModel::Vector,
+        EntityKinds::TIME_SERIES => CollectionModel::TIME_SERIES,
+        EntityKinds::QUEUE => CollectionModel::Queue,
+        _ => CollectionModel::TABLE,
     }
 }
 
@@ -793,8 +781,8 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) fn note_observed_entity_for_test() {
-    OBSERVED_ENTITIES.with(|count| count.set(count.get() + 1));
+pub(crate) fn note_observed_entities_for_test(visited: usize) {
+    OBSERVED_ENTITIES.with(|count| count.set(count.get() + visited));
 }
 
 #[cfg(test)]
@@ -805,23 +793,19 @@ pub(crate) fn take_observed_entities_for_test() -> usize {
 /// The number of entities comes from the manager's counter, which includes those
 /// that are only on disk. They are not read here: this runs for many statements.
 fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize, usize) {
-    let mut observations = CollectionObservations::default();
-    manager.for_each_entity(|entity| {
-        #[cfg(test)]
-        note_observed_entity_for_test();
-        observations.observe(entity);
-        true
-    });
-    if observations.entities == 0 && manager.count() > 0 {
+    let mut summary = manager.resident_summary();
+    #[cfg(test)]
+    note_observed_entities_for_test(summary.visited);
+    if summary.kinds.is_empty() && manager.count() > 0 {
         // The kind of one entity tells the model. If it can't be read, the
         // collection counts as a table, as an empty one does.
         let _ = manager.try_for_each_entity(usize::MAX, |entity| {
-            observations.observe(entity);
+            summary.kinds.insert(EntityKinds::of(&entity.kind));
+            summary.cross_refs += entity.cross_refs().len();
             false
         });
     }
-    let (model, _, cross_refs) = observations.finish();
-    (model, manager.count(), cross_refs)
+    (model_of(summary.kinds), manager.count(), summary.cross_refs)
 }
 
 /// The model that the entities of a collection show.
