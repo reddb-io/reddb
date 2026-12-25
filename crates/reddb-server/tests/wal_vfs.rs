@@ -114,9 +114,10 @@ impl VfsFile for RecordingFile {
             .lock()
             .expect("recording VFS lock should not be poisoned");
         let position = usize::try_from(self.position).expect("test position should fit usize");
-        let available = state.bytes.len().saturating_sub(position);
-        let count = available.min(bytes.len());
-        bytes[..count].copy_from_slice(&state.bytes[position..position + count]);
+        // Behind the end of a file there is nothing to read.
+        let rest = state.bytes.get(position..).unwrap_or_default();
+        let count = rest.len().min(bytes.len());
+        bytes[..count].copy_from_slice(&rest[..count]);
         self.position += count as u64;
         Ok(count)
     }

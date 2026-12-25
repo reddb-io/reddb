@@ -57,7 +57,7 @@ fn records(log: &Path) -> (Vec<u64>, u64, u64) {
 }
 
 /// A server that stored `ROWS` rows, each with a commit of its own of several
-/// blocks, and was killed. Returns a log that ends with one of these rows.
+/// blocks, and was killed. Returns the log that has them.
 fn killed_server(folder: &Path) -> PathBuf {
     let running = folder.with_extension("running");
     std::fs::create_dir_all(&running).expect("folder");
@@ -82,16 +82,9 @@ fn killed_server(folder: &Path) -> PathBuf {
     let lanes: Vec<_> = (0..reddb_file::MAX_WAL_LANES)
         .map(|lane| reddb_file::unified_wal_lane_path(&log, lane))
         .filter(|lane| lane.exists())
-        .map(|lane| {
-            let (starts, last, end) = records(&lane);
-            (starts.len(), end - last, lane)
-        })
+        .map(|lane| (records(&lane).0.len(), lane))
         .collect();
-    let ends_with_a_row = |lane: &&(usize, u64, PathBuf)| lane.1 > (5 * BLOCK) as u64;
-    let Some((_, _, longest)) = lanes.iter().filter(ends_with_a_row).max() else {
-        panic!("no log ends with a row: {lanes:?}");
-    };
-    longest.clone()
+    lanes.into_iter().max().expect("a log").1
 }
 
 /// Any block of the last write can be missing. Nobody was told that this write
@@ -99,8 +92,19 @@ fn killed_server(folder: &Path) -> PathBuf {
 #[test]
 fn a_write_that_never_finished_does_not_stop_the_start() {
     let directory = tempfile::tempdir().expect("directory");
-    let folder = directory.path().join("server");
-    let log = killed_server(&folder);
+    // The server can write something of its own behind the last row.
+    let mut lengths = Vec::new();
+    let (folder, log) = loop {
+        assert!(lengths.len() < 20, "no log ends with a row: {lengths:?}");
+        let number = lengths.len();
+        let folder = directory.path().join(format!("server-{number}"));
+        let log = killed_server(&folder);
+        let (_, last, end) = records(&log);
+        if end - last > (5 * BLOCK) as u64 {
+            break (folder, log);
+        }
+        lengths.push(end - last);
+    };
     let name = log.file_name().expect("name");
     let (starts, last, end) = records(&log);
     assert!(
