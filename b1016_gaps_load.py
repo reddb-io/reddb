@@ -58,7 +58,7 @@ def gaps(text, seen, begin):
     for l in text.splitlines():
         if re.search("a pass of slices begins|went into its base in slices|the slices of a delta end|a reader ends the slices|off-lock volume delta checkpoint completed|checkpoint held writers|whole", l) and re.search(r"\d{4}-\d\d-\d\dT", l):
             who = "worker " if "query{" not in l else "STATEMENT "
-            fields = " ".join(re.findall(r"(?:rows|left_out|slices|held_max_ms|took_ms|passes|last_rows|share|reason|elapsed_ms|held_ms|indexes_ms|trigger_\w+|headroom_wait_ms_max|lock_hold_ms_last)=\S+", l))
+            fields = " ".join(re.findall(r"\b(?:rows|left_out|slices|held_max_ms|took_ms|passes|last_rows|share|reason|elapsed_ms|held_ms|indexes_ms|trigger_\w+|headroom_wait_ms_max|lock_hold_ms_last)=\S+", l))
             events.append((at(l), who + re.search("a pass of slices begins|went into its base in slices|the slices of a delta end[a-z ]*|a reader ends the slices|off-lock volume delta checkpoint completed|checkpoint held writers|whole", l)[0] + " " + fields))
     print("  TIMES", *[f"{s:7.3f} {what[:420]}" for s, what in sorted(events)][:160], sep=chr(10) + "    ", flush=True)
     print("  LONG GAPS (ms, one-row answers inside, longest silence ms)", sorted(longest, reverse=True)[:25], flush=True)
