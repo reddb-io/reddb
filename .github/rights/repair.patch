@@ -1,0 +1,635 @@
+diff --git a/crates/reddb-server/src/runtime/memory_admission.rs b/crates/reddb-server/src/runtime/memory_admission.rs
+index fe5a2d5ff4..db6c40e67f 100644
+--- a/crates/reddb-server/src/runtime/memory_admission.rs
++++ b/crates/reddb-server/src/runtime/memory_admission.rs
+@@ -934,7 +934,6 @@ impl crate::RedDBRuntime {
+                 CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+             )
+             && self.reader_deferral_available()
+-            && store.wal_bytes() < store.reader_deferral_wal_bytes_max()
+             && !self.cluster_repair_active()
+             && !self.cluster_degraded_or_installing_active();
+         if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
+diff --git a/crates/reddb-server/src/server/handlers_admin_metrics.rs b/crates/reddb-server/src/server/handlers_admin_metrics.rs
+index c789226e8c..94a48c1fb8 100644
+--- a/crates/reddb-server/src/server/handlers_admin_metrics.rs
++++ b/crates/reddb-server/src/server/handlers_admin_metrics.rs
+@@ -195,12 +195,6 @@ impl RedDBServer {
+                 "Collections a checkpoint left unpublished because a reader held them.",
+                 deferrals.deferrals_total,
+             ),
+-            (
+-                "reddb_checkpoint_forced_publications_total",
+-                "counter",
+-                "Collections a deferring checkpoint copied whole because the WAL kept for deferrals was at its bound.",
+-                deferrals.forced_publications_total,
+-            ),
+             (
+                 "reddb_checkpoint_deferred_collections",
+                 "gauge",
+diff --git a/crates/reddb-server/src/storage/unified/store.rs b/crates/reddb-server/src/storage/unified/store.rs
+index 06943d25b2..4ee57aabf7 100644
+--- a/crates/reddb-server/src/storage/unified/store.rs
++++ b/crates/reddb-server/src/storage/unified/store.rs
+@@ -582,7 +582,7 @@ mod impl_pages;
+ #[cfg(test)]
+ pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
+ #[cfg(test)]
+-pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
++pub(crate) use checkpoint_delta::volume_deferral_setting;
+ pub(crate) use checkpoint_delta::{
+     volume_checkpoint_deferral_enabled, AnnouncedRowsScope, CheckpointDeferralStats,
+     FirstPublicationHandoff, ReaderDeferral, SavedPoint, VolumeDeltaHandoff, VolumeDeltaTelemetry,
+diff --git a/crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs b/crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs
+index e18ef38cd3..cdd9fe834c 100644
+--- a/crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs
++++ b/crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs
+@@ -127,11 +127,11 @@ const UNCUT_CHECKPOINTS_MAX: u32 = 3;
+ /// for no longer than this.
+ const UNCUT_AGE_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+ /// A deferral keeps the whole WAL, every collection's records, until the
+-/// collection is published, and recovery replays all of it into resident
+-/// memory. Past this size, or a quarter of the store's resident memory (the
+-/// share at which a checkpoint by memory pressure is due), nothing is
+-/// deferred: the collection is copied as before deferral existed and the
+-/// checkpoint waits for its reader to install the copy.
++/// collection is published. Past this size, or a quarter of the store's
++/// resident memory, a checkpoint waits longer for the readers before it holds
++/// the writers, and warns when it defers all the same. The size never makes a
++/// checkpoint hold the writers until a reader ends: one read that ran for
++/// hours stopped every write for as long.
+ const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+ /// What a deferring checkpoint waits, before it holds the writers, for the
+ /// scans of the large collections it is about to write: a short scan is
+@@ -161,7 +161,8 @@ pub(crate) fn set_reader_deferral_wal_bytes_max_for_test(bytes: u64) {
+ /// previous one published it, keeping the WAL for its changes. Only one that
+ /// nothing copies the data file after: not a snapshot, a backup, a fork or an
+ /// operator's checkpoint, which need every change in that file, and not one
+-/// for memory pressure, which must make resident rows evictable.
++/// for memory pressure, which must make resident rows evictable. One that may
++/// defer never holds the writers for as long as a reader runs.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub(crate) enum ReaderDeferral {
+     #[default]
+@@ -204,15 +205,10 @@ impl PublicationDeferral {
+ /// every statement, while a cursor stayed open.
+ const VOLUME_CHECKPOINT_DEFERRAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+ 
+-/// Whether a checkpoint by volume may defer a collection a reader holds. Off
+-/// unless `RED_CHECKPOINT_DEFER_BY_VOLUME=true` (or `REDDB_...`): only a
+-/// checkpoint asked for with `{"defer_read_collections": true}` defers by
+-/// default, so that a store defers only where its operator chose to.
++/// Whether a checkpoint by volume may defer a collection a reader holds. On
++/// unless `RED_CHECKPOINT_DEFER_BY_VOLUME=false` (or `REDDB_...`): one that may
++/// not waits for the reader with every writer held.
+ pub(crate) fn volume_checkpoint_deferral_enabled() -> bool {
+-    #[cfg(test)]
+-    if let Some(enabled) = VOLUME_DEFERRAL_FOR_TEST.with(std::cell::Cell::get) {
+-        return enabled;
+-    }
+     let value = std::env::var("RED_CHECKPOINT_DEFER_BY_VOLUME")
+         .or_else(|_| std::env::var("REDDB_CHECKPOINT_DEFER_BY_VOLUME"))
+         .ok();
+@@ -220,24 +216,12 @@ pub(crate) fn volume_checkpoint_deferral_enabled() -> bool {
+ }
+ 
+ pub(crate) fn volume_deferral_setting(value: Option<&str>) -> bool {
+-    matches!(
++    !matches!(
+         value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+-        Some("1" | "true" | "on" | "yes")
++        Some("0" | "false" | "off" | "no")
+     )
+ }
+ 
+-#[cfg(test)]
+-thread_local! {
+-    static VOLUME_DEFERRAL_FOR_TEST: std::cell::Cell<Option<bool>> =
+-        const { std::cell::Cell::new(None) };
+-}
+-
+-/// For the statements of this thread; `None` restores the setting.
+-#[cfg(test)]
+-pub(crate) fn set_volume_deferral_for_test(enabled: Option<bool>) {
+-    VOLUME_DEFERRAL_FOR_TEST.with(|slot| slot.set(enabled));
+-}
+-
+ /// Checkpoints in a row that left the WAL uncut, and since when.
+ #[derive(Clone, Copy)]
+ struct UncutStreak {
+@@ -250,9 +234,6 @@ struct UncutStreak {
+ pub(in crate::storage::unified) struct ReaderDeferrals {
+     /// Collections a checkpoint left unpublished because a reader held them.
+     deferrals_total: std::sync::atomic::AtomicU64,
+-    /// Collections a checkpoint that may defer copied whole although a reader
+-    /// was all that kept it from a delta, because the WAL was at its bound.
+-    forced_total: std::sync::atomic::AtomicU64,
+     /// Collections the last checkpoint left unpublished.
+     collections: std::sync::atomic::AtomicU64,
+     /// Bytes of WAL the last checkpoint kept instead of cutting.
+@@ -264,7 +245,6 @@ pub(in crate::storage::unified) struct ReaderDeferrals {
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct CheckpointDeferralStats {
+     pub deferrals_total: u64,
+-    pub forced_publications_total: u64,
+     pub deferred_collections: u64,
+     pub retained_wal_bytes: u64,
+ }
+@@ -276,7 +256,7 @@ pub struct CheckpointDeferralStats {
+ /// handler's 30 s, after up to 20 s of waiting for scans before it holds the
+ /// writers, however many collections readers hold.
+ const DEFERRABLE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_millis(500);
+-const DUE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(3);
++const DUE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(1);
+ 
+ /// The waits for readers left to one deferring checkpoint.
+ #[derive(Clone, Copy, Debug)]
+@@ -3295,8 +3275,8 @@ impl UnifiedStore {
+         self.commit.as_ref().map_or(0, |commit| commit.wal_len())
+     }
+ 
+-    /// The WAL size past which nothing is deferred; see
+-    /// `READER_DEFERRAL_WAL_BYTES_MAX`.
++    /// The WAL size past which a checkpoint waits longer before it defers;
++    /// see `READER_DEFERRAL_WAL_BYTES_MAX`.
+     pub(crate) fn reader_deferral_wal_bytes_max(&self) -> u64 {
+         #[cfg(test)]
+         {
+@@ -3312,10 +3292,10 @@ impl UnifiedStore {
+             })
+     }
+ 
+-    /// Whether the WAL may be kept for one more checkpoint for a collection
+-    /// a reader holds.
+-    pub(super) fn reader_wal_has_room(&self) -> bool {
+-        self.commit.is_some() && self.wal_bytes() < self.reader_deferral_wal_bytes_max()
++    /// Whether the WAL is below the size at which a checkpoint waits longer
++    /// for readers before it keeps the WAL once more.
++    fn reader_wal_has_room(&self) -> bool {
++        self.wal_bytes() < self.reader_deferral_wal_bytes_max()
+     }
+ 
+     /// Whether the WAL has stayed uncut for as many checkpoints, or as long,
+@@ -3327,15 +3307,15 @@ impl UnifiedStore {
+     }
+ 
+     /// Whether a checkpoint `deferral` allows may leave a collection a reader
+-    /// holds unpublished now.
++    /// holds unpublished: its changes must be in a WAL.
+     pub(super) fn may_defer_for_reader(&self, deferral: ReaderDeferral) -> bool {
+-        deferral == ReaderDeferral::Allowed && self.reader_wal_has_room()
++        deferral == ReaderDeferral::Allowed && self.commit.is_some()
+     }
+ 
+     /// Whether a checkpoint `deferral` allows may defer a collection a
+     /// reader holds without first waiting long for the reader.
+     pub(crate) fn checkpoint_may_defer_without_waiting(&self, deferral: ReaderDeferral) -> bool {
+-        self.may_defer_for_reader(deferral) && !self.deferral_due()
++        self.may_defer_for_reader(deferral) && self.reader_wal_has_room() && !self.deferral_due()
+     }
+ 
+     /// The collections the last checkpoint left unpublished for a reader.
+@@ -3357,12 +3337,6 @@ impl UnifiedStore {
+             .fetch_add(1, Ordering::Relaxed);
+     }
+ 
+-    pub(super) fn note_forced_publication(&self) {
+-        self.reader_deferrals
+-            .forced_total
+-            .fetch_add(1, Ordering::Relaxed);
+-    }
+-
+     /// What the checkpoint just published left behind: `collections` left
+     /// unpublished, and the WAL bytes kept for them (none when it was cut).
+     pub(super) fn note_deferral_state(&self, collections: usize, wal_bytes: u64) {
+@@ -3390,7 +3364,6 @@ impl UnifiedStore {
+         let deferrals = &self.reader_deferrals;
+         CheckpointDeferralStats {
+             deferrals_total: deferrals.deferrals_total.load(Ordering::Relaxed),
+-            forced_publications_total: deferrals.forced_total.load(Ordering::Relaxed),
+             deferred_collections: deferrals.collections.load(Ordering::Relaxed),
+             retained_wal_bytes: deferrals.wal_bytes.load(Ordering::Relaxed),
+         }
+diff --git a/crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs b/crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs
+index af41cfe062..010d893229 100644
+--- a/crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs
++++ b/crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs
+@@ -695,12 +695,12 @@ fn load_scored(runtime: &RedDBRuntime, from: u64, to: u64) {
+ }
+ 
+ /// A scan that never ends: no checkpoint copies the table for it or holds the
+-/// writers longer than its bounded wait, and the WAL kept for the table stops
+-/// at its bound, past which the table is published as before deferral.
++/// writers longer than its bounded wait, also with the WAL past its bound. The
++/// first one after the scan publishes the table and cuts the WAL.
+ #[test]
+-fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() {
++fn a_scan_that_never_ends_is_deferred_until_it_ends() {
+     let deadline = Deadline::new(
+-        "a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing",
++        "a_scan_that_never_ends_is_deferred_until_it_ends",
+         Duration::from_secs(300),
+     );
+     let directory = tempfile::tempdir().expect("temporary store");
+@@ -757,7 +757,6 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing()
+         let stats = runtime.db().store().checkpoint_deferral_stats();
+         assert_eq!(stats.deferrals_total, checkpoint);
+         assert_eq!(stats.deferred_collections, 1);
+-        assert_eq!(stats.forced_publications_total, 0);
+         assert!(stats.retained_wal_bytes > 0);
+         wal_bytes.push(stats.retained_wal_bytes);
+     }
+@@ -767,20 +766,36 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing()
+     );
+     assert_eq!(state(&runtime), expected(inserted));
+ 
+-    // Force the fallback while the scan still holds the base. Release it
+-    // only after the copy has been made, just before installation.
++    // At the bound of the WAL the scan is left alone as well.
+     set_reader_deferral_wal_bytes_max_for_test(*wal_bytes.last().unwrap());
+-    set_checkpoint_hook(move || scan.release());
+     deadline.step("checkpoint at the WAL bound");
+-    runtime
++    let started = Instant::now();
++    let deferred = runtime
+         .checkpoint_deferring_read_collections()
+         .map(|deferred| deferred.expect("deferral available"))
+         .expect("checkpoint at the bound");
++    eprintln!("checkpoint at the WAL bound: {:?}", started.elapsed());
++    assert_eq!(deferred, vec!["ratings".to_string()]);
++    assert!(of_ratings(take_republished_collections()).is_empty());
++    assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
++    assert!(
++        runtime
++            .db()
++            .store()
++            .checkpoint_deferral_stats()
++            .retained_wal_bytes
++            > 0
++    );
++
++    scan.release();
++    deadline.step("checkpoint after the scan");
++    runtime
++        .checkpoint_deferring_read_collections()
++        .map(|deferred| deferred.expect("deferral available"))
++        .expect("checkpoint after the scan");
+     set_reader_deferral_wal_bytes_max_for_test(0);
+     assert!(of_ratings(take_deferred_collections()).is_empty());
+-    assert_eq!(of_ratings(take_republished_collections()).len(), 1);
+     let stats = runtime.db().store().checkpoint_deferral_stats();
+-    assert_eq!(stats.forced_publications_total, 1);
+     assert_eq!(stats.deferred_collections, 0);
+     assert_eq!(
+         stats.retained_wal_bytes, 0,
+@@ -793,6 +808,75 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing()
+     assert_eq!(state(&reopened), expected(inserted));
+ }
+ 
++/// Scans of a table that overlap without a gap leave no moment in which it is
++/// free. Checkpoints defer it a few times, and then one makes new scans queue
++/// behind it for a moment: the table is published and the WAL cut.
++#[test]
++fn a_table_that_is_always_read_is_still_saved() {
++    let deadline = Deadline::new(
++        "a_table_that_is_always_read_is_still_saved",
++        Duration::from_secs(300),
++    );
++    let directory = tempfile::tempdir().expect("temporary store");
++    let path = directory.path().join("read.rdb");
++    let runtime = open(&path);
++    prepare(&runtime);
++    let stop = Arc::new(AtomicBool::new(false));
++    let reads = Arc::new(AtomicU64::new(0));
++    let readers: Vec<_> = [230, 310, 370, 430]
++        .into_iter()
++        .map(|hold| {
++            let (runtime, stop, reads) = (runtime.clone(), Arc::clone(&stop), Arc::clone(&reads));
++            std::thread::spawn(move || {
++                while !stop.load(Ordering::Relaxed) {
++                    let HeldScan { release, thread } =
++                        HeldScan::start(&runtime, Some(Duration::from_millis(hold)));
++                    thread.join().expect("scan");
++                    drop(release);
++                    reads.fetch_add(1, Ordering::Relaxed);
++                }
++            })
++        })
++        .collect();
++    while reads.load(Ordering::Relaxed) < 8 {
++        std::thread::sleep(Duration::from_millis(10));
++    }
++    let mut inserted = 0;
++    let mut deferrals = 0;
++    for checkpoint in 1..=8 {
++        deadline.step(format!("checkpoint {checkpoint} beside the scans"));
++        load_scored(&runtime, ROWS + inserted, ROWS + inserted + 20);
++        inserted += 20;
++        let started = Instant::now();
++        let deferred = runtime
++            .checkpoint_deferring_read_collections()
++            .map(|deferred| deferred.expect("deferral available"))
++            .expect("checkpoint");
++        eprintln!(
++            "checkpoint {checkpoint}: {:?}, deferred {deferred:?}, {} scans ended",
++            started.elapsed(),
++            reads.load(Ordering::Relaxed)
++        );
++        if deferred.is_empty() {
++            break;
++        }
++        deferrals += 1;
++    }
++    let stats = runtime.db().store().checkpoint_deferral_stats();
++    stop.store(true, Ordering::Relaxed);
++    for reader in readers {
++        reader.join().expect("reader");
++    }
++    assert!(deferrals >= 1, "the scans left a gap");
++    assert!(deferrals < 8, "the table was never saved");
++    assert_eq!(stats.retained_wal_bytes, 0, "the WAL was not cut");
++    assert_eq!(state(&runtime), expected(inserted));
++    drop(runtime);
++    deadline.step("reopen");
++    let reopened = open(&path);
++    assert_eq!(state(&reopened), expected(inserted));
++}
++
+ /// Without a reader nothing changes: the checkpoint writes the delta and
+ /// cuts the WAL.
+ #[test]
+@@ -1751,13 +1835,12 @@ fn fill_side(runtime: &RedDBRuntime, first: u64, count: u64) {
+     }
+ }
+ 
+-/// The WAL a deferral keeps is replayed into resident memory by recovery, so
+-/// it is bounded by a quarter of the store's resident memory as well as by
+-/// 256 MiB. A store killed with that much WAL recovers under its limit, and a
+-/// checkpoint past the bound defers nothing and cuts the WAL.
++/// A store killed with as much WAL as a deferral keeps before it warns
++/// recovers under its memory limit. A checkpoint past that size leaves a table
++/// that is still read alone, and the first one after the read cuts the WAL.
+ #[cfg(target_os = "linux")]
+ #[test]
+-fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
++fn the_wal_kept_for_a_long_read_recovers_under_the_memory_limit() {
+     const CHILD: &str = "REDDB_TEST_DEFERRAL_WAL_BOUND_DIR";
+     if let Some(directory) = std::env::var_os(CHILD) {
+         let deadline = Deadline::new("WAL bound child", Duration::from_secs(420));
+@@ -1803,7 +1886,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
+     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+         .args([
+             "--exact",
+-            "storage::unified::store::checkpoint_delta::reader_deferral_tests::the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it",
++            "storage::unified::store::checkpoint_delta::reader_deferral_tests::the_wal_kept_for_a_long_read_recovers_under_the_memory_limit",
+             "--nocapture",
+         ])
+         .env(CHILD, directory.path())
+@@ -1825,7 +1908,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
+     let runtime = open(&path);
+     assert_eq!(state(&runtime), expected(0));
+     assert_side_holds(&runtime, rows, "recovered under the memory limit");
+-    // Past the bound a checkpoint that may defer does not: it cuts the WAL.
++    // Past the bound a checkpoint still leaves the table to its reader.
+     deadline.step("past the bound");
+     let store = runtime.db().store();
+     let cap = store.reader_deferral_wal_bytes_max();
+@@ -1838,16 +1921,16 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
+         .execute_query("UPDATE ratings SET score = score + 1 WHERE id < 10")
+         .expect("change ratings");
+     let scan = HeldScan::start(&runtime, None);
+-    let release = std::thread::spawn(move || {
+-        std::thread::sleep(Duration::from_millis(1_500));
+-        scan.release();
+-    });
+-    let deferred = runtime
+-        .checkpoint_deferring_read_collections()
+-        .map(|deferred| deferred.expect("deferral available"))
+-        .expect("checkpoint past the bound");
+-    release.join().expect("release");
+-    assert!(deferred.is_empty(), "deferred past the bound: {deferred:?}");
++    let deferring = || {
++        runtime
++            .checkpoint_deferring_read_collections()
++            .map(|deferred| deferred.expect("deferral available"))
++            .expect("checkpoint past the bound")
++    };
++    assert_eq!(deferring(), vec!["ratings".to_string()]);
++    assert!(store.checkpoint_deferral_stats().retained_wal_bytes >= cap);
++    scan.release();
++    assert!(deferring().is_empty(), "deferred without a reader");
+     let stats = store.checkpoint_deferral_stats();
+     assert_eq!(stats.retained_wal_bytes, 0, "{stats:?}");
+     assert_side_holds(&runtime, next, "past the bound");
+@@ -1987,8 +2070,6 @@ fn wide_store(directory: &Path) -> RedDBRuntime {
+ #[test]
+ fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
+     let _deadline = Deadline::new("volume backoff", Duration::from_secs(300));
+-    // Off by default; this test is about what it does when turned on.
+-    crate::storage::unified::store::set_volume_deferral_for_test(Some(true));
+     let directory = tempfile::tempdir().expect("temporary store");
+     let runtime = wide_store(directory.path());
+     let checkpoints = || runtime.checkpoints_completed_for_test();
+@@ -2038,6 +2119,105 @@ fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
+         .is_empty());
+ }
+ 
++/// A read of one table that lasts longer than the writers of another need. The
++/// changes of the other make a checkpoint by volume due, and it finds the table
++/// that is read changed too. No writer may wait until the read ends.
++fn writers_end_before_a_long_read(name: &'static str, wal_bytes_max: u64) {
++    const READ: Duration = Duration::from_secs(60);
++    let deadline = Deadline::new(name, Duration::from_secs(300));
++    let directory = tempfile::tempdir().expect("temporary store");
++    let runtime = wide_store(directory.path());
++    let rows = crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS as usize + 4_000;
++    for start in (0..rows).step_by(500) {
++        let values = (start..(start + 500).min(rows))
++            .map(|id| format!("({id}, 0)"))
++            .collect::<Vec<_>>()
++            .join(",");
++        runtime
++            .execute_query(&format!("INSERT INTO other (id, grp) VALUES {values}"))
++            .expect("load");
++    }
++    runtime.checkpoint().expect("baseline of the other table");
++    set_reader_deferral_wal_bytes_max_for_test(wal_bytes_max);
++    let deferrals = || {
++        runtime
++            .db()
++            .store()
++            .checkpoint_deferral_stats()
++            .deferrals_total
++    };
++    let scan = HeldScan::start_on(&runtime, "wide", Some(READ));
++    let started = Instant::now();
++    deadline.step("write beside the read");
++    assert_eq!(
++        runtime
++            .execute_query("UPDATE wide SET grp = 1 WHERE id < 2100")
++            .expect("update")
++            .affected_rows,
++        2_100
++    );
++    let mut longest = Duration::ZERO;
++    let mut changed = 0;
++    while changed < rows && deferrals() == 0 {
++        std::thread::sleep(Duration::from_millis(10));
++        let statement = Instant::now();
++        let end = (changed + 500).min(rows);
++        runtime
++            .execute_query(&format!(
++                "UPDATE other SET grp = 1 WHERE id >= {changed} AND id < {end}"
++            ))
++            .expect("update");
++        changed = end;
++        longest = longest.max(statement.elapsed());
++    }
++    let still_read = !scan.thread.is_finished();
++    eprintln!(
++        "{name}: the writers ended after {:?}, {changed} rows, longest statement {longest:?}, {} deferrals",
++        started.elapsed(),
++        deferrals()
++    );
++    assert!(still_read, "the writers waited until the read ended");
++    assert_eq!(deferrals(), 1, "no checkpoint came due beside the read");
++    assert!(longest < Duration::from_secs(10), "{longest:?}");
++    scan.release();
++    deadline.step("checkpoint after the read");
++    runtime
++        .checkpoint_deferring_read_collections()
++        .map(|deferred| deferred.expect("deferral available"))
++        .expect("checkpoint after the read");
++    set_reader_deferral_wal_bytes_max_for_test(0);
++    let stats = runtime.db().store().checkpoint_deferral_stats();
++    assert_eq!(stats.deferred_collections, 0);
++    assert_eq!(stats.retained_wal_bytes, 0, "the WAL was not cut");
++    drop(runtime);
++    deadline.step("reopen");
++    let reopened = RedDBRuntime::with_options(
++        RedDBOptions::persistent(directory.path().join("wide.rdb"))
++            .with_memory_budget(256 * 1024 * 1024)
++            .with_bounded_disk_residency(true),
++    )
++    .expect("reopen");
++    assert_eq!(
++        scalar(&reopened, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
++        2_100
++    );
++    assert_eq!(
++        scalar(&reopened, "SELECT COUNT(*) AS n FROM other WHERE grp = 1"),
++        changed as u64
++    );
++}
++
++#[test]
++fn writers_do_not_wait_for_a_long_read() {
++    writers_end_before_a_long_read("writers_do_not_wait_for_a_long_read", 0);
++}
++
++/// The same with the WAL past the size kept for deferrals.
++#[test]
++fn writers_do_not_wait_for_a_long_read_with_a_long_log() {
++    writers_end_before_a_long_read("writers_do_not_wait_for_a_long_read_with_a_long_log", 1);
++}
++
+ /// The checkpoint's own staged copy of a table, gone stale because a writer
+ /// kept writing, held the table's base and was taken for a reader: the
+ /// flagged checkpoint copied the table and then left it unpublished with the
+@@ -2189,11 +2369,12 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
+ }
+ 
+ #[test]
+-fn volume_checkpoint_deferral_is_off_unless_turned_on() {
++fn volume_checkpoint_deferral_is_on_unless_turned_off() {
+     use crate::storage::unified::store::volume_deferral_setting;
+-    assert!(!volume_deferral_setting(None));
++    assert!(volume_deferral_setting(None));
+     assert!(!volume_deferral_setting(Some("false")));
+-    assert!(!volume_deferral_setting(Some("")));
++    assert!(!volume_deferral_setting(Some(" OFF ")));
++    assert!(volume_deferral_setting(Some("")));
+     assert!(volume_deferral_setting(Some("true")));
+     assert!(volume_deferral_setting(Some(" ON ")));
+ }
+@@ -2608,7 +2789,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
+     let waits = READER_WAITS.take().unwrap();
+     assert!(waits.len() >= TABLES, "{waits:?}");
+     let deadline = waits[0].0.until;
+-    let total = Duration::from_secs(3);
++    let total = Duration::from_secs(1);
+     assert!((started + total..=started + took + total).contains(&deadline));
+     let mut remaining = Duration::from_secs(1);
+     for (budget, wait) in waits {
+@@ -2620,7 +2801,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
+     assert_eq!(remaining, Duration::ZERO);
+     if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+         assert!(
+-            took < work + Duration::from_millis(3_800),
++            took < work + Duration::from_millis(1_800),
+             "the due checkpoint took {took:?} with {TABLES} held tables, the earlier ones {work:?}"
+         );
+     }
+diff --git a/crates/reddb-server/src/storage/unified/store/impl_pages.rs b/crates/reddb-server/src/storage/unified/store/impl_pages.rs
+index 1af94e3ea7..07fede266d 100644
+--- a/crates/reddb-server/src/storage/unified/store/impl_pages.rs
++++ b/crates/reddb-server/src/storage/unified/store/impl_pages.rs
+@@ -3821,7 +3821,6 @@ impl UnifiedStore {
+         // defers if a reader keeps the lock): whether the tree is a staged
+         // copy, owned by the retired-tree ledger already.
+         let mut pending_installs: Vec<(String, bool)> = Vec::new();
+-        let wal_has_room = self.reader_wal_has_room();
+         let may_defer = self.may_defer_for_reader(deferral);
+         let due = may_defer && self.deferral_due();
+         // Every wait for a reader below comes out of one budget, so that a
+@@ -4054,23 +4053,6 @@ impl UnifiedStore {
+                         checkpoint_versions.insert(name.clone(), kept);
+                         continue;
+                     }
+-                    if (by_reader || copy_waits_for_reader)
+-                        && deferral == super::checkpoint_delta::ReaderDeferral::Allowed
+-                        && !wal_has_room
+-                    {
+-                        // Deferral was asked for and a reader was all that
+-                        // stood in the way, but the WAL kept for deferrals is
+-                        // at its bound: the old copy, with the writers held.
+-                        self.note_forced_publication();
+-                        tracing::warn!(
+-                            collection = %name,
+-                            rows = manager.count(),
+-                            reason,
+-                            wal_bytes = self.wal_bytes(),
+-                            wal_bytes_max = self.reader_deferral_wal_bytes_max(),
+-                            "checkpoint copies a collection a reader holds: the WAL kept for deferrals is at its bound"
+-                        );
+-                    }
+                     if let Some(declined) = declined {
+                         super::checkpoint_delta::refuse(declined);
+                     }
+@@ -4474,11 +4456,21 @@ impl UnifiedStore {
+             self.keep_checkpoint_rows_of(&kept);
+             let wal_bytes = self.wal_bytes();
+             self.note_deferral_state(deferred_for_readers.len(), wal_bytes);
+-            tracing::info!(
+-                collections = ?deferred_for_readers,
+-                wal_bytes,
+-                "checkpoint keeps the WAL for collections it deferred"
+-            );
++            let wal_bytes_max = self.reader_deferral_wal_bytes_max();
++            if wal_bytes < wal_bytes_max {
++                tracing::info!(
++                    collections = ?deferred_for_readers,
++                    wal_bytes,
++                    "checkpoint keeps the WAL for collections it deferred"
++                );
++            } else {
++                tracing::warn!(
++                    collections = ?deferred_for_readers,
++                    wal_bytes,
++                    wal_bytes_max,
++                    "a long read keeps the WAL from being cut; it grows until the read ends"
++                );
++            }
+         }
+         let wal_truncation_ms = phase();
+         #[cfg(test)]

@@ -1,0 +1,1157 @@
+diff --git a/crates/reddb-engine/src/storage/manager.rs b/crates/reddb-engine/src/storage/manager.rs
+index 7a51714753..faf6b09816 100644
+--- a/crates/reddb-engine/src/storage/manager.rs
++++ b/crates/reddb-engine/src/storage/manager.rs
+@@ -893,6 +893,9 @@ pub struct SegmentManager {
+     /// cross-core MESI cache-line bouncing on concurrent published point reads,
+     /// `M-14`).
+     backing: ShardedRwLock<Option<backing::BackingRead>>,
++    /// Shut by a save that waits for the walks in progress, so no new one
++    /// begins. Taken before `backing`, and only for the start of a walk.
++    new_walks: RwLock<()>,
+     backing_revision: AtomicU64,
+     /// Removals whose WAL record was appended while a reader held the backing.
+     /// The next holder of the backing lock folds them into its proof.
+@@ -916,6 +919,7 @@ impl SegmentManager {
+             physical_root_cache: parking_lot::Mutex::new(None),
+             opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
+             backing: ShardedRwLock::new(None),
++            new_walks: RwLock::new(()),
+             backing_revision: AtomicU64::new(0),
+             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
+             collection: collection.into(),
+diff --git a/crates/reddb-engine/src/storage/manager/backing.rs b/crates/reddb-engine/src/storage/manager/backing.rs
+index fa64003492..25b547c03d 100644
+--- a/crates/reddb-engine/src/storage/manager/backing.rs
++++ b/crates/reddb-engine/src/storage/manager/backing.rs
+@@ -152,9 +152,55 @@ pub(super) struct BackingRead {
+     pub max_entity_id: Option<u64>,
+     pub format_version: u32,
+     pub read_bytes_max: usize,
+-    pub removed: HashSet<EntityId>,
++    /// Shared with the walks in progress, so a removal copies the set once
++    /// for them instead of changing what they see.
++    pub removed: Arc<HashSet<EntityId>>,
+     // Bounded subset of tombstones whose physical delete was appended to the WAL.
+     logged_removals: HashSet<EntityId>,
++    /// Held by every [`BaseWalk`]; tells a save whether a pin of `source` is a
++    /// walk, which ends, or a handle that somebody keeps.
++    walks: Arc<()>,
++}
++
++/// What a walk of a collection reads, taken at one moment under the base's
++/// lock and used without it: the base, the rows removed from it, and the rows
++/// in memory with the segments that hold them.
++///
++/// Nothing here changes while the walk runs. A save can't change the base in
++/// place while `source` is pinned. A save that installs a new base replaces
++/// the segments and leaves the old ones, with their rows, to the walk. A row
++/// that is removed meanwhile stays known by its ID in `resident`, so its older
++/// copy in the base is never taken for the row.
++pub(super) struct BaseWalk {
++    // Dropped before `_walk`: without walks, no walk pins the source.
++    source: Arc<dyn CollectionRead + Send + Sync>,
++    format_version: u32,
++    read_bytes_max: usize,
++    removed: Arc<HashSet<EntityId>>,
++    segments: Vec<Arc<ShardedRwLock<GrowingSegment>>>,
++    /// The rows in memory, once each and by ID after `in_id_order`.
++    resident: Vec<EntityId>,
++    _walk: Arc<()>,
++}
++
++impl BaseWalk {
++    /// Apart from taking the walk, so the sorting doesn't hold the base's lock.
++    fn in_id_order(mut self) -> Self {
++        self.resident.sort_unstable();
++        self.resident.dedup();
++        self
++    }
++
++    /// `SegmentManager::get_with` for the segments of this walk.
++    fn get_with<T>(&self, id: EntityId, visit: impl FnOnce(&UnifiedEntity) -> T) -> Option<T> {
++        for segment in &self.segments {
++            let segment = segment.read();
++            if let Some(entity) = segment.get(id) {
++                return Some(visit(entity));
++            }
++        }
++        None
++    }
+ }
+ 
+ /// Borrowed view of a collection's pinned immutable backing generation and
+@@ -554,6 +600,35 @@ impl SegmentManager {
+         }))
+     }
+ 
++    /// The base's lock for a caller that begins a walk.
++    fn backing_for_a_walk(&self) -> ShardedRwLockReadGuard<'_, Option<BackingRead>> {
++        let _open = self.new_walks.read();
++        self.backing.read()
++    }
++
++    /// Everything a walk of the collection reads. The caller holds the base's
++    /// lock, so no row is between memory and `removed` at this moment.
++    fn base_walk(&self, backing: &BackingRead) -> BaseWalk {
++        let (growing, sealed) = self.segments_at_once();
++        let segments: Vec<_> = growing.into_iter().chain(sealed).collect();
++        let mut resident = Vec::new();
++        for segment in &segments {
++            segment.read().for_each_fast(|entity| {
++                resident.push(entity.id);
++                true
++            });
++        }
++        BaseWalk {
++            source: Arc::clone(&backing.source),
++            format_version: backing.format_version,
++            read_bytes_max: backing.read_bytes_max,
++            removed: Arc::clone(&backing.removed),
++            segments,
++            resident,
++            _walk: Arc::clone(&backing.walks),
++        }
++    }
++
+     pub fn has_backing(&self) -> bool {
+         self.backing.read().is_some()
+     }
+@@ -1043,8 +1118,9 @@ impl SegmentManager {
+             max_entity_id,
+             format_version,
+             read_bytes_max,
+-            removed: HashSet::new(),
++            removed: Arc::default(),
+             logged_removals: HashSet::new(),
++            walks: Arc::default(),
+         });
+         self.backing_revision.fetch_add(1, Ordering::Relaxed);
+         self.unconfirmed_removals.lock().clear();
+@@ -1122,23 +1198,47 @@ impl SegmentManager {
+         update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
+     ) -> Option<T> {
+         let wait = self.backing_delta_wait(wait_max);
+-        let mut backing = self.backing.try_write_for(wait)?;
++        let deadline = std::time::Instant::now() + wait;
++        // Walks pin the source without the lock, and end. No new one begins
++        // from here on. The lock isn't held while those in progress are waited
++        // for, or each read of one row would wait as long.
++        let _no_new_walks = self.new_walks.try_write_for(wait)?;
++        let walking = |backing: &Option<BackingRead>| {
++            backing
++                .as_ref()
++                .is_some_and(|backing| Arc::strong_count(&backing.walks) > 1)
++        };
++        let mut backing = loop {
++            if !walking(&self.backing.read()) {
++                let rest = deadline.saturating_duration_since(std::time::Instant::now());
++                let backing = self.backing.try_write_for(rest)?;
++                // One that had the lock already can have pinned the source.
++                if !walking(&backing) {
++                    break backing;
++                }
++            }
++            if std::time::Instant::now() >= deadline {
++                return None;
++            }
++            std::thread::sleep(std::time::Duration::from_micros(100));
++        };
+         let backing = backing.as_mut()?;
+         self.fold_unconfirmed_removals(backing);
+         if backing.root_page != root_page
+             || backing.removed.len() > max_removals
+             || backing.removed.len() != backing.logged_removals.len()
+-            || Arc::get_mut(&mut backing.source).is_none()
+         {
+             return None;
+         }
++        // Another handle can stay for long.
++        Arc::get_mut(&mut backing.source)?;
+         self.backing_revision.fetch_add(1, Ordering::Relaxed);
+         let (result, published) = update(backing.source.as_ref(), &backing.removed);
+         if let Some((root_page, total_entities)) = published {
+             backing.root_page = root_page;
+             backing.total_entities = total_entities;
+             backing.max_entity_id = backing.source.max_entity_id().map(|id| id.raw());
+-            backing.removed.clear();
++            backing.removed = Arc::default();
+             backing.logged_removals.clear();
+             self.unconfirmed_removals.lock().clear();
+         }
+@@ -1493,11 +1593,14 @@ impl SegmentManager {
+         time_filter: Option<SealedTimeFilter<'_>>,
+         mut callback: impl FnMut(&UnifiedEntity) -> bool,
+     ) -> Result<(), StoreError> {
+-        let backing_guard = self.backing.read();
+-        let Some(backing) = backing_guard.as_ref() else {
++        let backing_guard = self.backing_for_a_walk();
++        let Some(base) = backing_guard.as_ref() else {
+             self.for_each_entity(callback);
+             return Ok(());
+         };
++        let walk = self.base_walk(base);
++        drop(backing_guard);
++        let backing = &walk.in_id_order();
+         self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |entity| {
+             callback(&entity)
+         })
+@@ -1530,8 +1633,8 @@ impl SegmentManager {
+             Option<Metadata>,
+         ) -> bool,
+     ) -> Result<(), StoreError> {
+-        let guard = self.backing.read();
+-        let Some(backing) = guard.as_ref() else {
++        let guard = self.backing_for_a_walk();
++        let Some(base) = guard.as_ref() else {
+             self.for_each_entity(|entity| {
+                 visit(
+                     entity.id,
+@@ -1541,6 +1644,9 @@ impl SegmentManager {
+             });
+             return Ok(());
+         };
++        let walk = self.base_walk(base);
++        drop(guard);
++        let backing = &walk.in_id_order();
+         self.try_for_each_backed_entity_with_projection(
+             backing,
+             limit_bytes,
+@@ -1565,22 +1671,21 @@ impl SegmentManager {
+         spec: &GroupAggProjectionSpec<'_>,
+         mut visit: impl FnMut(ProjectedGroupScanItem<'_>) -> bool,
+     ) -> Result<(), StoreError> {
+-        let backing_guard = self.backing.read();
+-        let Some(backing) = backing_guard.as_ref() else {
++        let backing_guard = self.backing_for_a_walk();
++        let Some(base) = backing_guard.as_ref() else {
+             self.scan_for_each(snapshot, |entity| {
+                 visit(ProjectedGroupScanItem::Entity(entity))
+             });
+             return Ok(());
+         };
++        let walk = self.base_walk(base);
++        drop(backing_guard);
++        let backing = &walk.in_id_order();
+         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
+         let format_version = backing.format_version;
+         let table_name = self.collection.as_str();
+ 
+-        let mut identities = Vec::new();
+-        self.for_each_entity(|entity| {
+-            identities.push(entity.id);
+-            true
+-        });
++        let identities = backing.resident.as_slice();
+ 
+         let mut vocab_cache = LeafVocabCache::default();
+         let mut sealed_cache = Some(SealedBlockCache::default());
+@@ -1668,10 +1773,8 @@ impl SegmentManager {
+                 }
+             }
+             if !identities.is_empty() {
+-                identities.sort_unstable();
+-                identities.dedup();
+-                for id in identities {
+-                    let result = self.get_with(id, |entity| {
++                for &id in identities {
++                    let result = backing.get_with(id, |entity| {
+                         if !Self::scan_entity_visible(snapshot, entity) {
+                             return Ok(true);
+                         }
+@@ -1724,9 +1827,7 @@ impl SegmentManager {
+             return Ok(());
+         }
+ 
+-        identities.sort_unstable();
+-        identities.dedup();
+-        let mut identities = identities.into_iter().peekable();
++        let mut identities = identities.iter().copied().peekable();
+ 
+         while !stopped {
+             let base = cursor.peek_id()?;
+@@ -1736,7 +1837,7 @@ impl SegmentManager {
+                     cursor.skip_record()?;
+                 }
+                 identities.next();
+-                let result = self.get_with(id, |entity| {
++                let result = backing.get_with(id, |entity| {
+                     if !Self::scan_entity_visible(snapshot, entity) {
+                         return Ok(true);
+                     }
+@@ -1907,8 +2008,8 @@ impl SegmentManager {
+             ..Default::default()
+         };
+ 
+-        let backing_guard = self.backing.read();
+-        let Some(backing) = backing_guard.as_ref() else {
++        let backing_guard = self.backing_for_a_walk();
++        let Some(base) = backing_guard.as_ref() else {
+             self.scan_for_each(snapshot, |entity| {
+                 metrics.overlay_rows += 1;
+                 visit(BorrowedDocumentScanItem::Entity(entity))
+@@ -1925,15 +2026,14 @@ impl SegmentManager {
+             return Ok(metrics);
+         };
+ 
++        let walk = self.base_walk(base);
++        drop(backing_guard);
++        let backing = &walk.in_id_order();
+         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
+         let format_version = backing.format_version;
+         let table_name = self.collection.as_str();
+ 
+-        let mut identities = Vec::new();
+-        self.for_each_entity(|entity| {
+-            identities.push(entity.id);
+-            true
+-        });
++        let identities = backing.resident.as_slice();
+         let overlay_set: HashSet<EntityId> = if identities.is_empty() {
+             HashSet::new()
+         } else {
+@@ -2014,10 +2114,8 @@ impl SegmentManager {
+                     }
+                 }
+                 if !stopped && !identities.is_empty() {
+-                    identities.sort_unstable();
+-                    identities.dedup();
+-                    for id in identities {
+-                        let result = self.get_with(id, |entity| {
++                    for &id in identities {
++                        let result = backing.get_with(id, |entity| {
+                             if !Self::scan_entity_visible(snapshot, entity) {
+                                 metrics.invisible_rows += 1;
+                                 return Ok(true);
+@@ -2118,10 +2216,8 @@ impl SegmentManager {
+                 }
+             }
+             if !stopped && !identities.is_empty() {
+-                identities.sort_unstable();
+-                identities.dedup();
+-                for id in identities {
+-                    let result = self.get_with(id, |entity| {
++                for &id in identities {
++                    let result = backing.get_with(id, |entity| {
+                         if !Self::scan_entity_visible(snapshot, entity) {
+                             metrics.invisible_rows += 1;
+                             return Ok(true);
+@@ -2199,10 +2295,13 @@ impl SegmentManager {
+         let clones_before = crate::storage::page_cache::owned_page_clone_hits_total();
+         let borrowed_before = crate::storage::page_cache::borrowed_page_stats_snapshot();
+ 
+-        let backing_guard = self.backing.read();
++        // Taken once, so the leaves and the rows in memory belong together.
++        let backing_guard = self.backing_for_a_walk();
++        let walk = backing_guard.as_ref().map(|base| self.base_walk(base));
++        drop(backing_guard);
+         let ssi_active = snapshot.is_some_and(|ctx| ctx.serializable_reader.is_some());
+         let leaf_ids = if workers > 1 && !ssi_active {
+-            if let Some(backing) = backing_guard.as_ref() {
++            if let Some(backing) = walk.as_ref() {
+                 backing.source.collect_borrowed_leaf_page_ids()?
+             } else {
+                 None
+@@ -2217,7 +2316,7 @@ impl SegmentManager {
+             .is_some_and(|ids| ids.len() >= morsel_size.saturating_mul(2));
+ 
+         if !can_parallel {
+-            drop(backing_guard);
++            drop(walk);
+             let mut acc = init_acc();
+             let metrics = self.try_scan_borrowed_documents(snapshot, limit_bytes, |item| {
+                 visit_item(&mut acc, 0, item)
+@@ -2225,7 +2324,7 @@ impl SegmentManager {
+             return Ok((vec![acc], metrics));
+         }
+ 
+-        let backing = backing_guard.as_ref().expect("checked backing");
++        let backing = &walk.expect("checked backing").in_id_order();
+         let leaf_ids = leaf_ids.expect("checked leaf_ids");
+         let total_chunks = leaf_ids.len().div_ceil(morsel_size);
+         let active_workers = workers.min(total_chunks).max(1);
+@@ -2233,11 +2332,7 @@ impl SegmentManager {
+         let format_version = backing.format_version;
+         let table_name = self.collection.as_str();
+ 
+-        let mut identities = Vec::new();
+-        self.for_each_entity(|entity| {
+-            identities.push(entity.id);
+-            true
+-        });
++        let identities = backing.resident.as_slice();
+         let overlay_set: HashSet<EntityId> = if identities.is_empty() {
+             HashSet::new()
+         } else {
+@@ -2406,12 +2501,10 @@ impl SegmentManager {
+ 
+         // Visit resident overlay rows cleanly after base leaf morsels complete.
+         if !stop_all.load(Ordering::Acquire) && !identities.is_empty() {
+-            identities.sort_unstable();
+-            identities.dedup();
+             let mut overlay_acc = init_acc();
+             let overlay_chunk = total_chunks;
+-            for id in identities {
+-                let result = self.get_with(id, |entity| {
++            for &id in identities {
++                let result = backing.get_with(id, |entity| {
+                     if !Self::scan_entity_visible(snapshot, entity) {
+                         metrics.invisible_rows += 1;
+                         return Ok(true);
+@@ -2464,14 +2557,17 @@ impl SegmentManager {
+         let Some(counters) = counters else {
+             return self.try_for_each_entity_with_time(limit_bytes, time_filter, visit);
+         };
+-        let guard = self.backing.read();
+-        let Some(backing) = guard.as_ref() else {
++        let guard = self.backing_for_a_walk();
++        let Some(base) = guard.as_ref() else {
+             self.for_each_entity(|entity| {
+                 counters.resident += 1;
+                 visit(entity)
+             });
+             return Ok(());
+         };
++        let walk = self.base_walk(base);
++        drop(guard);
++        let backing = &walk.in_id_order();
+         self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |row| {
+             match &row {
+                 std::borrow::Cow::Borrowed(_) => counters.resident += 1,
+@@ -2483,7 +2579,7 @@ impl SegmentManager {
+ 
+     fn try_for_each_backed_entity(
+         &self,
+-        backing: &BackingRead,
++        backing: &BaseWalk,
+         limit_bytes: usize,
+         skip: usize,
+         time_filter: Option<SealedTimeFilter<'_>>,
+@@ -2501,7 +2597,7 @@ impl SegmentManager {
+ 
+     fn try_for_each_backed_entity_with_projection(
+         &self,
+-        backing: &BackingRead,
++        backing: &BaseWalk,
+         limit_bytes: usize,
+         mut skip: usize,
+         time_filter: Option<SealedTimeFilter<'_>>,
+@@ -2513,14 +2609,8 @@ impl SegmentManager {
+         ) -> bool,
+     ) -> Result<(), StoreError> {
+         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
+-        let mut identities = Vec::new();
+-        self.for_each_entity(|entity| {
+-            identities.push(entity.id);
+-            true
+-        });
+-        identities.sort_unstable();
+-        identities.dedup();
+-        let mut identities = identities.into_iter().peekable();
++        let identities = backing.resident.as_slice();
++        let mut identities = identities.iter().copied().peekable();
+         let mut cursor = backing.source.cursor()?;
+         // Always reuse a single bounded decoded block across adjacent selectors
+         // in the same scan — not only when a time_filter is active — so full
+@@ -2534,7 +2624,7 @@ impl SegmentManager {
+                     cursor.skip_record()?;
+                 }
+                 identities.next();
+-                let result = self.get_with(id, |entity| {
++                let result = backing.get_with(id, |entity| {
+                     if skip > 0 {
+                         skip -= 1;
+                         return Ok(true);
+@@ -2605,7 +2695,7 @@ impl SegmentManager {
+         limit: usize,
+         limit_bytes: usize,
+     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
+-        let backing_guard = self.backing.read();
++        let backing_guard = self.backing_for_a_walk();
+         let total = self.count();
+         if offset >= total || limit == 0 {
+             return Ok((total, Vec::new()));
+@@ -2633,7 +2723,8 @@ impl SegmentManager {
+             items.push(entity.into_owned());
+             items.len() < limit
+         };
+-        if let Some(backing) = backing_guard.as_ref() {
++        if let Some(base) = backing_guard.as_ref() {
++            let backing = &self.base_walk(base).in_id_order();
+             self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
+         } else {
+             let mut skip = offset;
+@@ -2680,7 +2771,7 @@ impl SegmentManager {
+         let mut retained_bytes = 0_usize;
+         let mut items = Vec::new();
+         let mut error = None;
+-        let backing_guard = self.backing.read();
++        let backing_guard = self.backing_for_a_walk();
+         let mut capture = |mut entity: std::borrow::Cow<'_, UnifiedEntity>| {
+             if !Self::scan_entity_visible(snapshot, &entity) || !predicate(&entity) {
+                 return true;
+@@ -2708,7 +2799,8 @@ impl SegmentManager {
+             items.push(entity.into_owned());
+             true
+         };
+-        if let Some(backing) = backing_guard.as_ref() {
++        if let Some(base) = backing_guard.as_ref() {
++            let backing = &self.base_walk(base).in_id_order();
+             self.try_for_each_backed_entity(backing, limit_bytes, 0, None, &mut capture)?;
+         } else {
+             self.for_each_entity_in_id_order(|entity| capture(std::borrow::Cow::Borrowed(entity)));
+@@ -3172,7 +3264,7 @@ impl SegmentManager {
+         id: EntityId,
+     ) {
+         if let Some(backing) = backing.as_mut() {
+-            backing.removed.insert(id);
++            Arc::make_mut(&mut backing.removed).insert(id);
+             backing.logged_removals.remove(&id);
+             // A confirmation still waiting belongs to an earlier removal of this row.
+             self.unconfirmed_removals
+diff --git a/crates/reddb-engine/tests/bounded_paged_read.rs b/crates/reddb-engine/tests/bounded_paged_read.rs
+index e05979ac5d..a03fefc73f 100644
+--- a/crates/reddb-engine/tests/bounded_paged_read.rs
++++ b/crates/reddb-engine/tests/bounded_paged_read.rs
+@@ -1543,3 +1543,202 @@ fn copying_a_collection_encodes_one_changed_row_at_a_time() {
+         .collect();
+     assert_eq!(copied, expected);
+ }
++
++/// Rows of one number each. Their versions have IDs of their own, as an
++/// `UPDATE` writes them.
++fn numbered(id: u64, number: i64, xmax: u64) -> UnifiedEntity {
++    use reddb_engine::storage::entity::{EntityData, RowData};
++    let mut entity = UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![]);
++    entity.data = EntityData::Row(RowData::with_names(
++        vec![reddb_types::Value::Integer(number)],
++        vec!["number".into()],
++    ));
++    entity.set_xmax(xmax);
++    entity
++}
++
++fn number_of(entity: &UnifiedEntity) -> i64 {
++    use reddb_engine::storage::entity::EntityData;
++    match &entity.data {
++        EntityData::Row(row) => match row.get_field("number") {
++            Some(reddb_types::Value::Integer(number)) => *number,
++            other => panic!("row {} has {other:?}", entity.id.raw()),
++        },
++        _ => panic!("not a row"),
++    }
++}
++
++fn saved(rows: impl IntoIterator<Item = UnifiedEntity>) -> Arc<PagedCollection<Pages>> {
++    let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
++    for entity in rows {
++        tree.insert(
++            &entity.id.raw().to_be_bytes(),
++            &serialize_entity_record(&entity, None, 11),
++        )
++        .expect("saved row");
++    }
++    Arc::new(PagedCollection::new(tree))
++}
++
++#[test]
++fn a_walk_keeps_its_rows_while_saves_take_them_out_of_memory() {
++    use reddb_engine::storage::manager::SegmentManager;
++
++    // (live rows, their sum), and the same rows once more by ID.
++    fn read(
++        manager: &SegmentManager,
++        mut at_the_first_row: impl FnMut(),
++    ) -> (usize, i64, Vec<u64>) {
++        let (mut count, mut sum, mut ids) = (0, 0, Vec::new());
++        manager
++            .try_for_each_entity(128 * 1024, |entity| {
++                if ids.is_empty() {
++                    at_the_first_row();
++                }
++                ids.push(entity.id.raw());
++                if entity.xmax == 0 {
++                    count += 1;
++                    sum += number_of(entity);
++                }
++                true
++            })
++            .expect("walk");
++        ids.retain(|id| ![10, 290].contains(id));
++        (count, sum, ids)
++    }
++
++    let manager = SegmentManager::new("rows");
++    manager.install_backing(
++        saved((1..=300).map(|id| numbered(id, 1, 0))),
++        7,
++        11,
++        128 * 1024,
++        300,
++    );
++    // Two updates on both sides of the walk, committed before it and not saved.
++    for (old, new) in [(10, 301), (290, 302)] {
++        manager.update(numbered(old, 1, 5)).expect("old version");
++        manager.insert(numbered(new, 100, 0)).expect("new version");
++    }
++    let before = read(&manager, || ());
++    assert_eq!((before.0, before.1), (300, 298 + 200));
++
++    let during = read(&manager, || {
++        // Two updates during the walk.
++        for (old, new) in [(20, 303), (280, 304)] {
++            manager.update(numbered(old, 1, 9)).expect("old version");
++            manager
++                .insert(numbered(new, 1_000, 0))
++                .expect("new version");
++        }
++        // The cleanup removes the versions replaced before the walk.
++        for old in [10, 290] {
++            assert!(manager.delete(EntityId::new(old)).expect("cleanup"));
++        }
++        // Two saves put all of it into new bases and empty the memory.
++        for round in 0..2 {
++            let rows = (1..=304)
++                .filter(|id| ![10, 290].contains(id))
++                .map(|id| match id {
++                    20 | 280 => numbered(id, 1, 9),
++                    301 | 302 => numbered(id, 100, 0),
++                    303 | 304 => numbered(id, 1_000 + round, 0),
++                    id => numbered(id, 1, 0),
++                });
++            manager.install_backing(saved(rows), 8 + round as u32, 11, 128 * 1024, 302);
++        }
++    });
++    assert_eq!(during, before, "the walk mixed two states of the table");
++
++    let after = read(&manager, || ());
++    assert_eq!((after.0, after.1), (300, 296 + 200 + 2_002));
++}
++
++#[test]
++fn a_walk_holds_up_no_writer_and_only_the_save_that_changes_its_base() {
++    use reddb_engine::storage::manager::SegmentManager;
++
++    let manager = SegmentManager::new("rows");
++    manager.install_backing(
++        saved((1..=50).map(|id| numbered(id, 1, 0))),
++        7,
++        11,
++        128 * 1024,
++        50,
++    );
++    let in_place = || manager.try_with_unshared_backing_delta(7, 8, |_| ((), None));
++    assert!(in_place().is_some(), "nobody reads");
++    let mut rows = 0;
++    manager
++        .try_for_each_entity(128 * 1024, |_| {
++            rows += 1;
++            if rows == 1 {
++                // On this thread, so a lock held by the walk would never end.
++                manager.insert(numbered(51, 1, 0)).expect("insert");
++                assert!(manager.delete(EntityId::new(2)).expect("delete"));
++                manager.confirm_logged_removals(&[EntityId::new(2)]);
++                assert!(in_place().is_none(), "the walk reads these pages");
++                assert!(!manager.backing_is_free());
++                // The save gave up. A walk that begins now is not kept out.
++                let mut later = 0;
++                manager
++                    .try_for_each_entity(128 * 1024, |_| {
++                        later += 1;
++                        true
++                    })
++                    .expect("later walk");
++                assert_eq!(later, 50, "one row more and one less");
++            }
++            true
++        })
++        .expect("walk");
++    assert_eq!(rows, 50, "the rows of the moment when the walk began");
++    assert!(manager.backing_is_free());
++    assert!(in_place().is_some(), "the walk is over");
++}
++
++/// The save doesn't hold the base's lock while it waits for a walk to end.
++#[test]
++fn a_read_of_one_row_does_not_wait_for_a_save_that_waits_for_a_walk() {
++    use reddb_engine::storage::manager::SegmentManager;
++    use std::time::{Duration, Instant};
++
++    let manager = SegmentManager::new("rows");
++    // A save waits longer for a walk of a large table: here for three seconds.
++    manager.install_backing(
++        saved((1..=50).map(|id| numbered(id, 1, 0))),
++        7,
++        11,
++        128 * 1024,
++        200_000,
++    );
++    let waited = std::thread::scope(|scope| {
++        let mut save = None;
++        let mut waited = Duration::ZERO;
++        manager
++            .try_for_each_entity(128 * 1024, |_| {
++                if save.is_none() {
++                    save = Some(scope.spawn(|| {
++                        manager
++                            .try_with_unshared_backing_delta(7, 8, |_| ((), None))
++                            .is_some()
++                    }));
++                    std::thread::sleep(Duration::from_millis(200));
++                    let began = Instant::now();
++                    let row = manager.try_get(EntityId::new(2), 128 * 1024).expect("read");
++                    assert!(row.is_some());
++                    waited = began.elapsed();
++                    assert!(
++                        save.as_ref().is_some_and(|save| !save.is_finished()),
++                        "the save did not wait for the walk"
++                    );
++                }
++                true
++            })
++            .expect("walk");
++        let saved = save.expect("save").join().expect("save");
++        assert!(saved, "the save had time until the walk ended");
++        waited
++    });
++    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
++}
+diff --git a/crates/reddb-server/src/runtime/paged_btree_index.rs b/crates/reddb-server/src/runtime/paged_btree_index.rs
+index a457e90fc9..e2d431acd4 100644
+--- a/crates/reddb-server/src/runtime/paged_btree_index.rs
++++ b/crates/reddb-server/src/runtime/paged_btree_index.rs
+@@ -7035,7 +7035,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn maintenance_removal_does_not_queue_behind_a_walk_of_the_collection() {
++    fn maintenance_removes_a_row_beside_a_walk_that_still_reads_it() {
+         use std::time::{Duration, Instant};
+ 
+         let (_directory, runtime, _options) = fixture();
+@@ -7051,47 +7051,48 @@ mod tests {
+                 true
+             })
+             .expect("row ids");
+-        let victim = ids[0];
++        // The walk stops on the first row, so it reads this one afterwards.
++        let victim = *ids.last().expect("a row");
++        assert_ne!(victim, ids[0], "the walk needs a row to stop on");
+         let (walking, started) = std::sync::mpsc::channel();
+         let (finish, finished) = std::sync::mpsc::channel::<()>();
+         std::thread::scope(|scope| {
+             // A statement is part-way through walking the collection.
+             let walk = &manager;
+-            scope.spawn(move || {
+-                let mut reported = false;
+-                walk.try_for_each_entity(usize::MAX, |_| {
+-                    if !reported {
+-                        reported = true;
++            let walked = scope.spawn(move || {
++                let mut seen = Vec::new();
++                walk.try_for_each_entity(usize::MAX, |entity| {
++                    if seen.is_empty() {
+                         walking.send(()).expect("walk started");
+                         finished
+                             .recv_timeout(Duration::from_secs(30))
+                             .expect("walk released");
+                     }
++                    seen.push(entity.id);
+                     true
+                 })
+                 .expect("walk");
++                seen
+             });
+             started.recv().expect("walk in flight");
+ 
+-            // Maintenance gives up on the row instead of waiting for the walk.
++            // Maintenance neither waits for the walk nor leaves the row.
+             let began = Instant::now();
+             let removed = store
+                 .delete_batch_between_walks("ordered_rows", &[victim])
+                 .expect("maintenance removal");
+-            assert!(removed.is_empty(), "the walk still excludes the removal");
++            assert_eq!(removed, vec![victim], "the walk held up the removal");
+             assert!(
+                 began.elapsed() < Duration::from_secs(2),
+                 "maintenance waited for the walk"
+             );
+-            // No writer is left queued: other readers of the collection go on.
+-            assert!(manager.try_get(victim, usize::MAX).expect("read").is_some());
++            // Other readers of the collection go on, without the row.
++            assert!(manager.try_get(victim, usize::MAX).expect("read").is_none());
+ 
+             finish.send(()).expect("release the walk");
++            let seen = walked.join().expect("walk thread");
++            assert_eq!(seen, ids, "the walk reads the rows it began with");
+         });
+-        let removed = store
+-            .delete_batch_between_walks("ordered_rows", &[victim])
+-            .expect("maintenance removal");
+-        assert_eq!(removed, vec![victim]);
+     }
+ 
+     #[test]
+diff --git a/crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs b/crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs
+index af41cfe062..9130758787 100644
+--- a/crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs
++++ b/crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs
+@@ -145,8 +145,32 @@ impl HeldScan {
+         Self { release, thread }
+     }
+ 
+-    /// A scan that stops on the first row it visits, resident or not, holding
+-    /// the collection's base lock (and, on a resident row, a segment lock).
++    /// A reader that holds the base's lock itself, which a scan does only while
++    /// it begins. Installing a copy waits for it.
++    fn start_locked(runtime: &RedDBRuntime, table: &str) -> Self {
++        let manager = runtime
++            .db()
++            .store()
++            .get_collection(table)
++            .expect("read table");
++        let (entered, entered_rx) = mpsc::channel();
++        let (release, release_rx) = mpsc::channel::<()>();
++        let thread = std::thread::spawn(move || {
++            manager
++                .try_with_pinned_backing(|_| {
++                    let _ = entered.send(());
++                    let _ = release_rx.recv();
++                    Ok(())
++                })
++                .expect("reader")
++                .expect("the table must have a base");
++        });
++        entered_rx.recv().expect("the reader began");
++        Self { release, thread }
++    }
++
++    /// A scan that stops on the first row it visits, resident or not, pinning
++    /// the collection's base (and, on a resident row, holding a segment lock).
+     fn start_any(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
+         let manager = runtime
+             .db()
+@@ -1517,7 +1541,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
+     });
+     // `late` has no base yet; a scan of it keeps its first base from being
+     // installed. A reader of `copied` arrives once the copy is made, before
+-    // its base is locked for installation.
++    // its base is locked for installation: the copy is installed beside it.
+     // Held until the checkpoint returns: one that ended during the wait for
+     // the scans of `ratings` and `side` let the first base be installed.
+     let late_scan =
+@@ -1526,7 +1550,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
+         let reader = runtime.clone();
+         set_checkpoint_hook(move || {
+             // Every row of `copied` changed and is resident: the scan stops
+-            // on the first one, holding the base's lock all the same.
++            // on the first one and keeps the old base for itself.
+             HeldScan::start_any(&reader, "copied", Duration::from_secs(3)).abandon();
+         });
+     }
+@@ -1534,7 +1558,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
+     if let Some(scan) = late_scan {
+         scan.release();
+     }
+-    expect_deferred(deferred, &["copied", "ratings", "side"], "second deferral");
++    expect_deferred(deferred, &["ratings", "side"], "second deferral");
+     stop_after(&scenario, "after-second-deferral");
+ 
+     // More changes, then an operator's checkpoint while both scans still run.
+@@ -2546,7 +2570,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
+                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
+             ))
+             .expect("create table");
+-        // Leave unchanged rows on disk for HeldScan to pin.
++        // Leave unchanged rows on disk for the reader to hold.
+         load(&runtime, table, 0, CHANGED * 2);
+     }
+     runtime.checkpoint().expect("baseline checkpoint");
+@@ -2573,7 +2597,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
+     }
+     let scans: Vec<HeldScan> = tables
+         .iter()
+-        .map(|table| HeldScan::start_on(&runtime, table, None))
++        .map(|table| HeldScan::start_locked(&runtime, table))
+         .collect();
+     // Three checkpoints that leave the WAL uncut make the next one due. They
+     // wait half a second in all for readers; the rest of their time is the
+@@ -2756,3 +2780,278 @@ fn unbounded_deferral() {
+     let reopened = open_profile(&path, Profile::Unbounded);
+     expect(&reopened, "unbounded, reopened");
+ }
++
++/// A read of all of `ratings` as of the moment it starts. It stops on its first
++/// base row until released, then goes on slowly.
++#[cfg(target_os = "linux")]
++struct LongRead {
++    release: mpsc::Sender<()>,
++    thread: std::thread::JoinHandle<Vec<(i64, i64)>>,
++}
++
++#[cfg(target_os = "linux")]
++impl LongRead {
++    fn start(runtime: &RedDBRuntime) -> Self {
++        let manager = runtime
++            .db()
++            .store()
++            .get_collection("ratings")
++            .expect("ratings");
++        assert!(manager.has_backing(), "the table must be read from disk");
++        // Not on a row in memory: see `HeldScan::start_on`.
++        let mut resident = std::collections::HashSet::new();
++        manager.for_each_entity(|entity| {
++            resident.insert(entity.id);
++            true
++        });
++        let (snapshot, retention) = runtime.snapshot_manager().fresh_retained_snapshot();
++        let (entered, entered_rx) = mpsc::channel();
++        let (release, release_rx) = mpsc::channel::<()>();
++        let thread = std::thread::spawn(move || {
++            // The cleanup keeps every version this read may still need.
++            let _retention = retention;
++            let schema = manager.column_schema();
++            let position = |name: &str| {
++                schema
++                    .as_deref()
++                    .and_then(|columns| columns.iter().position(|column| column == name))
++                    .expect("column")
++            };
++            let (id_at, score_at) = (position("id"), position("score"));
++            let mut rows = Vec::new();
++            let mut stopped = false;
++            manager
++                .try_for_each_entity(usize::MAX, |entity| {
++                    if !resident.contains(&entity.id) {
++                        if !stopped {
++                            stopped = true;
++                            entered.send(()).expect("the test waits for the read");
++                            // A cleanup or a save that waits for the read
++                            // would otherwise wait for good.
++                            assert_ne!(
++                                release_rx.recv_timeout(Duration::from_secs(120)),
++                                Err(mpsc::RecvTimeoutError::Timeout),
++                                "something waited for the read"
++                            );
++                        } else if rows.len() % 256 == 0 {
++                            std::thread::sleep(Duration::from_millis(5));
++                        }
++                    }
++                    if snapshot.sees(entity.xmin, entity.xmax) {
++                        let row = entity.data.as_row().expect("table row");
++                        let value = |name: &str, at: usize| {
++                            integer(row.get_field(name).or_else(|| row.columns.get(at)))
++                        };
++                        rows.push((value("id", id_at), value("score", score_at)));
++                    }
++                    true
++                })
++                .expect("long read");
++            rows.sort_unstable();
++            rows
++        });
++        entered_rx.recv().expect("the read began");
++        Self { release, thread }
++    }
++
++    fn release(&self) {
++        self.release.send(()).expect("the read is stopped");
++    }
++
++    fn finish(self) -> Vec<(i64, i64)> {
++        self.thread.join().expect("long read")
++    }
++}
++
++/// The rows of `ratings` as `LongRead` returns them.
++#[cfg(target_os = "linux")]
++fn ratings_of(model: &Model) -> Vec<(i64, i64)> {
++    model["ratings"]
++        .iter()
++        .map(|(id, (score, _))| (*id, *score))
++        .collect()
++}
++
++/// A long read, the cleanup of old row versions and saves, all at once. The
++/// read must return the table as it was when the read began. Then the process
++/// is killed: after the read, or inside a save that runs beside another read.
++#[cfg(target_os = "linux")]
++fn long_read_beside_cleanup_and_saves(directory: &Path, stage: &str, deadline: &Deadline) {
++    const READ_ROWS: i64 = 20_000;
++    let runtime = open(&directory.join("store.rdb"));
++    let mut scenario = Scenario {
++        runtime: &runtime,
++        model: Model::new(),
++    };
++    scenario.create("ratings");
++    scenario.create("side");
++    scenario.sql("CREATE INDEX ratings_score ON ratings (score)");
++    scenario.insert("ratings", 0..READ_ROWS, |id| id % 7);
++    scenario.insert("side", 0..500, |id| id % 5);
++    // Old versions that a save has put into the base ...
++    scenario.add_score("ratings", 8_000..8_200, 100);
++    runtime.checkpoint().expect("baseline checkpoint");
++    // ... and some that are only in memory, all ahead of where the read stops.
++    // Their copies in the base still look like current rows.
++    scenario.add_score("ratings", 12_000..12_400, 100);
++    scenario.delete("ratings", 19_000..19_300);
++
++    let manager = runtime
++        .db()
++        .store()
++        .get_collection("ratings")
++        .expect("ratings");
++    // Runs the cleanup until only `rows` rows are left of the table.
++    let clean_up_to = |rows: usize, what: &str| {
++        let started = Instant::now();
++        while manager.count() > rows && started.elapsed() < Duration::from_secs(60) {
++            runtime.try_reclaim_history_burst_for_test();
++        }
++        assert_eq!(manager.count(), rows, "{what}");
++    };
++
++    deadline.step("the read begins");
++    let at_the_start = ratings_of(&scenario.model);
++    let live = at_the_start.len();
++    assert!(
++        manager.count() > live,
++        "there must be something to clean up"
++    );
++    let read = LongRead::start(&runtime);
++    deadline.step("cleanup beside the stopped read");
++    clean_up_to(live, "versions from before the read");
++    // Changes the read must not see. Their old versions must stay for it.
++    scenario.add_score("ratings", 10_000..10_300, 1_000);
++    scenario.delete("ratings", 5_000..5_200);
++    scenario.insert("ratings", READ_ROWS..READ_ROWS + 100, |_| 3);
++    let with_old_versions = live + 300 + 100;
++    assert_eq!(manager.count(), with_old_versions);
++    for _ in 0..4 {
++        runtime.try_reclaim_history_burst_for_test();
++    }
++    assert_eq!(
++        manager.count(),
++        with_old_versions,
++        "the cleanup took versions the read still needs"
++    );
++    deadline.step("saves beside the stopped read");
++    for round in 0..2 {
++        scenario.add_score("ratings", 15_000..15_050, 1_000);
++        scenario.add_score("side", 0..100, 10 + round);
++        runtime.checkpoint().expect("save beside the read");
++    }
++
++    deadline.step("cleanup and saves beside the running read");
++    read.release();
++    let mut rounds = 0;
++    while rounds == 0 || !read.thread.is_finished() {
++        scenario.add_score("ratings", 17_000..17_020, 1);
++        runtime.try_reclaim_history_burst_for_test();
++        runtime.checkpoint().expect("save beside the running read");
++        rounds += 1;
++    }
++    let answer = read.finish();
++    if answer != at_the_start {
++        let first = answer
++            .iter()
++            .zip(&at_the_start)
++            .position(|(found, expected)| found != expected);
++        panic!(
++            "the read returned {} rows, there were {} when it began; first difference at {first:?}: {:?} vs {:?}",
++            answer.len(),
++            at_the_start.len(),
++            first.map(|index| answer[index]),
++            first.map(|index| at_the_start[index]),
++        );
++    }
++    verify(&runtime, &scenario.model, "after the read");
++
++    deadline.step("the last changes and the kill");
++    let point = match stage {
++        "after" => {
++            // The read is over: nothing keeps the old versions any more.
++            clean_up_to(scenario.model["ratings"].len(), "all old versions");
++            scenario.save(directory);
++            kill_now();
++        }
++        "published" => "published",
++        "cut" => "cut",
++        other => panic!("unknown stage {other}"),
++    };
++    scenario.add_score("ratings", 1_000..1_100, 500);
++    let _second_read = LongRead::start(&runtime);
++    // Everything replaced before the second read goes beside it.
++    clean_up_to(
++        scenario.model["ratings"].len(),
++        "versions from before the second read",
++    );
++    scenario.add_score("ratings", 1_050..1_150, 500);
++    scenario.save(directory);
++    arm_checkpoint_kill(Some(point));
++    runtime.checkpoint().expect("save");
++    panic!("the kill at {point} was not reached");
++}
++
++#[cfg(target_os = "linux")]
++fn long_read_stage(test: &'static str, stage: &str) {
++    const CHILD: &str = "REDDB_TEST_LONG_READ_DIR";
++    if let Some(directory) = std::env::var_os(CHILD) {
++        let deadline = Deadline::new("long read child", Duration::from_secs(400));
++        long_read_beside_cleanup_and_saves(Path::new(&directory), stage, &deadline);
++        return;
++    }
++    let deadline = Deadline::new(test, Duration::from_secs(600));
++    let directory = tempfile::tempdir().expect("temporary store");
++    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
++        .args([
++            "--exact",
++            &format!("storage::unified::store::checkpoint_delta::reader_deferral_tests::{test}"),
++            "--nocapture",
++        ])
++        .env(CHILD, directory.path())
++        .output()
++        .expect("long read child");
++    use std::os::unix::process::ExitStatusExt;
++    assert_eq!(
++        output.status.signal(),
++        Some(libc::SIGKILL),
++        "{stage}: {:?}\n{}",
++        output.status,
++        String::from_utf8_lossy(&output.stderr)
++    );
++    let model = load_model(directory.path());
++    let path = directory.path().join("store.rdb");
++    let tables: Vec<String> = model.keys().cloned().collect();
++    for start in ["recovered", "reopened"] {
++        deadline.step(start);
++        let context = format!("killed {stage}, {start}");
++        let runtime = open(&path);
++        let health = runtime.db().health();
++        assert!(health.is_healthy(), "{context}: {:?}", health.issues);
++        verify(&runtime, &model, &context);
++        check_invariants(&runtime, &tables, &context);
++        runtime.checkpoint().expect("checkpoint");
++        verify(&runtime, &model, &format!("{context}, saved"));
++    }
++}
++
++#[cfg(target_os = "linux")]
++#[test]
++fn a_long_read_beside_cleanup_and_saves_then_a_kill() {
++    long_read_stage("a_long_read_beside_cleanup_and_saves_then_a_kill", "after");
++}
++
++#[cfg(target_os = "linux")]
++#[test]
++fn a_kill_once_a_save_beside_a_long_read_is_published() {
++    long_read_stage(
++        "a_kill_once_a_save_beside_a_long_read_is_published",
++        "published",
++    );
++}
++
++#[cfg(target_os = "linux")]
++#[test]
++fn a_kill_once_a_save_beside_a_long_read_cut_the_wal() {
++    long_read_stage("a_kill_once_a_save_beside_a_long_read_cut_the_wal", "cut");
++}
