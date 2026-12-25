@@ -1573,14 +1573,13 @@ impl UnifiedStore {
                         },
                     );
                 }
-                let staging_first_pub_guard =
-                    (manager.backing_root_page().unwrap_or(0) == 0).then(|| {
-                        self.claim_staging_first_publication(
-                            &name,
-                            &manager,
-                            snapshot_revisions.clone(),
-                        )
-                    });
+                // Also for a collection that has a base: its writers go on too,
+                // and may change more rows than the journal holds.
+                let staging_first_pub_guard = Some(self.claim_staging_first_publication(
+                    &name,
+                    &manager,
+                    snapshot_revisions.clone(),
+                ));
                 chosen.push(StagedCandidate {
                     collection: name,
                     manager,
@@ -3377,6 +3376,190 @@ mod tests {
 
             assert_scrub_clean(&path, "m14 stage1 multi-pass off-lock catch-up");
         });
+    }
+
+    const LATER_FIRST: i64 = 33_000;
+    const LATER_ONE_STATEMENT: i64 = 17_000;
+    const LATER_MEANWHILE: i64 = 24_000;
+
+    /// A table with a first copy, and more changed rows since than the journal
+    /// holds: the next checkpoint copies it too.
+    fn with_a_later_copy_due(path: &std::path::Path) -> RedDBRuntime {
+        let rt = open_disk_runtime(path);
+        rt.execute_query("CREATE TABLE later (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)")
+            .expect("create table");
+        rt.execute_query("CREATE INDEX idx_later_grp ON later (grp)")
+            .expect("create index");
+        insert_rows(&rt, "later", 0..LATER_FIRST);
+        rt.checkpoint().expect("first copy");
+        let ids: Vec<String> = (LATER_FIRST..LATER_FIRST + LATER_ONE_STATEMENT)
+            .map(|id| format!("({id}, {}, 'v-{id}')", id % 16))
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO later (id, grp, val) VALUES {}",
+            ids.join(",")
+        ))
+        .expect("one large insert");
+        let store = rt.db().store();
+        let manager = store.get_collection("later").expect("collection");
+        assert_ne!(manager.backing_root_page().unwrap_or(0), 0);
+        assert!(!store.next_checkpoint_is_a_delta_for_test("later"));
+        rt
+    }
+
+    /// A writer beside the copy changes more rows than the journal holds. Then
+    /// `then` runs for each further pass that catches up with it.
+    fn write_beside_the_copy(
+        rt: &RedDBRuntime,
+        mut then: impl FnMut(usize) + Send + 'static,
+    ) -> CatchupPassHookGuard {
+        let rt = rt.clone();
+        set_catchup_pass_hook(move |collection, pass| {
+            if collection != "later" {
+                return;
+            }
+            if pass == 0 {
+                let start = LATER_FIRST + LATER_ONE_STATEMENT;
+                std::thread::scope(|scope| {
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, || {
+                            insert_rows(&rt, "later", start..start + LATER_MEANWHILE);
+                            rt.execute_query("UPDATE later SET grp = 99 WHERE id < 10")
+                                .expect("update meanwhile");
+                            rt.execute_query("DELETE FROM later WHERE id >= 20 AND id < 30")
+                                .expect("delete meanwhile");
+                        })
+                        .expect("writer")
+                        .join()
+                        .expect("writer");
+                });
+            }
+            then(pass);
+        })
+    }
+
+    fn assert_later_rows(path: &std::path::Path) {
+        let reopened = open_disk_runtime(path);
+        let count = |filter: &str| {
+            let answer = reopened
+                .execute_query(&format!("SELECT COUNT(*) AS c FROM later{filter}"))
+                .expect("count");
+            answer.result.records[0].get("c").cloned()
+        };
+        let rows = LATER_FIRST + LATER_ONE_STATEMENT + LATER_MEANWHILE - 10;
+        for _ in 0..2 {
+            assert_eq!(count(""), Some(Value::Integer(rows)));
+            assert_eq!(count(" WHERE grp = 99"), Some(Value::Integer(10)));
+            assert_eq!(
+                count(" WHERE id >= 20 AND id < 30"),
+                Some(Value::Integer(0))
+            );
+            assert_eq!(
+                count(&format!(
+                    " WHERE id >= {}",
+                    LATER_FIRST + LATER_ONE_STATEMENT
+                )),
+                Some(Value::Integer(LATER_MEANWHILE))
+            );
+            reopened.checkpoint().expect("next checkpoint");
+        }
+        drop(reopened);
+        assert_scrub_clean(path, "a later copy with many writes meanwhile");
+    }
+
+    /// Only the first copy of a table collected the rows its writers changed
+    /// meanwhile. A later one lost them past the end of the journal, and the
+    /// checkpoint copied the table again with every writer waiting.
+    #[test]
+    fn a_later_copy_of_a_table_keeps_up_with_more_writes_than_the_journal_holds() {
+        run_with_server_stack(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("later_copy.rdb");
+            {
+                let rt = with_a_later_copy_due(&path);
+                let store = rt.db().store();
+                let hook = write_beside_the_copy(&rt, |_| {});
+                let before = store.paced_primary_telemetry();
+                let prepared = store
+                    .prepare_paced_primary(32 * 1024 * 1024)
+                    .expect("prepare_paced_primary");
+                drop(hook);
+                let after = store.paced_primary_telemetry();
+                let prepared = prepared.unwrap_or_else(|| panic!("no copy: {after:?}"));
+                assert!(prepared.get("later").is_some(), "{after:?}");
+
+                super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
+                store
+                    .persist_checkpoint(
+                        false,
+                        Some(&prepared),
+                        super::super::checkpoint_delta::ReaderDeferral::Never,
+                        None,
+                        &HashMap::new(),
+                    )
+                    .expect("checkpoint with the copy");
+                let serialized = super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.get());
+                assert!(serialized < 500, "copied again: {serialized} rows");
+                let after = store.paced_primary_telemetry();
+                assert_eq!(after.cut_accepted, before.cut_accepted + 1, "{after:?}");
+            }
+            assert_later_rows(&path);
+        });
+    }
+
+    /// The process ends inside a later copy: after its writers changed more
+    /// rows than the journal holds, after those were caught up with, and right
+    /// before and after the new catalog is published.
+    #[test]
+    fn a_kill_inside_a_later_copy_loses_no_row_that_was_written_beside_it() {
+        const CHILD: &str = "REDDB_TEST_LATER_COPY_CHILD";
+        const STOP: &str = "REDDB_TEST_LATER_COPY_STOP";
+        if let Some(path) = std::env::var_os(CHILD) {
+            run_with_server_stack(move || {
+                let rt = with_a_later_copy_due(std::path::Path::new(&path));
+                let stop = std::env::var(STOP).expect("where to stop");
+                let at_pass = stop.parse::<usize>().ok();
+                let hook = write_beside_the_copy(&rt, move |pass| {
+                    if at_pass == Some(pass) {
+                        std::process::exit(193);
+                    }
+                });
+                if at_pass.is_none() {
+                    std::env::set_var(&stop, "1");
+                }
+                rt.checkpoint().expect("checkpoint");
+                drop(hook);
+                panic!("the checkpoint did not stop at {stop}");
+            });
+            return;
+        }
+        let test = std::thread::current()
+            .name()
+            .expect("name of the test")
+            .to_owned();
+        for (stop, code) in [
+            ("0", 193),
+            ("1", 193),
+            ("REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION", 197),
+            ("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION", 198),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("later_kill.rdb");
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, &path)
+                .env(STOP, stop)
+                .output()
+                .expect("child");
+            assert_eq!(
+                child.status.code(),
+                Some(code),
+                "{stop}: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            run_with_server_stack(move || assert_later_rows(&path));
+        }
     }
 
     #[test]
