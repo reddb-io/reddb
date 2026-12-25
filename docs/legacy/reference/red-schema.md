@@ -427,8 +427,11 @@ profile-adjustable, which always leaves an unpooled reserve for plan caches,
 connection state and allocator slack — so `total_share_bytes` is strictly less
 than `resolved_bytes`.
 
-Doubling the configured budget doubles every share, and with it the page-cache
-slot count and the blob L1 ceiling. A pool whose `used_bytes` exceeds its
+At 4 and 16 GiB of resolved memory, automatic tuning changes the pool fractions.
+The segment arena keeps at least its previous ceiling. The extra space comes
+first from growth in query buffers and then from growth in the page cache.
+Blob, index and WAL shares still follow their tier fractions. Serverless and
+fixed tuning keep their original shares. A pool whose `used_bytes` exceeds its
 `share_bytes` is visible here and not otherwise acted on: admission enforcement
 (ADR 0073 §4) is a separate mechanism.
 
