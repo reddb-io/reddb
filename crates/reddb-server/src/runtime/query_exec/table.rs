@@ -21,7 +21,7 @@ use super::indexed_scan::{
 };
 use super::*;
 use crate::runtime::record_search::StoredRows;
-use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
+use crate::runtime::table_row_mvcc_resolver::{OtherRowVersions, TableRowMvccReadResolver};
 use crate::storage::unified::manager::SegmentScanStats;
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
@@ -982,6 +982,21 @@ fn visit_index_candidates(
     Ok(())
 }
 
+/// The rows that these index entries belong to. An entry whose version is gone
+/// stands for the row with its own id.
+fn rows_of_entries(
+    manager: &crate::storage::unified::SegmentManager,
+    ids: &[EntityId],
+    rows: Option<&[UnifiedEntity]>,
+) -> RedDBResult<roaring::RoaringTreemap> {
+    let mut wanted: roaring::RoaringTreemap = ids.iter().map(|id| id.raw()).collect();
+    visit_index_candidates(manager, ids, rows, |_, entity| {
+        wanted.insert(entity.logical_id().raw());
+        true
+    })?;
+    Ok(wanted)
+}
+
 fn indexed_table_records_from_rows(
     db: &RedDB,
     table: &str,
@@ -1015,6 +1030,7 @@ fn indexed_table_records_from_rows(
         None
     };
     let resolver = TableRowMvccReadResolver::current_statement();
+    let mut other_versions = OtherRowVersions::new(&resolver, &store, table);
     let mut records = Vec::with_capacity(entity_ids.len().min(limit));
     let mut seen_logical_ids = std::collections::HashSet::<EntityId>::new();
     let mut failure = None;
@@ -1120,7 +1136,17 @@ fn indexed_table_records_from_rows(
             }
             let logical_id = unresolved.or_else(|| (!found).then_some(*id));
             if let Some(logical_id) = logical_id {
-                let entity = resolver.try_resolve_logical_id(&store, table, logical_id)?;
+                let entity = other_versions.resolve(logical_id, |walks| {
+                    // The limit may need only a few entries: look a little
+                    // ahead, and further with each walk.
+                    let ahead = 1024usize.saturating_mul(8usize.saturating_pow(walks));
+                    let end = position.saturating_add(ahead).min(entity_ids.len());
+                    rows_of_entries(
+                        &manager,
+                        &entity_ids[position..end],
+                        rows.map(|rows| &rows[position..end]),
+                    )
+                })?;
                 if entity.is_none() && !found {
                     return Ok(None);
                 }
@@ -1172,11 +1198,17 @@ fn indexed_table_records_from_rows(
                 .map(|(position, _)| (position, entity_ids[position], true)),
         );
         unresolved.sort_unstable_by_key(|(position, _, _)| *position);
-        for (position, logical_id, missing_posting) in unresolved {
+        for &(position, logical_id, missing_posting) in &unresolved {
             if seen_logical_ids.contains(&logical_id) {
                 continue;
             }
-            let entity = resolver.try_resolve_logical_id(&store, table, logical_id)?;
+            let entity = other_versions.resolve(logical_id, |_| {
+                Ok(unresolved
+                    .iter()
+                    .filter(|(_, row, _)| !seen_logical_ids.contains(row))
+                    .map(|(_, row, _)| row.raw())
+                    .collect())
+            })?;
             if entity.is_none() && missing_posting {
                 return Ok(None);
             }
@@ -5831,6 +5863,66 @@ mod tests {
         .expect("zero window")
         .expect("zero window is authoritative");
         assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn index_entries_of_deleted_rows_cost_one_walk_for_all() {
+        use crate::storage::unified::store::ROW_VERSION_WALKS;
+        let runtime = rt();
+        exec(
+            &runtime,
+            "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
+        );
+        exec(&runtime, "CREATE TABLE gone (id INTEGER, v INTEGER)");
+        exec(&runtime, "CREATE INDEX gone_v ON gone (v) USING BTREE");
+        let rows: Vec<String> = (0..600).map(|id| format!("({id}, {id})")).collect();
+        exec(
+            &runtime,
+            &format!("INSERT INTO gone (id, v) VALUES {}", rows.join(", ")),
+        );
+        // Two entries for one row, and both versions have ended.
+        exec(&runtime, "UPDATE gone SET v = v + 1000 WHERE id < 200");
+        exec(&runtime, "DELETE FROM gone WHERE id < 200");
+        exec(&runtime, "DELETE FROM gone WHERE id >= 200 AND id < 400");
+        // These rows live on under a value that one of the reads leaves out.
+        exec(
+            &runtime,
+            "UPDATE gone SET v = v + 2000 WHERE id >= 400 AND id < 500",
+        );
+        // What a start does: every stored version gets an entry.
+        runtime
+            .rebuild_runtime_indexes_for_table("gone")
+            .expect("rebuild");
+        let read = |sql: &str| {
+            runtime.invalidate_result_cache();
+            ROW_VERSION_WALKS.with(|walks| walks.set(0));
+            let result = runtime.execute_query(sql).expect("read");
+            let mut ids: Vec<i64> = result
+                .result
+                .records
+                .iter()
+                .map(|record| match record.get("id") {
+                    Some(Value::Integer(id)) => *id,
+                    other => panic!("id: {other:?}"),
+                })
+                .collect();
+            ids.sort_unstable();
+            (ids, ROW_VERSION_WALKS.with(|walks| walks.get()))
+        };
+        let live: Vec<i64> = (400..600).collect();
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000");
+        assert_eq!(ids, live);
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 1500");
+        assert_eq!(ids, live[100..]);
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 1000 AND v < 2000");
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000 LIMIT 150");
+        assert_eq!(ids.len(), 150);
+        assert!(ids.iter().all(|id| live.contains(id)), "{ids:?}");
+        assert!((1..=2).contains(&walks), "{walks} walks");
     }
 
     #[test]
