@@ -3461,6 +3461,19 @@ impl RedDBRuntime {
         Some(self.rewrite_view_refs_inner(views, (*view.query).clone()))
     }
 
+    /// The SELECT of the view `name`, also of a materialized one, with the
+    /// views it reads replaced.
+    pub(super) fn view_select(&self, name: &str) -> RedDBResult<Option<QueryExpr>> {
+        let views = self.inner.views.read();
+        let Some(view) = views.get(name) else {
+            return Ok(None);
+        };
+        nesting::check_views(&view.query, &views).map_err(RedDBError::Query)?;
+        Ok(Some(
+            self.rewrite_view_refs_inner(&views, (*view.query).clone()),
+        ))
+    }
+
     fn rewrite_view_refs_inner(&self, views: &nesting::Views, expr: QueryExpr) -> QueryExpr {
         use reddb_rql::ast::TableSource;
         match expr {
@@ -3624,7 +3637,7 @@ impl RedDBRuntime {
 
     /// A SELECT in FROM runs on the table scan, which has no joins, `EXISTS`,
     /// correlated subqueries, virtual columns or `red.*` tables.
-    fn runs_as_statement(&self, query: &QueryExpr) -> bool {
+    pub(super) fn runs_as_statement(&self, query: &QueryExpr) -> bool {
         let QueryExpr::Table(table) = query else {
             return true;
         };
