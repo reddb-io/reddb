@@ -51,7 +51,8 @@ pub struct CompactionReport {
     pub reconciled_system_collections: usize,
     /// Legacy-only definitions imported into their canonical catalogs.
     pub imported_system_records: usize,
-    /// Column blocks that nothing named, left out by a recovery.
+    /// Pages of column blocks without an owner that a recovery found and left
+    /// out. A plain compaction leaves them out without a look.
     pub lost_blocks: u64,
 }
 
@@ -381,13 +382,15 @@ fn recover_paged_wal_inner(
         runtime.checkpoint()?;
         runtime.graceful_shutdown(false)?;
     }
+    let mut lost_blocks = 0;
     if has_vector_cache {
-        scrub::verify_recovery_vector_pages(&staged_source)?;
+        lost_blocks = scrub::verify_recovery_vector_pages(&staged_source)?;
     }
     let validated_dir = stage.join("validated");
     let mut report = compact_paged(&staged_source, &validated_dir)?;
     report.reconciled_system_collections = catalog_plan.reconciled_count();
     report.imported_system_records = catalog_plan.imported_count();
+    report.lost_blocks = lost_blocks;
     let verified = scrub_paged(&validated_dir.join(name))?;
     ensure(
         verified.assets_verified
@@ -1029,13 +1032,13 @@ fn compact_paged_inner(
     if let Some(salvage) = salvage {
         write_new(
             &destination.join("salvage.json"),
-            salvage.machine_json().as_bytes(),
+            salvage.json_with(lost_blocks).as_bytes(),
         )?;
     }
     if let Some(losses) = lost_collections {
         write_new(
             &destination.join("salvage.json"),
-            losses.machine_json().as_bytes(),
+            losses.json_with(lost_blocks).as_bytes(),
         )?;
     }
     sync_directory(destination)?;
