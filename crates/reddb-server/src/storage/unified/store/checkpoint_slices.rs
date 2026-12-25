@@ -325,8 +325,12 @@ impl UnifiedStore {
             return None;
         }
         let revisions = manager.checkpoint_revisions();
-        self.volume_deltas
-            .begin_list(name, revisions.clone(), self.row_reference_bytes());
+        self.volume_deltas.begin_list(
+            name,
+            revisions.clone(),
+            rows.len(),
+            self.row_reference_bytes(),
+        );
         Some(ListedDelta {
             previous_segments,
             previous_deferred,

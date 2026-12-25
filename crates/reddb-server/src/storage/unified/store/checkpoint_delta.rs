@@ -641,6 +641,8 @@ struct ListedForSlices {
     written: f64,
     /// Bytes of WAL references when the list was made.
     references: usize,
+    /// Its rows, if it is a later list of the same checkpoint.
+    later_rows: Option<usize>,
     behind: Arc<RowsBehindSlices>,
 }
 
@@ -651,7 +653,28 @@ pub(super) struct SliceProgress {
     slices: u64,
     pub(super) written: f64,
     references: usize,
+    later_rows: Option<usize>,
 }
+
+impl SliceProgress {
+    /// Rows that may change behind the slices now, if `writers_wait` have room
+    /// in a whole delta.
+    ///
+    /// A checkpoint ends when a list is so short that it takes the rest with
+    /// the writers stopped. Writers that are faster than the slices would keep
+    /// every list as long as the one before it. So each later one takes at
+    /// most half as many rows.
+    fn rows_open(&self, writers_wait: usize) -> usize {
+        let room = self.later_rows.map_or(writers_wait, |rows| {
+            writers_wait.min((rows / 2).max(ROOM_AT_LEAST))
+        });
+        (room as f64 * room_open_beside_slices(self.written)) as usize
+    }
+}
+
+/// Room behind a later list, however short it is: a checkpoint writes that
+/// many rows in about 80 milliseconds.
+const ROOM_AT_LEAST: usize = 2_048;
 
 /// The part of the room for the next delta that is open when the slices of
 /// this one begin.
@@ -779,10 +802,19 @@ impl VolumeDeltaCoordinator {
 
     /// The slices take the rows changed before `since`. Writers count from
     /// here. Called with the writers stopped.
-    pub(super) fn begin_list(&self, collection: &str, since: Vec<(u64, u64)>, references: usize) {
+    pub(super) fn begin_list(
+        &self,
+        collection: &str,
+        since: Vec<(u64, u64)>,
+        rows: usize,
+        references: usize,
+    ) {
         let mut state = self.state.lock();
         state.lists += 1;
+        // The entry goes away only when the last pass has ended.
+        let later = state.slices.contains_key(collection);
         let list = ListedForSlices {
+            later_rows: later.then_some(rows),
             list: state.lists,
             slices: 0,
             written: 0.0,
@@ -818,6 +850,7 @@ impl VolumeDeltaCoordinator {
             slices: listed.slices,
             written: listed.written,
             references: listed.references,
+            later_rows: listed.later_rows,
         })
     }
 
@@ -3054,7 +3087,7 @@ impl UnifiedStore {
             // meanwhile ends the wait too.
             if let Some(seen) = self.volume_deltas.slice_progress(name) {
                 let open = room_open_beside_slices(seen.written);
-                let rows_open = (writers_wait as f64 * open) as usize;
+                let rows_open = seen.rows_open(writers_wait);
                 // The log references of both deltas are kept until the
                 // checkpoint ends. Past their limit all of them are dropped.
                 let most = (self.row_references_limit() / 4) * 3;
@@ -3097,11 +3130,12 @@ impl UnifiedStore {
         let Some(progress) = self.volume_deltas.slice_progress(name) else {
             return 0.0;
         };
-        let open =
-            self.delta_room(name).writers_wait as f64 * room_open_beside_slices(progress.written);
+        let open = progress
+            .rows_open(self.delta_room(name).writers_wait)
+            .max(1);
         self.volume_deltas
-            .rows_behind_slices(name, manager, open as usize)
-            .map_or(0.0, |(_, rows)| (rows as f64 / open.max(1.0)).min(1.0))
+            .rows_behind_slices(name, manager, open)
+            .map_or(0.0, |(_, rows)| (rows as f64 / open as f64).min(1.0))
     }
 
     pub(crate) fn record_publication_lock_timings(&self, wait_us: u64, hold_us: u64) {

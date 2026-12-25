@@ -515,7 +515,7 @@ fn a_statement_without_room_goes_on_when_the_slices_begin() {
         let waiting = scope.spawn(|| paged.wait_for_volume_delta_or_slices("scores", limit));
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!waiting.is_finished(), "nothing has made room yet");
-        paged.volume_deltas.begin_list("scores", Vec::new(), 0);
+        paged.volume_deltas.begin_list("scores", Vec::new(), 0, 0);
         waiting.join().expect("statement");
     });
     assert!(
@@ -545,7 +545,7 @@ fn a_statement_without_room_waits_for_a_slice_and_not_for_the_last_one() {
     let pace = || paged.pace_in_flight_volume_deltas(|name| name == "scores", limit);
     paged
         .volume_deltas
-        .begin_list("scores", manager.checkpoint_revisions(), 0);
+        .begin_list("scores", manager.checkpoint_revisions(), 0, 0);
     // A quarter of the room is open, and this takes more than that.
     pace();
     workload.add(0..2_000, 100);
@@ -572,6 +572,35 @@ fn a_statement_without_room_waits_for_a_slice_and_not_for_the_last_one() {
     paged.volume_deltas.end_slices("scores");
     check(&store, &workload.rows, "after the wait");
     store.graceful_shutdown(false).expect("shutdown");
+}
+
+/// Writers that never stop would keep each list as long as the last one, and
+/// the checkpoint would not end.
+#[test]
+fn a_later_list_has_half_the_room_of_the_one_before_it() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("room.rdb"));
+    let paged = store.db().store();
+    let list = |rows| {
+        paged
+            .volume_deltas
+            .begin_list("scores", Vec::new(), rows, 0);
+        let open = || {
+            let progress = paged.volume_deltas.slice_progress("scores");
+            progress.expect("a list").rows_open(60_000)
+        };
+        let first = open();
+        paged.volume_deltas.note_slice("scores", rows, rows);
+        (first, open())
+    };
+    assert_eq!(list(40_000), (15_000, 60_000));
+    assert_eq!(list(60_000), (7_500, 30_000));
+    assert_eq!(list(30_000), (3_750, 15_000));
+    assert_eq!(list(1_000), (512, 2_048));
+    // Another checkpoint starts with all of it.
+    paged.volume_deltas.end_slices("scores");
+    assert_eq!(list(1_000), (15_000, 60_000));
+    paged.volume_deltas.end_slices("scores");
 }
 
 /// Run `between` on another thread in the gap after slice `at`.
