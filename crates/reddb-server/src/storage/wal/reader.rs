@@ -284,7 +284,8 @@ mod tests {
     #[test]
     fn a_log_without_a_header_is_empty() {
         let (_guard, path) = temp_wal("noheader");
-        for bytes in [&[][..], b"RDBW", &[0; 8]] {
+        let header = reddb_file::encode_wal_file_header();
+        for bytes in [&[][..], &header[..4], &[0; 8]] {
             std::fs::write(&path, bytes).unwrap();
             let mut records = WalReader::open(&path).unwrap().iter();
             assert!(records.next().is_none());
