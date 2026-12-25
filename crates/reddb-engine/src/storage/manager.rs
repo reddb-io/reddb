@@ -869,6 +869,13 @@ pub struct SegmentManager {
     has_extra_row_fields: AtomicBool,
     /// Set if a collection exceeds `MAX_OBSERVED_EXTRA_ROW_FIELDS` distinct custom names.
     extra_row_fields_overflowed: AtomicBool,
+    /// Whether `extra_row_fields` has the fields of every stored row.
+    extra_row_fields_complete: AtomicBool,
+    /// Fields that a stored row has. The lists above also keep the names of
+    /// dropped columns.
+    found_row_fields: RwLock<HashSet<String>>,
+    /// How often fields were removed from the rows.
+    row_field_removals: AtomicU64,
     /// One-shot flag ensuring cold paged-reopen hydration from storage metadata
     /// runs at most once per collection open.
     custom_fields_metadata_hydrated: AtomicBool,
@@ -945,6 +952,9 @@ impl SegmentManager {
             extra_row_fields: RwLock::new(HashSet::new()),
             has_extra_row_fields: AtomicBool::new(false),
             extra_row_fields_overflowed: AtomicBool::new(false),
+            extra_row_fields_complete: AtomicBool::new(false),
+            found_row_fields: RwLock::new(HashSet::new()),
+            row_field_removals: AtomicU64::new(0),
             custom_fields_metadata_hydrated: AtomicBool::new(false),
             persisted_custom_fields: RwLock::new(HashSet::new()),
             stats: RwLock::new(ManagerStats::default()),
@@ -1176,6 +1186,54 @@ impl SegmentManager {
             return false;
         }
         self.extra_row_fields.read().contains(name)
+    }
+
+    /// Whether any stored row has the field `name`. The first call for a name
+    /// reads rows, also those on disk, until one has it.
+    pub fn has_row_field(&self, name: &str) -> Result<bool, crate::storage::error::StoreError> {
+        if self.found_row_fields.read().contains(name) {
+            return Ok(true);
+        }
+        // Later rows add their fields when they arrive.
+        if self.extra_row_fields_complete.load(Ordering::Acquire)
+            && !self.has_observed_row_field(name)
+        {
+            return Ok(false);
+        }
+        let removals = self.row_field_removals.load(Ordering::Acquire);
+        let shared = self.column_schema();
+        let mut found = false;
+        self.try_for_each_entity(usize::MAX, |entity| {
+            self.record_observed_row_fields(entity);
+            if let super::entity::EntityData::Row(row) = &entity.data {
+                let names = row.schema.as_ref().or(shared.as_ref());
+                found = match &row.named {
+                    Some(named) => named.contains_key(name),
+                    None => names.is_some_and(|names| names.iter().any(|own| own == name)),
+                };
+            }
+            !found
+        })?;
+        if !found {
+            self.extra_row_fields_complete
+                .store(true, Ordering::Release);
+            return Ok(false);
+        }
+        let mut known = self.found_row_fields.write();
+        // A row that was read before the removal says nothing about now.
+        if self.row_field_removals.load(Ordering::Acquire) == removals
+            && known.len() < MAX_OBSERVED_EXTRA_ROW_FIELDS
+        {
+            known.insert(name.to_string());
+        }
+        Ok(true)
+    }
+
+    /// No row has the fields `names` any more.
+    pub fn forget_row_fields(&self, names: &[String]) {
+        let mut known = self.found_row_fields.write();
+        self.row_field_removals.fetch_add(1, Ordering::AcqRel);
+        known.retain(|name| !names.contains(name));
     }
 
     /// Sorted list of observed extra row fields (empty when none recorded).

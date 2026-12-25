@@ -1953,8 +1953,15 @@ fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() 
         ] {
             for sql in statements(&select.replace("docs", source)) {
                 let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+                // The names of an UPDATE have a check of their own before.
+                let known = advice.split('.').next().unwrap_or_default();
+                let own =
+                    format!("upper and lower case count, and this statement calls it '{known}'");
                 let advice = format!("in the same case as in FROM: {advice}");
-                assert!(error.ends_with(&advice), "{sql}: {error}");
+                assert!(
+                    error.ends_with(&advice) || error.ends_with(&own),
+                    "{sql}: {error}"
+                );
                 assert_eq!(changed(), [0i64; 0], "{sql}");
             }
         }

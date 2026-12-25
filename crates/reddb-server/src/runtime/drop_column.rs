@@ -277,6 +277,13 @@ impl RedDBRuntime {
         Err(values_are_left(table, name))
     }
 
+    /// Whether `column` was dropped and its values are being removed. Ask only
+    /// about a column that `table` doesn't declare.
+    pub(super) fn is_being_dropped(&self, table: &str, column: &str) -> RedDBResult<bool> {
+        let store = self.inner.db.snapshot().store();
+        Ok(columns_with_values(&store, table)?.contains(column))
+    }
+
     /// Remember that rows of `table` have values of these columns, unless a rule
     /// needs the values. The caller holds the publication lock, so that no new
     /// rule comes in between.
@@ -379,6 +386,9 @@ impl RedDBRuntime {
                 others_write = self.find_newer_rows(table, &store, dropped)?;
                 let changed = self.remove_batch(table, &store, dropped, &mut layouts, &mut open)?;
                 if changed == 0 && open.is_empty() {
+                    if let Some(rows) = store.get_collection(table) {
+                        rows.forget_row_fields(&dropped.names);
+                    }
                     let mut names = marked;
                     names.retain(|name| !dropped.names.contains(name));
                     save_columns_with_values(&store, table, &names)?;
@@ -779,6 +789,39 @@ mod tests {
         assert_eq!(count(&runtime, "phone IS NOT NULL"), 0);
         assert_eq!(count(&runtime, "id > 0"), 5);
         assert_eq!(count(&runtime, "name = 'new'"), 1);
+    }
+
+    /// Every row has the value when these writes look at the table, and loses it
+    /// before they get their lock.
+    #[test]
+    fn a_write_beside_the_removal_does_not_read_the_column() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        exec(&runtime, "CREATE TABLE t (id INT PRIMARY KEY, phone TEXT)");
+        let rows = "INSERT INTO t (id, phone) VALUES (1, 'old'), (2, 'old')";
+        exec(&runtime, rows);
+        assert_eq!(count(&runtime, "NOT (phone = 'old')"), 0);
+        let writer = runtime.clone();
+        AFTER_THE_SEARCH.set(Some(Box::new(move || {
+            std::thread::spawn(move || {
+                for sql in [
+                    "DELETE FROM t WHERE NOT (phone = 'old')",
+                    "UPDATE t SET id = 9 WHERE phone IS NULL",
+                ] {
+                    let error = writer.execute_query(sql).expect_err(sql).to_string();
+                    assert!(error.contains("unknown column 'phone'"), "{sql}: {error}");
+                }
+                exec(&writer, "UPDATE t SET id = 3 WHERE id = 2");
+            })
+            .join()
+            .expect("writer");
+        })));
+        exec(&runtime, "ALTER TABLE t DROP COLUMN phone");
+        assert!(AFTER_THE_SEARCH.take().is_none(), "the writer has run");
+        assert_eq!(count(&runtime, "id IN (1, 3)"), 2);
+        assert!(runtime
+            .execute_query("DELETE FROM t WHERE NOT (phone = 'old')")
+            .is_err());
+        assert_eq!(count(&runtime, "id > 0"), 2);
     }
 
     /// The child stops with `abort` after the first batch, as a killed server

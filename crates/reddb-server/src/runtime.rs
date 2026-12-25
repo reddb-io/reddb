@@ -2552,6 +2552,7 @@ mod whole_list;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;
+mod write_names;
 
 pub use self::allocator_pressure::register_allocator_trim_hook;
 pub(crate) use self::allocator_pressure::release_unused_pages_now;
