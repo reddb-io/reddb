@@ -1398,7 +1398,7 @@ fn ops_cdc_changes(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpR
 }
 
 fn ops_health_aggregate(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let report = server.native_use_cases().health();
+    let report = server.runtime.probe_status().health;
     let status = if report.allows_serving_traffic() {
         200
     } else {
@@ -1411,20 +1411,15 @@ fn ops_health_aggregate(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option
 }
 
 fn ops_ready_aggregate(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let report = server.native_use_cases().health();
-    let status = if report.allows_serving_traffic() {
-        200
-    } else {
-        503
-    };
+    let status = server.runtime.probe_status();
     Some(json_response(
-        status,
-        server.health_json_with_transport(&report),
+        if status.is_ready() { 200 } else { 503 },
+        server.health_json_with_transport(&status.health),
     ))
 }
 
 fn ops_ready_query(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let ready = server.native_use_cases().readiness().query;
+    let ready = server.runtime.probe_status().readiness.query;
     Some(json_response(
         if ready { 200 } else { 503 },
         crate::presentation::catalog_json::readiness_json("query", ready),
@@ -1432,7 +1427,7 @@ fn ops_ready_query(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Http
 }
 
 fn ops_ready_write(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let ready = server.native_use_cases().readiness().write;
+    let ready = server.runtime.probe_status().readiness.write;
     Some(json_response(
         if ready { 200 } else { 503 },
         crate::presentation::catalog_json::readiness_json("write", ready),
@@ -1440,7 +1435,7 @@ fn ops_ready_write(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Http
 }
 
 fn ops_ready_repair(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let ready = server.native_use_cases().readiness().repair;
+    let ready = server.runtime.probe_status().readiness.repair;
     Some(json_response(
         if ready { 200 } else { 503 },
         crate::presentation::catalog_json::readiness_json("repair", ready),
@@ -1448,10 +1443,14 @@ fn ops_ready_repair(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Htt
 }
 
 fn ops_ready_serverless(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    let native = server.native_use_cases();
-    let readiness = native.readiness();
-    let health = native.health();
-    let authority = native.physical_authority_status();
+    let status = server.runtime.probe_status();
+    let (readiness, health) = (status.readiness, status.health);
+    let Some(authority) = status.authority else {
+        return Some(json_response(
+            503,
+            server.health_json_with_transport(&health),
+        ));
+    };
     let (query_ready, write_ready, repair_ready) = (
         readiness.query_serverless,
         readiness.write_serverless,
@@ -1474,7 +1473,7 @@ fn ops_ready_serverless_query(
     server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
-    let ready = server.native_use_cases().readiness().query_serverless;
+    let ready = server.runtime.probe_status().readiness.query_serverless;
     Some(json_response(
         if ready { 200 } else { 503 },
         crate::presentation::catalog_json::readiness_json("query", ready),
@@ -1485,7 +1484,7 @@ fn ops_ready_serverless_write(
     server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
-    let ready = server.native_use_cases().readiness().write_serverless;
+    let ready = server.runtime.probe_status().readiness.write_serverless;
     Some(json_response(
         if ready { 200 } else { 503 },
         crate::presentation::catalog_json::readiness_json("write", ready),
@@ -1496,7 +1495,7 @@ fn ops_ready_serverless_repair(
     server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
-    let ready = server.native_use_cases().readiness().repair_serverless;
+    let ready = server.runtime.probe_status().readiness.repair_serverless;
     Some(json_response(
         if ready { 200 } else { 503 },
         crate::presentation::catalog_json::readiness_json("repair", ready),
