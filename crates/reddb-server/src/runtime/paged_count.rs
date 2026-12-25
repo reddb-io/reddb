@@ -243,6 +243,41 @@ mod tests {
         assert_eq!(count(&runtime), 12, "prepared count needs no payloads");
     }
 
+    /// Nothing else makes a count here: test builds have no worker for it.
+    #[test]
+    fn a_restart_reads_the_saved_count_and_makes_no_new_one() {
+        let (_directory, runtime, options) = fixture();
+        let store = runtime.db().store();
+        store.unregister_secondary_index("count_rows", " reddb/visibility-count-v1");
+        store.persist().expect("save without the count");
+        drop(store);
+        drop(runtime);
+
+        let mut runtime = open(&options);
+        drop(runtime.background_tasks.take());
+        let store = runtime.db().store();
+        let mut build = store
+            .start_count_build("count_rows")
+            .unwrap()
+            .expect("the count is missing");
+        while !build.step(&store).unwrap() {}
+        drop(build);
+        runtime.flush().expect("save the count");
+        drop(store);
+        drop(runtime);
+
+        for _ in 0..2 {
+            let mut runtime = open(&options);
+            drop(runtime.background_tasks.take());
+            let store = runtime.db().store();
+            assert!(store.start_count_build("count_rows").unwrap().is_none());
+            assert_eq!(
+                store.try_count_from_index("count_rows", None).unwrap(),
+                Some(12)
+            );
+        }
+    }
+
     #[test]
     fn paged_count_overlay_checkpoint_and_rollback_preserve_exact_count() {
         let (_directory, runtime, options) = fixture();
