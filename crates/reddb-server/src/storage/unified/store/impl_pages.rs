@@ -4066,7 +4066,6 @@ impl UnifiedStore {
         // defers if a reader keeps the lock): whether the tree is a staged
         // copy, owned by the retired-tree ledger already.
         let mut pending_installs: Vec<(String, bool)> = Vec::new();
-        let wal_has_room = self.reader_wal_has_room();
         let may_defer = self.may_defer_for_reader(deferral);
         let due = may_defer && self.deferral_due();
         // Every wait for a reader below comes out of one budget, so that a
@@ -4298,23 +4297,6 @@ impl UnifiedStore {
                         rebuilt_indices.insert(name.clone(), Arc::clone(tree));
                         checkpoint_versions.insert(name.clone(), kept);
                         continue;
-                    }
-                    if (by_reader || copy_waits_for_reader)
-                        && deferral == super::checkpoint_delta::ReaderDeferral::Allowed
-                        && !wal_has_room
-                    {
-                        // Deferral was asked for and a reader was all that
-                        // stood in the way, but the WAL kept for deferrals is
-                        // at its bound: the old copy, with the writers held.
-                        self.note_forced_publication();
-                        tracing::warn!(
-                            collection = %name,
-                            rows = manager.count(),
-                            reason,
-                            wal_bytes = self.wal_bytes(),
-                            wal_bytes_max = self.reader_deferral_wal_bytes_max(),
-                            "checkpoint copies a collection a reader holds: the WAL kept for deferrals is at its bound"
-                        );
                     }
                     if let Some(declined) = declined {
                         super::checkpoint_delta::refuse(declined);
@@ -4763,11 +4745,21 @@ impl UnifiedStore {
             self.keep_checkpoint_rows_of(&kept);
             let wal_bytes = self.wal_bytes();
             self.note_deferral_state(deferred_for_readers.len(), wal_bytes);
-            tracing::info!(
-                collections = ?deferred_for_readers,
-                wal_bytes,
-                "checkpoint keeps the WAL for collections it deferred"
-            );
+            let wal_bytes_max = self.reader_deferral_wal_bytes_max();
+            if wal_bytes < wal_bytes_max {
+                tracing::info!(
+                    collections = ?deferred_for_readers,
+                    wal_bytes,
+                    "checkpoint keeps the WAL for collections it deferred"
+                );
+            } else {
+                tracing::warn!(
+                    collections = ?deferred_for_readers,
+                    wal_bytes,
+                    wal_bytes_max,
+                    "a long read keeps the WAL from being cut; it grows until the read ends"
+                );
+            }
         }
         let wal_truncation_ms = phase();
         #[cfg(test)]

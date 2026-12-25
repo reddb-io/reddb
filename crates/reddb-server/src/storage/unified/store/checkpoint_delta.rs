@@ -127,11 +127,11 @@ const UNCUT_CHECKPOINTS_MAX: u32 = 3;
 /// for no longer than this.
 const UNCUT_AGE_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// A deferral keeps the whole WAL, every collection's records, until the
-/// collection is published, and recovery replays all of it into resident
-/// memory. Past this size, or a quarter of the store's resident memory (the
-/// share at which a checkpoint by memory pressure is due), nothing is
-/// deferred: the collection is copied as before deferral existed and the
-/// checkpoint waits for its reader to install the copy.
+/// collection is published. Past this size, or a quarter of the store's
+/// resident memory, a checkpoint waits longer for the readers before it holds
+/// the writers, and warns when it defers all the same. The size never makes a
+/// checkpoint hold the writers until a reader ends: one read that ran for
+/// hours stopped every write for as long.
 const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
 /// What a deferring checkpoint waits, before it holds the writers, for the
 /// scans of the large collections it is about to write: a short scan is
@@ -167,7 +167,8 @@ pub(crate) fn set_reader_deferral_wal_bytes_max_for_test(bytes: u64) {
 /// previous one published it, keeping the WAL for its changes. Only one that
 /// nothing copies the data file after: not a snapshot, a backup, a fork or an
 /// operator's checkpoint, which need every change in that file, and not one
-/// for memory pressure, which must make resident rows evictable.
+/// for memory pressure, which must make resident rows evictable. One that may
+/// defer never holds the writers for as long as a reader runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ReaderDeferral {
     #[default]
@@ -210,15 +211,10 @@ impl PublicationDeferral {
 /// every statement, while a cursor stayed open.
 const VOLUME_CHECKPOINT_DEFERRAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether a checkpoint by volume may defer a collection a reader holds. Off
-/// unless `RED_CHECKPOINT_DEFER_BY_VOLUME=true` (or `REDDB_...`): only a
-/// checkpoint asked for with `{"defer_read_collections": true}` defers by
-/// default, so that a store defers only where its operator chose to.
+/// Whether a checkpoint by volume may defer a collection a reader holds. On
+/// unless `RED_CHECKPOINT_DEFER_BY_VOLUME=false` (or `REDDB_...`): one that may
+/// not waits for the reader with every writer held.
 pub(crate) fn volume_checkpoint_deferral_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = VOLUME_DEFERRAL_FOR_TEST.with(std::cell::Cell::get) {
-        return enabled;
-    }
     let value = std::env::var("RED_CHECKPOINT_DEFER_BY_VOLUME")
         .or_else(|_| std::env::var("REDDB_CHECKPOINT_DEFER_BY_VOLUME"))
         .ok();
@@ -226,22 +222,10 @@ pub(crate) fn volume_checkpoint_deferral_enabled() -> bool {
 }
 
 pub(crate) fn volume_deferral_setting(value: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "true" | "on" | "yes")
+        Some("0" | "false" | "off" | "no")
     )
-}
-
-#[cfg(test)]
-thread_local! {
-    static VOLUME_DEFERRAL_FOR_TEST: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// For the statements of this thread; `None` restores the setting.
-#[cfg(test)]
-pub(crate) fn set_volume_deferral_for_test(enabled: Option<bool>) {
-    VOLUME_DEFERRAL_FOR_TEST.with(|slot| slot.set(enabled));
 }
 
 /// Checkpoints in a row that left the WAL uncut, and since when.
@@ -256,9 +240,6 @@ struct UncutStreak {
 pub(in crate::storage::unified) struct ReaderDeferrals {
     /// Collections a checkpoint left unpublished because a reader held them.
     deferrals_total: std::sync::atomic::AtomicU64,
-    /// Collections a checkpoint that may defer copied whole although a reader
-    /// was all that kept it from a delta, because the WAL was at its bound.
-    forced_total: std::sync::atomic::AtomicU64,
     /// Collections the last checkpoint left unpublished.
     collections: std::sync::atomic::AtomicU64,
     /// Bytes of WAL the last checkpoint kept instead of cutting.
@@ -270,7 +251,6 @@ pub(in crate::storage::unified) struct ReaderDeferrals {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CheckpointDeferralStats {
     pub deferrals_total: u64,
-    pub forced_publications_total: u64,
     pub deferred_collections: u64,
     pub retained_wal_bytes: u64,
 }
@@ -282,7 +262,7 @@ pub struct CheckpointDeferralStats {
 /// handler's 30 s, after up to 20 s of waiting for scans before it holds the
 /// writers, however many collections readers hold.
 const DEFERRABLE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_millis(500);
-const DUE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(3);
+const DUE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The waits for readers left to one deferring checkpoint.
 #[derive(Clone, Copy, Debug)]
@@ -3869,8 +3849,8 @@ impl UnifiedStore {
             != 0
     }
 
-    /// The WAL size past which nothing is deferred; see
-    /// `READER_DEFERRAL_WAL_BYTES_MAX`.
+    /// The WAL size past which a checkpoint waits longer before it defers;
+    /// see `READER_DEFERRAL_WAL_BYTES_MAX`.
     pub(crate) fn reader_deferral_wal_bytes_max(&self) -> u64 {
         #[cfg(test)]
         {
@@ -3886,10 +3866,10 @@ impl UnifiedStore {
             })
     }
 
-    /// Whether the WAL may be kept for one more checkpoint for a collection
-    /// a reader holds.
-    pub(super) fn reader_wal_has_room(&self) -> bool {
-        self.commit.is_some() && self.wal_bytes() < self.reader_deferral_wal_bytes_max()
+    /// Whether the WAL is below the size at which a checkpoint waits longer
+    /// for readers before it keeps the WAL once more.
+    fn reader_wal_has_room(&self) -> bool {
+        self.wal_bytes() < self.reader_deferral_wal_bytes_max()
     }
 
     /// Whether the WAL has stayed uncut for as many checkpoints, or as long,
@@ -3901,15 +3881,15 @@ impl UnifiedStore {
     }
 
     /// Whether a checkpoint `deferral` allows may leave a collection a reader
-    /// holds unpublished now.
+    /// holds unpublished: its changes must be in a WAL.
     pub(super) fn may_defer_for_reader(&self, deferral: ReaderDeferral) -> bool {
-        deferral == ReaderDeferral::Allowed && self.reader_wal_has_room()
+        deferral == ReaderDeferral::Allowed && self.commit.is_some()
     }
 
     /// Whether a checkpoint `deferral` allows may defer a collection a
     /// reader holds without first waiting long for the reader.
     pub(crate) fn checkpoint_may_defer_without_waiting(&self, deferral: ReaderDeferral) -> bool {
-        self.may_defer_for_reader(deferral) && !self.deferral_due()
+        self.may_defer_for_reader(deferral) && self.reader_wal_has_room() && !self.deferral_due()
     }
 
     /// The collections the last checkpoint left unpublished for a reader.
@@ -3928,12 +3908,6 @@ impl UnifiedStore {
     pub(super) fn note_reader_deferral(&self) {
         self.reader_deferrals
             .deferrals_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn note_forced_publication(&self) {
-        self.reader_deferrals
-            .forced_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -3964,7 +3938,6 @@ impl UnifiedStore {
         let deferrals = &self.reader_deferrals;
         CheckpointDeferralStats {
             deferrals_total: deferrals.deferrals_total.load(Ordering::Relaxed),
-            forced_publications_total: deferrals.forced_total.load(Ordering::Relaxed),
             deferred_collections: deferrals.collections.load(Ordering::Relaxed),
             retained_wal_bytes: deferrals.wal_bytes.load(Ordering::Relaxed),
         }
