@@ -398,6 +398,23 @@ fn deferred_store_wal_capture_active() -> bool {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow().is_some())
 }
 
+/// Runs `change` with a capture of its own, apart from the one that may be
+/// active, and returns what it captured.
+pub(crate) fn capture_store_wal_apart<T>(
+    change: impl FnOnce() -> T,
+) -> (T, DeferredStoreWalActions) {
+    struct Outer(Option<Vec<StoreWalAction>>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            DEFERRED_STORE_WAL_ACTIONS.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let _outer =
+        Outer(DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow_mut().replace(Vec::new())));
+    let changed = change();
+    (changed, take_deferred_store_wal_capture())
+}
+
 fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| DeferredStoreWalActions {
         actions: cell.borrow_mut().take().unwrap_or_default(),

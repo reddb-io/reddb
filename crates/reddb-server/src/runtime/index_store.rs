@@ -2649,6 +2649,8 @@ pub(crate) enum MutationTestPhase {
     TransactionWalCommitted,
     /// The log record of a change is on disk, its xid is still open.
     LoggedBeforeCommit,
+    /// Points of a time series are stored, their statement goes on.
+    PointsStored,
     ResultCacheFormatCheckpointed,
     BeforeEvents,
     BeforeUndoTopology,

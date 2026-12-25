@@ -8,7 +8,8 @@ use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
 use crate::storage::unified::store::{StoreError, StoreWalAction};
-use crate::storage::{EntityId, UnifiedStore};
+use crate::storage::unified::MetadataValue;
+use crate::storage::{EntityId, Metadata, UnifiedStore};
 
 /// Rows that are read again at once for their records.
 const ROWS_PER_READ: usize = 1024;
@@ -54,18 +55,82 @@ impl RedDBRuntime {
                 Ok((ids, Some(statement)))
             }
             Err(error) => {
-                let store = self.inner.db.snapshot().store();
-                let _storage = store.vault_publication_lock.lock();
-                for id in ids {
-                    let removal = StoreWalAction::DeleteEntityRecord {
-                        collection: collection.to_string(),
-                        entity_id: id.raw(),
-                    };
-                    let _ = store.apply_replayed_action(&removal, true);
-                }
+                self.take_back_rows(collection, ids);
                 Err(error)
             }
         }
+    }
+
+    /// Rows that are not in the log go from memory too.
+    fn take_back_rows(&self, collection: &str, ids: Vec<EntityId>) {
+        let store = self.inner.db.snapshot().store();
+        let _storage = store.vault_publication_lock.lock();
+        for id in ids {
+            let removal = StoreWalAction::DeleteEntityRecord {
+                collection: collection.to_string(),
+                entity_id: id.raw(),
+            };
+            let _ = store.apply_replayed_action(&removal, true);
+        }
+    }
+
+    /// [`Self::add_rows`] for `rows` and the metadata of each. All of it goes
+    /// into the log as one batch, on every server.
+    pub(crate) fn add_rows_with_metadata(
+        &self,
+        collection: &str,
+        kind: &str,
+        mut rows: Vec<UnifiedEntity>,
+        mut metadata: Vec<Vec<(String, MetadataValue)>>,
+    ) -> RedDBResult<(Vec<EntityId>, Option<StatementRecords<'_>>)> {
+        let store = self.inner.db.snapshot().store();
+        let failed = |error: StoreError| RedDBError::Internal(error.to_string());
+        let with_metadata = metadata.iter().any(|fields| !fields.is_empty());
+        if rows.len() == 1 {
+            let fields = metadata.pop().unwrap_or_default();
+            let metadata =
+                with_metadata.then(|| Metadata::with_fields(fields.into_iter().collect()));
+            let row = rows.remove(0);
+            let (id, records) = self.add_row(collection, kind, with_metadata, || {
+                store
+                    .insert_auto_with_metadata(collection, row, metadata)
+                    .map_err(failed)
+            })?;
+            return Ok((vec![id], records));
+        }
+        let count = rows.len();
+        let add = || {
+            let ids = store.bulk_insert(collection, rows).map_err(failed)?;
+            for (id, fields) in ids.iter().zip(metadata) {
+                if !fields.is_empty() {
+                    let fields = Metadata::with_fields(fields.into_iter().collect());
+                    store
+                        .set_metadata(collection, *id, fields)
+                        .map_err(failed)?;
+                }
+                let context = store.context_index();
+                if context.is_collection_enabled(collection) {
+                    if let Some(row) = store.get(collection, *id) {
+                        context.index_entity(collection, &row);
+                    }
+                }
+            }
+            Ok(ids)
+        };
+        let alone = self.current_xid().is_none()
+            && !UnifiedStore::deferred_store_wal_capture_active()
+            && self.primary_replication().is_none();
+        if !with_metadata || !alone {
+            return self.add_rows(collection, kind, count, with_metadata, None, add);
+        }
+        // Without records for replicas `add` would log each row's metadata after
+        // the rows.
+        let (ids, logged) = self.change_rows_with_records(0, None, add, |_| Ok(Vec::new()))?;
+        if let Err(error) = logged {
+            self.take_back_rows(collection, ids);
+            return Err(error);
+        }
+        Ok((ids, None))
     }
 
     /// Change events for rows from [`Self::add_rows`], in their order, and

@@ -1210,6 +1210,53 @@ fn rebuild_timeseries_series_cache(
     Ok(TimeseriesSeriesCache { stamp, collections })
 }
 
+/// The series of points that are about to be stored, new ones included.
+///
+/// New series go into the log at once, apart from the statement or transaction
+/// that adds the points: they stay in memory after a `ROLLBACK`, and points of
+/// other connections use them before a `COMMIT` (B-1012).
+pub(crate) fn intern_series_of_points<'a>(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+    series: impl Iterator<Item = (&'a str, &'a HashMap<String, String>)> + Clone,
+) -> RedDBResult<Vec<u64>> {
+    let known = series
+        .clone()
+        .map(|(metric, tags)| {
+            known_series(store, collection, metric, &canonical_timeseries_tags(tags))
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    // Until the new series are in the log, so no point of them comes first.
+    let _publication = store.vault_publication_lock.lock();
+    let (ids, new) = crate::storage::unified::store::capture_store_wal_apart(|| {
+        series
+            .map(|(metric, tags)| intern_timeseries_series(store, collection, metric, tags))
+            .collect::<RedDBResult<Vec<_>>>()
+    });
+    store
+        .append_deferred_store_wal_actions(new)
+        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    ids
+}
+
+/// An existing series, looked up under a read lock only (B-23).
+fn known_series(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+    metric: &str,
+    canonical_tags: &str,
+) -> Option<u64> {
+    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
+    let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
+    let cache = store.timeseries_series_cache.read();
+    let cache = cache.as_ref().filter(|cache| cache.stamp == stamp)?;
+    let by_tags = cache.collections.get(collection)?.by_metric.get(metric)?;
+    by_tags.get(canonical_tags).copied()
+}
+
 pub(crate) fn intern_timeseries_series(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
@@ -1218,22 +1265,8 @@ pub(crate) fn intern_timeseries_series(
 ) -> RedDBResult<u64> {
     let canonical_tags = canonical_timeseries_tags(tags);
 
-    // Fast path (B-23): existing series lookup under read lock only — zero
-    // `vault_publication_lock` contention and zero `red.timeseries.series` scans.
-    if let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) {
-        let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
-        if let Some(cache) = store.timeseries_series_cache.read().as_ref() {
-            if cache.stamp == stamp {
-                if let Some(&existing_id) = cache
-                    .collections
-                    .get(collection)
-                    .and_then(|c| c.by_metric.get(metric))
-                    .and_then(|by_tags| by_tags.get(&canonical_tags))
-                {
-                    return Ok(existing_id);
-                }
-            }
-        }
+    if let Some(existing_id) = known_series(store, collection, metric, &canonical_tags) {
+        return Ok(existing_id);
     }
 
     let _ = store.get_or_create_collection(TIMESERIES_SERIES_COLLECTION);
