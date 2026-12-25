@@ -17,6 +17,72 @@ use std::sync::{Mutex, RwLock};
 
 mod batch;
 
+/// An experiment: pages a save writes. Labels: 0 before the hold, 1 rows,
+/// 2 indexes, 3 proofs, 4 catalog, 5 pages of no known label.
+pub mod save_bytes {
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+
+    pub static LABEL: AtomicU8 = AtomicU8::new(0);
+    #[allow(clippy::declare_interior_mutable_const)]
+    const ZERO: AtomicU64 = AtomicU64::new(0);
+    pub static IMAGES: [AtomicU64; 6] = [ZERO; 6];
+    pub static RESERVED: [AtomicU64; 6] = [ZERO; 6];
+    pub static HOME_NEW: [AtomicU64; 6] = [ZERO; 6];
+    pub static HOME_OLD: [AtomicU64; 6] = [ZERO; 6];
+    pub static GUARDED: [AtomicU64; 6] = [ZERO; 6];
+    /// Free-list pages, changed rows, index entries added, index entries removed.
+    pub static OTHER: [AtomicU64; 4] = [ZERO; 4];
+    /// Microseconds: log sync before pages, new and old pages, guarded pages, data sync.
+    pub static TIMES: [AtomicU64; 4] = [ZERO; 4];
+    static OWNER: std::sync::Mutex<std::collections::BTreeMap<u32, u8>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    pub fn label(value: u8) {
+        LABEL.store(value, Relaxed);
+    }
+    pub fn add(count: &AtomicU64, n: usize) {
+        count.fetch_add(n as u64, Relaxed);
+    }
+    pub fn note(counts: &[AtomicU64; 6], page: u32) {
+        let label = LABEL.load(Relaxed);
+        counts[label as usize].fetch_add(1, Relaxed);
+        OWNER.lock().expect("owner").insert(page, label);
+    }
+    pub fn home(counts: &[AtomicU64; 6], page: u32) {
+        let label = OWNER
+            .lock()
+            .expect("owner")
+            .get(&page)
+            .copied()
+            .unwrap_or(5);
+        counts[label as usize].fetch_add(1, Relaxed);
+    }
+    pub fn time(slot: usize, since: std::time::Instant) {
+        TIMES[slot].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+    }
+    pub fn take() -> String {
+        let all = |x: &[AtomicU64]| {
+            x.iter()
+                .map(|n| n.swap(0, Relaxed).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let out = format!(
+            "images={} reserved={} home_new={} home_old={} guarded={} other={} times={}",
+            all(&IMAGES),
+            all(&RESERVED),
+            all(&HOME_NEW),
+            all(&HOME_OLD),
+            all(&GUARDED),
+            all(&OTHER),
+            all(&TIMES)
+        );
+        OWNER.lock().expect("owner").clear();
+        label(0);
+        out
+    }
+}
+
 /// Pager error types
 #[derive(Debug)]
 pub enum PagerError {
@@ -1540,6 +1606,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if required {
             let previous = self.read_page(page_id)?;
             self.record_ownership(|wal| wal.capture_page_image(&previous))?;
+            save_bytes::note(&save_bytes::IMAGES, page_id);
         }
         Ok(())
     }
@@ -1666,6 +1733,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         };
 
+        save_bytes::note(&save_bytes::RESERVED, page_id);
         let page = Page::new(page_type, page_id);
 
         // Write to cache. The evicted page (if any) is dirty by
@@ -1937,8 +2005,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                     refs.sort_unstable_by_key(|(id, _)| *id);
                 }
                 let mut scratch = self.unpublished_write_buf.lock();
+                let started = std::time::Instant::now();
                 let write_res =
                     pager_io::write_unpublished_pages_with_buf(&mut *file, &refs, &mut scratch);
+                for (id, _) in &refs {
+                    save_bytes::note(&save_bytes::HOME_NEW, *id);
+                }
+                save_bytes::time(1, started);
                 if self.config.disk_residency && self.config.cache_size < 1024 {
                     scratch.clear();
                     scratch.shrink_to_fit();
@@ -2520,6 +2593,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         };
 
+        save_bytes::add(&save_bytes::OTHER[0], trunks.len());
         let mut synced_after_writes = false;
         let batch_active = self.batch_active()?;
         let mut dirty_pages = Vec::new();
@@ -2660,7 +2734,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         if !synced {
-            if let Err(error) = self.file_write()?.sync_all() {
+            let started = std::time::Instant::now();
+            let outcome = self.file_write()?.sync_all();
+            save_bytes::time(3, started);
+            if let Err(error) = outcome {
                 // The system may drop the pages it could not write, and the
                 // next sync then succeeds without them.
                 self.writeback_failed
@@ -3118,7 +3195,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only {
             return Err(PagerError::ReadOnly);
         }
+        let started = std::time::Instant::now();
         self.record_ownership(|wal| wal.flush_page_ownership())?;
+        save_bytes::time(0, started);
         // Keep the file locked through staging, home writes and clearing so
         // another page writer cannot interleave with a protected batch.
         let _publication = self
@@ -3156,20 +3235,31 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                         && (self.wal.unpublished_reservation(*id)
                             || self.wal.unpublished_overwrite(*id))
                     {
+                        if self.wal.unpublished_reservation(*id) {
+                            save_bytes::home(&save_bytes::HOME_NEW, *id);
+                        } else {
+                            save_bytes::home(&save_bytes::HOME_OLD, *id);
+                        }
                         direct.push((*id, page));
                     } else {
+                        save_bytes::home(&save_bytes::GUARDED, *id);
                         guarded.push((*id, page));
                     }
                 }
                 {
+                    let started = std::time::Instant::now();
                     let mut scratch = self.unpublished_write_buf.lock();
                     pager_io::write_unpublished_pages_with_buf(&mut *file, &direct, &mut scratch)?;
+                    save_bytes::time(1, started);
                     if self.config.disk_residency && self.config.cache_size < 1024 {
                         scratch.clear();
                         scratch.shrink_to_fit();
                     }
                 }
-                Ok(pager_io::write_pages(&mut *file, &guarded, true)?)
+                let started = std::time::Instant::now();
+                let outcome = pager_io::write_pages(&mut *file, &guarded, true);
+                save_bytes::time(2, started);
+                Ok(outcome?)
             } else {
                 Ok(pager_io::write_pages(&mut *file, pages, false)?)
             }
