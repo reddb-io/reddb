@@ -4779,6 +4779,11 @@ impl RedDBRuntime {
             }
         }
         let logical_id = target_logical?;
+        // Before the row lock, as in the other ways to change a row. With the
+        // row locked first, a statement already inside the gate can wait for
+        // this row while this one waits at the gate for the checkpoint, and
+        // the checkpoint waits for that statement until its time runs out.
+        let _admission = idx_store.admit_mutation();
         let rmw_lock = self.inner.rmw_locks.lock_row(&plan.table, logical_id);
         let _rmw_guard = rmw_lock.lock();
 
@@ -6015,6 +6020,137 @@ mod tests {
         }
         assert_eq!(by_plan.get("pro"), Some(&2));
         assert_eq!(by_plan.get("enterprise"), Some(&1));
+    }
+
+    /// Two changes of one row and a checkpoint: none waits until a time runs
+    /// out. The first is a one-row update, logged and not committed. The
+    /// second comes to the gate and then to the row, as a DELETE does, and
+    /// waits for the first. The checkpoint waits for both.
+    #[test]
+    fn a_checkpoint_does_not_wait_in_a_circle_with_two_updates_of_a_row() {
+        const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Updates of one table run beside each other with this log only.
+        let mut rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("hot.rdb"))
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped),
+        )
+        .expect("open");
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("CREATE TABLE hot (id BIGINT PRIMARY KEY, n BIGINT)")
+            .expect("create");
+        rt.execute_query("INSERT INTO hot (id, n) VALUES (1, 0)")
+            .expect("seed");
+        let index_store = rt.index_store_ref();
+        let mut row = None;
+        let manager = rt.db().store().get_collection("hot").expect("hot");
+        manager.for_each_entity(|entity| {
+            row = Some(entity.logical_id());
+            true
+        });
+        let row = row.expect("one row");
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(started.elapsed() < LONG, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        let (logged, is_logged) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                FAST_UPDATE_LOGGED.set(Some(Box::new(move || {
+                    logged.send(()).expect("test waits");
+                    let _ = may_go_on.recv_timeout(LONG);
+                })));
+                rt.execute_query_with_params(
+                    "UPDATE hot SET n = n + 1 WHERE id = $1",
+                    &[Value::BigInt(1)],
+                )
+            });
+            is_logged
+                .recv_timeout(LONG)
+                .expect("the first update took the one-row way");
+            let second = scope.spawn(|| {
+                let _inside = index_store.begin_indexed_mutation("hot");
+                let row = rt.inner.rmw_locks.lock_row("hot", row);
+                let _row = row.lock();
+            });
+            wait_for("the second change marks the table", &|| {
+                index_store.indexed_mutation_active_for("hot")
+            });
+            // Shorter than an update waits at the gate, so a circle fails here.
+            let checkpoint = scope.spawn(|| {
+                index_store
+                    .admit_checkpoint_within(std::time::Duration::from_secs(3))
+                    .is_some()
+            });
+            wait_for("the checkpoint closes the gate", &|| {
+                index_store.checkpoint_closed_the_gate()
+            });
+            go_on.send(()).expect("the first update waits");
+            assert!(
+                checkpoint.join().expect("checkpoint"),
+                "the checkpoint waited for changes that waited for it"
+            );
+            first.join().expect("first").expect("first update");
+            second.join().expect("second");
+        });
+        let found = rt
+            .execute_query("SELECT n FROM hot WHERE id = 1")
+            .expect("read");
+        let n = found.result.records[0].get("n");
+        assert!(
+            matches!(n, Some(Value::BigInt(1) | Value::Integer(1))),
+            "the update is not lost: {n:?}"
+        );
+    }
+
+    /// Writes of a table with a foreign key hold the publication fence before
+    /// they come to the checkpoint gate. The checkpoint holds the gate and
+    /// waits for the fence, so the write must not wait for the checkpoint.
+    #[test]
+    fn a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE TABLE owners (id BIGINT PRIMARY KEY)")
+            .expect("create owners");
+        rt.execute_query(
+            "CREATE TABLE pets (id BIGINT PRIMARY KEY, owner BIGINT, FOREIGN KEY (owner) REFERENCES owners (id))",
+        )
+        .expect("create pets");
+        rt.execute_query("INSERT INTO owners (id) VALUES (1)")
+            .expect("owner");
+        assert!(rt.needs_constraint_publication("pets"));
+        let index_store = rt.index_store_ref();
+        let store = rt.db().store();
+
+        let (took, inserted) = std::thread::scope(|scope| {
+            // The INSERT takes the fence again below; this is its first part.
+            let fence = store.vault_publication_lock.lock();
+            let checkpoint = scope.spawn(|| {
+                let _gate = index_store.admit_checkpoint().expect("nobody is inside");
+                let _fence = store.vault_publication_lock.lock();
+            });
+            let started = std::time::Instant::now();
+            while !index_store.checkpoint_closed_the_gate() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let started = std::time::Instant::now();
+            let inserted = rt.execute_query("INSERT INTO pets (id, owner) VALUES (7, 1)");
+            let took = started.elapsed();
+            drop(fence);
+            checkpoint.join().expect("checkpoint");
+            (took, inserted)
+        });
+        assert_eq!(inserted.expect("insert").affected_rows, 1);
+        // Without the exception the INSERT waits five seconds at the gate.
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "the INSERT waited {took:?} for a checkpoint that waited for it"
+        );
     }
 
     #[test]
