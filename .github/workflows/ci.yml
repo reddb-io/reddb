@@ -16,8 +16,6 @@ jobs:
     strategy:
       matrix:
         include:
-          - { n: v26, ref: v1.62.26 }
-          - { n: head, ref: c2660dad7 }
           - { n: combined, ref: e66d707af }
           - { n: journal, ref: "618331180" }
     steps:
@@ -57,7 +55,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for n in v26 head combined journal; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 4 ]
+          for n in combined journal; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 2 ]
           lscpu | grep "Model name"; free -m | head -2
-          BUDGET=$((${{ matrix.gib }} << 30)) python3 -u loads_saved.py ${{ matrix.rows }} key v26=./red-v26 head=./red-head combined=./red-combined journal=./red-journal
+          BUDGET=$((${{ matrix.gib }} << 30)) python3 -u loads_saved.py ${{ matrix.rows }} key combined=./red-combined journal=./red-journal
