@@ -3379,6 +3379,12 @@ impl GrowingSegment {
         self.use_flat && self.entities.is_empty() && self.hash_scan_ids.is_empty()
     }
 
+    /// Whether the memory of the deleted rows is worth moving the others.
+    pub(crate) fn many_rows_deleted(&self) -> bool {
+        self.dead_resident_count >= 1_000
+            && self.dead_resident_count >= self.resident_entity_count() / 4
+    }
+
     /// The main run and the further runs of rows with these ascending IDs, or
     /// `None` if the rows must be in the hash map. A run for every row still
     /// needs less memory than a hash map, which would exist next to the rows
@@ -3426,6 +3432,33 @@ impl GrowingSegment {
         self.flat_entities = rows;
         self.published_flat_len
             .store(self.flat_entities.len(), Ordering::Release);
+    }
+
+    /// Move the rows out of the hash map, which needs a fifth more memory for
+    /// each. The start of a server puts them there one by one.
+    pub(crate) fn move_rows_to_flat(&mut self) {
+        if self.has_deleted_rows() {
+            self.compact_dead_tombstones(false);
+            return;
+        }
+        if self.entities.is_empty() {
+            return;
+        }
+        let mut ids: Vec<EntityId> = self
+            .flat_entities
+            .iter()
+            .map(|entity| entity.id)
+            .chain(self.entities.keys().copied())
+            .collect();
+        ids.sort_unstable_by_key(|id| id.raw());
+        if let Some(layout) = self.flat_layout(&ids) {
+            self.layout += 1;
+            self.hash_scan_ids = Vec::new();
+            let mut rows = std::mem::take(&mut self.flat_entities);
+            rows.reserve_exact(self.entities.len());
+            rows.extend(std::mem::take(&mut self.entities).into_values());
+            self.store_flat(rows, layout);
+        }
     }
 
     /// Physically reclaim tombstoned flat slots and shrink container excess

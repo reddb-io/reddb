@@ -2024,7 +2024,9 @@ impl SegmentManager {
         self.snapshot_rows_aligned.store(false, Ordering::Release);
         self.record_observed_row_fields(&entity);
         self.restore_snapshot_row_layout(&mut entity);
-        self.maybe_seal_growing()?;
+        if self.maybe_seal_growing()? && !self.has_backing() {
+            self.compact_restored_segment();
+        }
         if check_duplicate && self.get_with(entity.id, |_| ()).is_some() {
             return Err(SegmentError::AlreadyExists(entity.id));
         }
@@ -3269,8 +3271,8 @@ impl SegmentManager {
         }
     }
 
-    /// Check if growing segment should be sealed
-    fn maybe_seal_growing(&self) -> Result<(), SegmentError> {
+    /// Check if growing segment should be sealed. `true`: it was.
+    fn maybe_seal_growing(&self) -> Result<bool, SegmentError> {
         let should_seal = |growing: &GrowingSegment| {
             growing.should_seal(&self.config.segment_config)
                 || growing.idle_secs() >= self.config.idle_seal_secs
@@ -3281,12 +3283,34 @@ impl SegmentManager {
                 .as_ref()
                 .is_some_and(|growing| should_seal(&growing.read()))
         };
-        if seal {
-            // Ask again: another writer can have sealed it.
-            self.seal_current_if(should_seal)?;
-        }
+        // Ask again: another writer can have sealed it.
+        Ok(seal && self.seal_current_if(should_seal)?.is_some())
+    }
 
-        Ok(())
+    /// Store the rows of the segment that was sealed last as a server that was
+    /// never stopped stores them: in less memory.
+    fn compact_restored_segment(&self) {
+        let sealed = self.sealed.write();
+        let Some(segment) = sealed.last() else {
+            return;
+        };
+        if Arc::strong_count(segment) == 1 {
+            let segment = Arc::clone(segment);
+            let mut segment = segment.write();
+            drop(sealed);
+            segment.move_rows_to_flat();
+        }
+    }
+
+    /// Give back the memory of rows that the log of changes deletes again. A
+    /// segment that a query reads keeps them until the next VACUUM.
+    pub(super) fn free_replayed_deletes(&self) {
+        let sealed = self.sealed.write();
+        for segment in sealed.iter() {
+            if Arc::strong_count(segment) == 1 && segment.read().many_rows_deleted() {
+                segment.write().compact_dead_tombstones(false);
+            }
+        }
     }
 
     /// Seal the current growing segment
@@ -7768,6 +7792,43 @@ mod tests {
             let kept: HashSet<_> = (3_501..=4_000).map(EntityId::new).collect();
             assert_eq!(left, kept, "sealed={sealed}");
         }
+    }
+
+    /// A start restores rows one by one, a little out of order. They must not
+    /// need more memory than in the server that was stopped.
+    #[test]
+    fn restored_and_deleted_rows_give_back_memory() {
+        let mut config = ManagerConfig::default();
+        config.segment_config.max_entities = 4_000;
+        let manager = SegmentManager::with_config("users", config);
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+        let ids = || (2..=8_001).filter(|id| id % 1_000 != 0).map(|id| id ^ 1);
+        for id in ids() {
+            manager.restore_snapshot_entity(row(id)).expect("restore");
+        }
+        assert_eq!(manager.sealed.read().len(), 1);
+        assert!(manager.sealed.read()[0].read().all_rows_flat());
+        let mut seen = 0;
+        manager.for_each_entity(|_| {
+            seen += 1;
+            true
+        });
+        assert_eq!(seen, ids().count());
+        for id in ids() {
+            let found = manager.get_with(EntityId::new(id), |row| row.id.raw());
+            assert_eq!(found, Some(id));
+        }
+        assert!(manager.get(EntityId::new(2_001)).is_none());
+
+        let deleted: Vec<_> = ids().take(1_500).map(EntityId::new).collect();
+        manager.delete_batch(&deleted).expect("delete");
+        let before = manager.resident_bytes();
+        manager.free_replayed_deletes();
+        assert!(manager.resident_bytes() < before);
+        assert_eq!(manager.count(), ids().count() - deleted.len());
+        assert!(manager.get(deleted[0]).is_none());
+        let kept = EntityId::new(ids().nth(1_500).expect("row"));
+        assert!(manager.get(kept).is_some());
     }
 
     /// `VACUUM` at the memory limit has no room for a hash map next to the
