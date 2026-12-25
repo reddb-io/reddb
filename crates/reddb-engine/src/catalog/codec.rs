@@ -177,7 +177,7 @@ pub fn collection_contract_from_persisted(
         ai_policy: contract.ai_policy.map(ai_policy_from_persisted),
     };
     if super::schema::has_contract_expressions(&decoded) {
-        super::schema::validate_contract_expressions(&decoded)
+        super::schema::validate_stored_expressions(&decoded)
             .map_err(|error| invalid_data(error.to_string()))?;
     }
     Ok(decoded)

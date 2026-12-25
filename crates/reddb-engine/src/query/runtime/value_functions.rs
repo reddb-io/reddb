@@ -223,18 +223,7 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             Value::Float(f) => Some(Value::Float(f.abs())),
             _ => Some(Value::Null),
         },
-        "ROUND" => match args.first()? {
-            Value::Float(f) => Some(Value::Float(f.round())),
-            other => Some(other.clone()),
-        },
-        "FLOOR" => match args.first()? {
-            Value::Float(f) => Some(Value::Float(f.floor())),
-            other => Some(other.clone()),
-        },
-        "CEIL" => match args.first()? {
-            Value::Float(f) => Some(Value::Float(f.ceil())),
-            other => Some(other.clone()),
-        },
+        "ROUND" | "FLOOR" | "CEIL" => round_value(name, args),
         "COALESCE" => args
             .iter()
             .find(|v| !matches!(v, Value::Null))
@@ -400,6 +389,20 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         }
         _ => host.fallback_function(name, args),
     }
+}
+
+/// `None` also for an invalid call. A caller that can report an error asks
+/// `reddb_types::rounding` first.
+pub(super) fn round_value(name: &str, args: &[Value]) -> Option<Value> {
+    if let Some(result) = reddb_types::rounding::evaluate(name, args) {
+        return result.ok();
+    }
+    Some(match (name, args.first()?) {
+        ("ROUND", Value::Float(f)) => Value::Float(f.round()),
+        ("FLOOR", Value::Float(f)) => Value::Float(f.floor()),
+        ("CEIL", Value::Float(f)) => Value::Float(f.ceil()),
+        (_, other) => other.clone(),
+    })
 }
 
 fn money_from_args(args: &[Value]) -> Option<Value> {
