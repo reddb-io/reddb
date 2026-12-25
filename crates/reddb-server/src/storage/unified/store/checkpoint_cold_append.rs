@@ -665,7 +665,7 @@ impl UnifiedStore {
                 // clean ownership epoch only when no other pager mutator or
                 // background count build is active.
                 let opened = {
-                    let _pub_guard = self.vault_publication_lock.lock();
+                    let _pub_guard = self.lock_publication_for_pages();
                     let _ownership = pager.lock_ownership_mutations();
                     if self.ownership_active_epoch.load(Ordering::Acquire) == 0
                         && self.volume_deltas.is_prewrite_idle()
