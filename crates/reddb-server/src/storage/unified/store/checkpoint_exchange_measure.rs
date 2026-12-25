@@ -448,10 +448,13 @@ fn stops_for_a_delta_in_slices_and_in_exchanges() {
         for step in 0..1_000 {
             let id = mix(round * 1_000_003 + step) % rows;
             let a = indexed(id, 0, round_of[id as usize]);
-            let found = sql(&format!("SELECT id, plain FROM t WHERE a = {a}"))
-                .result
-                .records;
-            assert_eq!(found.len(), 1, "round {round}: row {id} by its index");
+            // Without an index this reads the whole table: a few rows are enough.
+            if indexes > 0 || step < 20 {
+                let found = sql(&format!("SELECT id, plain FROM t WHERE a = {a}"))
+                    .result
+                    .records;
+                assert_eq!(found.len(), 1, "round {round}: row {id} by its index");
+            }
             let plain = sql(&format!("SELECT a FROM t WHERE id = {id}"))
                 .result
                 .records;
