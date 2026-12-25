@@ -1,6 +1,7 @@
 use super::*;
 use crate::replication::ReplicationConfig;
 use crate::RedDBOptions;
+use reddb_types::Value;
 
 const MIB: u64 = 1024 * 1024;
 const LIMIT: u64 = 1000 * MIB;
@@ -94,6 +95,34 @@ fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
     }
     assert_eq!(count(&runtime, "t"), 3);
     assert!(!runtime.memory_line().expect("measured").refuses);
+}
+
+/// It has no replication, but its rows can't leave the memory either.
+#[test]
+fn a_server_without_a_data_file_refuses_a_short_update_too() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    assert!(runtime.primary_replication().is_none() && runtime.keeps_rows_in_memory());
+    for sql in SETUP {
+        run(&runtime, sql);
+    }
+    let one = |runtime: &RedDBRuntime| {
+        let result = runtime
+            .execute_query("SELECT n FROM t WHERE id = 1")
+            .expect("read at the limit");
+        result.result.records[0].get("n").cloned()
+    };
+    // The first statement takes the short way below the line.
+    let sql = "UPDATE t SET n = n + 1 WHERE id = 1";
+    run(&runtime, sql);
+    assert_eq!(one(&runtime), Some(Value::Integer(2)));
+
+    use_memory(&runtime, LINE_PERCENT);
+    refused(&runtime, sql);
+    refused(&runtime, "UPDATE t SET n = 9 WHERE id = 1");
+    assert_eq!(one(&runtime), Some(Value::Integer(2)), "nothing changed");
+    use_memory(&runtime, RESUME_PERCENT - 1);
+    run(&runtime, sql);
+    assert_eq!(one(&runtime), Some(Value::Integer(3)));
 }
 
 #[test]
