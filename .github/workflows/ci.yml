@@ -105,11 +105,8 @@ jobs:
         run: |
           cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 a_checkpoint_does_not_wait_in_a_circle
           cp crates/reddb-server/src/runtime/impl_fast_path.rs /tmp/fixed.rs
-          python3 - <<'E'
-          p = "crates/reddb-server/src/runtime/impl_fast_path.rs"; t = open(p).read(); a = "        let _admission = idx_store.admit_mutation();
-        let rmw_lock"; assert t.count(a) == 1
-          open(p, "w").write(t.replace(a, "        let rmw_lock"))
-          E
+          grep -c '^        let _admission = idx_store.admit_mutation();$' crates/reddb-server/src/runtime/impl_fast_path.rs | grep -qx 1
+          sed -i '/^        let _admission = idx_store.admit_mutation();$/d' crates/reddb-server/src/runtime/impl_fast_path.rs
           cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 a_checkpoint_does_not_wait_in_a_circle >old.txt 2>&1 && { echo "OLD WAY PASSED"; exit 1; }
           grep -E "FAIL|panicked|waited for updates" old.txt | sort -u; grep -q "waited for updates that waited for it" old.txt
           cp /tmp/fixed.rs crates/reddb-server/src/runtime/impl_fast_path.rs; git diff --exit-code -- crates
