@@ -2267,6 +2267,7 @@ impl SupervisorNode {
         }
         if let Some(coord) = self.cluster_coordinator() {
             coord.clear_mirror_shippers();
+            coord.wake_waits_of_stopped_node();
         }
         if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
             runtime.detach_cluster_coordinator();
