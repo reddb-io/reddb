@@ -801,17 +801,11 @@ impl<'rt> MutationEngine<'rt> {
             return Ok((MutationResult { ids: vec![id] }, None));
         }
 
-        let ids = self
-            .store
-            .bulk_insert(&collection, entities)
-            .map_err(entity_write_error)?;
-        if ids.len() != n {
-            return Err(RedDBError::Internal(format!(
-                "bulk_insert returned {} ids for {} rows",
-                ids.len(),
-                n
-            )));
-        }
+        let (ids, records) =
+            self.runtime
+                .add_rows(&collection, cdc_item_kind, n, false, None, || {
+                    self.store_batch(&collection, entities)
+                })?;
 
         if !hypertable_timestamps.is_empty() {
             let db_snap = self.runtime.db();
@@ -847,11 +841,9 @@ impl<'rt> MutationEngine<'rt> {
         drop(topology_guard);
 
         self.runtime.invalidate_result_cache();
-        let lsns = self.runtime.cdc_emit_insert_batch_no_cache_invalidate(
-            &collection,
-            &ids,
-            cdc_item_kind,
-        )?;
+        let lsns = self
+            .runtime
+            .announce_new_rows(&collection, cdc_item_kind, &ids, records)?;
         if !self.suppress_events {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
@@ -1021,7 +1013,7 @@ impl<'rt> MutationEngine<'rt> {
         // row state either way (see `SnapshotManager::allocate_committed_xid`).
         // xmin=0 is no longer emitted for freshly-written rows.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
-        let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
+        let mut branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
         let writer_xid = match self.runtime.write_xid(&collection) {
             Some(xid) => xid,
             None if versioned => {
@@ -1099,6 +1091,7 @@ impl<'rt> MutationEngine<'rt> {
                 || self.store.config().embedded_wal_path.is_some());
         let mut keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction> =
             None;
+        let mut records = None;
         let (id, deferred_wal, staged_primary) = if can_defer_plain_wal {
             if self.runtime.can_fuse_autocommit_primary_insert() {
                 let _pub_guard = self.store.vault_publication_lock.lock();
@@ -1204,11 +1197,23 @@ impl<'rt> MutationEngine<'rt> {
                 .map_err(entity_write_error)?;
             (id, None, None)
         } else {
-            let id = self
-                .store
-                .insert_auto(&collection, entity)
-                .map_err(entity_write_error)?;
-            (id, None, None)
+            let metadata = (!row.metadata.is_empty())
+                .then(|| Metadata::with_fields(row.metadata.iter().cloned().collect()));
+            let (ids, logged) = self.runtime.add_rows(
+                &collection,
+                cdc_item_kind,
+                1,
+                metadata.is_some(),
+                branch_publication.take(),
+                || {
+                    self.store
+                        .insert_auto_with_metadata(&collection, entity, metadata)
+                        .map(|id| vec![id])
+                        .map_err(entity_write_error)
+                },
+            )?;
+            records = logged;
+            (ids[0], None, None)
         };
 
         #[cfg(test)]
@@ -1216,15 +1221,6 @@ impl<'rt> MutationEngine<'rt> {
             &collection,
             super::index_store::MutationTestPhase::StoragePublished,
         );
-
-        // Keyed writes include metadata in their durable batch.
-        if self.keyed_previous.is_none() && !row.metadata.is_empty() {
-            let _ = self.store.set_metadata(
-                &collection,
-                id,
-                Metadata::with_fields(row.metadata.into_iter().collect()),
-            );
-        }
 
         drop(branch_publication);
         // Secondary indexes (not handled by insert_auto)
@@ -1336,22 +1332,48 @@ impl<'rt> MutationEngine<'rt> {
         }
 
         // CDC + cache invalidation (once)
-        let lsn = self.runtime.cdc_emit_with_replaced_id(
-            crate::replication::cdc::ChangeOperation::Insert,
-            &collection,
-            id.raw(),
-            cdc_item_kind,
-            self.keyed_previous.flatten(),
-        )?;
+        let lsns = if records.is_some() {
+            self.runtime.invalidate_result_cache();
+            self.runtime
+                .announce_new_rows(&collection, cdc_item_kind, &[id], records)?
+        } else {
+            vec![self.runtime.cdc_emit_with_replaced_id(
+                crate::replication::cdc::ChangeOperation::Insert,
+                &collection,
+                id.raw(),
+                cdc_item_kind,
+                self.keyed_previous.flatten(),
+            )?]
+        };
         if !self.suppress_events {
             self.runtime
-                .emit_insert_events_for_collection(&collection, &[id], &[lsn])?;
+                .emit_insert_events_for_collection(&collection, &[id], &lsns)?;
         }
 
         Ok((MutationResult { ids: vec![id] }, None))
     }
 
     // ── Kernel: batch (micro and bulk share the same code path) ──────────
+
+    /// Stores all of `entities` or, after an error, none.
+    fn store_batch(
+        &self,
+        collection: &str,
+        entities: Vec<UnifiedEntity>,
+    ) -> RedDBResult<Vec<EntityId>> {
+        let rows = entities.len();
+        let ids = self
+            .store
+            .bulk_insert(collection, entities)
+            .map_err(entity_write_error)?;
+        if ids.len() != rows {
+            return Err(RedDBError::Internal(format!(
+                "bulk_insert returned {} ids for {rows} rows",
+                ids.len()
+            )));
+        }
+        Ok(ids)
+    }
 
     fn append_batch(
         &self,
@@ -1549,78 +1571,70 @@ impl<'rt> MutationEngine<'rt> {
             .runtime
             .index_store_ref()
             .begin_insert_publication(&collection, current_xid);
-        // When any row carries metadata (e.g. `WITH TTL` / `WITH METADATA` on a
-        // multi-row KV or table insert), capture `bulk_insert` and all per-row
-        // `set_metadata` writes into ONE single WAL commit (`B-59`) instead of
-        // issuing `1 + N` separate WAL `fdatasync`s.
-        let metadata_wal_capture = if any_metadata
-            && !self.store.is_read_only()
-            && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-        {
-            let pub_guard = self.store.vault_publication_lock.lock();
-            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-            Some((pub_guard, capture))
-        } else {
-            None
-        };
-        // Single lock acquisition for the entire batch.
-        let ids = self
-            .store
-            .bulk_insert(&collection, entities)
-            .map_err(entity_write_error)?;
-
-        if ids.len() != n {
-            return Err(RedDBError::Internal(format!(
-                "bulk_insert returned {} ids for {} rows",
-                ids.len(),
-                n
-            )));
-        }
-
-        // Post-write maintenance — per row but without extra lock round-trips.
-        // When neither metadata nor entity-fetch applies (the
-        // common OLTP bulk-insert shape with no TTLs, no links, no
-        // context index) the whole loop disappears, taking the
-        // `ids.iter()` iteration cost with it.
-        if any_metadata || needs_entity_fetch {
-            for (i, &id) in ids.iter().enumerate() {
-                if any_metadata && !metadata_batch[i].is_empty() {
-                    let meta = Metadata::with_fields(
-                        std::mem::take(&mut metadata_batch[i]).into_iter().collect(),
-                    );
+        let add = || {
+            // When any row carries metadata (e.g. `WITH TTL` / `WITH METADATA` on a
+            // multi-row KV or table insert), capture `bulk_insert` and all per-row
+            // `set_metadata` writes into ONE single WAL commit (`B-59`) instead of
+            // issuing `1 + N` separate WAL `fdatasync`s.
+            let metadata_wal_capture = if any_metadata
+                && !self.store.is_read_only()
+                && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+            {
+                let pub_guard = self.store.vault_publication_lock.lock();
+                let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+                Some((pub_guard, capture))
+            } else {
+                None
+            };
+            // Single lock acquisition for the entire batch.
+            let ids = self.store_batch(&collection, entities)?;
+            for (&id, metadata) in ids.iter().zip(metadata_batch) {
+                if !metadata.is_empty() {
+                    let meta = Metadata::with_fields(metadata.into_iter().collect());
                     let _ = self.store.set_metadata(&collection, id, meta);
                 }
+            }
+            if let Some((pub_guard, capture)) = metadata_wal_capture {
+                let captured = capture.finish();
+                let pending = self
+                    .store
+                    .enqueue_deferred_store_wal_actions(captured)
+                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                drop(pub_guard);
+                if let Some((mut wal_pending, fallback)) = pending {
+                    self.store
+                        .complete_grouped_actions(&mut wal_pending, &fallback)
+                        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                }
+            }
+            Ok(ids)
+        };
+        let (ids, records) = self.runtime.add_rows(
+            &collection,
+            cdc_item_kind,
+            n,
+            any_metadata,
+            branch_publication,
+            add,
+        )?;
 
-                if needs_entity_fetch {
-                    if let Some(entity) = self.store.get(&collection, id) {
-                        if ci_enabled {
-                            self.store
-                                .context_index()
-                                .index_entity(&collection, &entity);
-                        }
-                        if any_xrefs {
-                            let _ = self.store.index_cross_refs(&entity, &collection);
-                        }
+        // Without a context index and without links (the common OLTP
+        // bulk-insert shape) the whole loop disappears.
+        if needs_entity_fetch {
+            for &id in &ids {
+                if let Some(entity) = self.store.get(&collection, id) {
+                    if ci_enabled {
+                        self.store
+                            .context_index()
+                            .index_entity(&collection, &entity);
+                    }
+                    if any_xrefs {
+                        let _ = self.store.index_cross_refs(&entity, &collection);
                     }
                 }
             }
         }
 
-        if let Some((pub_guard, capture)) = metadata_wal_capture {
-            let captured = capture.finish();
-            let pending = self
-                .store
-                .enqueue_deferred_store_wal_actions(captured)
-                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
-            drop(pub_guard);
-            if let Some((mut wal_pending, fallback)) = pending {
-                self.store
-                    .complete_grouped_actions(&mut wal_pending, &fallback)
-                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
-            }
-        }
-
-        drop(branch_publication);
         // Secondary indexes: fused pass — one registry-lock acquisition
         // for the whole batch. When the collection has no registered
         // secondary indexes, we've already skipped the field_snapshots
@@ -1644,11 +1658,9 @@ impl<'rt> MutationEngine<'rt> {
         // Previous code called cdc_emit() per row which triggered
         // invalidate_result_cache() N times — one write-lock acquisition per row.
         self.runtime.invalidate_result_cache();
-        let lsns = self.runtime.cdc_emit_insert_batch_no_cache_invalidate(
-            &collection,
-            &ids,
-            cdc_item_kind,
-        )?;
+        let lsns = self
+            .runtime
+            .announce_new_rows(&collection, cdc_item_kind, &ids, records)?;
         if !self.suppress_events {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;

@@ -4,7 +4,8 @@
 
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::api::DurabilityMode;
-use crate::{RedDBOptions, RedDBRuntime};
+use crate::replication::ReplicationConfig;
+use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::path::Path;
 
@@ -29,15 +30,34 @@ const OPEN: [&[&str]; 9] = [
     ],
 ];
 
-/// With pages, or as one file that is read into memory. The second kind keeps
-/// the definitions of tables in another place (B-1015).
-fn open(path: &Path, pages: bool) -> RedDBRuntime {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Server {
+    Paged,
+    /// One file that is read into memory. It keeps the definitions of tables
+    /// in another place (B-1015).
+    OneFile,
+    /// It logs rows together with their records for the replicas.
+    Primary,
+}
+
+fn open(path: &Path, server: Server) -> RedDBRuntime {
     let mut options =
         RedDBOptions::persistent(path).with_durability_mode(DurabilityMode::WalDurableGrouped);
-    if !pages {
-        options = options.with_bounded_disk_residency(false);
+    match server {
+        Server::Paged => {}
+        Server::OneFile => options = options.with_bounded_disk_residency(false),
+        Server::Primary => {
+            options = options
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+                .expect("profile")
+                .with_replication(ReplicationConfig::primary());
+        }
     }
-    RedDBRuntime::with_options(options).expect("runtime")
+    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    if server != Server::Primary {
+        assert_eq!(runtime.db().store().is_paged(), server == Server::Paged);
+    }
+    runtime
 }
 
 fn on(
@@ -85,20 +105,24 @@ fn is_tree(rt: &RedDBRuntime, graph: &str, tree: &str) -> bool {
 
 #[test]
 fn an_open_transaction_takes_back_no_definition_of_another_session() {
-    open_transactions_beside_definitions(true);
+    open_transactions_beside_definitions(Server::Paged);
 }
 
 #[test]
 fn an_open_transaction_takes_back_no_definition_in_a_file_without_pages() {
-    open_transactions_beside_definitions(false);
+    open_transactions_beside_definitions(Server::OneFile);
 }
 
-fn open_transactions_beside_definitions(pages: bool) {
+#[test]
+fn an_open_transaction_on_a_primary_takes_back_no_definition() {
+    open_transactions_beside_definitions(Server::Primary);
+}
+
+fn open_transactions_beside_definitions(server: Server) {
     let directory = tempfile::tempdir().expect("directory");
     let files = directory.path().join("server");
     std::fs::create_dir(&files).expect("directory");
-    let rt = open(&files.join("order.rdb"), pages);
-    assert_eq!(rt.db().store().is_paged(), pages);
+    let rt = open(&files.join("order.rdb"), server);
     let mut expected = Vec::new();
     for (number, statements) in OPEN.iter().enumerate() {
         for end in ["COMMIT", "ROLLBACK", "still open"] {
@@ -168,7 +192,7 @@ fn open_transactions_beside_definitions(pages: bool) {
 
     for (statements, end, name, killed) in expected {
         let what = format!("{statements:?}, {end}");
-        let rt = open(&killed.join("order.rdb"), pages);
+        let rt = open(&killed.join("order.rdb"), server);
         for tree in ["theirs", "third"] {
             assert!(
                 is_tree(&rt, &format!("g_{name}"), tree),
@@ -229,16 +253,16 @@ fn open_transactions_beside_definitions(pages: bool) {
 /// everybody at once, so the rows of others keep it after a `ROLLBACK`.
 #[test]
 fn a_rollback_leaves_the_definition_for_the_rows_of_others() {
-    for pages in [true, false] {
-        a_rollback_beside_rows_of_others(pages);
+    for server in [Server::Paged, Server::OneFile, Server::Primary] {
+        a_rollback_beside_rows_of_others(server);
     }
 }
 
-fn a_rollback_beside_rows_of_others(pages: bool) {
+fn a_rollback_beside_rows_of_others(server: Server) {
     let directory = tempfile::tempdir().expect("directory");
     let files = directory.path().join("server");
     std::fs::create_dir(&files).expect("directory");
-    let rt = open(&files.join("others.rdb"), pages);
+    let rt = open(&files.join("others.rdb"), server);
     run(&rt, 1, "BEGIN");
     run(&rt, 1, "INSERT INTO fresh DOCUMENT VALUES ({\"id\": 1})");
     run(&rt, 2, "INSERT INTO fresh DOCUMENT VALUES ({\"id\": 2})");
@@ -250,7 +274,7 @@ fn a_rollback_beside_rows_of_others(pages: bool) {
     let before = model(&rt);
     let killed = directory.path().join("killed");
     copy(&files, &killed);
-    let rt = open(&killed.join("others.rdb"), pages);
+    let rt = open(&killed.join("others.rdb"), server);
     assert_eq!(model(&rt), before);
     let rows = run(&rt, 2, "SELECT id FROM fresh").result.records;
     assert_eq!(rows.len(), 1);
@@ -264,7 +288,7 @@ fn a_full_log_loses_no_definition_in_a_file_without_pages() {
     let directory = tempfile::tempdir().expect("directory");
     let files = directory.path().join("server");
     std::fs::create_dir(&files).expect("directory");
-    let rt = open(&files.join("full.rdb"), false);
+    let rt = open(&files.join("full.rdb"), Server::OneFile);
     let snapshots = || rt.db().store().embedded_wal_overflow_checkpoint_count();
     let columns = |rt: &RedDBRuntime, table: &str| {
         let contract = rt.db().collection_contract(table);
@@ -294,7 +318,7 @@ fn a_full_log_loses_no_definition_in_a_file_without_pages() {
             found_full[kind] += 1;
             let killed = directory.path().join(format!("killed_{kind}_{number}"));
             copy(&files, &killed);
-            let again = open(&killed.join("full.rdb"), false);
+            let again = open(&killed.join("full.rdb"), Server::OneFile);
             let expected = columns(&rt, &table);
             assert!(expected.is_some(), "{sql}");
             assert_eq!(columns(&again, &table), expected, "{sql}");

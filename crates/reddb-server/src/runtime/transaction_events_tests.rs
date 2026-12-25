@@ -242,6 +242,8 @@ fn a_replica_gets_the_delete_and_its_event() {
         run(&primary, 1, &format!("DELETE FROM t WHERE id = {delete}"));
         run(&primary, 1, end);
     }
+    let replication = primary.primary_replication().expect("primary");
+    replication.sync_durable_projections().expect("files");
     let plan = primary.primary_replica_file_plan().expect("file plan");
     let records = reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1))
         .expect("logical log")

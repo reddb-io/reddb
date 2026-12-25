@@ -2410,6 +2410,7 @@ pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
 mod nested_from;
+mod new_rows;
 pub(crate) mod node_load_telemetry;
 mod null_comparison;
 pub(crate) mod occupancy_sampler;
