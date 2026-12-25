@@ -1359,6 +1359,7 @@ impl UnifiedStore {
         // bulk insertion assigns sequence identities used by checkpoint proofs.
         let t0 = trace.then(std::time::Instant::now);
         let ids = manager.bulk_insert(entities)?;
+        super::commit::note_deferred_insert(collection, &ids);
         self.announced_rows_arrived(collection, ids.len());
         let t_manager = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.register_entity_ids(&ids);
@@ -1606,6 +1607,7 @@ impl UnifiedStore {
             super::secret_guard::ensure_protected(collection, entity)?;
         }
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        super::commit::note_deferred_insert(collection, &ids);
         self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
@@ -1665,6 +1667,7 @@ impl UnifiedStore {
         }
         let publication = self.lock_publication_for_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        super::commit::note_deferred_insert(collection, &ids);
         self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
@@ -1761,6 +1764,20 @@ impl UnifiedStore {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Take rows out of memory whose log record was refused.
+    pub(crate) fn remove_refused_rows(&self, collection: &str, ids: &[EntityId]) {
+        let _publication = self.vault_publication_lock.lock();
+        for id in ids {
+            let deletion = StoreWalAction::DeleteEntityRecord {
+                collection: collection.to_string(),
+                entity_id: id.raw(),
+            };
+            if let Err(error) = self.apply_replayed_action(&deletion, true) {
+                tracing::error!(%error, collection, %id, "a refused row stays in memory");
+            }
+        }
     }
 
     /// Insert an entity, creating collection if needed
@@ -1921,6 +1938,7 @@ impl UnifiedStore {
         } else {
             (manager.insert(entity)?, None)
         };
+        super::commit::note_deferred_insert(collection, &[id]);
         if let Some(metadata) = metadata {
             manager.set_metadata(id, metadata)?;
         }
@@ -2084,6 +2102,7 @@ impl UnifiedStore {
             })?;
             (id, None, Some(ent_bytes))
         };
+        super::commit::note_deferred_insert(collection, &[id]);
 
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);

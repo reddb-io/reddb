@@ -10,7 +10,7 @@ use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
 use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes};
 
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
-const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
+pub(super) const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
 const TIMESERIES_TAG_INDEX_COLLECTION: &str = "red.timeseries.tag_index";
 const TIMESERIES_MAX_SERIES_GLOBAL_CONFIG: &str = "storage.time_series.max_series_per_collection";
 const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
