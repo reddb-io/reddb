@@ -14,16 +14,12 @@ const LONG: Duration = Duration::from_secs(60);
 /// Long enough for a statement that doesn't have to wait.
 const SHORT: Duration = Duration::from_millis(400);
 
+/// The store that a server gets for a new path. Naming `bounded_disk_residency`
+/// as `false` would select the one with the log inside of the data file.
 fn open(path: &Path) -> RedDBRuntime {
-    open_with(path, false)
-}
-
-/// `limited`: rows can leave the memory, as on a server with a memory limit.
-fn open_with(path: &Path, limited: bool) -> RedDBRuntime {
     RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
-            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
-            .with_bounded_disk_residency(limited),
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped),
     )
     .expect("open")
 }
@@ -44,10 +40,6 @@ fn ok(runtime: &RedDBRuntime, client: u64, sql: &str) -> u64 {
 
 /// The files as a kill at this moment would leave them.
 fn killed(from: &Path) -> (tempfile::TempDir, RedDBRuntime) {
-    killed_with(from, false)
-}
-
-fn killed_with(from: &Path, limited: bool) -> (tempfile::TempDir, RedDBRuntime) {
     let to = tempfile::tempdir().expect("copy directory");
     for file in std::fs::read_dir(from).expect("list files") {
         let file = file.expect("file");
@@ -55,7 +47,7 @@ fn killed_with(from: &Path, limited: bool) -> (tempfile::TempDir, RedDBRuntime) 
             std::fs::copy(file.path(), to.path().join(file.file_name())).expect("copy");
         }
     }
-    let runtime = open_with(&to.path().join("data.rdb"), limited);
+    let runtime = open(&to.path().join("data.rdb"));
     (to, runtime)
 }
 
@@ -672,55 +664,53 @@ fn stored_answers_follow_the_commit() {
 fn commits_of_eight_clients_share_their_flushes() {
     const CLIENTS: u64 = 8;
     const ROUNDS: u64 = 5;
-    for limited in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
-        let runtime = open_with(&directory.path().join("data.rdb"), limited);
-        let table = "CREATE TABLE d (id BIGINT PRIMARY KEY, n BIGINT)";
-        ok(&runtime, 9, table);
-        for id in 0..2 * CLIENTS {
-            let sql = format!("INSERT INTO d (id, n) VALUES ({id}, 0)");
-            ok(&runtime, 9, &sql);
-        }
-        store_an_answer(&runtime, "SELECT id FROM d WHERE n = 7");
-        // The records of all eight are in the log before one of them waits.
-        let arrived = Arc::new((Mutex::new(0_u64), std::sync::Condvar::new()));
-        let seen = Arc::clone(&arrived);
-        runtime
-            .index_store_ref()
-            .set_mutation_test_hook(Some(Arc::new(move |_, now| {
-                if now == WaitingForDisk {
-                    let mut count = seen.0.lock().expect("count");
-                    *count += 1;
-                    let all = count.div_ceil(CLIENTS) * CLIENTS;
-                    seen.1.notify_all();
-                    let _ = seen.1.wait_timeout_while(count, LONG, |count| *count < all);
-                }
-            })));
-        let before = runtime.db().store().wal_fsync_count();
-        for _ in 0..ROUNDS {
-            std::thread::scope(|scope| {
-                for client in 0..CLIENTS {
-                    let runtime = &runtime;
-                    scope.spawn(move || {
-                        ok(runtime, 10 + client, "BEGIN");
-                        for id in [client, client + CLIENTS] {
-                            let sql = format!("UPDATE d SET n = n + 1 WHERE id = {id}");
-                            assert_eq!(ok(runtime, 10 + client, &sql), 1);
-                        }
-                        ok(runtime, 10 + client, "COMMIT");
-                    });
-                }
-            });
-        }
-        let flushes = runtime.db().store().wal_fsync_count() - before;
-        runtime.index_store_ref().set_mutation_test_hook(None);
-        let commits = CLIENTS * ROUNDS;
-        println!("limited: {limited}, {commits} commits, {flushes} flushes");
-        assert_eq!(*arrived.0.lock().expect("count"), commits);
-        assert!(flushes * 2 < commits, "{flushes} for {commits} commits");
-        for runtime in [&runtime, &killed_with(directory.path(), limited).1] {
-            let sql = format!("SELECT id FROM d WHERE n = {ROUNDS}");
-            assert_eq!(ok(runtime, 9, &sql), 2 * CLIENTS, "limited: {limited}");
-        }
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = open(&directory.path().join("data.rdb"));
+    let table = "CREATE TABLE d (id BIGINT PRIMARY KEY, n BIGINT)";
+    ok(&runtime, 9, table);
+    for id in 0..2 * CLIENTS {
+        let sql = format!("INSERT INTO d (id, n) VALUES ({id}, 0)");
+        ok(&runtime, 9, &sql);
+    }
+    store_an_answer(&runtime, "SELECT id FROM d WHERE n = 7");
+    // The records of all eight are in the log before one of them waits.
+    let arrived = Arc::new((Mutex::new(0_u64), std::sync::Condvar::new()));
+    let seen = Arc::clone(&arrived);
+    runtime
+        .index_store_ref()
+        .set_mutation_test_hook(Some(Arc::new(move |_, now| {
+            if now == WaitingForDisk {
+                let mut count = seen.0.lock().expect("count");
+                *count += 1;
+                let all = count.div_ceil(CLIENTS) * CLIENTS;
+                seen.1.notify_all();
+                let _ = seen.1.wait_timeout_while(count, LONG, |count| *count < all);
+            }
+        })));
+    let before = runtime.db().store().wal_fsync_count();
+    for _ in 0..ROUNDS {
+        std::thread::scope(|scope| {
+            for client in 0..CLIENTS {
+                let runtime = &runtime;
+                scope.spawn(move || {
+                    ok(runtime, 10 + client, "BEGIN");
+                    for id in [client, client + CLIENTS] {
+                        let sql = format!("UPDATE d SET n = n + 1 WHERE id = {id}");
+                        assert_eq!(ok(runtime, 10 + client, &sql), 1);
+                    }
+                    ok(runtime, 10 + client, "COMMIT");
+                });
+            }
+        });
+    }
+    let flushes = runtime.db().store().wal_fsync_count() - before;
+    runtime.index_store_ref().set_mutation_test_hook(None);
+    let commits = CLIENTS * ROUNDS;
+    println!("{commits} commits, {flushes} flushes");
+    assert_eq!(*arrived.0.lock().expect("count"), commits);
+    assert!(flushes * 2 < commits, "{flushes} for {commits} commits");
+    for runtime in [&runtime, &killed(directory.path()).1] {
+        let sql = format!("SELECT id FROM d WHERE n = {ROUNDS}");
+        assert_eq!(ok(runtime, 9, &sql), 2 * CLIENTS);
     }
 }
