@@ -847,6 +847,7 @@ impl ResidentStore {
         for &id in &deleted_ids {
             self.context_index.remove_entity(id);
         }
+        manager.free_replayed_deletes();
         Ok(deleted_ids)
     }
 

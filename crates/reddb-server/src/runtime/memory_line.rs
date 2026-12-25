@@ -16,9 +16,9 @@ const LINE_PERCENT: u64 = 85;
 /// Writes start again here, so that the server doesn't switch on and off.
 const RESUME_PERCENT: u64 = 83;
 /// Memory that a start can need, in percent of the memory of the running
-/// server. Measured with a million rows of 100 bytes: after `kill -9` the start
-/// failed with 160 percent and worked with 180.
-const RESTART_PERCENT: u64 = 180;
+/// server. Measured with a million rows of 100 bytes, after a stop and after
+/// `kill -9`: the start failed with 100 percent and worked with 110.
+const RESTART_PERCENT: u64 = 115;
 /// A large DELETE may use memory above the line, up to here.
 const DELETE_PERCENT: u64 = 95;
 /// What the log records of a deleted row take until the DELETE ends, without
