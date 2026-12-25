@@ -26,6 +26,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 
 spec = importlib.util.spec_from_file_location("crash_safety", pathlib.Path(__file__).with_name("check-crash-safety.py"))
 base = importlib.util.module_from_spec(spec)
@@ -304,7 +306,22 @@ class Main:
                 print("RETURN ADDRESSES", *kept, sep=chr(10), file=file)
             time.sleep(3)
 
-    def follow(self, line, replica, states):
+    @staticmethod
+    def health(servers):
+        """What each server says about itself while the replica doesn't follow."""
+        for server in servers:
+            for path in ("/health", "/health/live", "/health/ready", "/ready", "/ready/query", "/replication/status"):
+                started = time.monotonic()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{server.http}{path}", timeout=15) as reply:
+                        status, text = reply.status, reply.read()
+                except urllib.error.HTTPError as error:
+                    status, text = error.code, error.read()
+                except OSError as error:
+                    status, text = "no answer", str(error).encode()
+                print(f"STANDS STILL {server.name} {path} {status} {time.monotonic() - started:.1f} s {text.decode(errors='replace')[:1500]}", flush=True)
+
+    def follow(self, line, replica, states, primary):
         self.marker += 1
         base.must(line, f"INSERT INTO marker (id) VALUES ({self.marker})")
         started = time.monotonic()
@@ -319,6 +336,7 @@ class Main:
             if there:
                 there.close()
             if time.monotonic() - started > 120:
+                self.health((replica, primary))
                 self.stacks(replica)
                 raise RuntimeError(f"the replica doesn't follow any more: {replica.tail()}")
             time.sleep(0.05)
@@ -379,7 +397,7 @@ class Main:
                 line = server.wait_ready()
                 in_progress = [(client.s, client.doubt) for client in clients]
                 if replica:
-                    self.follow(line, replica, in_progress)
+                    self.follow(line, replica, in_progress, server)
                 for client in clients:
                     if client.s.graph and not self.settle(line, client):
                         client.s.graph, client.s.trees = None, []
