@@ -2318,8 +2318,9 @@ impl RuntimeBtreeIndex {
                     } else {
                         RANGE_REUSE_BYTES
                     };
+                    // Reserving `output` has just sampled the memory in use.
                     runtime
-                        .try_reserve_query_buffer(limit_bytes)
+                        .try_reserve_query_buffer_from_sample(limit_bytes)
                         .map(|charge| ValidatedRangeRows {
                             rows: Vec::new(),
                             limit_bytes,
@@ -3494,9 +3495,7 @@ impl IndexStore {
                 false,
                 &not_selective,
                 None,
-                reuse.as_deref_mut().filter(|_| {
-                    provider.projection.is_document || matches!(filter, Filter::Between { .. })
-                }),
+                reuse.as_deref_mut(),
             )? {
                 Some(candidates) => return Ok((Some(candidates), ordered)),
                 None if not_selective.get() => {}
@@ -6286,6 +6285,9 @@ mod tests {
             ("> 51", 52..64, 12),
             (">= 52", 52..64, 12),
             ("< 60", 0..60, 120),
+            (">= 20 AND score < 32", 20..32, 12),
+            ("> 19 AND score <= 31", 20..32, 12),
+            ("= 40", 40..41, 1),
         ] {
             let sql = format!("SELECT score FROM range_docs WHERE score {predicate}");
             POINT_FETCHES.set(0);
@@ -6387,6 +6389,23 @@ mod tests {
             let mut found = ids(&runtime, &sql);
             found.sort_unstable();
             assert_eq!(found, (3..=end).collect::<Vec<_>>());
+            assert_eq!(POINT_FETCHES.get(), expected_fetches, "{sql}");
+        }
+        // Every other filter that an index answers reads a row once too.
+        for (filter, expected, expected_fetches) in [
+            ("id >= 3 AND id < 6", vec![3, 4, 5], 3),
+            ("id < 3", vec![0, 1, 2], 3),
+            ("label = 'key-04'", vec![4], 1),
+            ("label LIKE 'key-3%'", vec![30, 31], 2),
+            ("id >= 3 AND id < 6 AND payload <> 'x'", vec![3, 4, 5], 3),
+            ("id >= 3 AND id < 6 AND payload = 'x'", vec![], 3),
+            ("label LIKE 'key-0%'", (0..10).collect(), 20),
+        ] {
+            POINT_FETCHES.set(0);
+            let sql = format!("SELECT id FROM ordered_rows WHERE {filter}");
+            let mut found = ids(&runtime, &sql);
+            found.sort_unstable();
+            assert_eq!(found, expected, "{sql}");
             assert_eq!(POINT_FETCHES.get(), expected_fetches, "{sql}");
         }
         assert_eq!(ids(&runtime, "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5 ORDER BY id DESC LIMIT 1 OFFSET 1"), [4]);

@@ -2490,15 +2490,8 @@ fn execute_runtime_canonical_table_query_inner(
             } else {
                 None
             };
-        // The provider restricts comparison reuse to document indexes.
-        let reuse_rows = matches!(
-            filter,
-            Filter::Between { .. }
-                | Filter::Compare {
-                    op: CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
-                    ..
-                }
-        );
+        // The lookup reads each row to check its entry. A few rows stay in
+        // memory for the answer, so that they are not read twice.
         let mut validated = None;
         // The keys of an index on `n` are not in the order of `deep.n`.
         let alias = query.alias.as_deref().unwrap_or(&query.table);
@@ -2515,7 +2508,7 @@ fn execute_runtime_canonical_table_query_inner(
             &query.table,
             lookup_filter,
             key_order,
-            reuse_rows.then_some(&mut validated),
+            Some(&mut validated),
         )?;
         let (mut sorted_res, mut lookup_limit) = match paged_result {
             Some(ids) => (Some(ids), None),
