@@ -1610,6 +1610,8 @@ impl RedDBServer {
             let _ = writeln!(body, "reddb_events_dlq_total {dlq_total}");
         }
 
+        crate::runtime::insert_table_lock::render(&mut body);
+
         // AI provider and embedding metrics — issue #280.
         crate::runtime::ai::metrics::render_ai_metrics(&mut body);
 

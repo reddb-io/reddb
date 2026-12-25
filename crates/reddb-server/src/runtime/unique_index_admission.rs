@@ -47,6 +47,10 @@ thread_local! {
     /// in the saved index and before it locks them.
     pub(crate) static SAVED_KEYS_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Called once in an `INSERT` by this thread, after it stored its rows and
+    /// let go of their keys, and before it answers.
+    pub(crate) static ROWS_UNLOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl RedDBRuntime {
@@ -1539,12 +1543,7 @@ mod tests {
         let in_between = is_inserted.recv_timeout(Duration::from_secs(5)).is_ok();
         drop(update);
         assert_eq!(new.join().expect("thread").expect("INSERT"), 1, "{when}");
-        // An `INSERT` that leaves out a column locks the table.
-        let left_out = matches!(since, Since::NewColumn { named: false });
-        assert!(
-            in_between || left_out,
-            "{when}: the INSERT waited for the UPDATE"
-        );
+        assert!(in_between, "{when}: the INSERT waited for the UPDATE");
         let check = |runtime: &RedDBRuntime| {
             for n in [3, 7, 20] {
                 assert!(insert(runtime, n).is_err(), "{when}: key {n} again");
