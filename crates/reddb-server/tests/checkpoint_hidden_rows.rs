@@ -293,6 +293,52 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), committed);
 }
 
+/// The list of changed rows has no room for one very large commit. It then
+/// forgets the rows of that table, but not those of the others (B-1126).
+#[test]
+fn a_large_commit_does_not_copy_the_other_changed_tables() {
+    let _turn = captured();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("beside.rdb");
+    let runtime = published_table(&path);
+    // Long rows, so that their WAL records are not all kept in memory.
+    let mut noise = 7u64;
+    for first in (PUBLISHED + CHANGED..PUBLISHED + 2 * CHANGED).step_by(128) {
+        let rows: Vec<String> = (first..first + 128)
+            .map(|id| {
+                let text: String = (0..400)
+                    .map(|_| {
+                        noise ^= noise << 13;
+                        noise ^= noise >> 7;
+                        noise ^= noise << 17;
+                        format!("{noise:016x}")
+                    })
+                    .collect();
+                format!("({id}, '{text}')")
+            })
+            .collect();
+        run(
+            &runtime,
+            1,
+            &format!("INSERT INTO c (id, content) VALUES {}", rows.join(",")),
+        );
+    }
+    run(&runtime, 1, "CREATE TABLE large (id INTEGER, n INTEGER)");
+    let rows: Vec<String> = (0..20_000).map(|id| format!("({id}, 1)")).collect();
+    run(
+        &runtime,
+        1,
+        &format!("INSERT INTO large (id, n) VALUES {}", rows.join(",")),
+    );
+
+    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
+    let all = "SELECT content FROM c";
+    let committed = notes(&runtime, 1, all);
+    assert_eq!(committed.len() as u64, PUBLISHED + 2 * CHANGED);
+    close_and_scrub(runtime, &path);
+    assert_eq!(notes(&open(&path), 1, all), committed);
+}
+
 /// Time-series points keep no delta proof. The full copy packs them into
 /// blocks. They exercise the fallback even when vectors have a WAL proof.
 #[test]
