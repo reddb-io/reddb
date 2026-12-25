@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  fixes:
-    name: Repairs of the group
+  times:
+    name: Left out times
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: b156403321815c3557b7e996eb9dc66cc24a13a9
+          ref: 8dfa96384c641c4aaaa1ed99bbaec843900042b9
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,23 +37,17 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Server tests
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test view_select --test view_joins_and_writes --test change_by_row_id --test columnar_sql --test patches_at_once --test document_body_updates
       - name: Unit tests
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(join_own_columns) | test(saved_views) | test(b838) | test(lock_order) | test(materialized_view) | test(checkpoint_open_rows) | test(checkpoint_reader_deferral) | test(mvcc_maintenance) | test(rows_after_begin)'
-      - name: Views
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(insert_table_lock) | test(columnar) | test(copy_from)'
+      - name: Engine
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io -E 'test(materialized_view) | test(e2e_views)'
-      - name: FFI
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-engine -E 'test(enforcement)'
+      - name: Declared times
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-ffi --lib
-      - name: Saved columns, 20 times
-        if: always()
-        run: for i in $(seq 20); do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test columnar_sql || exit 1; done
-  clippy:
-    name: Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io -E 'test(e2e_reserved_system_fields) | test(timestamp)'
+  kill:
+    name: Killed primary
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -61,11 +55,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: b156403321815c3557b7e996eb9dc66cc24a13a9
+          ref: 7e5485f5cbfe7b70eefd11a9c243c55ae2bbec8b
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -77,6 +69,13 @@ jobs:
           workspaces: |
             . -> target
             . -> target/persistent-tests
-      - name: Clippy
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Once
         if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_killed_primary_sends_the_records_that_its_files_miss)'
+      - name: Again, five times
+        if: always()
+        run: for i in 1 2 3 4 5; do RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_killed_primary_sends_the_records_that_its_files_miss)' || exit 1; done
