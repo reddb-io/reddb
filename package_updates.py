@@ -22,7 +22,7 @@ def update(k, users, end, q):
 def run(ps):
     for x in ps: x.start()
 def start(red, extra, D, first=None):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=str(8 << 30), RUST_LOG="info", **extra); log = open(D + "/log", "ab"); t = time.time()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update({"REDDB_MEMORY_BUDGET": str(8 << 30), "RUST_LOG": "info", **extra}); log = open(D + "/log", "ab"); t = time.time()
     p = subprocess.Popen(["taskset", "-c", "0,1", red, "server", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
     while time.time() - t < 300 and p.poll() is None:
         try: w = Wire(); w.s.settimeout(300); first and w.query(frame(first)); return p, w, time.time() - t
