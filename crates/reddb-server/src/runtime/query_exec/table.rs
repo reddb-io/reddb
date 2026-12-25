@@ -46,12 +46,12 @@ fn record_segment_scan_stats(stats: SegmentScanStats) {
 
 #[cfg(not(target_family = "wasm"))]
 #[inline]
-fn cluster_scatter_read_scoped(table: &str) -> bool {
+pub(super) fn cluster_scatter_read_scoped(table: &str) -> bool {
     crate::cluster::live_coordinator::is_cluster_scatter_read_scoped(table)
 }
 #[cfg(target_family = "wasm")]
 #[inline]
-fn cluster_scatter_read_scoped(_table: &str) -> bool {
+pub(super) fn cluster_scatter_read_scoped(_table: &str) -> bool {
     false
 }
 

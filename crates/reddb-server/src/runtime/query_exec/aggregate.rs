@@ -171,6 +171,9 @@ struct IndexedAggregateRows<'a> {
     /// Rows of a result built from a row of each group: a group none of whose
     /// rows passes the complete filter leaves fewer, and the walk answers.
     groups_rows: Option<usize>,
+    /// The versions that others closed meanwhile are among `ids`: a change
+    /// beside the read takes nothing from the answer.
+    listed: bool,
 }
 
 /// The column of `SELECT c FROM t WHERE … GROUP BY c [ORDER BY c]
@@ -317,6 +320,7 @@ fn indexed_aggregate_rows<'a>(
                             .saturating_sub(offset)
                             .min(limit.unwrap_or(usize::MAX)),
                     ),
+                    listed: false,
                 }));
             }
         }
@@ -350,7 +354,68 @@ fn indexed_aggregate_rows<'a>(
             ids,
             generation,
             groups_rows: None,
+            listed: false,
         }))
+}
+
+/// The same rows while others change the table, from an index and the list of
+/// the row versions that were closed since the snapshot. `None` if only the
+/// table itself can tell, or if that costs less.
+fn listed_aggregate_rows<'a>(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &'a IndexStore,
+) -> Option<IndexedAggregateRows<'a>> {
+    use reddb_rql::ast::TableSource;
+
+    let table = query.table.as_str();
+    let filter = super::bound_table_filter(db, query)?;
+    let filter = super::before_session_tests(&filter).unwrap_or(filter);
+    if !matches!(query.source, None | Some(TableSource::Name(_)))
+        || query.as_of.is_some()
+        || query.expand.is_some()
+        || query.sessionize.is_some()
+        || !aggregate_filter_can_repeat(&filter)
+        || crate::runtime::function_budget::stored_function_active()
+        || super::table::cluster_scatter_read_scoped(table)
+        || !super::runtime_indexes_queryable(table, index_store)
+        || !db.collection_contract_arc(table).is_some_and(|contract| {
+            contract.declared_model == crate::catalog::CollectionModel::TABLE
+        })
+        || db.hypertables().get(table).is_some()
+    {
+        return None;
+    }
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot()?;
+    // With nobody beside it, the plain lookup has decided already.
+    if !snapshot.index_is_behind(table)
+        && !snapshot.writer_began_after(table)
+        && !index_store.indexed_mutation_active_for(table)
+    {
+        return None;
+    }
+    let runtime = db.runtime.get()?.upgrade()?;
+    let rows = db.store().get_collection(table)?.count();
+    // The lookup asks for the entries that the indexes hold now.
+    let mut current = snapshot.clone();
+    current.requires_index_fallback = false;
+    current.hidden_writers_only = false;
+    let ids = {
+        let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
+        crate::runtime::closed_rows::candidates(index_store, &snapshot, table, rows, || {
+            crate::runtime::dml_target_scan::table_index_candidates(&runtime, table, &filter)
+        })?
+    };
+    if ids.len() > (rows / INDEXED_AGGREGATE_SELECTIVITY).max(INDEXED_AGGREGATE_ROWS_MIN) {
+        return None;
+    }
+    Some(IndexedAggregateRows {
+        index_store,
+        ids: ids.into(),
+        generation: 0,
+        groups_rows: None,
+        listed: true,
+    })
 }
 
 /// The rows that an H3 index names for the points of `filter`, in ascending
@@ -442,6 +507,11 @@ pub(super) fn execute_aggregate_query(
                 {
                     #[cfg(test)]
                     INDEXED_AGGREGATES.with(|answered| answered.set(answered.get() + 1));
+                    return Ok(result);
+                }
+            }
+            if let Some(listed) = listed_aggregate_rows(db, query, index_store) {
+                if let Some(result) = aggregate_rows(db, query, Some(listed), exists)? {
                     return Ok(result);
                 }
             }
@@ -1908,6 +1978,20 @@ fn aggregate_rows(
                 }
             }
         }
+        Some(rows) if rows.listed => crate::runtime::function_budget::try_scan_result(
+            |visit| {
+                manager.try_for_each_sorted_id(&rows.ids, usize::MAX, |_, entity| {
+                    !visible(entity) || visit(entity)
+                })
+            },
+            |entity| {
+                if db.entity_visible_at_read(table_name, entity) {
+                    consume(entity)
+                } else {
+                    Ok(true)
+                }
+            },
+        )?,
         Some(rows) => {
             let mut wanted = true;
             // Each candidate is resolved to the version this statement sees,

@@ -295,6 +295,67 @@ fn an_error_in_a_candidate_is_an_error_of_the_query() {
     run(1, "COMMIT", &[]).expect("COMMIT");
 }
 
+/// Counts and sums take the rows of the index and the list, too.
+#[test]
+fn an_aggregate_uses_the_list_beside_writers() {
+    let answer = |server: &Server, connection: u64, sql: &str| {
+        let before = LISTED_READS.get();
+        let result = server.try_run(connection, sql).expect(sql).result;
+        let rows: Vec<String> = result
+            .records
+            .iter()
+            .map(|row| {
+                let values: Vec<_> = result.columns.iter().map(|name| row.get(name)).collect();
+                format!("{values:?}")
+            })
+            .collect();
+        (rows, LISTED_READS.get() > before)
+    };
+    for (method, on_disk) in SETUPS {
+        let server = Server::start(method, on_disk);
+        let check = |connection: u64, step: &str| {
+            for (columns, end) in [
+                ("COUNT(*) AS n", ""),
+                (
+                    "COUNT(*) AS n, SUM(id) AS s, MIN(id) AS a, MAX(id) AS b, AVG(owner) AS m",
+                    "",
+                ),
+                ("COUNT(DISTINCT owner) AS n", ""),
+                ("owner, COUNT(*) AS n", " GROUP BY owner ORDER BY owner"),
+                (
+                    "owner, SUM(id) AS n",
+                    " GROUP BY owner HAVING COUNT(*) > 0 ORDER BY owner",
+                ),
+            ] {
+                let sql = |v: &str| format!("SELECT {columns} FROM items WHERE {v} = 5{end}");
+                let (listed, by_list) = answer(&server, connection, &sql("v"));
+                let (full, by_table) = answer(&server, connection, &sql("v + 0"));
+                let step = format!("{method}, on disk: {on_disk}: {step}: {}", sql("v"));
+                assert!(by_list, "{step}");
+                assert!(!by_table, "{step}");
+                assert!(!full.is_empty(), "{step}");
+                assert_eq!(listed, full, "{step}");
+            }
+        };
+        server.run(3, "BEGIN");
+        server.run(3, "UPDATE items SET v = 50 WHERE id = 65");
+        check(1, "beside an open UPDATE");
+        server.run(1, "BEGIN");
+        server.run(2, "UPDATE items SET v = 50 WHERE id = 5");
+        server.run(2, "UPDATE items SET v = 5 WHERE id = 6");
+        server.run(2, "DELETE FROM items WHERE id = 35");
+        server.run(2, "INSERT INTO items (id, v, owner) VALUES (900000, 5, 1)");
+        check(1, "with an old snapshot");
+        check(2, "with a new one");
+        server.run(3, "COMMIT");
+        check(1, "all of them done");
+        server.run(1, "UPDATE items SET v = 5 WHERE id = 7");
+        server.run(1, "DELETE FROM items WHERE id = 95");
+        check(1, "own changes");
+        server.run(1, "ROLLBACK");
+    }
+}
+
 /// A client can't tell which way its answer came: the same columns, the same
 /// values and, with ORDER BY, the same order.
 #[test]
