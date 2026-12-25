@@ -72,16 +72,16 @@ def slow(limit):
     subprocess.run(["sudo", "sh", "-c", f"echo '{disk} riops={limit}' > {G}/io.max"], check=True)
     if limit != "max" and f"riops={limit}" not in open(G + "/io.max").read(): raise SystemExit("the limit is not set")
 def reads(pid): return int(next(l.split()[1] for l in open(f"/proc/{pid}/io") if l.startswith("read_bytes")))
-print("| disk reads allowed per s | program | reader of the disk | memory reads per s | p50 ms | p99 ms | max ms | disk reads per s | p50 ms | p99 ms | MB read from the disk |\n|---|---|---|---|---|---|---|---|---|---|---|", flush=True)
+print("| disk reads allowed per s | program | readers of the disk of 48 | memory reads per s | p50 ms | p99 ms | max ms | disk reads per s | p50 ms | p99 ms | MB read from the disk |\n|---|---|---|---|---|---|---|---|---|---|---|", flush=True)
 subprocess.run(["sudo", "sh", "-c", "echo +io > /sys/fs/cgroup/cgroup.subtree_control"], check=True)
 for turn in range(4):
-    for limit, cold in ((200, BIG), (1000, BIG), (200, 0)):
+    for limit, colds in ((1000, 1), (1000, 4), (1000, 12), (3000, 12)):
         for name, path in programs if turn % 2 == 0 else programs[::-1]:
             subprocess.run(["sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
             p = start(path, "single", memory="700M"); slow(limit); a = reads(p.pid)
-            try: r, _ = run(p, 48, COLD=cold, WARM=8)
+            try: r, _ = run(p, 48, COLD=BIG, COLDS=colds, WARM=8)
             except ValueError:
-                print("FAILED", name, cold, "memory", http("/metrics").count(chr(10)), open(f"{G}/memory.peak").read().strip()); logs(name); end(p); slow("max"); continue
+                print("FAILED", name, colds, "memory", http("/metrics").count(chr(10)), open(f"{G}/memory.peak").read().strip()); logs(name); end(p); slow("max"); continue
             mb = (reads(p.pid) - a) >> 20; end(p); slow("max")
-            m, d = r["read"], r["cold"]; print(f"| {limit} | {name} | {'yes' if cold else 'no'} | {m['n'] // 8} | {m['p50']} | {m['p99']} | {m['max']} | {d['n'] // 8} | {d['p50']} | {d['p99']} | {mb} |", flush=True)
+            m, d = r["read"], r["cold"]; print(f"| {limit} | {name} | {colds} | {m['n'] // 8} | {m['p50']} | {m['p99']} | {m['max']} | {d['n'] // 8} | {d['p50']} | {d['p99']} | {mb} |", flush=True)
 print("END")
