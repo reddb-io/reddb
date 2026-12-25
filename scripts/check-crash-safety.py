@@ -14,6 +14,8 @@ clients read meanwhile. After each kill:
   - a replica has the same rows as its primary.
 `big` has 200,000 rows and 8 clients, so that kills fall into long checkpoints.
 `large` kills during and after one INSERT … SELECT of --rows times 1 KB.
+`replica-short`: most rounds have no transactions and many one-row UPDATEs of columns without
+an index, so that the primary may take its short way for them. It fails if that never happens.
 `power`, `big-power` and `large-power` also throw away what the program hadn't forced to the disk. `pages`, `big-pages` and `large-pages` do that too, but keep some of those 4 KB pages, as
 a disk may that writes them in any order. These six need root and a Linux kernel
 with device-mapper. The other cases only end the process, so a
@@ -43,6 +45,7 @@ PASSWORD = "made-up-password-1"
 CLIENTS, WORKERS, BIG = 48, 8, 0         # `big` has fewer clients and BIG rows from the start
 STYLES = ("text", "params", "prepared", "http")
 WRITING = "persist_data"    # the phase in the server's log
+SHORT_WAY = "one-row UPDATE over HTTP, short way"
 HOT, COUNTERS, START_BALANCE = 16, 8, 1_000_000
 COLOR = re.compile(r"\x1b\[[0-9;]*m")
 SPAN = 100_000              # keys of one client
@@ -209,7 +212,7 @@ class Http:
             for record in (reply.get("result") or {}).get("records", []):
                 values = record.get("values", record)
                 rows.append([None if values.get(n) is None else str(values[n]) for n in names])
-        return Answer(None, reply.get("affected_rows"), rows, "")
+        return Answer(None, reply.get("affected_rows"), rows, reply.get("engine") or "")
 
     def close(self):
         self.connection.close()
@@ -346,8 +349,38 @@ class Client(threading.Thread):
     def refusal(self, kind, error):
         self.r.refused[f"{kind}: {error[:90]}"] += 1
 
+    def note_way(self, answer):
+        """Only the HTTP answer names the way that the server took."""
+        if self.style == "http":
+            self.r.done[SHORT_WAY if answer.tag == "runtime-dml-fast" else "one-row UPDATE over HTTP, long way"] += 1
+
+    def one_row(self):
+        """An UPDATE by the key of columns without an index."""
+        rows, state = self.state["rows"], self.state
+        if not rows:
+            return self.alone()
+        state["ver"] += 1
+        key, ver = self.rng.choice(list(rows)), state["ver"]
+        _, v, note = rows[key]
+        changes = {key: (ver, v, note)}
+        self.r.doubt = {"rows": changes, "ver": ver}
+        answer = self.ask("UPDATE item SET ver = $1, chk = $2 WHERE id = $3", [ver, checksum(key, ver, v), key], True)
+        self.r.doubt = None
+        if answer.error:
+            self.refusal("update of one row", answer.error)
+            return
+        if answer.count not in (None, 1):
+            self.problem("count", f"the UPDATE of one row reports {answer.count} rows")
+        self.note_way(answer)
+        self.r.done["update of one row"] += 1
+        self.apply(changes)
+
     def step(self):
         choice = self.rng.random()
+        if self.state.get("short"):
+            if choice < 0.62:
+                return self.one_row() if choice < 0.45 else self.count()
+            choice = (choice - 0.62) * 2    # below 0.76: no transactions
         if choice < 0.55:
             self.alone()
         elif choice < 0.65:
@@ -420,6 +453,7 @@ class Client(threading.Thread):
             return
         if answer.count not in (None, 1):
             self.problem("count", f"the counter UPDATE reports {answer.count} rows")
+        self.note_way(answer)
         self.r.counted[key] += 1
         self.r.done["counter"] += 1
 
@@ -1111,6 +1145,9 @@ class Main:
         target = server.target()
         started, cpu = time.monotonic(), cpu_seconds(target["pid"])
         share = CLIENTS // WORKERS
+        short = self.options.case == "replica-short" and self.rng.random() < 0.8
+        for state in epoch.states:
+            state["short"] = short
         for i, pipe in enumerate(self.pipes):
             pipe.send((target, epoch.states[i * share:(i + 1) * share], f"{self.options.seed}/{self.round}"))
         time.sleep(seconds)
@@ -1189,7 +1226,7 @@ class Main:
         logs = self.work / f"logs{number}"
         logs.mkdir()
         replica = None
-        if o.case == "replica":
+        if o.case.startswith("replica"):
             server = Server(o, base / "primary", logs, "primary", ("--role", "primary"))
             replica = Server(o, base / "replica", logs, "replica",
                              ("--role", "replica", "--primary-addr", f"http://127.0.0.1:{server.grpc}"))
@@ -1370,6 +1407,8 @@ class Main:
                 number += 1
                 if len({p["round"] for p in self.problems}) >= o.enough:
                     break
+            if o.case == "replica-short" and not self.total[SHORT_WAY]:
+                self.problem("short way never taken", "so this run says nothing about it")
         finally:
             for pipe in self.pipes:
                 pipe.send(None)
@@ -1396,7 +1435,7 @@ class Main:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True)
-    parser.add_argument("--case", choices=["plain", "login", "replica", "power", "big", "big-power", "large", "large-power",
+    parser.add_argument("--case", choices=["plain", "login", "replica", "replica-short", "power", "big", "big-power", "large", "large-power",
                                            "pages", "big-pages", "large-pages"], default="plain")
     parser.add_argument("--kills", type=int, default=100)
     parser.add_argument("--seed", type=int, default=random.SystemRandom().randrange(1 << 31))
