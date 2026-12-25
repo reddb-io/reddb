@@ -1660,6 +1660,8 @@ impl UnifiedStore {
                         // come for it since they were counted. No other one can:
                         // the base has a new revision, and the map of the trees
                         // is locked.
+                        // Pairs with the fence between `upgrade` and the second look at
+                        // the revision in `RuntimeHashIndex`.
                         std::sync::atomic::fence(Ordering::SeqCst);
                         if !super::checkpoint_delta::readers_leave(|| {
                             keys.secondary.values().any(|index| {
