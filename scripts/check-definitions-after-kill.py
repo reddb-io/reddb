@@ -3,11 +3,15 @@
 
   check-definitions-after-kill.py --binary path/to/red [--kills 5]
 
-The first session opens a transaction and writes. A second one then creates a table, changes another
-table and creates a tree, and gets an answer to each. The first one commits, and the server is killed.
-After the start all three definitions have to be there. The case "no transaction" is the control.
+The first session opens a transaction and writes. A second one then makes definitions and gets an
+answer to each. The first one commits, and the server is killed. After the start the definitions of the
+second session have to be there. The case "no transaction" is the control.
+
+The definitions are one record. A plain CREATE writes it as a new row, and a start takes the newest row,
+so an old record behind it does no harm. ALTER TABLE and a CREATE TREE between BEGIN and COMMIT change
+the row in its place: there an old record wins if it is written last.
 """
-import argparse, collections, importlib.util, json, pathlib, random, shutil, sys
+import argparse, collections, importlib.util, itertools, json, pathlib, random, shutil, sys
 
 spec = importlib.util.spec_from_file_location("crash_safety", pathlib.Path(__file__).with_name("check-crash-safety.py"))
 base = importlib.util.module_from_spec(spec)
@@ -20,6 +24,11 @@ WRITES = {
     "key, new collection": "INSERT INTO new_keys{n} KV (key, value) VALUES ('a', 1)",
     "row": "INSERT INTO plain (id) VALUES ({n})",
 }
+TABLE = "CREATE TABLE made (id INTEGER PRIMARY KEY, word TEXT NOT NULL)"
+ALTER = "ALTER TABLE old ADD COLUMN extra INTEGER NOT NULL DEFAULT 7"
+TREE = "CREATE TREE elm IN g ROOT LABEL 'elmroot' MAX_CHILDREN 5"
+OTHERS = {"three definitions": (TABLE, ALTER, TREE), "ALTER TABLE": (ALTER,), "CREATE TREE": (TREE,),
+          "CREATE TREE in a transaction": ("BEGIN", TREE, "COMMIT")}
 
 
 def refused(line, sql):
@@ -37,10 +46,11 @@ def main():
     work = pathlib.Path(options.dir).resolve() / f"run-definitions-{random.SystemRandom().randrange(1 << 31)}"
     found, n, controls = collections.defaultdict(collections.Counter), 0, 0
     for transaction in (True, False):
-        for kind, sql in WRITES.items():
+        for (kind, sql), (other, texts) in itertools.product(WRITES.items(), OTHERS.items()):
             for turn in range(options.kills if transaction else 1):
                 n += 1
-                name, folder, logs = kind if transaction else f"no transaction, {kind}", work / f"db{n}", work / f"logs{n}"
+                name = f"{kind if transaction else 'no transaction, ' + kind} | {other}"
+                folder, logs = work / f"db{n}", work / f"logs{n}"
                 logs.mkdir(parents=True)
                 server = base.Server(options, folder, logs)
                 server.launch()
@@ -57,9 +67,7 @@ def main():
                     found[name][f"the write is refused: {answer.error[:120]}"] += 1
                     server.end()
                     continue
-                for text in ("CREATE TABLE made (id INTEGER PRIMARY KEY, word TEXT NOT NULL)",
-                             "ALTER TABLE old ADD COLUMN extra INTEGER NOT NULL DEFAULT 7",
-                             "CREATE TREE elm IN g ROOT LABEL 'elmroot' MAX_CHILDREN 5"):
+                for text in texts:
                     base.must(two, text)
                 if transaction:
                     base.must(one, "COMMIT")
@@ -67,16 +75,18 @@ def main():
                 server.launch()
                 line = server.wait_ready()
                 lost = []
-                if not refused(line, "INSERT INTO made (id) VALUES (1)"):
-                    lost.append("NOT NULL of the new table")
-                base.must(line, "INSERT INTO made (id, word) VALUES (2, 'a')")
-                if not refused(line, "INSERT INTO made (id, word) VALUES (2, 'b')"):
-                    lost.append("PRIMARY KEY of the new table")
-                line.run("INSERT INTO old (id) VALUES (1)")
-                answer = line.run("SELECT extra FROM old WHERE id = 1")
-                if answer.error or [str(row[0]) for row in answer.rows] != ["7"]:
-                    lost.append("the added column")
-                if refused(line, "TREE VALIDATE g.elm"):
+                if TABLE in texts:
+                    if not refused(line, "INSERT INTO made (id) VALUES (1)"):
+                        lost.append("NOT NULL of the new table")
+                    base.must(line, "INSERT INTO made (id, word) VALUES (2, 'a')")
+                    if not refused(line, "INSERT INTO made (id, word) VALUES (2, 'b')"):
+                        lost.append("PRIMARY KEY of the new table")
+                if ALTER in texts:
+                    line.run("INSERT INTO old (id) VALUES (1)")
+                    answer = line.run("SELECT extra FROM old WHERE id = 1")
+                    if answer.error or [str(row[0]) for row in answer.rows] != ["7"]:
+                        lost.append("the added column")
+                if TREE in texts and refused(line, "TREE VALIDATE g.elm"):
                     lost.append("the new tree")
                 found[name][", ".join(lost) or "all there"] += 1
                 controls += bool(lost) and not transaction
