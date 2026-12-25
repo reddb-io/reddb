@@ -824,6 +824,15 @@ impl HashProjection {
         if entity.xmax != 0 {
             return Ok(None);
         }
+        self.key_of_any_version(entity, bytes_max)
+    }
+    /// The key of `entity`, also when an update or a deletion has stamped it.
+    /// Whether the stamp counts is up to the reader.
+    fn key_of_any_version(
+        &self,
+        entity: &UnifiedEntity,
+        bytes_max: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         match (&entity.kind, &entity.data) {
             (EntityKind::TableRow { .. }, EntityData::Row(row)) => {
                 if let Some(named) = &row.named {
@@ -1691,7 +1700,7 @@ impl RuntimeHashIndex {
         }
         Ok(self
             .projection
-            .raw_key(entity, read_bytes_max)
+            .key_of_any_version(entity, read_bytes_max)
             .map_err(storage_error)?
             .as_deref()
             == Some(key))

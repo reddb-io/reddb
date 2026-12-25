@@ -263,6 +263,10 @@ impl DeferredUpdates {
                 let update = &pending.update;
                 update.commit();
                 pending.committed = true;
+                pending
+                    .runtime
+                    .index_store_ref()
+                    .forget_moved_keys([pending.old_id]);
             }
         });
     }
@@ -1531,10 +1535,17 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn finalize_pending_versioned_updates(&self, conn_id: u64) {
-        self.inner
+        let committed = self
+            .inner
             .pending_versioned_updates
             .write()
             .remove(&conn_id);
+        self.index_store_ref().forget_moved_keys(
+            committed
+                .into_iter()
+                .flatten()
+                .map(|(_, old_id, ..)| old_id),
+        );
     }
 
     pub(crate) fn finalize_pending_queue_dedup(&self, conn_id: u64) {
@@ -1564,6 +1575,8 @@ impl RedDBRuntime {
             return Ok(());
         };
         // Undo newest versions first so repeated writes restore the original chain.
+        // The journal is gone: an error in one row must not leave out the rest.
+        let mut failure = None;
         for (collection, old_id, new_id, xid, previous_xmax) in pending.into_iter().rev() {
             let topology_lock = self.index_store_ref().collection_topology_lock(&collection);
             #[cfg(test)]
@@ -1571,18 +1584,33 @@ impl RedDBRuntime {
                 &collection,
                 super::index_store::MutationTestPhase::BeforeUndoTopology,
             );
-            self.revive_versioned_update(
+            if let Err(error) = self.revive_versioned_update(
                 &collection,
                 old_id,
                 new_id,
                 xid,
                 previous_xmax,
                 topology_lock.read(),
-            )?;
+            ) {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
+    /// The mark that the undo of a later writer puts back on a row: the one it
+    /// found there, unless the writer of that one is undone as well.
+    pub(crate) fn mark_before(&self, previous_xmax: u64) -> u64 {
+        if previous_xmax != 0 && self.snapshot_manager().is_undone(previous_xmax) {
+            0
+        } else {
+            previous_xmax
+        }
+    }
+
+    /// Undoes one versioned UPDATE. The old version and its index entries are
+    /// back before the new version and its entries go: at no moment does an
+    /// INSERT that checks a unique key find the key without a version.
     pub(crate) fn revive_versioned_update(
         &self,
         collection: &str,
@@ -1595,20 +1623,53 @@ impl RedDBRuntime {
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        let epoch = store
-            .get(collection, new_id)
+        self.snapshot_manager().note_undoing(xid);
+        let new = store.get(collection, new_id);
+        let epoch = new
+            .as_ref()
             .and_then(|entity| entity.branch_version().map(|version| version.origin));
-        if let Some(new) = store.get(collection, new_id) {
-            let fields = crate::application::ports::entity_row_fields_snapshot(&new);
-            self.index_store_ref()
-                .index_entity_delete(collection, new_id, &fields)
-                .map_err(RedDBError::Internal)?;
-            #[cfg(test)]
-            self.index_store_ref().mutation_test_hook(
-                collection,
-                super::index_store::MutationTestPhase::UndoIndexRemoved,
-            );
+        let mut old_fields = None;
+        if let Some(manager) = store.get_collection(collection) {
+            if let Some(mut old) = manager.get(old_id) {
+                let mut closed_by = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
+                if closed_by == xid {
+                    closed_by = self.mark_before(previous_xmax);
+                    if let Some(epoch) = epoch {
+                        old.set_branch_xmax(epoch, closed_by);
+                    } else {
+                        old.set_xmax(closed_by);
+                    }
+                    manager
+                        .update(old.clone())
+                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    store.context_index().index_entity(collection, &old);
+                    super::impl_kv::restore_kv_tag_index_for_entity(self, &store, collection, &old);
+                }
+                // Another writer may have marked the old version after this
+                // one did. Its undo takes back the mark and does not know that
+                // this UPDATE removed the entries: they are put back here
+                // unless that writer has committed.
+                if !self.xid_is_committed(closed_by) {
+                    old_fields = Some(crate::application::ports::entity_row_fields_snapshot(&old));
+                }
+            }
         }
+        let new_fields = new
+            .as_ref()
+            .map(crate::application::ports::entity_row_fields_snapshot);
+        let indexed = self
+            .index_store_ref()
+            .index_entity_undo_version(
+                collection,
+                new_fields.as_deref().map(|fields| (new_id, fields)),
+                old_fields.as_deref().map(|fields| (old_id, fields)),
+            )
+            .map_err(RedDBError::Internal);
+        #[cfg(test)]
+        self.index_store_ref().mutation_test_hook(
+            collection,
+            super::index_store::MutationTestPhase::UndoIndexRemoved,
+        );
         store
             .delete_batch(collection, &[new_id])
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
@@ -1617,27 +1678,7 @@ impl RedDBRuntime {
             collection,
             super::index_store::MutationTestPhase::UndoVersionRemoved,
         );
-        if let Some(manager) = store.get_collection(collection) {
-            if let Some(mut old) = manager.get(old_id) {
-                if epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == xid {
-                    if let Some(epoch) = epoch {
-                        old.set_branch_xmax(epoch, previous_xmax);
-                    } else {
-                        old.set_xmax(previous_xmax);
-                    }
-                    manager
-                        .update(old.clone())
-                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                    store.context_index().index_entity(collection, &old);
-                    super::impl_kv::restore_kv_tag_index_for_entity(self, &store, collection, &old);
-                    let fields = crate::application::ports::entity_row_fields_snapshot(&old);
-                    self.index_store_ref()
-                        .index_entity_insert(collection, old_id, &fields)
-                        .map_err(RedDBError::Internal)?;
-                }
-            }
-        }
-        Ok(())
+        indexed
     }
 
     /// Flush tombstones on COMMIT. The xmax stamp is already the durable
@@ -1686,11 +1727,13 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for (collection, id, xid, previous_xmax, epoch) in pending {
+            self.snapshot_manager().note_undoing(xid);
             let Some(manager) = store.get_collection(&collection) else {
                 continue;
             };
             if let Some(mut entity) = manager.get(id) {
                 if epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch)) == xid {
+                    let previous_xmax = self.mark_before(previous_xmax);
                     if let Some(epoch) = epoch {
                         entity.set_branch_xmax(epoch, previous_xmax);
                     } else {
@@ -1834,13 +1877,15 @@ impl RedDBRuntime {
                 // Stamped before the savepoint — keep in queue.
                 return true;
             }
+            self.snapshot_manager().note_undoing(*xid);
             if let Some(manager) = store.get_collection(collection) {
                 if let Some(mut entity) = manager.get(*id) {
                     if epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch)) == *xid {
+                        let previous_xmax = self.mark_before(*previous_xmax);
                         if let Some(epoch) = epoch {
-                            entity.set_branch_xmax(*epoch, *previous_xmax);
+                            entity.set_branch_xmax(*epoch, previous_xmax);
                         } else {
-                            entity.set_xmax(*previous_xmax);
+                            entity.set_xmax(previous_xmax);
                         }
                         let _ = manager.update(entity.clone());
                         store.context_index().index_entity(collection, &entity);
