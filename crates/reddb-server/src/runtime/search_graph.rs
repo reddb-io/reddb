@@ -2376,6 +2376,70 @@ mod tests {
         assert!(expanded(&runtime, 20).is_empty(), "deleted");
     }
 
+    /// Runs the cleanup of the background over every collection, twice.
+    fn remove_old_versions(runtime: &RedDBRuntime) {
+        let collections = runtime.db().store().list_collections().len();
+        for _ in 0..4 * collections {
+            assert!(runtime.try_reclaim_history_tick(), "the cleanup runs");
+        }
+    }
+
+    #[test]
+    fn the_cleanup_keeps_the_node_versions_that_edges_name() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let mut runtime = open_paged(&directory.path().join("graph.rdb"));
+        // The test runs the cleanup itself.
+        runtime.stop_background_tasks_for_test();
+        execute(&runtime, "CREATE GRAPH disk");
+        insert_nodes(&runtime, "disk", &["seed", "near"]);
+        runtime
+            .vcs_set_versioned("disk", true)
+            .expect("keep versions");
+        let update = "UPDATE disk NODES SET score = 1 WHERE label = 'near'";
+        execute(&runtime, update);
+        let old = crate::runtime::graph_dsl::resolve_graph_node_properties(&runtime, "near")
+            .expect("near")
+            .id;
+        assert_ne!(old.raw(), node_id(&runtime, "near"), "a second version");
+        let seed = node_id(&runtime, "seed");
+        execute(
+            &runtime,
+            &format!(
+                "INSERT INTO disk EDGE (label, from, to, weight) VALUES ('step', {seed}, {}, 1.0)",
+                old.raw()
+            ),
+        );
+        execute(&runtime, update);
+        remove_old_versions(&runtime);
+        assert_eq!(expanded(&runtime, 20), ["near"], "in memory");
+        runtime.checkpoint().expect("move the graph to disk");
+        assert!(is_on_disk(&runtime, "disk"));
+        remove_old_versions(&runtime);
+        assert_eq!(expanded(&runtime, 20), ["near"], "on disk");
+    }
+
+    #[test]
+    fn the_cleanup_keeps_the_node_versions_that_labels_name() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let mut runtime = open_paged(&directory.path().join("graph.rdb"));
+        runtime.stop_background_tasks_for_test();
+        execute(&runtime, "CREATE GRAPH disk");
+        insert_nodes(&runtime, "disk", &["seed", "near"]);
+        runtime
+            .vcs_set_versioned("disk", true)
+            .expect("keep versions");
+        execute(
+            &runtime,
+            "UPDATE disk NODES SET score = 1 WHERE label = 'near'",
+        );
+        remove_old_versions(&runtime);
+        execute(
+            &runtime,
+            "INSERT INTO disk EDGE (label, from, to, weight) VALUES ('step', 'seed', 'near', 1.0)",
+        );
+        assert_eq!(expanded(&runtime, 20), ["near"]);
+    }
+
     #[test]
     fn b182_checkpoint_during_the_search_does_not_lose_edges() {
         let directory = tempfile::tempdir().expect("temporary database");
