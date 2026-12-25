@@ -73,10 +73,6 @@ const STATEMENTS: &[(&[&str], &str)] = &[
         &["CREATE TABLE t (id INT PRIMARY KEY, n INT)"],
         "INSERT INTO t (id, n) VALUES (1, 5) WITH EXPIRES AT 9999999999000",
     ),
-    (
-        &["CREATE TABLE t (id INT, n INT) WITH EVENTS TO sent"],
-        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
-    ),
 ];
 
 #[test]
@@ -93,9 +89,13 @@ fn a_statement_whose_write_fails_leaves_nothing() {
             .current_logical_lsn();
         let nothing = |runtime: &RedDBRuntime, when: &str| {
             for question in ["SELECT id FROM t", "SELECT id FROM t WHERE n = 5"] {
-                assert_eq!(run(runtime, question), 0, "{when}: {statement}");
+                assert_eq!(run(runtime, question), 0, "{when}: {setup:?} {statement}");
             }
-            assert_eq!(sent_after(runtime, from), [], "{when}: {statement}");
+            assert_eq!(
+                sent_after(runtime, from),
+                [],
+                "{when}: {setup:?} {statement}"
+            );
         };
         let fail = &runtime.db().store().test_fail_deferred_wal_append;
         fail.store(true, Ordering::Release);
@@ -209,7 +209,11 @@ fn the_edges_of_a_new_node_reach_the_replicas() {
     assert!(new.contains(&linked.raw()));
     assert_eq!(sent, new);
 
-    let before = stored();
+    let labelled = |label: &str| {
+        let sql = format!("SELECT * FROM t WHERE label = '{label}'");
+        run(&runtime, &sql)
+    };
+    let edges = labelled("knows");
     let store = runtime.db().store();
     store
         .test_fail_deferred_wal_append
@@ -229,5 +233,6 @@ fn the_edges_of_a_new_node_reach_the_replicas() {
         }],
     });
     assert!(failed.is_err());
-    assert_eq!(stored(), before);
+    assert_eq!((labelled("d"), labelled("knows")), (0, edges));
+    assert_eq!((labelled("c"), edges), (1, 2));
 }

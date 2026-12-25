@@ -651,7 +651,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/mutation.rs", "apply_columnar_with_topology"),
     ("runtime/mutation.rs", "store_batch"),
     // Other models, with their own permission and write checks.
-    ("runtime/impl_dml.rs", "insert_timeseries_point_inner"),
     ("runtime/impl_kv/transactions.rs", "store_vault_write"),
     ("runtime/impl_queue.rs", "enqueue_event_payload_raw"),
     ("runtime/impl_queue.rs", "execute_queue_command_inner"),
