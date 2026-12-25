@@ -26,6 +26,7 @@ import multiprocessing
 import os
 import pathlib
 import random
+import re
 import shutil
 import signal
 import socket
@@ -39,6 +40,7 @@ PASSWORD = "made-up-password-1"
 CLIENTS, WORKERS, BIG = 48, 8, 0         # `big` has fewer clients and BIG rows from the start
 STYLES = ("text", "params", "prepared", "http")
 HOT, COUNTERS, START_BALANCE = 16, 8, 1_000_000
+COLOR = re.compile(r"\x1b\[[0-9;]*m")
 SPAN = 100_000              # keys of one client
 SCHEMA = [
     "CREATE TABLE item (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, ver INTEGER NOT NULL, "
@@ -756,7 +758,7 @@ class Server:
         with open(self.log, "rb") as log:
             log.seek(at)
             return [(line.split('phase="')[1].split('"')[0], int(line.split("elapsed_ms=")[1].split()[0]))
-                    for line in log.read().decode(errors="replace").split("\n")[:-1]
+                    for line in COLOR.sub("", log.read().decode(errors="replace")).split("\n")[:-1]
                     if "checkpoint progress" in line and 'phase="' in line and "elapsed_ms=" in line]
 
     def usual_checkpoint(self):
@@ -1079,6 +1081,8 @@ class Main:
             threading.Thread(target=self.checkpoint, args=(target,), daemon=True).start()
             while not server.phases(at) and time.monotonic() < end:
                 time.sleep(0.002)
+            if not server.phases(at):
+                self.problem("harness", "no line about a checkpoint in the log within 15 s after the request")
             time.sleep(self.rng.uniform(0, server.usual_checkpoint()))
         self.busy.append((cpu_seconds(target["pid"]) - cpu) / (time.monotonic() - started))
         failed = None
