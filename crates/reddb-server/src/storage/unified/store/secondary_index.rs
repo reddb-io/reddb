@@ -568,18 +568,10 @@ impl UnifiedStore {
             (mismatch, Arc::clone(&index.tree), Arc::clone(data))
         };
         // The publication lock keeps the registration and the published
-        // generation consistent. The spec table is read on its own, so this
-        // path adds no ordering between it and the generation locks.
+        // generation consistent.
         let readable = match mismatch_published {
             None => true,
-            Some(published) => self
-                .secondary_index_specs
-                .read()
-                .get(collection)
-                .and_then(|indices| indices.get(name))
-                .is_some_and(|spec| {
-                    spec.identity == *identity && spec.predecessors.contains(&published)
-                }),
+            Some(published) => self.reads_earlier(collection, name, identity, &published),
         };
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
@@ -594,7 +586,7 @@ impl UnifiedStore {
     /// must not wait for a checkpoint. The data tree and the key generation are
     /// read under their own locks; a checkpoint between the two reads makes
     /// them disagree and the answer is `None`, as it is for a generation that
-    /// is not this index's: the caller then takes the fenced path. The returned
+    /// this index cannot read: the caller then takes the fenced path. The returned
     /// handle pins both trees, so their pages outlive a retirement.
     pub(crate) fn secondary_index_unfenced(
         &self,
@@ -603,21 +595,40 @@ impl UnifiedStore {
         identity: &SecondaryIndexIdentity,
     ) -> Option<SecondaryIndexRead> {
         let collection = Self::canonical_collection(collection);
-        let trees = self.btree_indices.read();
-        let data = trees.get(collection)?;
-        let keys = self.key_indices.read();
-        let generation = keys.get(collection)?;
-        if !weak_matches_arc(&generation.source, data) {
-            return None;
-        }
-        let index = generation.secondary.get(name)?;
-        if index.identity != *identity {
-            return None;
-        }
-        Some(SecondaryIndexRead::with_source(
-            Arc::clone(&index.tree),
-            Arc::clone(data),
-        ))
+        let (other_identity, tree, data) = {
+            let trees = self.btree_indices.read();
+            let data = trees.get(collection)?;
+            let keys = self.key_indices.read();
+            let generation = keys.get(collection)?;
+            if !weak_matches_arc(&generation.source, data) {
+                return None;
+            }
+            let index = generation.secondary.get(name)?;
+            let other = (index.identity != *identity).then(|| index.identity.clone());
+            (other, Arc::clone(&index.tree), Arc::clone(data))
+        };
+        // A table that had no rows yet when its index was made: the first row
+        // gives the index a later definition with the same keys.
+        let readable = other_identity
+            .is_none_or(|published| self.reads_earlier(collection, name, identity, &published));
+        readable.then(|| SecondaryIndexRead::with_source(tree, data))
+    }
+
+    /// Whether the index `name` with `identity` can read a tree that was
+    /// published as `published`. Takes the lock of the definitions alone, so it
+    /// adds no order between that lock and those of the published trees.
+    fn reads_earlier(
+        &self,
+        collection: &str,
+        name: &str,
+        identity: &SecondaryIndexIdentity,
+        published: &SecondaryIndexIdentity,
+    ) -> bool {
+        self.secondary_index_specs
+            .read()
+            .get(collection)
+            .and_then(|indices| indices.get(name))
+            .is_some_and(|spec| spec.identity == *identity && spec.predecessors.contains(published))
     }
 
     /// Resolve a live pinned secondary `Arc<BTree>` alongside weak `(tree, data)`
