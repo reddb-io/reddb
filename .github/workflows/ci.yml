@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: cf934bc4d078deb95009965265450a7b0db5d60c
+          ref: f1265949661178029a26fa7ae9ec1f8b657496a6
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: cf934bc4d078deb95009965265450a7b0db5d60c
+          ref: f1265949661178029a26fa7ae9ec1f8b657496a6
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -82,7 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: cf934bc4d078deb95009965265450a7b0db5d60c
+          ref: f1265949661178029a26fa7ae9ec1f8b657496a6
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
@@ -108,7 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: cf934bc4d078deb95009965265450a7b0db5d60c
+          ref: f1265949661178029a26fa7ae9ec1f8b657496a6
       - name: The same statements
         run: |
           docker run -d --name pg -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 >/dev/null
