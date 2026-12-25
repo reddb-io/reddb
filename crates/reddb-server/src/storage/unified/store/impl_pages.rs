@@ -6699,10 +6699,10 @@ mod checkpoint_work_tests {
                 writer.sync().unwrap();
             }
             let original = std::fs::read(&path).unwrap();
-            let original_wal = std::fs::read(&wal).ok();
             let baseline = UnifiedStore::open_with_config_for_recovery(&path, config.clone(), None)
                 .err()
                 .expect("duplicate populated catalogs still fail an ordinary open");
+            let original_wal = std::fs::read(&wal).ok();
             assert!(baseline.to_string().contains("red_stats"), "{baseline}");
             assert_eq!(std::fs::read(&path).unwrap(), original);
             if case == "valid-without-wal" {
