@@ -1266,7 +1266,10 @@ impl crate::RedDBRuntime {
                     "checkpoints by write volume are close together"
                 );
             }
-            self.remove_dead_versions_before_checkpoint(&handoff.collection);
+        }
+        // The save writes every changed table, not only those that asked.
+        for collection in store.collections_changed_since_checkpoint() {
+            self.remove_dead_versions_before_checkpoint(&collection);
         }
         // Release the `VolumeDeltaHandoff` leases inside `finish_cut()` as soon
         // as the paged snapshot commits and `vault_publication_lock` unlocks —

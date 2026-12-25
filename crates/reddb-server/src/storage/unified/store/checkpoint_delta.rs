@@ -2600,6 +2600,22 @@ impl UnifiedStore {
             .map_or(0, |manager| self.checkpoint_mutations(collection, &manager))
     }
 
+    /// Collections the next checkpoint writes something of.
+    pub(crate) fn collections_changed_since_checkpoint(&self) -> Vec<String> {
+        let collections: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        collections
+            .into_iter()
+            .filter(|(name, manager)| self.checkpoint_mutations(name, manager) > 0)
+            .map(|(name, _)| name)
+            .collect()
+    }
+
     /// Note a checkpoint taken for volume. Returns the seconds since the
     /// previous one when they are close together and no warning went out in
     /// the last minute.

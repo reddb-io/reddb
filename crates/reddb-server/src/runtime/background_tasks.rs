@@ -255,6 +255,154 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// Tables `a` and `b` of 3,000 rows, saved once.
+    fn two_saved_tables(directory: &std::path::Path) -> RedDBRuntime {
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.join("versions.rdb"))
+                .with_memory_budget(1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("runtime");
+        // Only the test saves.
+        drop(runtime.background_tasks.take());
+        for table in ["a", "b"] {
+            runtime
+                .execute_query(&format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"
+                ))
+                .expect("table");
+            let rows: Vec<String> = (0..3_000).map(|id| format!("({id}, 0)")).collect();
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO {table} (id, n) VALUES {}",
+                    rows.join(",")
+                ))
+                .expect("rows");
+        }
+        runtime.checkpoint().expect("first save");
+        runtime
+    }
+
+    fn change_both(runtime: &RedDBRuntime, value: i64) {
+        for table in ["a", "b"] {
+            runtime
+                .execute_query(&format!("UPDATE {table} SET n = {value} WHERE id < 900"))
+                .expect("change");
+        }
+    }
+
+    /// The save that table `a` asks for.
+    fn save_for_a(runtime: &RedDBRuntime) {
+        let store = runtime.db().store();
+        let request = store
+            .claim_volume_delta_handoff_for_test("a")
+            .expect("no other save of the table");
+        let completed = store.volume_delta_telemetry().completed;
+        runtime.execute_off_lock_volume_delta(vec![request], &AtomicBool::new(false));
+        assert_eq!(store.volume_delta_telemetry().completed, completed + 1);
+    }
+
+    fn versions(runtime: &RedDBRuntime, table: &str) -> usize {
+        let store = runtime.db().store();
+        store.get_collection(table).expect("table").count()
+    }
+
+    fn total(runtime: &RedDBRuntime, table: &str) -> String {
+        runtime
+            .execute_query(&format!("SELECT SUM(n) AS n FROM {table}"))
+            .expect("total")
+            .result
+            .records[0]
+            .get("n")
+            .expect("value")
+            .display_string()
+    }
+
+    /// An `UPDATE` leaves the version it replaced. Saved with the mark of its
+    /// end, its pages are written again when it is removed. Only the table
+    /// that asked for the save had these versions removed before it.
+    #[test]
+    fn a_save_writes_no_replaced_version_of_any_table() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = two_saved_tables(directory.path());
+        change_both(&runtime, 1);
+        assert_eq!(versions(&runtime, "a"), 3_900);
+        assert_eq!(versions(&runtime, "b"), 3_900);
+        save_for_a(&runtime);
+        assert_eq!(versions(&runtime, "a"), 3_000);
+        assert_eq!(versions(&runtime, "b"), 3_000);
+        drop(runtime);
+
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("versions.rdb"))
+                .with_memory_budget(1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("the saved file opens");
+        assert_eq!(
+            (total(&runtime, "a"), total(&runtime, "b")),
+            ("900".into(), "900".into())
+        );
+    }
+
+    /// A transaction that began before the changes reads the old values of
+    /// both tables before, during and after the save.
+    #[test]
+    fn an_older_transaction_keeps_the_versions_it_reads() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = two_saved_tables(directory.path());
+        set_current_connection_id(71);
+        runtime.execute_query("BEGIN").expect("older transaction");
+        assert_eq!(total(&runtime, "a"), "0");
+        assert_eq!(total(&runtime, "b"), "0");
+
+        set_current_connection_id(72);
+        change_both(&runtime, 1);
+        assert_eq!(total(&runtime, "b"), "900");
+
+        let done = AtomicBool::new(false);
+        let (began, reads) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let (runtime, done) = (&runtime, &done);
+            let reader = scope.spawn(move || {
+                set_current_connection_id(71);
+                let mut count = 0;
+                while !done.load(Ordering::Acquire) || count == 0 {
+                    assert_eq!(total(runtime, "a"), "0");
+                    assert_eq!(total(runtime, "b"), "0");
+                    count += 1;
+                    let _ = began.send(());
+                }
+                count
+            });
+            reads.recv().expect("the older transaction reads");
+            for value in 2..=4 {
+                save_for_a(runtime);
+                change_both(runtime, value);
+            }
+            save_for_a(runtime);
+            done.store(true, Ordering::Release);
+            assert!(reader.join().expect("reader") > 0);
+        });
+        assert_eq!(total(&runtime, "a"), "3600");
+        assert_eq!(total(&runtime, "b"), "3600");
+        // The versions of the older transaction are there, whatever was removed.
+        assert!(versions(&runtime, "b") >= 3_900);
+
+        set_current_connection_id(71);
+        assert_eq!(total(&runtime, "a"), "0");
+        assert_eq!(total(&runtime, "b"), "0");
+        runtime.execute_query("COMMIT").expect("end");
+        assert_eq!(total(&runtime, "b"), "3600");
+
+        set_current_connection_id(72);
+        change_both(&runtime, 5);
+        save_for_a(&runtime);
+        assert_eq!(total(&runtime, "a"), "4500");
+        assert_eq!(total(&runtime, "b"), "4500");
+    }
+
     #[test]
     fn last_foreground_handle_drains_a_worker_that_owns_the_storage_lock() {
         let directory = tempfile::tempdir().expect("temporary database");
