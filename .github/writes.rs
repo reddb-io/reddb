@@ -1,0 +1,145 @@
+//! writes ADDR insert|update CONNECTIONS WARM SECONDS ROWS FIRST: one row per request, one open request per connection.
+//! After the warm-up it prints the number of confirmed writes every second, and the times at the end.
+//! TOKEN is the session of a user that has logged in.
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct Wire {
+    stream: TcpStream,
+    count: u64,
+    buffer: Vec<u8>,
+}
+
+impl Wire {
+    fn open(addr: &str) -> Wire {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut wire = Wire {
+            stream,
+            count: 0,
+            buffer: Vec::new(),
+        };
+        wire.stream.write_all(&[0xFE, 1]).unwrap();
+        let token = std::env::var("TOKEN").unwrap_or_default();
+        let (way, proof) = if token.is_empty() {
+            ("anonymous", "{}".to_string())
+        } else {
+            ("bearer", format!("{{\"token\":{token:?}}}"))
+        };
+        let hello = format!("{{\"versions\":[1],\"auth_methods\":[\"{way}\"],\"features\":1,\"client_name\":\"writes\"}}");
+        wire.ask(0x10, hello.as_bytes(), 0x11);
+        wire.ask(0x13, proof.as_bytes(), 0x14);
+        wire
+    }
+
+    fn ask(&mut self, kind: u8, body: &[u8], want: u8) {
+        self.count += 1;
+        self.buffer.clear();
+        self.buffer.extend_from_slice(&(16 + body.len() as u32).to_le_bytes());
+        self.buffer.extend_from_slice(&[kind, 0, 0, 0]);
+        self.buffer.extend_from_slice(&self.count.to_le_bytes());
+        self.buffer.extend_from_slice(body);
+        self.stream.write_all(&self.buffer).unwrap();
+        let mut head = [0; 16];
+        self.stream.read_exact(&mut head).unwrap();
+        self.buffer
+            .resize(u32::from_le_bytes(head[..4].try_into().unwrap()) as usize - 16, 0);
+        self.stream.read_exact(&mut self.buffer).unwrap();
+        let text = String::from_utf8_lossy(&self.buffer);
+        assert!(head[4] == want && !text.contains("\"ok\":false"), "answer {:#x} {text}", head[4]);
+    }
+}
+
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn number(body: &mut Vec<u8>, value: u64) {
+    body.push(2);
+    body.extend_from_slice(&value.to_le_bytes());
+}
+
+fn body(insert: bool, id: u64) -> Vec<u8> {
+    let sql = if insert {
+        "INSERT INTO t (id, grp, amount, note) VALUES ($1, $2, $3, $4)"
+    } else {
+        "UPDATE t SET amount = amount + 1 WHERE id = $1"
+    };
+    let mut body = Vec::with_capacity(400);
+    body.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+    body.extend_from_slice(sql.as_bytes());
+    body.extend_from_slice(&(if insert { 4u32 } else { 1 }).to_le_bytes());
+    number(&mut body, id);
+    if insert {
+        number(&mut body, id % 100);
+        number(&mut body, 0);
+        let text: String = (0..13).map(|k| format!("{:016x}", mix(id * 1_000_003 + k))).collect();
+        body.push(4);
+        body.extend_from_slice(&200u32.to_le_bytes());
+        body.extend_from_slice(&text.as_bytes()[..200]);
+    }
+    body.extend_from_slice(b"RQP2\x01");
+    body
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let n = |k: usize| a[k].parse::<u64>().unwrap();
+    let (insert, connections, rows) = (a[1] == "insert", n(2), n(5));
+    let (next, phase, done) = (
+        Arc::new(AtomicU64::new(n(6))),
+        Arc::new(AtomicU8::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let threads: Vec<_> = (0..connections)
+        .map(|k| {
+            let (addr, next, phase, done) = (a[0].clone(), next.clone(), phase.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut wire = Wire::open(&addr);
+                let (mut all, mut waits, mut turn) = (0u64, Vec::new(), k << 40);
+                while phase.load(SeqCst) < 2 {
+                    turn += 1;
+                    let id = if insert { next.fetch_add(1, SeqCst) } else { mix(turn) % rows + 1 };
+                    let body = body(insert, id);
+                    let before = phase.load(SeqCst);
+                    let began = Instant::now();
+                    wire.ask(0x28, &body, 2);
+                    all += 1;
+                    done.fetch_add(1, SeqCst);
+                    if before == 1 && phase.load(SeqCst) == 1 {
+                        waits.push(began.elapsed().as_nanos() as u64);
+                    }
+                }
+                (all, waits)
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_secs(n(3)));
+    phase.store(1, SeqCst);
+    let start = Instant::now();
+    for second in 0..=n(4) {
+        std::thread::sleep((start + Duration::from_secs(second)).saturating_duration_since(Instant::now()));
+        println!("{}", done.load(SeqCst));
+        std::io::stdout().flush().unwrap();
+    }
+    phase.store(2, SeqCst);
+    let (mut all, mut waits) = (0, Vec::new());
+    for thread in threads {
+        let (count, mine) = thread.join().unwrap();
+        all += count;
+        waits.extend(mine);
+    }
+    waits.sort_unstable();
+    println!(
+        "{{\"writes\":{},\"all\":{all},\"p50_us\":{},\"p99_us\":{}}}",
+        waits.len(),
+        waits[waits.len() / 2] / 1000,
+        waits[waits.len() * 99 / 100] / 1000
+    );
+}
