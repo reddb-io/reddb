@@ -2253,6 +2253,8 @@ mod row_reservation;
 mod statement_snapshots;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
+#[cfg(test)]
+mod table_lock_tests;
 mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
@@ -2388,13 +2390,13 @@ pub mod integrity_tombstone;
 mod join_filter;
 mod join_own_columns;
 mod keyed_spine;
-#[cfg(test)]
-mod large_update_tests;
 pub(crate) mod keyword_columns;
 mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
 pub(crate) mod kv_write;
+#[cfg(test)]
+mod large_update_tests;
 pub(crate) mod lease_files;
 pub mod lease_lifecycle;
 pub mod lease_loop;
