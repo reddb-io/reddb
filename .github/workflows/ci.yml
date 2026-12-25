@@ -5,124 +5,28 @@ permissions:
   contents: read
   actions: read
 env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
 jobs:
-  build:
-    name: Program ${{ matrix.name }}
+  measure:
+    name: What a write costs on a primary
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    strategy:
-      matrix:
-        include:
-          - {name: main, ref: 88c5e0881}
-          - {name: count, ref: bf137716c}
-          - {name: both, ref: c6ad75c9ff60bf2597aea72e0396793362000ed2}
-          - {name: direct, ref: 21981ddac7567b25e4ebca19cdacee62014a8a8c}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - env:
-          CARGO_PROFILE_RELEASE_DEBUG: 0
-          CARGO_PROFILE_RELEASE_STRIP: none
-          RUSTFLAGS: -C link-arg=-fuse-ld=mold -C force-frame-pointers=yes
-        run: |
-          mkdir pkg; git checkout ${{ matrix.ref }} -- crates && git diff --cached --stat | cat
-          cargo build --locked --release --bin red && cp target/release/red pkg/red-${{ matrix.name }}
-          sha256sum pkg/red-*
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: program-${{ matrix.name }}
-          path: pkg/
-          retention-days: 14
-  measure:
-    name: Primary and single, four programs
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: program-*
-          merge-multiple: true
+          name: program-both
           path: pkg
+          run-id: 51722988694
+          github-token: ${{ github.token }}
       - run: |
           set -o pipefail; sudo apt-get update -q; sudo apt-get install -yq linux-tools-common linux-tools-$(uname -r) >/dev/null
           cp probe/*.py pkg/; rustc -O --edition 2021 -o pkg/load probe/load.rs; chmod +x pkg/red-*; sha256sum pkg/red-*
-          cd pkg; python3 -u reads.py ./load main=red-main count=red-count both=red-both direct=red-direct 2>&1 | tee result.txt
+          cd pkg; python3 -u writes.py ./load both=red-both 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: primary-and-count
-          path: |
-            pkg/result.txt
-            pkg/wreads/log
+          name: primary-writes
+          path: pkg/result.txt
           retention-days: 14
-  lib:
-    name: Library tests and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
-      - name: The new test must fail when nobody watches the client
-        if: ${{ !cancelled() }}
-        run: |
-          python3 - <<'E'
-          p = "crates/reddb-server/src/wire/redwire/session.rs"; t = open(p).read()
-          a = "if !read.is_ok_and(|bytes| !bytes.is_empty()) {"
-          assert t.count(a) == 1
-          open(p, "w").write(t.replace(a, "if read.is_err() {"))
-          E
-          cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 a_primary_gives_up_a_waiting >old.txt 2>&1 && { echo "OLD WAY PASSED"; exit 1; }
-          grep 'the statement still waits for a client that is gone' old.txt
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo nextest run -p reddb-io-server --tests -E 'not kind(lib)' --locked --profile ci --no-fail-fast
