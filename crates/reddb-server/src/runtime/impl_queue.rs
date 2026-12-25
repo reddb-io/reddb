@@ -1876,6 +1876,24 @@ impl RedDBRuntime {
         raw_query: &str,
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let answer = self.run_queue_command(raw_query, cmd);
+        if answer.is_err() {
+            // "This message is gone" must stay true after a crash.
+            self.wait_for_queued_log()?;
+        }
+        answer
+    }
+
+    fn wait_for_queued_log(&self) -> RedDBResult<()> {
+        (self.inner.db.store().wait_for_queued_log())
+            .map_err(|error| RedDBError::Internal(error.to_string()))
+    }
+
+    fn run_queue_command(
+        &self,
+        raw_query: &str,
+        cmd: &QueueCommand,
+    ) -> RedDBResult<RuntimeQueryResult> {
         let queues = match cmd {
             QueueCommand::Move {
                 source,
@@ -1998,6 +2016,7 @@ impl RedDBRuntime {
                     if let Some(existing_id) =
                         self.find_queue_duplicate(store.as_ref(), queue, dedup_key, now)?
                     {
+                        self.wait_for_queued_log()?;
                         return Ok(queue_push_answer(raw_query, queue, *side, existing_id));
                     }
                 }
