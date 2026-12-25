@@ -74,6 +74,7 @@ jobs:
             *power*|*pages*|*no-fsync|flush-*) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
           esac
           case "$CASE" in
+            probe-short) exec python3 -u scripts/probe-short-way.py --binary bin/red --dir out ;;
             kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
             control-kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" --must-find ;;
             flush-*)

@@ -45,7 +45,8 @@ SETUP = [
     "CREATE TABLE k_child (id INTEGER, note TEXT, up INTEGER, FOREIGN KEY (up) REFERENCES k_parent (id))",
     "CREATE GRAPH k_nodes",
     "CREATE GRAPH k_edges",
-    "INSERT INTO k_edges NODE (label, n) VALUES ('a', 1), ('b', 2)",
+    "INSERT INTO k_edges NODE (label, n) VALUES ('a', 1)",
+    "INSERT INTO k_edges NODE (label, n) VALUES ('b', 2)",
     "CREATE GRAPH k_trees",
     "INSERT INTO k_trees NODE (label, n) VALUES ('a', 1)",
     "CREATE VECTOR k_vectors DIM 2 METRIC cosine",
@@ -282,7 +283,7 @@ class Client(threading.Thread):
 
     def do_unset(self, kind):
         rows = self.s.rows["k_config"]
-        if len(rows) > 5:
+        if len(rows) > 2:
             key = self.rng.choice(list(rows))
             old = rows.pop(key)
             self.send(kind, f"DELETE CONFIG k_config {key}", [], [old])
@@ -303,10 +304,8 @@ class Client(threading.Thread):
 
     def do_refresh(self, kind):
         """The view must be the same on both servers. The word is only in the table and in the view."""
-        new, old = self.word("source"), self.s.rows["k_source"].get(self.s.c)
-        self.s.rows["k_source"].pop(self.s.c, None)
-        if self.send("source", f"UPDATE k_source SET note = '{new}' WHERE id = {self.s.c}", [new], [old] if old else []):
-            self.s.rows["k_source"][self.s.c] = new
+        new, old = self.word("source"), [word for word in self.s.words if word.startswith("zzsource_")]
+        self.send("source", f"UPDATE k_source SET note = '{new}' WHERE id = {self.s.c}", [new], old)
         if self.rng.random() < 0.3:
             self.send(kind, "REFRESH MATERIALIZED VIEW k_view")
 
