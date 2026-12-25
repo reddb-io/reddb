@@ -20,20 +20,30 @@ jobs:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - run: git worktree add ../new ae1a5ddb4 && git worktree add ../first 15858cc3b && git worktree add ../old c2660dad7dc4086c895b5a6c08da967bf9ca32cb
-      - name: Before
+      - name: Build
         run: |
-          cp check/b904_check.rs ../old/crates/reddb-file/tests/ && cd ../old
-          cargo test --locked --release -p reddb-io-file --test b904_check -- --nocapture --test-threads=1 2>&1 | tee ../old.txt
-      - name: Only the first commit
-        if: ${{ !cancelled() }}
+          set -euo pipefail
+          for v in old first new; do
+            cp check/b904_check.rs ../$v/crates/reddb-file/tests/
+            (cd ../$v && git log -1 --format="$v: %H" && CARGO_TARGET_DIR="$PWD/target" cargo test --locked --release -p reddb-io-file --test b904_check --no-run 2>&1 | tee ../$v-build.txt)
+            grep -q "Compiling reddb-io-file .*/$v/crates/reddb-file" ../$v-build.txt
+            program=$(ls ../$v/target/release/deps/b904_check-* | grep -v '\.d$')
+            cp "$program" ../$v-check
+          done
+          sha256sum ../old-check ../first-check ../new-check
+          [ "$(sha256sum ../old-check ../first-check ../new-check | cut -d' ' -f1 | sort -u | wc -l)" = 3 ]
+      - name: Read the logs with all three
         run: |
-          cp check/b904_check.rs ../first/crates/reddb-file/tests/ && cd ../first
-          CARGO_TARGET_DIR=../old/target cargo test --locked --release -p reddb-io-file --test b904_check -- --nocapture --test-threads=1 2>&1 | tee ../first.txt
-      - name: After
-        if: ${{ !cancelled() }}
-        run: |
-          cp check/b904_check.rs ../new/crates/reddb-file/tests/ && cd ../new
-          CARGO_TARGET_DIR=../old/target cargo test --locked --release -p reddb-io-file --test b904_check -- --nocapture --test-threads=1 2>&1 | tee ../new.txt
+          set -euo pipefail
+          pids=()
+          for v in old first new; do
+            ../$v-check --nocapture --test-threads=1 > ../$v.txt 2>&1 &
+            pids+=($!)
+          done
+          bad=0
+          for p in "${pids[@]}"; do wait "$p" || bad=1; done
+          for v in old first new; do echo "######## $v"; cut -c1-400 ../$v.txt; done
+          exit $bad
       - name: Compare
         if: ${{ !cancelled() }}
         run: |
@@ -47,6 +57,8 @@ jobs:
               return out
           old, first, new = read("../old.txt"), read("../first.txt"), read("../new.txt")
           print("MAIN -> 15858cc3b -> ae1a5ddb4, number of logs; k all, d unconfirmed dropped, R refuses, L CONFIRMED LOST")
+          assert old.keys() == first.keys() == new.keys(), "the versions did not run the same cases"
+          assert old != new and old != first, "the versions give the same answers everywhere: is it the same program?"
           for key in old:
               pairs = collections.Counter(zip(old[key], first[key], new[key]))
               print(f"{key}: " + ", ".join(f"{a}->{b}->{c} {n}" for (a, b, c), n in sorted(pairs.items())))
