@@ -141,6 +141,48 @@ const KINDS: &[Kind] = &[
         before: 2,
         after: 0,
     },
+    Kind {
+        name: "an update of two rows",
+        setup: &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        ],
+        sql: "UPDATE d SET v = 'new' WHERE id IN (1, 2)",
+        read: "SELECT id FROM d WHERE v = 'new'",
+        before: 0,
+        after: 2,
+    },
+    Kind {
+        name: "a document with a unique index",
+        setup: &[
+            "CREATE DOCUMENT d",
+            "CREATE UNIQUE INDEX d_code ON d (code) USING HASH",
+            r#"INSERT INTO d DOCUMENT VALUES ({"code":1,"v":"a"})"#,
+        ],
+        sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":2,"v":"b"})"#,
+        read: "SELECT code FROM d",
+        before: 1,
+        after: 2,
+    },
+    Kind {
+        name: "two documents",
+        setup: &["CREATE DOCUMENT d"],
+        sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":1}), ({"code":2})"#,
+        read: "SELECT code FROM d",
+        before: 0,
+        after: 2,
+    },
+    Kind {
+        name: "a new document with ON CONFLICT",
+        setup: &[
+            "CREATE DOCUMENT d",
+            "CREATE UNIQUE INDEX d_code ON d (code) USING HASH",
+        ],
+        sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":1,"v":"a"}) ON CONFLICT (code) DO UPDATE SET v = 'b'"#,
+        read: "SELECT code FROM d WHERE v = 'a'",
+        before: 0,
+        after: 1,
+    },
 ];
 
 fn prepared(kind: &Kind) -> (tempfile::TempDir, RedDBRuntime) {
@@ -268,6 +310,52 @@ fn a_checkpoint_waits_for_a_statement_that_is_on_the_disk() {
     }
 }
 
+/// A writer marks its number while it holds the epoch of its log lane. If it
+/// needed the lock of the store for that, a checkpoint that holds this lock and
+/// wants the epoch would wait for ever.
+#[test]
+fn a_statement_becomes_visible_without_the_lock_of_the_store() {
+    for kind in KINDS {
+        let (_directory, runtime) = prepared(kind);
+        paused(&runtime, "d", LoggedBeforeCommit, kind.sql, |release| {
+            let store = runtime.db().store();
+            let _locked = store.vault_publication_lock.lock();
+            assert_rows(&runtime, kind, kind.before, "during the wait");
+            release();
+            let end = std::time::Instant::now() + LONG / 2;
+            loop {
+                runtime.invalidate_result_cache();
+                if ok(&runtime, 9, kind.read) == kind.after {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end, "{}", kind.name);
+                std::thread::yield_now();
+            }
+        })
+        .unwrap_or_else(|error| panic!("{}: {error}", kind.name));
+    }
+}
+
+/// The flush of any of these statements fails: nothing of it stays.
+#[test]
+fn a_failed_flush_undoes_the_whole_statement() {
+    for kind in KINDS {
+        let (directory, runtime) = prepared(kind);
+        let answer = paused(&runtime, "d", WaitingForDisk, kind.sql, |_| {
+            runtime.db().store().test_fail_wal_flush_after(0);
+        });
+        assert!(answer.is_err(), "{}: {answer:?}", kind.name);
+        assert_rows(&runtime, kind, kind.before, "after the failed flush");
+        assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
+        assert_rows(
+            &killed(directory.path()).1,
+            kind,
+            kind.before,
+            "after a kill",
+        );
+    }
+}
+
 /// The saved index still has the entry of the deleted row. Its key is free.
 #[test]
 fn a_kill_before_the_index_entries_are_removed_frees_the_key() {
@@ -302,11 +390,12 @@ fn a_kill_before_the_index_entries_are_removed_frees_the_key() {
 }
 
 /// Whoever wants the same row waits, then finds what it finds after a
-/// deletion that ended before it.
+/// statement that ended before it.
 #[test]
-fn writers_of_a_row_that_is_being_deleted_wait() {
-    let table = &KINDS[0];
-    for (begin, sql) in [
+fn writers_of_a_row_that_is_being_written_wait() {
+    // The key of an updated row is taken, nobody has to wait to know that.
+    let (deletion, update) = (&KINDS[0], &KINDS[2]);
+    let cases = [
         (true, "UPDATE d SET v = 'x' WHERE id = 2"),
         (true, "UPDATE d SET v = 'x' WHERE id IN (2, 3)"),
         (true, "DELETE FROM d WHERE id = 2"),
@@ -318,7 +407,17 @@ fn writers_of_a_row_that_is_being_deleted_wait() {
             false,
             "INSERT INTO d (id, v) VALUES (2, 'x') ON CONFLICT (id) DO UPDATE SET v = 'x'",
         ),
-    ] {
+    ];
+    let cases = cases
+        .iter()
+        .map(|(begin, sql)| (deletion, *begin, *sql))
+        .chain(
+            cases
+                .iter()
+                .filter(|(_, sql)| !sql.ends_with("'again')"))
+                .map(|(begin, sql)| (update, *begin, *sql)),
+        );
+    for (table, begin, sql) in cases {
         let start = |runtime: &RedDBRuntime| {
             if begin {
                 ok(runtime, 2, "BEGIN");
@@ -347,9 +446,9 @@ fn writers_of_a_row_that_is_being_deleted_wait() {
         paused(&runtime, "d", WaitingForDisk, table.sql, |release| {
             answer = Some(waits(&runtime, sql, release));
         })
-        .expect("deletion");
+        .expect(table.name);
         let found = end(&runtime, answer.expect("answer"));
-        assert_eq!(found, expected, "{sql}, in a transaction: {begin}");
+        assert_eq!(found, expected, "{}, {sql}, begin: {begin}", table.name);
         let copy = killed(directory.path()).1;
         assert_eq!(
             ok(&copy, 9, "SELECT id FROM d"),

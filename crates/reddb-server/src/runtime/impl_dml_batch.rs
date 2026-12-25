@@ -605,7 +605,12 @@ impl RedDBRuntime {
         } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
             self.persist_applied_entity_mutations(applied)?;
         } else {
-            self.with_deferred_store_wal_for_dml_chunk(|| {
+            // The statement holds the locks of its rows until it has ended.
+            let locked_rows = applied
+                .iter()
+                .all(|item| item.replaced_entity.is_some() && item.autocommit_update.is_some())
+                .then_some(applied[0].collection.as_str());
+            self.with_deferred_store_wal_for_dml_chunk(locked_rows, || {
                 self.persist_applied_entity_mutations(applied)
             })?;
         }
