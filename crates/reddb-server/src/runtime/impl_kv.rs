@@ -295,6 +295,8 @@ impl<'a> KvAtomicOps<'a> {
         } else {
             key.to_string()
         };
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _rmw_guard = rmw_lock.lock();
         self.set_holding_key(
@@ -589,6 +591,8 @@ impl<'a> KvAtomicOps<'a> {
         let _row_policies = self
             .runtime
             .prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Delete])?;
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
         let lock = (model != CollectionModel::VAULT)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
@@ -880,6 +884,8 @@ impl<'a> KvAtomicOps<'a> {
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         if model == crate::catalog::CollectionModel::KV
             && self.runtime.primary_replication().is_some()
@@ -1225,6 +1231,8 @@ impl<'a> KvAtomicOps<'a> {
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         let _rmw_guard = rmw_lock.lock();
         let _latest = self.read_latest()?;
@@ -1549,7 +1557,10 @@ impl<'a> KvAtomicOps<'a> {
         // A refused write leaves no collection behind.
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
-        let _creating = super::ddl::polymorphic_resolver::CREATING_KV.lock();
+        // Until the kind of the new collection is saved, others would take it
+        // for a table. A lock only for this would have to come before the store
+        // lock, which a transaction holds here.
+        let _creating = store.vault_publication_lock.lock();
         let db = self.runtime.inner.db.snapshot();
         if !super::ddl::polymorphic_resolver::create_if_missing(&db, collection, model)? {
             return self.ensure_declared_model(model, collection);

@@ -915,11 +915,9 @@ impl RedDBRuntime {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
         self.check_masked_source_stays(&query.name)?;
-        // Canonical lock order across DDL and DML: topology_lock -> vault_publication_lock.
-        let topology_lock = self.inner.index_store.collection_topology_lock(&query.name);
-        let _topology_guard = topology_lock.write();
+        let locks = self.locks_to_change(&query.name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
         self.refuse_referenced_table_ddl(&query.name)?;
 
@@ -1144,8 +1142,9 @@ impl RedDBRuntime {
                 return self.execute_probabilistic_command(raw_query, &cmd);
             }
         }
+        let locks = self.locks_to_change(&query.name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
         self.refuse_referenced_table_ddl(&query.name)?;
         if store.get_collection(&query.name).is_none() {
@@ -1287,8 +1286,9 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.name)?;
         self.check_masked_column_stays(query)?;
+        let locks = self.locks_to_change(&query.name);
+        let _held = locks.lock();
         let ddl_store = self.db().store();
-        let _publication = ddl_store.vault_publication_lock.lock();
         let altered = self.alter_table_locked(raw_query, query);
         // Also after an error: an earlier operation may have changed a rule.
         let published = if ddl_store.get_collection(&query.name).is_some() {
@@ -3059,8 +3059,9 @@ impl RedDBRuntime {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
         self.check_masked_source_stays(name)?;
+        let locks = self.locks_to_change(name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
         self.refuse_referenced_table_ddl(name)?;
         if store.get_collection(name).is_none() {
@@ -3173,8 +3174,8 @@ impl RedDBRuntime {
     }
 
     pub(super) fn truncate_collection_entities(&self, name: &str) -> RedDBResult<u64> {
-        let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
+        let locks = self.locks_to_change(name);
+        let _held = locks.lock();
         self.vcs_reject_destructive_ddl(name)?;
         self.refuse_referenced_table_ddl(name)?;
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(name);
@@ -3220,8 +3221,9 @@ impl RedDBRuntime {
         name: &str,
         label: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let locks = self.locks_to_change(name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
         self.refuse_referenced_table_ddl(name)?;
 
@@ -3238,8 +3240,6 @@ impl RedDBRuntime {
         )?;
         self.publish_collection_drop(name)?;
 
-        let topology_lock = self.inner.index_store.collection_topology_lock(name);
-        let _topology_guard = topology_lock.write();
         let orphaned_indices: Vec<String> = self
             .inner
             .index_store

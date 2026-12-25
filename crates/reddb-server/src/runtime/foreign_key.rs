@@ -445,6 +445,29 @@ impl RedDBRuntime {
             })
     }
 
+    /// `table` and all tables that can lose rows with one of its rows, sorted.
+    pub(super) fn cascade_tables(&self, table: &str) -> std::collections::BTreeSet<String> {
+        let mut tables = std::collections::BTreeSet::from([table.to_owned()]);
+        if !self.participates_in_foreign_key(table) {
+            return tables;
+        }
+        let db = self.db();
+        let catalog = db.contract_cache_map();
+        let mut open = vec![table.to_owned()];
+        while let Some(parent) = open.pop() {
+            for child in catalog.values() {
+                let loses_rows = keys(child).any(|key| {
+                    key.ref_table.as_ref() == Some(&parent)
+                        && key.constraint_type == ConstraintType::ForeignKeyOnDeleteCascade
+                });
+                if loses_rows && tables.insert(child.name.clone()) {
+                    open.push(child.name.clone());
+                }
+            }
+        }
+        tables
+    }
+
     pub(super) fn execute_delete_statement(
         &self,
         sql: &str,
@@ -453,16 +476,13 @@ impl RedDBRuntime {
         if let Some(source) = &query.source {
             return self.execute_joined_delete(sql, query, source);
         }
-        let execute = || {
-            self.with_deferred_store_wal_for_dml(self.delete_may_emit_events(query), || {
-                self.execute_delete(sql, query)
-            })
-        };
+        let execute =
+            || self.with_deferred_store_wal_for_delete(query, || self.execute_delete(sql, query));
         if !self.cascades_from(&query.table) {
             return execute();
         }
-        let store = self.db().store();
-        let _publish = store.vault_publication_lock.lock();
+        let locks = self.locks_to_change(&query.table);
+        let _held = locks.lock();
         let nested = self.current_xid().is_some();
         let mut savepoint = "reddb_internal_fk_delete".to_owned();
         if let Some(context) = self
