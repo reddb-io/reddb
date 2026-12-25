@@ -57,7 +57,7 @@ def case(name, red, large):
         print("CASE", json.dumps(dict(program=name, large_clients=large, disk=disk(D), statement_rows=MANY, right=total == changed, cpu_s=round(used, 1), one_row=few(waits[1]), large=few(waits[MANY]))), flush=True)
         print("  WHERE", json.dumps(dict(one_waited_at_gate=few(num(r"B1016 one waited_ms=(\d+)")), large_waited_at_gate=few([a for a, _ in gate]), gate_held=few([b for _, b in gate]), find=few(num(r"B1016 find ms=(\d+)")),
             rows_locked=few([a for a, _, _ in inside]), prepared=few([b - a for a, b, _ in inside]), fence_waited=few([c - b for _, b, c in inside]), written=few([a - i[2] for (a, _), i in zip(ended, inside)]) if large == 1 else None, indexed=few([b - a for a, b in ended]),
-            disk=few([x / 1e3 for x in num(r"B1016 disk us=(\d+)")]), checkpoint=few([x / 1e3 for x in num(r"B1016 checkpoint us=(\d+)")]),
+            disk=few([x / 1e3 for x in num(r"B1016 logged us=(\d+)")]), checkpoint=few([x / 1e3 for x in num(r"B1016 checkpoint us=(\d+)")]),
             whole_table_reads=len(re.findall("B1016 reads the whole table", text)), stops=few(num(r"checkpoint held writers.*?held_ms=(\d+)")))), flush=True)
         print("  WAY", collections.Counter(re.findall(r"B1016 way (.*)", text)).most_common(6), collections.Counter(re.sub(r"found=\d+", "found=N", x) for x in re.findall(r"B1016 range gave up: (.*)", text)).most_common(6), flush=True)
         print("  FIRST", *[l[:200] for l in text.splitlines() if "B1016" in l and "one waited" not in l][:14], sep="\n    ", flush=True)

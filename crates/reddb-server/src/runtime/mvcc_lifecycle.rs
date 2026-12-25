@@ -965,7 +965,11 @@ impl RedDBRuntime {
         let published = deletions
             .publish(self, || {
                 updates.prepare()?;
+                let b1016 = std::time::Instant::now();
                 let logged = self.log_rows_and_records(actions, records, 0)?;
+                if b1016_chunk {
+                    tracing::info!("B1016 logged us={}", b1016.elapsed().as_micros() as u64);
+                }
                 if waits_inside {
                     let b1016 = std::time::Instant::now();
                     *last_lsn = self.finish_logged_records(logged)?;

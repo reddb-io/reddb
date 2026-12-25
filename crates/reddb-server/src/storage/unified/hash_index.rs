@@ -16,7 +16,7 @@ use parking_lot::RwLock;
 use super::entity::EntityId;
 
 pub(crate) fn bounded_integer_range_size(keys: &RangeInclusive<i64>) -> Option<usize> {
-    const HASH_RANGE_KEYS_MAX: usize = 128;
+    const HASH_RANGE_KEYS_MAX: usize = 16_384;
     let width = usize::try_from(keys.end().checked_sub(*keys.start())?).ok()?;
     (width < HASH_RANGE_KEYS_MAX).then(|| width + 1)
 }
