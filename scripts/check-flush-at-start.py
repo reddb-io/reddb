@@ -81,17 +81,22 @@ class Check:
             line, _ = self.start(server)
             must(line, "CREATE TABLE item (id INTEGER PRIMARY KEY, note TEXT NOT NULL)")
             self.insert(line, 1, 20, confirmed)
+            bulk = range(1_000_000, 1_000_000 + rows)
+            must(line, "CREATE TABLE source (id INTEGER NOT NULL, note TEXT NOT NULL)")
+            for at in range(0, rows, 500):
+                must(line, "INSERT INTO source (id, note) VALUES " + ", ".join(f"({i}, '{'x' * 1000}')" for i in bulk[at:at + 500]))
             crash.Http(server.http).post("/checkpoint", {})
             self.insert(line, 21, 5, confirmed)
             found["before"] = sizes(server.folder)
-            bulk = range(1_000_000, 1_000_000 + rows)
-            statement = "INSERT INTO item (id, note) VALUES " + ", ".join(f"({i}, '{'x' * 1000}')" for i in bulk)
             self.trigger.write_text("uwal")
             try:
-                answer = crash.Pg(server.pg, timeout=600).run(statement)
+                answer = crash.Pg(server.pg, timeout=600).run("INSERT INTO item (id, note) SELECT id, note FROM source")
                 raise RuntimeError(f"the large INSERT wasn't killed: {answer.error or answer.tag}")
             except Lost:
-                server.process.wait(60)
+                if server.process.poll() is None:
+                    time.sleep(1)
+                if server.process.poll() is None:
+                    raise RuntimeError(f"the connection ended, the server didn't: {server.tail()}")
             found["ended with"], found["after the kill"] = server.process.returncode, sizes(server.folder)
             if self.trigger.exists():
                 raise RuntimeError("ended without the trigger")
