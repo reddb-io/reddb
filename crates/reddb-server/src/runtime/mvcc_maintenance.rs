@@ -1917,6 +1917,7 @@ mod tests {
         let mut torn_kinds = std::collections::BTreeSet::new();
         for bytes in [
             0usize, 17, 200, 3_000, 12_000, 30_000, 60_000, 120_000, 250_000,
+            300_000, 400_000, 500_000, 700_000, 1_000_000, 2_000_000, 4_000_000,
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("torn.rdb");
@@ -1949,6 +1950,16 @@ mod tests {
             if at < file.len() {
                 torn_kinds.insert(file[at]);
             }
+            eprintln!(
+                "CUT after {bytes}: at {at} of {} type {:?}; {}",
+                file.len(),
+                file.get(at),
+                String::from_utf8_lossy(&child.stderr)
+                    .lines()
+                    .filter(|line| line.contains("TORN"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
             let recovered = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path)
                     .with_memory_budget(256 * 1024 * 1024)
