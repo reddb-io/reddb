@@ -11,7 +11,7 @@ use reddb_rql::ast::{
     Expr, HybridQuery, JoinQuery, QueryExpr, SearchCommand, Span, VectorQuery, VectorSource,
 };
 use reddb_rql::parser::{VectorBindings, VectorParameters};
-use reddb_rql::sql_lowering::{expr_to_filter, fold_expr_to_value};
+use reddb_rql::sql_lowering::{constant_value, expr_to_filter};
 use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
 use reddb_types::Value;
 
@@ -1126,9 +1126,7 @@ fn bind_validated_parameters(
                 if compound_op.is_some() {
                     return None;
                 }
-                fold_expr_to_value(expr.clone())
-                    .ok()
-                    .map(|value| (column.clone(), value))
+                constant_value(expr).map(|value| (column.clone(), value))
             })
             .collect();
         let where_expr = bound
