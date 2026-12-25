@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
 use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataStorage};
 use super::segment_graph_index::SegmentGraphIndex;
-use super::segment_key_lookup::SegmentKeyLookup;
+use super::segment_key_lookup::{QueueStateKey, SegmentKeyLookup};
 use super::segment_unique_key::SegmentUniqueKey;
 use reddb_types::value_compare::partial_compare_values;
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
@@ -985,10 +985,12 @@ impl GrowingSegment {
     /// Create a new growing segment
     pub fn new(id: SegmentId, collection: impl Into<String>) -> Self {
         let now = current_unix_secs();
+        let collection = collection.into();
 
         Self {
             id,
-            collection: collection.into(),
+            key_lookup: Some(SegmentKeyLookup::for_collection(&collection)),
+            collection,
             state: SegmentState::Growing,
             created_at: now,
             last_write_at: now,
@@ -1006,7 +1008,6 @@ impl GrowingSegment {
             metadata: MetadataStorage::new(),
             unique_key_lookup: parking_lot::RwLock::new(Vec::new()),
             unique_key_lookup_bytes: AtomicU64::new(0),
-            key_lookup: Some(SegmentKeyLookup::default()),
             rows_walked: Default::default(),
             kind_index: SegmentKindIndex::Empty,
             graph_read_index: parking_lot::RwLock::new(Some(SegmentGraphIndex::default())),
@@ -1238,6 +1239,10 @@ impl GrowingSegment {
         if self.get(entity.id).is_some_and(|old| {
             SegmentKeyLookup::key(old) != SegmentKeyLookup::key(entity)
                 || SegmentKeyLookup::queue_dedup(old) != SegmentKeyLookup::queue_dedup(entity)
+                || !self
+                    .key_lookup
+                    .as_ref()
+                    .is_none_or(|index| index.same_queue_state(old, entity))
         }) {
             if let Some(mut index) = self.key_lookup.take() {
                 index.remove(
@@ -2823,6 +2828,29 @@ impl GrowingSegment {
         best
     }
 
+    /// Visit the rows that `find` can mean, and rows changed through raw access.
+    /// The caller checks each of them.
+    pub(crate) fn visit_queue_state(
+        &self,
+        find: QueueStateKey<'_>,
+        visit: &mut impl FnMut(&UnifiedEntity),
+    ) {
+        let index = self
+            .key_lookup
+            .as_ref()
+            .expect("segment owns its key index");
+        self.note_walk(index.mutated_candidates().len());
+        for id in index
+            .queue_state_candidates(find)
+            .iter()
+            .chain(index.mutated_candidates())
+        {
+            if let Some(entity) = self.get(*id) {
+                visit(entity);
+            }
+        }
+    }
+
     /// Visit only the requested producer key or expired dedup rows. Recheck
     /// original strings after hashing, including rows changed through raw access.
     pub fn visit_queue_dedup(
@@ -2854,6 +2882,7 @@ impl GrowingSegment {
             }
             true
         };
+        self.note_walk(index.mutated_candidates().len());
         if let Some(key) = key {
             for id in index.queue_candidates(queue, key) {
                 if !inspect(*id) {
@@ -3580,7 +3609,7 @@ impl GrowingSegment {
             self.invalidate_unique_key_lookup();
             self.invalidate_graph_read_index();
             if self.key_lookup.is_some() {
-                let mut rebuilt = SegmentKeyLookup::default();
+                let mut rebuilt = SegmentKeyLookup::for_collection(&self.collection);
                 self.for_each_fast(|entity| {
                     rebuilt.insert(entity);
                     true

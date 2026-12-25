@@ -10,6 +10,7 @@ use crate::storage::{
     UnifiedStore,
 };
 use crate::{RedDBError, RedDBResult};
+use reddb_engine::storage::segment_key_lookup::QueueStateKey;
 use reddb_types::Value;
 use sha2::{Digest, Sha256};
 use std::ops::Bound;
@@ -633,6 +634,56 @@ pub(super) fn deadline_rows(
         true
     });
     Ok(Some(out))
+}
+
+/// Every stored version of what pushes with this deduplication key have
+/// remembered, also those that the caller may not see: a checkpoint can have
+/// moved them out of memory.
+pub(super) fn stored_push_keys(
+    store: &UnifiedStore,
+    queue: &str,
+    dedup_key: &str,
+) -> RedDBResult<Vec<UnifiedEntity>> {
+    let _publication = store.vault_publication_lock.lock();
+    let Some(manager) = store.get_collection(META_COLLECTION) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut take = |entity: &UnifiedEntity| {
+        let found =
+            reddb_engine::storage::segment_key_lookup::SegmentKeyLookup::queue_dedup(entity);
+        if found.is_some_and(|(other, key, _)| other == queue && key == Some(dedup_key)) {
+            out.push(entity.clone());
+        }
+    };
+    if manager.backing_root_page().is_some() {
+        let identity = identity(META_DEDUP_DEFINITION);
+        let Some(index) = store.secondary_index(META_COLLECTION, META_DEDUP, &identity) else {
+            manager.try_for_each_entity(read_limit(&manager), |entity| {
+                take(entity);
+                true
+            })?;
+            return Ok(out);
+        };
+        let mut key = vec![1];
+        key.extend_from_slice(&digest(queue));
+        key.extend_from_slice(&digest(dedup_key));
+        let mut cursor = index.candidates(&key)?;
+        while let Some(id) = cursor.next_id()? {
+            if manager.backing_row_is_shadowed(id) {
+                continue;
+            }
+            if let Some(entity) = manager.try_get(id, read_limit(&manager))? {
+                take(&entity);
+            }
+        }
+    }
+    let find = QueueStateKey::Push {
+        queue,
+        key: dedup_key,
+    };
+    manager.visit_queue_state(find, take);
+    Ok(out)
 }
 
 /// At most `limit` matching source rows leave this function. A missing old

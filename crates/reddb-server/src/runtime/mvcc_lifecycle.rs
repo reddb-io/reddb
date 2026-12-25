@@ -1697,20 +1697,13 @@ impl RedDBRuntime {
                 crate::runtime::impl_queue::row_text(row, "tenant")
             };
             let own_tenant = manager
-                .get(metadata_id)
+                .try_get(metadata_id, usize::MAX)?
                 .and_then(|entity| entity.data.as_row().and_then(tenant));
-            for candidate in manager.query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    crate::runtime::impl_queue::row_text(row, "kind").as_deref()
-                        == Some(crate::runtime::impl_queue::KIND_QUEUE_PUSH_DEDUP)
-                        && crate::runtime::impl_queue::row_text(row, "queue").as_deref()
-                            == Some(&queue)
-                        && crate::runtime::impl_queue::row_text(row, "dedup_key").as_deref()
-                            == Some(&dedup_key)
-                        && tenant(row) == own_tenant
-                })
-            }) {
+            for candidate in
+                super::queue_storage_index::stored_push_keys(store.as_ref(), &queue, &dedup_key)?
+            {
                 if candidate.id == metadata_id
+                    || candidate.data.as_row().and_then(tenant) != own_tenant
                     || self
                         .inner
                         .transaction_state
