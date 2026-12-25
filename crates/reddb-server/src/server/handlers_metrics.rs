@@ -2683,6 +2683,10 @@ impl RedDBRuntime {
         mut entities: Vec<UnifiedEntity>,
     ) -> RedDBResult<Vec<EntityId>> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let sizes = entities
+            .iter()
+            .map(crate::storage::unified::memory_size::entity_bytes);
+        self.check_memory_line(collection, sizes.sum::<usize>() as u64)?;
         let store = self.db().store();
         let ids = if let Some(xid) = self.current_xid() {
             for entity in &mut entities {

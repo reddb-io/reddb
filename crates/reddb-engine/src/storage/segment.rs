@@ -3380,35 +3380,39 @@ impl GrowingSegment {
     pub fn compact_dead_tombstones(&mut self, clear_checkpoint_mutations: bool) {
         if self.has_deleted_rows() {
             self.layout += 1;
-            let mut live: Vec<UnifiedEntity> = Vec::with_capacity(self.live_entity_count());
-            for entity in self.flat_entities.drain(..) {
-                if !self.deleted.contains_key(&entity.id) {
-                    live.push(entity);
-                }
-            }
-            for (id, entity) in self.entities.drain() {
-                if !self.deleted.contains_key(&id) {
-                    live.push(entity);
-                }
-            }
-            self.deleted = HashMap::new();
-            self.hash_scan_ids = Vec::new();
-            self.flat_entities = Vec::new();
+            // In place where possible: VACUUM must work on a server that has
+            // little memory left.
+            let deleted = std::mem::take(&mut self.deleted);
+            let mut live = std::mem::take(&mut self.flat_entities);
+            live.retain(|entity| !deleted.contains_key(&entity.id));
+            self.entities.retain(|id, _| !deleted.contains_key(id));
+            drop(deleted);
             self.flat_headers = Vec::new();
-            self.entities = HashMap::new();
             self.dead_entity_bytes = 0;
             self.dead_resident_count = 0;
 
-            live.sort_unstable_by_key(|e| e.id.raw());
-            let total_bytes: usize = live.iter().map(Self::estimate_entity_size).sum();
+            let mut ids: Vec<EntityId> = live
+                .iter()
+                .map(|entity| entity.id)
+                .chain(self.entities.keys().copied())
+                .collect();
+            ids.sort_unstable_by_key(|id| id.raw());
+            let total_bytes: usize = live
+                .iter()
+                .chain(self.entities.values())
+                .map(Self::estimate_entity_size)
+                .sum();
             self.memory_bytes
                 .store(total_bytes as u64, Ordering::Relaxed);
 
-            let contiguous = !live.is_empty()
-                && live
+            let contiguous = !ids.is_empty()
+                && ids
                     .windows(2)
-                    .all(|w| w[1].id.raw() == w[0].id.raw().wrapping_add(1));
+                    .all(|w| w[1].raw() == w[0].raw().wrapping_add(1));
+            self.hash_scan_ids = Vec::new();
             if contiguous {
+                live.extend(std::mem::take(&mut self.entities).into_values());
+                live.sort_unstable_by_key(|entity| entity.id.raw());
                 self.base_entity_id = live[0].id.raw();
                 self.flat_main_len = live.len();
                 self.flat_runs.clear();
@@ -3426,16 +3430,13 @@ impl GrowingSegment {
                 self.flat_tail_run_idx = None;
                 self.use_flat = false;
                 self.published_flat_len.store(0, Ordering::Release);
-                if !live.is_empty() {
-                    self.entities.reserve(live.len());
-                    self.hash_scan_ids.reserve(live.len());
-                    for entity in live {
-                        let id = entity.id;
-                        self.hash_scan_ids.push(id);
-                        self.entities.insert(id, entity);
-                    }
-                    self.hash_scan_ids.shrink_to_fit();
+                self.entities.reserve(live.len());
+                for entity in live {
+                    self.entities.insert(entity.id, entity);
                 }
+                self.entities.shrink_to_fit();
+                ids.dedup();
+                self.hash_scan_ids = ids;
             }
 
             self.invalidate_unique_key_lookup();

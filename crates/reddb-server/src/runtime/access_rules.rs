@@ -423,7 +423,8 @@ impl RedDBRuntime {
         ids: &[EntityId],
     ) -> RedDBResult<Vec<EntityId>> {
         let emptied = self.access_record(EMPTIED, name, None, None);
-        self.delete_and_publish(name, ids, vec![Self::catalog_envelope(&emptied)?])
+        let records = vec![Self::catalog_envelope(&emptied)?];
+        self.delete_and_publish(records, |store| store.delete_all_rows(name, ids))
     }
 
     /// Delete old versions of a vault value. The caller holds the publication
@@ -439,21 +440,19 @@ impl RedDBRuntime {
             record.entity_id = id.raw();
             record
         });
-        self.delete_and_publish(vault, ids, deleted.collect())
+        self.delete_and_publish(deleted.collect(), |store| store.delete_batch(vault, ids))
     }
 
     fn delete_and_publish(
         &self,
-        name: &str,
-        ids: &[EntityId],
         records: Vec<ChangeRecord>,
+        delete: impl FnOnce(
+            &crate::storage::UnifiedStore,
+        ) -> Result<Vec<EntityId>, crate::storage::StoreError>,
     ) -> RedDBResult<Vec<EntityId>> {
         let store = self.db().store();
-        let delete = || {
-            store
-                .delete_batch(name, ids)
-                .map_err(|error| RedDBError::Internal(error.to_string()))
-        };
+        let delete =
+            || delete(&store).map_err(|error| RedDBError::Internal(error.to_string()));
         if self.primary_replication().is_none() {
             return delete();
         }

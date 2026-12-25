@@ -4735,20 +4735,29 @@ impl SegmentManager {
     /// Physically compact tombstoned slots and shrink container excess
     /// capacities across all resident segments (invoked by `VACUUM FULL`).
     pub fn compact_resident_tombstones(&self, clear_checkpoint_mutations: bool) {
-        self.for_each_segment_to_compact(|segment, may_move_rows| {
-            if may_move_rows {
-                segment.compact_dead_tombstones(clear_checkpoint_mutations);
-            } else if clear_checkpoint_mutations {
-                segment.forget_checkpoint_mutations();
-            }
-        });
+        self.for_each_segment_to_compact(
+            |segment, may_move_rows| {
+                if may_move_rows {
+                    segment.compact_dead_tombstones(clear_checkpoint_mutations);
+                } else if clear_checkpoint_mutations {
+                    segment.forget_checkpoint_mutations();
+                }
+                false
+            },
+            || {},
+        );
     }
 
     /// Visit each segment. The removal of deleted rows moves the others, and a
     /// query that reads in batches holds its segments and continues at a
     /// position. Wait a moment for the end of such a query; then the segment is
     /// visited with `false` and must keep its rows in place until the next VACUUM.
-    fn for_each_segment_to_compact(&self, mut visit: impl FnMut(&mut GrowingSegment, bool)) {
+    /// After a visit that returns `true`, `freed` runs without a lock.
+    fn for_each_segment_to_compact(
+        &self,
+        mut visit: impl FnMut(&mut GrowingSegment, bool) -> bool,
+        freed: impl Fn(),
+    ) {
         let give_up = std::time::Instant::now() + SCAN_END_WAIT;
         let mut visit = |segment: &Arc<ShardedRwLock<GrowingSegment>>| {
             // The caller holds the list for writing: nobody can start to use
@@ -4756,13 +4765,26 @@ impl SegmentManager {
             let may_move_rows =
                 Arc::strong_count(segment) == 1 || !segment.read().has_deleted_rows();
             let done = may_move_rows || std::time::Instant::now() >= give_up;
-            if done {
-                visit(&mut segment.write(), may_move_rows);
-            }
-            done
+            done.then(|| visit(&mut segment.write(), may_move_rows))
         };
-        while !self.growing.write().as_ref().is_none_or(&mut visit) {
-            std::thread::sleep(SCAN_END_POLL);
+        // `None`: a query still reads the segment.
+        let mut finish = |visited: Option<bool>| {
+            match visited {
+                Some(true) => freed(),
+                Some(false) => {}
+                None => std::thread::sleep(SCAN_END_POLL),
+            }
+            visited.is_some()
+        };
+        loop {
+            let visited = self
+                .growing
+                .write()
+                .as_ref()
+                .map_or(Some(false), &mut visit);
+            if finish(visited) {
+                break;
+            }
         }
         let ids: Vec<SegmentId> = self
             .sealed
@@ -4772,15 +4794,35 @@ impl SegmentManager {
             .collect();
         for id in ids {
             loop {
-                let sealed = self.sealed.write();
-                let segment = sealed.iter().find(|segment| segment.read().id() == id);
-                if segment.is_none_or(&mut visit) {
+                let visited = {
+                    let sealed = self.sealed.write();
+                    let segment = sealed.iter().find(|segment| segment.read().id() == id);
+                    segment.map_or(Some(false), &mut visit)
+                };
+                if finish(visited) {
                     break;
                 }
-                drop(sealed);
-                std::thread::sleep(SCAN_END_POLL);
             }
         }
+    }
+
+    /// Give back the memory of deleted rows, one segment after the other, and
+    /// leave segments without any alone. Segments with other rows are left too
+    /// if `only_empty`: their rows would have to move. `freed` runs after each
+    /// segment, so that the next one can use its memory.
+    pub fn free_deleted_rows(&self, only_empty: bool, freed: impl Fn()) {
+        self.for_each_segment_to_compact(
+            |segment, may_move_rows| {
+                let frees = may_move_rows
+                    && segment.has_deleted_rows()
+                    && (!only_empty || segment.live_entity_count() == 0);
+                if frees {
+                    segment.compact_dead_tombstones(false);
+                }
+                frees
+            },
+            freed,
+        );
     }
 
     /// Count entities

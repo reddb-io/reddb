@@ -2647,6 +2647,10 @@ impl UnifiedStore {
             return;
         }
         let limit = self.checkpoint_rows_budget();
+        // Only these need the removals below. A primary keeps its rows in
+        // memory, and TRUNCATE must not list all of them.
+        let confirms_removals =
+            self.config.resident_memory_bytes_max.is_some() && !self.is_read_only();
         let mut removed: Vec<(String, EntityId)> = Vec::new();
         let total_records: usize = actions
             .iter()
@@ -2688,11 +2692,11 @@ impl UnifiedStore {
                     StoreWalAction::DeleteEntityRecord {
                         collection,
                         entity_id,
-                    } => removed.push((collection, EntityId::new(entity_id))),
+                    } if confirms_removals => removed.push((collection, EntityId::new(entity_id))),
                     StoreWalAction::BulkDeleteEntityRecords {
                         collection,
                         entity_ids,
-                    } => {
+                    } if confirms_removals => {
                         for entity_id in entity_ids {
                             removed.push((collection.clone(), EntityId::new(entity_id)));
                         }
@@ -2705,9 +2709,6 @@ impl UnifiedStore {
         // transaction) removed its row before this append; nothing confirmed
         // it afterwards, and the next checkpoint published the collection
         // again for one replaced key.
-        if self.config.resident_memory_bytes_max.is_none() || self.is_read_only() {
-            return;
-        }
         removed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         for removals in removed.chunk_by(|left, right| left.0 == right.0) {
             if let Some(manager) = self.get_collection(&removals[0].0) {
