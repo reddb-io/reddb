@@ -4600,18 +4600,30 @@ pub(crate) struct PendingResultCacheAppend {
 }
 
 impl PendingResultCacheAppend {
-    /// A checkpoint takes each lane's exclusive epoch before it snapshots MVCC
-    /// visibility. Publish the XID under the shared epoch so a cut cannot drop
-    /// this WAL frame while still excluding its row. The callback must only
-    /// commit the XID and must never reacquire the store publication fence.
-    pub(crate) fn complete_document_insert(
+    /// Waits for the disk without the lock of the store, then lets
+    /// `publish_xid` commit the transaction number. Writers and checkpoints
+    /// share four rules:
+    ///
+    /// 1. `vault_publication_lock` comes first, then a lane's epoch. Nobody
+    ///    waits for the lock of the store while holding an epoch, so
+    ///    `publish_xid` must only commit the number.
+    /// 2. A writer changes its rows in memory before it puts its record in the
+    ///    log. It holds the lane's shared epoch from that record until its
+    ///    number is committed, or until its flush has failed.
+    /// 3. A checkpoint reads the end of the log under the exclusive epochs of
+    ///    all lanes. It reads the state of the transactions under the same
+    ///    epochs or later, never before. What it read earlier, to prepare, it
+    ///    checks again.
+    /// 4. So a number that is still open at the cut, with a record before it,
+    ///    belongs to a write that was never confirmed. A path that can't keep
+    ///    rule 2 marks the number with `note_logged` before it releases the
+    ///    epoch.
+    pub(crate) fn complete_before_visible(
         self,
         publish_xid: impl FnOnce(),
     ) -> Result<(), StoreError> {
         let PendingGroupedBackend::Paged(Some(paged)) = self.backend else {
-            return Err(StoreError::Io(io::Error::other(
-                "expected a paged document commit",
-            )));
+            return Err(StoreError::Io(io::Error::other("expected a paged commit")));
         };
         // Pin the enqueue-time guarantee even if live durability changes now.
         // Do not use the thread-local deferred fsync queue for an MVCC commit.
@@ -5100,6 +5112,20 @@ impl UnifiedStore {
                 DurabilityMode::WalDurableGrouped
             )
             && self.collection_async_window_ms(table).is_none()
+            && !DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some())
+    }
+
+    /// Whether a statement on `collection` may wait for the disk after it has
+    /// released the lock of the store. The caller holds that lock, once.
+    pub(crate) fn can_wait_unlocked(&self, collection: &str) -> bool {
+        self.vault_publication_lock
+            .is_exclusively_owned_once_by_current_thread()
+            && self.can_use_collection_publication_fence(collection)
+            && matches!(
+                self.effective_durability_mode(),
+                DurabilityMode::WalDurableGrouped
+            )
+            && self.collection_async_window_ms(collection).is_none()
             && !DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some())
     }
 
@@ -9303,7 +9329,7 @@ mod tests {
             });
         });
         pending
-            .complete_document_insert(|| {
+            .complete_before_visible(|| {
                 assert!(store.paged_wal_durable_lsn(lane, generation).unwrap() >= target);
                 assert!(commit.lanes[lane].queue.epoch.try_write().is_none());
             })

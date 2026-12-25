@@ -2177,7 +2177,6 @@ mod row_reservation;
 pub(crate) mod statement_tables;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
-mod insert_wait;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
@@ -2193,6 +2192,7 @@ mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
 mod impl_failover;
+mod insert_wait;
 pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 pub(crate) use impl_fast_path::{ClusterFastKey, FastParamInsertPlan};
@@ -2325,6 +2325,8 @@ mod page_integrity_faults;
 mod recovery_io_faults;
 pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
+#[cfg(test)]
+mod shared_flush_tests;
 #[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;

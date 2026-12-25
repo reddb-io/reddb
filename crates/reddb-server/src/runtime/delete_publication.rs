@@ -178,6 +178,7 @@ pub(super) struct DeletePublication {
     branch_epoch: Option<u64>,
     published: usize,
     finished: bool,
+    confirming: bool,
     /// Held until the transaction has ended.
     _admission: super::index_store::MutationAdmission,
 }
@@ -210,6 +211,7 @@ impl DeletePublication {
             branch_epoch: None,
             published: 0,
             finished: false,
+            confirming: false,
             _admission: admission,
         }
     }
@@ -413,23 +415,81 @@ impl DeletePublication {
         Ok(())
     }
 
-    fn commit(mut self) -> RedDBResult<()> {
-        let _indexed_mutation = self
-            .runtime
-            .index_store_ref()
-            .begin_indexed_mutation(&self.collection);
-        let store = self.runtime.db().store();
-        let _publication = store.vault_publication_lock.lock();
+    /// The deletion is on the disk: hide its rows from new readers. Takes no
+    /// lock of the store, the caller may hold the epoch of a log lane.
+    fn make_visible(&mut self) {
         self.runtime
             .snapshot_manager()
             .commit(self.autocommit_xid.expect("autocommit writer"));
+        // Durable visibility is irreversible even if a later index repair fails.
+        self.finished = true;
+    }
+
+    /// This deletion will wait for the disk without the lock of the store.
+    /// Before its first row is marked.
+    pub(super) fn begin_confirming(&mut self) {
+        self.confirming = true;
+        self.runtime
+            .snapshot_manager()
+            .set_confirming(self.stamp, true);
+    }
+
+    fn end_confirming(&mut self) {
+        if std::mem::take(&mut self.confirming) {
+            self.runtime
+                .snapshot_manager()
+                .set_confirming(self.stamp, false);
+        }
+    }
+
+    /// The log needed no wait.
+    pub(super) fn already_written(&mut self) {
+        self.make_visible();
+        self.end_confirming();
+    }
+
+    /// Waits for the disk with the row locks, without the lock of the store.
+    /// Readers and checkpoints see the rows until the deletion is on the disk.
+    pub(super) fn complete(
+        &mut self,
+        pending: crate::storage::unified::PendingResultCacheAppend,
+        release_store: impl FnOnce(),
+    ) -> RedDBResult<()> {
+        release_store();
+        #[cfg(test)]
+        self.runtime.index_store_ref().mutation_test_hook(
+            &self.collection,
+            super::index_store::MutationTestPhase::WaitingForDisk,
+        );
+        let written = pending
+            .complete_before_visible(|| {
+                #[cfg(test)]
+                self.runtime.index_store_ref().mutation_test_hook(
+                    &self.collection,
+                    super::index_store::MutationTestPhase::LoggedBeforeCommit,
+                );
+                self.make_visible();
+            })
+            .map_err(|error| RedDBError::Internal(error.to_string()));
+        self.end_confirming();
+        written
+    }
+
+    fn commit(mut self) -> RedDBResult<()> {
+        let runtime = self.runtime.clone();
+        let _indexed_mutation = runtime
+            .index_store_ref()
+            .begin_indexed_mutation(&self.collection);
+        if !self.finished {
+            self.make_visible();
+        }
         #[cfg(test)]
         self.runtime.index_store_ref().mutation_test_hook(
             &self.collection,
             super::index_store::MutationTestPhase::DeleteVisibilityCommitted,
         );
-        // Durable visibility is irreversible even if a later index repair fails.
-        self.finished = true;
+        let store = self.runtime.db().store();
+        let _publication = store.vault_publication_lock.lock();
         let ids: Vec<EntityId> = self.preimages.iter().map(|e| e.id).collect();
         self.manager.remove_metadata_expiry_batch(&ids);
         let failure = self
@@ -450,6 +510,8 @@ impl DeletePublication {
     }
 
     pub(super) fn abort(&mut self) -> RedDBResult<()> {
+        // Whoever waits for this deletion may hold the lock of the store.
+        self.end_confirming();
         let _indexed_mutation = self
             .runtime
             .index_store_ref()

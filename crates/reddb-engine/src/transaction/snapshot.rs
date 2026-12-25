@@ -149,6 +149,9 @@ pub struct SnapshotManager {
     /// Active xids with all their changes in the log already, see
     /// [`note_logged`](Self::note_logged). Taken after `state`.
     logged: parking_lot::Mutex<HashSet<Xid>>,
+    /// Deletions that hold their rows and wait for the disk, and how many.
+    confirming: parking_lot::Mutex<HashSet<Xid>>,
+    confirming_count: std::sync::atomic::AtomicUsize,
     /// Newest xid handed out by `begin`, never one from the autocommit pool.
     last_real_xid: AtomicU64,
     /// Newest of those that did not name the one collection it changes.
@@ -294,6 +297,8 @@ impl SnapshotManager {
             last_unscoped_xid: AtomicU64::new(0),
             replays_changes: std::sync::atomic::AtomicBool::new(false),
             active_waiters: CachePadded::new(std::sync::atomic::AtomicUsize::new(0)),
+            confirming: parking_lot::Mutex::new(HashSet::new()),
+            confirming_count: std::sync::atomic::AtomicUsize::new(0),
             active_count: CachePadded::new(AtomicU64::new(0)),
             aborted_count: CachePadded::new(AtomicU64::new(0)),
             min_active_xid: CachePadded::new(AtomicU64::new(u64::MAX)),
@@ -598,6 +603,34 @@ impl SnapshotManager {
     /// rolled back. Returns whether that was reached.
     pub fn await_finished(&self, xid: Xid, wait: std::time::Duration) -> bool {
         self.await_writers(wait, || self.is_active(xid))
+    }
+
+    /// The deletion `xid` marks its rows and waits for the disk, or it has
+    /// ended. In between its rows are live for readers, and whoever wants to
+    /// write one of them waits for the result.
+    pub fn set_confirming(&self, xid: Xid, confirming: bool) {
+        let mut all = self.confirming.lock();
+        if confirming {
+            all.insert(xid);
+        } else {
+            all.remove(&xid);
+        }
+        self.confirming_count.store(all.len(), Ordering::Release);
+    }
+
+    /// Waits until the deletion `xid` is on the disk or has failed. Returns at
+    /// once for any other transaction. The caller must hold nothing that a
+    /// flush of the log needs. Returns whether it had to wait.
+    pub fn await_confirmed(&self, xid: Xid) -> bool {
+        let mut waited = false;
+        while xid != XID_NONE
+            && self.confirming_count.load(Ordering::Acquire) != 0
+            && self.confirming.lock().contains(&xid)
+        {
+            waited = true;
+            self.await_finished(xid, std::time::Duration::from_millis(20));
+        }
+        waited
     }
 
     /// Waits, at most `wait`, until `pending` is false. It can only change
@@ -1075,6 +1108,7 @@ impl SnapshotManager {
     /// reader's snapshot. An invisible active/newly committed writer still
     /// reserves its key; an aborted creator or completed replacement does not.
     pub fn row_reserves_unique_key(&self, xmin: Xid, xmax: Xid, own_xids: &HashSet<Xid>) -> bool {
+        self.await_confirmed(xmax);
         // Lock-free Dekker pair with `sync_fast_visibility_atomics` (`aborted_count`
         // stored `SeqCst` before `active_count` drops to `0`): if `active_count == 0`
         // and `aborted_count == 0`, every existing tuple is committed live iff
