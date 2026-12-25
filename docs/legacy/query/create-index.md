@@ -14,16 +14,20 @@ DROP INDEX [IF EXISTS] <name> ON <table>
 
 ### BTREE (Default)
 
-Balanced tree index. Best for range queries (`<`, `>`, `BETWEEN`).
+Balanced tree index. Best for range queries (`<`, `>`, `BETWEEN`) and for the first or last rows
+in an order.
 
 ```sql
 CREATE INDEX idx_created ON events (created_at)
 CREATE INDEX idx_price ON products (price) USING BTREE
 ```
 
-**Best for:** Conditions with a range that fits a small part of the rows.
-**Limit:** `ORDER BY` with `LIMIT` and no such condition reads the whole table, also with this
-index. [Add a lower limit](./make-queries-fast.md#the-newest-rows-of-a-table).
+**Best for:** Conditions with a range that fits a small part of the rows, `IS NULL`, and
+`ORDER BY` with `LIMIT`. Some statements of the last kind
+[still read the whole table](./make-queries-fast.md#the-newest-rows-of-a-table).
+**Rows without a value** are in the index too. If an index was created by an older version and
+the table has such rows, drop the index and create it again. Until then the answers are right,
+but some queries read the whole table.
 **Complexity:** O(log n) lookup, insert, delete.
 
 ### HASH
@@ -72,6 +76,8 @@ Indexes `GEOPOINT` columns and document fields holding a `{lat, lon}` object or 
 |:--------------|:-----------|
 | `WHERE id = 42` | none for a `PRIMARY KEY`, otherwise HASH |
 | `WHERE price > 100` | BTREE |
+| `WHERE paid_at IS NULL`, a small part of the rows | BTREE |
+| `ORDER BY created_at DESC LIMIT 10` | BTREE |
 | `WHERE status = 'refunded'`, a small part of the rows | HASH |
 | `SEARCH SPATIAL RADIUS 48.85 2.35 10.0 ...` | H3 |
 | `GROUP BY category` | none needed |
