@@ -1,134 +1,35 @@
 name: CI
 on:
   workflow_dispatch:
-    inputs:
-      commit:
-        description: The commit to check
-        required: true
-      built_in:
-        description: A run of this workflow that has built the same commit
-        default: ''
-      kills:
-        default: '100'
-      rows:
-        description: Rows of 1 KB in the large INSERT
-        default: ''
-      seed:
-        default: ''
-      cases:
-        default: '["plain","login","replica","power","control-async","control-no-fsync"]'
 permissions:
   contents: read
   actions: read
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
 jobs:
-  build:
-    name: Build ${{ inputs.commit }}
-    if: ${{ inputs.built_in == '' }}
+  kept:
+    name: Databases that did not start, with and without the repair
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.commit }}
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: cargo build --locked --release --bin red
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: red
-          path: target/release/red
-  check:
-    name: ${{ matrix.case }}
-    needs: build
-    if: ${{ !cancelled() && needs.build.result != 'failure' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        case: ${{ fromJSON(inputs.cases) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: red
-          path: bin
-          run-id: ${{ inputs.built_in || github.run_id }}
-          github-token: ${{ github.token }}
-      - name: Kill it
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CASE: ${{ matrix.case }}
-          KILLS: ${{ inputs.kills }}
-          SEED: ${{ inputs.seed }}
-          ROWS: ${{ inputs.rows }}
+      - name: Get the programs and the databases
+        shell: bash
         run: |
-          chmod +x bin/red && bin/red --version; nproc; free -g | head -2; df -h . | tail -1
-          options=(--binary bin/red --kills "$KILLS" --dir out)
-          [ -z "$SEED" ] || options+=(--seed "$SEED")
-          case "$CASE" in
-            *power*|*pages*|*no-fsync|flush-*) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
-          esac
-          case "$CASE" in
-            probe-kinds)
-              gh release download v1.62.26 -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-v1.62.26 && chmod +x bin/red-v1.62.26 && bin/red-v1.62.26 --version
-              for red in red-v1.62.26 red; do echo "######## $red"; python3 -u scripts/probe-edges.py --binary "bin/$red" --dir out; done
-              exit 0 ;;
-            only-*)     # only-sketch_node or only-sketch_node-old, for the published version
-              which="${CASE#only-}"
-              case "$CASE" in *-old) which="${which%-old}"; gh release download v1.62.26 -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
-              for kind in ${which//_/ }; do options+=(--only "$kind"); done
-              exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
-            probe-short) exec python3 -u scripts/probe-short-way.py --binary bin/red --dir out ;;
-            trees*)     # trees1, trees-tx1, trees-replica1
-              case "$CASE" in *tx*) options+=(--transaction) ;; *replica*) options+=(--replica) ;; esac
-              exec python3 -u scripts/check-tree-kills.py "${options[@]}" ;;
-            definitions*)     # definitions, definitions-v1.62.27 for a published version
-              case "$CASE" in *-v*) gh release download "${CASE#definitions-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
-              exec python3 -u scripts/check-definitions-after-kill.py --binary bin/red --kills "$KILLS" --dir out ;;
-            beside*)     # beside1: definitions beside repeated reads, without kills; beside-v1.62.23 for a published version
-              case "$CASE" in *-v*) gh release download "${CASE#beside-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
-              exec python3 -u scripts/check-definitions-beside-reads.py --binary bin/red --turns "$KILLS" --dir out ${SEED:+--seed "$SEED"} ;;
-            index-v*)     # index-v1.62.27: a folder goes back and forth. index-v1.52.0: only forward
-              gh release download "${CASE#index-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-old && chmod +x bin/red-old && bin/red-old --version
-              more=()
-              case "$CASE" in *v1.62.*) more+=(--way-back) ;; esac
-              exec python3 -u scripts/check-index-across-versions.py --old bin/red-old --binary bin/red --folders "$KILLS" --dir out "${more[@]}" ${SEED:+--seed "$SEED"} ;;
-            mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out ${SEED:+--seed "$SEED"} ;;
-            control-mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out --must-find ${SEED:+--seed "$SEED"} ;;
-            kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
-            control-kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" --must-find ;;
-            cuts*|control-cuts*)     # one recording, many power cuts
-              sudo modprobe dm-log-writes || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-log-writes; }
-              more=()
-              case "$CASE" in control-*) more+=(--must-find) ;; esac
-              case "$CASE" in *damage*) more+=(--damage) ;; *emptied*) more+=(--emptied) ;; *inside*) more+=(--inside) ;; esac
-              case "$CASE" in *strict*) more+=(--env REDDB_DURABILITY=strict) ;; *async*) more+=(--env REDDB_DURABILITY=async --no-floor) ;; esac
-              exec python3 -u scripts/check-power-cuts.py --binary bin/red --cuts "$KILLS" --dir out "${more[@]}" ${SEED:+--seed "$SEED"} ;;
-            flush-*)
-              gcc -shared -fPIC -O1 -Wall -o flush-kill.so scripts/flush-kill.c
-              exec python3 -u scripts/check-flush-at-start.py --binary bin/red --preload "$PWD/flush-kill.so" --case "${CASE#flush-}" --dir out ;;
-            load-*) options+=(--case "${CASE#load-}" --seconds 30) ;;
-            large*) options+=(--case "${CASE%[0-9]}" --rows "${ROWS:-270000}") ;;
-            control-async) options+=(--case plain --env REDDB_DURABILITY=async --must-find --enough 1) ;;
-            control-no-fsync)
-              printf '#include <unistd.h>\nint fsync(int f){return 0;}\nint fdatasync(int f){return 0;}\nint sync_file_range(int f,long a,long b,unsigned c){return 0;}\n' > no.c
-              gcc -shared -fPIC -o no-fsync.so no.c
-              options+=(--case power --preload no-fsync.so --must-find --enough 1) ;;
-            big*) options+=(--case "${CASE%[0-9]}" --rows "${ROWS:-200000}") ;;
-            *) options+=(--case "${CASE%[0-9]}") ;;
-          esac
-          python3 -u scripts/check-crash-safety.py "${options[@]}"
-      - name: Pack what a problem left
-        if: ${{ !cancelled() }}
-        run: tar -C out --exclude='*.img' --exclude=disk -czf out.tgz . && ls -l out.tgz
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: ${{ !cancelled() }}
+          get() { gh run download "$1" -R reddb-io/reddb -n "$2" -D "$3"; }
+          get 51779141821 red without-joined; get 51784397847 red with-joined
+          get 51784324928 red without-main; get 51784362260 red with-main
+          chmod +x with*/red; for b in with*/red; do echo "$b"; "$b" --version; sha256sum "$b"; done
+          for n in plain1 power1 login1 cuts1 cuts-inside1; do
+            get 51779141821 "result-$n" "got/$n"; mkdir -p "kept/$n"
+            sudo tar -xzf "got/$n/out.tgz" -C "kept/$n"; done
+          sudo chown -R "$USER" kept; sudo chmod -R u+rwX kept
+          find kept -name data.rdb | xargs ls -l
+      - name: Start them
+        shell: bash
+        run: python3 -u scripts/check-kept-folders.py --kept kept --dir out without-joined=without-joined/red with-joined=with-joined/red without-main=without-main/red with-main=with-main/red
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: result-${{ matrix.case }}
-          path: out.tgz
+          name: logs-kept
+          path: out
