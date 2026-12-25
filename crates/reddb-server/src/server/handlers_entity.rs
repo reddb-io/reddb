@@ -2353,4 +2353,23 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(server.handle_get_kv("keys", "a").status, 404, "it is over");
     }
+
+    /// `_ttl` sets a lifetime, unless the table has a column with this name.
+    #[test]
+    fn a_declared_column_can_have_the_name_of_a_lifetime() {
+        for (columns, is_column) in [("id INT", false), ("id INT, _ttl INT", true)] {
+            let create = format!("CREATE TABLE t ({columns})");
+            let insert = "INSERT INTO t (id, _ttl) VALUES (1, 1000)";
+            let (server, id) = server_with(&[&create, insert]);
+            assert_eq!(has_lifetime(&server, id), !is_column, "{columns}");
+            let update = "UPDATE t SET _ttl = 2000 WHERE id = 1";
+            server.runtime.execute_query(update).expect(update);
+            assert_eq!(has_lifetime(&server, id), !is_column, "{columns}");
+            let read = "SELECT id FROM t WHERE _ttl = 2000";
+            let read = server.runtime.execute_query(read).expect(read);
+            if is_column {
+                assert_eq!(read.result.records.len(), 1, "the value is stored");
+            }
+        }
+    }
 }

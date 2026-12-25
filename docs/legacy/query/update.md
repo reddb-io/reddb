@@ -271,7 +271,7 @@ UPDATE users SET name = $1 WHERE id = $2 WITH METADATA (role = 'admin')
 ```
 
 > [!TIP]
-> Prefer `WITH TTL` and `WITH EXPIRES AT` over setting `_ttl` or `_ttl_ms` as column values. The `WITH` syntax is clearer, validated at parse time, and keeps expiration concerns separate from your data fields.
+> Prefer `WITH TTL` and `WITH EXPIRES AT` over setting `_ttl` or `_ttl_ms` as column values. The `WITH` syntax is clearer, validated at parse time, and keeps expiration concerns separate from your data fields. If the table declares a column with one of these names, the value is stored in that column and sets no lifetime.
 
 ## Response
 
