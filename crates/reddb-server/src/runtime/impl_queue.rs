@@ -1683,6 +1683,12 @@ impl RedDBRuntime {
         added: usize,
     ) -> RedDBResult<()> {
         let threshold = max_size.saturating_sub(added).saturating_add(1);
+        // Counting the messages takes longer with every waiting one. It isn't
+        // needed while the queue has fewer rows than that, visible or not.
+        let rows = store.get_collection(queue).map(|rows| rows.count());
+        if added <= max_size && rows.is_some_and(|rows| rows < threshold) {
+            return Ok(());
+        }
         let full = added > max_size
             || match super::queue_storage_index::capacity_reached(self, queue, threshold)? {
                 Some(full) => full,

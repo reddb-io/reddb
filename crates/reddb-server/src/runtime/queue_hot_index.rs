@@ -18,6 +18,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
@@ -241,12 +243,12 @@ impl PendingMetaCache {
     }
 
     fn collect_work_ack_meta_deletes(&self, message_id: MessageId) -> Vec<EntityId> {
-        let mut out = Vec::new();
-        for entry in self.by_delivery.values() {
-            if entry.message_id == message_id {
-                out.push(entry.entity_id);
-            }
-        }
+        let mut out: Vec<EntityId> = self
+            .deliveries_of(message_id)
+            .iter()
+            .filter_map(|delivery| self.by_delivery.get(delivery))
+            .map(|entry| entry.entity_id)
+            .collect();
         for ((_, mid), (_, ids)) in &self.attempts_by_key {
             if *mid == message_id {
                 out.extend_from_slice(ids);
@@ -260,14 +262,20 @@ impl PendingMetaCache {
         out
     }
 
+    fn deliveries_of(&self, message_id: MessageId) -> Vec<DeliveryId> {
+        if !self.pending_msg_ids.contains(&message_id) {
+            return Vec::new();
+        }
+        self.pending_by_group
+            .iter()
+            .filter(|(_, messages)| messages.contains(&message_id))
+            .filter_map(|(group, _)| self.by_key.get(&(group.clone(), message_id)))
+            .cloned()
+            .collect()
+    }
+
     fn remove_all_for_message(&mut self, message_id: MessageId) {
-        let deliveries: Vec<DeliveryId> = self
-            .by_delivery
-            .values()
-            .filter(|entry| entry.message_id == message_id)
-            .map(|entry| entry.delivery_id.clone())
-            .collect();
-        for delivery in deliveries {
+        for delivery in self.deliveries_of(message_id) {
             let _ = self.remove_by_delivery(&delivery);
         }
         self.attempts_by_key
@@ -302,6 +310,8 @@ pub(crate) struct ReadySelection {
     /// True when the ready cache had fewer eligible items than requested AND
     /// was truncated (`!complete`), signaling the caller to re-seed from store.
     pub needs_refill: bool,
+    /// Whether the list in memory has every message of the queue.
+    pub complete: bool,
 }
 
 /// Resolved ACK entry for a single message from the hot pending index.
@@ -388,6 +398,8 @@ pub(crate) struct QueueHotIndex {
     txn_dirty_queues: RwLock<HashMap<u64, HashSet<String>>>,
     max_ready_entries_per_queue: usize,
     volatile: super::queue_striped_volatile::QueueVolatileRegistry,
+    #[cfg(test)]
+    pub(super) test_ready_entries_max: AtomicUsize,
 }
 
 impl QueueHotIndex {
@@ -412,6 +424,8 @@ impl QueueHotIndex {
                 effective_vcpus,
                 profile,
             ),
+            #[cfg(test)]
+            test_ready_entries_max: AtomicUsize::new(0),
         }
     }
 
@@ -420,6 +434,15 @@ impl QueueHotIndex {
     }
 
     pub(crate) fn max_ready_entries_per_queue(&self) -> usize {
+        self.max_ready_entries_per_queue
+    }
+
+    /// Longest ready list of one queue. Tests can make it shorter.
+    fn ready_entries_max(&self) -> usize {
+        #[cfg(test)]
+        if let max @ 1.. = self.test_ready_entries_max.load(Ordering::Relaxed) {
+            return max;
+        }
         self.max_ready_entries_per_queue
     }
 
@@ -702,22 +725,24 @@ impl QueueHotIndex {
                 ready.has_ordering_keys = true;
             }
             for &(pos, id) in items {
-                if ready.entries.len() < self.max_ready_entries_per_queue {
-                    if let Some(old_pos) = ready.id_to_pos.insert(id, pos) {
-                        ready.entries.remove(&(old_pos, id));
-                    }
-                    ready.entries.insert((pos, id), ());
-                } else if let Some((&(last_pos, last_id), _)) = ready.entries.last_key_value() {
-                    // Only insert if strictly earlier than the tail of our
-                    // bounded window (e.g. LPUSH); otherwise mark truncated.
-                    if (pos, id) < (last_pos, last_id) {
-                        ready.entries.remove(&(last_pos, last_id));
-                        ready.id_to_pos.remove(&last_id);
-                        ready.entries.insert((pos, id), ());
-                        ready.id_to_pos.insert(id, pos);
-                    }
+                let last = ready.entries.last_key_value().map(|(&last, _)| last);
+                let at_the_end = last.is_none_or(|last| last < (pos, id));
+                let full = ready.entries.len() >= self.ready_entries_max();
+                if at_the_end && (full || !ready.complete) {
+                    // Messages that are not in the list come before this one, or
+                    // will: with it, they would be passed over.
+                    ready.complete = false;
+                    continue;
+                }
+                if let Some(last) = last.filter(|_| full) {
+                    ready.entries.remove(&last);
+                    ready.id_to_pos.remove(&last.1);
                     ready.complete = false;
                 }
+                if let Some(old_pos) = ready.id_to_pos.insert(id, pos) {
+                    ready.entries.remove(&(old_pos, id));
+                }
+                ready.entries.insert((pos, id), ());
             }
         }
     }
@@ -752,11 +777,10 @@ impl QueueHotIndex {
     ) {
         let slot = self.slot(queue);
         let mut entries = BTreeMap::new();
-        let mut id_to_pos =
-            HashMap::with_capacity(ordered.len().min(self.max_ready_entries_per_queue));
+        let mut id_to_pos = HashMap::with_capacity(ordered.len().min(self.ready_entries_max()));
         let mut is_complete = complete;
         for (id, pos) in ordered {
-            if entries.len() >= self.max_ready_entries_per_queue {
+            if entries.len() >= self.ready_entries_max() {
                 is_complete = false;
                 break;
             }
@@ -950,7 +974,42 @@ impl QueueHotIndex {
             has_delayed: ready.has_delayed,
             has_ordering_keys: ready.has_ordering_keys,
             needs_refill,
+            complete: ready.complete,
         })
+    }
+
+    /// The stored rows about a message that no consumer has, to delete together
+    /// with it. `None` if one has it, or if the deliveries are not in memory.
+    pub(crate) fn rows_of_free_message(
+        &self,
+        queue: &str,
+        message_id: MessageId,
+    ) -> Option<Vec<EntityId>> {
+        let slot = self.queues.read().get(queue).cloned()?;
+        let state = slot.lock();
+        let pending = state.pending.as_ref()?;
+        (!pending.pending_msg_ids.contains(&message_id))
+            .then(|| pending.collect_work_ack_meta_deletes(message_id))
+    }
+
+    /// POP has taken these messages. Everything else in memory stays valid.
+    /// Called under `vault_publication_lock`, as for deliveries.
+    pub(crate) fn record_popped(&self, queue: &str, message_ids: &[MessageId]) {
+        let Some(slot) = self.queues.read().get(queue).cloned() else {
+            return;
+        };
+        let mut state = slot.lock();
+        let state = &mut *state;
+        for &message_id in message_ids {
+            if let Some(pending) = state.pending.as_mut() {
+                pending.remove_all_for_message(message_id);
+            }
+            if let Some(ready) = state.ready.as_mut() {
+                if let Some(pos) = ready.id_to_pos.remove(&message_id) {
+                    ready.entries.remove(&(pos, message_id));
+                }
+            }
+        }
     }
 
     /// O(1) lookup of prior attempts + any existing `queue_attempts_lc` row IDs
@@ -1473,6 +1532,44 @@ mod tests {
             .expect("seeded");
         assert!(sel.entries.is_empty());
         assert!(sel.needs_refill);
+    }
+
+    /// Too many messages wait for the list in memory. When a consumer makes room
+    /// in it, a new message must not come before the ones that were left out.
+    #[test]
+    fn a_new_message_never_passes_the_ones_outside_the_list() {
+        let hot = QueueHotIndex::new(256 << 20, 2.0, DeployProfile::Serverless);
+        let entries = || {
+            let none = HashSet::new();
+            let selection = hot
+                .select_available_candidates("q", QueueSide::Left, None, &none, None, 100)
+                .expect("seeded");
+            let ids: Vec<u64> = selection.entries.iter().map(|&(_, id)| id).collect();
+            (ids, selection.complete)
+        };
+        hot.test_ready_entries_max.store(3, Ordering::Relaxed);
+        hot.seed_pending("q", PendingSeed::default());
+        let stored = (1..=5).map(|id| (id, 10 + id)).collect();
+        hot.seed_ready("q", stored, true, false, false, None);
+        assert_eq!(entries(), (vec![1, 2, 3], false));
+
+        hot.record_popped("q", &[1]);
+        hot.record_pushed("q", &[(16, 6)], false, false);
+        assert_eq!(entries(), (vec![2, 3], false));
+        hot.record_pushed("q", &[(9, 7)], false, false);
+        assert_eq!(entries(), (vec![7, 2, 3], false));
+        hot.record_popped("q", &[7, 2, 3]);
+        hot.record_pushed("q", &[(17, 8)], false, false);
+        assert_eq!(entries(), (vec![], false));
+
+        // The same when the list becomes too short later.
+        hot.seed_ready("q", vec![(1, 11), (2, 12)], true, false, false, None);
+        hot.record_pushed("q", &[(13, 3)], false, false);
+        assert_eq!(entries(), (vec![1, 2, 3], true));
+        hot.record_pushed("q", &[(14, 4)], false, false);
+        hot.record_popped("q", &[1]);
+        hot.record_pushed("q", &[(15, 5)], false, false);
+        assert_eq!(entries(), (vec![2, 3], false));
     }
 
     #[test]

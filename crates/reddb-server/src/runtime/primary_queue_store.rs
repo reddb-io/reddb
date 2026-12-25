@@ -102,6 +102,69 @@ fn recorded<T>(result: crate::api::RedDBResult<T>) -> Result<()> {
     }
 }
 
+/// An error after some messages were taken: the caller must still get them.
+fn popped_before(
+    popped: Vec<(MessageId, Value)>,
+    error: QueueStoreError,
+) -> Result<(Vec<(MessageId, Value)>, bool)> {
+    if popped.is_empty() {
+        return Err(error);
+    }
+    tracing::warn!(error = %error, "a queue pop returns only a part of the messages");
+    Ok((popped, true))
+}
+
+/// The messages that earlier commands of the same write remove or deliver, for
+/// the group of a FANOUT queue only the deliveries to that group.
+fn taken_in_this_write(
+    previous: &[crate::storage::unified::store::RowPublication],
+    queue: &str,
+    fanout_group: Option<&str>,
+) -> std::collections::HashSet<MessageId> {
+    let mut taken = std::collections::HashSet::new();
+    for plan in previous {
+        for (collection, id) in &plan.deletes {
+            if collection == queue {
+                taken.insert(id.raw());
+            }
+        }
+        for (collection, entity, _) in &plan.inserts {
+            if collection != QUEUE_META_COLLECTION {
+                continue;
+            }
+            let Some(row) = entity.data.as_row() else {
+                continue;
+            };
+            if row_text(row, "kind").as_deref() == Some(KIND_PENDING_LC)
+                && row_text(row, "queue").as_deref() == Some(queue)
+                && fanout_group.is_none_or(|group| row_text(row, "group").as_deref() == Some(group))
+            {
+                if let Some(id) = row_u64(row, "message_id") {
+                    taken.insert(id);
+                }
+            }
+        }
+    }
+    taken
+}
+
+#[cfg(test)]
+thread_local! {
+    /// POP reads the whole queue, as it does inside a transaction.
+    pub(super) static POP_READS_THE_QUEUE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Runs once when a POP has chosen its messages and has not taken them yet.
+    pub(super) static BEFORE_TAKE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_take() {
+    if let Some(action) = BEFORE_TAKE.with(|action| action.borrow_mut().take()) {
+        action();
+    }
+}
+
 impl PrimaryQueueStore {
     pub(crate) fn new(runtime: RedDBRuntime) -> Self {
         Self { runtime }
@@ -2324,32 +2387,7 @@ impl PrimaryQueueStore {
         let config = self.lifecycle_config(queue);
         let fanout_group = matches!(config.mode, QueueMode::Fanout).then_some(group);
 
-        let mut reserved = std::collections::HashSet::new();
-        for plan in previous {
-            for (collection, id) in &plan.deletes {
-                if collection == queue {
-                    reserved.insert(id.raw());
-                }
-            }
-            for (collection, entity, _) in &plan.inserts {
-                if collection != QUEUE_META_COLLECTION {
-                    continue;
-                }
-                let Some(row) = entity.data.as_row() else {
-                    continue;
-                };
-                if row_text(row, "kind").as_deref() == Some(KIND_PENDING_LC)
-                    && row_text(row, "queue").as_deref() == Some(queue)
-                    && (config.mode == QueueMode::Work
-                        || row_text(row, "group").as_deref() == Some(group))
-                {
-                    if let Some(id) = row_u64(row, "message_id") {
-                        reserved.insert(id);
-                    }
-                }
-            }
-        }
-
+        let reserved = taken_in_this_write(previous, queue, fanout_group);
         let snap = super::execution_context::capture_current_snapshot();
         let wall_now_ns = now_unix_ns();
         let mut selected: Vec<(MessageId, Value, u32, Vec<EntityId>)> = Vec::with_capacity(count);
@@ -2446,12 +2484,10 @@ impl PrimaryQueueStore {
             if !selection.needs_refill {
                 break;
             }
-            // The list in memory has only the first messages of the queue.
+            // The list in memory has only the first messages of the queue, and
+            // too few of them can be delivered: read the whole queue.
             if refilled {
-                if selected.is_empty() {
-                    return Ok((RowPublication::default(), None));
-                }
-                break;
+                return Ok((RowPublication::default(), None));
             }
             hot.reload_ready(queue);
             self.ensure_ready_seeded(queue);
@@ -2538,6 +2574,229 @@ impl PrimaryQueueStore {
 
         hot.record_pending_deliveries(queue, &hot_entries, &updated_attempts);
         Ok((rows, Some((config.mode, messages))))
+    }
+
+    /// POP from the list in memory that READ uses, so its cost doesn't depend on
+    /// how many messages wait. The second value is false if the list couldn't
+    /// give everything: the caller then looks for the rest in the whole queue.
+    fn pop_listed(
+        &self,
+        queue: &str,
+        side: QueueSide,
+        count: usize,
+    ) -> Result<(Vec<(MessageId, Value)>, bool)> {
+        // Also false with row policies, so nothing has to be checked for them.
+        if !self.hot_index_eligible(queue) {
+            return Ok((Vec::new(), false));
+        }
+        #[cfg(test)]
+        if POP_READS_THE_QUEUE.get() {
+            return Ok((Vec::new(), false));
+        }
+        let store = self.store();
+        let hot = self.runtime.queue_hot_index();
+        let config = hot.get_or_load_config(queue, || {
+            super::impl_queue::load_queue_config(store.as_ref(), queue)
+        });
+        if config.mode == crate::storage::queue::QueueMode::Fanout
+            || config.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
+        {
+            return Ok((Vec::new(), false));
+        }
+        self.ensure_pending_seeded(queue);
+        self.ensure_ready_seeded(queue);
+        if hot.has_legacy_pending(queue) {
+            return Ok((Vec::new(), false));
+        }
+
+        let snapshot = super::execution_context::capture_current_snapshot();
+        let now_ns = now_unix_ns();
+        let nothing_reserved = std::collections::HashSet::new();
+        let mut popped: Vec<(MessageId, Value)> = Vec::new();
+        let mut page = count.min(READ_PAGE_MAX);
+        let mut after = None;
+        let mut refilled = false;
+        while popped.len() < count {
+            let selection = hot
+                .select_available_candidates(queue, side, None, &nothing_reserved, after, page)
+                // A long list has only the first messages of the queue.
+                .filter(|selection| selection.complete || side == QueueSide::Left);
+            let Some(selection) = selection else {
+                break;
+            };
+            let mut found = Vec::new();
+            let mut looked_at = 0;
+            for &(position, message_id) in &selection.entries {
+                if popped.len() + found.len() >= count {
+                    break;
+                }
+                looked_at += 1;
+                after = Some((position, message_id));
+                let id = EntityId::new(message_id);
+                let message = match store.try_get(queue, id, usize::MAX) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => {
+                        hot.remove_ready_id(queue, message_id);
+                        continue;
+                    }
+                    Err(error) => return popped_before(popped, queue_error(error)),
+                };
+                if !super::execution_context::entity_visible_with_context(
+                    snapshot.as_ref(),
+                    &message,
+                ) || self.runtime.queue_message_is_leaving(message.xmax)
+                    || (selection.has_delayed
+                        && super::impl_queue::read_message_available_at_ns(&store, queue, id)
+                            .is_some_and(|at| at > now_ns))
+                {
+                    continue;
+                }
+                match message.data {
+                    EntityData::QueueMessage(data) if !data.acked => {
+                        found.push((message_id, data.payload));
+                    }
+                    _ => {}
+                }
+            }
+            // QUEUE MOVE keeps these locks until its messages are stored.
+            let locks: Vec<_> = found
+                .iter()
+                .map(|&(id, _)| {
+                    super::impl_queue::queue_message_lock_handle(
+                        &self.runtime,
+                        queue,
+                        EntityId::new(id),
+                    )
+                })
+                .collect();
+            let (ids, guards): (Vec<_>, Vec<_>) = found
+                .iter()
+                .zip(&locks)
+                .filter_map(|(&(id, _), lock)| Some((id, lock.try_lock()?)))
+                .unzip();
+            if !ids.is_empty() {
+                match self.take_messages(queue, ids) {
+                    Ok(taken) => {
+                        popped.extend(found.into_iter().filter(|(id, _)| taken.contains(id)));
+                    }
+                    Err(error) => return popped_before(popped, error),
+                }
+            }
+            drop(guards);
+            if looked_at < selection.entries.len() {
+                continue;
+            }
+            if selection.entries.len() == page {
+                page = page.saturating_mul(2).min(READ_PAGE_MAX);
+                continue;
+            }
+            if selection.complete {
+                return Ok((popped, true));
+            }
+            if refilled {
+                break;
+            }
+            hot.reload_ready(queue);
+            self.ensure_ready_seeded(queue);
+            refilled = true;
+        }
+        let enough = popped.len() >= count;
+        Ok((popped, enough))
+    }
+
+    /// Deletes those of `ids` that nobody else has taken, in one write, and
+    /// returns them.
+    fn take_messages(
+        &self,
+        queue: &str,
+        ids: Vec<MessageId>,
+    ) -> Result<std::collections::HashSet<MessageId>> {
+        #[cfg(test)]
+        before_take();
+        let adapter = Self::new(self.runtime.clone());
+        let queue_owned = queue.to_string();
+        let records = self.runtime.queue_records(false);
+        let log_with_rows = QueueRecords::log_with_rows(&records);
+        let published = self
+            .store()
+            .prepare_and_publish_rows(move |store, previous| {
+                let (mut rows, taken) = adapter.prepare_take(store, &queue_owned, ids, previous)?;
+                rows.records = log_with_rows;
+                let meta_cdc = adapter.capture_meta_cdc(&rows);
+                Ok((rows, (taken, meta_cdc)))
+            });
+        let (taken, meta_cdc) = match published {
+            Ok(result) => result,
+            Err(error) => {
+                self.runtime.queue_hot_index().invalidate_queue(queue);
+                return Err(queue_error(error));
+            }
+        };
+        // The messages are taken, so their consumer gets them in any case.
+        let _ = self.send_rows(&records, &meta_cdc);
+        for &id in &taken {
+            if records.is_none() {
+                let _ = recorded(self.runtime.cdc_emit(
+                    crate::replication::cdc::ChangeOperation::Delete,
+                    queue,
+                    id,
+                    "queue_message",
+                ));
+            }
+            super::impl_queue::forget_queue_message_lock(&self.runtime, queue, EntityId::new(id));
+        }
+        Ok(taken.into_iter().collect())
+    }
+
+    /// Runs while nobody else can store anything, possibly on the thread of
+    /// another command: a READ can have delivered a message since it was listed.
+    fn prepare_take(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        ids: Vec<MessageId>,
+        previous: &[crate::storage::unified::store::RowPublication],
+    ) -> std::result::Result<
+        (
+            crate::storage::unified::store::RowPublication,
+            Vec<MessageId>,
+        ),
+        crate::storage::StoreError,
+    > {
+        self.ensure_pending_seeded(queue);
+        let hot = self.runtime.queue_hot_index();
+        let reserved = taken_in_this_write(previous, queue, None);
+        let now_ns = now_unix_ns();
+        let mut rows = crate::storage::unified::store::RowPublication::default();
+        let mut taken = Vec::with_capacity(ids.len());
+        for id in ids {
+            let is_free = !reserved.contains(&id)
+                && !hot.volatile().is_leased(queue, id, now_ns)
+                && store
+                    .try_get(queue, EntityId::new(id), usize::MAX)?
+                    .is_some_and(|message| !self.runtime.queue_message_is_leaving(message.xmax));
+            let Some(meta) = is_free
+                .then(|| hot.rows_of_free_message(queue, id))
+                .flatten()
+            else {
+                continue;
+            };
+            // The message first: a replica that takes over in between must not
+            // deliver it again.
+            rows.deletes.push((queue.to_string(), EntityId::new(id)));
+            for row in meta {
+                if !super::queue_records::taken_before(previous, QUEUE_META_COLLECTION, row)
+                    && store
+                        .try_get(QUEUE_META_COLLECTION, row, usize::MAX)?
+                        .is_some()
+                {
+                    rows.deletes.push((QUEUE_META_COLLECTION.to_string(), row));
+                }
+            }
+            taken.push(id);
+        }
+        hot.record_popped(queue, &taken);
+        Ok((rows, taken))
     }
 
     /// Read only this queue's indexed configuration, including its cold base.
@@ -4124,7 +4383,12 @@ impl QueueStore for PrimaryQueueStore {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let mut popped = Vec::new();
+        let (mut popped, done) = self.pop_listed(queue, side, count)?;
+        if done {
+            return Ok(popped);
+        }
+        let on_a_branch = super::impl_core::capture_current_snapshot()
+            .is_some_and(|snapshot| snapshot.branch.is_some());
         for message_id in self.available_messages(queue, side) {
             if popped.len() >= count {
                 break;
@@ -4175,6 +4439,16 @@ impl QueueStore for PrimaryQueueStore {
                 continue;
             };
 
+            if self.runtime.queue_autocommit(&store) && !on_a_branch {
+                match self.take_messages(queue, vec![message_id]) {
+                    Ok(taken) if taken.contains(&message_id) => {
+                        popped.push((message_id, payload));
+                    }
+                    Ok(_) => {}
+                    Err(error) => return popped_before(popped, error).map(|(popped, _)| popped),
+                }
+                continue;
+            }
             popped.push((message_id, payload));
             self.retire_message_mvcc(txn, queue, message_id)?;
         }
