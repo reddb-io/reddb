@@ -294,6 +294,10 @@ fn a_replica_gets_every_confirmed_row_after_a_kill_during_the_cleanup() {
             .env(ADDRESS_ENV, &address)
             .spawn()
             .expect("start the child");
+        // A replica does not start without its primary.
+        wait_for("the child listens", || {
+            std::net::TcpStream::connect(&address).is_ok()
+        });
         let replica = open_replica(folder, &address);
         wait_for("the replica follows", || folder.join("followed").exists());
         wait_for("the replica has the first rows", || {
