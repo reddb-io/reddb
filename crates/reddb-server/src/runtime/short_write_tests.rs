@@ -504,9 +504,9 @@ fn a_locked_row_makes_the_short_way_wait() {
     let runtime = Pair::in_memory().0[0].clone();
     as_connection(2, || {
         runtime.execute_query("BEGIN").expect("begin");
-        runtime
-            .execute_query("SELECT * FROM t WHERE id = 1 FOR UPDATE")
-            .expect("lock");
+        // `SELECT … FOR UPDATE` comes over the PostgreSQL protocol only.
+        let row = reddb_rql::modes::parse_multi("SELECT * FROM t WHERE id = 1").expect("query");
+        runtime.select_for_update(&row, None, false).expect("lock");
     });
     let (done, is_done) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
