@@ -540,3 +540,64 @@ fn views_defined_twice_at_once() {
         assert!(done > 0, "client {client}");
     }
 }
+
+/// A long `SELECT` on one table and definitions of others.
+#[test]
+fn a_long_read_does_not_stop_definitions_of_other_tables() {
+    let runtime = RedDBRuntime::in_memory().expect("open");
+    for statement in [
+        "CREATE TABLE long (id INT, note TEXT)",
+        "CREATE TABLE other (id INT)",
+        "CREATE MATERIALIZED VIEW kept AS SELECT id FROM other",
+    ] {
+        runtime.execute_query(statement).expect(statement);
+    }
+    let read = |tag: usize| {
+        let pattern = "%a".repeat(12);
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM long WHERE note LIKE '{pattern}%b' AND id <> -{tag}"
+        );
+        let began = std::time::Instant::now();
+        runtime.execute_query(&sql).expect("read");
+        began.elapsed()
+    };
+    // Definitions give up after 5 s, so the read has to be longer, on any machine.
+    let (mut rows, mut took) = (0, Duration::ZERO);
+    while took < Duration::from_secs(9) {
+        let grow = if rows == 0 { 2_000 } else { rows };
+        for first in (0..grow).step_by(500) {
+            let values: Vec<String> = (first..first + 500)
+                .map(|id| format!("({}, '{}')", rows + id, "a".repeat(400)))
+                .collect();
+            let insert = format!("INSERT INTO long (id, note) VALUES {}", values.join(", "));
+            runtime.execute_query(&insert).expect("rows");
+        }
+        rows += grow;
+        assert!(rows < 2_000_000, "no read is long enough, {took:?}");
+        took = read(rows);
+    }
+    println!("{rows} rows, a read of {took:?}");
+    std::thread::scope(|scope| {
+        let long = scope.spawn(|| read(1));
+        std::thread::sleep(Duration::from_millis(500));
+        let mut refused = Vec::new();
+        for statement in [
+            "CREATE TABLE new (id INT)",
+            "ALTER TABLE other ADD COLUMN v INT",
+            "REFRESH MATERIALIZED VIEW kept",
+            "DROP TABLE new",
+        ] {
+            let (began, beside) = (std::time::Instant::now(), !long.is_finished());
+            let result = runtime.execute_query(statement).map(|_| ());
+            println!(
+                "{statement}: {:?}, beside the read: {beside}, {result:?}",
+                began.elapsed()
+            );
+            if let Err(error) = result {
+                refused.push(format!("{statement}: {error}"));
+            }
+        }
+        println!("the read took {:?}", long.join().expect("long read"));
+        assert!(refused.is_empty(), "{refused:#?}");
+    });
+}
