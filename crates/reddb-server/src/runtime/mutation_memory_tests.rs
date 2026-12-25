@@ -708,7 +708,7 @@ fn mutation_memory_wal_recovery_preserves_success_and_excludes_denied_update() {
 }
 
 #[test]
-fn mutation_memory_late_constraint_error_finishes_published_indexes() {
+fn mutation_memory_late_constraint_error_undoes_the_earlier_rows() {
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024))
             .expect("runtime");
@@ -728,7 +728,7 @@ fn mutation_memory_late_constraint_error_finishes_published_indexes() {
             .expect("seed");
     }
     // The first chunk has distinct new keys; the last target collides with
-    // its first published key. Preparing everything must preserve this check.
+    // its first key. That refuses the statement, so no row may keep a change.
     let error = runtime
         .execute_query(
             "UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END",
@@ -738,19 +738,20 @@ fn mutation_memory_late_constraint_error_finishes_published_indexes() {
         error.to_string().to_lowercase().contains("unique"),
         "{error}"
     );
-    let rows = runtime
-        .execute_query("SELECT id FROM growth WHERE record_key = 10000")
-        .expect("published index remains readable")
-        .result
-        .records;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(0)));
-    assert!(runtime
-        .execute_query("SELECT id FROM growth WHERE record_key = 0")
-        .expect("old version hidden")
-        .result
-        .records
-        .is_empty());
+    for (key, ids) in [
+        (10_000, vec![]),
+        (12_047, vec![]),
+        (0, vec![0]),
+        (2_999, vec![2_999]),
+    ] {
+        let sql = format!("SELECT id FROM growth WHERE record_key = {key}");
+        let rows = runtime.execute_query(&sql).expect(&sql).result.records;
+        let found: Vec<_> = rows.iter().map(|row| row.get("id").cloned()).collect();
+        let expected = ids
+            .into_iter()
+            .map(|id| Some(reddb_types::Value::Integer(id)));
+        assert_eq!(found, expected.collect::<Vec<_>>(), "{sql}");
+    }
 }
 
 #[test]

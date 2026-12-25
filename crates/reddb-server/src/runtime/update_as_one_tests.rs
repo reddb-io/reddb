@@ -1,15 +1,13 @@
 //! An `UPDATE` of many rows is one change (B-1102): others see all of it or
 //! nothing, and an `UPDATE` that is refused leaves nothing.
-use super::index_store::MutationTestPhase;
 use super::mvcc::set_current_connection_id;
 use super::RedDBRuntime;
 use crate::replication::ReplicationConfig;
 use crate::RedDBOptions;
 use reddb_types::Value;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Barrier, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 
 const BLOCK: i64 = super::impl_dml::UPDATE_APPLY_CHUNK_SIZE as i64;
 /// More rows than three of the blocks in which they are stored.
@@ -99,7 +97,7 @@ fn all_documents_of_an_update_carry_one_number() {
         let sql = format!("INSERT INTO d DOCUMENT VALUES {}", values.join(", "));
         on(&runtime, 1, &sql).expect("documents");
     }
-    let changed = on(&runtime, 1, "UPDATE d DOCUMENTS SET v = 1");
+    let changed = on(&runtime, 1, "UPDATE d SET v = 1");
     assert_eq!(changed, Ok(MANY as u64));
     assert_eq!(writers(&runtime, "d").len(), 1);
 }
@@ -147,7 +145,7 @@ fn a_reader_finds_an_update_whole_or_not_at_all() {
     }
 }
 
-/// Another client changes the last row when the `UPDATE` has prepared it.
+/// The last row takes the key of the first one, which another block holds.
 fn refused_in_its_last_block(is_primary: bool, events: bool) {
     let case = format!("primary: {is_primary}, events: {events}");
     let directory = tempfile::tempdir().expect("directory");
@@ -163,41 +161,10 @@ fn refused_in_its_last_block(is_primary: bool, events: bool) {
     let mut more = vec![INDEX];
     more.extend(events.then_some("ALTER TABLE t ENABLE EVENTS (UPDATE) TO changes"));
     let runtime = table(options(), MANY, &more);
-    on(&runtime, 3, "BEGIN").expect("begin");
-    let (ask, asked) = mpsc::channel();
-    let (answer, answered) = mpsc::channel::<()>();
-    let other = {
-        let runtime = Arc::clone(&runtime);
-        std::thread::spawn(move || {
-            asked.recv_timeout(Duration::from_secs(60)).expect("asked");
-            let last = *numbers(&runtime, 3, "SELECT rid FROM t", "rid")
-                .last()
-                .expect("rows");
-            let sql = format!("UPDATE t SET v = 7 WHERE rid = {last}");
-            assert_eq!(on(&runtime, 3, &sql), Ok(1));
-            answer.send(()).expect("the test waits");
-        })
-    };
-    let prepared = AtomicUsize::new(0);
-    let answered = Mutex::new(answered);
-    let hook = move |name: &str, phase| {
-        if name == "t"
-            && phase == MutationTestPhase::DmlPostImageCandidate
-            && prepared.fetch_add(1, Ordering::Relaxed) + 1 == MANY as usize
-        {
-            ask.send(()).expect("the other client waits");
-            let answered = answered.lock().expect("one user");
-            let limit = Duration::from_secs(60);
-            answered.recv_timeout(limit).expect("changed");
-        }
-    };
-    let indexes = runtime.index_store_ref();
-    indexes.set_mutation_test_hook(Some(Arc::new(hook)));
-    let refused = on(&runtime, 1, ADD_ONE).expect_err("a conflict");
-    assert!(refused.contains("conflict"), "{case}: {refused}");
-    other.join().expect("other client");
-    indexes.set_mutation_test_hook(None);
-    on(&runtime, 3, "ROLLBACK").expect("rollback");
+    let last = MANY - 1;
+    let sql = format!("UPDATE t SET v = v + 1, id = CASE WHEN id = {last} THEN 0 ELSE id END");
+    let refused = on(&runtime, 1, &sql).expect_err("two rows with one key");
+    assert!(refused.contains("primary key"), "{case}: {refused}");
     let check = |runtime: &RedDBRuntime, value: i64, step: &str| {
         for condition in [format!("v = {value}"), format!("v + 0 = {value}")] {
             let sql = format!("SELECT id FROM t WHERE {condition}");
