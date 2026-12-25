@@ -1555,6 +1555,16 @@ impl RedDBRuntime {
         failure.map_or(Ok(()), Err)
     }
 
+    /// The mark that the undo of a later writer puts back on a row: the one it
+    /// found there, unless the writer of that one is undone as well.
+    pub(crate) fn mark_before(&self, previous_xmax: u64) -> u64 {
+        if previous_xmax != 0 && self.snapshot_manager().is_undone(previous_xmax) {
+            0
+        } else {
+            previous_xmax
+        }
+    }
+
     /// Undoes one versioned UPDATE. The old version and its index entries are
     /// back before the new version and its entries go: at no moment does an
     /// INSERT that checks a unique key find the key without a version.
@@ -1570,6 +1580,7 @@ impl RedDBRuntime {
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
+        self.snapshot_manager().note_undoing(xid);
         let new = store.get(collection, new_id);
         let epoch = new
             .as_ref()
@@ -1579,11 +1590,11 @@ impl RedDBRuntime {
             if let Some(mut old) = manager.get(old_id) {
                 let mut closed_by = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
                 if closed_by == xid {
-                    closed_by = previous_xmax;
+                    closed_by = self.mark_before(previous_xmax);
                     if let Some(epoch) = epoch {
-                        old.set_branch_xmax(epoch, previous_xmax);
+                        old.set_branch_xmax(epoch, closed_by);
                     } else {
-                        old.set_xmax(previous_xmax);
+                        old.set_xmax(closed_by);
                     }
                     manager
                         .update(old.clone())
@@ -1676,11 +1687,13 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         for (collection, id, xid, previous_xmax, epoch) in pending {
+            self.snapshot_manager().note_undoing(xid);
             let Some(manager) = store.get_collection(&collection) else {
                 continue;
             };
             if let Some(mut entity) = manager.get(id) {
                 if epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch)) == xid {
+                    let previous_xmax = self.mark_before(previous_xmax);
                     if let Some(epoch) = epoch {
                         entity.set_branch_xmax(epoch, previous_xmax);
                     } else {
@@ -1824,13 +1837,15 @@ impl RedDBRuntime {
                 // Stamped before the savepoint — keep in queue.
                 return true;
             }
+            self.snapshot_manager().note_undoing(*xid);
             if let Some(manager) = store.get_collection(collection) {
                 if let Some(mut entity) = manager.get(*id) {
                     if epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch)) == *xid {
+                        let previous_xmax = self.mark_before(*previous_xmax);
                         if let Some(epoch) = epoch {
-                            entity.set_branch_xmax(*epoch, *previous_xmax);
+                            entity.set_branch_xmax(*epoch, previous_xmax);
                         } else {
-                            entity.set_xmax(*previous_xmax);
+                            entity.set_xmax(previous_xmax);
                         }
                         let _ = manager.update(entity.clone());
                         store.context_index().index_entity(collection, &entity);
