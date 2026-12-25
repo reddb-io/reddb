@@ -648,7 +648,8 @@ impl RedDBRuntime {
         }
 
         // The rows are stored. If one of them can't get its entries, the
-        // others still do, and nobody may ask these indexes any more.
+        // others still do, and no query uses these indexes any more. The check
+        // of a UNIQUE key still reads them.
         let mut refreshed = Ok(());
         for item in applied {
             if let Err(error) = self.refresh_update_secondary_indexes(item) {

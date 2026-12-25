@@ -3327,8 +3327,9 @@ impl IndexStore {
         collections: impl IntoIterator<Item = String>,
     ) -> bool {
         let mut next: HashSet<String> = collections.into_iter().collect();
-        next.extend(self.incomplete_collections.lock().iter().cloned());
         let mut current = self.non_queryable_collections.write();
+        // With the write lock held, so that no new mark is overwritten.
+        next.extend(self.incomplete_collections.lock().iter().cloned());
         if *current == next {
             return false;
         }
