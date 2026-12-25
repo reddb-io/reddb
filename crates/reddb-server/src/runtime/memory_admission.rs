@@ -433,6 +433,10 @@ pub(super) enum CheckpointBoundary {
 
 /// How long a statement waits for checkpoints by volume before it goes on.
 const VOLUME_CHECKPOINT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long it waits after that for a copy that makes room, with its memory
+/// used up and a quarter more. A checkpoint of its own copies the same rows
+/// again, and lets nobody write until the end.
+const COPY_WAIT_WITHOUT_MEMORY: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_PRESSURE_TICKS: usize = 64;
 /// An UPDATE of more rows gives its memory back to the system when it ends.
 const MEMORY_GIVEN_BACK_FROM_ROWS: u64 = 16_384;
@@ -709,6 +713,17 @@ impl crate::RedDBRuntime {
         }
     }
 
+    /// The rows the statement of this thread is about to insert, 0 if it does
+    /// not know them.
+    fn rows_of_active_write(&self) -> usize {
+        ACTIVE_WRITE_COLLECTION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|write| write.runtime == std::sync::Arc::as_ptr(&self.inner) as usize)
+                .map_or(0, |write| write.rows)
+        })
+    }
+
     /// The rows to announce for the statement of this thread, if they are
     /// enough to count. Only once: a batch of keys asks again for each of its
     /// pairs, and holds the locks of all of them by then.
@@ -887,18 +902,24 @@ impl crate::RedDBRuntime {
                 })
             })
         };
-        if matches!(
+        // No row or index lock is held at these.
+        let may_wait = matches!(
             boundary,
             CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
-        ) {
+        );
+        let rows = match without_room {
+            Some((_, rows, _)) => rows,
+            None => self.rows_of_active_write(),
+        };
+        if may_wait {
             // Check every statement, including those between volume samples.
-            store.pace_in_flight_volume_deltas(touches, left());
+            store.pace_in_flight_volume_deltas(touches, rows, left());
         }
-        let threshold = store
+        let working_set = store
             .config()
             .resident_memory_bytes_max
-            .map(|limit| self.memory_accounting().working_set_target(limit))
-            .map(|limit| limit.saturating_sub(limit / 4));
+            .map(|limit| self.memory_accounting().working_set_target(limit));
+        let threshold = working_set.map(|limit| limit.saturating_sub(limit / 4));
         let segment_used = if boundary == CheckpointBoundary::PostCommit {
             // Explicit transactions skip per-statement checkpoints while
             // `current_xid().is_some()`, so cached `SegmentArena` accounting
@@ -914,6 +935,46 @@ impl crate::RedDBRuntime {
         };
         let projected_segment = segment_used.saturating_add(growth_bytes);
         let memory = threshold.is_some_and(|threshold| projected_segment >= threshold);
+        // A copy on its way makes room soon. A checkpoint beside it would copy
+        // the same rows with every writer waiting, so there is one only when
+        // the memory is used up, and a quarter more, and the copy still does
+        // not end. That quarter is for the statements that run, and for the
+        // short ones: those with many rows wait. It is inside the budget of
+        // the server, which refuses a statement that does not fit into it.
+        let limit = working_set.unwrap_or(u64::MAX);
+        let last_room = limit.saturating_add(limit / 4);
+        if memory && store.copy_expected() {
+            if may_wait {
+                let for_rows = crate::storage::unified::store::copy_wait_for_rows(rows);
+                let wait = if projected_segment < limit {
+                    for_rows
+                } else if for_rows <= crate::storage::unified::store::COPY_WAIT_MAX {
+                    crate::storage::unified::store::COPY_WAIT_MAX
+                } else {
+                    left()
+                };
+                store.wait_for_expected_copies(wait.min(left()));
+            }
+            if projected_segment < last_room {
+                return Ok(());
+            }
+            // It may have failed, on a full disk for example. This statement
+            // then takes the checkpoint itself, and gets the error.
+            if may_wait
+                && store.wait_for_expected_copies(COPY_WAIT_WITHOUT_MEMORY)
+                && store.segment_memory_bytes().saturating_add(growth_bytes) < last_room
+            {
+                return Ok(());
+            }
+        } else if memory
+            && !may_wait
+            && projected_segment < last_room
+            && store.copies_much_in_hold()
+        {
+            // The next statement asks the background worker for the copy. This
+            // one may hold locks, and would copy with every writer waiting.
+            return Ok(());
+        }
         // Under tight memory budgets (e.g. `256 MiB`) with large rows (`8 KiB`),
         // handing off an asynchronous off-lock volume checkpoint once `SegmentArena`
         // already exceeds 1/3 of the memory-pressure threshold lets concurrent
@@ -924,7 +985,13 @@ impl crate::RedDBRuntime {
         let tight_memory_headroom =
             threshold.is_some_and(|threshold| projected_segment >= threshold / 3);
         // By volume too: see `collection_outgrowing_its_delta`.
-        let mut outgrowing = if memory || boundary == CheckpointBoundary::Growth {
+        let has_worker = self
+            .background_tasks
+            .as_ref()
+            .is_some_and(|bg| !bg.is_stopped());
+        let mut outgrowing = if memory && may_wait && has_worker && projected_segment < last_room {
+            store.collection_to_copy_for_memory()
+        } else if memory || boundary == CheckpointBoundary::Growth {
             None
         } else if let Some((collection, ..)) = without_room {
             store.collection_without_room(collection)
@@ -944,16 +1011,26 @@ impl crate::RedDBRuntime {
         // Memory-critical, WAL-limit, tight-headroom, explicit durability,
         // shutdown, archive, remote-backend, and cluster-repair paths stay
         // authoritative inline.
-        let eligible_off_lock_volume = !memory
-            && !tight_memory_headroom
-            && matches!(
-                boundary,
-                CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
-            )
+        //
+        // A copy of a whole collection goes there also with a long WAL or
+        // little memory: taken here it would hold every writer to its end.
+        let copies = outgrowing.as_ref().is_some_and(|trigger| trigger.copies);
+        let eligible_off_lock_volume = (copies || !(memory || tight_memory_headroom))
+            && may_wait
             && self.reader_deferral_available()
-            && store.unsaved_wal_bytes() < store.reader_deferral_wal_bytes_max()
+            && (copies || store.unsaved_wal_bytes() < store.reader_deferral_wal_bytes_max())
             && !self.cluster_repair_active()
             && !self.cluster_degraded_or_installing_active();
+        // Without the worker it waits until the WAL is at its limit.
+        if !memory
+            && outgrowing
+                .as_ref()
+                .is_some_and(|trigger| trigger.can_wait_for_worker())
+            && !(eligible_off_lock_volume && has_worker)
+            && store.wal_bytes() < store.wal_bytes_before_copy_max()
+        {
+            return Ok(());
+        }
         if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
             if let Some(bg) = self.background_tasks.as_ref().filter(|bg| !bg.is_stopped()) {
                 if let Some(trigger) = outgrowing.take() {
@@ -1018,7 +1095,11 @@ impl crate::RedDBRuntime {
                             },
                             Err(returned_trigger) => {
                                 // Already claimed concurrently — coalesced.
+                                let collection = returned_trigger.collection.clone();
                                 drop(returned_trigger);
+                                if memory {
+                                    store.wait_for_in_flight_volume_delta(&collection, left());
+                                }
                                 return Ok(());
                             }
                         }
@@ -1035,6 +1116,10 @@ impl crate::RedDBRuntime {
             } else {
                 store.note_volume_delta_inline_fallback();
             }
+        }
+        // It was for the worker only.
+        if memory {
+            outgrowing = None;
         }
         // The gate before the fence, as in every other checkpoint. With the
         // fence first, the statements inside the gate wait for this checkpoint
@@ -1255,7 +1340,6 @@ impl crate::RedDBRuntime {
             );
         } else {
             let paced = store.paced_primary_telemetry();
-            let fp = store.first_publication_telemetry();
             self.refresh_memory_accounting();
             let accounting = self.memory_accounting();
             let budget = accounting.budget().resolved_bytes;
@@ -1283,7 +1367,6 @@ impl crate::RedDBRuntime {
                 cut_aborted_identity_or_state = paced.cut_aborted_identity_or_state,
                 cut_aborted_uncommitted_xmin = paced.cut_aborted_uncommitted_xmin,
                 final_cut_lock_hold_us_max = paced.final_cut_lock_hold_us_max,
-                watermark_drains = fp.watermark_drains,
                 last_fallback_reason = paced.last_fallback_reason.unwrap_or("none"),
                 "off-lock first publication completed"
             );
@@ -1296,10 +1379,20 @@ impl crate::RedDBRuntime {
     /// pre-verify WAL images and pre-sort/probe index postings off-lock (`M-14` `c3`).
     pub(super) fn execute_off_lock_volume_delta(
         &self,
-        handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
+        mut handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
         stopped: &std::sync::atomic::AtomicBool,
     ) {
         use std::sync::atomic::Ordering;
+        // Writers of the other tables asked while one was copied. The
+        // checkpoint of that copy has their rows, and one more would hold
+        // them again for nothing.
+        handoffs.retain_mut(|handoff| {
+            let saved = handoff.is_saved();
+            if saved {
+                handoff.mark_completed();
+            }
+            !saved
+        });
         if stopped.load(Ordering::Acquire) || handoffs.is_empty() {
             return;
         }
@@ -1376,6 +1469,9 @@ impl crate::RedDBRuntime {
                 off_lock_catchup_rows = vd.off_lock_catchup_rows,
                 off_lock_tail_rows = vd.off_lock_tail_rows,
                 off_lock_aborted = vd.off_lock_aborted,
+                copy_waits = vd.copy_waits,
+                copy_wait_ms_max = vd.copy_wait_us_max / 1_000,
+                copy_wait_ms_total = vd.copy_wait_us_total / 1_000,
                 headroom_waits = vd.handoff_headroom_waits,
                 pace_skipped_unrelated = vd.pace_skipped_unrelated,
                 trigger_rows_early = vd.trigger_rows_early,
@@ -3467,6 +3563,7 @@ mod tests {
                 .expect("create tenant index");
 
             let pad = "x".repeat(payload_len);
+            runtime.db().store().save_by_deltas_only_for_test();
             let initial_rows = 56_000i64;
             for chunk_start in (0..initial_rows).step_by(1000) {
                 let values = (chunk_start..chunk_start + 1000)
@@ -3637,6 +3734,7 @@ mod tests {
                 "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, note TEXT)",
             )
             .expect("create items");
+        runtime.db().store().save_by_deltas_only_for_test();
         runtime
             .execute_query("CREATE INDEX idx_items_grp ON items (grp)")
             .expect("create grp index");
@@ -4073,6 +4171,7 @@ mod tests {
                 "CREATE TABLE m14_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, payload TEXT)",
             )
             .expect("create m14_orders");
+        runtime.db().store().save_by_deltas_only_for_test();
 
         let pad = "x".repeat(256);
         let mut expected_sum: i64 = 0;
@@ -4193,6 +4292,44 @@ mod tests {
         reopened.graceful_shutdown(true).expect("shutdown reopened");
     }
 
+    /// The writers of fifteen tables asked for a checkpoint while the sixteenth
+    /// was copied. The checkpoint of that copy was followed by one more.
+    #[test]
+    fn a_checkpoint_that_another_one_already_did_is_left_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("asked.rdb"))
+            .with_memory_budget(2 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime = RedDBRuntime::with_options(options).expect("open");
+        runtime
+            .execute_query("CREATE TABLE asked (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+        let store = runtime.db().store();
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let checkpoints = || store.volume_delta_telemetry().checkpoints_total;
+        let insert_and_ask = |id: i64| {
+            runtime
+                .execute_query(&format!("INSERT INTO asked (id, v) VALUES ({id}, 1)"))
+                .expect("row");
+            store
+                .claim_volume_delta_handoff_for_test("asked")
+                .expect("no other checkpoint runs")
+        };
+
+        let handoff = insert_and_ask(1);
+        runtime.checkpoint().expect("the other checkpoint");
+        let before = checkpoints();
+        runtime.execute_off_lock_volume_delta(vec![handoff], &stopped);
+        assert_eq!(checkpoints(), before, "it was already done");
+        assert!(!store.is_volume_delta_in_flight("asked"));
+
+        let handoff = insert_and_ask(2);
+        runtime.execute_off_lock_volume_delta(vec![handoff], &stopped);
+        assert_eq!(checkpoints(), before + 1, "nothing saved the second row");
+        drop(store);
+        runtime.graceful_shutdown(false).expect("shutdown");
+    }
+
     #[test]
     fn b78d_volume_delta_releases_handoff_inside_finish_cut_before_post_cut_work() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4258,6 +4395,19 @@ mod tests {
         assert!(
             wait_started.elapsed() < std::time::Duration::from_millis(200),
             "writer wait must return immediately once finish_cut completes"
+        );
+
+        // Nor does a statement wait at the gate for the work after the cut, and
+        // the rows written out are freed by now.
+        assert!(!runtime.index_store_ref().checkpoint_closed_the_gate());
+        assert_eq!(store.replaced_memory_kept(), 0);
+        let statement_started = std::time::Instant::now();
+        runtime
+            .execute_query("UPDATE b78d_t SET v = 10 WHERE id = 1")
+            .expect("statement during the work after the cut");
+        assert!(
+            statement_started.elapsed() < std::time::Duration::from_secs(2),
+            "a statement waited for the work after the cut"
         );
 
         cut_resume_tx.send(()).expect("resume worker");
@@ -4579,12 +4729,14 @@ mod tests {
     }
 
     fn pacing_runtime(path: &std::path::Path) -> RedDBRuntime {
-        RedDBRuntime::with_options(
+        let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_memory_budget(2 * 1024 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("open pacing database")
+        .expect("open pacing database");
+        rt.db().store().save_by_deltas_only_for_test();
+        rt
     }
 
     fn verify_pacing_reopen(

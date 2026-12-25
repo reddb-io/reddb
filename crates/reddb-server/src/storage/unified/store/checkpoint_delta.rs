@@ -133,6 +133,25 @@ const UNCUT_AGE_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 6
 /// checkpoint hold the writers until a reader ends: one read that ran for
 /// hours stopped every write for as long.
 const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+/// No WAL grows past this, or a quarter of the store's resident memory,
+/// because of a collection that has to be copied: the next start reads all of
+/// it.
+const WAL_BYTES_BEFORE_COPY_MAX: u64 = 500 * 1024 * 1024;
+/// With the memory for it used up, but a shorter WAL, a collection is copied
+/// when at least one row in this many has changed.
+const COPY_WORTH_ONE_CHANGE_IN: u64 = 16;
+/// Changes wait for that size, and the collections are then copied, while a
+/// copy of all of them writes at most this many rows for each change the WAL
+/// holds by then. Deltas have to come every ten thousand changes, each with
+/// the writers waiting: 51 of them in a minute of one-row INSERTs, and a third
+/// fewer INSERTs. In 16 tables of 260,000 rows they left the writers a fifth of
+/// their speed, and copies with two rows for a change four fifths of it.
+const COPIED_ROWS_FOR_A_CHANGE_MAX: u64 = 4;
+/// Rows a checkpoint copies with the writers waiting, all its collections
+/// together: about 80 milliseconds. Past that the background worker copies
+/// them ahead. Each of 16 collections of 32,700 rows was short enough by
+/// itself, and one hold copied all of them: 2.4 seconds.
+pub(super) const ROWS_COPIED_IN_HOLD_MAX: u64 = 16_384;
 /// What a deferring checkpoint waits, before it holds the writers, for the
 /// scans of the large collections it is about to write: a short scan is
 /// cheaper to wait for than to keep a WAL for. Longer ones are deferred.
@@ -157,7 +176,8 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// For the checkpoints of this thread; zero restores the default.
+/// For the checkpoints of this thread; zero restores the default. Also the
+/// size at which a collection is copied.
 #[cfg(test)]
 pub(crate) fn set_reader_deferral_wal_bytes_max_for_test(bytes: u64) {
     READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(|max| max.set(bytes));
@@ -501,42 +521,99 @@ const FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS: u64 = 500;
 pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
     crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED - 2_048;
 
-/// Non-blocking mutation drain threshold while an off-lock first publication is
-/// staging (`M-14` Stage 1B). Once a staged collection accumulates at least
-/// `8,192` mutations past the current watermark, a single writer or the staging
-/// thread drains `checkpoint_mutations_since` in ~50 us without blocking any
-/// writer, advancing the watermark before the `16,384`-ID segment journal can
-/// overflow into a synchronous full rebuild (`staged_collections=0`).
-pub(crate) const FIRST_PUB_DRAIN_THRESHOLD: usize =
-    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
+/// Changed rows a copy may collect, at least. With more memory it is more: at
+/// 8 bytes each, or twice that until the ones that came twice are sorted out.
+const CHANGES_OF_A_COPY_MIN: usize = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED * 8;
+const MEMORY_FOR_A_CHANGE_OF_A_COPY: u64 = 512;
 
-/// Hard upper bound on accumulated EntityIds drained during one off-lock first
-/// publication staging window (`131,072 * 8 B = 1 MiB`) so unbounded sustained
-/// overload fails closed cleanly instead of growing memory without limit.
-pub(crate) const FIRST_PUB_MAX_DRAINED_IDS: usize =
-    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED * 8;
+/// The longest a statement waits so that the copy of its table gets ahead.
+pub(crate) const COPY_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+/// One with many rows waits for each of them. Four clients that load 20,000
+/// rows in a statement write 260,000 rows a second, more than a copy does, and
+/// 100 milliseconds of each changed nothing: the memory was used up first, and
+/// a checkpoint copied all with every writer waiting, for 57 seconds.
+const COPY_WAIT_FOR_A_ROW: std::time::Duration = std::time::Duration::from_micros(50);
+const COPY_WAIT_FOR_ROWS_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn revisions_delta(current: &[(u64, u64)], before: &[(u64, u64)]) -> u64 {
-    current
-        .iter()
-        .map(|&(segment, revision)| {
-            let prev = before
-                .iter()
-                .find_map(|&(s, r)| (s == segment).then_some(r))
-                .unwrap_or(0);
-            revision.saturating_sub(prev)
+/// The longest a statement with so many rows waits for a copy to get ahead.
+pub(crate) fn copy_wait_for_rows(rows: usize) -> std::time::Duration {
+    u32::try_from(rows)
+        .ok()
+        .and_then(|rows| COPY_WAIT_FOR_A_ROW.checked_mul(rows))
+        .map_or(COPY_WAIT_FOR_ROWS_MAX, |wait| {
+            wait.min(COPY_WAIT_FOR_ROWS_MAX)
         })
-        .sum()
 }
 
-struct ActiveFirstPubStaging {
-    staging_thread: std::thread::ThreadId,
-    manager: std::sync::Weak<SegmentManager>,
-    /// The `PreparedCollection::snapshot_revisions` this accumulator covers.
-    base_revisions: Vec<(u64, u64)>,
-    watermark_revisions: Vec<(u64, u64)>,
-    drained_ids: Vec<EntityId>,
-    journal_lost: bool,
+/// A collection that is being copied beside its writers.
+struct RunningCopy {
+    thread: std::thread::ThreadId,
+    collection: String,
+    changes: Arc<crate::storage::unified::ChangeWatch>,
+    changes_max: usize,
+    stage: CopyStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyStage {
+    /// The rows are being written, or the changes since, or another collection
+    /// of the same checkpoint.
+    Writing,
+    /// It waits for its checkpoint, which has room for so many changes.
+    Ready(usize),
+    /// Its checkpoint holds the writers and wants nobody to wait outside.
+    Checkpoint,
+}
+
+impl RunningCopy {
+    /// How long a statement that writes to the collection waits.
+    fn wait(&self) -> std::time::Duration {
+        let wait = match self.stage {
+            CopyStage::Writing => self.changes.entries() >= self.changes_max / 2,
+            CopyStage::Ready(room) => self.changes.entries() >= room,
+            CopyStage::Checkpoint => false,
+        };
+        if wait {
+            COPY_WAIT_MAX
+        } else {
+            std::time::Duration::ZERO
+        }
+    }
+}
+
+/// How fast statements go on with the collections that are being copied, all
+/// of them together. Each takes its turn, the turns are at even distances, and
+/// so all wait a little instead of some for long.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// From the turn of one row to the next.
+    apart: std::time::Duration,
+    next: std::time::Instant,
+    /// Nobody waits after that, if the copy forgets to say so.
+    until: std::time::Instant,
+}
+
+/// How long a pace counts after the copy last asked for it.
+const PACE_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Pace {
+    /// How long a statement with so many rows waits for its turn.
+    fn turn(&mut self, rows: usize, now: std::time::Instant) -> std::time::Duration {
+        if now >= self.until {
+            return std::time::Duration::ZERO;
+        }
+        // It alone may be faster than the copy, and waits for each of its rows.
+        if rows > ROWS_NOT_ANNOUNCED {
+            return copy_wait_for_rows(rows);
+        }
+        let turn = self.next.max(now);
+        let wait = turn - now;
+        if wait >= COPY_WAIT_MAX {
+            return COPY_WAIT_MAX;
+        }
+        self.next = turn + self.apart * rows.max(1) as u32;
+        wait
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,6 +628,10 @@ enum VolumeTriggerReason {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VolumeDeltaTelemetry {
+    /// Statements that waited for the copy of their table, and how long.
+    pub copy_waits: u64,
+    pub copy_wait_us_max: u64,
+    pub copy_wait_us_total: u64,
     pub handoff_enqueued: u64,
     pub handoff_coalesced: u64,
     pub handoff_inline_fallback: u64,
@@ -637,6 +718,8 @@ const COUNT_AGAIN_AFTER: u64 = 512;
 #[derive(Default)]
 pub(in crate::storage::unified) struct VolumeDeltaTracker {
     in_flight: std::collections::HashSet<String>,
+    /// Those of them that are copied whole.
+    copied: std::collections::HashSet<String>,
     /// Rows that running statements will add to a collection and that are not
     /// in its mutation journal yet.
     announced_rows: HashMap<String, usize>,
@@ -648,10 +731,13 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     /// Keyed by monotonic unique `staging_id` (NEVER by collection name alone)
     /// so overlapping `prepare_paced_primary` calls on the same collection
     /// (e.g. background first publication + explicit `runtime.checkpoint()`)
-    /// each isolate their own watermark and drained IDs and can never clobber
-    /// each other (`M-14` Stage 1B).
+    /// each have their own changed rows (`M-14` Stage 1B).
     next_staging_id: u64,
-    staging_first_pubs: HashMap<u64, ActiveFirstPubStaging>,
+    staging_first_pubs: HashMap<u64, RunningCopy>,
+    /// Rows of the statements that wrote to these collections since the first
+    /// of them was registered, as far as the statements know them.
+    rows_let_through: u64,
+    pace: Option<Pace>,
     prewrite: PrewriteEpochState,
     cur_sparse_validate_ms: u64,
     cur_sparse_data_ms: u64,
@@ -682,9 +768,18 @@ pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
     /// Rows a checkpoint is planned for in a test, or zero.
     #[cfg(test)]
     planned_rows: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    deltas_only: std::sync::atomic::AtomicBool,
 }
 
 impl VolumeDeltaTelemetry {
+    fn note_copy_wait(&mut self, waited: std::time::Duration) {
+        let waited_us = waited.as_micros() as u64;
+        self.copy_waits += 1;
+        self.copy_wait_us_max = self.copy_wait_us_max.max(waited_us);
+        self.copy_wait_us_total += waited_us;
+    }
+
     fn note_headroom_wait(&mut self, waited: std::time::Duration) {
         let waited_ms = waited.as_millis() as u64;
         self.handoff_headroom_wait_ms_max = self.handoff_headroom_wait_ms_max.max(waited_ms);
@@ -823,29 +918,35 @@ impl VolumeDeltaCoordinator {
         }
     }
 
-    pub(super) fn register_first_pub_staging(
+    fn register_first_pub_staging(
         &self,
-        manager: &Arc<SegmentManager>,
-        snapshot_revisions: Vec<(u64, u64)>,
+        collection: &str,
+        changes: Arc<crate::storage::unified::ChangeWatch>,
+        changes_max: usize,
     ) -> u64 {
         let mut state = self.state.lock();
+        if state.staging_first_pubs.is_empty() {
+            state.rows_let_through = 0;
+            state.pace = None;
+        }
         state.next_staging_id = state.next_staging_id.wrapping_add(1).max(1);
         let staging_id = state.next_staging_id;
         state.staging_first_pubs.insert(
             staging_id,
-            ActiveFirstPubStaging {
-                staging_thread: std::thread::current().id(),
-                manager: Arc::downgrade(manager),
-                base_revisions: snapshot_revisions.clone(),
-                watermark_revisions: snapshot_revisions,
-                drained_ids: Vec::new(),
-                journal_lost: false,
+            RunningCopy {
+                thread: std::thread::current().id(),
+                collection: collection.to_owned(),
+                changes,
+                changes_max,
+                stage: CopyStage::Writing,
             },
         );
         self.staging_in_flight_count.store(
             state.staging_first_pubs.len(),
             std::sync::atomic::Ordering::Release,
         );
+        // See `may_be_copied`.
+        self.changed.notify_all();
         staging_id
     }
 
@@ -856,111 +957,146 @@ impl VolumeDeltaCoordinator {
                 state.staging_first_pubs.len(),
                 std::sync::atomic::Ordering::Release,
             );
+            self.changed.notify_all();
         }
     }
 
-    /// Linearizable, non-blocking mutation drain: captures `next_revisions`
-    /// BEFORE reading `checkpoint_mutations_since(&watermark)` so the drained
-    /// IDs are guaranteed to be a superset of `(watermark, next_revisions]`.
-    fn drain_entry(entry: &mut ActiveFirstPubStaging, min_delta: usize) -> bool {
-        if entry.journal_lost {
-            return false;
-        }
-        let Some(manager) = entry.manager.upgrade() else {
-            return false;
-        };
-        let next_revisions = manager.checkpoint_revisions();
-        if revisions_delta(&next_revisions, &entry.watermark_revisions) < min_delta as u64 {
-            return false;
-        }
-        let Some(ids) = manager.checkpoint_mutations_since(&entry.watermark_revisions) else {
-            entry.journal_lost = true;
-            return false;
-        };
-        if entry.drained_ids.len().saturating_add(ids.len()) > FIRST_PUB_MAX_DRAINED_IDS {
-            entry.journal_lost = true;
-            return false;
-        }
-        entry.drained_ids.extend(ids);
-        entry.watermark_revisions = next_revisions;
-        true
-    }
-
-    /// Non-blocking foreground helper: if an off-lock first publication is
-    /// staging on another thread and mutations crossed `FIRST_PUB_DRAIN_THRESHOLD`,
-    /// drain the journal in ~50 us without blocking any writer.
-    pub(super) fn try_drain_first_pub_staging(&self) -> u64 {
-        let Some(mut state) = self.state.try_lock() else {
-            return 0;
-        };
-        let current_thread = std::thread::current().id();
-        let mut drained_count = 0u64;
-        for entry in state.staging_first_pubs.values_mut() {
-            // Never drain on the staging thread itself so deterministic
-            // single-interval overflow hooks fail closed as intended.
-            if entry.staging_thread == current_thread {
-                continue;
-            }
-            if Self::drain_entry(entry, FIRST_PUB_DRAIN_THRESHOLD) {
-                drained_count += 1;
-            }
-        }
-        drained_count
-    }
-
-    /// Explicit drain called by the staging thread itself between batches.
-    pub(super) fn drain_first_pub_staging_for(&self, staging_id: u64, min_delta: usize) -> bool {
+    fn set_copy_stage(&self, staging_id: u64, stage: CopyStage) {
         let mut state = self.state.lock();
-        let Some(entry) = state.staging_first_pubs.get_mut(&staging_id) else {
-            return false;
-        };
-        Self::drain_entry(entry, min_delta)
+        if let Some(copy) = state.staging_first_pubs.get_mut(&staging_id) {
+            copy.stage = stage;
+        }
+        self.changed.notify_all();
     }
 
-    /// Collect all mutations since `expected_base_revisions` (accumulated
-    /// `drained_ids` unioned with any remaining tail since `watermark_revisions`)
-    /// without clearing `drained_ids` yet so an early converged return leaves
-    /// accumulated IDs intact for `catch_up_in_checkpoint`.
-    pub(super) fn collect_first_pub_mutations(
-        &self,
-        staging_id: u64,
-        expected_base_revisions: &[(u64, u64)],
-        manager: &Arc<SegmentManager>,
-    ) -> Option<(Vec<EntityId>, bool)> {
-        let state = self.state.lock();
-        let entry = state.staging_first_pubs.get(&staging_id)?;
-        if entry.journal_lost || entry.base_revisions.as_slice() != expected_base_revisions {
-            return None;
-        }
-        let tail = manager.checkpoint_mutations_since(&entry.watermark_revisions)?;
-        if entry.drained_ids.len().saturating_add(tail.len()) > FIRST_PUB_MAX_DRAINED_IDS {
-            return None;
-        }
-        let used_drain = !entry.drained_ids.is_empty();
-        if !used_drain {
-            return Some((tail, false));
-        }
-        let mut combined = Vec::with_capacity(entry.drained_ids.len() + tail.len());
-        combined.extend_from_slice(&entry.drained_ids);
-        combined.extend(tail);
-        Some((combined, true))
+    pub(super) fn rows_let_through(&self) -> u64 {
+        self.state.lock().rows_let_through
     }
 
-    /// Atomically clear accumulated `drained_ids` and advance both `base_revisions`
-    /// and `watermark_revisions` to `next_revisions` under `vault_publication_lock`
-    /// when committing to a catch-up pass.
-    pub(super) fn reset_first_pub_staging_to(
+    /// Let statements write to the copied collections with so many rows a
+    /// second. `None`: as fast as they can. It counts for `PACE_KEPT`.
+    pub(super) fn set_pace(&self, rows_per_second: Option<f64>) {
+        let now = std::time::Instant::now();
+        let mut state = self.state.lock();
+        let next = state.pace.map_or(now, |pace| pace.next);
+        state.pace = rows_per_second.map(|rows| Pace {
+            apart: std::time::Duration::from_secs_f64(1.0 / rows.max(1.0)),
+            next,
+            until: now + PACE_KEPT,
+        });
+    }
+
+    pub(super) fn keep_pace(&self) {
+        let now = std::time::Instant::now();
+        if let Some(pace) = self.state.lock().pace.as_mut() {
+            if now < pace.until {
+                pace.until = now + PACE_KEPT;
+            }
+        }
+    }
+
+    /// Let a statement that is about to write wait for the copy of its table,
+    /// if that would not keep up otherwise. Call it with no lock held.
+    fn wait_for_slow_copies(
         &self,
-        staging_id: u64,
-        next_revisions: Vec<(u64, u64)>,
+        touches: impl Fn(&str) -> bool,
+        rows: usize,
+        max_wait: std::time::Duration,
     ) {
+        let thread = std::thread::current().id();
         let mut state = self.state.lock();
-        if let Some(entry) = state.staging_first_pubs.get_mut(&staging_id) {
-            entry.drained_ids.clear();
-            entry.base_revisions = next_revisions.clone();
-            entry.watermark_revisions = next_revisions;
-            entry.journal_lost = false;
+        let touched: Vec<(u64, std::time::Duration)> = state
+            .staging_first_pubs
+            .iter()
+            .filter(|(_, copy)| copy.thread != thread && touches(&copy.collection))
+            .map(|(id, copy)| (*id, copy.wait()))
+            .collect();
+        if touched.is_empty() {
+            return;
         }
+        state.rows_let_through += rows.max(1) as u64;
+        let slow: Vec<(u64, std::time::Duration)> = touched
+            .into_iter()
+            .filter(|(_, wait)| !wait.is_zero())
+            .collect();
+        let Some(wait) = slow.iter().map(|(_, wait)| *wait).max() else {
+            let now = std::time::Instant::now();
+            let wait = state
+                .pace
+                .as_mut()
+                .map_or(std::time::Duration::ZERO, |pace| pace.turn(rows, now))
+                .min(max_wait);
+            if !wait.is_zero() {
+                state.telemetry.note_copy_wait(wait);
+                drop(state);
+                std::thread::sleep(wait);
+            }
+            return;
+        };
+        let wait = wait.max(copy_wait_for_rows(rows)).min(max_wait);
+        let started = std::time::Instant::now();
+        let deadline = started + wait;
+        let asks = |state: &VolumeDeltaTracker| {
+            slow.iter().any(|(id, _)| {
+                state
+                    .staging_first_pubs
+                    .get(id)
+                    .is_some_and(|copy| !copy.wait().is_zero())
+            })
+        };
+        while asks(&state) && !self.changed.wait_until(&mut state, deadline).timed_out() {}
+        state.telemetry.note_copy_wait(started.elapsed());
+    }
+
+    fn copies_elsewhere(state: &VolumeDeltaTracker) -> bool {
+        let thread = std::thread::current().id();
+        state
+            .staging_first_pubs
+            .values()
+            .any(|copy| copy.thread != thread)
+    }
+
+    /// Whether another thread copies a collection, or publishes the copy.
+    pub(super) fn copy_in_progress(&self) -> bool {
+        self.has_in_flight_staging() && Self::copies_elsewhere(&self.state.lock())
+    }
+
+    fn expects_a_copy(state: &VolumeDeltaTracker) -> bool {
+        !state.copied.is_empty() || Self::copies_elsewhere(state)
+    }
+
+    /// The same, or whether the background worker was asked for one.
+    pub(super) fn copy_expected(&self) -> bool {
+        (self.has_in_flight() || self.has_in_flight_staging())
+            && Self::expects_a_copy(&self.state.lock())
+    }
+
+    /// Wait until no copy is expected any more. False if one still is after
+    /// `max_wait`.
+    pub(super) fn wait_for_expected_copies(&self, max_wait: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
+        let deadline = started + max_wait;
+        let mut state = self.state.lock();
+        while Self::expects_a_copy(&state)
+            && !self.changed.wait_until(&mut state, deadline).timed_out()
+        {}
+        if !max_wait.is_zero() {
+            state.telemetry.note_copy_wait(started.elapsed());
+        }
+        !Self::expects_a_copy(&state)
+    }
+
+    /// Wait until no other thread copies a collection. False if one still does
+    /// after `max_wait`.
+    pub(super) fn wait_for_copies(&self, max_wait: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + max_wait;
+        let mut state = self.state.lock();
+        while Self::copies_elsewhere(&state) {
+            if self.changed.wait_until(&mut state, deadline).timed_out() {
+                return !Self::copies_elsewhere(&state);
+            }
+        }
+        true
     }
 
     fn announced_rows_ended(&self) -> u64 {
@@ -1048,6 +1184,36 @@ impl VolumeDeltaCoordinator {
             return false;
         }
         self.state.lock().in_flight.contains(collection)
+    }
+
+    /// Which of these to copy next: one that a statement asked for, or else the
+    /// first. The writers of that one have the least room left.
+    pub(super) fn next_to_copy<'a>(&self, mut names: impl Iterator<Item = &'a str>) -> usize {
+        if !self.has_in_flight() {
+            return 0;
+        }
+        let state = self.state.lock();
+        names
+            .position(|name| state.in_flight.contains(name))
+            .unwrap_or(0)
+    }
+
+    fn note_copied(&self, collection: &str) {
+        self.state.lock().copied.insert(collection.to_owned());
+    }
+
+    fn is_copied(&self, collection: &str) -> bool {
+        Self::may_be_copied(&self.state.lock(), collection)
+    }
+
+    /// Whether the checkpoint on its way copies the collection. Beside a copy
+    /// of any other one it does that too, once there is no room for more
+    /// changes: it looks again before it holds the writers. Nobody waits for
+    /// room then: with 16 collections of 380,000 rows, 15 of them were copied
+    /// for 28 seconds, and soon every connection waited for the last one.
+    fn may_be_copied(state: &VolumeDeltaTracker, collection: &str) -> bool {
+        state.copied.contains(collection)
+            || (state.in_flight.contains(collection) && !state.staging_first_pubs.is_empty())
     }
 
     pub(super) fn note_entry_bytes(&self, collection: &str, entry_bytes: Option<usize>) {
@@ -1157,6 +1323,21 @@ impl VolumeDeltaCoordinator {
         Some((epoch, pages))
     }
 
+    /// Go on with an epoch that is open and has no pages for its checkpoint
+    /// to adopt. Not with one that somebody else ended in the meantime.
+    pub(super) fn resume_empty_prewrite_streaming(&self) -> Option<u64> {
+        let mut state = self.state.lock();
+        let epoch = match &state.prewrite {
+            PrewriteEpochState::Ready { epoch, page_ids } if page_ids.is_empty() => *epoch,
+            _ => return None,
+        };
+        state.prewrite = PrewriteEpochState::Streaming {
+            epoch,
+            cancel_requested: false,
+        };
+        Some(epoch)
+    }
+
     pub(super) fn is_prewrite_cancel_requested(&self, epoch: u64) -> bool {
         !matches!(
             self.state.lock().prewrite,
@@ -1227,6 +1408,10 @@ impl VolumeDeltaCoordinator {
         state.cur_sparse_validate_ms = 0;
         state.cur_sparse_data_ms = 0;
         state.cur_sparse_postings_ms = 0;
+    }
+
+    fn checkpoints(&self) -> u64 {
+        self.state.lock().telemetry.checkpoints_total
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1340,6 +1525,7 @@ impl VolumeDeltaCoordinator {
     pub(super) fn release(&self, collection: &str, completed: bool) {
         let mut state = self.state.lock();
         state.in_flight.remove(collection);
+        state.copied.remove(collection);
         self.in_flight_count
             .store(state.in_flight.len(), std::sync::atomic::Ordering::Release);
         if completed {
@@ -1352,7 +1538,9 @@ impl VolumeDeltaCoordinator {
     /// flight and pending rows approach `CHECKPOINT_MUTATIONS_MAX`.
     #[cfg(test)]
     pub(crate) fn wait_while_in_flight(&self, collection: &str, max_wait: std::time::Duration) {
-        self.wait_while(max_wait, |state| state.in_flight.contains(collection));
+        self.wait_while(max_wait, |state| {
+            state.in_flight.contains(collection) && !Self::may_be_copied(state, collection)
+        });
     }
 
     fn wait_while(
@@ -1473,9 +1661,21 @@ pub(crate) struct VolumeDeltaHandoff {
     store: Arc<UnifiedStore>,
     pub collection: String,
     completed: bool,
+    /// Checkpoints completed when it was asked for.
+    checkpoints: u64,
 }
 
 impl VolumeDeltaHandoff {
+    /// Whether a checkpoint has ended since: it had every collection in it,
+    /// and the writers of the rows this one was asked for had finished.
+    pub(crate) fn is_saved(&self) -> bool {
+        self.store.volume_deltas.checkpoints() > self.checkpoints
+            && !self
+                .store
+                .checkpoint_deferred_collections()
+                .contains(&self.collection)
+    }
+
     pub(crate) fn mark_completed(&mut self) {
         self.completed = true;
     }
@@ -1497,7 +1697,6 @@ pub(crate) struct FirstPublicationTelemetry {
     pub handoff_enqueued: u64,
     pub handoff_coalesced: u64,
     pub handoff_inline_fallback: u64,
-    pub watermark_drains: u64,
     pub outer_lock_wait_us_max: u64,
     pub outer_lock_hold_us_max: u64,
     pub outer_lock_hold_us_total: u64,
@@ -1611,43 +1810,33 @@ impl FirstPublicationTracker {
     }
 }
 
-/// RAII claim held by `prepare_paced_primary` while staging an unbacked
-/// collection off-lock so concurrent foreground statements coalesce instead of
-/// launching a competing synchronous first-publication checkpoint (`M-14` Stage 1)
-/// and non-blockingly drain the `16,384`-ID segment mutation journal before it
-/// can overflow (`M-14` Stage 1B).
-pub(super) struct StagingFirstPublicationGuard {
+/// While it lives no statement starts a copy of the collection.
+pub(super) struct StagingClaim {
     tracker: Arc<parking_lot::Mutex<FirstPublicationTracker>>,
-    coordinator: Arc<VolumeDeltaCoordinator>,
     collection: String,
+}
+
+impl Drop for StagingClaim {
+    fn drop(&mut self) {
+        self.tracker.lock().release_staging_claim(&self.collection);
+    }
+}
+
+/// Held by `prepare_paced_primary` while it copies a collection and until the
+/// checkpoint has published the copy: concurrent foreground statements then
+/// launch no competing one (`M-14` Stage 1). It collects the rows that change
+/// meanwhile, for as long as the memory allows.
+pub(super) struct StagingFirstPublicationGuard {
+    _claim: StagingClaim,
+    coordinator: Arc<VolumeDeltaCoordinator>,
     staging_id: u64,
+    pub(super) changes: Arc<crate::storage::unified::ChangeWatch>,
+    pub(super) changes_max: usize,
 }
 
 impl StagingFirstPublicationGuard {
-    pub(super) fn drain_if_needed(&self) {
-        if self
-            .coordinator
-            .drain_first_pub_staging_for(self.staging_id, FIRST_PUB_DRAIN_THRESHOLD / 2)
-        {
-            self.tracker.lock().telemetry.watermark_drains += 1;
-        }
-    }
-
-    pub(super) fn collect_mutations(
-        &self,
-        expected_base_revisions: &[(u64, u64)],
-        manager: &Arc<SegmentManager>,
-    ) -> Option<(Vec<EntityId>, bool)> {
-        self.coordinator.collect_first_pub_mutations(
-            self.staging_id,
-            expected_base_revisions,
-            manager,
-        )
-    }
-
-    pub(super) fn reset_to_revisions(&self, next_revisions: &[(u64, u64)]) {
-        self.coordinator
-            .reset_first_pub_staging_to(self.staging_id, next_revisions.to_vec());
+    pub(super) fn set_stage(&self, stage: CopyStage) {
+        self.coordinator.set_copy_stage(self.staging_id, stage);
     }
 }
 
@@ -1655,7 +1844,6 @@ impl Drop for StagingFirstPublicationGuard {
     fn drop(&mut self) {
         self.coordinator
             .unregister_first_pub_staging(self.staging_id);
-        self.tracker.lock().release_staging_claim(&self.collection);
     }
 }
 
@@ -1752,13 +1940,20 @@ pub(crate) struct VolumeCheckpointTrigger<'a> {
     pub first_publication: bool,
     pub pending_rows: usize,
     pub headroom_critical: bool,
-    /// Nobody knows which rows changed: the checkpoint copies the collection.
+    /// The checkpoint copies this collection, or others, for too long to do it
+    /// with the writers waiting.
     pub copies: bool,
     started: bool,
     handed_off: bool,
 }
 
 impl VolumeCheckpointTrigger<'_> {
+    /// Only a copy of this collection saves its changes, and waiting for the
+    /// background worker makes nothing worse.
+    pub(crate) fn can_wait_for_worker(&self) -> bool {
+        self.copies && self.pending_rows == 0
+    }
+
     pub(crate) fn into_handoff(
         mut self,
         store: Arc<UnifiedStore>,
@@ -1790,12 +1985,17 @@ impl VolumeCheckpointTrigger<'_> {
             store.volume_deltas.release(&self.collection, false);
             return Err(self);
         }
+        if self.copies {
+            store.volume_deltas.note_copied(&self.collection);
+        }
         self.handed_off = true;
         let collection = std::mem::take(&mut self.collection);
+        let checkpoints = store.volume_deltas.checkpoints();
         Ok(VolumeDeltaHandoff {
             store,
             collection,
             completed: false,
+            checkpoints,
         })
     }
 
@@ -2264,6 +2464,14 @@ impl UnifiedStore {
             if mutations < due as u64 {
                 return None;
             }
+            let copy_due = resident_limit.is_some_and(|limit| {
+                wal_bytes >= self.wal_bytes_before_copy_max()
+                    || (segment_bytes >= limit / 4
+                        && mutations.saturating_mul(COPY_WORTH_ONE_CHANGE_IN) >= count)
+            });
+            if !copy_due && self.changes_wait_for_a_copy() {
+                return None;
+            }
             // Metadata can double the revision count. Avoid reconstructing the
             // whole journal on every sample while its bound is below the next
             // decision point. An unknown bound still takes the exact path.
@@ -2289,22 +2497,30 @@ impl UnifiedStore {
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            // One statement can be larger than the journal: nobody knows how
-            // many rows changed, and the next checkpoint copies the table.
-            // Nothing else would ask for it, and the WAL grew until the
-            // server stopped. Wait until the changes are worth a copy or the
-            // WAL is long, and leave the copy to the background worker.
-            let unknown_is_due =
-                mutations.saturating_mul(4) >= count || wal_bytes >= wal_deferral_half;
+            //
+            // Unknown rows: more changed than the journal holds. Only a copy of
+            // the collection saves them, and nothing else would ask for it: the
+            // WAL grew until memory ended it. The background worker copies it
+            // beside the writers, so it is never critical. It cannot do that
+            // in a store that keeps all rows in memory.
             let known_rows = self.pending_rows_once_due(&name, &manager, due, room.writers_wait);
-            let pending_rows = known_rows.unwrap_or(if unknown_is_due { due } else { 0 });
-            if pending_rows < due {
+            let copies = known_rows.is_none();
+            let is_due = match known_rows {
+                Some(rows) => rows >= due,
+                None => copy_due,
+            };
+            if !is_due || !manager.backing_is_free() {
                 return None;
             }
-            if !manager.backing_is_free() {
-                return None;
-            }
-            let headroom_critical = references_critical || pending_rows >= room.writers_wait;
+            let pending_rows = known_rows.unwrap_or(0);
+            let critical = references_critical || pending_rows >= room.writers_wait;
+            // A statement that takes the checkpoint itself holds every writer
+            // to its end, and copies what cannot be a delta meanwhile.
+            let copies = copies
+                || (critical
+                    && resident_limit.is_some()
+                    && (self.volume_deltas.is_copied(&name) || self.copies_much_in_hold()));
+            let headroom_critical = critical && !copies;
             if self.volume_deltas.is_in_flight(&name) && !headroom_critical {
                 self.volume_deltas.note_coalesced();
                 return None;
@@ -2317,7 +2533,7 @@ impl UnifiedStore {
                 first_publication: false,
                 pending_rows,
                 headroom_critical,
-                copies: known_rows.is_none(),
+                copies,
                 started: false,
                 handed_off: false,
             })
@@ -2387,6 +2603,133 @@ impl UnifiedStore {
             pending_rows: 0,
             headroom_critical: false,
             copies: false,
+            started: false,
+            handed_off: false,
+        })
+    }
+
+    /// Whether the changed collections are so short, all of them together,
+    /// that one copy at the WAL's limit saves them for less than the deltas
+    /// until then. Not beside a long one: it needs its deltas, and each of
+    /// those checkpoints would copy the others.
+    fn changes_wait_for_a_copy(&self) -> bool {
+        #[cfg(test)]
+        if self
+            .volume_deltas
+            .deltas_only
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        if self.config.resident_memory_bytes_max.is_none() {
+            return false;
+        }
+        let (mut rows, mut changes) = (0u64, 0u64);
+        let collections: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        for (name, manager) in &collections {
+            let changed = self.checkpoint_mutations(name, manager);
+            if changed > 0 {
+                changes = changes.saturating_add(changed);
+                rows = rows.saturating_add(manager.count() as u64);
+            }
+        }
+        // As many as the WAL holds at its limit, if they stay as they are.
+        let at_the_limit = u128::from(changes) * u128::from(self.wal_bytes_before_copy_max())
+            / u128::from(self.wal_bytes().max(1));
+        u128::from(rows) <= at_the_limit * u128::from(COPIED_ROWS_FOR_A_CHANGE_MAX)
+    }
+
+    /// Rows of the changed collections that a checkpoint copies because their
+    /// journals do not reach the last one. Not those that `prepared` knows, and
+    /// not the short ones.
+    pub(super) fn rows_past_their_journal(&self, prepared: impl Fn(&str) -> bool) -> u64 {
+        let collections: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        collections
+            .iter()
+            .filter(|(name, manager)| {
+                manager.count() > super::impl_pages::CHECKPOINT_BATCH_ROWS
+                    && !manager.checkpoint_revisions().is_empty()
+                    && manager.backing_is_free()
+                    && !prepared(name)
+                    && self.checkpoint_row_bound(name, manager).is_none_or(|rows| {
+                        rows > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+                    })
+            })
+            .map(|(_, manager)| manager.count() as u64)
+            .sum()
+    }
+
+    /// Whether a checkpoint taken now, without anything prepared, would copy
+    /// more than `ROWS_COPIED_IN_HOLD_MAX` rows of all collections together.
+    pub(crate) fn copies_much_in_hold(&self) -> bool {
+        let mut changed: Vec<(u64, String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .filter(|(name, manager)| self.checkpoint_mutations(name, manager) > 0)
+            .map(|(name, manager)| (manager.count() as u64, name.clone(), Arc::clone(manager)))
+            .collect();
+        if changed.iter().map(|(rows, ..)| rows).sum::<u64>() <= ROWS_COPIED_IN_HOLD_MAX {
+            return false;
+        }
+        // The largest first: they decide it with the fewest look-ups.
+        changed.sort_unstable_by_key(|(rows, ..)| std::cmp::Reverse(*rows));
+        let mut copied = 0;
+        changed.iter().any(|(rows, name, manager)| {
+            let ids = {
+                let versions = self.checkpoint_versions.read();
+                let previous = versions
+                    .get(name)
+                    .map_or(&[][..], |version| version.segments.as_slice());
+                manager.checkpoint_mutations_since(previous)
+            };
+            if ids.is_none_or(|ids| self.delta_not_ready(name, manager, &ids).is_some()) {
+                copied += rows;
+            }
+            copied > ROWS_COPIED_IN_HOLD_MAX
+        })
+    }
+
+    /// With little memory left, the collection to ask the background worker
+    /// for, if a checkpoint taken by a statement would copy many rows with
+    /// every writer waiting.
+    pub(crate) fn collection_to_copy_for_memory(&self) -> Option<VolumeCheckpointTrigger<'_>> {
+        self.pager.as_ref()?;
+        self.config.resident_memory_bytes_max?;
+        if !self.copies_much_in_hold() {
+            return None;
+        }
+        let collections: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        let (collection, _) = collections
+            .into_iter()
+            .filter(|(name, manager)| self.checkpoint_mutations(name, manager) > 0)
+            .max_by_key(|(_, manager)| manager.count())?;
+        Some(VolumeCheckpointTrigger {
+            store: self,
+            collection,
+            first_publication: false,
+            pending_rows: 0,
+            headroom_critical: false,
+            copies: true,
             started: false,
             handed_off: false,
         })
@@ -2508,24 +2851,61 @@ impl UnifiedStore {
         true
     }
 
+    pub(super) fn claim_staging(&self, collection: &str) -> StagingClaim {
+        self.first_publications
+            .lock()
+            .acquire_staging_claim(collection);
+        StagingClaim {
+            tracker: Arc::clone(&self.first_publications),
+            collection: collection.to_owned(),
+        }
+    }
+
     pub(super) fn claim_staging_first_publication(
         &self,
         collection: &str,
         manager: &Arc<SegmentManager>,
-        snapshot_revisions: Vec<(u64, u64)>,
     ) -> StagingFirstPublicationGuard {
-        self.first_publications
-            .lock()
-            .acquire_staging_claim(collection);
-        let staging_id = self
-            .volume_deltas
-            .register_first_pub_staging(manager, snapshot_revisions);
+        let claim = self.claim_staging(collection);
+        let changes_max = self
+            .config
+            .resident_memory_bytes_max
+            .and_then(|limit| usize::try_from(limit / MEMORY_FOR_A_CHANGE_OF_A_COPY).ok())
+            .unwrap_or(0)
+            .max(CHANGES_OF_A_COPY_MIN);
+        let changes = Arc::new(manager.watch_changes(changes_max));
+        let staging_id = self.volume_deltas.register_first_pub_staging(
+            collection,
+            Arc::clone(&changes),
+            changes_max,
+        );
         StagingFirstPublicationGuard {
-            tracker: Arc::clone(&self.first_publications),
+            _claim: claim,
             coordinator: Arc::clone(&self.volume_deltas),
-            collection: collection.to_owned(),
             staging_id,
+            changes,
+            changes_max,
         }
+    }
+
+    /// Whether another thread copies a collection, or publishes the copy.
+    pub(crate) fn copy_in_progress(&self) -> bool {
+        self.volume_deltas.copy_in_progress()
+    }
+
+    /// See [`VolumeDeltaCoordinator::copy_expected`].
+    pub(crate) fn copy_expected(&self) -> bool {
+        self.volume_deltas.copy_expected()
+    }
+
+    /// See [`VolumeDeltaCoordinator::wait_for_expected_copies`].
+    pub(crate) fn wait_for_expected_copies(&self, max_wait: std::time::Duration) -> bool {
+        self.volume_deltas.wait_for_expected_copies(max_wait)
+    }
+
+    /// See [`VolumeDeltaCoordinator::wait_for_copies`].
+    pub(crate) fn wait_for_copies(&self, max_wait: std::time::Duration) -> bool {
+        self.volume_deltas.wait_for_copies(max_wait)
     }
 
     pub(crate) fn first_publication_telemetry(&self) -> FirstPublicationTelemetry {
@@ -2605,7 +2985,16 @@ impl UnifiedStore {
             store: Arc::clone(self),
             collection: collection.to_owned(),
             completed: false,
+            checkpoints: self.volume_deltas.checkpoints(),
         })
+    }
+
+    /// No table waits for a copy: small ones are saved as large ones are.
+    #[cfg(test)]
+    pub(crate) fn save_by_deltas_only_for_test(&self) {
+        self.volume_deltas
+            .deltas_only
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(test)]
@@ -2620,6 +3009,7 @@ impl UnifiedStore {
             store: Arc::clone(self),
             collection: collection.to_owned(),
             completed: false,
+            checkpoints: self.volume_deltas.checkpoints(),
         })
     }
 
@@ -2698,7 +3088,7 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection(collection) else {
             return true;
         };
-        if manager.count() as u64 <= MAINTENANCE_PACED_FROM_ROWS {
+        if manager.count() as u64 <= MAINTENANCE_PACED_FROM_ROWS || self.changes_wait_for_a_copy() {
             return true;
         }
         let started = std::time::Instant::now();
@@ -2707,8 +3097,10 @@ impl UnifiedStore {
             // ones after it is in the journal, so none is missed.
             let ended = self.volume_deltas.announced_rows_ended();
             let limit = self.announced_rows_limit(collection);
+            // A copy collects the changes itself and needs no room for them.
             let room = self
                 .rows_of_next_delta(collection, &manager)
+                .filter(|_| !self.volume_deltas.is_copied(collection))
                 .map(|changed| limit.saturating_sub(changed));
             // One that needs more than that would find no room in any journal.
             let rows = rows.min(limit / 2);
@@ -2924,16 +3316,22 @@ impl UnifiedStore {
     }
 
     /// Pace only writers targeting a collection whose delta is in flight.
-    /// First-publication staging still drains independently of the write target.
+    /// Also those writing to one that is copied and that would outrun the copy.
     pub(crate) fn pace_in_flight_volume_deltas(
         &self,
         touches: impl Fn(&str) -> bool,
+        rows: usize,
         max_wait: std::time::Duration,
     ) {
         if self.volume_deltas.has_in_flight() || self.volume_deltas.has_slices() {
             for name in self.volume_deltas.paced_collections() {
                 if !touches(&name) {
                     self.volume_deltas.note_pace_skipped_unrelated();
+                    continue;
+                }
+                // A copy has no room that could run out: it collects the
+                // changes itself, below.
+                if self.volume_deltas.is_copied(&name) {
                     continue;
                 }
                 let Some(manager) = self.get_collection(&name) else {
@@ -2943,10 +3341,8 @@ impl UnifiedStore {
             }
         }
         if self.volume_deltas.has_in_flight_staging() {
-            let drained = self.volume_deltas.try_drain_first_pub_staging();
-            if drained > 0 {
-                self.first_publications.lock().telemetry.watermark_drains += drained;
-            }
+            self.volume_deltas
+                .wait_for_slow_copies(&touches, rows, max_wait);
         }
     }
 
@@ -3895,9 +4291,26 @@ impl UnifiedStore {
             })
     }
 
-    /// Whether the WAL is below the size at which a checkpoint waits longer
-    /// for readers before it keeps the WAL once more.
-    fn reader_wal_has_room(&self) -> bool {
+    /// The WAL size at which a collection is copied however few rows changed;
+    /// see `WAL_BYTES_BEFORE_COPY_MAX`.
+    pub(crate) fn wal_bytes_before_copy_max(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let bytes = READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(std::cell::Cell::get);
+            if bytes != 0 {
+                return bytes;
+            }
+        }
+        self.config
+            .resident_memory_bytes_max
+            .map_or(WAL_BYTES_BEFORE_COPY_MAX, |limit| {
+                WAL_BYTES_BEFORE_COPY_MAX.min(limit / 4)
+            })
+    }
+
+    /// Whether the WAL may be kept for one more checkpoint for a collection
+    /// a reader holds.
+    pub(super) fn reader_wal_has_room(&self) -> bool {
         self.wal_bytes() < self.reader_deferral_wal_bytes_max()
     }
 
@@ -4623,6 +5036,74 @@ mod reader_deferral_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn statements_take_turns_at_even_distances() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let new = || Pace {
+            apart: Duration::from_millis(1),
+            next: now,
+            until: now + PACE_KEPT,
+        };
+        let mut pace = new();
+        let waits: Vec<u128> = (0..5).map(|_| pace.turn(1, now).as_millis()).collect();
+        assert_eq!(waits, [0, 1, 2, 3, 4]);
+        assert_eq!(pace.turn(0, now).as_millis(), 5, "rows it does not know");
+        // Whoever comes later has not to wait for turns that went by.
+        assert!(pace.turn(1, now + Duration::from_millis(50)).is_zero());
+        // Nobody waits longer than that, however many are waiting.
+        let mut pace = new();
+        assert!((0..1_000).all(|_| pace.turn(1, now) <= COPY_WAIT_MAX));
+        // One with many rows waits for all of them, and nobody waits for it.
+        let mut pace = new();
+        assert_eq!(pace.turn(20_000, now), copy_wait_for_rows(20_000));
+        assert!(pace.turn(1, now).is_zero());
+        // It ends by itself.
+        assert!(new().turn(1, now + PACE_KEPT).is_zero());
+    }
+
+    /// A checkpoint copies some collections before it writes the changes of
+    /// another. Statements on that one waited until all of it was done.
+    #[test]
+    fn nobody_waits_for_room_beside_a_copy() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("beside.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(64 * 1024 * 1024),
+        )
+        .unwrap();
+        rt.stop_background_tasks_for_test();
+        for name in ["saved", "copied"] {
+            rt.execute_query(&format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY)"))
+                .unwrap();
+        }
+        let store = rt.db().store();
+        let waits = || store.volume_delta_telemetry().handoff_headroom_waits;
+        let _checkpoint = store.claim_volume_delta_handoff_for_test("saved").unwrap();
+        let (before, started) = (waits(), Instant::now());
+        // Alone it is waited for.
+        store.wait_for_in_flight_volume_delta("saved", Duration::from_millis(20));
+        assert_eq!(waits(), before + 1);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        let manager = store.get_collection("copied").unwrap();
+        std::thread::scope(|scope| {
+            let statement = scope.spawn(|| {
+                store.wait_for_in_flight_volume_delta("saved", Duration::from_secs(120));
+            });
+            while waits() < before + 2 {
+                std::thread::yield_now();
+            }
+            let _copy = store.claim_staging_first_publication("copied", &manager);
+            statement.join().unwrap();
+            // Nor does one that comes later.
+            store.wait_for_in_flight_volume_delta("saved", Duration::from_secs(120));
+            assert_eq!(waits(), before + 2);
+        });
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
     /// Reclaim is told its share from the bound while the bound allows it: one
     /// below the rows of the delta would let it outgrow the delta (B-516).
     #[test]
@@ -4832,6 +5313,7 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
         rt.stop_background_tasks_for_test();
+        rt.db().store().save_by_deltas_only_for_test();
         let text = |id: usize| format!("{id:0>width$}", width = text_bytes);
         let columns: Vec<_> = (0..indexes).map(|n| format!("c{n}")).collect();
         let marks: Vec<_> = (0..sparse).map(|n| format!("m{n}")).collect();
@@ -4991,6 +5473,7 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut rt = crate::RedDBRuntime::with_options(options).unwrap();
         rt.stop_background_tasks_for_test();
+        rt.db().store().save_by_deltas_only_for_test();
         let run = |sql: &str| rt.execute_query(sql).map(|_| ()).unwrap();
         run("CREATE TABLE counted (id INTEGER PRIMARY KEY, n INTEGER)");
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
@@ -5050,6 +5533,7 @@ mod tests {
             rt.stop_background_tasks_for_test();
             let store = rt.db().store();
             store.plan_near_checkpoints_for_test();
+            store.save_by_deltas_only_for_test();
             store.create_collection(name).unwrap();
             for start in (0..BASE).step_by(512) {
                 let rows = (start..(start + 512).min(BASE))
@@ -5104,9 +5588,13 @@ mod tests {
                 let waits = || store.volume_delta_telemetry().handoff_headroom_waits;
                 let before = waits();
                 // A zero timeout records entry into the real wait without relying on a clock.
-                store.pace_in_flight_volume_deltas(|n| n == "unrelated", std::time::Duration::ZERO);
+                store.pace_in_flight_volume_deltas(
+                    |n| n == "unrelated",
+                    1,
+                    std::time::Duration::ZERO,
+                );
                 assert_eq!(waits(), before);
-                store.pace_in_flight_volume_deltas(|n| n == name, std::time::Duration::ZERO);
+                store.pace_in_flight_volume_deltas(|n| n == name, 1, std::time::Duration::ZERO);
                 assert_eq!(
                     waits() - before,
                     u64::from(critical),
@@ -5121,7 +5609,7 @@ mod tests {
                         .unwrap()
                         .deferred_rows
                         .take();
-                    store.pace_in_flight_volume_deltas(|n| n == name, std::time::Duration::ZERO);
+                    store.pace_in_flight_volume_deltas(|n| n == name, 1, std::time::Duration::ZERO);
                     assert_eq!(waits() - before, 1);
                     store
                         .checkpoint_versions
@@ -5355,39 +5843,22 @@ mod tests {
 
         insert_range(1, 501);
         let manager = store.get_collection("items").expect("items");
-        let rev_500 = manager.checkpoint_revisions();
-        let guard1 = store.claim_staging_first_publication("items", &manager, rev_500.clone());
+        let guard1 = store.claim_staging_first_publication("items", &manager);
 
         // Overlapping staging attempt starts after 1,000 more rows commit.
         insert_range(501, 1_501);
-        let rev_1500 = manager.checkpoint_revisions();
-        let guard2 = store.claim_staging_first_publication("items", &manager, rev_1500.clone());
+        let guard2 = store.claim_staging_first_publication("items", &manager);
 
-        // Guard 2 sees 0 mutations since rev_1500, while Guard 1 STILL sees all
-        // 1,000 rows committed since rev_500 — never clobbered by Guard 2.
-        let (mut ids2, _) = guard2
-            .collect_mutations(&rev_1500, &manager)
-            .expect("guard2 collect");
-        ids2.sort_unstable();
-        assert!(ids2.is_empty(), "expected 0 mutations for guard2");
+        assert_eq!(guard2.changes.take(), Some(Vec::new()));
+        let changed: Vec<_> = (501..1_501).map(EntityId::new).collect();
+        assert_eq!(guard1.changes.take(), Some(changed));
 
-        let (mut ids1, _) = guard1
-            .collect_mutations(&rev_500, &manager)
-            .expect("guard1 collect");
-        ids1.sort_unstable();
-        assert_eq!(ids1.len(), 1_000, "guard1 must retain all 1,000 rows");
-        assert_eq!(ids1[0], EntityId::new(501));
-        assert_eq!(ids1[999], EntityId::new(1_500));
-
-        // Dropping guard2 must not unregister guard1.
+        // Dropping guard2 must not unregister guard1. One statement may change
+        // more rows than the journal holds.
         drop(guard2);
-        let (ids1_after, _) = guard1
-            .collect_mutations(&rev_500, &manager)
-            .expect("guard1 survives guard2 drop");
-        assert_eq!(ids1_after.len(), 1_000);
-
-        // Passing a mismatched expected base revision fails closed.
-        assert!(guard1.collect_mutations(&rev_1500, &manager).is_none());
+        let end = 1_501 + crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
+        insert_range(1_501, end);
+        assert_eq!(guard1.changes.rows() as u64, end - 1_501);
 
         drop(guard1);
         assert!(!store.volume_deltas.has_in_flight_staging());

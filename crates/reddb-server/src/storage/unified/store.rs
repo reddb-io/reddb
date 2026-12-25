@@ -466,6 +466,9 @@ pub struct UnifiedStore {
     /// Stage 1 (`M-14`) off-lock staging and multi-pass catch-up telemetry.
     paced_primary_telemetry: parking_lot::Mutex<impl_pages::paced_primary::PacedPrimaryTelemetry>,
     checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
+    /// What a checkpoint replaced and has not freed yet, because its caller
+    /// still holds the writers: see `free_replaced_memory`.
+    replaced_memory: parking_lot::Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
     /// Collections checkpoints left unpublished because a reader held them,
     /// and the WAL kept for them: see `checkpoint_delta::ReaderDeferrals`.
     reader_deferrals: checkpoint_delta::ReaderDeferrals,
@@ -601,9 +604,10 @@ pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::volume_deferral_setting;
 pub(crate) use checkpoint_delta::{
-    volume_checkpoint_deferral_enabled, AnnouncedRowsScope, CheckpointDeferralStats,
-    FirstPublicationHandoff, ReaderDeferral, SavedPoint, VolumeDeltaHandoff, VolumeDeltaTelemetry,
-    DEFERRING_READER_PATIENCE, ROWS_NOT_ANNOUNCED,
+    copy_wait_for_rows, volume_checkpoint_deferral_enabled, AnnouncedRowsScope,
+    CheckpointDeferralStats, FirstPublicationHandoff, ReaderDeferral, SavedPoint,
+    VolumeDeltaHandoff, VolumeDeltaTelemetry, COPY_WAIT_MAX, DEFERRING_READER_PATIENCE,
+    ROWS_NOT_ANNOUNCED,
 };
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{

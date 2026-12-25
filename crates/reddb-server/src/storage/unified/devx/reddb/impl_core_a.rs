@@ -1311,9 +1311,12 @@ impl RedDB {
     /// The caller owns publication through the first durable data cut. It
     /// retires its runtime overlays and releases publication in finish_cut,
     /// which runs before the pages are written when `release_early` allows it.
+    /// `prepared` ends before the next checkpoint begins: it still names the
+    /// trees that the cut published, and that one took it for a reader of all
+    /// of them, and copied every table.
     pub(crate) fn flush_local_after_runtime_snapshots(
         &self,
-        prepared: Option<&crate::storage::unified::store::PreparedPrimary>,
+        prepared: Option<crate::storage::unified::store::PreparedPrimary>,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
         release_early: bool,
@@ -1331,7 +1334,14 @@ impl RedDB {
             }
         };
         let release: Option<&mut dyn FnMut()> = release_early.then_some(&mut finish);
-        self.flush_local_data(true, prepared, deferral, repack_collection, release)?;
+        self.flush_local_data(
+            true,
+            prepared.as_ref(),
+            deferral,
+            repack_collection,
+            release,
+        )?;
+        drop(prepared);
         finish();
         self.finish_local_flush()
     }

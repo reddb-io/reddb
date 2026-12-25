@@ -893,6 +893,19 @@ impl SegmentManager {
         .expect("unconditional backing installation");
     }
 
+    /// The segments that installing a base takes out of use. A host that keeps
+    /// them until its writers run again frees their rows then, and not while
+    /// they wait: a million rows take a third of a second.
+    pub fn resident_segments(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        growing
+            .iter()
+            .chain(sealed.iter())
+            .map(|segment| Arc::clone(segment) as Arc<dyn std::any::Any + Send + Sync>)
+            .collect()
+    }
+
     /// The host must fence writers and publish the new durable tree first.
     /// Captured resident readers retain their old sources through weak tracking.
     pub fn install_backing(
@@ -1009,6 +1022,7 @@ impl SegmentManager {
                 self.next_segment_id.fetch_add(1, Ordering::SeqCst),
                 &self.collection,
             );
+            segment.set_change_watches(Arc::clone(&self.change_watches));
             if !self.config.track_checkpoint_mutations {
                 segment.set_track_checkpoint_mutations(false);
             }

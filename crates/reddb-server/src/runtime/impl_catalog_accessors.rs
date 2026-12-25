@@ -30,6 +30,15 @@ fn checkpoint_phase(started: std::time::Instant, phase: &'static str) {
 /// holds waits at most `DEFERRING_READER_PATIENCE` (see
 /// `checkpoint_deferring_read_collections`).
 const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often a checkpoint goes back to its preparation because the writers
+/// changed too much meanwhile.
+const SECOND_LOOKS_MAX: usize = 4;
+
+/// How long a checkpoint that somebody asked for waits for a copy that is on
+/// its way. Over HTTP the request would answer 503 after 30 s.
+const RUNNING_COPY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+const RUNNING_COPY_PATIENCE_HTTP: std::time::Duration = std::time::Duration::from_secs(20);
 /// What a checkpoint that may defer waits for scans, before it holds writers,
 /// once the WAL has stayed uncut for long enough: well inside the 30 s an HTTP
 /// handler gets by default.
@@ -211,6 +220,7 @@ impl RedDBRuntime {
             (Default::default(), CHECKPOINT_READER_PATIENCE)
         };
         let db = self.db();
+        db.store().wait_for_copies(RUNNING_COPY_PATIENCE_HTTP);
         db.store().await_readers_of_changed_collections(patience);
         let _admission = self.index_store_ref().admit_checkpoint();
         db.flush_local_only_with(deferral)?;
@@ -281,6 +291,14 @@ impl RedDBRuntime {
         let staging_budget = accounting
             .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
             as usize;
+        // A request over HTTP has less patience than anybody else.
+        let copy_patience = if !is_volume_delta
+            && deferral == crate::storage::unified::store::ReaderDeferral::Allowed
+        {
+            RUNNING_COPY_PATIENCE_HTTP
+        } else {
+            RUNNING_COPY_PATIENCE
+        };
         // A copy is staged in durable batches so that other statements commit
         // between them. A caller that already holds the publication lock (a
         // checkpoint taken at the start of a statement) leaves them no gap:
@@ -293,16 +311,38 @@ impl RedDBRuntime {
         {
             None
         } else {
+            // Beside a copy that another checkpoint makes, this one would find
+            // no memory for its own, and copy the same tables with the writers
+            // waiting. After it, there is little left to write.
+            if !is_volume_delta {
+                checkpoint_phase(started, "wait_for_a_running_copy");
+                store.wait_for_copies(copy_patience);
+            }
             self.try_reserve_query_buffer(staging_budget)
         };
         checkpoint_phase(started, "prepare_primary");
-        let (prepared, _reservation) = match staged {
-            Some(guard) => match store.prepare_paced_primary(staging_budget)? {
-                Some(prepared) => (Some(prepared), Some(guard)),
-                None => (None, None),
-            },
-            None => (None, None),
+        let mut prepared = match &staged {
+            Some(_) => store.prepare_paced_primary(staging_budget)?,
+            None => None,
         };
+        // Its own copy was given up, and another checkpoint makes one by now.
+        // That one reads the table: this one waited for it as for a reader, and
+        // then copied the table a second time with the writers waiting. Not
+        // with copies of its own, for which the other one may wait.
+        let wait_for_other_copies = |prepared: &Option<
+            crate::storage::unified::store::PreparedPrimary,
+        >| {
+            if prepared.as_ref().is_some_and(|own| own.has_copies()) || !store.copy_in_progress() {
+                return false;
+            }
+            checkpoint_phase(started, "wait_for_a_running_copy");
+            store.wait_for_copies(copy_patience);
+            true
+        };
+        if staged.is_some() && wait_for_other_copies(&prepared) {
+            checkpoint_phase(started, "prepare_primary_again");
+            prepared = store.prepare_paced_primary_again(staging_budget, prepared.take())?;
+        }
         // Scans of the tables this checkpoint will write are waited for here,
         // while nobody waits on the checkpoint. A caller that already holds
         // the publication lock has others waiting on it and does not wait.
@@ -351,6 +391,7 @@ impl RedDBRuntime {
         // that waited inside, on the fence, kept its table's readers scanning.
         let already_owned = store.vault_publication_lock.is_owned_by_current_thread();
         let mut lock_wait = std::time::Duration::ZERO;
+        let mut looks = SECOND_LOOKS_MAX;
         let (mut admission, publication) = loop {
             if !already_owned {
                 store.wait_for_late_pages();
@@ -359,6 +400,28 @@ impl RedDBRuntime {
             }
             checkpoint_phase(started, "wait_for_admission");
             let admission = self.index_store_ref().admit_checkpoint();
+            // One statement may have changed more rows of another table than
+            // its journal holds, while these were copied. Nobody is held yet:
+            // rather go back than copy it with everybody waiting.
+            if staged.is_some() && store.preparation_is_behind(prepared.as_ref()) {
+                if looks > 0 {
+                    looks -= 1;
+                    drop(admission);
+                    wait_for_other_copies(&prepared);
+                    checkpoint_phase(started, "prepare_primary_again");
+                    prepared =
+                        store.prepare_paced_primary_again(staging_budget, prepared.take())?;
+                    continue;
+                }
+                // It does not get ahead of the writers, who stand at the gate
+                // now: a copy still takes less for the rest of the changes
+                // than the checkpoint for the table.
+                if admission.is_some() {
+                    checkpoint_phase(started, "prepare_primary_at_the_gate");
+                    prepared =
+                        store.prepare_paced_primary_again(staging_budget, prepared.take())?;
+                }
+            }
             checkpoint_phase(started, "wait_for_publication");
             let lock_wait_started = std::time::Instant::now();
             let publication = store.vault_publication_lock.lock();
@@ -390,7 +453,8 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .flush_local_after_runtime_snapshots(
-                prepared.as_ref(),
+                // By value: it ends before publication is free again.
+                prepared,
                 deferral,
                 repack_collection,
                 is_volume_delta,
@@ -413,6 +477,7 @@ impl RedDBRuntime {
                         callback();
                     }
                     drop(retired_btrees);
+                    store.free_replaced_memory();
                     checkpoint_phase(started, "publish_catalog");
                     #[cfg(test)]
                     checkpoint_cut_test::after_data_cut();
@@ -1397,6 +1462,84 @@ pub(super) mod checkpoint_cut_test {
         resume: mpsc::Receiver<()>,
     ) {
         CUT.with(|slot| *slot.borrow_mut() = Some((ready, resume)));
+    }
+
+    /// A save that copied a table is not over at its cut. The next one may
+    /// begin there, and must not find the first one in its own way: it copied
+    /// all 16 tables of a load again, with the writers held for 36 seconds.
+    /// A lookup that has an index tree then is still in its way.
+    #[test]
+    fn a_save_after_a_copying_one_writes_only_what_changed() {
+        for lookup in [false, true] {
+            save_after_a_copying_one(lookup);
+        }
+    }
+
+    fn save_after_a_copying_one(lookup: bool) {
+        use crate::storage::unified::store::take_republished_collections;
+        let directory = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join("next.rdb"))
+                    .with_memory_budget(1024 * 1024 * 1024)
+                    .with_bounded_disk_residency(true)
+                    .with_auto_checkpoint(0),
+            )
+            .unwrap(),
+        );
+        db.execute_query("CREATE TABLE copied (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        db.execute_query("CREATE INDEX copied_by_v ON copied (v)")
+            .unwrap();
+        let insert = |ids: std::ops::Range<i64>| {
+            let rows = ids
+                .map(|id| format!("({id}, {id})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            db.execute_query(&format!("INSERT INTO copied (id, v) VALUES {rows}"))
+                .unwrap();
+        };
+        for first in (0..5_000).step_by(500) {
+            insert(first..first + 500);
+        }
+        let (ready, cut) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        let copying = Arc::clone(&db);
+        let copying = thread::spawn(move || {
+            CUT.set(Some((ready, proceed)));
+            copying.checkpoint_local().unwrap();
+        });
+        cut.recv_timeout(Duration::from_secs(60)).expect("the cut");
+        let store = db.db().store();
+        let told = store.paced_primary_telemetry();
+        assert!(told.cut_accepted >= 1, "nothing was copied: {told:?}");
+
+        let entries = lookup.then(|| store.hold_index_trees_for_test("copied"));
+        let before = entries.as_ref().map(|entries| entries());
+        insert(5_000..5_010);
+        take_republished_collections();
+        db.checkpoint_local().unwrap();
+        let again = take_republished_collections();
+        assert_eq!(
+            entries.as_ref().map(|entries| entries()),
+            before,
+            "an index changed under its reader"
+        );
+        resume.send(()).unwrap();
+        copying.join().unwrap();
+        let again: Vec<_> = again
+            .iter()
+            .filter_map(|table| table.strip_prefix("copied: "))
+            .collect();
+        let expected = lookup.then_some("a reader holds an index tree");
+        assert_eq!(again, Vec::from_iter(expected), "lookup: {lookup}");
+        let found = db
+            .execute_query("SELECT COUNT(*) AS n FROM copied WHERE v >= 0")
+            .unwrap();
+        assert_eq!(
+            found.result.records[0].get("n"),
+            Some(&reddb_types::Value::Integer(5_010))
+        );
     }
 
     fn open(path: &Path) -> RedDBRuntime {
