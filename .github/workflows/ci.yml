@@ -79,6 +79,11 @@ jobs:
               gh release download v1.62.26 -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-v1.62.26 && chmod +x bin/red-v1.62.26 && bin/red-v1.62.26 --version
               for red in red-v1.62.26 red; do echo "######## $red"; python3 -u scripts/probe-kinds.py --binary "bin/$red" --dir out; done
               exit 0 ;;
+            only-*)     # only-sketch_node or only-sketch_node-old, for the published version
+              which="${CASE#only-}"
+              case "$CASE" in *-old) which="${which%-old}"; gh release download v1.62.26 -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
+              for kind in ${which//_/ }; do options+=(--only "$kind"); done
+              exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
             probe-short) exec python3 -u scripts/probe-short-way.py --binary bin/red --dir out ;;
             kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
             control-kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" --must-find ;;
