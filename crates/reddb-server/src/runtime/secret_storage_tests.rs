@@ -116,8 +116,9 @@ fn no_index_leaves_a_secret_in_plain_text() {
         ] {
             let _ = runtime.execute_query(sql);
         }
+        // In an index on two columns only the first 8 bytes of each could show.
         let needles: Vec<_> = (900..904)
-            .map(|n| (format!("text {n}"), format!("zq{n}secret")))
+            .map(|n| (format!("text {n}"), format!("zq{n}sec")))
             .collect();
         let mut wrong = Vec::new();
         readable(dir.path(), "before a checkpoint", &needles, &mut wrong);

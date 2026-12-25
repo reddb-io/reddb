@@ -209,6 +209,11 @@ mod tests {
             .map(|pair| stored(&[KeyOrder::Signed, KeyOrder::Text], pair))
             .collect();
         assert!(pairs.is_sorted_by(|a, b| a < b));
+
+        // `no_index_leaves_a_secret_in_plain_text` searches for this many letters.
+        let pair = [Value::Integer(1), Value::text("zq901secret")];
+        let key = stored(&[KeyOrder::Signed, KeyOrder::Text], &pair);
+        assert_eq!(&key[8..16], b"zq901sec");
     }
 
     #[test]
