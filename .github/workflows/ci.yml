@@ -62,6 +62,7 @@ jobs:
           github-token: ${{ github.token }}
       - name: Kill it
         env:
+          GH_TOKEN: ${{ github.token }}
           CASE: ${{ matrix.case }}
           KILLS: ${{ inputs.kills }}
           SEED: ${{ inputs.seed }}
@@ -74,6 +75,10 @@ jobs:
             *power*|*pages*|*no-fsync|flush-*) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
           esac
           case "$CASE" in
+            probe-kinds)
+              gh release download v1.62.26 -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-v1.62.26 && chmod +x bin/red-v1.62.26 && bin/red-v1.62.26 --version
+              for red in red-v1.62.26 red; do echo "######## $red"; python3 -u scripts/probe-kinds.py --binary "bin/$red" --dir out; done
+              exit 0 ;;
             probe-short) exec python3 -u scripts/probe-short-way.py --binary bin/red --dir out ;;
             kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
             control-kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" --must-find ;;
