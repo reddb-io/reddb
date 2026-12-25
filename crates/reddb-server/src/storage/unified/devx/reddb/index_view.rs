@@ -243,7 +243,8 @@ mod tests {
         run(&runtime, &["SELECT * FROM small WHERE name LIKE 'b%'"]);
         for sql in [
             "SELECT * FROM small WHERE name LIKE 'a%'",
-            "SELECT name, COUNT(*) FROM small WHERE id > 0 GROUP BY name",
+            "SELECT s.name FROM small s JOIN large l ON s.id = l.id WHERE s.name = 'a'",
+            "SELECT s.name, l.id FROM small s LEFT JOIN large l ON s.id = l.id ORDER BY s.name",
             "EXPLAIN SELECT * FROM small WHERE id = 1",
             "PUT CONFIG settings mode = 'fast'",
         ] {
