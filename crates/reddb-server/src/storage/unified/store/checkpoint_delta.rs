@@ -1162,6 +1162,21 @@ impl VolumeDeltaCoordinator {
         true
     }
 
+    /// Go on with the pages of the epoch that is `Ready`, without a lock.
+    /// `None` if a checkpoint has taken it.
+    pub(super) fn resume_prewrite_streaming(&self) -> Option<(u64, Vec<u32>)> {
+        let mut state = self.state.lock();
+        let PrewriteEpochState::Ready { epoch, page_ids } = &mut state.prewrite else {
+            return None;
+        };
+        let (epoch, pages) = (*epoch, std::mem::take(page_ids));
+        state.prewrite = PrewriteEpochState::Streaming {
+            epoch,
+            cancel_requested: false,
+        };
+        Some((epoch, pages))
+    }
+
     pub(super) fn is_prewrite_cancel_requested(&self, epoch: u64) -> bool {
         !matches!(
             self.state.lock().prewrite,
@@ -3454,7 +3469,7 @@ impl DurableRows {
 
 /// The row without the deletions of transactions this checkpoint leaves out,
 /// or `None` when it has none of them.
-fn without_excluded_deletions(
+pub(super) fn without_excluded_deletions(
     entity: &UnifiedEntity,
     excluded: &std::collections::HashSet<u64>,
 ) -> Option<UnifiedEntity> {

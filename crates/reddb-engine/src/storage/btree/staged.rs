@@ -207,6 +207,11 @@ impl TreeExchange {
         self.added.len()
     }
 
+    /// The pages that belong to the tree once it is exchanged.
+    pub fn new_pages(&self) -> impl Iterator<Item = u32> + '_ {
+        self.added.iter().map(|&(page_id, _)| page_id)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.added.is_empty() && self.freed.is_empty()
     }
