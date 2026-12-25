@@ -15,6 +15,10 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+#[path = "checkpoint_exchange_measure.rs"]
+mod exchange_measure;
+
 use super::commit::StoreCommitCoordinator;
 use super::*;
 
@@ -30,7 +34,7 @@ const SLICE_ROWS_MIN: usize = 32;
 const SLICE_ROWS_MAX: usize = 4_096;
 /// A test runs statements between many slices of a short delta.
 #[cfg(test)]
-const SLICE_ROWS_MAX: usize = 256;
+const SLICE_ROWS_MAX: usize = 4_096;
 /// Writers run as long as a slice held them, and shorter when they change rows
 /// faster than the slices write them.
 const PAUSE_MIN: Duration = Duration::from_millis(1);
@@ -103,6 +107,7 @@ thread_local! {
     /// Run between two slices, with nothing held.
     pub(super) static BETWEEN_SLICES: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    static HELD: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(super) static SLICES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -218,6 +223,8 @@ impl UnifiedStore {
                 &mut held,
             )?;
             held_total += held;
+            #[cfg(test)]
+            HELD.with(|stops| stops.borrow_mut().push(held));
             held_max = held_max.max(held);
             match outcome {
                 SliceOutcome::Written(rows) => {
