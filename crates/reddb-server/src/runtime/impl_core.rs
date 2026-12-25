@@ -2129,6 +2129,13 @@ impl RedDBRuntime {
                         ("begin", format!("BEGIN — xid={xid} (snapshot isolation)"))
                     }
                     TxnControl::Commit => {
+                        let _turn = match self.turn_to_end(conn_id, true) {
+                            Ok(turn) => turn,
+                            Err(error) => {
+                                self.rollback_connection(conn_id)?;
+                                return Err(error);
+                            }
+                        };
                         let has_vault_writes = self
                             .inner
                             .pending_vault_writes
@@ -2187,12 +2194,15 @@ impl RedDBRuntime {
                             // Undo takes index topology first and must run outside it.
                             let publication = store.vault_publication_lock.lock();
                             if let Err(err) = self
-                                .check_table_row_write_conflicts(
-                                    conn_id,
-                                    &ctx.snapshot,
-                                    &own_xids,
-                                    ctx.isolation,
-                                )
+                                .check_changes_can_be_stored(had_writes)
+                                .and_then(|()| {
+                                    self.check_table_row_write_conflicts(
+                                        conn_id,
+                                        &ctx.snapshot,
+                                        &own_xids,
+                                        ctx.isolation,
+                                    )
+                                })
                                 .and_then(|()| {
                                     self.check_key_write_conflicts(
                                         &written_keys,
@@ -2316,6 +2326,7 @@ impl RedDBRuntime {
                     // any nested ones), revives their tombstones and starts
                     // the named savepoint again with a fresh sub-xid.
                     TxnControl::Savepoint(name) => {
+                        let _turn = self.turn_to_end(conn_id, false)?;
                         match self.inner.transaction_state.savepoint(conn_id, name) {
                             Some(sub) => ("savepoint", format!("SAVEPOINT {name} — sub_xid={sub}")),
                             None => (
@@ -2325,6 +2336,7 @@ impl RedDBRuntime {
                         }
                     }
                     TxnControl::ReleaseSavepoint(name) => {
+                        let _turn = self.turn_to_end(conn_id, false)?;
                         match self
                             .inner
                             .transaction_state
@@ -2341,6 +2353,7 @@ impl RedDBRuntime {
                         }
                     }
                     TxnControl::RollbackToSavepoint(name) => {
+                        let _turn = self.turn_to_end(conn_id, false)?;
                         match self
                             .inner
                             .transaction_state

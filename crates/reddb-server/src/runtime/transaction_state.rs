@@ -12,6 +12,7 @@ impl super::RedDBRuntime {
     }
 
     pub(crate) fn check_transaction_write(&self) -> crate::RedDBResult<()> {
+        self.refuse_ended_transaction()?;
         if self
             .transaction_characteristics()
             .is_some_and(|(_, read_only)| read_only)
