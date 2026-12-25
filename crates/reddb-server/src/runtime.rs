@@ -2243,6 +2243,8 @@ mod impl_core_result_cache_scopes;
 mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
+#[cfg(test)]
+mod locked_rows_tests;
 mod row_reservation;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
@@ -2251,8 +2253,6 @@ pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
 #[cfg(test)]
 mod entity_events_tests;
-#[cfg(test)]
-mod row_by_id_tests;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
@@ -2269,6 +2269,8 @@ pub mod impl_ephemeral;
 mod impl_events;
 mod impl_failover;
 mod insert_wait;
+#[cfg(test)]
+mod row_by_id_tests;
 pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 pub(crate) use impl_fast_path::{ClusterFastKey, FastParamInsertPlan};

@@ -103,8 +103,8 @@ impl RedDBRuntime {
                 held.reservation,
             )
         } else if bulk_table_lock {
-            let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
             let reservations = self.reserve_table_bulk_write(collection)?;
+            let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
             (
                 super::delete_publication::DeleteLocks::TableExclusive(table_guard),
                 reservations,
@@ -120,15 +120,16 @@ impl RedDBRuntime {
                 };
                 logical_ids.extend(version.row);
             }
+            let reservations =
+                self.reserve_table_rows(collection, logical_ids.clone(), false, false)?;
             let locks =
                 super::delete_publication::lock_delete_rows(self, collection, &logical_ids)?;
-            let reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
             (
                 super::delete_publication::DeleteLocks::PerRow(locks),
                 reservations,
             )
         };
-        // Lock order remains topology, row RMW, then store publication.
+        // The order stays: reservation, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
         // In a transaction, no other row than these can be deleted.
         let active_xid = self.write_xid_closing(collection, closes);
