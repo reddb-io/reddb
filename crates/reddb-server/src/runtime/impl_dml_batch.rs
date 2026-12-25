@@ -82,7 +82,7 @@ impl RedDBRuntime {
             )
         };
         // Lock order remains topology, row RMW, then store publication.
-        let _publication = store.vault_publication_lock.lock();
+        let mut store_lock = Some(store.vault_publication_lock.lock());
         let active_xid = self.current_xid();
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
@@ -378,11 +378,45 @@ impl RedDBRuntime {
                 active_xid,
                 row_locks,
             );
+            // Other writers may use the store while this one waits for the
+            // disk. Keys and queues change their rows without the row locks
+            // held here, replicas and branches read them in a fixed order.
+            let wait_unlocked = active_xid.is_none()
+                && self
+                    .db()
+                    .collection_contract_arc(collection)
+                    .is_some_and(|contract| {
+                        matches!(
+                            contract.declared_model,
+                            crate::catalog::CollectionModel::Table(_)
+                                | crate::catalog::CollectionModel::Document
+                        )
+                    })
+                && physical_delete_ids.is_empty()
+                && !super::delete_publication::is_captured()
+                && !published
+                && !versioned_collection
+                && !self.has_graph_contract(collection)
+                && self.primary_replication().is_none()
+                && !self.has_cluster_coordinator()
+                && store.can_wait_unlocked(collection);
+            if wait_unlocked {
+                publication.begin_confirming();
+            }
             let persistence = (|| -> RedDBResult<Vec<UnifiedEntity>> {
                 let entities = publication.apply()?;
                 // Never dirty tree pages before this batch has durable WAL.
                 // Checkpoint and WAL replay merge the resident replacements.
-                self.persist_delete_postimages(collection, &entities)?;
+                if wait_unlocked {
+                    match self.queue_delete_postimages(collection, &entities)? {
+                        Some(pending) => {
+                            publication.complete(pending, || drop(store_lock.take()))?;
+                        }
+                        None => publication.already_written(),
+                    }
+                } else {
+                    self.persist_delete_postimages(collection, &entities)?;
+                }
                 Ok(entities)
             })();
             let entities = match persistence {

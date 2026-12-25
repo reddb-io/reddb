@@ -105,7 +105,7 @@ pub use segment::{
     ZoneColPred, ZoneColPredKind,
 };
 pub use segment_codec::{select_codecs, ColumnSemantics};
-pub(crate) use store::DeferredStoreWalActions;
+pub(crate) use store::{DeferredStoreWalActions, PendingResultCacheAppend};
 pub use store::{StoreError, StoreStats, UnifiedStore, UnifiedStoreConfig};
 pub use ts_block_summary::{
     ClosedBlockSummary, LazyTsBlockSummary, TieBreakOrder, TsBlockTopKStats, TsTopKEntry,

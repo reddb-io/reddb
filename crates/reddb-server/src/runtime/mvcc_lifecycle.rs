@@ -559,7 +559,7 @@ impl RedDBRuntime {
                         }
                     });
                     append
-                        .complete_document_insert(|| writer.commit())
+                        .complete_before_visible(|| writer.commit())
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 }
                 Ok(())
@@ -780,6 +780,24 @@ impl RedDBRuntime {
             store.append_deferred_store_wal_actions(capture.finish().actions)?;
         }
         Ok(())
+    }
+
+    /// [`Self::persist_delete_postimages`] without the wait for the disk: puts
+    /// the whole deletion in the log as one batch. `None`: it is already on
+    /// the disk.
+    pub(super) fn queue_delete_postimages(
+        &self,
+        collection: &str,
+        entities: &[UnifiedEntity],
+    ) -> RedDBResult<Option<crate::storage::unified::PendingResultCacheAppend>> {
+        let capture = DmlWalCapture::begin(self, false);
+        self.persist_delete_postimages(collection, entities)?;
+        let pending = self
+            .db()
+            .store()
+            .enqueue_deferred_store_wal_actions(capture.finish().actions)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        Ok(pending.map(|(pending, _)| pending))
     }
 
     pub(crate) fn with_deferred_store_wal_for_dml<T>(
