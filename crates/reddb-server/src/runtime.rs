@@ -2367,6 +2367,8 @@ mod index_columns;
 mod index_rights;
 mod index_store;
 #[cfg(test)]
+mod bulk_rule_tests;
+#[cfg(test)]
 mod insert_admission_tests;
 pub(crate) mod lock_order;
 #[cfg(test)]
