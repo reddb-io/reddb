@@ -1,6 +1,7 @@
 //! An edge may name its nodes by label. After a checkpoint a node may be only
 //! on disk, and its label must still find it.
 
+use reddb_server::storage::profile::StorageDeployPreset;
 use reddb_server::{RedDBOptions, RedDBRuntime, ReplicationConfig};
 
 const NODES: usize = 2_048;
@@ -18,7 +19,10 @@ fn open(path: &std::path::Path) -> RedDBRuntime {
 /// starts.
 fn open_primary(path: &std::path::Path) -> RedDBRuntime {
     RedDBRuntime::with_options(
-        RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary()),
+        RedDBOptions::persistent(path)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile")
+            .with_replication(ReplicationConfig::primary()),
     )
     .expect("open primary")
 }
