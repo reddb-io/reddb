@@ -3757,6 +3757,8 @@ mod tests {
             found.result.records[0].get("c"),
             Some(&Value::Integer(rows))
         );
+        // Only a file without a log can be scrubbed.
+        rt.graceful_shutdown(true).expect("shutdown");
         drop(rt);
         assert_scrub_clean(path, table);
     }
@@ -3850,15 +3852,25 @@ mod tests {
             {
                 let rt = four_tables_to_copy(&path);
                 let (other, rows) = (rt.clone(), Arc::clone(&written));
-                // Whenever it is the turn of the last table the first one gets
-                // rows: many, then half as many, and so on.
-                let mut more = 6_000;
-                let hook = set_catchup_pass_hook(move |collection, _| {
-                    if collection == "d" && more >= 100 {
+                // Whichever table has the last turn of a round, one that had
+                // its turn gets rows: many, then half as many, and so on.
+                let (mut more, mut in_b, mut turns) = (6_000, 17_000, 0);
+                let hook = set_catchup_pass_hook(move |collection, pass| {
+                    if pass > 0 {
+                        return;
+                    }
+                    turns += 1;
+                    if turns % 4 > 0 {
+                        return;
+                    }
+                    if collection == "a" {
+                        insert_rows(&other, "b", in_b..in_b + more);
+                        in_b += more;
+                    } else {
                         let first = rows.fetch_add(more, Ordering::SeqCst);
                         insert_rows(&other, "a", first..first + more);
-                        more /= 2;
                     }
+                    more /= 2;
                 });
                 let prepared = rt
                     .db()
@@ -3890,8 +3902,13 @@ mod tests {
             {
                 let rt = four_tables_to_copy(&path);
                 let (other, rows) = (rt.clone(), Arc::clone(&written));
+                // Whichever copy comes last leaves the rows of another one.
+                let mut in_b = 17_000;
                 let hook = set_catchup_pass_hook(move |collection, _| {
-                    if collection == "d" {
+                    if collection == "a" {
+                        insert_rows(&other, "b", in_b..in_b + 4_000);
+                        in_b += 4_000;
+                    } else {
                         let first = rows.fetch_add(4_000, Ordering::SeqCst);
                         insert_rows(&other, "a", first..first + 4_000);
                     }
