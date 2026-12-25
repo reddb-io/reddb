@@ -117,6 +117,7 @@ fn eight_writers_read_what_their_snapshot_holds() {
     const WRITERS: u64 = 8;
     const TRANSACTIONS: usize = 25;
     for (setup, (method, on_disk)) in SETUPS.into_iter().enumerate() {
+        let started = std::time::Instant::now();
         let server = Server::start(method, on_disk);
         let (by_index, by_list) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let running = AtomicUsize::new(WRITERS as usize);
@@ -170,6 +171,7 @@ fn eight_writers_read_what_their_snapshot_holds() {
         });
         let (by_index, by_list) = (by_index.into_inner(), by_list.into_inner());
         println!("WRITERS {method}, on disk: {on_disk}: {by_index} reads by index, {by_list} with the list");
+        println!("PART {} {method} disk={on_disk}: {:.2} s", setup + 1, started.elapsed().as_secs_f64());
         assert!(
             by_list > 0,
             "{method}, on disk: {on_disk}: no read used the list"
