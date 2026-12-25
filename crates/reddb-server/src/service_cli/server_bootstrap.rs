@@ -823,6 +823,12 @@ fn attach_env_supervisor(
                     explicit_election_timeout_ms,
                 );
             } else {
+                let is_set = |name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+                if !is_set("REDDB_SUPERVISOR_LEASE_WINDOW_MS")
+                    && !is_set("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS")
+                {
+                    end_lease_with_the_election_timeout(&mut sup_cfg);
+                }
                 keep_owners_for_their_lease(&mut cluster_cfg, &sup_cfg);
             }
             let inventory = if managed {
@@ -1403,6 +1409,20 @@ fn failover_after_lease_ms(sup_cfg: &crate::replication::supervisor::SupervisorC
         .saturating_add(sup_cfg.lease_safety_margin_ms.max(1_000))
 }
 
+/// Without a leader the members elect a new one after the election timeout. A
+/// longer lease only keeps the ranges of a dead owner closed for longer.
+fn end_lease_with_the_election_timeout(
+    sup_cfg: &mut crate::replication::supervisor::SupervisorConfig,
+) {
+    let lease_ms = sup_cfg
+        .election_timeout_base_ms
+        .max(sup_cfg.heartbeat_interval_ms.saturating_mul(5));
+    sup_cfg.lease_window_ms = sup_cfg.lease_window_ms.min(lease_ms);
+    sup_cfg.lease_safety_margin_ms = sup_cfg
+        .lease_safety_margin_ms
+        .min(sup_cfg.lease_window_ms / 2);
+}
+
 /// The same limit for a cluster without `REDDB_CLUSTER_VOTERS`. A lower
 /// `REDDB_CLUSTER_FAILOVER_MS` is raised, because such a cluster has no check
 /// that refuses it.
@@ -1593,6 +1613,32 @@ mod tests {
                 plaintext_listener_needs_warning(&descriptor, true),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn a_dead_owner_is_replaced_soon_after_the_election_timeout() {
+        use crate::cluster::ClusterConfig;
+        use crate::replication::supervisor::SupervisorConfig;
+        use crate::replication::FailoverProfile;
+
+        for (profile, lease_ms, failover_ms) in [
+            (FailoverProfile::CONSERVATIVE, 30_000, 45_000),
+            (FailoverProfile::BALANCED, 10_000, 15_000),
+            (FailoverProfile::AGGRESSIVE, 5_000, 7_500),
+        ] {
+            let mut sup_cfg = SupervisorConfig::from_failover_profile(
+                "n1",
+                "127.0.0.1:6101",
+                Vec::new(),
+                profile,
+            );
+            let mut cfg = ClusterConfig::new("cluster-1", "n1", "", "", "", Vec::new());
+            end_lease_with_the_election_timeout(&mut sup_cfg);
+            keep_owners_for_their_lease(&mut cfg, &sup_cfg);
+            assert_eq!(sup_cfg.lease_window_ms, lease_ms);
+            assert_eq!(cfg.failover_unreachable_ms, failover_ms);
+            assert!(sup_cfg.heartbeat_interval_ms * 2 <= sup_cfg.lease_safety_margin_ms);
         }
     }
 
