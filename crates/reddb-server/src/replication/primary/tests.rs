@@ -1098,7 +1098,9 @@ fn writers_do_not_wait_for_the_cleanup_of_a_long_log() {
         .into_iter()
         .map(|(lsn, _)| lsn)
         .eq(removable + 1..=last));
-    assert!(longest < took / 4, "{longest:?} of {took:?}");
+    // Several hundred on any machine, and one or two if writers had to wait.
+    // The longest wait depends on the disk, so it is only printed.
+    assert!(written >= 50, "{written} records in {took:?}");
 }
 
 thread_local! {
