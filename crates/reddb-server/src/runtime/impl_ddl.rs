@@ -3147,6 +3147,17 @@ impl RedDBRuntime {
             });
         }
 
+        // It removes the stored rows themselves, and no ROLLBACK could bring
+        // them back.
+        if self.current_xid().is_some() {
+            return Err(RedDBError::InvalidOperation(format!(
+                "TRUNCATE is not supported inside an explicit transaction, because a \
+                 ROLLBACK can't undo it. Use DELETE FROM {}, or run \
+                 TRUNCATE outside the transaction",
+                query.name
+            )));
+        }
+
         // Count before wiping so we can emit the aggregated truncate event.
         let affected = self.truncate_collection_entities(&query.name)?;
         // Emit 1 truncate event (not N delete events) for event-enabled collections.
@@ -4321,6 +4332,79 @@ mod tests {
             .execute_query("INSERT INTO clean (id, holder) VALUES ('a', 'again')")
             .expect_err("a duplicate of a row on disk");
         assert!(error.to_string().contains("idx_clean_id"), "{error}");
+    }
+
+    /// `ROLLBACK` did not bring the rows back (B-871).
+    #[test]
+    fn truncate_in_a_transaction_is_refused_and_keeps_the_rows() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        for (kind, fill, read) in [
+            (
+                "TABLE",
+                &[
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY) WITH EVENTS TO sent",
+                    "INSERT INTO t (id) VALUES (1), (2) SUPPRESS EVENTS",
+                ][..],
+                "SELECT * FROM t",
+            ),
+            (
+                "DOCUMENT",
+                &[
+                    "CREATE DOCUMENT t",
+                    r#"INSERT INTO t DOCUMENT VALUES ({"id":1}), ({"id":2})"#,
+                    "ALTER TABLE t ENABLE EVENTS TO sent",
+                ],
+                "SELECT * FROM t",
+            ),
+            (
+                "QUEUE",
+                &[
+                    "CREATE QUEUE sent",
+                    "CREATE QUEUE t",
+                    "QUEUE PUSH t 'a'",
+                    "QUEUE PUSH t 'b'",
+                ],
+                "QUEUE PEEK t 10",
+            ),
+        ] {
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                let result = runtime.execute_query(sql);
+                clear_current_connection_id();
+                result
+            };
+            let found = |sql: &str| run(2, sql).expect(sql).result.records.len();
+            for sql in fill {
+                run(2, sql).expect(sql);
+            }
+            let truncate = format!("TRUNCATE {kind} t");
+            for steps in [
+                &[truncate.as_str(), "ROLLBACK"][..],
+                &[
+                    "SAVEPOINT s",
+                    &truncate,
+                    "ROLLBACK TO SAVEPOINT s",
+                    "COMMIT",
+                ],
+            ] {
+                run(1, "BEGIN").expect("begin");
+                for sql in steps {
+                    let result = run(1, sql);
+                    if *sql == truncate && kind != "QUEUE" {
+                        let error = result.expect_err(sql).to_string();
+                        assert!(error.contains("inside an explicit transaction"), "{error}");
+                        assert!(error.contains("DELETE FROM t"), "{error}");
+                    } else {
+                        result.expect(sql);
+                    }
+                }
+                assert_eq!(found(read), 2, "{kind}: {steps:?}");
+                assert_eq!(found("QUEUE PEEK sent 10"), 0, "{kind}: {steps:?}");
+            }
+            run(1, &truncate).expect("without a transaction");
+            assert_eq!(found(read), 0, "{kind}");
+        }
     }
 
     struct TruncateCase {
