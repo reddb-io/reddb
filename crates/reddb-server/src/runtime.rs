@@ -2278,6 +2278,7 @@ pub(crate) use impl_timeseries::{
 pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
 mod impl_tree;
 mod impl_vcs;
+mod index_columns;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
@@ -2303,6 +2304,8 @@ mod cold_keyed_models;
 mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
+#[cfg(test)]
+mod index_columns_tests;
 #[cfg(test)]
 mod index_intersection_memory;
 #[cfg(test)]
