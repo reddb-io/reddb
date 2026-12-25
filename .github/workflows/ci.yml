@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  one:
-    name: Log at a start, with and without
+  failed:
+    name: Failed writes
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 27b1a1c7e3545331548225dac7db7ec189c40c6e
+          ref: 07a46367935d7955039db88b2e5c40afb29b6019
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,12 +37,64 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: With the repair
+      - name: Writes that the log refuses
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --test wal_vfs -E 'test(records_read_at_a_start) | test(a_log_that_cannot_be_flushed) | test(a_failed_header_sync_stops) | test(a_failed_final_sync_stops)'
-      - name: The files as on main
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(failed_write_tests)'
+  all:
+    name: Failed writes, all server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 07a46367935d7955039db88b2e5c40afb29b6019
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Tests
         if: always()
-        run: git fetch -q --depth 1 origin c2660dad7dc4086c895b5a6c08da967bf9ca32cb; git checkout FETCH_HEAD -- crates/reddb-engine/src/storage/pager.rs crates/reddb-server/src/storage/wal/writer.rs; git status --short
-      - name: All four must fail
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
+  clippy:
+    name: Failed writes Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 07a46367935d7955039db88b2e5c40afb29b6019
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - name: Clippy
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --test wal_vfs -E 'test(records_read_at_a_start) | test(a_log_that_cannot_be_flushed) | test(a_failed_header_sync_stops) | test(a_failed_final_sync_stops)' 2>&1 | tee out.txt || true; grep -q '4 failed' out.txt
+        run: cargo clippy --locked --all -- -D warnings
