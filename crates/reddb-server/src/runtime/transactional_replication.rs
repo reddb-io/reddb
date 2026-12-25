@@ -2977,7 +2977,10 @@ impl RedDBRuntime {
 /// view they belong to gets another definition, for example in an open
 /// transaction. Sent after that, they would bring back the collection or the
 /// old rows on the replicas. The caller holds the publication lock.
-fn forget_outdated_rows(store: &UnifiedStore, records: &mut Vec<ChangeRecord>) -> RedDBResult<()> {
+pub(super) fn forget_outdated_rows(
+    store: &UnifiedStore,
+    records: &mut Vec<ChangeRecord>,
+) -> RedDBResult<()> {
     use super::continuous_materialized_view::{load, of_refresh};
     let is_current = |record: &ChangeRecord| -> RedDBResult<bool> {
         if !matches!(

@@ -2456,6 +2456,7 @@ mod record_search;
 mod red_schema;
 pub mod repair_secrets;
 pub(crate) mod request_connection;
+mod tree_writer;
 pub(crate) use red_schema::{
     render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection,
 };
