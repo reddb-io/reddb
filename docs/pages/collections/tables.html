@@ -52,6 +52,13 @@ INSERT INTO visits (id, page, seen_at) VALUES (1, '/', 100), (2, '/docs', 200);
 SELECT page, seen_at FROM visits ORDER BY seen_at DESC LIMIT 10;</code></pre>
 <p>In a table with 100,000 rows, such a query took 0.7 ms with the index and 219 ms without it. See <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/query/make-queries-fast.md">Make queries fast</a> for more indexes and for the statements that still read the whole table.</p>
 
+<h2 id="large-loads">Load many rows</h2>
+<p><strong>Choose a primary key that grows,</strong> and a load stays fast while the table gets larger: a counter, <code>UUIDV7()</code>, or a text such as <code>order-000123</code>. New keys then share a few pages at the end of the index.</p>
+<pre><code class="language-sql">CREATE TABLE sales (id UUID DEFAULT uuidv7() PRIMARY KEY, cents INT);
+INSERT INTO sales (cents) VALUES (1200), (950), (400);</code></pre>
+<p>Eight clients that sent 500 rows in each <code>INSERT</code> stored 10 million rows at about 108,000 rows per second, on a server with 2 processor cores. Random keys, such as UUID v4, change pages all over the index, so a large load with them is slower.</p>
+<p><strong>This holds for new tables and new indexes.</strong> A table that exists keeps the index of its primary key as it is. To get the faster load, create a new table and copy the rows into it.</p>
+
 <h2 id="quoted-names">Column names that are SQL words</h2>
 <p>Some column names are also SQL words, such as <code>path</code>, <code>level</code>, <code>key</code>, <code>data</code> or <code>group</code>. <strong>Write such a column name in double quotes everywhere, in <code>CREATE TABLE</code> and in every <code>INSERT</code>.</strong></p>
 <pre><code class="language-sql">CREATE TABLE files (id INT PRIMARY KEY, "path" TEXT, "level" INT);
