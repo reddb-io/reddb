@@ -198,7 +198,7 @@ fn server_does_not_own_main_wal_file_header() {
 
     let reader = read(root.join("crates/reddb-server/src/storage/wal/reader.rs"));
     assert!(
-        reader.contains("reddb_file::decode_wal_file_header"),
+        reader.contains("reddb_file::read_wal_file_header"),
         "WAL reader should validate file headers through reddb-file"
     );
     let writer = read(root.join("crates/reddb-server/src/storage/wal/writer.rs"));

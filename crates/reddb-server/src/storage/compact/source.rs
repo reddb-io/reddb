@@ -102,9 +102,9 @@ impl Source {
                 Ok(stat) => {
                     ensure(stat.is_file(), "WAL must be a regular file")?;
                     let mut wal_file = File::open(&wal)?;
-                    let mut data = [0; f::WAL_FILE_HEADER_BYTES];
-                    wal_file.read_exact(&mut data)?;
-                    let decoded = f::decode_wal_file_header(&data)?;
+                    let Some(decoded) = f::read_wal_file_header(&mut wal_file)? else {
+                        continue;
+                    };
                     let has_pending = super::wal_file_has_pending_records_after_header(
                         &mut wal_file,
                         stat.len(),

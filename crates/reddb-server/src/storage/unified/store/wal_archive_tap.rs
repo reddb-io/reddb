@@ -434,12 +434,14 @@ impl super::UnifiedStore {
 }
 
 /// Logical frames replay on any physical layout; page ownership, page images,
-/// and checkpoint markers describe this node's file and stay local.
+/// checkpoint markers and the marks of the waves describe this node's file and
+/// stay local.
 pub(crate) fn archived_record(record: &WalRecord) -> bool {
-    !matches!(
-        record,
+    match record {
         WalRecord::PageOwnership { .. }
-            | WalRecord::FullPageImage { .. }
-            | WalRecord::Checkpoint { .. }
-    )
+        | WalRecord::FullPageImage { .. }
+        | WalRecord::Checkpoint { .. } => false,
+        WalRecord::TxCommitBatch { tx_id, actions } => *tx_id != 0 || !actions.is_empty(),
+        _ => true,
+    }
 }
