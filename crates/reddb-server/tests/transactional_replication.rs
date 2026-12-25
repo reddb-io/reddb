@@ -13,6 +13,19 @@ fn is_catalog_create_envelope(record: &reddb_server::replication::cdc::ChangeRec
             .is_some_and(ChangeOperation::is_catalog_create)
 }
 
+/// Closes the log file, so that a test can take it away. Records still on their
+/// way would open it again, and later ones would go into the file taken away.
+fn close_spool(replication: &reddb_server::replication::primary::PrimaryReplication) {
+    replication
+        .sync_durable_projections()
+        .expect("the records reach the files");
+    replication
+        .logical_wal_spool
+        .as_ref()
+        .expect("logical WAL spool")
+        .close_writer();
+}
+
 fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
     let mut records = every_logical_record(runtime);
     records.retain(|record| !is_catalog_create_envelope(record));
@@ -953,13 +966,7 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
         .expect("schema");
     let schema = primary.primary_logical_head_lsn();
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
-    primary
-        .primary_replication()
-        .expect("primary replication")
-        .logical_wal_spool
-        .as_ref()
-        .expect("logical WAL spool")
-        .close_writer();
+    close_spool(&primary.primary_replication().expect("primary replication"));
     let saved = directory.path().join("saved.spool");
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
@@ -1057,13 +1064,7 @@ fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
     run("QUEUE PUSH jobs BATCH ('one', 'two', 'three')");
     let before = primary.primary_logical_head_lsn();
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
-    primary
-        .primary_replication()
-        .expect("primary replication")
-        .logical_wal_spool
-        .as_ref()
-        .expect("logical WAL spool")
-        .close_writer();
+    close_spool(&primary.primary_replication().expect("primary replication"));
     let saved = directory.path().join("saved.spool");
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
@@ -1365,10 +1366,7 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
     // on the asynchronous background offload path.
     let _stream_guard = repl.register_active_wal_stream();
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
-    repl.logical_wal_spool
-        .as_ref()
-        .expect("logical WAL spool")
-        .close_writer();
+    close_spool(&repl);
     let saved = directory.path().join("saved.spool");
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
