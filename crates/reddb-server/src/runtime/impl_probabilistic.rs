@@ -2483,6 +2483,12 @@ mod recovery_tests {
         }
     }
 
+    fn options_in(directory: &tempfile::TempDir) -> RedDBOptions {
+        RedDBOptions::persistent(directory.path().join("data.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+    }
+
     fn answers(runtime: &RedDBRuntime) -> [String; 3] {
         [
             ("SKETCH COUNT frequencies 'red'", "estimate"),
@@ -2524,7 +2530,7 @@ mod recovery_tests {
         ] {
             let what = format!("{:?}, then {:?}", first.role, second.role);
             let directory = tempfile::tempdir().expect("directory");
-            let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+            let options = options_in(&directory);
             let open = |replication: &crate::replication::ReplicationConfig| {
                 let options = options.clone().with_replication(replication.clone());
                 RedDBRuntime::with_options(options)
@@ -2578,7 +2584,7 @@ mod recovery_tests {
     #[test]
     fn logs_of_older_versions_start_and_count_once() {
         let directory = tempfile::tempdir().expect("directory");
-        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let options = options_in(&directory);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
         run_all(&runtime, CREATE_ALL);
         runtime.checkpoint().expect("checkpoint");
@@ -2607,7 +2613,7 @@ mod recovery_tests {
     #[test]
     fn a_checkpoint_leaves_unchanged_sketches_alone() {
         let directory = tempfile::tempdir().expect("directory");
-        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let options = options_in(&directory);
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
         run_all(&runtime, CREATE_ALL);
         run_all(&runtime, &["SKETCH ADD frequencies 'red' 1"]);

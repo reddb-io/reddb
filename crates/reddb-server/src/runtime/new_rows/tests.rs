@@ -3,7 +3,10 @@ use crate::{RedDBOptions, RedDBRuntime};
 use std::sync::atomic::Ordering;
 
 fn primary(directory: &tempfile::TempDir) -> RedDBRuntime {
+    // The files of a server, not the single one of an embedded database.
     let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
+        .with_memory_budget(64 * 1024 * 1024)
+        .with_bounded_disk_residency(true)
         .with_replication(crate::replication::ReplicationConfig::primary());
     RedDBRuntime::with_options(options).expect("primary")
 }
@@ -304,8 +307,6 @@ fn removed_rows_reach_the_replicas_once() {
         let runtime = primary(&directory);
         for sql in &setup {
             run(&runtime, sql);
-            // A new primary has no file for the definition of a tree yet.
-            runtime.checkpoint().expect("checkpoint");
         }
         let before = ids(&runtime);
         let from = runtime
