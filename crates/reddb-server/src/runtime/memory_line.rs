@@ -159,7 +159,7 @@ impl RedDBRuntime {
     }
 
     /// Whether the rows of this server can't leave its memory.
-    fn keeps_rows_in_memory(&self) -> bool {
+    pub(super) fn keeps_rows_in_memory(&self) -> bool {
         let store = self.db().store();
         store.config().resident_memory_bytes_max.is_none()
     }
