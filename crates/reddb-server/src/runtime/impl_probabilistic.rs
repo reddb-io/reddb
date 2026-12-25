@@ -297,9 +297,15 @@ impl RedDBRuntime {
                 }
                 true
             })?;
+            // Older versions could be killed after a row and before its record
+            // for the replicas. The first checkpoint writes every row again.
+            let send_again = self.primary_replication().is_some();
             for (name, (_, kind, payload)) in latest_by_name {
                 self.install_probabilistic_state(&kind, &name, payload.as_deref());
-                self.mark_sketch_saved(&kind, &name);
+                match prob_wal_kind_for_tag(&kind) {
+                    Some(kind) if send_again => self.mark_sketch_unsaved(kind, &name),
+                    _ => self.mark_sketch_saved(&kind, &name),
+                }
                 stored.insert(name);
             }
         }
@@ -903,14 +909,36 @@ impl RedDBRuntime {
         bytes: Option<&[u8]>,
     ) -> RedDBResult<()> {
         self.ensure_sketches_state_collection()?;
+        // Until the row and its record are written: if one of them fails, the
+        // next checkpoint tries again.
+        if let Some(kind) = prob_wal_kind_for_tag(kind_tag) {
+            self.mark_sketch_unsaved(kind, name);
+        }
         let (old_rows, max_version) = self.sketch_state_rows(name)?;
-        let next_version = max_version.saturating_add(1);
+        let entity = Self::sketch_state_row(kind_tag, name, max_version.saturating_add(1), bytes);
         let store = self.inner.db.snapshot().store();
+        let (collection, kind) = (SKETCHES_STATE_COLLECTION, "probabilistic_state");
+        let (id, records) = self.add_row(collection, kind, false, || {
+            store
+                .insert_auto(collection, entity)
+                .map_err(|err| RedDBError::Internal(err.to_string()))
+        })?;
+        self.announce_new_row(collection, kind, id, records)?;
+        self.mark_sketch_saved(kind_tag, name);
+        self.remove_sketch_rows(collection, &old_rows)
+    }
+
+    fn sketch_state_row(
+        kind_tag: &str,
+        name: &str,
+        version: u64,
+        bytes: Option<&[u8]>,
+    ) -> UnifiedEntity {
         let value_field = match bytes {
             Some(raw) => Value::Blob(raw.to_vec()),
             None => Value::Null,
         };
-        let entity = UnifiedEntity::new(
+        UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
                 table: std::sync::Arc::from(SKETCHES_STATE_COLLECTION),
@@ -927,7 +955,7 @@ impl RedDBRuntime {
                         ),
                         (
                             PROB_STATE_VERSION_FIELD.to_string(),
-                            Value::UnsignedInteger(next_version),
+                            Value::UnsignedInteger(version),
                         ),
                         ("value".to_string(), value_field),
                     ]
@@ -936,16 +964,7 @@ impl RedDBRuntime {
                 )),
                 schema: None,
             }),
-        );
-        let (collection, kind) = (SKETCHES_STATE_COLLECTION, "probabilistic_state");
-        let (id, records) = self.add_row(collection, kind, false, || {
-            store
-                .insert_auto(collection, entity)
-                .map_err(|err| RedDBError::Internal(err.to_string()))
-        })?;
-        self.announce_new_row(collection, kind, id, records)?;
-        self.mark_sketch_saved(kind_tag, name);
-        self.remove_sketch_rows(collection, &old_rows)
+        )
     }
 
     /// Remove any legacy `probabilistic.*` row from `red.config` if an upgraded
@@ -2581,6 +2600,49 @@ mod recovery_tests {
         }
     }
 
+    fn open_replica(directory: &tempfile::TempDir) -> RedDBRuntime {
+        let options = options_in(directory).with_background_work(false);
+        let runtime = RedDBRuntime::with_options(options).expect("replica");
+        let primary_addr = "127.0.0.1:1".to_string();
+        let role = crate::replication::ReplicationRole::Replica { primary_addr };
+        runtime.write_gate().set_role(role);
+        runtime
+    }
+
+    /// Applies what the log of the primary has beyond `applier`.
+    fn follow(
+        primary: &RedDBRuntime,
+        applier: &crate::replication::logical::LogicalChangeApplier,
+        replica: &RedDBRuntime,
+        one_by_one: bool,
+    ) {
+        use crate::replication::cdc::ChangeRecord;
+        let log = primary.primary_replication().expect("primary");
+        let records = log
+            .wal_buffer
+            .read_since(applier.last_applied_lsn(), usize::MAX);
+        let changes: Vec<_> = records
+            .iter()
+            .map(|(_, bytes)| ChangeRecord::decode(bytes).expect("record"))
+            .collect();
+        for change in &changes {
+            applier
+                .apply(
+                    &replica.db(),
+                    change,
+                    crate::replication::logical::ApplyMode::Replica,
+                )
+                .expect("apply");
+            super::super::impl_replica_loop::sync_replicated_change_aux_state(replica, change);
+            if one_by_one {
+                replica.drop_own_sketch_rows(std::slice::from_ref(change));
+            }
+        }
+        if !one_by_one {
+            replica.drop_own_sketch_rows(&changes);
+        }
+    }
+
     const CREATE_ALL: &[&str] = &[
         "CREATE SKETCH frequencies",
         "CREATE HLL visitors",
@@ -2685,43 +2747,16 @@ mod recovery_tests {
     /// version than the rows it gets.
     #[test]
     fn a_replica_shows_the_sketch_of_its_primary_after_a_restart() {
-        use crate::replication::cdc::ChangeRecord;
-        use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
+        use crate::replication::logical::LogicalChangeApplier;
         let directories = [(); 2].map(|_| tempfile::tempdir().expect("directory"));
         let primary = options_in(&directories[0])
             .with_replication(crate::replication::ReplicationConfig::primary());
         let primary = RedDBRuntime::with_options(primary).expect("primary");
-        let open = || {
-            let options = options_in(&directories[1]).with_background_work(false);
-            let runtime = RedDBRuntime::with_options(options).expect("replica");
-            let primary_addr = "127.0.0.1:1".to_string();
-            let role = crate::replication::ReplicationRole::Replica { primary_addr };
-            runtime.write_gate().set_role(role);
-            runtime
-        };
+        let open = || open_replica(&directories[1]);
         let replica = open();
         let applier = LogicalChangeApplier::new(0);
         let follow = |replica: &RedDBRuntime, one_by_one: bool| {
-            let log = primary.primary_replication().expect("primary");
-            let records = log
-                .wal_buffer
-                .read_since(applier.last_applied_lsn(), usize::MAX);
-            let changes: Vec<_> = records
-                .iter()
-                .map(|(_, bytes)| ChangeRecord::decode(bytes).expect("record"))
-                .collect();
-            for change in &changes {
-                applier
-                    .apply(&replica.db(), change, ApplyMode::Replica)
-                    .expect("apply");
-                super::super::impl_replica_loop::sync_replicated_change_aux_state(replica, change);
-                if one_by_one {
-                    replica.drop_own_sketch_rows(std::slice::from_ref(change));
-                }
-            }
-            if !one_by_one {
-                replica.drop_own_sketch_rows(&changes);
-            }
+            follow(&primary, &applier, replica, one_by_one)
         };
         run_all(&primary, CREATE_ALL);
         run_all(&primary, &["FILTER ADD seen 'carol'"]);
@@ -2762,6 +2797,162 @@ mod recovery_tests {
         assert!(replica.execute_query("HLL COUNT visitors").is_err());
     }
 
+    /// A kill between the row of a change and its record: the replicas get the
+    /// sketch with the first checkpoint after the start.
+    #[test]
+    fn a_replica_gets_a_change_that_a_kill_kept_from_it() {
+        use crate::replication::logical::LogicalChangeApplier;
+        let directories = [(); 2].map(|_| tempfile::tempdir().expect("directory"));
+        let options = options_in(&directories[0])
+            .with_replication(crate::replication::ReplicationConfig::primary());
+        let open = || RedDBRuntime::with_options(options.clone()).expect("primary");
+        let replica = open_replica(&directories[1]);
+        let primary = open();
+        run_all(&primary, CREATE_ALL);
+        run_all(
+            &primary,
+            &[
+                "CREATE HLL dropped",
+                "SKETCH ADD frequencies 'red' 1",
+                "HLL ADD visitors 'alice' 'bob'",
+            ],
+        );
+        follow(&primary, &LogicalChangeApplier::new(0), &replica, true);
+        assert_eq!(answers(&replica), ["1", "2", "false"]);
+        run_all(&replica, &["HLL COUNT dropped"]);
+
+        let changed = {
+            let state = &primary.inner.probabilistic;
+            let mut sketches = state.sketches.write();
+            let sketch = sketches.get_mut("frequencies").expect("sketch");
+            sketch.add(b"red", 5);
+            let mut hlls = state.hlls.write();
+            let hll = hlls.get_mut("visitors").expect("hll");
+            hll.add(b"carol");
+            let mut filters = state.filters.write();
+            let filter = filters.get_mut("seen").expect("filter");
+            assert!(filter.insert(b"carol"));
+            [
+                ("sketch", "frequencies", Some(sketch.as_bytes())),
+                ("hll", "visitors", Some(hll.as_bytes().to_vec())),
+                ("filter", "seen", Some(filter.as_bytes())),
+                ("hll", "dropped", None),
+            ]
+        };
+        for (kind, name, bytes) in changed {
+            let (_, version) = primary.sketch_state_rows(name).expect("rows");
+            let row = RedDBRuntime::sketch_state_row(kind, name, version + 1, bytes.as_deref());
+            let store = primary.inner.db.snapshot().store();
+            store
+                .insert_auto(super::SKETCHES_STATE_COLLECTION, row)
+                .expect("row");
+        }
+        drop(primary);
+        // Until then a replica keeps what it had, also after a restart.
+        drop(replica);
+        let replica = open_replica(&directories[1]);
+        assert_eq!(answers(&replica), ["1", "2", "false"]);
+
+        let primary = open();
+        assert_eq!(answers(&primary), ["6", "3", "true"]);
+        primary.checkpoint().expect("checkpoint");
+        follow(&primary, &LogicalChangeApplier::new(0), &replica, true);
+        assert_eq!(answers(&replica), ["6", "3", "true"]);
+        for runtime in [&primary, &replica] {
+            let error = runtime.execute_query("HLL COUNT dropped");
+            let error = error.err().expect("a dropped sketch");
+            assert!(error.to_string().contains("not found"), "{error}");
+        }
+        // From now on a checkpoint writes only what changed.
+        let rows = |name| primary.sketch_state_rows(name).expect("rows");
+        let before = ["frequencies", "visitors", "seen", "dropped"].map(rows);
+        primary.checkpoint().expect("checkpoint");
+        assert_eq!(
+            ["frequencies", "visitors", "seen", "dropped"].map(rows),
+            before
+        );
+    }
+
+    /// A sketch without its row, and a change of it in the log. The recovery
+    /// refuses the folder. The server starts, and every read of that sketch is
+    /// an error, never an empty answer or a zero.
+    #[test]
+    fn a_lost_sketch_is_an_error_for_the_recovery_and_for_every_read() {
+        let directory = tempfile::tempdir().expect("directory");
+        let source = directory.path().join("data.rdb");
+        let options = RedDBOptions::persistent(&source)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let changes = [
+            ("frequencies", "SKETCH ADD frequencies 'red' 1"),
+            ("visitors", "HLL ADD visitors 'alice'"),
+            ("seen", "FILTER ADD seen 'carol'"),
+        ];
+        for (number, (lost, _)) in changes.iter().enumerate() {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            if number == 0 {
+                run_all(&runtime, CREATE_ALL);
+            }
+            runtime.checkpoint().expect("checkpoint");
+            for (_, change) in &changes[number..] {
+                run_all(&runtime, &[*change]);
+            }
+            let (rows, _) = runtime.sketch_state_rows(lost).expect("rows");
+            assert_eq!(rows.len(), 1, "{lost}");
+            runtime
+                .remove_sketch_rows(super::SKETCHES_STATE_COLLECTION, &rows)
+                .expect("remove");
+            drop(runtime);
+
+            let recovered = directory.path().join(lost);
+            let error = crate::storage::compact::recover_paged_wal(&source, &recovered)
+                .expect_err("a change is lost");
+            let error = error.to_string();
+            assert!(
+                error.contains("no base state") && error.contains(lost),
+                "{error}"
+            );
+            assert!(!recovered.join("data.rdb").exists(), "{lost}");
+
+            for after_a_checkpoint in [false, true] {
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("start");
+                let questions: &[&str] = match *lost {
+                    "frequencies" => &[
+                        "SKETCH COUNT frequencies 'red'",
+                        "SKETCH INFO frequencies",
+                        "SELECT FREQ('red') FROM frequencies",
+                        "SKETCH ADD frequencies 'red' 1",
+                    ],
+                    "visitors" => &[
+                        "HLL COUNT visitors",
+                        "HLL INFO visitors",
+                        "SELECT CARDINALITY FROM visitors",
+                        "HLL ADD visitors 'alice'",
+                    ],
+                    _ => &[
+                        "FILTER CHECK seen 'carol'",
+                        "FILTER COUNT seen",
+                        "FILTER INFO seen",
+                        "SELECT CONTAINS('carol') FROM seen",
+                        "FILTER ADD seen 'carol'",
+                    ],
+                };
+                for question in questions {
+                    let error = match runtime.execute_query(question) {
+                        Ok(answer) => panic!("{question}: {:?}", answer.result.records),
+                        Err(error) => error.to_string(),
+                    };
+                    assert!(
+                        error.contains("not found"),
+                        "{question}, {after_a_checkpoint}: {error}"
+                    );
+                }
+                runtime.checkpoint().expect("checkpoint");
+                drop(runtime);
+            }
+        }
+    }
+
     /// What older versions could leave: a filter without room, and an element
     /// for it in the log.
     #[test]
@@ -2792,6 +2983,62 @@ mod recovery_tests {
             let found = runtime.execute_query(&sql).expect(&sql);
             let found = found.result.records[0].get("exists").expect("exists");
             assert_eq!(found.display_string(), "true", "{sql}");
+        }
+    }
+
+    /// A refused element once pushed out another one, which was then missing.
+    #[test]
+    fn a_refused_element_leaves_the_filter_as_it_was() {
+        for replication in [
+            crate::replication::ReplicationConfig::standalone(),
+            crate::replication::ReplicationConfig::primary(),
+        ] {
+            let what = format!("{:?}", replication.role);
+            let directory = tempfile::tempdir().expect("directory");
+            let options = options_in(&directory).with_replication(replication);
+            let open = || RedDBRuntime::with_options(options.clone()).expect("runtime");
+            let mut runtime = open();
+            run_all(&runtime, &["CREATE FILTER small CAPACITY 4"]);
+            let state = |runtime: &RedDBRuntime| {
+                let filters = runtime.inner.probabilistic.filters.read();
+                filters["small"].as_bytes()
+            };
+            let mut added = Vec::new();
+            let mut refused = 0;
+            for number in 0..100 {
+                let before = state(&runtime);
+                let sql = format!("FILTER ADD small 'element {number}'");
+                match runtime.execute_query(&sql) {
+                    Ok(_) => added.push(number),
+                    Err(error) => {
+                        assert!(error.to_string().contains("is full"), "{what}: {error}");
+                        assert_eq!(state(&runtime), before, "{what}: {sql}");
+                        refused += 1;
+                    }
+                }
+            }
+            assert!(refused > 0 && !added.is_empty(), "{what}: {added:?}");
+            let full = state(&runtime);
+            for when in [
+                "at once",
+                "after a kill",
+                "after a checkpoint and a restart",
+            ] {
+                if when != "at once" {
+                    drop(runtime);
+                    runtime = open();
+                }
+                assert_eq!(state(&runtime), full, "{what}, {when}");
+                for number in &added {
+                    let sql = format!("FILTER CHECK small 'element {number}'");
+                    let found = runtime.execute_query(&sql).expect(&sql);
+                    let found = found.result.records[0].get("exists").expect("exists");
+                    assert_eq!(found.display_string(), "true", "{what}, {when}: {sql}");
+                }
+                if when == "after a kill" {
+                    runtime.checkpoint().expect("checkpoint");
+                }
+            }
         }
     }
 
