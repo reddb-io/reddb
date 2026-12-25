@@ -186,6 +186,9 @@ fn a_join_with_a_small_side_reads_the_other_table_through_its_index() {
         ("WHERE customer = 42", true),
         ("WHERE customer IN (42, 43) AND region = 'r3'", true),
         ("WHERE name = 'n42' AND total > 100", true),
+        // `<>` leaves most customers, so the few orders are the small side.
+        ("WHERE o.id < 40 AND region <> 'r3'", true),
+        ("WHERE region <> 'r3'", false),
         // Both have it. A joined row shows the key of its first table.
         ("WHERE id = 42", true),
         ("WHERE note = 'x3'", false),

@@ -474,12 +474,24 @@ pub(super) fn try_inputs(
                 })
         })
     };
+    // `<>` accepts almost every row, so it makes no table small.
+    let narrows = |side: usize| {
+        conditions[side].iter().any(|condition| {
+            !matches!(
+                condition,
+                Filter::Compare {
+                    op: CompareOp::Ne,
+                    ..
+                }
+            )
+        })
+    };
     let small = [0, 1]
         .into_iter()
         .filter(|&side| {
             may_be_small[side]
                 && has_index[1 - side]
-                && (!conditions[side].is_empty() || sides[side].rows <= SMALL_SIDE_ROWS_MAX)
+                && (narrows(side) || sides[side].rows <= SMALL_SIDE_ROWS_MAX)
         })
         .min_by_key(|&side| (!has_seek(side), sides[side].rows));
     let Some(small) = small else {
