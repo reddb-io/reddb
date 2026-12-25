@@ -342,6 +342,27 @@ const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
         "INSERT INTO changed (id, n) VALUES (100, 1)",
     ),
     (
+        "insert of a row that expires",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) VALUES (100, 1) WITH EXPIRES AT 9999999999000",
+    ),
+    (
+        "insert of a row with history",
+        &[
+            "CREATE TABLE changed (id INT, n INT)",
+            "ALTER TABLE changed SET VERSIONED = true",
+        ],
+        "INSERT INTO changed (id, n) VALUES (100, 1)",
+    ),
+    (
+        "insert of a row with a foreign key",
+        &[
+            "CREATE TABLE upper (id INT PRIMARY KEY)",
+            "CREATE TABLE changed (id INT, n INT, up INT, FOREIGN KEY (up) REFERENCES upper (id))",
+        ],
+        "INSERT INTO changed (id, n) VALUES (100, 1)",
+    ),
+    (
         "insert of several rows",
         &["CREATE TABLE changed (id INT, n INT)"],
         "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1), (102, 1)",

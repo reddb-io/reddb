@@ -63,6 +63,17 @@ const STATEMENTS: &[(&[&str], &str)] = &[
         "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
     ),
     (
+        &[
+            "CREATE TABLE t (id INT, n INT)",
+            "ALTER TABLE t SET VERSIONED = true",
+        ],
+        "INSERT INTO t (id, n) VALUES (1, 5)",
+    ),
+    (
+        &["CREATE TABLE t (id INT PRIMARY KEY, n INT)"],
+        "INSERT INTO t (id, n) VALUES (1, 5) WITH EXPIRES AT 9999999999000",
+    ),
+    (
         &["CREATE TABLE t (id INT, n INT) WITH EVENTS TO sent"],
         "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
     ),

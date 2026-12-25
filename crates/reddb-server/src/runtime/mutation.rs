@@ -1009,7 +1009,7 @@ impl<'rt> MutationEngine<'rt> {
         // row state either way (see `SnapshotManager::allocate_committed_xid`).
         // xmin=0 is no longer emitted for freshly-written rows.
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
-        let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
+        let mut branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
         let writer_xid = match self.runtime.current_xid() {
             Some(xid) => xid,
             None if versioned => {
@@ -1087,6 +1087,7 @@ impl<'rt> MutationEngine<'rt> {
                 || self.store.config().embedded_wal_path.is_some());
         let mut keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction> =
             None;
+        let mut records = None;
         let (id, deferred_wal, staged_primary) = if can_defer_plain_wal {
             if self.runtime.can_fuse_autocommit_primary_insert() {
                 let _pub_guard = self.store.vault_publication_lock.lock();
@@ -1192,11 +1193,23 @@ impl<'rt> MutationEngine<'rt> {
                 .map_err(entity_write_error)?;
             (id, None, None)
         } else {
-            let id = self
-                .store
-                .insert_auto(&collection, entity)
-                .map_err(entity_write_error)?;
-            (id, None, None)
+            let metadata = (!row.metadata.is_empty())
+                .then(|| Metadata::with_fields(row.metadata.iter().cloned().collect()));
+            let (ids, logged) = self.runtime.add_rows(
+                &collection,
+                cdc_item_kind,
+                1,
+                metadata.is_some(),
+                branch_publication.take(),
+                || {
+                    self.store
+                        .insert_auto_with_metadata(&collection, entity, metadata)
+                        .map(|id| vec![id])
+                        .map_err(entity_write_error)
+                },
+            )?;
+            records = logged;
+            (ids[0], None, None)
         };
 
         #[cfg(test)]
@@ -1204,15 +1217,6 @@ impl<'rt> MutationEngine<'rt> {
             &collection,
             super::index_store::MutationTestPhase::StoragePublished,
         );
-
-        // Keyed writes include metadata in their durable batch.
-        if self.keyed_previous.is_none() && !row.metadata.is_empty() {
-            let _ = self.store.set_metadata(
-                &collection,
-                id,
-                Metadata::with_fields(row.metadata.into_iter().collect()),
-            );
-        }
 
         drop(branch_publication);
         // Secondary indexes (not handled by insert_auto)
@@ -1324,16 +1328,22 @@ impl<'rt> MutationEngine<'rt> {
         }
 
         // CDC + cache invalidation (once)
-        let lsn = self.runtime.cdc_emit_with_replaced_id(
-            crate::replication::cdc::ChangeOperation::Insert,
-            &collection,
-            id.raw(),
-            cdc_item_kind,
-            self.keyed_previous.flatten(),
-        )?;
+        let lsns = if records.is_some() {
+            self.runtime.invalidate_result_cache();
+            self.runtime
+                .announce_new_rows(&collection, cdc_item_kind, &[id], records)?
+        } else {
+            vec![self.runtime.cdc_emit_with_replaced_id(
+                crate::replication::cdc::ChangeOperation::Insert,
+                &collection,
+                id.raw(),
+                cdc_item_kind,
+                self.keyed_previous.flatten(),
+            )?]
+        };
         if !self.suppress_events {
             self.runtime
-                .emit_insert_events_for_collection(&collection, &[id], &[lsn])?;
+                .emit_insert_events_for_collection(&collection, &[id], &lsns)?;
         }
 
         Ok((MutationResult { ids: vec![id] }, None))
