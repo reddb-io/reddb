@@ -56,12 +56,11 @@ async fn start_grpc_server() -> ServerHandle {
     let addr = listener.local_addr().expect("server addr");
     let server_for_task = server.clone();
     let task = tokio::spawn(async move {
-        let _ = server_for_task.serve_on(listener).await;
+        server_for_task
+            .serve_on(listener)
+            .await
+            .expect("gRPC server");
     });
-
-    // Tonic spins up lazily; give the listener a tick to start
-    // accepting before the client connects.
-    sleep(Duration::from_millis(50)).await;
 
     ServerHandle {
         addr,

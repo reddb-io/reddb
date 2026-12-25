@@ -83,10 +83,8 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
     }
     runtime.set_auth_store(Arc::clone(&auth));
 
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
-        listener.local_addr().expect("address").port()
-    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let port = listener.local_addr().expect("gRPC address").port();
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {
@@ -96,7 +94,7 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         Arc::clone(&auth),
     );
     let server = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     let mut client = connect(port).await;
 

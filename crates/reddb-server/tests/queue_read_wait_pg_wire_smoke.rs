@@ -5,7 +5,7 @@
 //! RedWire transports (#730 / #732 / #731) are already pinned by their
 //! own runtime-level and smoke tests. This file exists only to verify
 //! that the four canonical WAIT outcomes survive a real PG-wire
-//! round-trip through `start_pg_wire_listener` — the same simple-query
+//! round-trip through `start_pg_wire_listener_on` — the same simple-query
 //! path PG-compatible clients drive:
 //!
 //!   1. Empty queue + WAIT 1s → a `SELECT 0` CommandComplete with zero
@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -59,10 +59,8 @@ struct ServerHandle {
 }
 
 async fn start_server() -> ServerHandle {
-    // Probe an ephemeral port, then hand the address to the listener.
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
 
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
     let cfg = PgWireConfig {
@@ -81,10 +79,10 @@ async fn start_server() -> ServerHandle {
     // runtime is the regression guard, not an accident.
     let runtime_for_task = Arc::clone(&runtime);
     let join = tokio::spawn(async move {
-        let _ = start_pg_wire_listener(cfg, runtime_for_task).await;
+        start_pg_wire_listener_on(listener, cfg, runtime_for_task)
+            .await
+            .expect("PG wire server");
     });
-    // Listener binds inside the task; give it a tick before connecting.
-    sleep(Duration::from_millis(50)).await;
     ServerHandle {
         addr,
         runtime,

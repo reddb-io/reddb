@@ -86,13 +86,9 @@ fn spawn_server_process(path: &Path, port: u16) -> ServerProcess {
     ServerProcess(child)
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("ephemeral address")
-        .port()
-}
+#[path = "../../support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
 
 fn wait_until_listening(process: &mut ServerProcess, addr: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
