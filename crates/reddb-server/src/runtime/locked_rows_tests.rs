@@ -265,8 +265,7 @@ fn an_open_update_keeps_its_row_from_a_locking_read() {
     }
 }
 
-/// A row that stays locked: the waits of a statement end together after five
-/// seconds, also when it waits a second time for another row.
+/// A row that stays locked: the wait ends after five seconds.
 #[test]
 fn a_wait_ends_with_an_error() {
     let runtime = tables();
@@ -335,4 +334,150 @@ fn forty_eight_clients_change_one_row_in_both_orders() {
     assert!(added > 0);
     let sum = format!("SELECT id FROM t WHERE id = 1 AND n = {}", 1 + added);
     assert_eq!(ok(&runtime, 1, &sum), 1, "{added} changes are confirmed");
+}
+
+/// A statement that waits and runs again does its work once: one new version,
+/// one event, one line for `RETURNING`, and the number of the new row.
+#[test]
+fn a_statement_that_runs_again_counts_once() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT) WITH EVENTS TO heard",
+        "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)",
+        "CREATE TABLE numbered (no INT GENERATED ALWAYS AS IDENTITY, id INT PRIMARY KEY, n INT)",
+        "INSERT INTO numbered (id, n) VALUES (1, 0)",
+    ] {
+        ok(&runtime, 1, sql);
+    }
+    let heard = || {
+        set_current_connection_id(1);
+        let events = runtime.execute_query("QUEUE PEEK heard 100");
+        events.expect("events").result.records.len() as u64
+    };
+    let cases = [
+        ("t", "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n", 1),
+        ("t", "UPDATE t SET n = n + 1 WHERE id < 3 RETURNING n", 2),
+        (
+            "t",
+            "INSERT INTO t (id, n) VALUES (1, 0), (3, 0) ON CONFLICT (id) DO UPDATE SET n = 9 RETURNING n",
+            2,
+        ),
+        ("t", "DELETE FROM t WHERE id = 1 RETURNING n", 1),
+        (
+            "numbered",
+            "INSERT INTO numbered (id, n) VALUES (1, 0), (2, 0) ON CONFLICT (id) DO UPDATE SET n = 9 RETURNING no",
+            2,
+        ),
+    ];
+    for (table, sql, rows) in cases {
+        let events = heard();
+        ok(&runtime, 2, "BEGIN");
+        let row = format!("SELECT * FROM {table} WHERE id = 1");
+        assert_eq!(lock(&runtime, 2, &row, false), Ok(1));
+        let answer = std::thread::scope(|scope| {
+            let runtime = &runtime;
+            let waits = scope.spawn(move || {
+                set_current_connection_id(3);
+                runtime.execute_query(sql)
+            });
+            std::thread::sleep(ARRIVAL);
+            assert!(!waits.is_finished(), "{sql} did not wait");
+            ok(runtime, 2, "COMMIT");
+            waits.join().expect("client 3")
+        });
+        let answer = answer.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(answer.affected_rows, rows, "{sql}");
+        assert_eq!(answer.result.records.len() as u64, rows, "{sql}");
+        if table == "t" {
+            assert_eq!(heard(), events + rows, "{sql}");
+        }
+    }
+    for (left, rows) in [
+        ("SELECT id FROM t", 2),
+        ("SELECT id FROM t WHERE id = 2 AND n = 1", 1),
+        ("SELECT id FROM t WHERE id = 3 AND n = 0", 1),
+        ("SELECT id FROM numbered", 2),
+        ("SELECT id FROM numbered WHERE id = 1 AND n = 9", 1),
+    ] {
+        assert_eq!(ok(&runtime, 1, left), rows, "{left}");
+    }
+    // Every row has a number of its own. A run that gave up can leave a gap.
+    set_current_connection_id(1);
+    let numbers = runtime
+        .execute_query("SELECT DISTINCT no FROM numbered")
+        .expect("numbers");
+    assert_eq!(numbers.result.records.len(), 2);
+}
+
+/// Twelve clients each lock one row of a table for a moment, again and again,
+/// so that one is locked at any time. A large `UPDATE` still gets its turn.
+#[test]
+fn a_large_update_does_not_starve_beside_many_locks() {
+    let runtime = tables();
+    let end = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (runtime, end) = (&runtime, &end);
+        let clients: Vec<_> = (10..22_u64)
+            .map(|client| {
+                scope.spawn(move || {
+                    let mut changes = 0_i64;
+                    while !end.load(std::sync::atomic::Ordering::Relaxed) {
+                        let id = client * 10 + changes as u64 % 10;
+                        ok(runtime, client, "BEGIN ISOLATION LEVEL READ COMMITTED");
+                        let row = format!("SELECT * FROM t WHERE id = {id}");
+                        assert_eq!(lock(runtime, client, &row, false), Ok(1));
+                        std::thread::sleep(Duration::from_millis(20));
+                        ok(runtime, client, "COMMIT");
+                        changes += 1;
+                    }
+                    changes
+                })
+            })
+            .collect();
+        std::thread::sleep(ARRIVAL);
+        // The threshold for one entry per table instead of one per row lies
+        // between the two.
+        let updates: Vec<_> = ["id < 230", "id > 0"]
+            .iter()
+            .map(|rows| {
+                let started = Instant::now();
+                let answer = run(runtime, 3, &format!("UPDATE t SET n = n + 1 WHERE {rows}"));
+                (answer, started.elapsed())
+            })
+            .collect();
+        end.store(true, std::sync::atomic::Ordering::Relaxed);
+        for client in clients {
+            assert!(client.join().expect("client") > 0);
+        }
+        println!("{updates:?}");
+        assert_eq!(updates[0].0, Ok(229));
+        assert_eq!(updates[1].0, Ok(LAST as u64));
+        for (_, took) in &updates {
+            assert!(*took < Duration::from_secs(5), "{took:?}");
+        }
+    });
+}
+
+/// Who has locked a row can lock it again, also while an `UPDATE` waits for it
+/// and keeps the other rows it wants.
+#[test]
+fn a_locked_row_can_be_locked_again_beside_a_waiting_update() {
+    let runtime = tables();
+    let row = "SELECT * FROM t WHERE id = 1";
+    ok(&runtime, 2, "BEGIN");
+    assert_eq!(lock(&runtime, 2, row, false), Ok(1));
+    std::thread::scope(|scope| {
+        let runtime = &runtime;
+        let update = scope.spawn(move || run(runtime, 3, "UPDATE t SET n = 0 WHERE id < 10"));
+        // Longer than the part of the wait without rows in hand.
+        std::thread::sleep(Duration::from_millis(1500));
+        let started = Instant::now();
+        assert_eq!(lock(runtime, 2, row, false), Ok(1));
+        assert!(started.elapsed() < SHORT);
+        // The other rows belong to the `UPDATE` now.
+        let other = lock(runtime, 4, "SELECT * FROM t WHERE id = 2", true);
+        assert!(other.is_err(), "{other:?}");
+        ok(runtime, 2, "COMMIT");
+        assert_eq!(update.join().expect("client 3"), Ok(9));
+    });
 }
