@@ -20,6 +20,8 @@ pub use backing::{
     CleanBackingCut, PagedEntityCursor, PinnedBackingView, ProjectedGroupScanItem,
 };
 mod graph_index_merge;
+#[cfg(test)]
+mod key_overlay_tests;
 
 use parking_lot::RwLock;
 use std::cell::UnsafeCell;
@@ -817,6 +819,8 @@ pub struct SegmentManager {
     /// acquisition per row (from 4 lock ops per insert → 2).
     total_entities_atomic: CachePadded<AtomicU64>,
     sealed_row_count: Arc<parking_lot::Mutex<super::segment::SealedRowCount>>,
+    /// Rows in memory that were gone through one by one.
+    rows_walked: Arc<AtomicU64>,
     /// Currently active growing segment (reader-sharded to eliminate cross-core
     /// MESI cache-line bouncing on concurrent point reads).
     growing: ShardedRwLock<Option<Arc<ShardedRwLock<GrowingSegment>>>>,
@@ -926,6 +930,7 @@ impl SegmentManager {
             next_row_id: CachePadded::new(AtomicU64::new(1)),
             total_entities_atomic: CachePadded::new(AtomicU64::new(0)),
             sealed_row_count: Default::default(),
+            rows_walked: Default::default(),
             growing: ShardedRwLock::new(None),
             sealed: ShardedRwLock::new(Vec::new()),
             retired: RwLock::new(Vec::new()),
@@ -1014,6 +1019,14 @@ impl SegmentManager {
             max_xid = max_xid.max(segment.read().max_observed_xid());
         }
         max_xid
+    }
+
+    /// Rows in memory that all reads together have gone through one by one, not
+    /// found by an index. A search for one key must not add to it: the rows
+    /// changed since the last checkpoint can be millions. For tests.
+    #[doc(hidden)]
+    pub fn rows_walked_in_memory(&self) -> u64 {
+        self.rows_walked.load(Ordering::Relaxed)
     }
 
     /// Get the column schema if it exists.
@@ -1583,6 +1596,7 @@ impl SegmentManager {
 
         let id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
         let mut segment = GrowingSegment::new(id, &self.collection);
+        segment.count_walks_in(&self.rows_walked);
         if !self.config.track_checkpoint_mutations {
             segment.set_track_checkpoint_mutations(false);
         }
@@ -5092,6 +5106,7 @@ impl SegmentManager {
 
         let merged_id = self.next_segment_id.fetch_add(1, Ordering::SeqCst);
         let mut merged = GrowingSegment::new(merged_id, &self.collection);
+        merged.count_walks_in(&self.rows_walked);
         if !self.config.track_checkpoint_mutations {
             merged.set_track_checkpoint_mutations(false);
         }
