@@ -353,3 +353,87 @@ fn an_older_transaction_still_sees_the_row() {
     }
     assert_eq!(wrong, 0, "wrong cases, see the lines above");
 }
+
+/// A `PATCH` of `v`, as a call by row id.
+fn set_v(runtime: &RedDBRuntime, client: u64, id: u64, value: &str) {
+    set_current_connection_id(client);
+    let payload = format!(r#"{{"fields": {{"v": "{value}"}}}}"#);
+    runtime
+        .patch_entity(PatchEntityInput {
+            collection: "d".to_string(),
+            id: EntityId::new(id),
+            payload: crate::json::from_str(&payload).expect("payload"),
+            operations: Vec::new(),
+        })
+        .expect("PATCH");
+}
+
+const ADD_ONE: &str = "UPDATE d SET n = n + 1 WHERE id = 2";
+
+/// The short way for an `UPDATE` of one row has read its row when the call
+/// arrives. The call waits for it, and none of the two is lost (B-1019).
+#[test]
+fn a_call_waits_for_a_short_update_that_has_read_the_row() {
+    for saved in [false, true] {
+        for remove in [false, true] {
+            let what = format!("saved: {saved}, remove: {remove}");
+            let (directory, runtime, id) = prepared(KINDS[0].1, saved);
+            let (done, is_done) = std::sync::mpsc::channel();
+            let (early, was_early) = std::sync::mpsc::channel();
+            let other = runtime.clone();
+            super::FAST_UPDATE_READ.set(Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    done.send(call(&other, 1, id, remove)).expect("test waits");
+                });
+                let answer = is_done.recv_timeout(std::time::Duration::from_millis(300));
+                early.send((answer.is_ok(), is_done)).expect("test waits");
+            })));
+            let updated = run(&runtime, 2, ADD_ONE).expect(ADD_ONE);
+            assert_eq!(updated.affected_rows, 1, "{what}");
+            let (too_early, is_done) = was_early.try_recv().expect("the short way");
+            assert!(!too_early, "{what}: the call did not wait");
+            let answer = is_done
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the row is free");
+            assert_eq!(answer, Ok(true), "{what}");
+            let wanted = match remove {
+                true => OTHER.to_string(),
+                false => format!("{OTHER}, 2 x 1"),
+            };
+            assert_eq!(rows(&runtime, 9), wanted, "{what}");
+            assert_eq!(rows(&killed(directory.path()).1, 9), wanted, "{what}");
+        }
+    }
+}
+
+/// Both at the same moment, whoever is first.
+#[test]
+fn calls_and_short_updates_of_one_row_lose_nothing() {
+    const ROUNDS: u64 = 300;
+    let (directory, runtime, id) = prepared(KINDS[0].1, true);
+    for round in 1..=ROUNDS {
+        // From disk in every second round, else from memory.
+        if round % 2 == 0 {
+            runtime.checkpoint().expect("checkpoint");
+        }
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                set_v(&runtime, 1, id, &format!("v{round}"));
+            });
+            start.wait();
+            let updated = run(&runtime, 2, ADD_ONE).expect(ADD_ONE);
+            assert_eq!(updated.affected_rows, 1, "round {round}");
+        });
+        assert_eq!(
+            rows(&runtime, 9),
+            format!("{OTHER}, 2 v{round} {round}"),
+            "round {round}"
+        );
+    }
+    assert_eq!(
+        rows(&killed(directory.path()).1, 9),
+        format!("{OTHER}, 2 v{ROUNDS} {ROUNDS}")
+    );
+}
