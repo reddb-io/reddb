@@ -7607,7 +7607,8 @@ mod tests {
             ids
         };
         let dir = tempfile::tempdir().expect("directory");
-        let options = crate::RedDBOptions::persistent(dir.path().join("memory-reads.rdb"))
+        let path = dir.path().join("memory-reads.rdb");
+        let options = crate::RedDBOptions::persistent(&path)
             .with_memory_budget(1024 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         let mut rt = RedDBRuntime::with_options(options.clone()).expect("open");
@@ -7657,6 +7658,11 @@ mod tests {
             if reopened {
                 rt.checkpoint().expect("checkpoint");
                 drop(rt);
+                // Without the list of recently used pages, none is loaded at the
+                // start.
+                let _ = std::fs::remove_file(
+                    crate::storage::engine::pager_warmup::warmup_manifest_path(&path),
+                );
                 rt = RedDBRuntime::with_options(options.clone()).expect("reopen");
                 rt.stop_background_tasks_for_test();
             }
