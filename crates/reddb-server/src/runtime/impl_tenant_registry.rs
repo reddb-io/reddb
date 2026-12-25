@@ -367,6 +367,7 @@ impl RedDBRuntime {
             .collect();
 
         let columns = vec![column.to_string()];
+        self.snapshot_manager().index_built(table);
         if self
             .inner
             .index_store
@@ -456,6 +457,7 @@ impl RedDBRuntime {
 
         let columns = pk_columns.to_vec();
         self.inner.index_store.bind_uuid_columns(table, &self.db());
+        self.snapshot_manager().index_built(table);
         if self
             .inner
             .index_store

@@ -251,13 +251,94 @@ struct ManagerState {
     /// here so its row versions stay readable.
     pinned: HashMap<Xid, u32>,
     serializable: HashMap<Xid, SerializableTxnState>,
-    /// The one collection a real writer changes, for writers that said so
-    /// when they began. One that is not here may change any collection; a
-    /// bounded history only ever forgets towards that answer.
-    scopes: std::collections::BTreeMap<Xid, Arc<str>>,
-    /// Newest scoped writer of each collection.
+    /// The collections that a finished transaction or an autocommit writer
+    /// changes, for writers that named them. One that is not here may change
+    /// any collection; a bounded history only ever forgets towards that answer.
+    scopes: std::collections::BTreeMap<Xid, WriterScope>,
+    /// Open transactions, and savepoints inside of them, that have named every
+    /// collection they changed so far. Kept apart from `scopes`, so that one
+    /// that stays open for long is not forgotten.
+    transactions: HashMap<Xid, OpenTransaction>,
+    /// The number at which a writer that named its collections began to change
+    /// this one, newest first.
     last_scoped: HashMap<Arc<str>, Xid>,
 }
+
+enum WriterScope {
+    One(Arc<str>),
+    Many(HashSet<Arc<str>>),
+}
+
+impl WriterScope {
+    fn contains(&self, collection: &str) -> bool {
+        match self {
+            Self::One(name) => &**name == collection,
+            Self::Many(names) => names.contains(collection),
+        }
+    }
+}
+
+struct OpenTransaction {
+    since: std::time::Instant,
+    changed: HashMap<Arc<str>, FirstChange>,
+}
+
+/// The place of a transaction's first change of a collection among all the
+/// writers of that collection.
+struct FirstChange {
+    /// Its number in [`ManagerState::last_scoped`].
+    began: Xid,
+    /// The number that stood there before.
+    previous: Xid,
+}
+
+impl ManagerState {
+    /// Whether the writer `xid` can have changed `collection`.
+    fn may_change(&self, xid: Xid, collection: &str) -> bool {
+        match self.transactions.get(&xid) {
+            Some(transaction) => transaction.changed.contains_key(collection),
+            None => self
+                .scopes
+                .get(&xid)
+                .is_none_or(|scope| scope.contains(collection)),
+        }
+    }
+
+    /// Whether the writer `xid` can have changed anything.
+    fn may_have_changed(&self, xid: Xid) -> bool {
+        match (self.transactions.get(&xid), self.scopes.get(&xid)) {
+            (Some(transaction), _) => !transaction.changed.is_empty(),
+            (None, Some(WriterScope::Many(names))) => !names.is_empty(),
+            _ => true,
+        }
+    }
+
+    fn scoped_name(&self, collection: &str) -> Arc<str> {
+        match self.last_scoped.get_key_value(collection) {
+            Some((known, _)) => Arc::clone(known),
+            None => Arc::from(collection),
+        }
+    }
+
+    fn remember_scope(&mut self, xid: Xid, scope: WriterScope) {
+        if self.scopes.len() == SCOPED_WRITER_HISTORY {
+            self.scopes.pop_first();
+        }
+        self.scopes.insert(xid, scope);
+    }
+
+    /// A snapshot can hide a transaction after its end.
+    fn finish_transaction(&mut self, xid: Xid) {
+        if let Some(transaction) = self.transactions.remove(&xid) {
+            let changed = transaction.changed.into_keys().collect();
+            self.remember_scope(xid, WriterScope::Many(changed));
+        }
+    }
+}
+
+/// A transaction that has been open for longer will not end soon: nobody
+/// waits for it.
+const SHORT_TRANSACTION_MAX: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Scoped writers remembered by [`ManagerState::scopes`].
 const SCOPED_WRITER_HISTORY: usize = 8192;
@@ -378,6 +459,72 @@ impl SnapshotManager {
         self.begin_inner(true, Some(collection))
     }
 
+    /// [`begin`](Self::begin) for a transaction that stays open between its
+    /// statements. It counts as a writer of a collection only from the moment
+    /// it reports the first change there with [`will_change`](Self::will_change),
+    /// so one that only reads slows down nobody.
+    pub fn begin_transaction(&self) -> Xid {
+        let mut state = self.state.write();
+        let mut pool = self.autocommit_pool.lock();
+        pool.next = pool.end;
+        let xid = self.next_xid.fetch_add(1, Ordering::Relaxed);
+        state.transactions.insert(
+            xid,
+            OpenTransaction {
+                since: std::time::Instant::now(),
+                changed: HashMap::new(),
+            },
+        );
+        state.active.insert(xid);
+        self.sync_fast_visibility_atomics(&state);
+        self.visibility_revision.fetch_add(1, Ordering::Release);
+        xid
+    }
+
+    /// The writer `xid` changes rows of `collection` from now on. A writer
+    /// from [`begin`](Self::begin) already counts for every collection.
+    ///
+    /// Call it before the first row or index entry changes. Indexed reads
+    /// depend on that order: they ask
+    /// [`real_writer_of_began_after`](Self::real_writer_of_began_after) after
+    /// the last index entry they read, so either they read none of the
+    /// changes or they find the number stored here.
+    pub fn will_change(&self, xid: Xid, collection: &str) {
+        let known = |state: &ManagerState| {
+            state
+                .transactions
+                .get(&xid)
+                .is_none_or(|transaction| transaction.changed.contains_key(collection))
+        };
+        if known(&self.state.read()) {
+            return;
+        }
+        let mut state = self.state.write();
+        if known(&state) {
+            return;
+        }
+        let name = state.scoped_name(collection);
+        // For a reader, a transaction that makes its first change here is a
+        // writer that begins now: snapshots taken before are older than this
+        // number, and later ones are not. No row carries it.
+        let began = self.next_xid.fetch_add(1, Ordering::Relaxed);
+        self.last_real_xid.fetch_max(began, Ordering::Release);
+        let previous = state.last_scoped.insert(Arc::clone(&name), began);
+        if let Some(transaction) = state.transactions.get_mut(&xid) {
+            let first = FirstChange {
+                began,
+                previous: previous.unwrap_or(0),
+            };
+            transaction.changed.insert(name, first);
+        }
+        self.visibility_revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether the writer `xid` counts as one that changes `collection`.
+    pub fn counts_as_writer_of(&self, xid: Xid, collection: &str) -> bool {
+        self.state.read().may_change(xid, collection)
+    }
+
     fn begin_inner(&self, cache_coherent: bool, scope: Option<&str>) -> Xid {
         let mut state = self.state.write();
         // A real writer advances beyond the reserved autocommit range. Retire
@@ -389,15 +536,9 @@ impl SnapshotManager {
         self.last_real_xid.fetch_max(xid, Ordering::Release);
         match scope {
             Some(collection) => {
-                let collection: Arc<str> = match state.last_scoped.get_key_value(collection) {
-                    Some((known, _)) => Arc::clone(known),
-                    None => Arc::from(collection),
-                };
+                let collection = state.scoped_name(collection);
                 state.last_scoped.insert(Arc::clone(&collection), xid);
-                if state.scopes.len() == SCOPED_WRITER_HISTORY {
-                    state.scopes.pop_first();
-                }
-                state.scopes.insert(xid, collection);
+                state.remember_scope(xid, WriterScope::One(collection));
             }
             None => {
                 self.last_unscoped_xid.fetch_max(xid, Ordering::Release);
@@ -545,8 +686,12 @@ impl SnapshotManager {
         if self.replays_changes.load(Ordering::Acquire) {
             return self.snapshot_hides_writers(snapshot);
         }
+        let state = self.state.read();
         let pool = self.autocommit_pool.lock();
-        snapshot.in_progress.iter().any(|xid| !pool.reserved(*xid))
+        snapshot
+            .in_progress
+            .iter()
+            .any(|xid| !pool.reserved(*xid) && state.may_have_changed(*xid))
     }
 
     /// Whether a transaction was begun with [`begin`](Self::begin) after
@@ -571,29 +716,34 @@ impl SnapshotManager {
         }
         let state = self.state.read();
         let pool = self.autocommit_pool.lock();
-        snapshot.in_progress.iter().any(|xid| {
-            !pool.reserved(*xid)
-                && state
-                    .scopes
-                    .get(xid)
-                    .is_none_or(|scope| &**scope == collection)
-        })
+        snapshot
+            .in_progress
+            .iter()
+            .any(|xid| !pool.reserved(*xid) && state.may_change(*xid, collection))
     }
 
     /// Waits, at most `wait`, until no real writer that can change
     /// `collection` is in flight. Returns whether that was reached. A
     /// statement that would otherwise scan the collection because such a
     /// writer is hidden from its snapshot can wait the few milliseconds the
-    /// writer takes and read a fresh snapshot instead.
+    /// writer takes and read a fresh snapshot instead. It does not wait for a
+    /// transaction that will not end soon.
     pub fn await_real_writers_of(&self, collection: &str, wait: std::time::Duration) -> bool {
+        // `None`: nobody. `Some(true)`: one that will not end soon.
         let pending = || {
             let state = self.state.read();
-            state.active.iter().any(|xid| {
+            let mut writers = state
+                .active
+                .iter()
+                .filter(|xid| state.may_change(**xid, collection))
+                .peekable();
+            writers.peek()?;
+            Some(writers.any(|xid| {
                 state
-                    .scopes
+                    .transactions
                     .get(xid)
-                    .is_none_or(|scope| &**scope == collection)
-            })
+                    .is_some_and(|transaction| transaction.since.elapsed() >= SHORT_TRANSACTION_MAX)
+            }))
         };
         self.await_writers(wait, pending)
     }
@@ -601,14 +751,17 @@ impl SnapshotManager {
     /// Waits, at most `wait`, until the transaction `xid` has committed or
     /// rolled back. Returns whether that was reached.
     pub fn await_finished(&self, xid: Xid, wait: std::time::Duration) -> bool {
-        self.await_writers(wait, || self.is_active(xid))
+        self.await_writers(wait, || self.is_active(xid).then_some(false))
     }
 
-    /// Waits, at most `wait`, until `pending` is false. It can only change
-    /// when an active transaction ends.
-    fn await_writers(&self, wait: std::time::Duration, pending: impl Fn() -> bool) -> bool {
-        if !pending() {
-            return true;
+    /// Waits, at most `wait`, until `pending` is `None`, which can only happen
+    /// when an active transaction ends. `Some(true)` gives up at once: one of
+    /// them will not end soon.
+    fn await_writers(&self, wait: std::time::Duration, pending: impl Fn() -> Option<bool>) -> bool {
+        match pending() {
+            None => return true,
+            Some(true) => return false,
+            Some(false) => {}
         }
         struct WaiterGuard<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for WaiterGuard<'_> {
@@ -622,8 +775,10 @@ impl SnapshotManager {
         let deadline = std::time::Instant::now() + wait;
         loop {
             let seq = *self.active_wait_mu.lock();
-            if !pending() {
-                return true;
+            match pending() {
+                None => return true,
+                Some(true) => return false,
+                Some(false) => {}
             }
             if std::time::Instant::now() >= deadline {
                 return false;
@@ -649,6 +804,67 @@ impl SnapshotManager {
                 .last_scoped
                 .get(collection)
                 .is_some_and(|xid| *xid > snapshot.xid)
+    }
+
+    /// [`snapshot_hides_real_writers_of`](Self::snapshot_hides_real_writers_of)
+    /// and [`real_writer_of_began_after`](Self::real_writer_of_began_after)
+    /// for a statement inside of a transaction, whose numbers are `own`:
+    /// whether anybody else can have changed index entries of `collection`
+    /// that `snapshot` still needs. The changes of the transaction itself are
+    /// in the indexes and are what its statements must see.
+    ///
+    /// A transaction can stay open for long, so everything unknown counts as a
+    /// change: a writer that named no collection, one that is no longer in the
+    /// bounded history, and a savepoint that was rolled back.
+    pub fn others_changed(
+        &self,
+        snapshot: &Snapshot,
+        own: &HashSet<Xid>,
+        collection: &str,
+    ) -> bool {
+        if self.replays_changes.load(Ordering::Acquire) {
+            return true;
+        }
+        let state = self.state.read();
+        if self.last_unscoped_xid.load(Ordering::Acquire) > snapshot.xid
+            || own.iter().any(|xid| !state.transactions.contains_key(xid))
+        {
+            return true;
+        }
+        {
+            let pool = self.autocommit_pool.lock();
+            if snapshot.in_progress.iter().any(|xid| {
+                !own.contains(xid) && !pool.reserved(*xid) && state.may_change(*xid, collection)
+            }) {
+                return true;
+            }
+        }
+        // The newest writers of the collection may be the transaction itself.
+        let mut newest = state.last_scoped.get(collection).copied().unwrap_or(0);
+        while newest > snapshot.xid {
+            let first_change = own.iter().find_map(|xid| {
+                state
+                    .transactions
+                    .get(xid)?
+                    .changed
+                    .get(collection)
+                    .filter(|first| first.began == newest)
+            });
+            match first_change {
+                Some(first) => newest = first.previous,
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// An index of `collection` is built now. For the snapshots taken before,
+    /// that is like a change of the collection: the index can lack the entry
+    /// of a row version that only they still see. Call it before the first
+    /// entry can be read; see [`will_change`](Self::will_change).
+    pub fn index_built(&self, collection: &str) {
+        let xid = self.begin_in(collection);
+        self.commit(xid);
     }
 
     /// [`allocate_committed_xid`](Self::allocate_committed_xid) for a
@@ -734,6 +950,7 @@ impl SnapshotManager {
         self.logged.lock().remove(&xid);
         state.contested_predecessors.remove(&xid);
         let was_active = state.active.remove(&xid);
+        state.finish_transaction(xid);
         state.cache_coherent_updates.remove(&xid);
         state.snapshot_horizons.remove(&xid);
         // Also clear from aborted set in case of prior rollback_to call
@@ -809,6 +1026,7 @@ impl SnapshotManager {
         state.contested_predecessors.remove(&xid);
         state.snapshot_horizons.remove(&xid);
         let was_active = state.active.remove(&xid);
+        state.finish_transaction(xid);
         state.cache_coherent_updates.remove(&xid);
         let newly_aborted = state.aborted.insert(xid);
         self.undoing.lock().remove(&xid);
@@ -1562,6 +1780,109 @@ mod tests {
         let transaction = m.begin();
         assert!(!m.await_real_writers_of("customers", short));
         m.commit(transaction);
+    }
+
+    #[test]
+    fn a_transaction_is_a_writer_from_its_first_change_of_a_collection() {
+        let m = SnapshotManager::new();
+        let transaction = m.begin_transaction();
+        let before = m.fresh_read_snapshot();
+        assert!(!m.snapshot_hides_real_writers(&before));
+        assert!(!m.snapshot_hides_real_writers_of(&before, "orders"));
+        assert!(!m.real_writer_of_began_after(&before, "orders"));
+
+        m.will_change(transaction, "orders");
+        let number = m.peek_next_xid();
+        m.will_change(transaction, "orders");
+        assert_eq!(m.peek_next_xid(), number, "one number per collection");
+        // Too late for the older snapshot to know it as a hidden writer: it
+        // has to look like one that began since.
+        assert!(m.real_writer_of_began_after(&before, "orders"));
+        assert!(!m.real_writer_of_began_after(&before, "customers"));
+        let during = m.fresh_read_snapshot();
+        assert!(m.snapshot_hides_real_writers(&during));
+        assert!(m.snapshot_hides_real_writers_of(&during, "orders"));
+        assert!(!m.real_writer_of_began_after(&during, "orders"));
+        assert!(!m.snapshot_hides_real_writers_of(&during, "customers"));
+
+        // Neither a long life nor its end makes it forgotten.
+        for _ in 0..SCOPED_WRITER_HISTORY {
+            let other = m.begin_in("events");
+            m.commit(other);
+        }
+        assert!(m.snapshot_hides_real_writers_of(&during, "orders"));
+        assert!(!m.snapshot_hides_real_writers_of(&during, "customers"));
+        m.commit(transaction);
+        assert!(m.snapshot_hides_real_writers_of(&during, "orders"));
+        assert!(!m.snapshot_hides_real_writers_of(&during, "customers"));
+        assert!(!m.snapshot_hides_real_writers(&m.fresh_read_snapshot()));
+    }
+
+    #[test]
+    fn a_transaction_tells_its_own_changes_from_those_of_others() {
+        let m = SnapshotManager::new();
+        m.commit(m.begin_in("orders"));
+        let earlier = m.begin_transaction();
+        m.will_change(earlier, "items");
+
+        let me = m.begin_transaction();
+        let snapshot = m.snapshot(me);
+        let mut own = HashSet::from([me]);
+        let others = |own: &HashSet<Xid>, name| m.others_changed(&snapshot, own, name);
+        assert!(!others(&own, "orders"));
+        assert!(others(&own, "items"), "changed before and still open");
+        m.commit(earlier);
+        assert!(others(&own, "items"), "hidden after its end, too");
+
+        // Its own first changes, also those of its savepoints.
+        m.will_change(me, "orders");
+        let savepoint = m.begin_transaction();
+        own.insert(savepoint);
+        m.will_change(savepoint, "orders");
+        assert!(!others(&own, "orders"));
+        // A newer view has the transaction itself among the open ones.
+        let now = |own: &HashSet<Xid>, name| m.others_changed(&m.fresh_read_snapshot(), own, name);
+        assert!(!now(&own, "orders"));
+        assert!(!now(&own, "items"));
+
+        // Somebody else, before and after an own change.
+        m.commit(m.begin_in("customers"));
+        m.will_change(me, "customers");
+        assert!(others(&own, "customers"));
+        m.will_change(me, "stock");
+        assert!(!others(&own, "stock"));
+        m.index_built("stock");
+        assert!(others(&own, "stock"));
+
+        // What a savepoint changed before it was undone counts as foreign.
+        m.rollback(savepoint);
+        own.remove(&savepoint);
+        assert!(others(&own, "orders"));
+        assert!(!now(&own, "orders"));
+
+        // Autocommit inserts only add entries. A writer without a name counts
+        // for every collection, and so does an unknown number.
+        assert!(!others(&own, "quiet"));
+        m.allocate_committed_xid();
+        assert!(!others(&own, "quiet"));
+        assert!(others(&HashSet::from([me, 9_999]), "quiet"));
+        m.commit(m.begin());
+        assert!(others(&own, "quiet"));
+    }
+
+    #[test]
+    fn nobody_waits_for_a_transaction_that_stays_open() {
+        let m = SnapshotManager::new();
+        let transaction = m.begin_transaction();
+        m.will_change(transaction, "orders");
+        std::thread::sleep(SHORT_TRANSACTION_MAX);
+        let started = std::time::Instant::now();
+        let wait = std::time::Duration::from_secs(20);
+        assert!(!m.await_real_writers_of("orders", wait));
+        assert!(m.await_real_writers_of("customers", wait));
+        assert!(started.elapsed() < wait / 2);
+        m.rollback(transaction);
+        assert!(m.await_real_writers_of("orders", wait));
     }
 
     #[test]
