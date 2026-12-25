@@ -19,6 +19,9 @@ start, or it may not need that block any more, but it must never start without c
 With --emptied most cuts fall where a checkpoint empties a log: around each write of a first page of
 a log that holds nothing but the header.
 
+With --inside most cuts fall into a checkpoint of a loaded table with thousands of changed rows, from
+its first page to the cut of the log. The log of the server says where that is, see PHASES.
+
 Needs Linux, root without a password and the module `dm-log-writes`.
 """
 import argparse, collections, importlib.util, json, os, pathlib, random, shutil, struct, subprocess, sys, threading, time
@@ -36,6 +39,11 @@ SETUP = [
     "CREATE INDEX item_owner ON item (owner) USING BTREE",
     "CREATE VECTOR zeros DIM 1024 METRIC l2",
 ]
+# What a line of the server's log says about the disk from there on. A server without slices has only
+# the calls of /checkpoint around its writes.
+PHASES = {"a pass of slices begins": "slices", "the slices of a delta end": "pages",
+          "checkpoint wrote its pages while writers ran": "outside"}
+SLICES_LOG = "RUST_LOG=info,reddb_server::storage::unified::store::checkpoint_slices=debug"
 ZEROS = "[" + ", ".join(["0.0"] * 1024) + "]"
 
 
@@ -51,6 +59,8 @@ def apply(rows, change):
 
 class Client(threading.Thread):
     """`done` holds what each statement changes; the first `sure` of them have an answer."""
+
+    loaded = 0      # rows of each client before it does anything else
 
     def __init__(self, number, seed):
         super().__init__(daemon=True)
@@ -77,8 +87,13 @@ class Client(threading.Thread):
     def statement(self):
         rng, ver = self.rng, len(self.done) + 1
         choice = rng.random() if len(self.rows) > 20 else 0
+        few = [3, 40, 40, 300]
+        if self.loaded and len(self.rows) < self.loaded:
+            choice, few = 0.4, [600]
+        elif self.loaded:       # mostly changes of rows that the last checkpoint has saved
+            choice, few = (0.8 if choice < 0.4 else choice), [3, 40]
         if choice < 0.45:
-            change = self.fresh(1 if choice < 0.3 else rng.choice([3, 40, 40, 300]), ver)
+            change = self.fresh(1 if choice < 0.3 else rng.choice(few), ver)
             return "insert" if len(change) == 1 else "insert many", ["INSERT INTO item (id, owner, ver, v, note) VALUES " + ", ".join(
                 f"({key}, {self.c}, {row[0]}, {row[1]}, '{row[2]}')" for key, row in change.items())], change
         if choice < 0.50:
@@ -311,7 +326,7 @@ class Main:
         self.work.mkdir(parents=True)
         self.options = Options(str(pathlib.Path(o.binary).resolve()), o.env, None)
         self.bad = ("wrong rows",) if o.damage else ("refuses to start", "wrong rows")
-        self.marks, self.kept = [[0] * CLIENTS], 0
+        self.marks, self.kept, self.where = [[0] * CLIENTS], 0, []
 
     def marking(self, recording, clients, stop):
         """What has an answer now is on the disk at the mark that follows."""
@@ -319,6 +334,23 @@ class Main:
             self.marks.append([client.sure for client in clients])
             recording.mark(str(len(self.marks) - 1))
             time.sleep(0.002)
+
+    @staticmethod
+    def phases(recording, server, stop):
+        """Mark what the server's log says about its checkpoints."""
+        with open(server.log, "rb") as log:
+            log.seek(server.started_at)
+            rest = b""
+            while not stop.is_set():
+                new = log.read()
+                if not new:
+                    time.sleep(0.001)
+                    continue
+                *lines, rest = (rest + new).split(b"\n")
+                for line in lines:
+                    for text, phase in PHASES.items():
+                        if text.encode() in line:
+                            recording.mark(f"phase:{phase}")
 
     def record(self):
         recording = Recording(self.work, self.o.log_gb << 30)
@@ -346,13 +378,18 @@ class Main:
             stop = threading.Event()
             clients = [client.again(server.pg, stop) for client in clients]
             marker = threading.Thread(target=self.marking, args=(recording, clients, stop))
-            for thread in [*clients, marker]:
+            reader = threading.Thread(target=self.phases, args=(recording, server, stop), daemon=True)
+            for thread in [*clients, marker, *([reader] if self.o.inside else [])]:
                 thread.start()
             end = time.monotonic() + self.o.seconds / self.o.parts
             while time.monotonic() < end:
                 time.sleep(min(0.7 if self.o.emptied else 4, max(0.1, end - time.monotonic())))
-                if (part % 2 == 0 or self.o.emptied) and time.monotonic() < end:
+                if (part % 2 == 0 or self.o.emptied or self.o.inside) and time.monotonic() < end:
+                    if self.o.inside:
+                        recording.mark("call:begin")
                     crash.Http(server.http).post("/checkpoint", {})
+                    if self.o.inside:
+                        recording.mark("call:end")
             stop.set()
             server.end()
             for thread in [*clients, marker]:
@@ -362,6 +399,10 @@ class Main:
             faults = [client.fault for client in clients if client.fault and "lost" not in client.fault]
             if faults:
                 raise RuntimeError(f"a client was refused: {faults[:3]}")
+        if self.o.inside:
+            log = crash.COLOR.sub("", server.log.read_text(errors="replace"))
+            print("lines in the server's log:", {text: log.count(text) for text in [
+                *PHASES, "a delta went into its base in slices", "the slices of a delta end early"]}, flush=True)
         print("recorded:", recording.end(), flush=True)
         kinds = sum((client.kinds for client in clients), collections.Counter())
         print(f"{sum(client.sure for client in clients)} statements with an answer: {dict(kinds)}", flush=True)
@@ -401,6 +442,28 @@ class Main:
             if not aimed:
                 raise RuntimeError("no checkpoint emptied a log while the server was recorded")
             large = aimed
+        if self.o.inside:
+            now, called = "outside", False
+            for i, entry in enumerate(entries):
+                mark = entry.mark or ""
+                if mark.startswith("phase:"):
+                    now = mark[6:]
+                elif mark.startswith("call:"):
+                    called = mark == "call:begin"
+                elif mark.startswith("killed-"):
+                    now, called = "outside", False
+                self.where.append(now if now != "outside" else "call" if called else "outside")
+            by = collections.defaultdict(list)
+            for group in groups:
+                by[self.where[group[0]]].append(group)
+            print("groups by phase:", {phase: len(found) for phase, found in by.items()}, flush=True)
+            # The larger waves: a page has 16 KB, and only a torn one is of interest here.
+            aimed = [sorted(by[phase], key=lambda group: -group[2])[:max(50, len(by[phase]) // 2)]
+                     for phase in ("slices", "pages", "call") if by[phase]]
+            if not aimed:
+                raise RuntimeError("no checkpoint while the server was recorded")
+            some = [self.rng.choice(groups if n % 8 == 7 else aimed[n % len(aimed)]) for n in range(self.o.cuts)]
+            return sorted((begin, end if self.rng.random() < 0.5 else self.rng.randrange(begin + 2, end + 1)) for begin, end, _ in some)
         some = [self.rng.choice(groups if n % 4 == 3 or n % 2 and not self.o.emptied else large) for n in range(self.o.cuts)]
         return sorted((begin, end if self.rng.random() < 0.6 else self.rng.randrange(begin + 2, end + 1)) for begin, end, _ in some)
 
@@ -464,12 +527,15 @@ class Main:
         player = Player(recording, entries, self.rng)
         folder, target = self.work / "after", self.work / "cut.img"
         folder.mkdir()
-        results, tally, words = [], collections.Counter(), collections.Counter()
+        results, tally, words, phases = [], collections.Counter(), collections.Counter(), collections.Counter()
         limit = time.monotonic() + self.o.minutes * 60
         for number, (begin, moment) in enumerate(self.moments(recording, entries)):
             found = self.one(number, player, begin, moment, clients, folder, target)
             results.append(found)
             tally[found["result"]] += 1
+            if self.where:
+                found["phase"] = self.where[begin]
+                phases[f"{found['phase']}: {found['result']}"] += 1
             words[found.get("log", "")[28:110]] += 1
             if found["result"] in self.bad or found["result"] == "file system":
                 print("!!", json.dumps(found)[:1100], flush=True)
@@ -482,6 +548,8 @@ class Main:
             path.unlink(missing_ok=True)
         (self.work / "result.json").write_text(json.dumps(results, indent=1))
         print("first warning after a start:", dict(words.most_common(8)))
+        if self.where:
+            print("cuts by phase:", dict(phases), flush=True)
         print("RESULT:", dict(tally), f"seed {self.o.seed}", flush=True)
         bad = sum(tally[b] for b in self.bad)
         if self.o.must_find:
@@ -509,6 +577,10 @@ if __name__ == "__main__":
     parser.add_argument("--must-find", action="store_true")
     parser.add_argument("--damage", action="store_true", help="damage the log instead of cutting the power inside a write")
     parser.add_argument("--emptied", action="store_true", help="cut the power where a checkpoint empties a log")
+    parser.add_argument("--inside", action="store_true", help="cut the power inside a checkpoint of many changed rows")
     options = parser.parse_args()
+    if options.inside:
+        options.env.append(SLICES_LOG)
+        Client.loaded = 1200
     options.seed = options.seed if options.seed is not None else random.randrange(1 << 30)
     sys.exit(Main(options).run())
