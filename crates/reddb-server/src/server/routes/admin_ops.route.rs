@@ -55,7 +55,7 @@ const OPS_PUBLIC: RouteGroupDefaults = RouteGroupDefaults {
     family: "ops",
     audience: RouteAudience::Infra,
     auth: RouteAuth::Public,
-    surfaces: ALL_SURFACES,
+    surfaces: PUBLIC_ADMIN_SURFACES,
     stability: RouteStability::Stable,
     middlewares: PUBLIC_MIDDLEWARE,
 };
