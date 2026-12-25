@@ -192,6 +192,18 @@ impl JoinedRelations {
         result
     }
 
+    /// The evaluator refuses `t.n <> 'abc'` itself, but not `NOT IN ('abc')`.
+    fn refuse_unreadable(
+        &self,
+        runtime: &RedDBRuntime,
+        predicate: Option<&Expr>,
+    ) -> RedDBResult<()> {
+        let tables =
+            [&self.target, &self.source].map(|side| (side.table.as_str(), side.name.as_str()));
+        super::text_comparison::refuse_joined_write(&runtime.db(), predicate, tables)
+            .map_or(Ok(()), Err)
+    }
+
     fn read_returning(&mut self, returning: &[ReturningItem]) -> RedDBResult<()> {
         for item in returning {
             if let ReturningItem::Column(column) = item {
@@ -375,6 +387,7 @@ impl RedDBRuntime {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
             let targets =
                 self.read_joined_mutation_relation(&relations.target, Some(PolicyAction::Update))?;
+            relations.refuse_unreadable(self, query.where_expr.as_ref())?;
             super::materialization_limit::guard(
                 &self.db(),
                 "joined update",
@@ -440,6 +453,7 @@ impl RedDBRuntime {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
             let targets =
                 self.read_joined_mutation_relation(&relations.target, Some(PolicyAction::Delete))?;
+            relations.refuse_unreadable(self, query.where_expr.as_ref())?;
             super::materialization_limit::guard(
                 &self.db(),
                 "joined delete",
@@ -559,6 +573,7 @@ impl RedDBRuntime {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
             let targets =
                 self.read_joined_mutation_relation(&relations.target, Some(PolicyAction::Update))?;
+            relations.refuse_unreadable(self, Some(predicate))?;
             super::materialization_limit::guard(
                 &self.db(),
                 "merge",

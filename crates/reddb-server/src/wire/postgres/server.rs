@@ -2154,8 +2154,10 @@ fn execute_pg_query_result(
     // indexed point lookups and 3-parameter composite range+LIMIT pagination:
     // avoid cloning the prepared AST and allocating `QueryRequestExecutor`
     // bindings when the compiled plan can satisfy the query directly with
-    // identical MVCC/DDL/auth/RLS guards.
+    // identical MVCC/DDL/auth/RLS guards. In a cluster this server may hold only
+    // a part of the rows, so the executor asks the owners of the others.
     if matches!(params.len(), 1 | 3)
+        && !runtime.has_cluster_coordinator()
         && sql
             .trim_start()
             .get(..6)
@@ -4260,6 +4262,35 @@ where
     .await
 }
 
+/// The code for a name that a statement about a definition can't use. For
+/// tables, views and sequences the common codes are right.
+fn definition_sqlstate(detail: &str) -> Option<&'static str> {
+    let (exists, missing) = if detail.starts_with("schema ") {
+        ("42P06", "3F000") // duplicate_schema, invalid_schema_name
+    } else if detail.starts_with("policy ") || detail.starts_with("server ") {
+        ("42710", "42704") // duplicate_object, undefined_object
+    } else if detail.starts_with("foreign table ") {
+        ("42P07", "42704") // duplicate_table, undefined_object
+    } else if detail.starts_with("savepoint ") {
+        ("XX000", "3B001") // invalid_savepoint_specification
+    } else if detail.starts_with("fdw object '") || detail.starts_with("fdw wrapper '") {
+        return Some("42704");
+    } else if detail.starts_with("fdw option '") {
+        return Some("HV002"); // fdw_dynamic_parameter_value_needed
+    } else if detail.starts_with("view ") && detail.contains(" is not materialized") {
+        return Some("0A000"); // feature_not_supported
+    } else {
+        return None;
+    };
+    if detail.ends_with(" already exists") {
+        Some(exists)
+    } else if detail.ends_with(" does not exist") {
+        Some(missing)
+    } else {
+        None
+    }
+}
+
 /// Heuristically map a runtime error message onto a PG SQLSTATE. Full
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
@@ -4298,7 +4329,10 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         return "57014";
     }
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
-    if detail.starts_with("temporary tables do not support ") {
+    let definition = lower.strip_prefix("not found: ").unwrap_or(detail);
+    if let Some(code) = definition_sqlstate(definition) {
+        code
+    } else if detail.starts_with("temporary tables do not support ") {
         "0A000"
     } else if detail.starts_with("foreign key violation:") {
         "23503"
@@ -4320,8 +4354,18 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     } else if detail.starts_with("batch insert violates uniqueness rule '")
         || ((detail.starts_with("primary key '") || detail.starts_with("unique constraint '"))
             && detail.contains("' violated on collection '"))
+        || detail.starts_with("duplicate key violates ")
+        || (detail.starts_with("cannot create unique index '")
+            && detail.contains(" share the same ("))
     {
-        "23505"
+        "23505" // unique_violation
+    } else if detail.starts_with("missing required column '")
+        || (detail.starts_with("column '") && detail.ends_with("' cannot be null"))
+        || (detail.starts_with("primary key '") && detail.contains("' requires non-null column '"))
+    {
+        "23502" // not_null_violation
+    } else if detail.starts_with("column '") && detail.ends_with(": check constraint violated") {
+        "23514" // check_violation
     } else if detail == "division by zero" {
         "22012" // division_by_zero
     } else if detail.starts_with("numeric overflow in ")
@@ -4401,6 +4445,159 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     mod redwire_parity;
+
+    /// Client libraries tell the broken rule by its code.
+    #[test]
+    fn a_broken_rule_has_the_code_of_postgresql() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE pk (id INTEGER PRIMARY KEY, v INTEGER)",
+            "CREATE TABLE con (id INTEGER UNIQUE, v INTEGER)",
+            "CREATE TABLE bt (id INTEGER, v INTEGER)",
+            "CREATE UNIQUE INDEX bt_id ON bt (id) USING BTREE",
+            "CREATE TABLE ha (id INTEGER, v INTEGER)",
+            "CREATE UNIQUE INDEX ha_id ON ha (id) USING HASH",
+            "CREATE TABLE twice (id INTEGER, v INTEGER)",
+            "INSERT INTO twice (id, v) VALUES (1, 1), (1, 2)",
+            "CREATE TABLE filled (id INTEGER, v INTEGER NOT NULL CHECK (v > 0))",
+            "INSERT INTO filled (id, v) VALUES (1, 1)",
+            "CREATE TABLE child (id INTEGER, p INTEGER, FOREIGN KEY (p) REFERENCES pk (id))",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let mut cases = vec![
+            (
+                "CREATE UNIQUE INDEX t ON twice (id) USING BTREE".to_string(),
+                "23505",
+            ),
+            (
+                "CREATE UNIQUE INDEX t ON twice (id) USING HASH".to_string(),
+                "23505",
+            ),
+            ("INSERT INTO filled (id) VALUES (2)".to_string(), "23502"),
+            (
+                "INSERT INTO filled (id, v) VALUES (2, NULL)".to_string(),
+                "23502",
+            ),
+            (
+                "UPDATE filled SET v = NULL WHERE id = 1".to_string(),
+                "23502",
+            ),
+            (
+                "INSERT INTO pk (id, v) VALUES (NULL, 1)".to_string(),
+                "23502",
+            ),
+            ("INSERT INTO pk (v) VALUES (1)".to_string(), "23502"),
+            (
+                "INSERT INTO child (id, p) VALUES (1, 77)".to_string(),
+                "23503",
+            ),
+            (
+                "INSERT INTO filled (id, v) VALUES (2, -1)".to_string(),
+                "23514",
+            ),
+            ("UPDATE filled SET v = -1 WHERE id = 1".to_string(), "23514"),
+        ];
+        for table in ["pk", "con", "bt", "ha"] {
+            let first = format!("INSERT INTO {table} (id, v) VALUES (1, 1), (2, 2)");
+            runtime.execute_query(&first).expect(&first);
+            for sql in [
+                format!("INSERT INTO {table} (id, v) VALUES (1, 5)"),
+                format!("INSERT INTO {table} (id, v) VALUES (5, 5), (1, 5)"),
+                format!("INSERT INTO {table} (id, v) VALUES (6, 5), (6, 5)"),
+                format!("INSERT INTO {table} (id, v) SELECT id, v FROM twice"),
+                format!("UPDATE {table} SET id = 1 WHERE id = 2"),
+            ] {
+                cases.push((sql, "23505"));
+            }
+        }
+        for (sql, code) in cases {
+            let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+            assert_eq!(classify_sqlstate(&error), code, "{sql}: {error}");
+        }
+    }
+
+    /// A mistake in a statement about a definition is told to the client with
+    /// its reason, and with the code that PostgreSQL gives.
+    #[test]
+    fn mistakes_in_definitions_name_their_reason_and_code() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER)",
+            "CREATE VIEW v AS SELECT id FROM t",
+            "CREATE SCHEMA s",
+            "CREATE SEQUENCE q",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        for (sql, code, reason) in [
+            (
+                "CREATE VIEW v AS SELECT id FROM t",
+                "42P07",
+                "view v already exists",
+            ),
+            ("DROP VIEW nothing", "42P01", "view nothing does not exist"),
+            (
+                "REFRESH MATERIALIZED VIEW nothing",
+                "42P01",
+                "view nothing does not exist",
+            ),
+            (
+                "REFRESH MATERIALIZED VIEW v",
+                "0A000",
+                "view v is not materialized",
+            ),
+            ("CREATE SCHEMA s", "42P06", "schema s already exists"),
+            (
+                "DROP SCHEMA nothing",
+                "3F000",
+                "schema nothing does not exist",
+            ),
+            ("CREATE SEQUENCE q", "42P07", "sequence q already exists"),
+            (
+                "DROP SEQUENCE nothing",
+                "42P01",
+                "sequence nothing does not exist",
+            ),
+            (
+                "DROP POLICY nothing ON t",
+                "42704",
+                "policy nothing on t does not exist",
+            ),
+            (
+                "CREATE SERVER f FOREIGN DATA WRAPPER nothing",
+                "42704",
+                "FDW wrapper 'nothing' is not registered",
+            ),
+            (
+                "CREATE SERVER f FOREIGN DATA WRAPPER csv",
+                "HV002",
+                "FDW option 'base_path' is required",
+            ),
+            (
+                "DROP SERVER nothing",
+                "42704",
+                "server nothing does not exist",
+            ),
+            (
+                "CREATE FOREIGN TABLE f (id INTEGER) SERVER nothing",
+                "42704",
+                "server 'nothing'",
+            ),
+            (
+                "DROP FOREIGN TABLE nothing",
+                "42704",
+                "foreign table nothing does not exist",
+            ),
+        ] {
+            let error = runtime.execute_query(sql).expect_err(sql);
+            let shown = crate::api::client_facing_message(&error);
+            assert!(shown.contains(reason), "{sql}: {shown}");
+            assert_eq!(classify_sqlstate(&error.to_string()), code, "{sql}");
+        }
+        let savepoint = "query error: savepoint nothing does not exist";
+        assert_eq!(classify_sqlstate(savepoint), "3B001");
+    }
 
     #[test]
     fn stored_write_error_does_not_invite_a_repeat() {

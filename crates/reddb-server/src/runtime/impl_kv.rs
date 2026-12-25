@@ -480,7 +480,7 @@ impl<'a> KvAtomicOps<'a> {
         // xid so `old.xmax == new.xmin` and exactly one version is visible to
         // any snapshot.
         if mvcc_versioned {
-            let version_xid = match self.runtime.current_xid() {
+            let version_xid = match self.runtime.write_xid(collection) {
                 Some(xid) => xid,
                 None => {
                     let mgr = self.runtime.snapshot_manager();
@@ -695,7 +695,7 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(!deleted.is_empty());
         }
         let in_txn = self.runtime.current_xid().is_some();
-        let xid = self.runtime.current_xid().unwrap_or_else(|| {
+        let xid = self.runtime.write_xid(collection).unwrap_or_else(|| {
             let mgr = self.runtime.snapshot_manager();
             let xid = mgr.begin();
             mgr.commit(xid);
@@ -1140,6 +1140,7 @@ impl<'a> KvAtomicOps<'a> {
         };
         let bytes = super::memory_admission::estimate_row_growth(&fields(last))
             .saturating_mul(deltas.len() as u64);
+        self.runtime.check_memory_line(collection, bytes)?;
         let Ok(_reservation) = self.runtime.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             collection,

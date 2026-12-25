@@ -1183,7 +1183,7 @@ impl RedDBRuntime {
                 acked: false,
             })),
         );
-        if let Some(xid) = self.current_xid().or(event_xid) {
+        if let Some(xid) = self.write_xid(queue).or(event_xid) {
             entity.set_xmin(xid);
         }
         if let Some(epoch) = self.vcs_writer_epoch(queue)? {
@@ -1780,13 +1780,14 @@ impl RedDBRuntime {
         );
         // Phase 1.1 MVCC universal: stamp xmin so other
         // connections don't see this message until COMMIT.
-        if let Some(xid) = self.current_xid() {
+        if let Some(xid) = self.write_xid(queue) {
             entity.set_xmin(xid);
         }
         super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
         // As for event inserts, reserve resident/WAL payload overlap
         // before publishing either the message or its metadata.
         let bytes = crate::storage::unified::memory_size::entity_bytes(&entity) as u64;
+        self.check_memory_line(queue, bytes)?;
         let admission = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             "queue push",
@@ -2173,7 +2174,7 @@ impl RedDBRuntime {
                         None
                     };
 
-                let xid = self.current_xid();
+                let xid = self.write_xid(queue);
                 let mut entities = Vec::with_capacity(values.len());
                 let mut total_bytes: u64 = 0;
                 for (value, &position) in values.iter().zip(&positions) {
@@ -2202,6 +2203,7 @@ impl RedDBRuntime {
                     entities.push(entity);
                 }
 
+                self.check_memory_line(queue, total_bytes)?;
                 let _admission = self.admit_non_evictable_growth(
                     crate::storage::memory_pools::MemoryPool::SegmentArena,
                     "queue push batch",
@@ -3753,7 +3755,7 @@ impl RedDBRuntime {
         config: &QueueRuntimeConfig,
         messages: &[QueueMessageView],
     ) -> RedDBResult<()> {
-        let xid = self.current_xid();
+        let xid = self.write_xid(destination);
         let (positions, _push) =
             self.reserve_queue_positions(store, destination, QueueSide::Right, messages.len())?;
         let mut inserted = Vec::new();

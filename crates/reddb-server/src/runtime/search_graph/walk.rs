@@ -5,8 +5,8 @@ use super::pathfinding::{indexed_coverage, NumericPathEdge, PathAccess};
 use super::*;
 use crate::runtime::execution_context::current_auth_identity;
 use crate::runtime::graph_dsl::{
-    ambiguous_graph_node, edge_allowed, materialize_graph_with_projection, native_graph_read_scope,
-    push_runtime_edge, resolve_graph_node_id, stored_node_to_runtime,
+    ambiguous_graph_node, edge_allowed, materialize_graph_with_projection, push_runtime_edge,
+    resolve_graph_node_id, stored_node_to_runtime,
 };
 use std::cmp::{Ordering, Reverse};
 
@@ -34,7 +34,7 @@ impl RedDBRuntime {
         projection: Option<&RuntimeGraphProjection>,
         mut command: impl FnMut(&mut GraphView<'_>) -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        let _scope = native_graph_read_scope(self)?;
+        let _view = self.read_view()?;
         if let Some(result) = self.read_indexed_graph(projection, &mut command)? {
             return result;
         }
@@ -69,7 +69,7 @@ impl RedDBRuntime {
             read: SearchGraphRead {
                 runtime: self,
                 store: store.as_ref(),
-                snapshot: capture_current_snapshot(),
+                snapshot: self.read_view()?.snapshot,
                 collections: collections.clone(),
                 nodes: HashMap::new(),
                 endpoints: HashMap::new(),
@@ -684,7 +684,7 @@ mod tests {
     ) -> Vec<String> {
         let filters = crate::runtime::graph_dsl::merge_edge_filters(labels, projection);
         let filters = filters.as_ref();
-        let _scope = native_graph_read_scope(runtime).expect("read scope");
+        let _view = runtime.read_view().expect("read view");
         let graph = materialize_graph_with_projection(runtime, projection).expect("full read");
         let mut answers = Vec::new();
         for command in 0..5 {

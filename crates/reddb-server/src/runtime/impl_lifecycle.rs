@@ -579,6 +579,7 @@ impl RedDBRuntime {
                 memory_reservations: parking_lot::Mutex::new(
                     super::memory_admission::MemoryReservations::default(),
                 ),
+                memory_line: Default::default(),
                 last_accounting_fingerprint: AtomicU64::new(0),
                 accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),
@@ -673,6 +674,7 @@ impl RedDBRuntime {
                 #[cfg(not(target_family = "wasm"))]
                 browser_token_authority: parking_lot::RwLock::new(None),
                 views: parking_lot::RwLock::new(HashMap::new()),
+                altered_views: parking_lot::Mutex::new(HashSet::new()),
                 materialized_views: parking_lot::RwLock::new(
                     crate::storage::cache::result::MaterializedViewCache::new(),
                 ),
@@ -1589,6 +1591,7 @@ impl RedDBRuntime {
                                 }
                             }
                             allocator_pressure.tick(&rt);
+                            rt.tick_memory_line();
                             rt.find_wanted_value_types(&stopped);
                         }
                     },

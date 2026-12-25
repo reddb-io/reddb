@@ -1664,6 +1664,13 @@ impl MemoryAccounting {
         self.shares.share_bytes(pool)
     }
 
+    /// The bytes that admission has counted: the last sample, everything
+    /// reserved since, and the query buffers.
+    #[inline]
+    pub(crate) fn admission_committed_bytes(&self) -> u64 {
+        self.admission_committed_bytes.load(Ordering::Acquire)
+    }
+
     /// Σ(used) across every pool plus owned elastic acceleration bytes — the
     /// single process total the enforcement slice gates on.
     pub fn total_used_bytes(&self) -> u64 {

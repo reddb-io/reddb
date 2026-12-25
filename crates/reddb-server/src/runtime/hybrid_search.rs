@@ -164,8 +164,7 @@ impl RedDBRuntime {
             // RLS may read metadata or query storage; evaluate outside segment locks.
             for entity in rows {
                 super::function_budget::charge(1)?;
-                if !self.search_entity_allowed(&collection, &entity, Some(&snapshot), &mut policies)
-                {
+                if !self.search_entity_allowed(&collection, &entity, &snapshot, &mut policies) {
                     continue;
                 }
                 let accepted = {

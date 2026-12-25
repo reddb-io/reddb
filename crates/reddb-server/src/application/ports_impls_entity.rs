@@ -1193,7 +1193,7 @@ impl RedDBRuntime {
         // prior version's xmax at the same xid. `install_versioned_*`
         // in persist installs the new row and tombstones the old one;
         // `record_pending_versioned_update` arms first-committer-wins.
-        let current_xid = self.current_xid();
+        let current_xid = self.write_xid(&collection);
         let autocommit_update = (patch_versions && current_xid.is_none()).then(|| {
             crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
         });
@@ -1246,7 +1246,7 @@ impl RedDBRuntime {
         let id = entity.id;
         let epoch = self.vcs_writer_epoch(&collection)?;
         let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
-        let current_xid = self.current_xid();
+        let current_xid = self.write_xid(&collection);
         if current_xid.is_none() {
             self.check_autocommit_predecessor(&collection, entity.logical_id(), previous_xmax)?;
         }
@@ -1829,24 +1829,16 @@ impl RedDBRuntime {
                         .filter(|(col, _)| indexed_cols.contains(col))
                         .cloned()
                         .collect();
-                    if !old_index_fields.is_empty() {
-                        self.index_store_ref()
-                            .index_entity_delete(
-                                &applied.collection,
-                                old_version.id,
-                                &old_index_fields,
-                            )
-                            .map_err(crate::RedDBError::Internal)?;
-                    }
-                    if !new_index_fields.is_empty() {
-                        self.index_store_ref()
-                            .index_entity_insert(
-                                &applied.collection,
-                                applied.entity.id,
-                                &new_index_fields,
-                            )
-                            .map_err(crate::RedDBError::Internal)?;
-                    }
+                    self.index_store_ref()
+                        .index_entity_replace_version(
+                            &applied.collection,
+                            old_version.id,
+                            applied.entity.id,
+                            &old_index_fields,
+                            &new_index_fields,
+                            || self.snapshot_manager().is_active(applied.entity.xmin),
+                        )
+                        .map_err(crate::RedDBError::Internal)?;
                 } else {
                     let decision = crate::storage::engine::hot_update::decide(
                         &crate::storage::engine::hot_update::HotUpdateInputs {
@@ -2056,7 +2048,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<CreateEntityOutput> {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
-        if self.vcs_is_versioned(&input.collection)?
+        // The edges to other nodes are rows of their own: all or none.
+        if !input.node_links.is_empty()
+            || self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
         {
             self.with_versioned_graph_insert(|| self.create_node_unchecked_inner(input))
@@ -2079,6 +2073,13 @@ impl RedDBRuntime {
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
         contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
+        let embeddings = input.embeddings.iter();
+        let vector_bytes: usize = embeddings.map(|e| size_of_val(e.vector.as_slice())).sum();
+        self.check_memory_line(
+            &input.collection,
+            crate::runtime::memory_admission::estimate_row_growth(&input.properties)
+                .saturating_add(vector_bytes as u64),
+        )?;
         let mut metadata = input.metadata;
         contract.apply_default_ttl(&mut metadata);
         let mut builder = db.node(&input.collection, &input.label);
@@ -2107,12 +2108,14 @@ impl RedDBRuntime {
             builder = builder.link_to_table(link.key, link.table);
         }
 
+        let with_links = !input.node_links.is_empty();
         for link in input.node_links {
             builder = builder.link_to_weighted(link.target, link.edge_label, link.weight);
         }
 
         let id = builder.save_with_mvcc(
-            self.current_xid().or_else(|| self.graph_insert_xid()),
+            self.write_xid(&input.collection)
+                .or_else(|| self.graph_insert_xid()),
             self.vcs_writer_epoch(&input.collection)?,
         )?;
         refresh_context_index(&db, &input.collection, id)?;
@@ -2122,6 +2125,20 @@ impl RedDBRuntime {
             id.raw(),
             "graph_node",
         )?;
+        if with_links {
+            let node = db.store().get(&input.collection, id);
+            let edges: Vec<_> = node
+                .iter()
+                .flat_map(|node| node.cross_refs())
+                .filter(|link| link.ref_type == crate::storage::RefType::RelatedTo)
+                .map(|link| link.target)
+                .collect();
+            self.cdc_emit_insert_batch_no_cache_invalidate(
+                &input.collection,
+                &edges,
+                "graph_edge",
+            )?;
+        }
         Ok(CreateEntityOutput {
             id,
             entity: db.store().get(&input.collection, id),
@@ -2164,6 +2181,10 @@ impl RedDBRuntime {
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
         contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
+        self.check_memory_line(
+            &input.collection,
+            crate::runtime::memory_admission::estimate_row_growth(&input.properties),
+        )?;
         let mut metadata = input.metadata;
         contract.apply_default_ttl(&mut metadata);
         let mut builder = db
@@ -2184,7 +2205,8 @@ impl RedDBRuntime {
         }
 
         let id = builder.save_with_mvcc(
-            self.current_xid().or_else(|| self.graph_insert_xid()),
+            self.write_xid(&input.collection)
+                .or_else(|| self.graph_insert_xid()),
             self.vcs_writer_epoch(&input.collection)?,
         )?;
         refresh_context_index(&db, &input.collection, id)?;
@@ -2264,6 +2286,10 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
     runtime.admit_row_insert(&collection)?;
     runtime.check_batch_size(rows.len())?;
     runtime.check_db_size()?;
+    runtime.check_memory_line(
+        &collection,
+        crate::runtime::memory_admission::estimate_columnar_rows_growth(&column_names, &rows),
+    )?;
     let _insert_publication = runtime
         .index_store_ref()
         .begin_insert_publication(&collection, 0);
@@ -2675,6 +2701,14 @@ impl RuntimeEntityPort for RedDBRuntime {
             let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
             contract.ensure_model(crate::catalog::CollectionModel::Vector)?;
             contract.ensure_vector_dimension(input.dense.len())?;
+            // The row and the search index each keep the vector.
+            let content = input.content.as_ref().map_or(0, String::len);
+            let bytes = 2 * size_of_val(input.dense.as_slice()) + content;
+            self.check_memory_line(
+                &input.collection,
+                crate::runtime::memory_admission::estimate_row_growth(&[])
+                    .saturating_add(bytes as u64),
+            )?;
             let mut metadata = input.metadata;
             contract.apply_default_ttl(&mut metadata);
             let mut builder = db.vector(&input.collection).dense(input.dense);
@@ -2698,7 +2732,8 @@ impl RuntimeEntityPort for RedDBRuntime {
             // The transaction stamp must be present on the first published version.
             // Stamping after save exposed an xmin=0 vector to concurrent snapshots.
             let id = builder.save_with_mvcc(
-                self.current_xid().or_else(|| self.graph_insert_xid()),
+                self.write_xid(&input.collection)
+                    .or_else(|| self.graph_insert_xid()),
                 self.vcs_writer_epoch(&input.collection)?,
             )?;
             let dense_for_turbo = match db.store().get(&input.collection, id).map(|e| e.data) {
@@ -2951,6 +2986,10 @@ impl RedDBRuntime {
                     )?);
                     fields
                 };
+                self.check_memory_line(
+                    &input.collection,
+                    crate::runtime::memory_admission::estimate_row_growth(&fields),
+                )?;
                 let mut row = crate::storage::RowData::new(Vec::new());
                 row.named = Some(Box::new(fields.iter().cloned().collect()));
                 let candidate = crate::storage::UnifiedEntity::new(
@@ -2986,7 +3025,7 @@ impl RedDBRuntime {
 
                 let create = || -> RedDBResult<crate::storage::EntityId> {
                     let xmin = self
-                        .current_xid()
+                        .write_xid(&input.collection)
                         .or_else(|| self.graph_insert_xid())
                         .unwrap_or_else(|| self.snapshot_manager().allocate_committed_xid());
                     Ok(builder
@@ -3767,10 +3806,12 @@ impl RedDBRuntime {
             &rows,
             store.config().auto_index_id,
         );
+        let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
+        self.check_memory_line(collection, growth_bytes)?;
         let _reservation = self.admit_non_evictable_growth_lazy(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             || format!("insert into {collection}"),
-            growth_bytes.saturating_add(index_growth_bytes),
+            growth_bytes,
         )?;
 
         // Reserve IDs, row_ids, and sequences with 3 single atomic fetch_adds,
