@@ -257,12 +257,13 @@ impl Measure<'_> {
     }
 
     /// Answers with the time the writers stand still.
-    fn run(&self) -> Duration {
+    fn run(&self) -> (Duration, usize) {
+        let whole = Instant::now();
         let delta = self
             .store
             .list_delta(self.name, &self.manager)
             .expect("a delta");
-        let whole = Instant::now();
+        let listing = whole.elapsed();
         self.commit.sync_pending().unwrap();
         self.commit.force_sync().unwrap();
         self.open_epoch();
@@ -283,6 +284,7 @@ impl Measure<'_> {
             trees.push(tree);
         }
         let indexes_open = whole.elapsed() - data_done;
+        let ending = Instant::now();
         assert!(self
             .store
             .record_sliced_delta(self.name, &self.manager, &delta, Vec::new()));
@@ -298,6 +300,13 @@ impl Measure<'_> {
             &mut changed,
         );
         self.store.volume_deltas.end_slices(self.name);
+        let ending = ending.elapsed();
+        println!(
+            "M   the list {:.2} ms, the end {:.2} ms (both longer than their stops)",
+            listing.as_secs_f64() * 1e3,
+            ending.as_secs_f64() * 1e3
+        );
+        held += listing + ending;
         let took = whole.elapsed();
         for tree in &trees {
             let (sealing, reads) = self.proofs(tree);
@@ -316,7 +325,7 @@ impl Measure<'_> {
             took.as_secs_f64() * 1e3,
             indexes_open.as_secs_f64() * 1e3,
         );
-        held
+        (held, delta.rows.len())
     }
 }
 
@@ -327,6 +336,7 @@ fn stops_for_a_delta_in_slices_and_in_exchanges() {
     let changes = setting("M_CHANGES", 50_000);
     let indexes = setting("M_INDEXES", 1);
     let rounds = setting("M_ROUNDS", 4);
+    let plain_only = setting("M_PLAIN_ONLY", 0) == 1;
     let directory = tempfile::tempdir_in(".").unwrap();
     let mut runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("measure.rdb"))
@@ -371,7 +381,7 @@ fn stops_for_a_delta_in_slices_and_in_exchanges() {
     runtime.checkpoint().unwrap();
     let store = runtime.db().store();
     println!("M {rows} rows, {changes} changed in random order, {indexes} indexes");
-    let mut sums = [Duration::ZERO; 2];
+    let mut sums = [(Duration::ZERO, 0_usize); 2];
     for round in 1..=rounds {
         let mut changed = HashSet::new();
         let mut random = round << 32;
@@ -380,6 +390,10 @@ fn stops_for_a_delta_in_slices_and_in_exchanges() {
             changed.insert(mix(random) % rows);
         }
         for &id in &changed {
+            if plain_only {
+                sql(&format!("UPDATE t SET plain = {round} WHERE id = {id}"));
+                continue;
+            }
             sql(&format!(
                 "UPDATE t SET a = {}, b = {}, c = {}, d = {}, plain = {round} WHERE id = {id}",
                 indexed(id, 0, round),
@@ -402,23 +416,28 @@ fn stops_for_a_delta_in_slices_and_in_exchanges() {
                 name: "t",
                 manager: store.get_collection("t").unwrap(),
             };
-            sums[1] += measure.run();
+            let (held, listed) = measure.run();
+            sums[1].0 += held;
+            sums[1].1 += listed;
         } else {
             HELD.with(|held| held.borrow_mut().clear());
+            LISTED.with(|listed| listed.set(0));
             let started = Instant::now();
             store.publish_deltas_in_slices().unwrap();
             let took = started.elapsed();
             let held = HELD.with(|held| held.take());
             let total: Duration = held.iter().sum();
+            let listed = LISTED.with(|listed| listed.get());
             println!(
-                "M   slices: {} stops, all {:.1} ms = {:.2} us per row, longest {:.2} ms, whole {:.0} ms",
+                "M   slices: {listed} rows, {} stops, all {:.1} ms = {:.2} us per row, longest {:.2} ms, whole {:.0} ms",
                 held.len(),
                 total.as_secs_f64() * 1e3,
-                total.as_secs_f64() * 1e6 / changes as f64,
+                total.as_secs_f64() * 1e6 / listed.max(1) as f64,
                 held.iter().max().map_or(0.0, |held| held.as_secs_f64() * 1e3),
                 took.as_secs_f64() * 1e3,
             );
-            sums[0] += total;
+            sums[0].0 += total;
+            sums[0].1 += listed;
         }
         let started = Instant::now();
         runtime.checkpoint().unwrap();
@@ -445,10 +464,13 @@ fn stops_for_a_delta_in_slices_and_in_exchanges() {
             );
         }
     }
+    let per_row = sums.map(|(held, listed)| held.as_secs_f64() * 1e6 / listed.max(1) as f64);
     println!(
-        "M SUM {indexes} indexes: slices {:.1} ms, exchanges {:.1} ms, {:.2} times shorter",
-        sums[0].as_secs_f64() * 1e3,
-        sums[1].as_secs_f64() * 1e3,
-        sums[0].as_secs_f64() / sums[1].as_secs_f64()
+        "M SUM {rows} rows, {indexes} indexes, plain only {plain_only}: slices {} rows {:.2} us per row, exchanges {} rows {:.2} us per row, {:.2} times shorter",
+        sums[0].1,
+        per_row[0],
+        sums[1].1,
+        per_row[1],
+        per_row[0] / per_row[1]
     );
 }

@@ -61,10 +61,15 @@ jobs:
         run: |
           set -o pipefail
           lscpu | grep "Model name"; free -m | head -2; df -T . | tail -1
-          for i in 1 2 4 1; do
-            M_INDEXES=$i timeout 1800 "$(cat exe.txt)" --ignored --nocapture --test-threads=1 stops_for_a_delta_in_slices_and_in_exchanges > m.txt 2>&1 || { bad=1; tail -40 m.txt | cut -c1-600; }
-            grep -E "^M|test result|panicked" m.txt; cat m.txt >> all.txt
-          done
+          one() {     # settings of one measurement
+            env M_BY_HAND=1 "$@" timeout 1800 "$(cat exe.txt)" --ignored --nocapture --test-threads=1 stops_for_a_delta_in_slices_and_in_exchanges > m.txt 2>&1 || { bad=1; tail -40 m.txt | cut -c1-600; }
+            grep -aoE "(M .*|M  .*|test result.*|.*panicked.*)$" m.txt | grep -av duration_ms | cut -c1-400; cat m.txt >> all.txt
+          }
+          # H1: 12,500 rows in each of 16 tables, only one column without an index changes
+          one M_ROWS=12500 M_CHANGES=6000 M_INDEXES=0 M_PLAIN_ONLY=1
+          one M_ROWS=200000 M_CHANGES=60000 M_INDEXES=0 M_PLAIN_ONLY=1
+          for i in 1 2 4; do one M_CHANGES=60000 M_INDEXES=$i; done
+          for i in 1 4; do one M_CHANGES=15000 M_INDEXES=$i; done
           [ -z "${bad:-}" ]
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -109,6 +109,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static HELD: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(super) static SLICES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The measurement alone decides when a list is written.
+#[cfg(test)]
+pub(super) fn only_by_hand() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("M_BY_HAND").is_some())
 }
 
 impl UnifiedStore {
@@ -197,6 +205,8 @@ impl UnifiedStore {
         commit.force_sync().map_err(StoreError::Io)?;
 
         tracing::debug!(collection = %name, rows = delta.rows.len(), "a pass of slices begins");
+        #[cfg(test)]
+        LISTED.with(|listed| listed.set(listed.get() + delta.rows.len()));
         let started = Instant::now();
         let mut changed = ChangedSince {
             rows: HashSet::new(),

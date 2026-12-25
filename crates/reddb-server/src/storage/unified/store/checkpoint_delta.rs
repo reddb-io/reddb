@@ -360,6 +360,10 @@ impl PostingLimits {
 /// Staging a replacement tree asks the same question, so it copies a
 /// collection only when the delta would have been declined.
 pub(super) fn delta_fits(changed: usize, indexes: usize, limits: PostingLimits) -> bool {
+    #[cfg(test)]
+    if super::checkpoint_slices::only_by_hand() {
+        return changed <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+    }
     changed <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
         && changed.saturating_mul(indexes) <= limits.entries
 }
@@ -1948,6 +1952,10 @@ impl UnifiedStore {
     /// for, and when it has to begin for that. The other half of the rows it
     /// can write is for the statements that run when writers begin to wait.
     fn delta_room(&self, collection: &str) -> DeltaRoom {
+        #[cfg(test)]
+        if super::checkpoint_slices::only_by_hand() {
+            return DeltaRoom::of(crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX);
+        }
         let rows = (self.delta_rows_most(collection) / 2).min(self.delta_rows_planned());
         DeltaRoom::of(rows)
     }
@@ -2089,6 +2097,10 @@ impl UnifiedStore {
     ) -> Option<VolumeCheckpointTrigger<'_>> {
         use std::sync::atomic::Ordering;
         self.pager.as_ref()?;
+        #[cfg(test)]
+        if super::checkpoint_slices::only_by_hand() {
+            return None;
+        }
         let now = crate::utils::now_unix_millis();
         let last = self.delta_sampled_ms.load(Ordering::Relaxed);
         if without_room.is_none()
@@ -3594,6 +3606,10 @@ impl UnifiedStore {
 
     /// Bytes of WAL references from which a checkpoint by volume is due.
     fn row_references_planned(&self) -> usize {
+        #[cfg(test)]
+        if super::checkpoint_slices::only_by_hand() {
+            return usize::MAX / 2;
+        }
         (self.checkpoint_rows_budget() / 2)
             .max(self.delta_rows_planned() * ROW_REFERENCES_PLANNED_BYTES_PER_ROW)
     }
@@ -3617,6 +3633,10 @@ impl UnifiedStore {
 
     /// Bytes of WAL references kept for the next delta.
     fn row_references_limit(&self) -> usize {
+        #[cfg(test)]
+        if super::checkpoint_slices::only_by_hand() {
+            return usize::MAX / 2;
+        }
         (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
     }
 
