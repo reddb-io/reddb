@@ -1,6 +1,10 @@
 name: CI
 on:
   workflow_dispatch:
+    inputs:
+      run: { description: "run with the program of v1.62.29", required: true }
+      artifact: { description: "its artifact", default: linux-x86_64 }
+      sha256: { description: "SHA-256 of the program", required: true }
 permissions:
   contents: read
   actions: read
@@ -16,8 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: v27 first, slug: a, order: "v27=./red-v27 v28=./red-v28" }
-          - { name: v28 first, slug: b, order: "v28=./red-v28 v27=./red-v27" }
+          - { name: v28 first, slug: a, order: "v28=./red-v28 v29=./red-v29" }
+          - { name: v29 first, slug: b, order: "v29=./red-v29 v28=./red-v28" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Measure
@@ -25,18 +29,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PERF: "true"
           PYTHONIOENCODING: utf8
+          RUN: ${{ inputs.run }}
+          ARTIFACT: ${{ inputs.artifact }}
+          SHA: ${{ inputs.sha256 }}
         run: |
           set -euo pipefail
           rustc --edition 2021 -O -o forms .github/rights/forms.rs
-          gh release download v1.62.27 -R reddb-io/reddb -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D d27
-          cat d27/*.sha256
-          mv d27/red-linux-x86_64 red-v27
-          gh run download 51780050097 -R reddb-io/reddb -n linux-x86_64 -D d28
-          find d28 -type f -exec sha256sum {} +
-          found=$(find d28 -type f -exec sha256sum {} + | awk '$1=="b78b7a1a7083ad9222f0d9179594a2c3b97fabcd25f3bbe59191a0882bf970a1"{print $2}' | head -1)
-          test -n "$found"
-          cp "$found" red-v28
-          chmod +x red-*; sha256sum red-*; ./red-v27 --version; ./red-v28 --version
+          take() {
+            gh run download "$2" -R reddb-io/reddb -n "$3" -D "d-$1"
+            find "d-$1" -type f -exec sha256sum {} + | tee "sums-$1"
+            found=$(awk -v sum="$4" '$1==sum{print $2}' "sums-$1" | head -1)
+            test -n "$found"
+            cp "$found" "red-$1"
+          }
+          take v28 51780050097 linux-x86_64 b78b7a1a7083ad9222f0d9179594a2c3b97fabcd25f3bbe59191a0882bf970a1
+          take v29 "$RUN" "$ARTIFACT" "$SHA"
+          chmod +x red-*; sha256sum red-*; ./red-v28 --version; ./red-v29 --version
           lscpu | grep "Model name"; df -T . | tail -1
           python3 -u .github/rights/slow1045.py ./forms 2 ${{ matrix.order }} 2>&1 | tee result.txt
           grep -q '^END' result.txt

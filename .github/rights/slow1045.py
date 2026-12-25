@@ -190,7 +190,7 @@ def size(process):
 
 
 found, programs = {}, dict(PROGRAMS)
-STEPS = [("mix, fresh", "15,10"), ("UPDATE", "100,0"), ("INSERT", "0,100"), ("mix after both", "15,10"), ("mix after 60 s of rest", "15,10"), ("mix after a restart", "15,10")]
+STEPS = [("reads, fresh", "0,0"), ("mix, fresh", "15,10"), ("UPDATE", "100,0"), ("INSERT", "0,100"), ("mix after both", "15,10"), ("mix after 60 s of rest", "15,10"), ("reads after the writes", "0,0"), ("mix after a restart", "15,10"), ("reads after that", "0,0")]
 names = list(programs)
 for turn, name in enumerate(names + names[::-1]):
     red = programs[name]
@@ -218,4 +218,9 @@ for step, _ in STEPS:
     for name in names:
         rs = found[step, name]
         print(f"{step:24} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']}" for r in rs), flush=True)
+print("PAIRS: v29 against v28, statements/s, neighbours in time; below -5% in every pair stops the version")
+if set(names) == {"v28", "v29"}:
+    for step, _ in STEPS:
+        pairs = [(b["per_s"] / a["per_s"] - 1) * 100 for a, b in zip(found[step, "v28"], found[step, "v29"])]
+        print(f"{step:24} " + "  ".join(f"{p:+6.1f}%" for p in pairs) + ("  SLOWER" if max(pairs) < -5 else ""), flush=True)
 print("END", flush=True)
