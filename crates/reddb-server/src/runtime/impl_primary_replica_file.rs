@@ -2,6 +2,9 @@ use super::*;
 use reddb_types::encoding::hex;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
+/// How often the removal of a replica tries to clean up the log, 100 ms apart,
+/// while another cleanup is running.
+const REMOVED_REPLICA_CLEANUPS_MAX: usize = 50;
 // Legacy non-stage coalesced WAL-backed relay cap kept small (`8` / `16 KiB`)
 // so fallback callers never suffer quadratic prefix-rewrite amplification.
 // Live `StreamWalBidi` Stage-1/Stage-2 uses O(1) 56-byte `RRP1` bookmarks into
