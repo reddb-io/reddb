@@ -12,11 +12,45 @@ use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntim
 
 const CHILD_ENV: &str = "REDDB_LOG_CLEANUP_CHILD";
 const CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
+/// Where the child serves a real replica.
+const ADDRESS_ENV: &str = "REDDB_LOG_CLEANUP_ADDRESS";
 
 fn open_primary(directory: &Path) -> RedDBRuntime {
     let options = RedDBOptions::persistent(directory.join("primary.rdb"))
         .with_replication(ReplicationConfig::primary());
     RedDBRuntime::with_options(options).expect("primary")
+}
+
+/// Lets replicas connect to `primary`. Needs a tokio runtime.
+fn serve(primary: &RedDBRuntime, listener: std::net::TcpListener) -> tokio::task::JoinHandle<()> {
+    let address = listener.local_addr().expect("address").to_string();
+    let server = RedDBGrpcServer::with_options(
+        primary.clone(),
+        GrpcServerOptions {
+            bind_addr: address,
+            tls: None,
+        },
+        Arc::new(AuthStore::new(AuthConfig::default())),
+    );
+    tokio::spawn(async move {
+        let _ = server.serve_on(listener).await;
+    })
+}
+
+fn open_replica(directory: &Path, address: &str) -> RedDBRuntime {
+    let mut replication = ReplicationConfig::replica(format!("http://{address}"));
+    replication.poll_interval_ms = 20;
+    RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.join("replica.rdb")).with_replication(replication),
+    )
+    .expect("replica")
+}
+
+/// Rows with an `id` below `end`. A table that isn't there yet has none.
+fn rows_below(server: &RedDBRuntime, end: u64) -> u64 {
+    server
+        .execute_query(&format!("SELECT id FROM items WHERE id < {end}"))
+        .map_or(0, |answer| answer.result.records.len() as u64)
 }
 
 fn insert_thousand(primary: &RedDBRuntime, first: u64) {
@@ -79,26 +113,11 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
         .expect("create table");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("address").to_string();
-    let server = RedDBGrpcServer::with_options(
-        primary.clone(),
-        GrpcServerOptions {
-            bind_addr: address.clone(),
-            tls: None,
-        },
-        Arc::new(AuthStore::new(AuthConfig::default())),
-    );
-    let server = tokio::spawn(async move {
-        let _ = server.serve_on(listener).await;
-    });
+    let server = serve(&primary, listener);
 
     let folder = directory.path().to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut replication = ReplicationConfig::replica(format!("http://{address}"));
-        replication.poll_interval_ms = 20;
-        let replica = RedDBRuntime::with_options(
-            RedDBOptions::persistent(folder.join("replica.rdb")).with_replication(replication),
-        )
-        .expect("replica");
+        let replica = open_replica(&folder, &address);
         let log = primary.primary_replication().expect("primary");
         // A second replica that is away: it has everything up to here.
         let away_since = primary.primary_logical_head_lsn();
@@ -165,6 +184,22 @@ fn child_that_stops_inside_the_cleanup() {
     let head = primary.primary_logical_head_lsn();
     assert_eq!(head, base + 10_000);
     std::fs::write(directory.join("base"), base.to_string()).expect("note the position");
+    let tokio = tokio::runtime::Runtime::new().expect("tokio");
+    if let Ok(address) = std::env::var(ADDRESS_ENV) {
+        let _context = tokio.enter();
+        serve(
+            &primary,
+            std::net::TcpListener::bind(address).expect("bind"),
+        );
+        wait_for("the replica has every row", || {
+            let slots = log.slot_snapshots();
+            slots.iter().any(|slot| {
+                !["fast", "late"].contains(&slot.replica_id.as_str()) && slot.restart_lsn >= head
+            })
+        });
+        std::fs::write(directory.join("followed"), "").expect("tell the test");
+        wait_for("the replica is stopped", || directory.join("go").exists());
+    }
     log.ack_replica_lsn("late", base + 9_000, base + 9_000);
 
     let mut inserted = std::fs::File::create(directory.join("inserted")).expect("list of rows");
@@ -234,6 +269,66 @@ fn a_kill_during_the_cleanup_keeps_what_a_replica_needs() {
         assert!(oldest(&primary) > base + 2_048, "{point}");
         assert_eq!(resumes(), None, "{point}");
         assert_kept(&primary, needed, head);
+    }
+}
+
+/// A replica is away when the primary is killed inside a cleanup. Every row
+/// that a client got confirmed until then is in the database of the primary,
+/// and the replica gets it from the log, without a new copy.
+#[test]
+fn a_replica_gets_every_confirmed_row_after_a_kill_during_the_cleanup() {
+    for point in [
+        "logical_wal_rewrite_before_rename",
+        "logical_wal_rewrite_after_rename",
+    ] {
+        let directory = tempfile::tempdir().expect("folder");
+        let folder = directory.path();
+        let address = {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            free.local_addr().expect("address").to_string()
+        };
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test program"))
+            .args(["--exact", "child_that_stops_inside_the_cleanup"])
+            .env(CHILD_ENV, folder)
+            .env(CRASH_ENV, point)
+            .env(ADDRESS_ENV, &address)
+            .spawn()
+            .expect("start the child");
+        let replica = open_replica(folder, &address);
+        wait_for("the replica follows", || folder.join("followed").exists());
+        wait_for("the replica has the first rows", || {
+            rows_below(&replica, 10_000) == 10_000
+        });
+        replica.graceful_shutdown(false).expect("stop the replica");
+        drop(replica);
+        std::fs::write(folder.join("go"), "").expect("tell the child");
+        let status = child.wait().expect("end of the child");
+        assert_eq!(status.code(), Some(173), "{point}: not stopped there");
+        let beside = std::fs::metadata(folder.join("inserted")).expect("rows beside the cleanup");
+        let confirmed = 10_000 + beside.len();
+        assert!(confirmed > 10_000);
+
+        let primary = open_primary(folder);
+        assert_eq!(rows_below(&primary, confirmed), confirmed, "{point}");
+        let tokio = tokio::runtime::Runtime::new().expect("tokio");
+        let _context = tokio.enter();
+        let server = serve(
+            &primary,
+            std::net::TcpListener::bind(&address).expect("bind"),
+        );
+        let replica = open_replica(folder, &address);
+        wait_for("the replica has every confirmed row", || {
+            rows_below(&replica, confirmed) == confirmed
+        });
+        assert_eq!(primary.replication_full_resync_count(), 0, "{point}");
+
+        // A row that is new now arrives too: nothing holds up the log.
+        insert_thousand(&primary, 20_000);
+        let all = rows_below(&primary, u64::from(u32::MAX));
+        wait_for("the replica has the new rows", || {
+            rows_below(&replica, u64::from(u32::MAX)) == all
+        });
+        server.abort();
     }
 }
 
