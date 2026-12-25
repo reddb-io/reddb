@@ -258,8 +258,8 @@ fn lazy_boolean_and_case() {
                 literal(Value::Boolean(false))
             )
         ),
-        None,
-        "preserve native optional-value logic rather than typed three-valued logic"
+        Some(Value::Boolean(false)),
+        "nothing unknown can make it true"
     );
     let expression = Expr::Case {
         branches: vec![],
