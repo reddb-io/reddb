@@ -345,10 +345,10 @@ fn schema_value_to_value_out(v: &SchemaValue) -> ValueOut {
         SchemaValue::Float(n) => ValueOut::Float(*n),
         SchemaValue::DecimalText(s) => ValueOut::String(s.clone()),
         SchemaValue::BigInt(n) => ValueOut::Integer(*n),
-        SchemaValue::TimestampMs(n)
-        | SchemaValue::Timestamp(n)
-        | SchemaValue::Duration(n)
-        | SchemaValue::Decimal(n) => ValueOut::Integer(*n),
+        SchemaValue::TimestampMs(n) | SchemaValue::Timestamp(n) | SchemaValue::Duration(n) => {
+            ValueOut::Integer(*n)
+        }
+        SchemaValue::Decimal(_) => ValueOut::String(v.display_string()),
         SchemaValue::Password(_) | SchemaValue::Secret(_) => ValueOut::String("***".to_string()),
         SchemaValue::Json(bytes) => {
             reddb_server::json::from_slice::<reddb_server::json::Value>(bytes)
@@ -377,6 +377,10 @@ mod value_out_tests {
         assert_eq!(
             schema_value_to_value_out(&SchemaValue::DecimalText("1.250".to_string())),
             ValueOut::String("1.250".to_string()),
+        );
+        assert_eq!(
+            schema_value_to_value_out(&SchemaValue::Decimal(1_234_567)),
+            ValueOut::String("123.4567".to_string()),
         );
         assert_eq!(
             schema_value_to_value_out(&SchemaValue::Json(b"{\"b\": 2, \"a\": 1}".to_vec())),
