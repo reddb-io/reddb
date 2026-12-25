@@ -891,6 +891,7 @@ impl RedDBRuntime {
                         applied.entity.id,
                         &old_index_fields,
                         &new_index_fields,
+                        || self.snapshot_manager().is_active(applied.entity.xmin),
                     )
                     .map_err(crate::RedDBError::Internal)?;
             }
