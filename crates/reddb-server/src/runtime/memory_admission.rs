@@ -4902,6 +4902,7 @@ mod tests {
         let rt = pacing_runtime(&path);
         let store = rt.db().store();
         drop(table_with_changes(&rt, 200));
+        let saved = store.saved_point("loaded");
         let (next, lost, ended) = (
             AtomicUsize::new(0),
             AtomicUsize::new(0),
@@ -4939,7 +4940,8 @@ mod tests {
             "times the changes did not fit"
         );
         assert_eq!(store.announced_rows_for_test("loaded"), 0);
-        assert!(store.volume_delta_telemetry().completed > 0);
+        // By the background worker, or by a statement that found no room.
+        assert!(store.saved_point("loaded") != saved, "no save");
         drop(store);
         verify_pacing_reopen(rt, &path, &[("loaded", 160_200)], false);
     }
