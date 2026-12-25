@@ -35,7 +35,8 @@ const READ_HIDDEN: &str = "UPDATE t SET n = hidden + 1 WHERE id = $1";
 const INSERT: &str = "INSERT INTO t (id, n, hidden) VALUES ($1, $2, $3)";
 
 /// The statements, and whether a caller with every right takes the short way.
-/// A key that does not exist and an error are for the full executor.
+/// An UPDATE of a key that does not exist or with a wrong value is for the full
+/// executor. The short way itself refuses to INSERT a key that exists.
 fn statements() -> Vec<(&'static str, Vec<Value>, bool)> {
     let int = |values: &[i64]| values.iter().copied().map(Value::Integer).collect();
     vec![
@@ -49,7 +50,7 @@ fn statements() -> Vec<(&'static str, Vec<Value>, bool)> {
         (READ_HIDDEN, int(&[99]), false),
         ("UPDATE t SET n = n + 1 WHERE id = 1", vec![], true),
         ("UPDATE t SET n = n + 1 WHERE id = 99", vec![], false),
-        (INSERT, int(&[1, 1, 1]), false),
+        (INSERT, int(&[1, 1, 1]), true),
         (
             "INSERT INTO t (id, n, hidden) VALUES (1, 1, 1)",
             vec![],
@@ -149,10 +150,8 @@ impl Pair {
     fn takes_short_way(&self, caller: Caller, sql: &str, params: &[Value]) -> bool {
         let used = || FAST_PARAM_UPDATE_HITS.get() + fast_param_insert_test_counters().0;
         let before = used();
-        let answer = self.run(Some(caller), sql, params);
-        let short = used() > before;
-        assert!(!short || answer.is_ok(), "{caller:?}: {sql}: {answer:?}");
-        short
+        let _ = self.run(Some(caller), sql, params);
+        used() > before
     }
 
     /// Every caller sends every statement twice, so the second time finds the
@@ -326,6 +325,7 @@ fn a_change_of_rights_counts_on_the_next_write() {
 fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
     let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
     for sql in [
+        "GRANT INSERT ON TABLE t TO root",
         "GRANT INSERT ON TABLE t TO ann",
         "GRANT SELECT ON TABLE t TO bob",
     ] {
@@ -352,6 +352,12 @@ fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
         })
         .map(|answer| answer.expect("insert"))
     };
+    // The full executor accepts both.
+    for (caller, id) in [(ROOT, 20), (ANN, 21)] {
+        let values = [id, 1, 1].map(Value::Integer);
+        assert_eq!(pair.run(Some(caller), INSERT, &values).err(), None);
+    }
+    pair.setup(None, "DELETE FROM t WHERE id >= 20");
     assert_eq!(send(ROOT, 10), Some(1));
     assert_eq!(rows(), 3);
     assert_eq!(send(BOB, 11), None);
@@ -499,7 +505,7 @@ fn a_locked_row_makes_the_short_way_wait() {
     as_connection(2, || {
         runtime.execute_query("BEGIN").expect("begin");
         runtime
-            .execute_query("SELECT n FROM t WHERE id = 1 FOR UPDATE")
+            .execute_query("SELECT * FROM t WHERE id = 1 FOR UPDATE")
             .expect("lock");
     });
     let (done, is_done) = std::sync::mpsc::channel();
