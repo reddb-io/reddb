@@ -4033,6 +4033,9 @@ impl RedDBRuntime {
             lock_entries.dedup_by(|left, right| left.0 == right.0);
         }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
+        if let Some(manager) = &manager {
+            self.await_confirmed_rows(manager, ids_to_update);
+        }
         let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
 
         let mut applied_chunk = Vec::new();

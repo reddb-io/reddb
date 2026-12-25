@@ -85,6 +85,7 @@ impl RedDBRuntime {
         };
         // Lock order remains topology, row RMW, then store publication.
         let mut store_lock = Some(store.vault_publication_lock.lock());
+        self.await_confirmed_rows(&manager, ids);
         let active_xid = self.current_xid();
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();

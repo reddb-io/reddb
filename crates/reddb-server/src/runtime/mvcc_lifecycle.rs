@@ -299,6 +299,39 @@ impl Drop for DeferredUpdates {
 /// table; it runs once the chunk is in the log, before the wait for the disk.
 pub(crate) type LockedRows<'a, 'b> = (&'a str, &'b mut dyn FnMut());
 
+/// Whoever wants to write a row of this transaction waits until this is gone.
+/// The transaction waits for the disk, or it failed and is undone next.
+struct Confirming {
+    manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+    xids: Vec<u64>,
+}
+
+impl Confirming {
+    fn begin(
+        runtime: &RedDBRuntime,
+        context: &crate::storage::transaction::snapshot::TxnContext,
+    ) -> Self {
+        let manager = runtime.snapshot_manager();
+        let savepoints = context.savepoints.iter().map(|(_, xid)| *xid);
+        let xids: Vec<u64> = std::iter::once(context.xid)
+            .chain(savepoints)
+            .chain(context.released_sub_xids.iter().copied())
+            .collect();
+        for xid in &xids {
+            manager.set_confirming(*xid, true);
+        }
+        Self { manager, xids }
+    }
+}
+
+impl Drop for Confirming {
+    fn drop(&mut self) {
+        for xid in &self.xids {
+            self.manager.set_confirming(*xid, false);
+        }
+    }
+}
+
 pub(crate) fn autocommit_update_capture_available() -> bool {
     DEFERRED_UPDATES.with(|slot| slot.borrow().is_some())
 }
@@ -1038,7 +1071,10 @@ impl RedDBRuntime {
             .push((self.current_xid().unwrap_or(0), actions));
     }
 
-    pub(crate) fn flush_pending_store_wal_actions(&self, conn_id: u64) -> RedDBResult<()> {
+    fn take_pending_store_wal_actions(
+        &self,
+        conn_id: u64,
+    ) -> crate::storage::unified::DeferredStoreWalActions {
         let groups = self
             .inner
             .pending_store_wal_actions
@@ -1051,9 +1087,131 @@ impl RedDBRuntime {
                 actions.extend(group);
             }
         }
+        actions
+    }
+
+    pub(crate) fn flush_pending_store_wal_actions(&self, conn_id: u64) -> RedDBResult<()> {
+        let actions = self.take_pending_store_wal_actions(conn_id);
         self.commit_transactional_replication(conn_id, actions)?;
         self.publish_turbo_batch(conn_id);
         Ok(())
+    }
+
+    /// The definition locks of `collections`, the ones that this transaction
+    /// wrote, in the order in which to take them. `COMMIT` keeps them while it
+    /// waits for the disk without the lock of the store. None: it has to keep
+    /// the lock of the store.
+    pub(crate) fn definitions_of_unlocked_commit(
+        &self,
+        conn_id: u64,
+        collections: &[String],
+    ) -> Vec<Arc<parking_lot::RwLock<()>>> {
+        use crate::storage::transaction::IsolationLevel::Serializable;
+        let store = self.inner.db.snapshot().store();
+        let isolation = self.inner.transaction_state.characteristics(conn_id);
+        let only_rows = || {
+            let pending = self.inner.pending_store_wal_actions.read();
+            pending.get(&conn_id).is_some_and(|groups| {
+                groups.iter().all(|(xid, actions)| {
+                    self.snapshot_manager().is_aborted(*xid) || actions.only_write_rows()
+                })
+            })
+        };
+        if store.vault_publication_lock.is_owned_by_current_thread()
+            || isolation.is_none_or(|(level, _)| level == Serializable)
+            || !only_rows()
+            || self
+                .inner
+                .pending_logical_records
+                .lock()
+                .contains_key(&conn_id)
+        {
+            return Vec::new();
+        }
+        let mut names: Vec<&String> = collections.iter().collect();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .map(|name| self.index_store_ref().collection_topology_lock(name))
+            .collect()
+    }
+
+    /// Writes the transaction and calls `commit` once it is on the disk. With
+    /// `wait_unlocked`, `publication` is the only hold on the lock of the store
+    /// and is released before the wait.
+    pub(crate) fn write_transaction(
+        &self,
+        conn_id: u64,
+        context: &crate::storage::transaction::snapshot::TxnContext,
+        collections: &[String],
+        wait_unlocked: bool,
+        publication: crate::storage::unified::store::publication_fence::PublicationFenceGuard<'_>,
+        commit: &dyn Fn(),
+    ) -> RedDBResult<()> {
+        let commit = || {
+            #[cfg(test)]
+            self.index_store_ref().mutation_test_hook(
+                "",
+                super::index_store::MutationTestPhase::TransactionWalCommitted,
+            );
+            commit();
+        };
+        if !wait_unlocked {
+            self.flush_pending_store_wal_actions(conn_id)?;
+            commit();
+            return Ok(());
+        }
+        // Before the lock of the store is free: another transaction could
+        // write one of these rows without a conflict.
+        let _confirming = Confirming::begin(self, context);
+        let actions = self.take_pending_store_wal_actions(conn_id);
+        let pending = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .enqueue_deferred_store_wal_actions(actions)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        drop(publication);
+        let first = collections.first().map_or("", String::as_str);
+        match pending {
+            Some((pending, _)) => self.wait_for_disk(first, pending, commit)?,
+            None => commit(),
+        }
+        self.publish_turbo_batch(conn_id);
+        Ok(())
+    }
+
+    /// Waits for each transaction or statement that wrote one of these versions
+    /// and is on its way to the disk. A `COMMIT` holds no lock of its rows.
+    pub(super) fn await_confirmed_rows(
+        &self,
+        manager: &crate::storage::SegmentManager,
+        ids: &[crate::storage::EntityId],
+    ) {
+        let writers = self.snapshot_manager();
+        if !writers.any_confirming() {
+            return;
+        }
+        for &id in ids {
+            if let Some(xmax) = manager.get_with(id, |entity| entity.xmax) {
+                writers.await_confirmed(xmax);
+            }
+        }
+    }
+
+    /// Undoes what a transaction wrote whose `COMMIT` failed. The caller holds
+    /// no definition lock and not the lock of the store.
+    pub(crate) fn undo_failed_commit(&self, conn_id: u64) -> RedDBResult<()> {
+        let undo = self.revive_pending_versioned_updates(conn_id);
+        self.revive_pending_tombstones(conn_id);
+        self.discard_pending_queue_dedup(conn_id);
+        self.discard_pending_kv_watch_events(conn_id);
+        self.discard_pending_queue_wakes(conn_id);
+        self.discard_pending_store_wal_actions(conn_id);
+        self.release_pending_claim_locks(conn_id);
+        undo
     }
 
     pub(crate) fn discard_pending_store_wal_actions(&self, conn_id: u64) {
@@ -1071,9 +1229,12 @@ impl RedDBRuntime {
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> bool {
-        !own_xids.contains(&xid)
-            && (xid > snapshot.xid || snapshot.in_progress.contains(&xid))
-            && self.xid_is_committed(xid)
+        if own_xids.contains(&xid) || !(xid > snapshot.xid || snapshot.in_progress.contains(&xid)) {
+            return false;
+        }
+        // It may be in the log already, before this transaction.
+        self.snapshot_manager().await_confirmed(xid);
+        self.xid_is_committed(xid)
     }
 
     pub(crate) fn xid_is_committed(&self, xid: u64) -> bool {
