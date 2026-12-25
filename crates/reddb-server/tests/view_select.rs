@@ -498,6 +498,135 @@ fn a_write_reads_the_rows_of_the_view() {
     assert_eq!(kept, ["n=1"]);
 }
 
+/// Each row of `sql`, as its `rid` and one more column.
+fn row_ids(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<(u64, String)> {
+    let result = runtime.execute_query(sql).expect(sql).result;
+    let row = |record: &UnifiedRecord| match (record.get("rid"), record.get(column)) {
+        (Some(Value::UnsignedInteger(rid)), Some(value)) => (*rid, value.to_string()),
+        other => panic!("{sql}: {other:?}"),
+    };
+    result.records.iter().map(row).collect()
+}
+
+#[test]
+fn a_view_finds_a_row_by_its_rid() {
+    let runtime = runtime();
+    for sql in [
+        "CREATE DOCUMENT docs",
+        "INSERT INTO docs DOCUMENT VALUES ({o_id: 7, n: 1}), ({o_id: 8, n: 2}), ({o_id: 9, n: 3})",
+        "CREATE VIEW v_docs AS SELECT o_id, n FROM docs WHERE o_id > 7",
+    ] {
+        run(&runtime, sql);
+    }
+    let docs = "SELECT o_id, n FROM docs WHERE o_id > 7";
+    let of_base = [
+        "plain", "alias", "renamed", "computed", "sorted", "limit", "nested", "exists",
+    ];
+    let views = VIEWS
+        .iter()
+        .filter(|(name, ..)| of_base.contains(name))
+        .map(|(name, _, _, view)| (*name, *view, "base"))
+        .chain([("docs", docs, "docs")]);
+    let mut wrong = Vec::new();
+    for (name, view, table) in views {
+        let rows = row_ids(&runtime, &format!("SELECT rid, o_id FROM v_{name}"), "o_id");
+        assert!(rows.len() > 1, "{name}: {rows:?}");
+        let every = row_ids(&runtime, &format!("SELECT rid, o_id FROM {table}"), "o_id");
+        for (rid, _) in every.iter().chain([&(1_000_000, String::new())]) {
+            let right: Vec<&String> = rows
+                .iter()
+                .filter(|(row, _)| row == rid)
+                .map(|(_, o_id)| o_id)
+                .collect();
+            for (source, start) in [
+                (format!("v_{name}"), String::new()),
+                (format!("({view})"), String::new()),
+                (format!("c_{name}"), format!("WITH c_{name} AS ({view}) ")),
+            ] {
+                for (column, select) in [
+                    ("o_id", "o_id"),
+                    ("o_id", "y.o_id"),
+                    ("x", "o_id AS x"),
+                    ("o_id", "o_id, rid"),
+                    ("o_id", "*"),
+                ] {
+                    for rest in [
+                        format!("rid = {rid}"),
+                        format!("rid = {rid} LIMIT 1"),
+                        format!("y.rid = {rid}"),
+                        format!("rid = {rid} AND rid > 0"),
+                        format!("rid IN ({rid}, 1000001)"),
+                    ] {
+                        let sql = format!("{start}SELECT {select} FROM {source} y WHERE {rest}");
+                        let got: Result<Vec<String>, String> = runtime
+                            .execute_query(&sql)
+                            .map_err(|error| error.to_string())
+                            .map(|found| {
+                                let value = |row: &UnifiedRecord| {
+                                    row.get(column).map_or("none".into(), Value::to_string)
+                                };
+                                found.result.records.iter().map(value).collect()
+                            });
+                        if got.as_ref().map(|got| got.iter().collect()) != Ok(right.clone()) {
+                            wrong.push(format!("{sql}\n    {got:?}, not {right:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_none(wrong);
+}
+
+/// An empty answer of the nested SELECT would lose the change without an error.
+#[test]
+fn a_write_finds_the_row_of_a_view_by_its_rid() {
+    let runtime = runtime();
+    for sql in [
+        "CREATE DOCUMENT docs",
+        "INSERT INTO docs DOCUMENT VALUES ({o_id: 7, n: 1}), ({o_id: 8, n: 2}), ({o_id: 9, n: 3})",
+        "CREATE VIEW v_docs AS SELECT o_id, n FROM docs WHERE o_id > 7",
+    ] {
+        run(&runtime, sql);
+    }
+    for (view, table) in [("v_plain", "base"), ("v_limit", "base"), ("v_docs", "docs")] {
+        let every = format!("SELECT rid, n FROM {table} ORDER BY o_id");
+        let before = row_ids(&runtime, &every, "n");
+        // Row 7 is in no view, row 8 in all of them.
+        for (row, found) in [(0, false), (1, true)] {
+            let rid = before[row].0;
+            let nested = format!("rid IN (SELECT rid FROM {view} WHERE rid = {rid})");
+            let mut right = before.clone();
+            run(
+                &runtime,
+                &format!("UPDATE {table} SET n = 50 WHERE {nested}"),
+            );
+            if found {
+                right[row].1 = "50".into();
+            }
+            assert_eq!(row_ids(&runtime, &every, "n"), right, "UPDATE, {nested}");
+            run(&runtime, &format!("UPDATE {table} SET n = 2 WHERE n = 50"));
+        }
+        let rid = before[0].0;
+        let nested = |rid: u64| format!("rid IN (SELECT y.rid FROM {view} y WHERE y.rid = {rid})");
+        run(
+            &runtime,
+            &format!("DELETE FROM {table} WHERE {}", nested(rid)),
+        );
+        assert_eq!(row_ids(&runtime, &every, "n"), before, "DELETE, {view}");
+        let last = before.len() - 1;
+        run(
+            &runtime,
+            &format!("DELETE FROM {table} WHERE {}", nested(before[last].0)),
+        );
+        assert_eq!(
+            row_ids(&runtime, &every, "n"),
+            before[..last],
+            "DELETE, {view}"
+        );
+    }
+}
+
 #[test]
 fn a_join_with_a_view_keeps_the_rows_that_a_policy_allows() {
     let runtime = runtime();

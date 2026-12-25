@@ -230,6 +230,9 @@ fn execute_runtime_table_query_materialized_with_exists(
             ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
         })
         && !is_universal_query_source(&query.table)
+        // Only a collection can be read by `rid`. The rows of a subquery have
+        // the name of no collection.
+        && matches!(query.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
     {
         // `deep.rid = N` is a condition on a field of the document.
         if let Some(entity_id) = extract_point_entity_id(&effective_filter)

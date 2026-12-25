@@ -285,6 +285,13 @@ impl<'a> ViewColumns<'a> {
         }
     }
 
+    /// Every row of the view has the `rid` of its table row, also when the
+    /// list of the view leaves it out.
+    fn row_id(&self, field: &FieldRef) -> Option<FieldRef> {
+        let rid = FieldRef::column("", "rid");
+        (!self.named.contains_key("rid") && self.unqualified(field) == rid).then_some(rid)
+    }
+
     /// Whether `field` has the same name in the table. The `*` of `COUNT(*)`
     /// stands for the row.
     fn is_unchanged(&self, field: &FieldRef) -> bool {
@@ -349,7 +356,7 @@ impl<'a> ViewColumns<'a> {
         let mut known = true;
         let moved = rewrite_expr(&mut filter, &mut |part| {
             if let Expr::Column { field, .. } = part {
-                match self.source(field) {
+                match self.source(field).or_else(|| self.row_id(field)) {
                     Some(source) => *field = source,
                     None => known = false,
                 }
