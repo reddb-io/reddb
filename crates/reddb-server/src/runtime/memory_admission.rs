@@ -1234,7 +1234,6 @@ impl crate::RedDBRuntime {
             );
         } else {
             let paced = store.paced_primary_telemetry();
-            let fp = store.first_publication_telemetry();
             self.refresh_memory_accounting();
             let accounting = self.memory_accounting();
             let budget = accounting.budget().resolved_bytes;
@@ -1262,7 +1261,6 @@ impl crate::RedDBRuntime {
                 cut_aborted_identity_or_state = paced.cut_aborted_identity_or_state,
                 cut_aborted_uncommitted_xmin = paced.cut_aborted_uncommitted_xmin,
                 final_cut_lock_hold_us_max = paced.final_cut_lock_hold_us_max,
-                watermark_drains = fp.watermark_drains,
                 last_fallback_reason = paced.last_fallback_reason.unwrap_or("none"),
                 "off-lock first publication completed"
             );
@@ -1355,6 +1353,9 @@ impl crate::RedDBRuntime {
                 off_lock_catchup_rows = vd.off_lock_catchup_rows,
                 off_lock_tail_rows = vd.off_lock_tail_rows,
                 off_lock_aborted = vd.off_lock_aborted,
+                copy_waits = vd.copy_waits,
+                copy_wait_ms_max = vd.copy_wait_us_max / 1_000,
+                copy_wait_ms_total = vd.copy_wait_us_total / 1_000,
                 headroom_waits = vd.handoff_headroom_waits,
                 pace_skipped_unrelated = vd.pace_skipped_unrelated,
                 trigger_rows_early = vd.trigger_rows_early,
