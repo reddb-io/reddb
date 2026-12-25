@@ -2024,8 +2024,8 @@ impl RedDBRuntime {
                 .map_or(applied.id, |entity| entity.id)],
         )?;
         let _reservation = self.admit_entity_mutation(&applied)?;
-        let _publication =
-            self.begin_update_publication(&applied.collection, std::slice::from_ref(&applied));
+        let number = applied.autocommit_update.as_ref().map(|update| update.xid);
+        let _publication = self.begin_update_publication(&applied.collection, number);
         let mut records = self.statement_records(1);
         if let Some(records) = &mut records {
             self.persist_updates_with_records(
@@ -2045,11 +2045,7 @@ impl RedDBRuntime {
         self.note_table_write(&applied.collection);
         // An event names the changed columns. A patch can change none.
         if send_events && !applied.modified_columns.is_empty() {
-            self.emit_update_events_for_collection(
-                &applied.collection,
-                std::slice::from_ref(&applied),
-                &[lsn],
-            )?;
+            self.emit_update_events_for_collection(&applied.collection, &[&applied], &[lsn])?;
         }
         // The reply carries fields the caller did not write.
         let shown = self

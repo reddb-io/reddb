@@ -1,6 +1,8 @@
 //! An `UPDATE` of many rows is one change (B-1102): others see all of it or
 //! nothing, and an `UPDATE` that is refused leaves nothing.
+use super::impl_dml_batch::FAIL_INDEX_ENTRY;
 use super::mvcc::set_current_connection_id;
+use super::update_rows::FREED_ROWS;
 use super::RedDBRuntime;
 use crate::replication::ReplicationConfig;
 use crate::RedDBOptions;
@@ -333,4 +335,66 @@ fn an_older_snapshot_keeps_the_old_values() {
     }
     on(&runtime, 5, "COMMIT").expect("commit");
     assert_eq!((count(5, 0), count(5, 3)), (0, MANY));
+}
+
+/// The rows of a large update are freed once they are stored. The indexes and
+/// the change log still get every one of them, and the events a whole row.
+#[test]
+fn rows_freed_before_the_commit_are_announced() {
+    use crate::replication::cdc::ChangeOperation;
+    const EVENTS: &str = "ALTER TABLE t ENABLE EVENTS (UPDATE) TO changes";
+    for (rows, is_primary, events, freed) in [
+        (BLOCK, false, false, 0),
+        (MANY, false, false, MANY),
+        (MANY, true, false, MANY),
+        (MANY, false, true, 0),
+    ] {
+        let case = format!("{rows} rows, primary: {is_primary}, events: {events}");
+        let directory = tempfile::tempdir().expect("directory");
+        let mut options = RedDBOptions::persistent(directory.path().join("freed.rdb"))
+            .with_cdc_buffer_capacity(100_000);
+        if is_primary {
+            options = options.with_replication(ReplicationConfig::primary());
+        }
+        let mut more = vec![INDEX];
+        more.extend(events.then_some(EVENTS));
+        let runtime = table(options, rows, &more);
+        let changes = || {
+            let all = runtime.cdc_poll(0, usize::MAX).into_iter();
+            let updates = all.filter(|change| change.operation == ChangeOperation::Update);
+            let rows = updates.filter(|change| change.collection == "t");
+            rows.map(|change| (change.entity_id, change.entity_kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(changes(), [], "{case}");
+        FREED_ROWS.set(0);
+        assert_eq!(on(&runtime, 1, ADD_ONE), Ok(rows as u64), "{case}");
+        assert_eq!(FREED_ROWS.get() as i64, freed, "{case}");
+        for (value, expected) in [(0, 0), (1, rows)] {
+            let sql = format!("SELECT id FROM t WHERE v = {value}");
+            let found = numbers(&runtime, 2, &sql, "id").len();
+            assert_eq!(found as i64, expected, "{case}: {sql}");
+        }
+        let changes = changes();
+        assert_eq!(changes.len() as i64, rows, "{case}: change log");
+        assert!(changes.iter().all(|(_, kind)| kind == "row"), "{case}");
+        let ids: BTreeSet<u64> = changes.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids.len() as i64, rows, "{case}: rows in the change log");
+    }
+}
+
+/// The rows are committed, one of them lacks its index entries, and the
+/// statement reports that. No query may trust the indexes then.
+#[test]
+fn a_freed_row_without_index_entries_is_still_found() {
+    let runtime = table(in_memory(), MANY, &[INDEX]);
+    FREED_ROWS.set(0);
+    FAIL_INDEX_ENTRY.set(true);
+    let error = on(&runtime, 1, ADD_ONE).expect_err("index entry");
+    assert!(error.contains("injected"), "{error}");
+    assert_eq!(FREED_ROWS.get() as i64, MANY);
+    for condition in ["v = 1", "v + 0 = 1"] {
+        let sql = format!("SELECT id FROM t WHERE {condition}");
+        assert_eq!(numbers(&runtime, 2, &sql, "id").len() as i64, MANY, "{sql}");
+    }
 }

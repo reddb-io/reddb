@@ -2060,7 +2060,7 @@ impl crate::RedDBRuntime {
     pub(crate) fn emit_update_events_for_collection(
         &self,
         collection: &str,
-        applied: &[crate::application::entity::AppliedEntityMutation],
+        applied: &[&crate::application::entity::AppliedEntityMutation],
         lsns: &[u64],
     ) -> RedDBResult<()> {
         if applied.is_empty() {
