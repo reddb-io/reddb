@@ -48,6 +48,12 @@ impl CachedPagesOnly {
 
     /// Whether a page was not in the cache since [`Self::install`].
     pub fn missed(&self) -> bool {
+        Self::page_missed()
+    }
+
+    /// [`Self::missed`] for code that does not hold the value. A failed read
+    /// is then no fault of the file.
+    pub(super) fn page_missed() -> bool {
         CACHED_PAGES_ONLY.with(|only| only.get() == Some(true))
     }
 }

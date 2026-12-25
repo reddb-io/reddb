@@ -752,7 +752,8 @@ impl<P: PageStore> TreePageStore<P> {
     }
 
     fn finish<T>(&self, result: Result<T, PagerError>) -> Result<T, PagerError> {
-        if result.is_err() {
+        // A page that a thread must not wait for says nothing about the tree.
+        if result.is_err() && !crate::storage::pager::CachedPagesOnly::page_missed() {
             self.failed.store(true, AtomicOrdering::Release);
         }
         result
