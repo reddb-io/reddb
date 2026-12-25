@@ -2993,7 +2993,7 @@ impl RedDBRuntime {
             Some(xid) => xid,
             None => {
                 let mgr = self.snapshot_manager();
-                let xid = mgr.begin();
+                let xid = mgr.begin_in(collection);
                 mgr.commit(xid);
                 xid
             }
@@ -3026,6 +3026,9 @@ impl RedDBRuntime {
             .snapshot()
             .hypertables()
             .route(collection, timestamp_ns);
+        #[cfg(test)]
+        self.index_store_ref()
+            .mutation_test_hook(collection, crate::runtime::MutationTestPhase::PointStored);
 
         self.cdc_emit(
             crate::replication::cdc::ChangeOperation::Insert,

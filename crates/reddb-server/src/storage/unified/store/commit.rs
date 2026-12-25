@@ -367,6 +367,17 @@ impl DeferredStoreWalActions {
     pub(crate) fn extend(&mut self, other: Self) {
         self.actions.extend(other.actions);
     }
+
+    /// The collections that `keep` names, with the rows stored in them.
+    pub(crate) fn only(mut self, keep: impl Fn(&str) -> bool) -> Self {
+        self.actions.retain(|action| match action {
+            StoreWalAction::CreateCollection { name } => keep(name),
+            StoreWalAction::UpsertEntityRecord { collection, .. }
+            | StoreWalAction::BulkUpsertEntityRecords { collection, .. } => keep(collection),
+            _ => false,
+        });
+        self
+    }
 }
 
 thread_local! {

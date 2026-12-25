@@ -140,9 +140,14 @@ struct GraphInsertWriter {
 }
 
 impl GraphInsertWriter {
-    fn begin(runtime: &RedDBRuntime) -> Self {
+    /// `only` names the one collection that the statement changes, if it is
+    /// known. Reads of others then take no notice of it.
+    fn begin(runtime: &RedDBRuntime, only: Option<&str>) -> Self {
         let manager = runtime.snapshot_manager();
-        let xid = manager.begin();
+        let xid = match only {
+            Some(collection) => manager.begin_in(collection),
+            None => manager.begin(),
+        };
         let identity = std::sync::Arc::as_ptr(&runtime.inner) as usize;
         GRAPH_INSERT_WRITER.with(|slot| {
             assert!(slot
@@ -517,12 +522,13 @@ impl RedDBRuntime {
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_insert_writer(None, f)
+        self.with_insert_writer(None, None, f)
     }
 
     fn with_insert_writer<T>(
         &self,
         document: Option<&InsertQuery>,
+        only: Option<&str>,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let identity = std::sync::Arc::as_ptr(&self.inner) as usize;
@@ -551,7 +557,7 @@ impl RedDBRuntime {
                     "versioned entity insertion cannot join an unrelated WAL capture".to_string(),
                 ));
             }
-            let writer = GraphInsertWriter::begin(self);
+            let writer = GraphInsertWriter::begin(self, only);
             let result = f();
             DML_CAPTURE_GRAPH_WRITER.with(|slot| {
                 assert!(slot.borrow_mut().replace(writer).is_none());
@@ -562,7 +568,7 @@ impl RedDBRuntime {
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
-        let mut writer = GraphInsertWriter::begin(self);
+        let mut writer = GraphInsertWriter::begin(self, only);
         let store = self.db().store();
         let document = document.filter(|query| {
             query.values.len().max(query.value_exprs.len()) == 1 && query.on_conflict.is_none()
@@ -577,6 +583,11 @@ impl RedDBRuntime {
         } = capture.finish();
         if result.is_err() {
             self.flush_deferred_cache_invalidation();
+            // Later points can use a series that this statement added.
+            let series = actions.only(super::impl_timeseries::is_series_catalog);
+            if let Err(error) = store.append_deferred_store_wal_actions(series) {
+                tracing::error!(%error, "the new series of a failed INSERT are not saved");
+            }
             return result;
         }
         #[cfg(test)]
@@ -667,7 +678,7 @@ impl RedDBRuntime {
                         c.declared_model == crate::catalog::CollectionModel::Document
                     }));
         if is_document_insert {
-            self.with_insert_writer(Some(query), f)
+            self.with_insert_writer(Some(query), None, f)
         } else if Self::is_vector_batch(query)
             || (matches!(
                 query.entity_type,
@@ -679,10 +690,8 @@ impl RedDBRuntime {
             // capture alone would leave a failed statement's prefix visible.
             self.with_versioned_graph_insert(f)
         } else {
-            // Batch multi-row autocommit INSERTs for TimeSeries models into a
-            // single atomic WAL commit instead of issuing one fsync per row
-            // (table rows already use `bulk_insert`).
-            let batch_multi_row_wal = (query.values.len() > 1 || query.value_exprs.len() > 1)
+            let events = self.insert_may_emit_events(query);
+            let points = (Self::has_multiple_insert_rows(query) || events)
                 && matches!(query.entity_type, InsertEntityType::Row)
                 && self
                     .inner
@@ -690,10 +699,16 @@ impl RedDBRuntime {
                     .snapshot()
                     .collection_contract_arc(&query.table)
                     .is_some_and(|c| c.declared_model.is_timeseries());
-            self.with_deferred_store_wal_for_dml(
-                self.insert_may_emit_events(query) || batch_multi_row_wal,
-                f,
-            )
+            if points {
+                // The points are stored one after the other and logged together
+                // at the end. Until then their transaction is open, so a
+                // checkpoint in between leaves them out (B-1009). Events are
+                // rows of other collections.
+                let only = (!events).then_some(query.table.as_str());
+                self.with_insert_writer(None, only, f)
+            } else {
+                self.with_deferred_store_wal_for_dml(events, f)
+            }
         }
     }
 
