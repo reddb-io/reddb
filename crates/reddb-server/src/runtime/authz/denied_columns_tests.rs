@@ -577,6 +577,7 @@ fn runtime_with_joins() -> (RedDBRuntime, Arc<AuthStore>) {
         "INSERT INTO lacks (n) VALUES (1), (2)",
         "CREATE TABLE copies (n INT, email TEXT)",
         "CREATE VIEW has_view AS SELECT n, email FROM has",
+        "CREATE VIEW has_groups AS SELECT n, MAX(email) AS email FROM has GROUP BY n",
     ] {
         runtime.execute_query(sql).expect(sql);
     }
@@ -728,16 +729,44 @@ fn a_join_reads_the_column_of_the_relation_it_names() {
             assert!(result.result.records.is_empty(), "{sql}");
         }
     }
-    // A join loses the name of a view: `o.email` finds nothing or the wrong
-    // relation, for any user. Here it is refused.
-    for sql in [
-        "SELECT o.email FROM has_view o JOIN people p ON o.n = p.n",
-        "SELECT UPPER(o.email) AS x FROM people p LEFT JOIN has_view o ON o.n = p.n",
-        "WITH c AS (SELECT n, email FROM has) SELECT UPPER(c.email) AS x FROM people p JOIN c ON c.n = p.n",
+    // A view keeps its own columns in a join. A form that can't be read is
+    // refused; none of them shows the value of `people`.
+    for (with, from) in [
+        ("", "has_view o JOIN people p ON o.n = p.n"),
+        ("", "people p JOIN has_view o ON o.n = p.n"),
+        ("", "people p LEFT JOIN has_view o ON o.n = p.n"),
+        ("", "has_view o RIGHT JOIN people p ON o.n = p.n"),
+        ("", "has_groups o JOIN people p ON o.n = p.n"),
+        ("", "people p LEFT JOIN has_groups o ON o.n = p.n"),
+        (
+            "WITH o AS (SELECT n, email FROM has) ",
+            "people p JOIN o ON o.n = p.n",
+        ),
     ] {
-        let error = read(&runtime, "named", sql).expect_err(sql);
-        assert!(error.contains("denies you column `email`"), "{sql}: {error}");
+        for sql in [
+            format!("{with}SELECT o.email FROM {from}"),
+            format!("{with}SELECT p.n, o.email FROM {from}"),
+            format!("{with}SELECT UPPER(o.email) AS x FROM {from}"),
+            format!("{with}SELECT MAX(o.email) AS x FROM {from}"),
+            format!("{with}SELECT p.n FROM {from} WHERE o.email LIKE 'alice%'"),
+            format!("{with}SELECT o.email, COUNT(*) AS c FROM {from} GROUP BY o.email"),
+            format!("{with}SELECT p.n, o.email FROM {from} ORDER BY o.email"),
+        ] {
+            let shown = as_writer("named", || runtime.execute_query(&sql))
+                .map(|answer| {
+                    assert!(
+                        !sql.contains("WHERE") || answer.result.records.is_empty(),
+                        "{sql}"
+                    );
+                    crate::runtime::masking::tests::seen(&answer)
+                })
+                .unwrap_or_else(|error| error.to_string());
+            assert!(!shown.to_lowercase().contains("alice@"), "{sql}: {shown}");
+        }
     }
+    let sql = "SELECT o.email FROM has_view o JOIN people p ON o.n = p.n";
+    let shown = read(&runtime, "named", sql).expect(sql);
+    assert!(shown.contains(OWN), "{sql}: {shown}");
     let copy = "INSERT INTO copies (n, email) SELECT p.n, o.email FROM people p LEFT JOIN has o ON o.n = p.n";
     let _ = read(&runtime, "named", copy);
     let copies = runtime

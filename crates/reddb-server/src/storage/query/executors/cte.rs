@@ -673,6 +673,7 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
                         // the real schema.
                         tq.source = Some(TableSource::Subquery(Box::new(body.clone())));
                         tq.table = format!("__cte_{name}");
+                        tq.alias.get_or_insert(name);
                     } else {
                         // Bare `FROM cte` (possibly with alias) —
                         // replace verbatim so JOIN / dispatch paths
