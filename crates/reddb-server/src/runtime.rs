@@ -2249,6 +2249,7 @@ mod impl_core_result_cache_scopes;
 mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
+mod insert_select;
 pub(crate) mod insert_table_lock;
 #[cfg(test)]
 mod locked_rows_tests;
