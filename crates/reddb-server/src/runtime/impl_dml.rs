@@ -4549,14 +4549,10 @@ impl RedDBRuntime {
                 .collection_contract_arc(&query.table)
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::Vector
-                        || (matches!(
-                            contract.declared_model,
-                            crate::catalog::CollectionModel::Graph(_)
-                        ) && contract.graph_contract.is_none())
                 })
         {
             return Err(RedDBError::InvalidOperation(
-                "DELETE on non-MVCC vector/graph collection is not supported inside an explicit transaction"
+                "DELETE on non-MVCC vector collection is not supported inside an explicit transaction"
                     .to_string(),
             ));
         }
