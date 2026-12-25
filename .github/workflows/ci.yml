@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  file:
-    name: Log marks, file crate
+  pager:
+    name: Pager tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 8b749211fcba08521e233b5faf3be8defb3b24fd
+          ref: a8274e054b0fb1cec0095b9e65fd1075f8021f7e
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,94 +37,9 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Tests
+      - name: Engine
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-file -p reddb-io-engine -p unreliable-libc
-  log:
-    name: Log marks, log tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 8b749211fcba08521e233b5faf3be8defb3b24fd
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Tests
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-engine
+      - name: Server
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(wal) | test(commit) | test(checkpoint) | test(lane) | test(log) | binary(wal_vfs)'
-  all:
-    name: Log marks, all server tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 8b749211fcba08521e233b5faf3be8defb3b24fd
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Tests
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
-  clippy:
-    name: Log marks, Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 8b749211fcba08521e233b5faf3be8defb3b24fd
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - name: Clippy
-        if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(pager)'
