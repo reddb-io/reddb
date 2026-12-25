@@ -1681,6 +1681,12 @@ impl MaintenanceSpend {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread counted the rows of a delta one by one.
+    static PENDING_ROW_COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The rows of a collection's next delta as counted last, and what the
 /// segments had recorded by then. Counting reads every one of them, thousands
 /// on a busy collection, and reclaim asks at each turn with the publication
@@ -2035,9 +2041,24 @@ impl UnifiedStore {
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            let pending_rows = self
-                .checkpoint_pending_rows(&name, &manager)
-                .filter(|&rows| rows >= due)?;
+            let pending_rows = {
+                // Counting reads every changed row. A row that is changed
+                // several times passes the bound above long before the rows
+                // are due, and each sample then counted all of them again: a
+                // fifth of the work of small transactions. What was recorded
+                // since the last count tells whether they can be due now.
+                let mut all = self.maintenance_spent.lock();
+                let last = &mut all
+                    .entry(name.clone())
+                    .or_insert_with(MaintenanceSpend::new)
+                    .pending;
+                let mut at_most =
+                    |exact| self.checkpoint_pending_rows_at_most(&name, &manager, last, exact);
+                if at_most(false)? < due {
+                    return None;
+                }
+                at_most(true).filter(|&rows| rows >= due)?
+            };
             if !manager.backing_is_free() {
                 return None;
             }
@@ -2700,6 +2721,8 @@ impl UnifiedStore {
                 Arc::clone(previous.deferred_rows.as_ref()?),
             )
         };
+        #[cfg(test)]
+        PENDING_ROW_COUNTS.with(|counts| counts.set(counts.get() + 1));
         let mut rows: std::collections::HashSet<EntityId> = manager
             .checkpoint_mutations_since(&segments)?
             .into_iter()
@@ -4241,6 +4264,61 @@ mod tests {
             update_a_table_with_indexes(2, 0, 256 * 1024 * 1024, 500, 13_000);
         assert!(checkpoints >= 2, "{checkpoints} checkpoints by volume");
         assert!(copied.len() <= 1, "{copied:?}");
+    }
+
+    /// A transaction records more changes than it has changed rows. Between
+    /// the time that the changes could be enough for a checkpoint and the time
+    /// that the rows are, every sample counted all the rows again.
+    #[test]
+    fn transactions_do_not_count_the_rows_of_a_delta_again_and_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = crate::RedDBOptions::persistent(dir.path().join("counted.rdb"))
+            .with_bounded_disk_residency(true)
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_auto_checkpoint(0);
+        let mut rt = crate::RedDBRuntime::with_options(options).unwrap();
+        rt.stop_background_tasks_for_test();
+        let run = |sql: &str| rt.execute_query(sql).map(|_| ()).unwrap();
+        run("CREATE TABLE counted (id INTEGER PRIMARY KEY, n INTEGER)");
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
+        for start in (0..rows).step_by(500) {
+            let values: Vec<_> = (start..(start + 500).min(rows))
+                .map(|id| format!("({id}, 0)"))
+                .collect();
+            run(&format!(
+                "INSERT INTO counted (id, n) VALUES {}",
+                values.join(", ")
+            ));
+        }
+        rt.checkpoint().unwrap();
+
+        let store = rt.db().store();
+        let manager = store.get_collection("counted").unwrap();
+        let counts = || PENDING_ROW_COUNTS.with(|counts| counts.get());
+        let before = counts();
+        let (mut checkpoints, mut samples, mut updated) = (0, 0, 0);
+        let mut pending = store.checkpoint_mutations("counted", &manager);
+        while checkpoints == 0 && updated < 12_000 {
+            run("BEGIN");
+            run(&format!(
+                "UPDATE counted SET n = n + 1 WHERE id >= {updated} AND id < {}",
+                updated + 50
+            ));
+            store.reset_delta_sample_clock_for_test();
+            run("COMMIT");
+            updated += 50;
+            let now = store.checkpoint_mutations("counted", &manager);
+            checkpoints += usize::from(now < pending);
+            samples += usize::from(now >= DELTA_CHECKPOINT_ROWS as u64);
+            pending = now;
+        }
+        let counted = counts() - before;
+        assert_eq!(checkpoints, 1, "no checkpoint after {updated} updates");
+        assert!(samples >= 20, "{samples} samples could have counted");
+        assert!(
+            counted <= samples / 2,
+            "{samples} samples counted the rows {counted} times"
+        );
     }
 
     #[test]
