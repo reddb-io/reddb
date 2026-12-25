@@ -3409,6 +3409,28 @@ impl UnifiedStore {
         retained.references.retain_collections(kept);
     }
 
+    /// The publication lock for a read that can also be answered from the rows,
+    /// or `None` when it is not free in time. A statement or a checkpoint can
+    /// hold the lock for seconds. The rows give the same answer without it, in
+    /// about 0.1 microseconds each, so waiting longer than that costs more than
+    /// it can save.
+    pub(crate) fn lock_for_saved_answer(
+        &self,
+        rows: usize,
+    ) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
+        let wait = std::time::Duration::from_micros((rows / 10).clamp(1_000, 100_000) as u64);
+        self.vault_publication_lock.try_lock_for(wait)
+    }
+
+    /// The segments that the last checkpoint of a collection saved. The guard
+    /// ends here, so a caller can look at the segments without holding it.
+    pub(crate) fn published_segments(&self, collection: &str) -> Option<Vec<(u64, u64)>> {
+        self.checkpoint_versions
+            .read()
+            .get(collection)
+            .map(|version| version.segments.clone())
+    }
+
     /// Resident operational stores have no cold backing on the manager.
     /// Only lend their sealed tree while the published version accounts for
     /// every resident segment. The caller holds the publication lock.
