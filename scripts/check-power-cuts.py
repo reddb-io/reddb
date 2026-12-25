@@ -324,7 +324,7 @@ class Main:
                 recording.mark("ready")
             else:       # the statement without an answer: is it there or not?
                 for client, have in zip(clients, read(line)):
-                    number, why = fits(client.done, have, client.sure)
+                    number, why = fits(client.done, have, 0 if self.o.no_floor else client.sure)
                     if number is None:
                         raise RuntimeError(f"after kill {part} without a power cut, client {client.c}: {why}")
                     del client.done[number:]
