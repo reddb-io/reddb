@@ -11,13 +11,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::impl_timeseries::{
-    plain_row_time, read_saved_rows, seal_time_block, usable_projection, TIME_BLOCK_BUFFER_POINTS,
+    id_ranges, plain_row_time, plain_row_value, read_saved_rows, seal_time_block, usable_projection,
 };
 use super::{RedDBError, RedDBResult, RedDBRuntime};
 use crate::storage::timeseries::chunk::SealedChunkStorage;
 use crate::storage::timeseries::hypertable::{NewBlock, SealedColumnBlock, UnpackedRows};
 use crate::storage::timeseries::{ChunkMeta, HypertableSpec};
-use crate::storage::unified::SegmentManager;
+use crate::storage::unified::{SegmentManager, UnifiedEntity};
 
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// A table without new rows for this long is packed at once.
@@ -308,26 +308,29 @@ impl RedDBRuntime {
                 .filter(|(_, rows)| rows.rows >= floor)
                 .collect();
             due.sort_unstable_by_key(|(_, rows)| rows.ids);
-            let mut points = 0u64;
+            // A block that is too large for the free memory waits, the others don't.
+            let (_memory, limit) = loop {
+                let wanted = due.iter().map(|(_, rows)| rows.rows).sum();
+                let largest = due.iter().map(|(_, rows)| rows.rows).max().unwrap_or(0);
+                if largest == 0 {
+                    return Ok(packed);
+                }
+                if let Some(found) = self.reserve_time_block_buffer(wanted, largest) {
+                    break found;
+                }
+                due.retain(|(_, rows)| rows.rows <= largest / 2);
+            };
+            let mut points = 0;
             let fits = due
                 .iter()
                 .take_while(|(_, rows)| {
                     let first = points == 0;
                     points += rows.rows;
-                    first || points <= TIME_BLOCK_BUFFER_POINTS as u64
+                    first || points <= limit
                 })
                 .count();
             due.truncate(fits);
-            if due.is_empty() {
-                break;
-            }
-            let points: u64 = due.iter().map(|(_, rows)| rows.rows).sum();
-            let Some(_scratch) =
-                self.try_reserve_query_buffer((points as usize).saturating_mul(64))
-            else {
-                break;
-            };
-            let Some(blocks) = read_blocks(&manager, &spec, &due) else {
+            let Some(mut blocks) = read_blocks(&manager, &spec, &due) else {
                 break;
             };
             let analytical = db
@@ -335,7 +338,7 @@ impl RedDBRuntime {
                 .and_then(|contract| contract.analytical_storage.clone());
             let mut new = Vec::with_capacity(due.len());
             for (chunk, rows) in due {
-                let mut points = blocks.get(&chunk.id.start_ns).cloned().unwrap_or_default();
+                let mut points = blocks.remove(&chunk.id.start_ns).unwrap_or_default();
                 // Equal times keep the order of the row IDs, as in a full check.
                 points.sort_by_key(|(ts, _)| *ts);
                 let (SealedChunkStorage::Columnar(bytes), clock_proof) =
@@ -374,25 +377,17 @@ fn read_blocks(
         .iter()
         .map(|(chunk, rows)| (chunk.id.start_ns, Vec::with_capacity(rows.rows as usize)))
         .collect();
-    // `due` is sorted by the first row ID. Read rows of two blocks only once.
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    for (_, rows) in due {
-        match ranges.last_mut() {
-            Some(range) if rows.ids.0 <= range.1 => range.1 = range.1.max(rows.ids.1),
-            _ => ranges.push(rows.ids),
-        }
-    }
-    for (first, last) in ranges {
-        let complete = read_saved_rows(manager, first, last, |entity| {
+    for ids in id_ranges(due.iter().map(|(_, rows)| *rows)) {
+        let visit = |blocks: &mut BTreeMap<u64, Vec<(u64, f64)>>, entity: &UnifiedEntity| {
             let Some(ts) = plain_row_time(entity, &spec.time_column) else {
                 return false;
             };
             if let Some(points) = blocks.get_mut(&spec.chunk_start(ts)) {
-                points.push((ts, super::impl_timeseries::plain_row_value(entity)));
+                points.push((ts, plain_row_value(entity)));
             }
             true
-        });
-        if !complete {
+        };
+        if !read_saved_rows(manager, ids, &mut blocks, visit, |_| {}) {
             return None;
         }
     }
@@ -404,6 +399,7 @@ fn read_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::impl_timeseries::SMALL_TIME_BLOCK_BUFFER;
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use crate::RedDBOptions;
     use reddb_engine::storage::scan_metrics;
@@ -706,6 +702,66 @@ mod tests {
             let rt = open(&path);
             assert_eq!(count(&rt, &packed, total), (0, 0));
             assert_eq!(sum(&rt, &packed), Value::Integer(total));
+        }
+    }
+
+    /// The rows of all blocks arrive mixed, and the buffer has room for half a
+    /// block. More reads must give the same result.
+    #[test]
+    fn a_small_buffer_finds_the_same_blocks_with_more_reads() {
+        const BLOCKS: u64 = 4;
+        const ROWS: u64 = 2500;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = open(&dir.path().join("blocks.rdb"));
+        run(
+            &rt,
+            "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10000s'",
+        );
+        let time = |block: u64, row: u64| (block * 10_000 + row) * SECOND;
+        for part in 0..5 {
+            let rows: Vec<_> = (part * 500..(part + 1) * 500)
+                .flat_map(|row| (0..BLOCKS).map(move |block| (block, row)))
+                .map(|(block, row)| format!("({}, {})", time(block, row), row % 7))
+                .collect();
+            run(
+                &rt,
+                &format!("INSERT INTO cpu (ts, value) VALUES {}", rows.join(",")),
+            );
+        }
+        // One row in the open block.
+        insert(&rt, BLOCKS * 10_000..BLOCKS * 10_000 + 1);
+        let saved = BLOCKS * ROWS + 1;
+        let packed = format!("ts >= 0 AND ts < {}", time(BLOCKS, 0));
+        let total = BLOCKS as i64 * (0..ROWS as i64).map(|row| row % 7).sum::<i64>();
+        let mut worker = worker();
+        assert!(pass(&mut worker, &rt).is_some());
+        assert_eq!(rt.columnar_chunk_count("cpu"), BLOCKS as usize);
+        assert_eq!(count(&rt, &packed, (BLOCKS * ROWS) as i64), (0, 0));
+        assert_eq!(sum(&rt, &packed), Value::Integer(total));
+
+        let check = |buffer: Option<u64>| {
+            SMALL_TIME_BLOCK_BUFFER.with(|rows| rows.set(buffer));
+            let ((), metrics) = scan_metrics::capture(|| rt.read_time_blocks_in_full("cpu"));
+            SMALL_TIME_BLOCK_BUFFER.with(|rows| rows.set(None));
+            metrics.projection_rows_checked
+        };
+        assert_eq!(check(None), saved);
+        // The first read finds one block. Of the others, the buffer has room for
+        // eight times 150 rows, so each one needs a read.
+        let read = check(Some(150));
+        assert!(read > saved * 3 && read <= saved * 4, "{read} rows read");
+        assert_eq!(count(&rt, &packed, (BLOCKS * ROWS) as i64), (0, 0));
+        assert_eq!(sum(&rt, &packed), Value::Integer(total));
+
+        // The first block has a row more than it packed.
+        insert(&rt, 5..6);
+        save_by_volume(&rt);
+        let others = format!("ts >= {} AND ts < {}", time(1, 0), time(BLOCKS, 0));
+        for buffer in [None, Some(150)] {
+            check(buffer);
+            count(&rt, &packed, (BLOCKS * ROWS) as i64 + 1);
+            let rows = (BLOCKS - 1) * ROWS;
+            assert_eq!(count(&rt, &others, rows as i64), (0, 0));
         }
     }
 

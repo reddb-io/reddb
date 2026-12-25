@@ -22,6 +22,9 @@ thread_local! {
     static REVALIDATE_SEALED_PROJECTIONS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static VERIFIED_PROJECTION_FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static TIME_BLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Rows in the buffer instead of `TIME_BLOCK_BUFFER_POINTS`.
+    pub(super) static SMALL_TIME_BLOCK_BUFFER: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// How many values wait in memory while the rows are sorted into time blocks,
@@ -702,10 +705,11 @@ impl RedDBRuntime {
                 return false;
             };
             let mut added = AddedRows::after(proof.values);
-            if !read_saved_rows(manager, first, u64::MAX, |entity| {
+            let visit = |added: &mut AddedRows, entity: &UnifiedEntity| {
                 next_id = Some(entity.id.raw().saturating_add(1));
                 added.add(entity, spec)
-            }) {
+            };
+            if !read_saved_rows(manager, (first, u64::MAX), &mut added, visit, |_| {}) {
                 return false;
             }
             let Some((revision, rows, _)) = manager.base_identity() else {
@@ -2027,23 +2031,24 @@ pub(super) struct SavedRows {
     left_out: Arc<std::collections::HashSet<u64>>,
 }
 
-/// Visit the saved rows with IDs from `first` to `last`. A checkpoint can run
-/// between two of the short reads. Returns `false` if the visitor stopped or
-/// the rows can't be read.
-pub(super) fn read_saved_rows(
+/// Visit the saved rows with IDs from `ids.0` to `ids.1`. Between two of the
+/// short reads, a checkpoint can run, and `pause` can do longer work. Returns
+/// `false` if the visitor stopped or the rows can't be read.
+pub(super) fn read_saved_rows<S>(
     manager: &crate::storage::unified::SegmentManager,
-    first: u64,
-    last: u64,
-    mut visit: impl FnMut(&UnifiedEntity) -> bool,
+    ids: (u64, u64),
+    state: &mut S,
+    mut visit: impl FnMut(&mut S, &UnifiedEntity) -> bool,
+    mut pause: impl FnMut(&mut S),
 ) -> bool {
     const ROWS_PER_READ: usize = 2048;
     let mut read = 0;
-    let mut next = Some(first);
+    let mut next = Some(ids.0);
     let mut complete = true;
     while let Some(first) = next {
-        let result = manager.visit_saved_rows(first, last, ROWS_PER_READ, |entity| {
+        let result = manager.visit_saved_rows(first, ids.1, ROWS_PER_READ, |entity| {
             read += 1;
-            visit(entity)
+            visit(state, entity)
         });
         match result {
             Ok(id) => next = id,
@@ -2052,9 +2057,285 @@ pub(super) fn read_saved_rows(
                 break;
             }
         }
+        pause(state);
     }
     reddb_engine::storage::scan_metrics::record_projection_rows(read);
     complete
+}
+
+/// The ID ranges to read for `rows`, sorted by the first ID. Each row is in one
+/// of them only.
+pub(super) fn id_ranges(rows: impl IntoIterator<Item = UnpackedRows>) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for rows in rows {
+        match ranges.last_mut() {
+            Some(range) if rows.ids.0 <= range.1 => range.1 = range.1.max(rows.ids.1),
+            _ => ranges.push(rows.ids),
+        }
+    }
+    ranges
+}
+
+impl RedDBRuntime {
+    /// Memory to sort `rows` into time blocks and to pack the largest block.
+    fn reserve_time_block_rows(
+        &self,
+        rows: u64,
+        largest: u64,
+    ) -> Option<super::memory_admission::QueryBufferReservation> {
+        // A time and a value, in a list that grows by doubling.
+        const WAITING: u64 = 32;
+        // Copies of both, and the packed block.
+        const PACKING: u64 = 128;
+        let bytes = rows
+            .saturating_mul(WAITING)
+            .saturating_add(largest.saturating_mul(PACKING));
+        self.try_reserve_query_buffer(bytes as usize)
+    }
+
+    /// The same for as many of the `wanted` rows as may wait at the same time.
+    /// Returns their number, which has a fixed limit: more rows need more reads,
+    /// not more memory.
+    pub(super) fn reserve_time_block_buffer(
+        &self,
+        wanted: u64,
+        largest: u64,
+    ) -> Option<(super::memory_admission::QueryBufferReservation, u64)> {
+        let least = time_block_buffer_rows();
+        [least * 8, least * 2, least].into_iter().find_map(|limit| {
+            let rows = limit.min(wanted);
+            Some((self.reserve_time_block_rows(rows, largest)?, rows))
+        })
+    }
+}
+
+fn time_block_buffer_rows() -> u64 {
+    #[cfg(test)]
+    if let Some(rows) = SMALL_TIME_BLOCK_BUFFER.with(std::cell::Cell::get) {
+        return rows;
+    }
+    TIME_BLOCK_BUFFER_POINTS as u64
+}
+
+enum Compared {
+    /// The rows of the block that were read so far.
+    Reading(Vec<(u64, f64)>),
+    Equal,
+    Different,
+    /// There was no room for its rows. Another read finds them by their IDs.
+    Later,
+}
+
+struct CheckedBlock<'a> {
+    meta: &'a crate::storage::timeseries::ChunkMeta,
+    block: &'a Arc<SealedColumnBlock>,
+    rows: u64,
+    state: Compared,
+}
+
+/// Compares packed blocks with the rows, one block at a time. Rows come mostly
+/// in the order of their times, so only a few blocks wait for more rows.
+struct BlockCheck<'a> {
+    registry: &'a crate::storage::timeseries::HypertableRegistry,
+    /// Sorted by time.
+    blocks: Vec<CheckedBlock<'a>>,
+    ready: Vec<usize>,
+    waiting: u64,
+    limit: u64,
+}
+
+impl BlockCheck<'_> {
+    fn add(&mut self, ts: u64, value: f64) {
+        let after = self
+            .blocks
+            .partition_point(|block| block.meta.id.start_ns <= ts);
+        let Some(index) = after.checked_sub(1) else {
+            return;
+        };
+        let block = &mut self.blocks[index];
+        if ts >= block.meta.end_ns_exclusive {
+            return;
+        }
+        match &mut block.state {
+            Compared::Reading(points) => {
+                points.push((ts, value));
+                self.waiting += 1;
+                let read = points.len() as u64;
+                if read == block.rows {
+                    self.ready.push(index);
+                } else if read > block.rows {
+                    self.waiting -= read;
+                    block.state = Compared::Different;
+                }
+            }
+            Compared::Equal | Compared::Different | Compared::Later => {}
+        }
+    }
+
+    /// Compare the blocks that are complete, and make room for more rows.
+    fn compare(&mut self) {
+        for index in std::mem::take(&mut self.ready) {
+            let block = &mut self.blocks[index];
+            let Compared::Reading(points) = &mut block.state else {
+                continue;
+            };
+            let points = std::mem::take(points);
+            self.waiting -= points.len() as u64;
+            block.state = if holds_exactly(self.registry, block.meta, block.block, points) {
+                Compared::Equal
+            } else {
+                Compared::Different
+            };
+        }
+        if self.waiting <= self.limit {
+            return;
+        }
+        let mut open = self
+            .blocks
+            .iter_mut()
+            .filter_map(|block| match &block.state {
+                Compared::Reading(points) if !points.is_empty() => Some((points.len(), block)),
+                _ => None,
+            });
+        // The oldest one stays, so that every read completes a block.
+        open.next();
+        while self.waiting > self.limit {
+            let Some((rows, block)) = open.next_back() else {
+                break;
+            };
+            self.waiting -= rows as u64;
+            block.state = Compared::Later;
+        }
+    }
+
+    /// A block that still waits has a row that the table doesn't have.
+    fn end_read(&mut self) {
+        self.compare();
+        for block in &mut self.blocks {
+            if matches!(block.state, Compared::Reading(_)) {
+                block.state = Compared::Different;
+            }
+        }
+        self.waiting = 0;
+    }
+
+    /// The first read counted the rows of every block. A block with another
+    /// number of them is different, also if its first rows are equal.
+    fn compare_counts(&mut self, rows: &std::collections::BTreeMap<u64, UnpackedRows>) {
+        for block in &mut self.blocks {
+            let found = rows_of(block.meta, rows).map_or(0, |rows| rows.rows);
+            if found != block.rows {
+                block.state = Compared::Different;
+            }
+        }
+    }
+
+    fn rows_for_later(&self) -> u64 {
+        let later = self
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.state, Compared::Later));
+        later.map(|block| block.rows).sum()
+    }
+
+    /// Read the blocks again that had no room. `rows` lists the rows of all
+    /// blocks. Reads at most `budget` rows, and then leaves the rest undecided.
+    fn read_later(
+        &mut self,
+        manager: &crate::storage::unified::SegmentManager,
+        time_column: &str,
+        rows: &std::collections::BTreeMap<u64, UnpackedRows>,
+        mut budget: u64,
+    ) -> bool {
+        let table_rows = rows.values().map(|rows| rows.rows).sum();
+        loop {
+            let mut later: Vec<_> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| matches!(block.state, Compared::Later))
+                .filter_map(|(index, block)| Some((index, rows_of(block.meta, rows)?)))
+                .collect();
+            later.sort_unstable_by_key(|(_, rows)| rows.ids);
+            let mut batch = 0;
+            later.retain(|(_, rows)| {
+                let first = batch == 0;
+                batch += rows.rows;
+                first || batch <= self.limit
+            });
+            let ranges = id_ranges(later.iter().map(|(_, rows)| *rows));
+            // The most rows with these IDs. Other tables can have some of them.
+            let ids: u64 = ranges.iter().map(|(first, last)| last - first + 1).sum();
+            let read = ids.min(table_rows);
+            if later.is_empty() || read > budget {
+                return true;
+            }
+            budget -= read;
+            for (index, _) in later {
+                self.blocks[index].state = Compared::Reading(Vec::new());
+            }
+            for ids in ranges {
+                let visit = |check: &mut Self, entity: &UnifiedEntity| {
+                    let Some(ts) = plain_row_time(entity, time_column) else {
+                        return false;
+                    };
+                    check.add(ts, plain_row_value(entity));
+                    true
+                };
+                if !read_saved_rows(manager, ids, self, visit, Self::compare) {
+                    return false;
+                }
+            }
+            self.end_read();
+        }
+    }
+}
+
+/// The listed rows with a time in this block.
+fn rows_of(
+    meta: &crate::storage::timeseries::ChunkMeta,
+    rows: &std::collections::BTreeMap<u64, UnpackedRows>,
+) -> Option<UnpackedRows> {
+    rows.range(meta.id.start_ns..meta.end_ns_exclusive)
+        .map(|(_, rows)| *rows)
+        .reduce(|mut all, rows| {
+            all.join(&rows);
+            all
+        })
+}
+
+/// Whether `block` holds these points and no others.
+fn holds_exactly(
+    registry: &crate::storage::timeseries::HypertableRegistry,
+    meta: &crate::storage::timeseries::ChunkMeta,
+    block: &SealedColumnBlock,
+    mut points: Vec<(u64, f64)>,
+) -> bool {
+    points.sort_by_key(|(ts, _)| *ts);
+    let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
+        meta.id.hypertable.clone(),
+        HashMap::new(),
+        points.len(),
+    );
+    for (ts, value) in points {
+        expected.append(ts, value);
+    }
+    if !expected
+        .seal_columnar(meta.id.start_ns, 0)
+        .is_ok_and(|bytes| bytes == block.bytes)
+    {
+        return false;
+    }
+    if block.should_try_lazy_clock_proof()
+        && ts_clock_count_enabled()
+        && !registry.is_clock_proof_pressure_shed()
+    {
+        let learned = expected
+            .sorted_timestamps()
+            .and_then(ClockScheduleProof::infer_from_sorted);
+        registry.install_block_clock_proof(block, learned);
+    }
+    true
 }
 
 /// Pack the sorted points of one time block.
@@ -2412,24 +2693,58 @@ fn verified_projection(
     #[cfg(test)]
     VERIFIED_PROJECTION_FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
     hypertable_block_cache::note_projection_rebuild();
-    let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
+    let blocks: Vec<_> = sealed_chunks
+        .iter()
+        .zip(&sealed_blocks)
+        .filter_map(|(chunk, block)| {
+            let block = block.as_ref()?;
+            let frame = reddb_file::decode_column_block_frame(&block.bytes).ok()?;
+            Some(CheckedBlock {
+                meta: *chunk,
+                block,
+                rows: frame.row_count,
+                state: Compared::Reading(Vec::new()),
+            })
+        })
+        .collect();
+    let largest = blocks.iter().map(|block| block.rows).max().unwrap_or(0);
+    let packed: u64 = blocks.iter().map(|block| block.rows).sum();
+    // The rows in memory are read once only, so there is room for all of them.
+    let limit = match base {
+        Some(_) => packed.min(time_block_buffer_rows()),
+        None => packed,
+    };
+    let memory = runtime.reserve_time_block_rows(limit, largest)?;
+    let mut check = BlockCheck {
+        registry,
+        blocks,
+        ready: Vec::new(),
+        waiting: 0,
+        limit,
+    };
     let mut all = AddedRows::after(Some(ValueFacts::new()));
-    let mut points: Vec<(u64, f64)> = Vec::with_capacity(manager.count());
-    let mut add = |entity: &UnifiedEntity| {
+    let mut visit = |check: &mut BlockCheck<'_>, entity: &UnifiedEntity| {
         let Some(ts) = plain_row_time(entity, &spec.time_column) else {
             return false;
         };
-        points.push((ts, plain_row_value(entity)));
+        check.add(ts, plain_row_value(entity));
         all.add(entity, spec)
     };
     let mut last_id = None;
     if base.is_some() {
         let mut next = 0;
         loop {
-            if !read_saved_rows(manager, next, u64::MAX, |entity| {
+            let visit = |check: &mut BlockCheck<'_>, entity: &UnifiedEntity| {
                 last_id = Some(entity.id.raw());
-                add(entity)
-            }) {
+                visit(check, entity)
+            };
+            if !read_saved_rows(
+                manager,
+                (next, u64::MAX),
+                &mut check,
+                visit,
+                BlockCheck::compare,
+            ) {
                 return None;
             }
             // A checkpoint can have added rows behind the last one.
@@ -2446,13 +2761,27 @@ fn verified_projection(
         manager
             .try_for_each_entity(usize::MAX, |entity| {
                 read += 1;
-                read <= proof.rows && add(entity)
+                read <= proof.rows && visit(&mut check, entity)
             })
             .ok()?;
         reddb_engine::storage::scan_metrics::record_projection_rows(read);
     }
-    if points.is_empty() || points.len() as u64 != proof.rows || all.rows != proof.rows {
+    check.end_read();
+    if all.rows == 0 || all.rows != proof.rows {
         return None;
+    }
+    check.compare_counts(&all.blocks);
+    drop(memory);
+    let later = check.rows_for_later();
+    if later > 0 {
+        let (_memory, limit) = runtime.reserve_time_block_buffer(later, largest)?;
+        check.limit = limit;
+        // Many large blocks in no order would need too many reads. The rest of
+        // them stays out of the proof.
+        let budget = proof.rows.saturating_mul(16);
+        if !check.read_later(manager, &spec.time_column, &all.blocks, budget) {
+            return None;
+        }
     }
     let values = all.values?;
     proof.writer_range = all.writers;
@@ -2460,46 +2789,19 @@ fn verified_projection(
     proof.value_types = Some(values.sum.types());
     proof.values = Some(values);
     proof.blocks.clear();
-    points.sort_by_key(|p| p.0);
-    let mut remaining = points.as_slice();
-    let mut blocks = sealed_blocks.iter();
-    for meta in chunks {
-        remaining = &remaining[remaining.partition_point(|p| p.0 < meta.id.start_ns)..];
-        let n = remaining.partition_point(|p| p.0 < meta.end_ns_exclusive);
-        let (rows, later) = remaining.split_at(n);
-        remaining = later;
-        let sealed = meta.sealed && meta.columnar_page.is_some();
-        let block = if sealed {
-            blocks.next().and_then(Option::as_ref)
-        } else {
-            None
-        };
-        if let Some(block) = block.filter(|_| n > 0) {
-            let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
-                spec.name.clone(),
-                HashMap::new(),
-                n,
-            );
-            for &(ts, value) in rows {
-                expected.append(ts, value);
-            }
-            if expected.seal_columnar(meta.id.start_ns, 0).ok()? == block.bytes {
-                if block.should_try_lazy_clock_proof()
-                    && ts_clock_count_enabled()
-                    && !registry.is_clock_proof_pressure_shed()
-                {
-                    let learned = expected
-                        .sorted_timestamps()
-                        .and_then(ClockScheduleProof::infer_from_sorted);
-                    registry.install_block_clock_proof(block, learned);
-                }
-                proof.blocks.push(Arc::downgrade(block));
-                all.blocks
-                    .retain(|start, _| !(meta.id.start_ns..meta.end_ns_exclusive).contains(start));
-                continue;
+    let mut equal = std::collections::HashSet::new();
+    for block in &check.blocks {
+        if matches!(block.state, Compared::Equal) {
+            let times = block.meta.id.start_ns..block.meta.end_ns_exclusive;
+            equal.insert(times.start);
+            proof.blocks.push(Arc::downgrade(block.block));
+            while let Some((&start, _)) = all.blocks.range(times.clone()).next() {
+                all.blocks.remove(&start);
             }
         }
-        if sealed {
+    }
+    for meta in &sealed_chunks {
+        if !equal.contains(&meta.id.start_ns) {
             // The rows of this block changed after it was packed.
             all_blocks = false;
             proof
