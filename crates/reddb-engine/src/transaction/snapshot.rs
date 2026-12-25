@@ -2336,7 +2336,7 @@ mod tests {
         assert!(!m.closed_in_this_run(50));
         m.opened();
         assert!(!m.closed_in_this_run(50));
-        let xid = m.begin();
+        let xid = m.begin_listed_in("orders");
         assert!(m.closed_in_this_run(xid));
         m.rollback(xid);
         assert!(!m.closed_in_this_run(xid));
