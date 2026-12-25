@@ -2012,16 +2012,19 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                let batch_result = batch
+                let batch = batch
                     .with_graph_xmin(self.current_xid().or_else(|| self.graph_insert_xid()))
-                    .with_graph_branch(self.vcs_writer_epoch(&query.table)?)
-                    .execute()
-                    .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
-                let (ids, entity_kind) = match query.entity_type {
-                    InsertEntityType::Node => (batch_result.nodes, "graph_node"),
-                    InsertEntityType::Edge => (batch_result.edges, "graph_edge"),
-                    _ => unreachable!("prepared graph insert only handles NODE and EDGE"),
-                };
+                    .with_graph_branch(self.vcs_writer_epoch(&query.table)?);
+                let nodes = query.entity_type == InsertEntityType::Node;
+                let entity_kind = if nodes { "graph_node" } else { "graph_edge" };
+                let count = graph_index_fields.len();
+                let (ids, records) =
+                    self.add_rows(&query.table, entity_kind, count, true, None, || {
+                        let added = batch
+                            .execute()
+                            .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+                        Ok(if nodes { added.nodes } else { added.edges })
+                    })?;
                 #[cfg(test)]
                 self.index_store_ref().mutation_test_hook(
                     &query.table,
@@ -2045,7 +2048,7 @@ impl RedDBRuntime {
                         &ids,
                     );
                 }
-                self.cdc_emit_insert_batch_no_cache_invalidate(&query.table, &ids, entity_kind)?;
+                self.announce_new_rows(&query.table, entity_kind, &ids, records)?;
                 let store = self.inner.db.snapshot().store();
                 entity_outputs.extend(ids.iter().map(|id| {
                     crate::application::entity::CreateEntityOutput {
@@ -2939,21 +2942,17 @@ impl RedDBRuntime {
         let db = self.inner.db.snapshot();
         crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, [&entity]);
         let store = db.store();
-        let id = store
-            .insert_auto(collection, entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let metadata =
+            (!metadata.is_empty()).then(|| Metadata::with_fields(metadata.into_iter().collect()));
+        let (id, records) = self.add_row(collection, "timeseries", metadata.is_some(), || {
+            store
+                .insert_auto_with_metadata(collection, entity, metadata)
+                .map_err(|err| RedDBError::Internal(err.to_string()))
+        })?;
         self.inner
             .index_store
             .index_entity_insert(collection, id, &index_fields)
             .map_err(RedDBError::Internal)?;
-
-        if !metadata.is_empty() {
-            store.set_metadata(
-                collection,
-                id,
-                Metadata::with_fields(metadata.into_iter().collect()),
-            )?;
-        }
 
         let _ = self
             .inner
@@ -2962,12 +2961,7 @@ impl RedDBRuntime {
             .hypertables()
             .route(collection, timestamp_ns);
 
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            collection,
-            id.raw(),
-            "timeseries",
-        )?;
+        self.announce_new_row(collection, "timeseries", id, records)?;
 
         Ok(id)
     }

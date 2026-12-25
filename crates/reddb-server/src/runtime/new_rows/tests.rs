@@ -150,3 +150,84 @@ fn rows_of_a_transaction_reach_the_replicas_once() {
     assert_eq!(sent.len(), 3000);
     assert!(sent.windows(2).all(|pair| pair[0].1 < pair[1].1));
 }
+
+/// A node that comes with edges to other nodes: a replica gets them all.
+#[test]
+fn the_edges_of_a_new_node_reach_the_replicas() {
+    use crate::application::{CreateNodeGraphLinkInput, CreateNodeInput};
+    use crate::storage::EntityId;
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = primary(&directory);
+    run(&runtime, "CREATE GRAPH t");
+    let position = || {
+        let primary = runtime.primary_replication().expect("primary");
+        primary.current_logical_lsn()
+    };
+    let node = |label: &str, links: &[EntityId]| {
+        let node = runtime.create_node_unchecked(CreateNodeInput {
+            collection: "t".into(),
+            label: label.into(),
+            node_type: None,
+            properties: Vec::new(),
+            metadata: Vec::new(),
+            embeddings: Vec::new(),
+            table_links: Vec::new(),
+            node_links: links
+                .iter()
+                .map(|target| CreateNodeGraphLinkInput {
+                    target: *target,
+                    edge_label: "knows".into(),
+                    weight: 1.0,
+                })
+                .collect(),
+        });
+        node.expect("node").id
+    };
+    let others = [node("a", &[]), node("b", &[])];
+    let from = position();
+    let linked = node("c", &others);
+    let stored = || {
+        let nodes = runtime.db().store().get_collection("t").expect("graph");
+        let mut ids: Vec<_> = nodes
+            .query_all(|entity| entity.xmax == 0)
+            .iter()
+            .map(|entity| entity.id.raw())
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(stored().len(), 5);
+    let mut sent: Vec<_> = sent_after(&runtime, from)
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    sent.sort_unstable();
+    let new: Vec<_> = stored()
+        .into_iter()
+        .filter(|id| others.iter().all(|other| other.raw() != *id))
+        .collect();
+    assert!(new.contains(&linked.raw()));
+    assert_eq!(sent, new);
+
+    let before = stored();
+    let store = runtime.db().store();
+    store
+        .test_fail_deferred_wal_append
+        .store(true, Ordering::Release);
+    let failed = runtime.create_node_unchecked(CreateNodeInput {
+        collection: "t".into(),
+        label: "d".into(),
+        node_type: None,
+        properties: Vec::new(),
+        metadata: Vec::new(),
+        embeddings: Vec::new(),
+        table_links: Vec::new(),
+        node_links: vec![CreateNodeGraphLinkInput {
+            target: linked,
+            edge_label: "knows".into(),
+            weight: 1.0,
+        }],
+    });
+    assert!(failed.is_err());
+    assert_eq!(stored(), before);
+}

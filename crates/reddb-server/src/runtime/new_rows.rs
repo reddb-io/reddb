@@ -87,6 +87,33 @@ impl RedDBRuntime {
         Ok(lsns)
     }
 
+    /// [`Self::add_rows`] for one entity.
+    pub(crate) fn add_row(
+        &self,
+        collection: &str,
+        kind: &str,
+        with_metadata: bool,
+        add: impl FnOnce() -> RedDBResult<EntityId>,
+    ) -> RedDBResult<(EntityId, Option<StatementRecords<'_>>)> {
+        let add = || Ok(vec![add()?]);
+        let (ids, records) = self.add_rows(collection, kind, 1, with_metadata, None, add)?;
+        Ok((ids[0], records))
+    }
+
+    /// [`Self::announce_new_rows`] for one entity. Returns the position of the
+    /// change in the change log.
+    pub(crate) fn announce_new_row(
+        &self,
+        collection: &str,
+        kind: &str,
+        id: EntityId,
+        records: Option<StatementRecords<'_>>,
+    ) -> RedDBResult<u64> {
+        self.invalidate_result_cache_for_table(collection);
+        let lsns = self.announce_new_rows(collection, kind, &[id], records)?;
+        Ok(lsns[0])
+    }
+
     /// What replicas get for new rows. The caller has held the store lock
     /// since it stored them.
     fn insertion_records(
