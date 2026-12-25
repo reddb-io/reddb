@@ -1,4 +1,4 @@
-use super::execution_context::{capture_current_snapshot, current_auth_identity};
+use super::execution_context::current_auth_identity;
 use super::*;
 
 pub(super) fn materialize_graph(runtime: &RedDBRuntime) -> RedDBResult<GraphStore> {
@@ -9,25 +9,9 @@ pub(super) fn materialize_graph_with_projection(
     runtime: &RedDBRuntime,
     projection: Option<&RuntimeGraphProjection>,
 ) -> RedDBResult<GraphStore> {
-    let _scope = native_graph_read_scope(runtime)?;
+    let _view = runtime.read_view()?;
     let (graph, _, _) = runtime.materialize_graph_filtered(projection, false)?;
     Ok(graph)
-}
-
-/// Native API calls need the same snapshot and transaction-local scope as RQL.
-/// Nested graph reads inherit the enclosing statement instead of resnapshotting.
-pub(super) fn native_graph_read_scope(
-    runtime: &RedDBRuntime,
-) -> RedDBResult<Option<super::statement_frame::StatementFrameGuards>> {
-    use super::statement_frame::{StatementExecutionFrame, StatementIdentity};
-    if capture_current_snapshot().is_some() {
-        return Ok(None);
-    }
-    let frame = StatementExecutionFrame::build(
-        runtime,
-        StatementIdentity::UncachedText("GRAPH PROPERTIES"),
-    )?;
-    Ok(Some(frame.install(runtime)))
 }
 
 /// Resolve properties from one visible, RLS-admitted version. Exact logical IDs
@@ -36,8 +20,7 @@ pub(super) fn resolve_graph_node_properties(
     runtime: &RedDBRuntime,
     source: &str,
 ) -> RedDBResult<UnifiedEntity> {
-    let _scope = native_graph_read_scope(runtime)?;
-    let snapshot = capture_current_snapshot();
+    let view = runtime.read_view()?;
     let role = current_auth_identity().map(|(_, role)| role.as_str().to_string());
     let mut policies = HashMap::new();
     let mut exact = None;
@@ -57,7 +40,7 @@ pub(super) fn resolve_graph_node_properties(
         super::graph_tvf::visit_graph_materialization_entities(
             &store,
             &manager,
-            snapshot.as_ref(),
+            Some(&view.snapshot),
             crate::storage::unified::segment::GraphEntityKind::Node,
             |entity| {
                 let EntityKind::GraphNode(ref node) = entity.kind else {
