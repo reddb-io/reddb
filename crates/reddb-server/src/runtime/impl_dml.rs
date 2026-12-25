@@ -1612,7 +1612,7 @@ impl RedDBRuntime {
                     inserted_count += out.len() as u64;
                     Some(out)
                 } else if needs_outputs {
-                    let out = self.create_rows_batch(batch)?;
+                    let out = self.create_rows_batch_in_statement(batch)?;
                     inserted_count += out.len() as u64;
                     Some(out)
                 } else if !chain_mode
