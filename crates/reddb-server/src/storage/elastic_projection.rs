@@ -2561,8 +2561,7 @@ fn compact_row_from_projected(
             if float_slots & (1u8 << slot) == 0
                 && f.is_finite()
                 && f.fract() == 0.0
-                && f >= -9_007_199_254_740_992.0
-                && f <= 9_007_199_254_740_992.0
+                && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f)
             {
                 flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
                 if bigint_slots & (1u8 << slot) != 0 {
