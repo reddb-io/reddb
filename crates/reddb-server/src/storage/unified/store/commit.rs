@@ -10109,6 +10109,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "start_log_test.rs"]
+mod start_log_tests;
+
+#[cfg(test)]
 mod bounded_wal_replay_tests {
     use super::*;
     use crate::api::DurabilityMode;

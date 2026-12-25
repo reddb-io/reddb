@@ -11,7 +11,7 @@ use crate::storage::entity_codec::{
 };
 use crate::storage::error::StoreError;
 use crate::storage::metadata_codec::{
-    project_borrowed_document_record, project_borrowed_entity_record,
+    metadata_of_record, project_borrowed_document_record, project_borrowed_entity_record,
     sealed_record_outside_time_range, serialize_paged_entity_record, SealedBlockCache,
     SealedTimeFilter,
 };
@@ -140,6 +140,15 @@ impl BackingRefusal {
             Self::ReaderHoldsLock | Self::ReaderHoldsSource | Self::ReaderLeft
         )
     }
+}
+
+/// What the saved state has of a row of the log.
+pub(in crate::storage) enum SavedRow {
+    No,
+    /// With this metadata.
+    Yes(Option<Metadata>),
+    /// Only the whole row tells: it is in a block with others.
+    Unknown,
 }
 
 pub(super) struct BackingRead {
@@ -3146,7 +3155,18 @@ impl SegmentManager {
         if self.get_with(entity_id, |_| ()).is_some() {
             return self.update(entity);
         }
-        let deadline_ms = known_backed_metadata
+        self.replace_saved_row(entity, known_backed_metadata)
+    }
+
+    /// The row is in the saved state and not in memory.
+    fn replace_saved_row(
+        &self,
+        entity: UnifiedEntity,
+        metadata: Option<Metadata>,
+    ) -> Result<(), SegmentError> {
+        let entity_id = entity.id;
+        let has_metadata = metadata.is_some();
+        let deadline_ms = metadata
             .as_ref()
             .and_then(|meta| metadata_expiry_deadline_ms(&entity, meta));
         self.next_entity_id
@@ -3156,14 +3176,86 @@ impl SegmentManager {
             // This row was already included in persisted backing cardinality,
             // so adopting it directly without incrementing `total_entities_atomic`
             // preserves exact count parity with `materialize_backing_entity` + `update`.
-            segment.adopt_dirty_entity(entity, known_backed_metadata);
+            segment.adopt_dirty_entity(entity, metadata);
             self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
             Ok(())
         })?;
-        if deadline_ms.is_some() {
+        if has_metadata {
             self.metadata_expiry.write().replace(entity_id, deadline_ms);
         }
         Ok(())
+    }
+
+    /// What the saved state has of a row. It stays true while
+    /// [`Self::backing_revision`] is the same and the row is not removed.
+    pub(in crate::storage) fn saved_row(&self, id: EntityId) -> Result<SavedRow, StoreError> {
+        let backing = self.backing.read();
+        let Some(backing) = backing.as_ref() else {
+            return Ok(SavedRow::No);
+        };
+        if backing.max_entity_id.is_some_and(|max| id.raw() > max) {
+            return Ok(SavedRow::No);
+        }
+        let Some(record) = backing.source.get_record(id, backing.read_bytes_max)? else {
+            return Ok(SavedRow::No);
+        };
+        Ok(metadata_of_record(&record.bytes)
+            .map_err(StoreError::Serialization)?
+            .map_or(SavedRow::Unknown, SavedRow::Yes))
+    }
+
+    /// Apply a row of the log that [`Self::prepare_logged_row`] has seen. Its
+    /// saved state was looked up when the base had this `revision`. The row
+    /// gets the state of the log, and keeps the saved metadata if the log has
+    /// none.
+    pub(in crate::storage) fn restore_logged_row(
+        &self,
+        entity: UnifiedEntity,
+        metadata: Option<Metadata>,
+        saved: SavedRow,
+        revision: u64,
+    ) -> Result<(), SegmentError> {
+        let id = entity.id;
+        // Every row in memory has passed on its id.
+        let resident = id.raw() < self.next_entity_id.load(Ordering::Relaxed)
+            && self.get_with(id, |_| ()).is_some();
+        if !resident {
+            let (current, removed) = self.backing.read().as_ref().map_or((true, false), |base| {
+                (
+                    self.backing_revision() == revision,
+                    base.removed.contains(&id),
+                )
+            });
+            match saved {
+                _ if removed => return self.insert_logged_row(entity, metadata),
+                SavedRow::No if current => return self.insert_logged_row(entity, metadata),
+                SavedRow::Yes(kept) if current => {
+                    self.snapshot_rows_aligned.store(false, Ordering::Release);
+                    self.maybe_seal_growing()?;
+                    return self.replace_saved_row(entity, metadata.or(kept));
+                }
+                _ => {
+                    self.materialize_backing_entity(id)?;
+                    if self.get_with(id, |_| ()).is_none() {
+                        return self.insert_logged_row(entity, metadata);
+                    }
+                }
+            }
+        }
+        self.update_with_metadata(entity, metadata.as_ref())
+    }
+
+    fn insert_logged_row(
+        &self,
+        entity: UnifiedEntity,
+        metadata: Option<Metadata>,
+    ) -> Result<(), SegmentError> {
+        let id = entity.id;
+        self.restore_checked_snapshot_entity(entity, false)?;
+        match metadata {
+            Some(metadata) => self.set_metadata(id, metadata),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn remember_backing_delete_locked(
