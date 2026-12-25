@@ -13,15 +13,17 @@ defaults:
     shell: bash
 jobs:
   tests:
-    name: Pages past the end, tests, ${{ matrix.name }}
+    name: Pages past the end, ${{ matrix.part }}, ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
+        part: [quick, wide]
+        name: [main, joined]
         include:
-          - { name: main, ref: b7d3fc8a55aa28655c4e6f25dd9cb7af1735cd6a }
-          - { name: joined, ref: b9fd19a977d53333ca1253e18aed89b6c8a4b07e }
+          - { name: main, ref: f4cea49ede808414f5065d8eea51775beefe3d73 }
+          - { name: joined, ref: 0026fdb04f129058d044f43f8e7351b757c1913c }
     env:
       RUST_MIN_STACK: 8388608
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -37,7 +39,7 @@ jobs:
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - run: git checkout -q ${{ matrix.ref }} && cargo fmt --all -- --check
       - name: The two tests, three times
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'quick' }}
         run: |
           for i in 1 2 3; do
             cargo test --locked -p reddb-io-file recovery_plan > a$i.txt 2>&1 || bad=1
@@ -46,7 +48,7 @@ jobs:
           done
           [ -z "${bad:-}" ] && grep -q "test result: ok. 1 passed" a3.txt && grep -q "test result: ok. 1 passed" b3.txt
       - name: Each half taken away must fail
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'quick' }}
         run: |
           A=crates/reddb-file/src/page_ownership_journal.rs; B=crates/reddb-server/src/storage/unified/store/checkpoint_undo.rs
           python3 - "$B" <<'P'
@@ -68,7 +70,7 @@ jobs:
           grep -E -A6 "panicked at|test result: F|^error" d.txt e.txt | cut -c1-400; git checkout -q -- $A
           grep -q "image: .*past the end" c.txt && grep -q "retired: .*invalid ownership recovery state" d.txt && grep -q "test result: FAILED" e.txt
       - name: Recovery, checkpoints, log
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'wide' }}
         run: |
           cargo test --locked -p reddb-io-file > file.txt 2>&1 || bad=1
           cargo test --locked -p reddb-io-engine > engine.txt 2>&1 || bad=1
@@ -76,46 +78,5 @@ jobs:
           grep -E -A8 "^test .*FAILED|panicked at|test result: F|^error" file.txt engine.txt wide.txt | grep -v duration_ms | cut -c1-500 | head -150
           tail -3 wide.txt
           [ -z "${bad:-}" ]
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && matrix.part == 'wide' }}
         run: cargo clippy --locked -p reddb-io-file -p reddb-io-engine -p reddb-io-server -- -D warnings
-  build:
-    name: Build ${{ matrix.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: group, ref: cde47caca384a7d83e98191a35c284eb59bfe515 }
-          - { name: joined, ref: b9fd19a977d53333ca1253e18aed89b6c8a4b07e }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { ref: "${{ matrix.ref }}" }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - run: cargo build --locked --profile release-fast --bin red
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "red-${{ matrix.name }}", path: target/release-fast/red, retention-days: 14 }
-  mix:
-    name: Mix after a restart (B-1049)
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Measure
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PERF: "true"
-        run: |
-          set -euo pipefail
-          rustc --edition 2021 -O -o forms .github/rights/forms.rs
-          for n in group joined; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D d-$n; mv d-$n/red red-$n; done
-          chmod +x red-*; sha256sum red-*; lscpu | grep "Model name"; df -T . | tail -1
-          python3 -u .github/rights/slow1045.py ./forms 2 group=./red-group joined=./red-joined 2>&1 | tee result.txt
-          grep -q '^END' result.txt
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: logs-mix, path: result.txt, retention-days: 30, if-no-files-found: ignore }
