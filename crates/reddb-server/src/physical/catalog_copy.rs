@@ -130,7 +130,7 @@ impl CatalogCopy {
         if metadata.collection_contracts.len() < 40 {
             let read = PhysicalMetadataFile::from_document_json(&catalog.text, "written")
                 .expect("a catalog that can be read again");
-            assert_eq!(format!("{metadata:?}"), format!("{read:?}"));
+            tests::assert_same(&metadata, &read);
         }
         self.keep(Decoded::new(catalog.text, metadata, catalog.contracts));
     }
@@ -217,7 +217,20 @@ mod tests {
         for (kept, read) in kept.iter().zip(&read) {
             assert!(kept == read, "{kept:?}\n{read:?}");
         }
-        assert_eq!(format!("{copy:?}"), format!("{fresh:?}"));
+        assert_same(&copy, &fresh);
+    }
+
+    /// Names the lines that differ: the whole catalog is too long to read.
+    pub(super) fn assert_same(kept: &PhysicalMetadataFile, read: &PhysicalMetadataFile) {
+        let (kept, read) = (format!("{kept:#?}"), format!("{read:#?}"));
+        let differ: Vec<_> = kept
+            .lines()
+            .zip(read.lines())
+            .enumerate()
+            .filter(|(_, (kept, read))| kept != read)
+            .take(8)
+            .collect();
+        assert!(kept == read, "kept and read differ: {differ:#?}");
     }
 
     fn work(db: &RedDB) -> u64 {
