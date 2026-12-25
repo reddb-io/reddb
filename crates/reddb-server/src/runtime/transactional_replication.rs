@@ -3351,6 +3351,168 @@ mod receipt_tests {
         }
     }
 
+    fn one_row_update_table(rt: &RedDBRuntime) {
+        rt.execute_query("CREATE TABLE counted (id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER)")
+            .unwrap();
+        rt.execute_query("CREATE INDEX counted_grp ON counted (grp) USING BTREE")
+            .unwrap();
+        rt.execute_query("INSERT INTO counted (id, grp, n) VALUES (1, 10, 0), (2, 20, 0)")
+            .unwrap();
+    }
+
+    fn counted(rt: &RedDBRuntime, condition: &str) -> Vec<reddb_types::Value> {
+        let sql = format!("SELECT n FROM counted WHERE {condition}");
+        let records = rt.execute_query(&sql).expect(&sql).result.records;
+        records
+            .iter()
+            .map(|row| row.get("n").expect("n").clone())
+            .collect()
+    }
+
+    fn records_since(rt: &RedDBRuntime, since: u64) -> Vec<ChangeRecord> {
+        let primary = rt.primary_replication().unwrap();
+        primary.sync_durable_projections().unwrap();
+        let spool = primary.logical_wal_spool.as_ref().unwrap();
+        let records = spool.read_since(since, 100).unwrap();
+        records
+            .iter()
+            .map(|(_, bytes)| ChangeRecord::decode(bytes).unwrap())
+            .collect()
+    }
+
+    /// An `UPDATE` of one row by its key takes the short way on a primary too.
+    /// A replica gets the same from it as from the long way.
+    #[test]
+    fn a_primary_updates_one_row_the_short_way_and_a_replica_gets_the_same() {
+        use reddb_types::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("primary.rdb");
+        let rt = b406_open_primary(&path);
+        let replica = b91_open_replica(&directory.path().join("replica.rdb"));
+        one_row_update_table(&rt);
+        let (applied, _) = b91_apply_spool_to_replica(&rt, &replica, 0);
+        let store = rt.db().store();
+        let base = rt.primary_logical_head_lsn();
+        assert_eq!(applied, base);
+
+        let fsyncs = store.wal_fsync_count();
+        let by_parameter = rt
+            .try_fast_param_update(
+                "UPDATE counted SET n = $1 WHERE id = $2",
+                &[Value::Integer(5), Value::Integer(1)],
+            )
+            .expect("the short way")
+            .unwrap();
+        assert_eq!(by_parameter.affected_rows, 1);
+        let by_literal = rt
+            .execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
+            .unwrap();
+        assert_eq!(by_literal.engine, "runtime-dml-fast");
+        assert!(store.wal_fsync_count() - fsyncs <= 2, "one write each");
+        let long_way = rt
+            .execute_query("UPDATE counted SET n = 6 WHERE grp = 20")
+            .unwrap();
+        assert_eq!(long_way.engine, "runtime-dml");
+
+        let records = records_since(&rt, base);
+        let lsns: Vec<u64> = records.iter().map(|record| record.lsn).collect();
+        assert_eq!(lsns, [base + 1, base + 2, base + 3]);
+        for record in &records {
+            assert_eq!(record.operation, ChangeOperation::Update);
+            assert_eq!(record.collection, "counted");
+            assert_eq!(record.entity_kind, "row");
+            assert_eq!(record.term, records[2].term);
+            assert!(record.entity_bytes.is_some());
+            assert!(record.metadata.is_none());
+            assert!(record.old_key.is_none());
+            assert!(record.publication.is_none() && record.refresh_records.is_none());
+        }
+        let row = |record: &ChangeRecord| {
+            let bytes = record.entity_bytes.as_ref().unwrap();
+            UnifiedStore::deserialize_entity(bytes, store.format_version()).unwrap()
+        };
+        assert_eq!(row(&records[0]).logical_id(), row(&records[1]).logical_id());
+        assert_ne!(row(&records[0]).id, row(&records[1]).id);
+
+        b91_apply_spool_to_replica(&rt, &replica, applied);
+        let check = |rt: &RedDBRuntime, server: &str| {
+            for condition in ["id = 1", "id = 2", "grp = 10", "grp = 20"] {
+                assert_eq!(
+                    counted(rt, condition),
+                    [Value::Integer(6)],
+                    "{server}, {condition}"
+                );
+            }
+            assert_eq!(counted(rt, "id > 0").len(), 2, "{server}");
+        };
+        check(&rt, "primary");
+        check(&replica, "replica");
+        drop(store);
+        drop(rt);
+        check(&b406_open_primary(&path), "primary after a restart");
+    }
+
+    /// The short way logs the row and its record together: a kill right after
+    /// that keeps both.
+    #[test]
+    fn a_kill_after_the_short_way_keeps_the_row_and_its_record() {
+        use reddb_types::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let files = directory.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let rt = b406_open_primary(&files.join("killed.rdb"));
+        one_row_update_table(&rt);
+        rt.primary_replication()
+            .unwrap()
+            .sync_durable_projections()
+            .unwrap();
+        let base = rt.primary_logical_head_lsn();
+        let crashed = directory.path().join("crashed");
+        let (from, to) = (files.clone(), crashed.clone());
+        crate::runtime::FAST_UPDATE_LOGGED.set(Some(Box::new(move || b406_copy(&from, &to))));
+        rt.execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
+            .unwrap();
+        assert!(crashed.exists(), "the short way");
+
+        let restarted = b406_open_primary(&crashed.join("killed.rdb"));
+        assert_eq!(counted(&restarted, "id = 1"), [Value::Integer(1)]);
+        let records = records_since(&restarted, base);
+        assert_eq!(records[0].lsn, base + 1);
+        assert_eq!(records[0].operation, ChangeOperation::Update);
+        assert_eq!(records[0].collection, "counted");
+    }
+
+    /// An `UPDATE` that fails halfway leaves the old row and no record.
+    #[test]
+    fn a_failed_update_the_short_way_leaves_no_record() {
+        use reddb_types::Value;
+        for phase in [1, 2] {
+            let directory = tempfile::tempdir().unwrap();
+            let rt = b406_open_primary(&directory.path().join("failed.rdb"));
+            one_row_update_table(&rt);
+            let base = rt.primary_logical_head_lsn();
+            let update = || rt.execute_query("UPDATE counted SET n = n + 1 WHERE id = 1");
+            rt.db()
+                .store()
+                .test_fail_versioned_update_phase
+                .store(phase, Ordering::SeqCst);
+            update().expect_err("injected");
+            assert_eq!(rt.primary_logical_head_lsn(), base);
+            for condition in ["id = 1", "grp = 10"] {
+                assert_eq!(
+                    counted(&rt, condition),
+                    [Value::Integer(0)],
+                    "phase {phase}"
+                );
+            }
+            assert_eq!(update().unwrap().engine, "runtime-dml-fast");
+            assert_eq!(counted(&rt, "id = 1"), [Value::Integer(1)]);
+            let records = records_since(&rt, base);
+            assert_eq!(records.len(), 1, "phase {phase}");
+            assert_eq!(records[0].lsn, base + 1);
+        }
+    }
+
     /// B-554: a scan publishes a finished write and keeps it in the tracker
     /// when a later write is unfinished. Its own writer must not send it again.
     #[test]
