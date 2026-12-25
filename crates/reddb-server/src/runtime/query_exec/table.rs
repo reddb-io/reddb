@@ -1425,9 +1425,9 @@ fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
     })
 }
 
-/// Which rows a geo predicate is tested on.
+/// Which rows the condition of a candidate scan is tested on.
 #[derive(Clone, Copy)]
-enum GeoRows {
+enum CandidateRows {
     /// Load each candidate.
     ById,
     /// Walk the table past the other rows: cheaper when there are few others.
@@ -1436,14 +1436,16 @@ enum GeoRows {
     All,
 }
 
-/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
-/// index names: every match and rows near it. The whole filter tests each.
-fn execute_geo_candidate_scan(
+/// The rows that `candidates` and the whole filter name. `candidates` are
+/// sorted and hold every match, unless `can_miss_rows` says that a change since
+/// the snapshot can have taken one away. Then the table is read as well.
+fn execute_candidate_scan(
     db: &RedDB,
     query: &TableQuery,
     filter: &Filter,
     effective_projections: &[Projection],
     candidates: &[EntityId],
+    can_miss_rows: impl FnOnce() -> bool,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let manager = db
         .store()
@@ -1465,12 +1467,12 @@ fn execute_geo_candidate_scan(
         || runtime_projections_use_document_path(effective_projections, query);
     let mut records = Vec::new();
     let mut matches = Vec::new();
-    let mut scan = |rows: GeoRows| {
+    let mut scan = |rows: CandidateRows| {
         records.clear();
         matches.clear();
-        crate::runtime::function_budget::try_scan(
+        crate::runtime::function_budget::try_scan_result(
             |visit| match rows {
-                GeoRows::ById => {
+                CandidateRows::ById => {
                     manager.try_for_each_sorted_id(candidates, usize::MAX, |_, entity| {
                         !crate::storage::unified::SegmentManager::scan_entity_visible(
                             snapshot.as_ref(),
@@ -1478,18 +1480,18 @@ fn execute_geo_candidate_scan(
                         ) || visit(entity)
                     })
                 }
-                GeoRows::Candidates | GeoRows::All => {
+                CandidateRows::Candidates | CandidateRows::All => {
                     manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
                 }
             },
             |entity| {
-                if matches!(rows, GeoRows::Candidates)
+                if matches!(rows, CandidateRows::Candidates)
                     && candidates.binary_search(&entity.id).is_err()
                 {
-                    return true;
+                    return Ok(true);
                 }
                 if !db.entity_visible_at_read(&query.table, entity) {
-                    return true;
+                    return Ok(true);
                 }
                 let hydrated = stored.read(entity);
                 if !cluster_scatter_read_accepts(
@@ -1497,56 +1499,40 @@ fn execute_geo_candidate_scan(
                     hydrated.as_ref(),
                     schema.as_deref().map(Vec::as_slice),
                 ) {
-                    return true;
+                    return Ok(true);
                 }
                 let hydrated = crate::runtime::masking::mask_entity_cow(
                     table_name,
                     hydrated,
                     schema.as_deref().map(Vec::as_slice),
                 );
-                // Most candidates that do not match need no record. Only the
-                // full filter, below, knows the metadata of a vector.
-                if !matches!(hydrated.data, crate::storage::EntityData::Vector(_))
-                    && matches!(
-                        compiled.try_evaluate(hydrated.as_ref()),
-                        Ok(super::CompiledEntityFilterDecision::Reject)
-                    )
-                {
-                    return true;
+                // The same test as in a read of the whole table.
+                if !compiled_entity_filter_matches(
+                    db,
+                    &compiled,
+                    hydrated.as_ref(),
+                    filter,
+                    table_name,
+                    table_alias,
+                )? {
+                    return Ok(true);
                 }
                 if needs_plan {
                     matches.push(entity.id);
-                    return true;
+                } else {
+                    records.extend(runtime_table_record_from_entity(hydrated.into_owned()));
                 }
-                let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
-                    return true;
-                };
-                let Ok(Some(complete)) =
-                    super::helpers::with_vector_metadata(db, &record, table_name)
-                else {
-                    return true;
-                };
-                if super::super::join_filter::evaluate_runtime_filter_with_db(
-                    Some(db),
-                    &complete,
-                    filter,
-                    Some(table_name),
-                    Some(table_alias),
-                ) {
-                    records.push(record);
-                }
-                true
+                Ok(true)
             },
         )
     };
     if candidates.len().saturating_mul(4) < manager.count() {
-        scan(GeoRows::ById)?;
+        scan(CandidateRows::ById)?;
     } else {
-        scan(GeoRows::Candidates)?;
+        scan(CandidateRows::Candidates)?;
     }
-    // A change since the snapshot can have moved a row away from its cell.
-    if crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(table_name) {
-        scan(GeoRows::All)?;
+    if can_miss_rows() {
+        scan(CandidateRows::All)?;
     }
 
     if needs_plan {
@@ -1591,6 +1577,21 @@ fn execute_geo_candidate_scan(
     Ok(records)
 }
 
+/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
+/// index names: every match and rows near it.
+fn execute_geo_candidate_scan(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: &Filter,
+    effective_projections: &[Projection],
+    candidates: &[EntityId],
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    // A change since the snapshot can have moved a row away from its cell.
+    let moved =
+        || crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(&query.table);
+    execute_candidate_scan(db, query, filter, effective_projections, candidates, moved)
+}
+
 /// How long a statement keeps looking for a moment without writers of its
 /// table before it scans instead.
 const TABLE_WRITERS_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
@@ -1628,6 +1629,9 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     let mut writers_ended = true;
     loop {
         if let Some(result) = try_indexed_table_query(db, query, store, snapshot.clone()) {
+            return result;
+        }
+        if let Some(result) = try_listed_index_query(db, query, store, &snapshot) {
             return result;
         }
         let now = std::time::Instant::now();
@@ -1713,6 +1717,9 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     if let Some(result) = try_geo_index_query(db, query, index_store, &snapshot) {
         return result;
     }
+    if let Some(result) = try_listed_index_query(db, query, index_store, &snapshot) {
+        return result;
+    }
     // The indexes cannot answer for this snapshot: read the collection.
     snapshot.requires_index_fallback = true;
     let _guard = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
@@ -1785,6 +1792,64 @@ fn try_geo_index_query(
         &filter,
         &effective_table_projections(query),
         &candidates,
+    ))
+}
+
+/// The rows of a table that writers change at the moment, or that this
+/// transaction reads as they were before later changes: through an index and
+/// the list of the row versions that were closed since. `None` if only the
+/// table itself can tell.
+fn try_listed_index_query(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
+    let table = query.table.as_str();
+    if is_universal_query_source(table)
+        || !query.distinct_on.is_empty()
+        || !query.grouping_sets.is_empty()
+        || !indexed_query_can_retry(db, query, index_store)
+        || crate::runtime::function_budget::stored_function_active()
+        || !db.collection_contract_arc(table).is_some_and(|contract| {
+            contract.declared_model == crate::catalog::CollectionModel::TABLE
+        })
+        || db.hypertables().get(table).is_some()
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    if runtime_filter_contains_compare_expr(&filter)
+        || extract_point_entity_id(&Some(filter.clone())).is_some()
+        || crate::runtime::masking::filter_references_masked_column(
+            table,
+            query.alias.as_deref(),
+            &filter,
+        )
+    {
+        return None;
+    }
+    let runtime = db.runtime.get()?.upgrade()?;
+    let rows = db.store().get_collection(table)?.count();
+    // The lookups below ask for the entries that the indexes hold now.
+    let mut current = snapshot.clone();
+    current.requires_index_fallback = false;
+    current.hidden_writers_only = false;
+    let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
+    let candidates =
+        crate::runtime::closed_rows::candidates(index_store, snapshot, table, rows, || {
+            crate::runtime::dml_target_scan::table_index_candidates(&runtime, table, &filter)
+        })?;
+    if cluster_scatter_read_scoped(table) {
+        cluster_scatter_read_reset(table);
+    }
+    Some(execute_candidate_scan(
+        db,
+        query,
+        &filter,
+        &effective_table_projections(query),
+        &candidates,
+        || false,
     ))
 }
 

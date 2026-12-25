@@ -1220,9 +1220,17 @@ impl RedDBRuntime {
         // prior version's xmax at the same xid. `install_versioned_*`
         // in persist installs the new row and tombstones the old one;
         // `record_pending_versioned_update` arms first-committer-wins.
-        let current_xid = self.write_xid(&collection);
+        let current_xid = if patch_versions {
+            self.write_xid_closing(&collection, Some(id))
+        } else {
+            self.write_xid(&collection)
+        };
         let autocommit_update = (patch_versions && current_xid.is_none()).then(|| {
-            crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
+            crate::application::entity::AutocommitUpdate::new(
+                self.snapshot_manager(),
+                &collection,
+                Some(id),
+            )
         });
         let versioned_update_xid = if patch_versions {
             current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid))
@@ -1273,7 +1281,7 @@ impl RedDBRuntime {
         let id = entity.id;
         let epoch = self.vcs_writer_epoch(&collection)?;
         let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
-        let current_xid = self.write_xid(&collection);
+        let current_xid = self.write_xid_closing(&collection, Some(id));
         if current_xid.is_none() {
             self.check_autocommit_predecessor(&collection, entity.logical_id(), previous_xmax)?;
         }
@@ -1464,7 +1472,11 @@ impl RedDBRuntime {
             .as_secs();
 
         let autocommit_update = current_xid.is_none().then(|| {
-            crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
+            crate::application::entity::AutocommitUpdate::new(
+                self.snapshot_manager(),
+                &collection,
+                Some(id),
+            )
         });
         let versioned_update_xid =
             current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid));
@@ -1954,6 +1966,8 @@ impl RedDBRuntime {
                 .map_or(applied.id, |entity| entity.id)],
         )?;
         let _reservation = self.admit_entity_mutation(&applied)?;
+        let _publication =
+            self.begin_update_publication(&applied.collection, std::slice::from_ref(&applied));
         let mut records = self.statement_records(1);
         if let Some(records) = &mut records {
             self.persist_updates_with_records(
