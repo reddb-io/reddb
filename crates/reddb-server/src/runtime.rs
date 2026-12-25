@@ -2390,6 +2390,7 @@ mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
+pub use mvcc_lifecycle::OpenXid;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
