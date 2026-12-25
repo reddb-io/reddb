@@ -35,6 +35,16 @@ pub trait PageStore {
     ) -> Result<(), PagerError> {
         self.write_page(page_id, page)
     }
+    /// [`Self::write_page`] for an image whose checksum is up to date.
+    fn write_prepared_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
+        self.write_page(page_id, page)
+    }
+    /// Keep what a crash restores for a page that is about to be replaced.
+    /// The write does so itself; this is for a caller that has the time now
+    /// and must be quick then.
+    fn keep_old_image(&self, _page_id: u32) -> Result<(), PagerError> {
+        Ok(())
+    }
     fn allocate_page(&self, page_type: PageType) -> Result<Page, PagerError>;
     /// Allocate `count` pages of `page_type`, invoke `fill(&ids, &mut pages)`
     /// once on the freshly allocated pages, checksum them once, and persist
@@ -179,6 +189,12 @@ impl<F: VfsFile, W: WalBarrier> PageStore for Pager<F, W> {
         strategy: &mut RingBufferContext,
     ) -> Result<(), PagerError> {
         self.write_page_with_strategy(id, page, strategy)
+    }
+    fn write_prepared_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
+        self.write_prepared_page(id, page)
+    }
+    fn keep_old_image(&self, id: u32) -> Result<(), PagerError> {
+        self.keep_old_image(id)
     }
     fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
         self.allocate_page(kind)
