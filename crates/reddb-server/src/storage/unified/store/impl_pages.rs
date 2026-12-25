@@ -1740,6 +1740,12 @@ impl UnifiedStore {
                     "reclaimed prewrite ownership epoch is no longer active",
                 )));
             }
+            // Slices of a delta may have changed the trees published here:
+            // the log of the rows they wrote is on disk first.
+            if let Some(commit) = &self.commit {
+                commit.sync_pending().map_err(StoreError::Io)?;
+                commit.force_sync().map_err(StoreError::Io)?;
+            }
             if !page_ids.is_empty() {
                 page_ids.sort_unstable();
                 let count = page_ids.len();

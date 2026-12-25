@@ -1378,6 +1378,7 @@ impl UnifiedStore {
         let Some(pager) = self.pager.as_ref() else {
             return Ok(None);
         };
+        self.publish_deltas_in_slices()?;
         let server_scale = budget >= 16 * 1024 * 1024;
         let primary_batch_rows = if server_scale {
             STAGED_PRIMARY_BATCH_ROWS_SERVER

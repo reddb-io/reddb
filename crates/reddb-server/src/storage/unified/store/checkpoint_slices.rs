@@ -1,0 +1,436 @@
+//! Take a large delta into its base ahead of the checkpoint, a few rows at a
+//! time, so that writers wait for one slice instead of for all of them.
+//!
+//! The rows a slice writes stay resident, and a resident row wins over the
+//! base. A base that has taken a part of the delta therefore reads like the one
+//! before it, as after a checkpoint that left rows to a later one. The slices
+//! share one page ownership epoch, which the checkpoint adopts: a crash before
+//! its catalog is published restores every page they changed, and the WAL is
+//! not cut before that.
+//!
+//! Rows changed after the list was made are left out of the slices. They are
+//! the next, shorter delta. The list is on disk in the WAL before its first
+//! slice, and a slice writes nothing newer.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use super::commit::StoreCommitCoordinator;
+use super::*;
+
+/// A delta below this is written by the checkpoint itself.
+const SLICED_FROM_ROWS: usize = 2_048;
+/// How long a slice holds the writers. Its rows follow from what the slice
+/// before it took.
+const SLICE_HOLD: Duration = Duration::from_millis(5);
+const SLICE_ROWS_FIRST: usize = 256;
+const SLICE_ROWS_MIN: usize = 32;
+#[cfg(not(test))]
+const SLICE_ROWS_MAX: usize = 4_096;
+/// A test runs statements between many slices of a short delta.
+#[cfg(test)]
+const SLICE_ROWS_MAX: usize = 256;
+/// Writers run at least as long as a slice held them.
+const PAUSE_MIN: Duration = Duration::from_millis(1);
+const PAUSE_MAX: Duration = Duration::from_millis(25);
+/// Slices in a row that a reader may refuse before the checkpoint has to
+/// deal with it.
+const REFUSED_MAX: usize = 8;
+/// Each pass takes what was written during the one before it.
+const PASSES_MAX: usize = 8;
+
+/// The part of a delta that one call writes.
+#[derive(Clone, Copy)]
+pub(super) struct DeltaSlice<'a> {
+    /// Ascending, and none of them changed since the delta was listed.
+    pub(super) rows: &'a [EntityId],
+    /// Rows of the base before this slice.
+    pub(super) base_rows: u64,
+}
+
+/// A delta as it was when its slices began.
+struct ListedDelta {
+    previous_segments: Vec<(u64, u64)>,
+    previous_deferred: Arc<Vec<EntityId>>,
+    revisions: Vec<(u64, u64)>,
+    rows: Vec<EntityId>,
+}
+
+impl ListedDelta {
+    /// Whether no checkpoint and no other slices replaced the version.
+    fn starts_from(&self, version: &CheckpointVersion, manager: &Arc<SegmentManager>) -> bool {
+        version.manager.ptr_eq(&Arc::downgrade(manager))
+            && version.segments == self.previous_segments
+            && version
+                .deferred_rows
+                .as_ref()
+                .is_some_and(|rows| Arc::ptr_eq(rows, &self.previous_deferred))
+    }
+}
+
+/// Rows changed since the delta was listed.
+struct ChangedSince {
+    rows: HashSet<EntityId>,
+    revisions: Vec<(u64, u64)>,
+}
+
+enum SliceOutcome {
+    /// Written, with the rows an open transaction keeps out of the base.
+    Written(Vec<EntityId>),
+    /// A reader holds the base.
+    Refused,
+    /// The checkpoint has to do the rest its own way.
+    Stopped(&'static str),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run between two slices, with nothing held.
+    pub(super) static BETWEEN_SLICES: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static SLICES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl UnifiedStore {
+    /// Write the large deltas of this store into their bases. Whatever is left
+    /// out, and everything when the slices stop early, is written by the
+    /// checkpoint that follows.
+    pub(super) fn publish_deltas_in_slices(&self) -> Result<(), StoreError> {
+        // TRIAL: a setting for comparisons only.
+        if std::env::var("REDDB_TRIAL_SLICES").is_ok_and(|slices| slices == "0") {
+            return Ok(());
+        }
+        let (Some(pager), Some(commit)) = (self.pager.as_ref(), self.commit.as_ref()) else {
+            return Ok(());
+        };
+        // Writers of a caller that holds them would wait for every slice.
+        if self.vault_publication_lock.is_owned_by_current_thread() {
+            return Ok(());
+        }
+        let mut names = self.list_collections();
+        names.sort_unstable();
+        for name in names {
+            let Some(manager) = self.get_collection(&name) else {
+                continue;
+            };
+            if !manager.has_backing() {
+                continue;
+            }
+            let mut before = usize::MAX;
+            for _ in 0..PASSES_MAX {
+                match self.publish_delta_in_slices(pager, commit, &name, &manager)? {
+                    Some(rows) if rows < before => before = rows,
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One pass. Answers with the rows it listed, or `None` when the
+    /// checkpoint has to take the delta as it is.
+    fn publish_delta_in_slices(
+        &self,
+        pager: &Pager,
+        commit: &StoreCommitCoordinator,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+    ) -> Result<Option<usize>, StoreError> {
+        let Some(delta) = self.list_delta(name, manager) else {
+            return Ok(None);
+        };
+        commit.sync_pending().map_err(StoreError::Io)?;
+        commit.force_sync().map_err(StoreError::Io)?;
+
+        let started = Instant::now();
+        let mut changed = ChangedSince {
+            rows: HashSet::new(),
+            revisions: delta.revisions.clone(),
+        };
+        let mut deferred = Vec::new();
+        let mut next = 0;
+        let mut slice_rows = SLICE_ROWS_FIRST;
+        let mut refused = 0;
+        let mut slices = 0_usize;
+        let mut held_total = Duration::ZERO;
+        let mut held_max = Duration::ZERO;
+        while next < delta.rows.len() {
+            let end = delta.rows.len().min(next + slice_rows);
+            let mut held = Duration::ZERO;
+            let outcome = self.publish_delta_slice(
+                pager,
+                commit,
+                name,
+                manager,
+                &delta,
+                &delta.rows[next..end],
+                &mut changed,
+                &mut held,
+            )?;
+            held_total += held;
+            held_max = held_max.max(held);
+            match outcome {
+                SliceOutcome::Written(rows) => {
+                    deferred.extend(rows);
+                    next = end;
+                    refused = 0;
+                    slices += 1;
+                    #[cfg(test)]
+                    SLICES_WRITTEN.with(|written| written.set(written.get() + 1));
+                }
+                SliceOutcome::Refused if refused < REFUSED_MAX => refused += 1,
+                SliceOutcome::Refused => {
+                    tracing::info!(collection = %name, next, "a reader ends the slices of a delta");
+                    return Ok(None);
+                }
+                SliceOutcome::Stopped(reason) => {
+                    tracing::info!(collection = %name, next, reason, "the slices of a delta end early");
+                    return Ok(None);
+                }
+            }
+            let ratio = SLICE_HOLD.as_secs_f64() / held.as_secs_f64().max(1e-6);
+            slice_rows = ((slice_rows as f64 * ratio.clamp(0.25, 2.0)) as usize)
+                .clamp(SLICE_ROWS_MIN, SLICE_ROWS_MAX);
+            #[cfg(test)]
+            BETWEEN_SLICES.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
+            std::thread::sleep(held.clamp(PAUSE_MIN, PAUSE_MAX));
+        }
+        if !self.record_sliced_delta(name, manager, &delta, deferred) {
+            return Ok(None);
+        }
+        tracing::info!(
+            collection = %name,
+            rows = delta.rows.len(),
+            left_out = changed.rows.len(),
+            slices,
+            held_max_ms = held_max.as_secs_f64() * 1e3,
+            held_total_ms = held_total.as_millis() as u64,
+            took_ms = started.elapsed().as_millis() as u64,
+            "a delta went into its base in slices"
+        );
+        Ok(Some(delta.rows.len()))
+    }
+
+    fn list_delta(&self, name: &str, manager: &Arc<SegmentManager>) -> Option<ListedDelta> {
+        let _publication = self.lock_publication_for_pages();
+        let (previous_segments, previous_deferred) = {
+            let versions = self.checkpoint_versions.read();
+            let previous = versions.get(name)?;
+            if !previous.manager.ptr_eq(&Arc::downgrade(manager))
+                || previous.format_version != self.format_version()
+                || previous.publication_deferral.is_some()
+            {
+                return None;
+            }
+            (
+                previous.segments.clone(),
+                Arc::clone(previous.deferred_rows.as_ref()?),
+            )
+        };
+        let mut rows = manager.checkpoint_mutations_since(&previous_segments)?;
+        rows.extend(previous_deferred.iter().copied());
+        rows.extend(manager.backing_removed_rows());
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.len() < SLICED_FROM_ROWS || self.delta_not_ready(name, manager, &rows).is_some() {
+            return None;
+        }
+        Some(ListedDelta {
+            previous_segments,
+            previous_deferred,
+            revisions: manager.checkpoint_revisions(),
+            rows,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_delta_slice(
+        &self,
+        pager: &Pager,
+        commit: &StoreCommitCoordinator,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+        delta: &ListedDelta,
+        rows: &[EntityId],
+        changed: &mut ChangedSince,
+        held: &mut Duration,
+    ) -> Result<SliceOutcome, StoreError> {
+        struct InterruptedOwnership<'a> {
+            pager: &'a Pager,
+            active: bool,
+        }
+        impl Drop for InterruptedOwnership<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.pager.fence_interrupted_ownership();
+                }
+            }
+        }
+
+        // The locks in the checkpoint's order.
+        let _publication = self.lock_publication_for_pages();
+        let started = Instant::now();
+        let pending_vault = self.pending_vault_versions.read();
+        if !self.count_builds.read().is_empty() {
+            return Ok(SliceOutcome::Stopped("a projection is being built"));
+        }
+        let ready = self.volume_deltas.take_ready_prewrite_waiting()?;
+        let _ownership = pager.lock_ownership_mutations();
+        let mut interrupted = InterruptedOwnership {
+            pager,
+            active: ready.is_some(),
+        };
+        let active = self.ownership_active_epoch.load(Ordering::Acquire);
+        let (epoch, pages) = match ready {
+            Some((epoch, pages)) if epoch == active => (epoch, pages),
+            Some(_) => {
+                return Err(StoreError::Io(std::io::Error::other(
+                    "the ownership epoch of a delta's slices is no longer active",
+                )))
+            }
+            None if active == 0 => {
+                commit.sync_pending().map_err(StoreError::Io)?;
+                commit.force_sync().map_err(StoreError::Io)?;
+                let epoch = commit
+                    .next_page_ownership_epoch(self)
+                    .map_err(StoreError::Io)?;
+                commit
+                    .begin_page_ownership_epoch(self, epoch)
+                    .map_err(StoreError::Io)?;
+                interrupted.active = true;
+                (epoch, Vec::new())
+            }
+            None => return Ok(SliceOutcome::Stopped("another ownership epoch is active")),
+        };
+        let outcome =
+            self.write_delta_slice(name, manager, delta, rows, changed, &pending_vault)?;
+        let resumed = self.volume_deltas.begin_prewrite_streaming(epoch);
+        debug_assert!(resumed, "the publication lock keeps other epochs out");
+        self.volume_deltas.finish_prewrite_streaming(epoch, pages);
+        interrupted.active = false;
+        *held = started.elapsed();
+        Ok(outcome)
+    }
+
+    fn write_delta_slice(
+        &self,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+        delta: &ListedDelta,
+        rows: &[EntityId],
+        changed: &mut ChangedSince,
+        pending_vault: &HashSet<EntityId>,
+    ) -> Result<SliceOutcome, StoreError> {
+        let (visibility_revision, excluded, untracked_visibility_revision) =
+            self.snapshot_manager.get().map_or_else(
+                || (0, Default::default(), 0),
+                |snapshots| snapshots.checkpoint_projection_state(),
+            );
+        // Only a whole copy leaves out references to a hidden record.
+        if !self
+            .resident
+            .snapshot_excluded_graph_ids(pending_vault, &excluded)
+            .is_empty()
+        {
+            return Ok(SliceOutcome::Stopped("a graph record is hidden"));
+        }
+        let trees = self.btree_indices.read();
+        let Some(tree) = trees.get(name).filter(|tree| tree.has_page_proofs()) else {
+            return Ok(SliceOutcome::Stopped("the collection has no tree"));
+        };
+        let versions = self.checkpoint_versions.read();
+        let Some(previous) = versions
+            .get(name)
+            .filter(|version| delta.starts_from(version, manager))
+        else {
+            return Ok(SliceOutcome::Stopped("another checkpoint took the delta"));
+        };
+        let Some(newer) = manager.checkpoint_mutations_since(&changed.revisions) else {
+            return Ok(SliceOutcome::Stopped("the mutation journal starts anew"));
+        };
+        changed.rows.extend(newer);
+        changed.revisions = manager.checkpoint_revisions();
+        let rows: Vec<EntityId> = rows
+            .iter()
+            .filter(|id| !changed.rows.contains(id))
+            .copied()
+            .collect();
+        if rows.is_empty() {
+            return Ok(SliceOutcome::Written(Vec::new()));
+        }
+        let Some(base_rows) = manager.backing_count_at_root(tree.root_page_id()) else {
+            return Ok(SliceOutcome::Stopped("the base has another root"));
+        };
+        let mut current = CheckpointVersion {
+            primary_changes: None,
+            manager: Arc::downgrade(manager),
+            segments: changed.revisions.clone(),
+            visibility_revision,
+            untracked_visibility_revision,
+            excluded_xids: Arc::new(excluded),
+            pending_vault: Arc::new(pending_vault.clone()),
+            format_version: self.format_version(),
+            deferred_rows: Some(Arc::default()),
+            has_unprojected_rows: false,
+            publication_deferral: None,
+        };
+        super::checkpoint_delta::take_declined();
+        let written = self.sparse_cold_row_tree(
+            name,
+            manager,
+            tree,
+            previous,
+            &mut current,
+            Some(super::checkpoint_delta::deferrable_backing_wait(false)),
+            None,
+            None,
+            Some(DeltaSlice {
+                rows: &rows,
+                base_rows,
+            }),
+        )?;
+        if written.is_some() {
+            return Ok(SliceOutcome::Written(
+                current
+                    .deferred_rows
+                    .map_or_else(Vec::new, |rows| rows.to_vec()),
+            ));
+        }
+        Ok(match super::checkpoint_delta::take_declined() {
+            Some(declined) if declined.reader => SliceOutcome::Refused,
+            declined => {
+                SliceOutcome::Stopped(declined.map_or("the delta was refused", |d| d.reason))
+            }
+        })
+    }
+
+    /// The base has the listed delta, all but what changed since and
+    /// `deferred`: the next delta starts at the list.
+    fn record_sliced_delta(
+        &self,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+        delta: &ListedDelta,
+        deferred: Vec<EntityId>,
+    ) -> bool {
+        let _publication = self.lock_publication_for_pages();
+        let mut versions = self.checkpoint_versions.write();
+        let Some(version) = versions
+            .get_mut(name)
+            .filter(|version| delta.starts_from(version, manager))
+        else {
+            return false;
+        };
+        version.primary_changes = None;
+        version.segments = delta.revisions.clone();
+        version.deferred_rows = Some(Arc::new(deferred));
+        // The catalog does not have these rows yet. Nothing may take the
+        // tree for a published one, or reuse it as unchanged.
+        version.has_unprojected_rows = true;
+        true
+    }
+}
