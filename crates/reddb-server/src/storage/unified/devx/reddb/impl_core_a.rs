@@ -68,6 +68,7 @@ fn store_config_from_options(
         }
     }
     config.wal_prealloc_bytes = options.wal_prealloc_bytes;
+    config.memory_budget_bytes = Some(budget.resolved_bytes);
     let arena = shares.share_bytes(crate::storage::memory_pools::MemoryPool::SegmentArena);
     if options.bounded_disk_residency
         || (cfg!(test) && QUALIFICATION_DISK_RESIDENCY.with(|enabled| enabled.get()))

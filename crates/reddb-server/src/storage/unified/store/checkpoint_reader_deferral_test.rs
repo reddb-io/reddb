@@ -1424,9 +1424,8 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("side", 0..2_000, |id| id % 5);
     scenario.create("doomed");
     scenario.insert("doomed", 0..100, |id| id);
-    // Large enough that changing every row overflows a delta: copied.
     scenario.create("copied");
-    let copied = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 1;
+    let copied = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED as i64 / 2;
     scenario.insert("copied", 0..copied, |id| id % 5);
     scenario.sql("CREATE INDEX copied_score ON copied (score)");
     scenario.sql("CREATE TABLE concurrent (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
@@ -1499,8 +1498,15 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("transient", 0..10, |id| id);
     scenario.drop_table("transient");
     scenario.drop_table("doomed");
-    // Every row of `copied` changes: the next checkpoint copies it.
+    // Every row of `copied` changes, and more than the journal holds: the
+    // next checkpoint copies it.
     scenario.add_score("copied", 0..copied, 1);
+    runtime
+        .db()
+        .store()
+        .get_collection("copied")
+        .expect("copied")
+        .forget_checkpoint_mutations();
     // A table created and indexed between the deferrals, first published by
     // the second one while a scan holds it.
     scenario.create("late");
