@@ -116,6 +116,9 @@ fn main() {
     let n = |k: usize| a[k].parse::<u64>().unwrap();
     let (changes, inserts) = a[1].split_once(',').map(|(c, i)| (c.parse::<u64>().unwrap(), i.parse::<u64>().unwrap())).unwrap();
     let (connections, rows, tables) = (n(2), n(5), n(7));
+    // With CHANGES the window ends after that many INSERTs and UPDATEs, the first seconds included.
+    let goal: u64 = std::env::var("CHANGES").map_or(0, |n| n.parse().unwrap());
+    let changed = Arc::new(AtomicU64::new(0));
     let (next, phase, done) = (
         Arc::new(AtomicU64::new(n(6))),
         Arc::new(AtomicU8::new(0)),
@@ -124,6 +127,7 @@ fn main() {
     let threads: Vec<_> = (0..connections)
         .map(|k| {
             let (addr, next, phase, done) = (a[0].clone(), next.clone(), phase.clone(), done.clone());
+            let changed = changed.clone();
             std::thread::spawn(move || {
                 let mut wire = Wire::open(&addr);
                 let prepared = std::env::var("FORM").is_ok_and(|form| form == "prepared");
@@ -144,6 +148,10 @@ fn main() {
                     let kind = if dice < inserts { 2 } else if dice < inserts + changes { 1 } else { 0u8 };
                     let id = if kind == 2 { next.fetch_add(1, SeqCst) } else { mix(turn) % rows + 1 };
                     let body = if prepared { bound(kind, table, id) } else { body(kind, table, id) };
+                    if goal > 0 && kind > 0 && changed.fetch_add(1, SeqCst) >= goal {
+                        phase.store(2, SeqCst);
+                        break;
+                    }
                     let before = phase.load(SeqCst);
                     let began = Instant::now();
                     wire.ask(if prepared { 0x0F } else { 0x28 }, &body, 2);
@@ -167,6 +175,9 @@ fn main() {
     let start = Instant::now();
     for second in 0..=n(4) {
         std::thread::sleep((start + Duration::from_secs(second)).saturating_duration_since(Instant::now()));
+        if phase.load(SeqCst) == 2 {
+            break;
+        }
         println!("{}", done.load(SeqCst));
         std::io::stdout().flush().unwrap();
     }

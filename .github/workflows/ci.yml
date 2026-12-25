@@ -43,6 +43,9 @@ jobs:
         run: |
           set -euo pipefail
           O=old=./red-old; N=new=./red-new
-          timeout 11000 python3 -u .github/rights/replog.py ./forms $O $N $N $O $O $N $N $O $O $N $N $O > all.txt 2>&1 || { tail -40 all.txt | cut -c1-1500; exit 1; }
+          timeout 11000 python3 -u .github/rights/replog.py ./forms $O $N > all.txt 2>&1 || { tail -40 all.txt | cut -c1-1500; exit 1; }
           cut -c1-1100 all.txt
           grep -q '^TOTAL MIXED' all.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: server-logs, path: "kept\nall.txt", retention-days: 30, if-no-files-found: ignore }
