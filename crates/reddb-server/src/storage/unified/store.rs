@@ -668,7 +668,9 @@ pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;
 pub(crate) mod secret_guard;
 mod wal_archive_tap;
-pub(crate) use row_publication::{RowPublication, VersionedRowPublication};
+pub(crate) use row_publication::{
+    PublishedRow, RecordedRows, RowPublication, RowRecords, VersionedRowPublication,
+};
 pub(crate) use wal_archive_tap::{
     SealedWalSegment, WalArchiveCut, WalArchiveTap, WalArchiveTapStatus,
 };

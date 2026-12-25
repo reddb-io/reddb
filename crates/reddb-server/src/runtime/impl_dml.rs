@@ -220,7 +220,7 @@ impl RedDBRuntime {
                 if self.snapshot_manager().is_active(conflicting_xid)
                     && !self.own_transaction_xids().contains(&conflicting_xid)
                 {
-                    return Err(RedDBError::Query(format!(
+                    return Err(crate::runtime::insert_wait::key_owned_by(conflicting_xid, format!(
                         "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
                     )));
                 }
@@ -597,8 +597,10 @@ impl RedDBRuntime {
             return self.execute_insert_batch_transaction(raw_query, query, false);
         }
         let identity = self.allocate_sql_identity_ranges(query)?;
-        self.with_graph_insert_for_dml(query, || {
-            self.execute_insert_inner(raw_query, query, false, &identity)
+        self.insert_after_key_owner(query, || {
+            self.with_graph_insert_for_dml(query, || {
+                self.execute_insert_inner(raw_query, query, false, &identity)
+            })
         })
     }
 
@@ -689,7 +691,7 @@ impl RedDBRuntime {
         Ok(ranges)
     }
 
-    fn has_multiple_insert_rows(query: &InsertQuery) -> bool {
+    pub(super) fn has_multiple_insert_rows(query: &InsertQuery) -> bool {
         // Match effective_insert_rows, including INSERT SELECT after lowering.
         if query.value_exprs.is_empty() {
             query.values.len() > 1
@@ -703,7 +705,7 @@ impl RedDBRuntime {
             && Self::has_multiple_insert_rows(query)
     }
 
-    fn is_document_batch(&self, query: &InsertQuery) -> bool {
+    pub(super) fn is_document_batch(&self, query: &InsertQuery) -> bool {
         // The bare VALUES shorthand is resolved later by infer_unmarked_document_insert.
         Self::has_multiple_insert_rows(query)
             && (matches!(query.entity_type, InsertEntityType::Document)
@@ -1216,7 +1218,7 @@ impl RedDBRuntime {
                                 if self.snapshot_manager().is_active(conflicting_xid)
                                     && !self.own_transaction_xids().contains(&conflicting_xid)
                                 {
-                                    return Err(RedDBError::Query(format!(
+                                    return Err(crate::runtime::insert_wait::key_owned_by(conflicting_xid, format!(
                                     "serialization conflict: ON CONFLICT key in '{}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves",
                                     query.table
                                 )));
@@ -3772,6 +3774,7 @@ impl RedDBRuntime {
         )?;
         let affected = prepared.len() as u64;
         let mut published = 0;
+        let mut records = self.statement_records(prepared.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
             super::query_budget::charge(0)?;
@@ -3806,7 +3809,7 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                self.persist_update_chunk(chunk, records.as_mut())?;
                 published += chunk.len();
             }
             Ok(())
@@ -3814,7 +3817,7 @@ impl RedDBRuntime {
         // A later storage/constraint error must still finish index and CDC
         // maintenance for earlier published chunks, as the chunked path did.
         let published_mutations = &prepared[..published];
-        let lsns = self.flush_update_chunk(published_mutations, topology_guard)?;
+        let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
         }
@@ -4004,6 +4007,7 @@ impl RedDBRuntime {
         )?;
         let affected = applied_chunk.len() as u64;
         let mut published = 0;
+        let mut records = self.statement_records(applied_chunk.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
             super::query_budget::charge(0)?;
@@ -4052,7 +4056,7 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                self.persist_update_chunk(chunk, records.as_mut())?;
                 published += chunk.len();
             }
             Ok(())
@@ -4060,7 +4064,7 @@ impl RedDBRuntime {
         // Earlier chunks may have been published when a later constraint
         // check fails. Finish their indexes and events before returning it.
         let published_mutations = &applied_chunk[..published];
-        let lsns = self.flush_update_chunk(published_mutations, topology_guard)?;
+        let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
         }
@@ -4556,14 +4560,10 @@ impl RedDBRuntime {
                 .collection_contract_arc(&query.table)
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::Vector
-                        || (matches!(
-                            contract.declared_model,
-                            crate::catalog::CollectionModel::Graph(_)
-                        ) && contract.graph_contract.is_none())
                 })
         {
             return Err(RedDBError::InvalidOperation(
-                "DELETE on non-MVCC vector/graph collection is not supported inside an explicit transaction"
+                "DELETE on non-MVCC vector collection is not supported inside an explicit transaction"
                     .to_string(),
             ));
         }
@@ -4861,7 +4861,7 @@ impl RedDBRuntime {
         let topology_lock = self.index_store_ref().collection_topology_lock(table);
         let mut affected = 0;
         for chunk in ids.chunks(batch_size.max(1)) {
-            let deleted = self.delete_entities_batch(
+            let mut deleted = self.delete_entities_batch(
                 table,
                 chunk,
                 topology_lock.read(),
@@ -4874,12 +4874,10 @@ impl RedDBRuntime {
                 .mutation_test_hook(table, super::index_store::MutationTestPhase::BeforeEvents);
             affected += deleted.affected;
             if let Some(rows) = returning.as_deref_mut() {
-                rows.extend(deleted.returned);
+                rows.append(&mut deleted.returned);
             }
-            if needs_delete_events && !deleted.changes.is_empty() {
-                let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
-                let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
-                self.emit_delete_events_for_collection(table, &ids, &lsns, &deleted.pre_images)?;
+            if needs_delete_events {
+                self.emit_delete_events(table, &deleted)?;
             }
         }
 
@@ -4888,6 +4886,16 @@ impl RedDBRuntime {
         }
 
         Ok(affected)
+    }
+
+    /// The events of rows deleted with their old versions kept.
+    pub(crate) fn emit_delete_events(
+        &self,
+        table: &str,
+        deleted: &super::impl_dml_batch::DeleteBatchResult,
+    ) -> RedDBResult<()> {
+        let (ids, lsns): (Vec<_>, Vec<_>) = deleted.changes.iter().copied().unzip();
+        self.emit_delete_events_for_collection(table, &ids, &lsns, &deleted.pre_images)
     }
 }
 
@@ -6563,6 +6571,29 @@ mod tests {
         }
     }
 
+    /// Runs a statement that changes one row in a transaction, then ends the
+    /// transaction. The replicas may only hear of it from a COMMIT.
+    fn b629_one_row_in_a_transaction(rt: &RedDBRuntime, conn_id: u64, sql: &str, end: &str) {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        let is_primary = rt.primary_replication().is_some();
+        let head = || is_primary.then(|| rt.primary_logical_head_lsn());
+        let before = head();
+        set_current_connection_id(conn_id);
+        rt.execute_query("BEGIN").expect("begin");
+        let changed = rt.execute_query(sql).expect(sql).affected_rows;
+        let during = head();
+        rt.execute_query(end).expect(end);
+        clear_current_connection_id();
+        assert_eq!(changed, 1, "{sql}");
+        assert_eq!(during, before, "{sql}: sent before {end}");
+        assert_eq!(
+            head() != before,
+            is_primary && end == "COMMIT",
+            "{sql}: {end}"
+        );
+    }
+
     #[test]
     fn b92_non_mvcc_mutators_fail_closed_in_explicit_tx_standalone_and_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6609,7 +6640,6 @@ mod tests {
                 "DELETE CONFIG b92_cfg mode",
                 "UPDATE b92_g NODES SET mark = 9 WHERE label = 'n1'",
                 "UPDATE b92_g EDGES SET mark = 9 WHERE label = 'e1'",
-                "DELETE FROM b92_g WHERE label = 'n2'",
                 "DELETE FROM b92_vec WHERE content = 'alpha'",
             ]
             .into_iter()
@@ -6617,6 +6647,8 @@ mod tests {
             {
                 b92_assert_tx_fails_closed_no_head_advance(&rt, 92_100 + idx as u64, sql, false);
             }
+            let delete = "DELETE FROM b92_g WHERE label = 'n2'";
+            b629_one_row_in_a_transaction(&rt, 92_150, delete, "ROLLBACK");
             rt.checkpoint().expect("checkpoint");
         }
 
@@ -6798,7 +6830,6 @@ mod tests {
                 "DELETE CONFIG r_cfg k",
                 "UPDATE r_g NODES SET mark = 9 WHERE label = 'n1'",
                 "UPDATE r_g EDGES SET mark = 9 WHERE label = 'e1'",
-                "DELETE FROM r_g WHERE label = 'n2'",
                 "DELETE FROM r_vec WHERE content = 'alpha'",
             ]
             .into_iter()
@@ -6812,7 +6843,16 @@ mod tests {
                 );
             }
 
+            let delete = "DELETE FROM r_g WHERE label = 'n2'";
+            b629_one_row_in_a_transaction(&primary, 92_250, delete, "ROLLBACK");
             assert_eq!(primary.primary_logical_head_lsn(), head_before);
+
+            primary
+                .execute_query("INSERT INTO r_g NODE (label, mark) VALUES ('n3', 3)")
+                .unwrap();
+            b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+            let delete = "DELETE FROM r_g WHERE label = 'n3'";
+            b629_one_row_in_a_transaction(&primary, 92_251, delete, "COMMIT");
             b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
@@ -6878,6 +6918,14 @@ mod tests {
                     .len(),
                 1,
                 "{label}: graph node n2 must survive aborted DELETE"
+            );
+            assert!(
+                rt.execute_query("SELECT mark FROM r_g WHERE label = 'n3'")
+                    .unwrap()
+                    .result
+                    .records
+                    .is_empty(),
+                "{label}: graph node n3 must stay deleted after COMMIT"
             );
             assert_eq!(
                 rt.execute_query("SELECT content FROM r_vec")
