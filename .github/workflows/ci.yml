@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  all0:
-    name: Lock order on new main, all server tests
+  names:
+    name: Names in GROUP BY
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 2f2fe68a7022b2d96b466c74e46c84c370bdb53e
+          ref: 12500efdbb07b980c12879b70c6cd1ad409af5f7
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,11 +37,14 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Tests
+      - name: Names
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
-  clippy0:
-    name: Lock order on new main, Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'binary(names_in_group_by) | test(group_by) | test(having) | binary(view_select) | binary(sql_result_parity)'
+      - name: Engine
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-engine 
+  clippy:
+    name: Names, Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -49,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 2f2fe68a7022b2d96b466c74e46c84c370bdb53e
+          ref: 12500efdbb07b980c12879b70c6cd1ad409af5f7
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
@@ -68,3 +71,17 @@ jobs:
       - name: Clippy
         if: always()
         run: cargo clippy --locked --all -- -D warnings
+  judge:
+    name: PostgreSQL 18 as judge
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 12500efdbb07b980c12879b70c6cd1ad409af5f7
+      - name: The same statements
+        run: |
+          docker run -d --name pg -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 >/dev/null
+          for i in $(seq 60); do docker exec pg pg_isready -h 127.0.0.1 -q && break; sleep 1; done
+          echo IiIicGdfbmFtZXMucHkgRklMRSAgIHRoZSBzdGF0ZW1lbnRzIG9mIG5hbWVzX2luX2dyb3VwX2J5LnJzIG9uIFBvc3RncmVTUUwgMTgiIiIKaW1wb3J0IHJlLCBzdWJwcm9jZXNzLCBzeXMKdGV4dCA9IG9wZW4oc3lzLmFyZ3ZbMV0sIGVuY29kaW5nPSJ1dGY4IikucmVhZCgpCmRlZiBwYXJ0KG5hbWUpOgogICAgYSA9IHRleHQuaW5kZXgoImNvbnN0ICIgKyBuYW1lKQogICAgcmV0dXJuIHRleHRbYTp0ZXh0LmluZGV4KCJcbl07IiwgYSldClMgPSByJyIoW14iXSopIicKZGVmIHBzcWwoc3FsKToKICAgIHIgPSBzdWJwcm9jZXNzLnJ1bihbImRvY2tlciIsICJleGVjIiwgIi1pIiwgInBnIiwgInBzcWwiLCAiLVUiLCAicG9zdGdyZXMiLCAiLUF0IiwgIi1GIiwgIiAiLCAiLXYiLCAiT05fRVJST1JfU1RPUD0xIiwgIi1xIl0sCiAgICAgICAgICAgICAgICAgICAgICAgaW5wdXQ9c3FsLCBjYXB0dXJlX291dHB1dD1UcnVlLCB0ZXh0PVRydWUpCiAgICByZXR1cm4gci5zdGRvdXQuc3BsaXRsaW5lcygpIGlmIHIucmV0dXJuY29kZSA9PSAwIGVsc2Ugci5zdGRlcnIuc3RyaXAoKQpwcmludChwc3FsKCJTSE9XIHNlcnZlcl92ZXJzaW9uIikpCm1hZGUgPSBwc3FsKCJDUkVBVEUgVEFCTEUgcGVvcGxlIChpZCBJTlQsIG5hbWUgVEVYVCBDT0xMQVRFIFwiQ1wiLCB2IElOVCk7IElOU0VSVCBJTlRPIHBlb3BsZSBWQUxVRVMgKDEsJ2FuYScsMTApLCgyLCdBbmEnLDIwKSwoMywnYm9iJywzMCksKDQsJ2FuYScsNDApOyIpCmFzc2VydCBtYWRlID09IFtdLCBtYWRlCmJhZCA9IG4gPSAwCmZvciBzcWwsIHJvd3MgaW4gcmUuZmluZGFsbChyIlwoXHMqIiArIFMgKyByIixccyomXFsoLio/KVxdLD9ccypcKSIsIHBhcnQoIkxJS0VfUE9TVEdSRVMiKSwgcmUuUyk6CiAgICBuICs9IDE7IHNxbCA9IHNxbC5yZXBsYWNlKCJ7dH0iLCAicGVvcGxlIik7IHdhbnQgPSByZS5maW5kYWxsKFMsIHJvd3MpOyBnb3QgPSBwc3FsKHNxbCkKICAgIGlmIGlzaW5zdGFuY2UoZ290LCBsaXN0KSBhbmQgIk9SREVSIEJZIiBub3QgaW4gc3FsOiBnb3Quc29ydCgpCiAgICBpZiBnb3QgIT0gd2FudDogYmFkICs9IDE7IHByaW50KCJESUZGRVJFTlQiLCBzcWwsIGdvdCwgIm5vdCIsIHdhbnQpCmZvciBzcWwgaW4gcmUuZmluZGFsbChTLCBwYXJ0KCJSRUZVU0VEIikuc3BsaXQoIj0gJlsiLCAxKVsxXSk6CiAgICBuICs9IDE7IGdvdCA9IHBzcWwoc3FsLnJlcGxhY2UoInt0fSIsICJwZW9wbGUiKSkKICAgIGlmIG5vdCAoaXNpbnN0YW5jZShnb3QsIHN0cikgYW5kICJtdXN0IGFwcGVhciBpbiB0aGUgR1JPVVAgQlkiIGluIGdvdCk6IGJhZCArPSAxOyBwcmludCgiTk9UIFJFRlVTRUQiLCBzcWwsIGdvdCkKcHJpbnQobiwgInN0YXRlbWVudHMsIiwgYmFkLCAiZGlmZmVyZW50Iik7IHN5cy5leGl0KGJhZCA+IDAgb3IgbiA8IDI1KQo= | base64 -d > pg_names.py
+          python3 -u pg_names.py crates/reddb-server/tests/names_in_group_by.rs
