@@ -1066,6 +1066,16 @@ mod tests {
             assert!(error
                 .to_string()
                 .contains("injected deferred WAL append failure"));
+            assert_eq!(queue.count(), 2, "a failed DELETE leaves no message");
+            set_current_connection_id(874);
+            runtime.execute_query("BEGIN").expect("aborted producer");
+            for _ in 0..3 {
+                runtime
+                    .enqueue_event_payload("reclaim_events", Value::text(payload.as_str()))
+                    .expect("aborted message");
+            }
+            runtime.execute_query("ROLLBACK").expect("abort messages");
+            clear_current_connection_id();
             assert_eq!(drain(), 3, "aborted messages retained at cycle {cycle}");
             assert_eq!(
                 queue.count(),
