@@ -147,7 +147,8 @@ fn a_row_policy_on_a_numbered_column_tests_that_column() {
             ("c1 = 'old'", &[][..]),
             ("c1 IS NULL", &["Zed"][..]),
             ("c1 IS NOT NULL", &["Acm", "Glo"][..]),
-            ("NOT (c1 = 'globex')", &["Acm", "Zed"][..]),
+            // `Zed` has no value to compare.
+            ("NOT (c1 = 'globex')", &["Acm"][..]),
         ] {
             let policy = format!("CREATE POLICY p ON t USING ({using})");
             let mut setup = vec![create];

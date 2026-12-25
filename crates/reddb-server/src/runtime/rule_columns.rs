@@ -548,9 +548,20 @@ mod tests {
         let admin = |sql: &str| {
             as_user("admin", Role::Admin, || runtime.execute_query(sql)).expect(sql);
         };
-        for (name, policy, keys) in [
-            ("flat", "NOT (level = 'shut')", ["level", "LEVEL", "Level"]),
-            ("deep", "NOT (box.level = 'shut')", ["box", "BOX", "Box"]),
+        // Only a keyword such as `level` counts in every spelling.
+        for (name, policy, keys, visible) in [
+            (
+                "flat",
+                "NOT (level = 'shut')",
+                ["level", "LEVEL", "Level"],
+                &[1, 11, 21][..],
+            ),
+            (
+                "deep",
+                "NOT (box.level = 'shut')",
+                ["box", "BOX", "Box"],
+                &[1][..],
+            ),
         ] {
             admin(&format!("CREATE DOCUMENT {name}"));
             for (id, level) in [(1, "open"), (2, "shut")] {
@@ -572,12 +583,12 @@ mod tests {
             admin(&format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
             assert_eq!(
                 ids(&runtime, &format!("SELECT id FROM {name}")),
-                [1, 11, 21],
+                visible,
                 "{name}"
             );
             assert_eq!(
                 ids(&runtime, &format!("SELECT id FROM {name} WHERE id > 1")),
-                [11, 21],
+                visible[1..],
                 "{name}"
             );
         }
@@ -1039,8 +1050,8 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join(" || "));
     }
 
-    /// `INSERT` without quotes can store the declared column `level` as `LEVEL`,
-    /// next to an empty value or the `DEFAULT` under the exact name.
+    /// A row can have `LEVEL` next to the declared column `level`. A comparison
+    /// needs a value in the declared one, whether or not it is negated.
     #[test]
     fn a_policy_finds_a_declared_keyword_column_in_capitals() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -1048,7 +1059,13 @@ mod tests {
             as_user("admin", Role::Admin, || runtime.execute_query(sql)).expect(sql);
         };
         let mut wrong = Vec::new();
-        for (number, policy) in POLICIES.iter().enumerate() {
+        let policies = POLICIES.iter().chain(&["level = 'open'"]);
+        for (number, policy) in policies.enumerate() {
+            let empty_counts = policy.contains("IS NULL") || policy.contains("COALESCE");
+            let visible: &[i64] = match empty_counts {
+                true => &[1, 3, 5, 8],
+                false => &[1, 8],
+            };
             for (step, declared_first) in [true, false].into_iter().enumerate() {
                 let name = format!("d{number}{step}");
                 let declare = format!(r#"ALTER TABLE {name} ADD COLUMN "level" TEXT"#);
@@ -1079,11 +1096,11 @@ mod tests {
                     format!("SELECT * FROM {name} WHERE id < 10"),
                 ] {
                     let seen = ids(&runtime, &sql);
-                    if seen != [1, 3, 5, 8] {
+                    if seen != visible {
                         wrong.push(format!("{policy}: {sql}: {seen:?}"));
                     }
                 }
-                for (value, accepted) in [("open", true), ("shut", false)] {
+                for (value, accepted) in [("open", empty_counts), ("shut", false)] {
                     let sql = format!(r#"INSERT INTO {name} (id, "LEVEL") VALUES (20, '{value}')"#);
                     let inserted = as_user("writer", Role::Write, || runtime.execute_query(&sql));
                     if inserted.is_ok() != accepted {
