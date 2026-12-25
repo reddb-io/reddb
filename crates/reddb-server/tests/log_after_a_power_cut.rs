@@ -73,8 +73,15 @@ fn killed_server(folder: &Path) -> PathBuf {
     };
     run("CREATE TABLE t (id INT, v TEXT)");
     for id in 0..ROWS {
-        let text: String = (0..5 * BLOCK)
-            .map(|at| char::from(b'a' + ((at * 7 + id) % 26) as u8))
+        // Without repeats, or the server stores a short form of it.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(id as u64 + 1);
+        let text: String = (0..12 * BLOCK)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'a' + (state % 26) as u8)
+            })
             .collect();
         run(&format!("INSERT INTO t (id, v) VALUES ({id}, '{text}')"));
     }
@@ -90,8 +97,9 @@ fn killed_server(folder: &Path) -> PathBuf {
         .collect();
     let log = lanes.into_iter().max().expect("a log").1;
     // The server can write something of its own behind the row.
-    let (_, start, end) = records(&log);
-    assert!(start > 0, "no row in the log");
+    let (starts, start, end) = records(&log);
+    let before = starts.iter().filter(|at| **at < start).count();
+    assert!(before >= ROWS, "the last row is not in the log");
     let mut bytes = std::fs::read(&log).expect("log");
     bytes[end as usize..].fill(0);
     std::fs::write(&log, bytes).expect("log");
