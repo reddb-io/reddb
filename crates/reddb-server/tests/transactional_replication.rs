@@ -552,6 +552,18 @@ fn queue_rows(runtime: &RedDBRuntime) -> [std::collections::BTreeSet<u64>; 3] {
 #[test]
 #[cfg(debug_assertions)]
 fn a_queue_command_and_its_records_survive_a_crash_together() {
+    queue_commands_at_a_crash(false);
+}
+
+/// The same for queues with history, which keep their rows in another way.
+#[test]
+#[cfg(debug_assertions)]
+fn a_command_on_a_versioned_queue_and_its_records_survive_a_crash_together() {
+    queue_commands_at_a_crash(true);
+}
+
+#[cfg(debug_assertions)]
+fn queue_commands_at_a_crash(versioned: bool) {
     let mut wrong = Vec::new();
     for (name, command) in [
         ("push", "QUEUE PUSH jobs 'new'"),
@@ -578,6 +590,9 @@ fn a_queue_command_and_its_records_survive_a_crash_together() {
                 };
                 run("CREATE QUEUE other");
                 run("CREATE QUEUE jobs");
+                if versioned {
+                    run("ALTER TABLE jobs SET VERSIONED = true");
+                }
                 run("QUEUE GROUP CREATE jobs workers");
                 for message in ["one", "two", "three", "four"] {
                     run(&format!("QUEUE PUSH jobs '{message}'"));
