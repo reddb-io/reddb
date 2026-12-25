@@ -433,6 +433,10 @@ pub(super) enum CheckpointBoundary {
 
 /// How long a statement waits for checkpoints by volume before it goes on.
 const VOLUME_CHECKPOINT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long it waits after that for a copy that makes room, with its memory
+/// used up and a quarter more. A checkpoint of its own copies the same rows
+/// again, and lets nobody write until the end.
+const COPY_WAIT_WITHOUT_MEMORY: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_PRESSURE_TICKS: usize = 64;
 const FIELD_BASE_BYTES: u64 = 64;
 const INDEX_ENTRY_BYTES: u64 = 96;
@@ -707,6 +711,17 @@ impl crate::RedDBRuntime {
         }
     }
 
+    /// The rows the statement of this thread is about to insert, 0 if it does
+    /// not know them.
+    fn rows_of_active_write(&self) -> usize {
+        ACTIVE_WRITE_COLLECTION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|write| write.runtime == std::sync::Arc::as_ptr(&self.inner) as usize)
+                .map_or(0, |write| write.rows)
+        })
+    }
+
     /// The rows to announce for the statement of this thread, if they are
     /// enough to count. Only once: a batch of keys asks again for each of its
     /// pairs, and holds the locks of all of them by then.
@@ -872,12 +887,18 @@ impl crate::RedDBRuntime {
                 })
             })
         };
-        if matches!(
+        // No row or index lock is held at these.
+        let may_wait = matches!(
             boundary,
             CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
-        ) {
+        );
+        let rows = match without_room {
+            Some((_, rows, _)) => rows,
+            None => self.rows_of_active_write(),
+        };
+        if may_wait {
             // Check every statement, including those between volume samples.
-            store.pace_in_flight_volume_deltas(touches, left());
+            store.pace_in_flight_volume_deltas(touches, rows, left());
         }
         let working_set = store
             .config()
@@ -901,16 +922,34 @@ impl crate::RedDBRuntime {
         let memory = threshold.is_some_and(|threshold| projected_segment >= threshold);
         // A copy on its way makes room soon. A checkpoint beside it would copy
         // the same rows with every writer waiting, so there is one only when
-        // the memory is used up and the copy still does not end.
-        if memory && store.copy_in_progress() {
-            let used_up = working_set.is_some_and(|limit| projected_segment >= limit);
-            let may_wait = matches!(
-                boundary,
-                CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
-            );
-            if !used_up || (may_wait && store.wait_for_copies(left())) {
+        // the memory is used up, and a quarter more, and the copy still does
+        // not end. The statements that run get that quarter: the others wait.
+        if memory && store.copy_expected() {
+            let limit = working_set.unwrap_or(u64::MAX);
+            let used_up = projected_segment >= limit;
+            if may_wait {
+                let wait = if used_up {
+                    left()
+                } else {
+                    crate::storage::unified::store::copy_wait_for_rows(rows).min(left())
+                };
+                if store.wait_for_expected_copies(wait) || !used_up {
+                    return Ok(());
+                }
+            }
+            if projected_segment < limit.saturating_add(limit / 4)
+                || (may_wait && store.wait_for_expected_copies(COPY_WAIT_WITHOUT_MEMORY))
+            {
                 return Ok(());
             }
+        } else if memory
+            && !may_wait
+            && working_set.is_some_and(|limit| projected_segment < limit.saturating_add(limit / 4))
+            && store.copies_much_in_hold()
+        {
+            // The next statement asks the background worker for the copy. This
+            // one may hold locks, and would copy with every writer waiting.
+            return Ok(());
         }
         // Under tight memory budgets (e.g. `256 MiB`) with large rows (`8 KiB`),
         // handing off an asynchronous off-lock volume checkpoint once `SegmentArena`
@@ -922,7 +961,13 @@ impl crate::RedDBRuntime {
         let tight_memory_headroom =
             threshold.is_some_and(|threshold| projected_segment >= threshold / 3);
         // By volume too: see `collection_outgrowing_its_delta`.
-        let mut outgrowing = if memory || boundary == CheckpointBoundary::Growth {
+        let has_worker = self
+            .background_tasks
+            .as_ref()
+            .is_some_and(|bg| !bg.is_stopped());
+        let mut outgrowing = if memory && may_wait && has_worker {
+            store.collection_to_copy_for_memory()
+        } else if memory || boundary == CheckpointBoundary::Growth {
             None
         } else if let Some((collection, ..)) = without_room {
             store.collection_without_room(collection)
@@ -946,24 +991,17 @@ impl crate::RedDBRuntime {
         // A copy of a whole collection goes there also with a long WAL or
         // little memory: taken here it would hold every writer to its end.
         let copies = outgrowing.as_ref().is_some_and(|trigger| trigger.copies);
-        let eligible_off_lock_volume = !memory
-            && (copies || !tight_memory_headroom)
-            && matches!(
-                boundary,
-                CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
-            )
+        let eligible_off_lock_volume = (copies || !(memory || tight_memory_headroom))
+            && may_wait
             && self.reader_deferral_available()
             && (copies || store.wal_bytes() < store.reader_deferral_wal_bytes_max())
             && !self.cluster_repair_active()
             && !self.cluster_degraded_or_installing_active();
         // Without the worker it waits until the WAL is at its limit.
-        let has_worker = self
-            .background_tasks
-            .as_ref()
-            .is_some_and(|bg| !bg.is_stopped());
-        if outgrowing
-            .as_ref()
-            .is_some_and(|trigger| trigger.can_wait_for_worker())
+        if !memory
+            && outgrowing
+                .as_ref()
+                .is_some_and(|trigger| trigger.can_wait_for_worker())
             && !(eligible_off_lock_volume && has_worker)
             && store.wal_bytes() < store.wal_bytes_before_copy_max()
         {
@@ -1023,7 +1061,11 @@ impl crate::RedDBRuntime {
                             },
                             Err(returned_trigger) => {
                                 // Already claimed concurrently — coalesced.
+                                let collection = returned_trigger.collection.clone();
                                 drop(returned_trigger);
+                                if memory {
+                                    store.wait_for_in_flight_volume_delta(&collection, left());
+                                }
                                 return Ok(());
                             }
                         }
@@ -1037,6 +1079,10 @@ impl crate::RedDBRuntime {
             } else {
                 store.note_volume_delta_inline_fallback();
             }
+        }
+        // It was for the worker only.
+        if memory {
+            outgrowing = None;
         }
         // The gate before the fence, as in every other checkpoint. With the
         // fence first, the statements inside the gate wait for this checkpoint
