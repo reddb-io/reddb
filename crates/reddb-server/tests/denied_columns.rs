@@ -217,12 +217,16 @@ fn a_subquery_in_any_clause_needs_the_right_to_what_it_reads() {
     }
     assert!(kept.is_empty(), "not refused:\n{}", kept.join("\n"));
     for user in ["guest", "clerk"] {
-        for sql in [
-            "SELECT s.id FROM stock s JOIN third t ON s.id = t.id WHERE s.id IN (SELECT id FROM third)",
-            "SELECT ROW_NUMBER() OVER (ORDER BY s.id) AS r FROM stock s JOIN third t ON s.id = t.id",
-        ] {
-            assert_eq!(run(&runtime, user, sql), Ok(2), "{user}: {sql}");
-        }
+        let sql = "SELECT s.id FROM stock s JOIN third t ON s.id = t.id WHERE s.id IN (SELECT id FROM third)";
+        assert_eq!(run(&runtime, user, sql), Ok(2), "{user}: {sql}");
+        // Not for a missing right: a join has no window functions yet (B-885).
+        let sql =
+            "SELECT ROW_NUMBER() OVER (ORDER BY s.id) AS r FROM stock s JOIN third t ON s.id = t.id";
+        let error = run(&runtime, user, sql).expect_err(sql);
+        assert!(
+            error.contains("a window function in the select list"),
+            "{user}: {error}"
+        );
     }
 }
 
