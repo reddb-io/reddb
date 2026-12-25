@@ -7,12 +7,12 @@ std::thread_local! {
     static WRITE_OLD_TREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(super) fn write_old_trees() -> bool {
+pub(in crate::runtime) fn write_old_trees() -> bool {
     WRITE_OLD_TREES.with(std::cell::Cell::get)
 }
 
 /// Runs `work` as a server that gives a row without a column no entry.
-fn before_the_change<T>(work: impl FnOnce() -> T) -> T {
+pub(in crate::runtime) fn before_the_change<T>(work: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -453,7 +453,7 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     same_answers(&runtime, "after a restart");
 }
 
-/// `SET NOT NULL` does not look at the rows that are there.
+/// Older versions did not look at the rows that are there before `SET NOT NULL`.
 #[test]
 fn an_older_tree_over_not_null_columns_is_checked_too() {
     let store = Store::new();
