@@ -58,6 +58,7 @@ fn store_config_from_options(
         .with_durability_mode(options.durability_mode)
         .with_group_commit(options.group_commit)
         .with_page_cache_slots(page_cache_slots);
+    config.memory_budget_bytes = Some(budget.resolved_bytes);
     config.auto_index_id = options.auto_index_id;
     config.wal_lanes = options
         .wal_lanes

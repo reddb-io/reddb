@@ -394,6 +394,12 @@ impl DeltaRoom {
             rows,
         }
     }
+
+    /// When a checkpoint that was put off has to begin beside the writers, so
+    /// that they do not wait for all of it.
+    fn before_writers_wait(self) -> usize {
+        self.writers_wait - self.writers_wait / 32
+    }
 }
 
 /// Rows maintenance may always change in one large collection between two
@@ -419,7 +425,7 @@ const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_se
 /// Set to 75% of `CHECKPOINT_MUTATIONS_MAX` (16,384) so bulk loads amortize
 /// random-key SHA-256 secondary-index leaf rewrites and DWB flushes across 3x
 /// as many rows (`B-35a`) while leaving 4,096 rows of headroom for in-flight
-/// statements and staying well below `3/4 * ROW_REFERENCES_FLOOR_BYTES`.
+/// statements.
 pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
 /// Earlier off-lock sparse delta trigger on dedicated server memory budgets
 /// (`> 512 MiB` resident cap): starting off-lock WAL proof verification and
@@ -449,13 +455,14 @@ const COPIED_ROWS_PER_UPDATED_ROW: u64 = 12;
 const DELTA_SAMPLE_MS: u64 = 5;
 /// A wait for scans before a checkpoint is worth a log line from here.
 const CHECKPOINT_READER_WAIT_REPORTED_FROM_MS: u64 = 100;
-/// WAL references always kept, whatever the page cache: those of one full
-/// delta, at a quarter of a kilobyte a row. The budget below it held about
-/// 4,300 rows on a 256 MiB store, less than the delta they prove; a statement
-/// that arrived just under the volume trigger went past it, the collection's
-/// references were dropped and the next checkpoint copied the whole table.
-const ROW_REFERENCES_FLOOR_BYTES: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 256;
+/// Memory for the WAL references of all collections together: a 256th of the
+/// budget within these bounds. They take 30 to 57 bytes a row. The lower bound
+/// has room for the full deltas of four or more collections. Below one delta, a
+/// statement that arrived just under the volume trigger went past the limit,
+/// the collection's references were dropped and the next checkpoint copied the
+/// whole table.
+const ROW_REFERENCES_BYTES_MIN: usize = 4 * 1024 * 1024;
+const ROW_REFERENCES_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Checkpoints by volume closer together than this are worth a warning,
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
@@ -1885,10 +1892,10 @@ impl UnifiedStore {
         if large.is_empty() {
             return None;
         }
-        // With a 4 MiB budget and 198 bytes per distinct key, waiting for
-        // 75% of the budget takes about 15,888 changes. Request background
-        // preparation at 21/32 (~13,902 keys), before the 14,336-row limit.
-        // Keep the existing 75% synchronous fallback for a missed handoff.
+        // The references of all collections share one limit, which many of
+        // them reach together while each is far from its own. Request
+        // background preparation at 21/32 of it, and keep the synchronous
+        // fallback at three quarters for a missed handoff.
         let ref_bytes = self
             .checkpoint_durable_rows
             .read()
@@ -1963,7 +1970,7 @@ impl UnifiedStore {
             let ample_server_headroom = server_off_lock_headroom
                 && !references_handoff_due
                 && !dirty_bytes_handoff_due
-                && mutations < room.writers_wait as u64
+                && mutations < room.before_writers_wait() as u64
                 && wal_bytes < wal_deferral_half
                 && resident_limit.is_some_and(|limit| segment_bytes < limit / 4);
             if ample_server_headroom && without_room.is_none() {
@@ -3120,9 +3127,12 @@ impl UnifiedStore {
             .clamp(16 * 1024, 8 * 1024 * 1024)
     }
 
-    /// Bytes of WAL references kept for the next delta.
+    /// Bytes of WAL references kept for the next delta, for all collections.
     fn row_references_limit(&self) -> usize {
-        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
+        let share = self.config.memory_budget_bytes.unwrap_or(0) / 256;
+        usize::try_from(share)
+            .unwrap_or(usize::MAX)
+            .clamp(ROW_REFERENCES_BYTES_MIN, ROW_REFERENCES_BYTES_MAX)
     }
 
     /// The WAL records of rows recovery replayed, kept like those of rows

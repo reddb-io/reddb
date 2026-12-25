@@ -4466,7 +4466,9 @@ impl UnifiedStore {
             }
         }
         if deferred_for_readers.is_empty() {
-            *self.checkpoint_durable_rows.write() = Default::default();
+            // A commit must not wait until a long list is freed.
+            let published = std::mem::take(&mut *self.checkpoint_durable_rows.write());
+            drop(published);
             self.note_deferral_state(0, 0);
         } else {
             let kept: std::collections::HashSet<&str> =

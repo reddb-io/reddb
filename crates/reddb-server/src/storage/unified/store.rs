@@ -140,6 +140,8 @@ pub struct UnifiedStoreConfig {
     /// supplies a count derived from the page-cache budget share, so the
     /// default is reached only by direct library callers.
     pub page_cache_slots: Option<usize>,
+    /// The memory budget of the process, when the host resolved one.
+    pub memory_budget_bytes: Option<u64>,
     /// Shared resident arena allowance for disk-backed collections. The host
     /// supplies the segment share of its process memory budget.
     pub resident_memory_bytes_max: Option<u64>,
@@ -166,6 +168,7 @@ impl Default for UnifiedStoreConfig {
             data_dir: None,
             embedded_wal_path: None,
             page_cache_slots: None,
+            memory_budget_bytes: None,
             resident_memory_bytes_max: None,
             automatic_resident_bytes: None,
             wal_lanes: None,
@@ -663,6 +666,7 @@ mod range_cursor;
 pub(crate) use range_cursor::RangeCursor;
 mod result_cache_epoch;
 pub(crate) use result_cache_epoch::ResultCacheRange;
+mod row_places;
 mod row_publication;
 pub(crate) mod secret_guard;
 mod wal_archive_tap;

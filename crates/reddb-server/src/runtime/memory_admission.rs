@@ -4598,7 +4598,7 @@ mod tests {
         let store = rt.db().store();
 
         // Hold the worker claim during loading so we can inspect the exact point
-        // at which real, distinct WAL references override short-table suppression.
+        // at which the changed rows override short-table suppression.
         let hold = store
             .claim_volume_delta_handoff_for_test("hot_tbl")
             .expect("hold");
@@ -4619,13 +4619,13 @@ mod tests {
         let before = store.volume_delta_telemetry();
         let trigger = store
             .collection_outgrowing_its_delta()
-            .expect("early reference handoff");
+            .expect("handoff before the writers wait");
         assert_eq!(trigger.collection, "hot_tbl");
         assert_eq!(trigger.pending_rows, 14_000);
         assert!(!trigger.first_publication && !trigger.headroom_critical);
         assert_eq!(
-            store.volume_delta_telemetry().trigger_refs_handoff,
-            before.trigger_refs_handoff + 1
+            store.volume_delta_telemetry().trigger_rows_standard,
+            before.trigger_rows_standard + 1
         );
         let handoff = trigger
             .try_into_volume_delta_handoff(store.clone())

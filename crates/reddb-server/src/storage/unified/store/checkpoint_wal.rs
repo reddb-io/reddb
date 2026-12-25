@@ -360,9 +360,13 @@ impl CheckpointWalBatch {
     }
 }
 
+/// Memory of a collection's entry in `WalRowReferences`, besides its name and
+/// its rows.
+const COLLECTION_BYTES: usize = 128;
+
 #[derive(Default)]
 pub(super) struct WalRowReferences {
-    collections: HashMap<String, HashMap<EntityId, WalRowReference>>,
+    collections: HashMap<String, super::row_places::RowPlaces>,
     total_rows: usize,
     bytes: usize,
 }
@@ -372,12 +376,13 @@ impl WalRowReferences {
         self.total_rows
     }
 
+    /// Memory of all references, the free places of their tables included.
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes
     }
 
     pub(super) fn get(&self, collection: &str, id: EntityId) -> Option<WalRowReference> {
-        self.collections.get(collection)?.get(&id).copied()
+        self.collections.get(collection)?.get(id)
     }
 
     /// Record a batch of WAL row proofs. Returns `true` when every row in the
@@ -390,70 +395,75 @@ impl WalRowReferences {
         }
         let mut all_retained = true;
         for row in batch.rows {
-            let cost = row.collection.len().saturating_add(192);
-            if cost > limit {
-                if let Some(bucket) = self.collections.get_mut(row.collection.as_ref()) {
-                    if bucket.remove(&row.id).is_some() {
-                        self.total_rows = self.total_rows.saturating_sub(1);
-                        self.bytes = self.bytes.saturating_sub(cost);
-                        if bucket.is_empty() {
-                            self.collections.remove(row.collection.as_ref());
-                        }
-                    }
-                }
-                all_retained = false;
-                continue;
-            }
-            let already_present = self
-                .collections
-                .get(row.collection.as_ref())
-                .is_some_and(|bucket| bucket.contains_key(&row.id));
-            if !already_present && self.bytes.saturating_add(cost) > limit {
-                if let Some(evicted) = self.collections.remove(row.collection.as_ref()) {
-                    self.total_rows = self.total_rows.saturating_sub(evicted.len());
-                    self.bytes = self
-                        .bytes
-                        .saturating_sub(evicted.len().saturating_mul(cost));
-                }
-                if self.bytes.saturating_add(cost) > limit {
+            all_retained &= self.keep_newest(&row);
+            if self.bytes > limit {
+                // Pressure in one collection must not cost the others their
+                // references while the limit has room for those.
+                self.forget_collection(&row.collection);
+                self.keep_newest(&row);
+                if self.bytes > limit {
                     *self = Self::default();
                 }
                 all_retained = false;
             }
-            let bucket =
-                if let Some(existing_bucket) = self.collections.get_mut(row.collection.as_ref()) {
-                    existing_bucket
-                } else {
-                    self.collections
-                        .entry(row.collection.to_string())
-                        .or_default()
-                };
-            if let Some(existing) = bucket.get(&row.id) {
-                if existing.generation > row.reference.generation
-                    || (existing.generation == row.reference.generation
-                        && existing.lane == row.reference.lane
-                        && row.reference.offset < existing.offset)
-                {
-                    continue;
-                }
-            }
-            if bucket.insert(row.id, row.reference).is_none() {
-                self.total_rows += 1;
-                self.bytes += cost;
-            }
         }
         all_retained
+    }
+
+    fn keep_newest(&mut self, row: &CheckpointWalRow) -> bool {
+        if !self.collections.contains_key(row.collection.as_ref()) {
+            self.collections
+                .insert(row.collection.to_string(), Default::default());
+            self.bytes += row.collection.len() + COLLECTION_BYTES;
+        }
+        let Some(places) = self.collections.get_mut(row.collection.as_ref()) else {
+            return false;
+        };
+        let (rows, bytes) = (places.len(), places.memory_bytes());
+        let kept = places.keep_newest(row.id, row.reference);
+        self.total_rows = self.total_rows - rows + places.len();
+        self.bytes = self.bytes - bytes + places.memory_bytes();
+        kept
+    }
+
+    /// Rows that a checkpoint has written, or that are gone for good. The
+    /// collection keeps the references of the others.
+    #[cfg(test)]
+    pub(super) fn forget_rows(&mut self, collection: &str, ids: impl Iterator<Item = EntityId>) {
+        let Some(places) = self.collections.get_mut(collection) else {
+            return;
+        };
+        let (rows, bytes) = (places.len(), places.memory_bytes());
+        for id in ids {
+            places.remove(id);
+        }
+        self.total_rows = self.total_rows - rows + places.len();
+        self.bytes = self.bytes - bytes + places.memory_bytes();
+        if places.len() == 0 {
+            self.forget_collection(collection);
+        }
+    }
+
+    fn forget_collection(&mut self, collection: &str) {
+        if let Some(places) = self.collections.remove(collection) {
+            self.total_rows -= places.len();
+            self.bytes -= places.memory_bytes() + collection.len() + COLLECTION_BYTES;
+        }
     }
 
     /// Recovery cut an incomplete frame off the end of the WAL, which starts
     /// a new generation. Every row remembered so far was read from a complete
     /// frame before the cut, and none of them moved.
     pub(super) fn carry_past_tail_cut(&mut self, generation: u64) {
-        for bucket in self.collections.values_mut() {
-            for reference in bucket.values_mut() {
-                reference.generation = generation;
-            }
+        for places in self.collections.values_mut() {
+            places.change_all(|_, reference| {
+                Some(WalRowReference {
+                    generation,
+                    ..reference
+                })
+            });
         }
+        self.recount();
     }
 
     /// Keep the references of `kept` collections only.
@@ -465,15 +475,12 @@ impl WalRowReferences {
     }
 
     fn recount(&mut self) {
-        let mut total_rows = 0usize;
-        let mut bytes = 0usize;
-        for (name, bucket) in &self.collections {
-            let count = bucket.len();
-            total_rows += count;
-            bytes += count.saturating_mul(name.len().saturating_add(192));
-        }
-        self.total_rows = total_rows;
-        self.bytes = bytes;
+        self.total_rows = self.collections.values().map(|places| places.len()).sum();
+        self.bytes = self
+            .collections
+            .iter()
+            .map(|(name, places)| places.memory_bytes() + name.len() + COLLECTION_BYTES)
+            .sum();
     }
 }
 
@@ -813,6 +820,70 @@ mod tests {
             },
             record,
         )
+    }
+
+    fn rows_of(collection: &str, ids: std::ops::Range<u64>) -> CheckpointWalBatch {
+        let collection: Arc<str> = Arc::from(collection);
+        CheckpointWalBatch {
+            rows: ids
+                .map(|id| CheckpointWalRow {
+                    collection: Arc::clone(&collection),
+                    id: EntityId::new(id),
+                    reference: WalRowReference {
+                        generation: 1,
+                        lane: 0,
+                        offset: id * 100,
+                        length: 100,
+                        checksum: 7,
+                        plain_record: false,
+                    },
+                })
+                .collect(),
+            ..CheckpointWalBatch::default()
+        }
+    }
+
+    #[test]
+    fn references_count_their_memory_and_keep_to_the_limit() {
+        const LIMIT: usize = 1024 * 1024;
+        let recounted = |references: &mut WalRowReferences| {
+            let counted = (references.row_count(), references.memory_bytes());
+            references.recount();
+            assert_eq!(counted, (references.row_count(), references.memory_bytes()));
+            counted
+        };
+        let mut references = WalRowReferences::default();
+        assert!(references.remember(rows_of("small", 0..1_000), LIMIT));
+        let (rows, small) = recounted(&mut references);
+        assert_eq!(rows, 1_000);
+        assert!(references.remember(rows_of("large", 0..15_000), LIMIT));
+        let (rows, _) = recounted(&mut references);
+        assert_eq!(rows, 16_000);
+
+        // Removed rows make room at once, and only they are gone.
+        let ids: Vec<_> = (0..14_000).map(EntityId::new).collect();
+        references.forget_rows("large", ids.into_iter());
+        let (rows, left) = recounted(&mut references);
+        assert_eq!(rows, 2_000);
+        assert!(left < small + 96 * 1024, "{left} bytes for 2,000 rows");
+        assert!(references.get("large", EntityId::new(13_999)).is_none());
+        assert!(references.get("large", EntityId::new(14_000)).is_some());
+        assert!(references.get("small", EntityId::new(13)).is_some());
+        references.forget_rows("large", (14_000..15_000).map(EntityId::new));
+        assert_eq!(recounted(&mut references), (1_000, small));
+
+        // The collection that goes past the limit loses its references. The
+        // other one keeps them.
+        let mut all_kept = true;
+        for part in 0..10 {
+            all_kept &=
+                references.remember(rows_of("large", part * 10_000..(part + 1) * 10_000), LIMIT);
+            assert!(recounted(&mut references).1 <= LIMIT);
+        }
+        assert!(!all_kept);
+        assert!(references.get("large", EntityId::new(0)).is_none());
+        assert!(references.get("large", EntityId::new(99_999)).is_some());
+        assert!((0..1_000).all(|id| references.get("small", EntityId::new(id)).is_some()));
     }
 
     #[test]
