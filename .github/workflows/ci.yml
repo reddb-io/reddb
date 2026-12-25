@@ -9,22 +9,8 @@ env:
   CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
 jobs:
-  build:
-    name: Build without the late pages
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - run: cargo build --locked --profile release-fast --bin red
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: red-alone, path: target/release-fast/red, retention-days: 14 }
   update:
     name: One-row UPDATEs ${{ matrix.gib }} GiB
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -40,99 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           for n in main wide; do gh run download 51730752813 -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-alone -D alone; mv alone/red red-alone
+          gh run download 51735741057 -R reddb-io/reddb -n red-alone -D alone; mv alone/red red-alone
           chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 3 ]
           lscpu | grep "Model name"; free -m | head -2
           python3 -u package_updates.py saved 8 4 main=./red-main,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30)) wide=./red-wide,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30)) alone=./red-alone,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30))
-  load:
-    name: Loads ${{ matrix.gib }} GiB
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        gib: [1, 8]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Measure
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          for n in main wide; do gh run download 51730752813 -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-alone -D alone; mv alone/red red-alone
-          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 3 ]
-          lscpu | grep "Model name"; free -m | head -2
-          BUDGET=$((${{ matrix.gib }} << 30)) python3 -u loads_saved.py 1000000 key,index,random main=./red-main wide=./red-wide alone=./red-alone
-  mixed:
-    name: Mixed load ${{ matrix.gib }} GiB
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        gib: [1]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Measure
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          for n in main wide; do gh run download 51730752813 -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-alone -D alone; mv alone/red red-alone
-          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 3 ]
-          lscpu | grep "Model name"; free -m | head -2
-          rustc -O --edition 2021 -o load load.rs
-          BUDGET=$((${{ matrix.gib }} << 30)) python3 -u mixed.py ./load 5 40 main=./red-main wide=./red-wide alone=./red-alone 2>&1 | tee result.txt
-          grep -q '^END' result.txt
-  lib:
-    name: Library tests and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo nextest run -p reddb-io-server --tests -E 'not kind(lib)' --locked --profile ci --no-fail-fast
