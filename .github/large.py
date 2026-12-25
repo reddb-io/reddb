@@ -163,6 +163,45 @@ def lock(program, turn, name, show):
         process.wait()
 
 
+def beside(program, turn, name, show):
+    """How long other statements wait while a large UPDATE runs."""
+    rows = 172_800
+    process = start(program, "file", 4)
+    connection = fill(rows)
+    asked = {"sum": "SELECT COUNT(*) AS n, SUM(v) AS s FROM t", "count": "SELECT COUNT(*) AS n FROM t",
+             "key": "SELECT v FROM t WHERE id = 77", "other table": "SELECT COUNT(*) AS n FROM u", "begin": "BEGIN"}
+    connection.query("CREATE TABLE u (id INT PRIMARY KEY)")
+    connection.query("INSERT INTO u (id) VALUES (1), (2)")
+    for k in range(3):
+        http("/checkpoint", {})
+        waits, stop = {what: [] for what in asked}, threading.Event()
+
+        def ask_often(what):
+            wire = Wire()
+            while not stop.is_set():
+                began = time.perf_counter()
+                wire.query(asked[what])
+                waits[what].append(time.perf_counter() - began)
+                if what == "begin":
+                    wire.query("ROLLBACK")
+                time.sleep(.02)
+
+        others = [threading.Thread(target=ask_often, args=(what,)) for what in asked]
+        [t.start() for t in others]
+        time.sleep(.2)
+        began = time.perf_counter()
+        connection.query("UPDATE t SET v = v + 1")
+        took = time.perf_counter() - began
+        stop.set()
+        [t.join() for t in others]
+        show("UPDATE", k, dict(statement_ms=took * 1e3))
+        for what, found in waits.items():
+            show(f"beside: {what}", k, dict(longest_ms=max(found) * 1e3, answers=len(found)))
+    check(rows, rows * 3)
+    process.kill()
+    process.wait()
+
+
 def profile(program, turn, name, show):
     """Where the time of the large UPDATE goes, and what it leaves on the disk."""
     for rows in (10_000, 172_800, 1_000_000):
@@ -219,7 +258,7 @@ def idle(program, turn, name, show):
     def measure(what, clients, times, work):
         timed(process, clients, max(times // 10, 2), work)
         got = timed(process, clients, times, work)
-        show(what, 0, dict(p50_ms=got["p50_ms"], p99_ms=got["p99_ms"], cpu_us=got["cpu_us"]))
+        show(what, 0, dict(mean_ms=1e3 * clients / got["per_s"], p50_ms=got["p50_ms"], p99_ms=got["p99_ms"], cpu_us=got["cpu_us"]))
 
     measure("saved columns, 1 client", 1, 3000, read)
     measure("saved columns, 4 clients", 4, 3000, read)
@@ -256,4 +295,4 @@ def main(kind, turns, programs):
     print("END", flush=True)
 
 
-main({"lock": lock, "idle": idle, "profile": profile}[sys.argv[1]], int(sys.argv[2]), [a.split("=", 1) for a in sys.argv[3:]])
+main({"lock": lock, "idle": idle, "profile": profile, "beside": beside}[sys.argv[1]], int(sys.argv[2]), [a.split("=", 1) for a in sys.argv[3:]])
