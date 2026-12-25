@@ -1749,9 +1749,19 @@ impl UnifiedStore {
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            let pending_rows = self
-                .checkpoint_pending_rows(&name, &manager)
-                .filter(|&rows| rows >= due)?;
+            let pending_rows = match self.checkpoint_pending_rows(&name, &manager) {
+                Some(rows) if rows >= due => rows,
+                Some(_) => return None,
+                // One statement was larger than the journal. The next
+                // checkpoint copies the table, and nothing else would ask for
+                // it: the WAL grew until the server stopped. Wait until the
+                // changes are worth a copy or the WAL is long, and leave the
+                // copy to the background worker.
+                None if mutations.saturating_mul(4) >= count || wal_bytes >= wal_deferral_half => {
+                    due
+                }
+                None => return None,
+            };
             if !manager.backing_is_free() {
                 return None;
             }
