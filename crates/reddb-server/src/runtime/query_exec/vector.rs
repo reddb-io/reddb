@@ -13,7 +13,7 @@ use crate::storage::engine::distance::DistanceMetric;
 use crate::storage::query::unified::{QueryStats, VectorQueryStats};
 use reddb_rql::ast::VectorSearchMode;
 use reddb_rql::sql_lowering::effective_vector_filter;
-use reddb_types::vector_metadata::MetadataValueRef;
+use reddb_types::vector_metadata::{all_true, any_true, MetadataValueRef};
 
 pub(crate) fn execute_runtime_vector_query(
     runtime: &RedDBRuntime,
@@ -911,24 +911,39 @@ fn runtime_metadata_matches_vector_filter<'m>(
     field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
     filter: &VectorMetadataFilter,
 ) -> bool {
+    evaluate_vector_metadata_filter(field, filter) == Some(true)
+}
+
+/// `None` is unknown, because the entry has no value to compare.
+fn evaluate_vector_metadata_filter<'m>(
+    field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
+    filter: &VectorMetadataFilter,
+) -> Option<bool> {
     match filter {
         VectorMetadataFilter::GeoRadius {
             key,
             center_lat,
             center_lon,
             radius_km,
-        } => field(key)
-            .and_then(runtime_metadata_geo_point)
-            .is_some_and(|(lat, lon)| {
+        } => match field(key) {
+            None | Some(UnifiedMetadataValue::Null) => None,
+            Some(value) => Some(runtime_metadata_geo_point(value).is_some_and(|(lat, lon)| {
                 crate::geo::haversine_km(*center_lat, *center_lon, lat, lon) <= *radius_km
-            }),
-        VectorMetadataFilter::And(filters) => filters
-            .iter()
-            .all(|filter| runtime_metadata_matches_vector_filter(field, filter)),
-        VectorMetadataFilter::Or(filters) => filters
-            .iter()
-            .any(|filter| runtime_metadata_matches_vector_filter(field, filter)),
-        VectorMetadataFilter::Not(inner) => !runtime_metadata_matches_vector_filter(field, inner),
+            })),
+        },
+        VectorMetadataFilter::And(filters) => all_true(
+            filters
+                .iter()
+                .map(|filter| evaluate_vector_metadata_filter(field, filter)),
+        ),
+        VectorMetadataFilter::Or(filters) => any_true(
+            filters
+                .iter()
+                .map(|filter| evaluate_vector_metadata_filter(field, filter)),
+        ),
+        VectorMetadataFilter::Not(inner) => {
+            evaluate_vector_metadata_filter(field, inner).map(|matched| !matched)
+        }
         VectorMetadataFilter::Eq(key, _)
         | VectorMetadataFilter::Ne(key, _)
         | VectorMetadataFilter::Gt(key, _)
@@ -956,7 +971,7 @@ fn runtime_metadata_matches_vector_filter<'m>(
                     converted.as_ref().and_then(VectorMetadataValue::borrowed)
                 }
             };
-            filter.matches_with(&|_| value)
+            filter.evaluate_with(&|_| value)
         }
     }
 }
@@ -1768,9 +1783,11 @@ mod b144_vector_topk_tests {
             let entry = runtime_metadata_entry(&metadata);
             for filter in &filters {
                 let expected = filter.matches(&entry);
+                let negated = F::Not(Box::new(filter.clone()));
+                let other = negated.matches(&entry);
                 for (filter, expected) in [
                     (filter.clone(), expected),
-                    (F::Not(Box::new(filter.clone())), !expected),
+                    (negated, other),
                     (
                         F::And(vec![filter.clone(), F::Exists("other".into())]),
                         expected,

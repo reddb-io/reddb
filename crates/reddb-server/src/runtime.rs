@@ -2196,6 +2196,7 @@ mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
 pub(crate) mod chunk_list;
+mod change_by_id;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;
@@ -2409,6 +2410,7 @@ pub(crate) mod occupancy_sampler;
 pub(crate) mod owned_query_result;
 #[cfg(test)]
 mod page_integrity_faults;
+mod policy_objects;
 #[cfg(test)]
 mod recovery_io_faults;
 pub mod serverless_snapshot_publication;

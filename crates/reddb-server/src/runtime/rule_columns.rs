@@ -34,6 +34,136 @@ pub(crate) const ADMITS: &str = "ROW POLICY OTHER COLUMNS";
 /// The function that tests the second value of a keyword column.
 pub(crate) const BOTH: &str = "ROW POLICY BOTH COLUMNS";
 
+/// The function around a part of a policy that a stored value can make fail.
+/// The condition is then unknown: an error would tell the caller of a row that
+/// the policy may hide, and quote its value.
+pub(crate) const GUARD: &str = "ROW POLICY VALUE";
+
+/// `policy` with every part that can fail inside a [`GUARD`].
+pub(super) fn guarded(mut policy: Filter) -> Filter {
+    guard(&mut policy);
+    policy
+}
+
+fn guard(filter: &mut Filter) {
+    // `NOT (...)` and `LIKE` are unknown without a value, which other
+    // comparisons are not. The second argument keeps that.
+    let truth = reddb_rql::sql_lowering::boolean_column_test(filter)
+        .map(|(operand, expected)| (operand.clone(), expected));
+    if let Some((operand, expected)) = truth {
+        // `closed` and `NOT closed` are known by their form, and cannot fail.
+        if !can_fail(&operand) {
+            return;
+        }
+        *filter = Filter::CompareExpr {
+            lhs: guard_call(vec![operand, Expr::lit(Value::Boolean(true))]),
+            op: CompareOp::Eq,
+            rhs: Expr::lit(Value::Boolean(expected)),
+        };
+        return;
+    }
+    match filter {
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            guard(left);
+            guard(right);
+        }
+        Filter::Not(inner) => guard(inner),
+        // A test of a distance has an operation of its own, which needs its form.
+        Filter::CompareExpr { lhs, op, rhs } if !super::query_exec::is_geo_test(lhs, *op, rhs) => {
+            guard_part(lhs);
+            guard_part(rhs);
+        }
+        _ => {}
+    }
+}
+
+fn guard_part(part: &mut Expr) {
+    // `= ANY (...)` is known by its form.
+    if let Expr::FunctionCall { name, args, .. } = part {
+        if name.eq_ignore_ascii_case("ANY") {
+            args.iter_mut().for_each(guard_part);
+            return;
+        }
+    }
+    if can_fail(part) {
+        let inner = std::mem::replace(part, Expr::lit(Value::Null));
+        *part = guard_call(vec![inner]);
+    }
+}
+
+fn guard_call(args: Vec<Expr>) -> Expr {
+    Expr::FunctionCall {
+        name: GUARD.to_string(),
+        args,
+        span: Span::synthetic(),
+    }
+}
+
+/// Whether a stored value can make `part` fail. A function without a column,
+/// such as `CURRENT_TENANT()`, gives every row the same.
+fn can_fail(part: &Expr) -> bool {
+    use reddb_engine::query::parameters::visit_expr;
+    let reads_column = |part: &Expr| {
+        let mut found = false;
+        visit_expr(part, &mut |part| {
+            found |= matches!(part, Expr::Column { .. });
+        });
+        found
+    };
+    let mut fails = false;
+    visit_expr(part, &mut |operation| {
+        fails |= match operation {
+            Expr::Cast { .. }
+            | Expr::FunctionCall { .. }
+            | Expr::BinaryOp { .. }
+            | Expr::UnaryOp { .. } => reads_column(operation),
+            Expr::Subquery { .. } => reads_column(part),
+            _ => false,
+        };
+    });
+    fails
+}
+
+/// The part of a policy that a [`GUARD`] holds, and whether only TRUE and FALSE
+/// are values of it.
+pub(super) fn guarded_part(expr: &Expr) -> Option<(&Expr, bool)> {
+    match expr {
+        Expr::FunctionCall { name, args, .. } if name == GUARD => {
+            args.first().map(|part| (part, args.len() > 1))
+        }
+        _ => None,
+    }
+}
+
+/// The condition `part` with one [`GUARD`] around the whole instead of those
+/// inside it, for a reader that tests a condition with NULL logic.
+pub(super) fn guarded_whole(mut part: Expr) -> Filter {
+    // A guard that stays inside has no value, which hides the row.
+    let _ = super::having_exists::rewrite_expr(&mut part, &mut |part| {
+        let inner = guarded_part(part).map(|(inner, _)| inner.clone());
+        let found = inner.is_some();
+        if let Some(inner) = inner {
+            *part = inner;
+        }
+        Ok(found)
+    });
+    let truth = || Expr::lit(Value::Boolean(true));
+    Filter::CompareExpr {
+        lhs: guard_call(vec![part, truth()]),
+        op: CompareOp::Eq,
+        rhs: truth(),
+    }
+}
+
+/// Whether `expr` holds a [`GUARD`].
+pub(super) fn holds_guard(expr: &Expr) -> bool {
+    let mut found = false;
+    reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+        found |= guarded_part(part).is_some();
+    });
+    found
+}
+
 /// `policy` for the rows of `table`, with a test of the other spellings when
 /// a missing column could admit a row, or hide one because of a keyword.
 pub(super) fn with_other_spellings(db: &RedDB, table: &str, policy: Filter) -> Filter {
@@ -99,14 +229,15 @@ pub(super) fn with_other_spellings(db: &RedDB, table: &str, policy: Filter) -> F
     Filter::And(Box::new(policy), Box::new(test(BOTH, &twice)))
 }
 
-/// Whether `filter` holds the test of [`with_other_spellings`]. It needs the
-/// whole row of its table.
-pub(super) fn tests_other_spellings(filter: &Filter) -> bool {
+/// Whether `filter` holds the test of [`with_other_spellings`] or a [`GUARD`].
+/// Only the reader of a whole row of its table knows them.
+pub(super) fn needs_own_row(filter: &Filter) -> bool {
     match filter {
         Filter::And(left, right) | Filter::Or(left, right) => {
-            tests_other_spellings(left) || tests_other_spellings(right)
+            needs_own_row(left) || needs_own_row(right)
         }
-        Filter::Not(inner) => tests_other_spellings(inner),
+        Filter::Not(inner) => needs_own_row(inner),
+        Filter::CompareExpr { lhs, rhs, .. } if holds_guard(lhs) || holds_guard(rhs) => true,
         Filter::CompareExpr { lhs, .. } => test_of(lhs).is_some(),
         _ => false,
     }
@@ -1255,7 +1386,7 @@ mod tests {
             ("path = CURRENT_TENANT()", true),
         ] {
             let changed = with_other_spellings(&runtime.db(), "t", filter(policy));
-            assert_eq!(tests_other_spellings(&changed), changes, "{policy}");
+            assert_eq!(needs_own_row(&changed), changes, "{policy}");
             assert_eq!(changed != filter(policy), changes, "{policy}");
         }
     }

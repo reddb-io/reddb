@@ -118,6 +118,12 @@ impl AuthCache {
         }
     }
 
+    /// Read it before the rights that an answer is made from, and give it to
+    /// [`Self::insert`] with the answer.
+    pub fn version(&self) -> u64 {
+        self.invalidations.load(Ordering::Acquire)
+    }
+
     /// Look up the cached visible-collections set for `(tenant, principal, role)`.
     /// Returns `None` on miss or when the entry has expired (the
     /// expired entry stays in place — the next `insert` overwrites it).
@@ -152,8 +158,9 @@ impl AuthCache {
     /// Bookkeeping helper called by the runtime when it has to rebuild
     /// because `get` returned `None`. Counts the miss and inserts the
     /// freshly-computed set so the next caller hits the cache. `of` is the
-    /// `fingerprint` of the collections that were looked at.
-    pub fn insert(&self, key: ScopeKey, of: u64, collections: HashSet<String>) {
+    /// `fingerprint` of the collections that were looked at. An answer made
+    /// before the last invalidation isn't kept: `version` tells when it began.
+    pub fn insert(&self, key: ScopeKey, of: u64, version: u64, collections: HashSet<String>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(
             target: "auth_cache",
@@ -164,6 +171,9 @@ impl AuthCache {
             "scope_cache miss → insert"
         );
         if let Ok(mut guard) = self.entries.write() {
+            if self.version() != version {
+                return;
+            }
             guard.insert(
                 key,
                 ScopeEntry {
@@ -180,9 +190,9 @@ impl AuthCache {
     /// `invalidations` counter once regardless of map size.
     pub fn invalidate_all(&self) {
         if let Ok(mut guard) = self.entries.write() {
+            self.invalidations.fetch_add(1, Ordering::Release);
             guard.clear();
         }
-        self.invalidations.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(target: "auth_cache", "scope_cache invalidate_all");
     }
 
@@ -190,9 +200,9 @@ impl AuthCache {
     /// GRANT/REVOKE which know the affected tenant from the principal.
     pub fn invalidate_tenant(&self, tenant: Option<&str>) {
         if let Ok(mut guard) = self.entries.write() {
+            self.invalidations.fetch_add(1, Ordering::Release);
             guard.retain(|k, _| k.tenant.as_deref() != tenant);
         }
-        self.invalidations.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(target: "auth_cache", tenant = ?tenant, "scope_cache invalidate_tenant");
     }
 
@@ -223,7 +233,7 @@ mod tests {
         let cache = AuthCache::new(DEFAULT_TTL);
         let k = key("acme", "alice", Role::Read);
         assert!(cache.get(&k, 2).is_none(), "first lookup is a miss");
-        cache.insert(k.clone(), 2, set(&["orders", "customers"]));
+        cache.insert(k.clone(), 2, cache.version(), set(&["orders", "customers"]));
         let hit = cache.get(&k, 2).expect("post-insert hit");
         assert_eq!(hit, set(&["orders", "customers"]));
         let stats = cache.stats();
@@ -237,7 +247,7 @@ mod tests {
     fn ttl_evicts() {
         let cache = AuthCache::new(Duration::from_millis(20));
         let k = key("acme", "alice", Role::Read);
-        cache.insert(k.clone(), 2, set(&["x"]));
+        cache.insert(k.clone(), 2, cache.version(), set(&["x"]));
         sleep(Duration::from_millis(40));
         assert!(
             cache.get(&k, 2).is_none(),
@@ -248,8 +258,18 @@ mod tests {
     #[test]
     fn invalidate_tenant_drops_only_matching() {
         let cache = AuthCache::new(DEFAULT_TTL);
-        cache.insert(key("acme", "alice", Role::Read), 2, set(&["a"]));
-        cache.insert(key("globex", "alice", Role::Read), 2, set(&["b"]));
+        cache.insert(
+            key("acme", "alice", Role::Read),
+            2,
+            cache.version(),
+            set(&["a"]),
+        );
+        cache.insert(
+            key("globex", "alice", Role::Read),
+            2,
+            cache.version(),
+            set(&["b"]),
+        );
         cache.invalidate_tenant(Some("acme"));
         assert!(cache.get(&key("acme", "alice", Role::Read), 2).is_none());
         assert!(cache.get(&key("globex", "alice", Role::Read), 2).is_some());
@@ -259,7 +279,12 @@ mod tests {
     #[test]
     fn same_tenant_and_role_do_not_share_between_principals() {
         let cache = AuthCache::new(DEFAULT_TTL);
-        cache.insert(key("acme", "alice", Role::Read), 2, set(&["orders"]));
+        cache.insert(
+            key("acme", "alice", Role::Read),
+            2,
+            cache.version(),
+            set(&["orders"]),
+        );
         assert!(
             cache.get(&key("acme", "bob", Role::Read), 2).is_none(),
             "direct grants are principal-specific"
@@ -269,8 +294,18 @@ mod tests {
     #[test]
     fn invalidate_all_drops_every_entry() {
         let cache = AuthCache::new(DEFAULT_TTL);
-        cache.insert(key("acme", "alice", Role::Read), 2, set(&["a"]));
-        cache.insert(key("globex", "alice", Role::Write), 2, set(&["b"]));
+        cache.insert(
+            key("acme", "alice", Role::Read),
+            2,
+            cache.version(),
+            set(&["a"]),
+        );
+        cache.insert(
+            key("globex", "alice", Role::Write),
+            2,
+            cache.version(),
+            set(&["b"]),
+        );
         cache.invalidate_all();
         assert!(cache.get(&key("acme", "alice", Role::Read), 2).is_none());
         assert!(cache.get(&key("globex", "alice", Role::Write), 2).is_none());
@@ -282,7 +317,12 @@ mod tests {
         let k = key("acme", "alice", Role::Read);
         let of =
             |names: &[&str]| fingerprint(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
-        cache.insert(k.clone(), of(&["orders", "notes"]), set(&["orders"]));
+        cache.insert(
+            k.clone(),
+            of(&["orders", "notes"]),
+            cache.version(),
+            set(&["orders"]),
+        );
         assert!(cache.get(&k, of(&["orders", "notes", "new"])).is_none());
         assert!(cache.get(&k, of(&["orders", "new"])).is_none());
         let hit = cache.get(&k, of(&["notes", "orders"]));

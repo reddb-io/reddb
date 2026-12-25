@@ -167,6 +167,7 @@ pub(super) fn pure_scalar_expr(expr: &Expr) -> bool {
             (name == crate::runtime::rule_columns::FUNCTION
                 || name == crate::runtime::rule_columns::ADMITS
                 || name == crate::runtime::rule_columns::BOTH
+                || name == crate::runtime::rule_columns::GUARD
                 || PURE_SCALAR_FUNCTIONS
                     .iter()
                     .any(|pure| name.eq_ignore_ascii_case(pure)))

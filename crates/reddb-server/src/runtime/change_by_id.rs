@@ -1,0 +1,192 @@
+//! What SQL refuses about the columns of an `UPDATE`, for a call that names the
+//! row by its id (HTTP, gRPC, MCP). `check_change_by_id` has the rules about the
+//! whole collection.
+
+use std::collections::BTreeSet;
+
+use crate::application::entity::PatchEntityInput;
+use crate::catalog::CollectionModel;
+use crate::json::Value as JsonValue;
+use crate::{RedDBError, RedDBResult, RedDBRuntime};
+
+impl RedDBRuntime {
+    /// Call it before the row is looked up: the refusal must not tell whether
+    /// the row exists.
+    pub(crate) fn check_patch_by_id(&self, input: &PatchEntityInput) -> RedDBResult<()> {
+        self.check_change_by_id(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
+        let contract = self.db().collection_contract_arc(&input.collection);
+        let model = contract.as_ref().map(|contract| contract.declared_model);
+        let columns = patched_columns(input, model == Some(CollectionModel::Document));
+        self.check_update_columns(&input.collection, &columns)?;
+        if model == Some(CollectionModel::KV)
+            && columns.iter().any(|name| name.eq_ignore_ascii_case("key"))
+        {
+            return Err(RedDBError::Query(
+                "KV key cannot be updated; delete and insert a new key instead".to_string(),
+            ));
+        }
+        let identity = contract
+            .iter()
+            .filter_map(|contract| contract.table_def.as_ref())
+            .flat_map(|table| &table.columns)
+            .find(|column| {
+                column
+                    .metadata
+                    .get("identity_generation")
+                    .is_some_and(|mode| mode == "ALWAYS")
+                    && columns.contains(&column.name)
+            });
+        match identity {
+            Some(column) => Err(RedDBError::Query(format!(
+                "cannot update identity column '{}' to a non-default value",
+                column.name
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The columns and nested fields that a patch names, as a policy names them:
+/// `salary`, `address`, `address.city`. A field of a document is also
+/// `body.salary`.
+fn patched_columns(input: &PatchEntityInput, document: bool) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for operation in &input.operations {
+        let Some((root, path)) = operation.path.split_first() else {
+            continue;
+        };
+        match root.as_str() {
+            "metadata" => {}
+            "fields" | "named" | "properties" => {
+                add_path(&mut names, path, operation.value.as_ref())
+            }
+            "body" if document => {
+                if path.is_empty() {
+                    names.insert(root.clone());
+                }
+                add_path(&mut names, path, operation.value.as_ref());
+            }
+            _ => {
+                names.insert(root.clone());
+            }
+        }
+    }
+    if let Some(fields) = input.payload.get("fields") {
+        add_fields(&mut names, "", fields);
+    }
+    if document {
+        // Without operations the whole payload is a merge patch.
+        if input.operations.is_empty() {
+            match &input.payload {
+                JsonValue::Object(_) => add_fields(&mut names, "", &input.payload),
+                _ => {
+                    names.insert("body".to_string());
+                }
+            }
+        }
+        let inside: Vec<_> = names
+            .iter()
+            .map(|name| match name.strip_prefix("body.") {
+                Some(field) => field.to_string(),
+                None => format!("body.{name}"),
+            })
+            .collect();
+        names.extend(inside);
+    }
+    names
+}
+
+/// `path` and everything above it, then the fields inside `value`.
+fn add_path(names: &mut BTreeSet<String>, path: &[String], value: Option<&JsonValue>) {
+    let mut name = String::new();
+    for part in path {
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(part);
+        names.insert(name.clone());
+    }
+    if let Some(value) = value {
+        add_fields(names, &name, value);
+    }
+}
+
+fn add_fields(names: &mut BTreeSet<String>, above: &str, value: &JsonValue) {
+    let JsonValue::Object(fields) = value else {
+        return;
+    };
+    for (field, value) in fields {
+        let name = match above {
+            "" => field.clone(),
+            _ => format!("{above}.{field}"),
+        };
+        add_fields(names, &name, value);
+        names.insert(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::entity::{PatchEntityOperation, PatchEntityOperationType};
+    use crate::storage::EntityId;
+
+    fn names(payload: &str, operations: &[(&str, &str)], document: bool) -> Vec<String> {
+        let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("json");
+        let input = PatchEntityInput {
+            collection: "t".to_string(),
+            id: EntityId::new(1),
+            payload: json(payload),
+            operations: operations
+                .iter()
+                .map(|(path, value)| PatchEntityOperation {
+                    op: PatchEntityOperationType::Set,
+                    path: path.split('/').map(str::to_string).collect(),
+                    value: Some(json(value)),
+                })
+                .collect(),
+        };
+        patched_columns(&input, document).into_iter().collect()
+    }
+
+    #[test]
+    fn a_patch_names_every_column_it_writes() {
+        assert_eq!(names(r#"{"fields":{"a":1,"b":2}}"#, &[], false), ["a", "b"]);
+        assert_eq!(
+            names("{}", &[("fields/a", "1"), ("metadata/x", "1")], false),
+            ["a"]
+        );
+        assert_eq!(names("{}", &[("weight", "1")], false), ["weight"]);
+        // The rest of the payload writes no column of a table.
+        assert!(names(r#"{"a":1,"metadata":{"b":1}}"#, &[], false).is_empty());
+        assert_eq!(
+            names(
+                r#"{"fields":{"c":1}}"#,
+                &[("fields/a/b", r#"{"d":1}"#)],
+                false
+            ),
+            ["a", "a.b", "a.b.d", "c"]
+        );
+    }
+
+    #[test]
+    fn a_patch_of_a_document_names_its_fields_with_and_without_body() {
+        let cases: [(&str, &[(&str, &str)]); 6] = [
+            (r#"{"a":{"b":1}}"#, &[]),
+            (r#"{"body":{"a":{"b":1}}}"#, &[]),
+            ("{}", &[("body/a/b", "1")]),
+            ("{}", &[("body/a", r#"{"b":1}"#)]),
+            ("{}", &[("body", r#"{"a":{"b":1}}"#)]),
+            ("{}", &[("fields/a/b", "1")]),
+        ];
+        for (payload, operations) in cases {
+            let names = names(payload, operations, true);
+            for name in ["a", "a.b", "body.a", "body.a.b"] {
+                assert!(
+                    names.iter().any(|found| found == name),
+                    "{payload} {operations:?}: {name} is not in {names:?}"
+                );
+            }
+        }
+    }
+}

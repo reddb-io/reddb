@@ -1,5 +1,67 @@
 # Changelog
 
+## 1.62.28
+
+### Patch Changes
+
+- e285484: This patch updates access rules, queries, searches and remote storage.
+- 2d53358: A tree that is made between `BEGIN` and `COMMIT` no longer disappears when the server is killed. Until now another transaction that was open at the same time could write older definitions with its `COMMIT`, if it had changed or made a tree, or written the first row of a new collection. If the server was then killed before its next checkpoint, the tree was missing after the start, although its `COMMIT` had been confirmed. (B-1006)
+- 1bef32e: An open transaction no longer slows down the queries of other connections. Until now a single `BEGIN` without a `COMMIT`, even one that only read, made nearly every other query wait up to 150 ms and then read the whole table, because it could have changed any table. Now it counts only for the tables it has changed, and nobody waits for a transaction that has already been open for longer than that.
+- 8a31c8d: An `INSERT` of several rows by a user who is logged in no longer locks the table while it waits for the disk. Such statements now share their disk writes when they run at the same time.
+- 8a31c8d: An `INSERT` by a user who is logged in locks only its own primary keys, also with several rows. It no longer waits until running `UPDATE`s of other rows are on disk.
+- 8a31c8d: After the first save of a table, an `INSERT` of one row with a new primary key no longer waits until running `UPDATE`s of other rows are on disk.
+- 8a31c8d: After the first save of a table, reading a row by its key no longer reads the whole table while an `UPDATE` of this row waits for the disk.
+- 15bb897: `TRUNCATE`, `DROP` of a table, any other collection, a branch or a tag, and `ALTER TABLE … DROP COLUMN` are now errors between `BEGIN` and `COMMIT`. Before, they removed the data at once, and a `ROLLBACK` didn't bring it back. Run them outside the transaction, or use `DELETE FROM`. `TRUNCATE QUEUE` still works in a transaction, and a `ROLLBACK` undoes it.
+- 904a4cd: A server with replicas refuses new rows, updates and indexes at 85% of its memory limit, instead of being ended by the system without a message. Reads, `DELETE`, `TRUNCATE`, `DROP` and `VACUUM` still work; a `DELETE` of so many rows that it doesn't fit into the rest is refused with the number that fits, and new rows are accepted again when there is memory. The log also warns when the next start may need more memory than the limit allows. `VACUUM` on such a server needs much less memory of its own and is faster (B-880).
+- 28f07b8: `CREATE INDEX` is refused when the table already has an index with that name. Before, the new index replaced the old one without an error: a `UNIQUE` index could disappear, and the table took duplicates from then on. To change an index, drop it first. `IF NOT EXISTS` still keeps the old index (B-883).
+- bc0b59f: A one-row `UPDATE` by key and a one-row `INSERT`, sent with parameters, take the short way through the server also with a login and while another connection has a transaction open. Before, each of these sent every such write through the full executor. On a primary, an `UPDATE` still goes through the full executor. The rights of the caller are checked on every execution (B-888).
+
+  The change event of such an `UPDATE` now names the same row number as every other `UPDATE` (B-888).
+
+- 441ef47: A server with a memory limit (cgroup v2) no longer counts file pages that the kernel can give back as its own memory. Before, reading data larger than the limit looked like memory pressure, and the server made its own caches smaller although it had free memory (B-893).
+- e7479f3: The server writes its messages to stderr while it opens the database. They were lost before, for example a warning about the file system (B-896).
+- 5e288cf: `QUEUE POP` takes about the same time with many waiting messages as with few. It listed every waiting message for each command, and the next `QUEUE PUSH` had to find the ends of the queue again. `QUEUE POP … COUNT n` is now one write instead of `n`, and a `QUEUE PUSH` into a queue with `MAX_SIZE` counts the messages only near the limit (B-900).
+
+  A `QUEUE READ` at the same moment can no longer get the message that a `QUEUE POP` takes (B-900).
+
+  In a queue with more waiting messages than the server keeps in memory (262,144 by default), new messages no longer come before older ones (B-900).
+
+- bef6ac0: A server starts again after a very large commit. A transaction with more than 1,000,000 statements that write, or one `INSERT` with more than 256 MB of rows, was confirmed and stored in the write-ahead log. After a crash the server then refused to start, with `implausible main WAL action count` or `implausible main WAL payload length`, because it accepted less when reading the log than when writing it. It now reads everything it has written, and a folder that could not be opened for this reason opens again with all its rows. If the log really is damaged, the error now names the position in the log. (B-904)
+- 885db83: A checkpoint that copies a whole table no longer keeps a second copy of all its changed rows in memory. A fast load could end the server on a machine with little memory.
+- 5e288cf: `QUEUE READ` finds a message that is due behind delayed ones. It looked only at the first messages of the queue: with `COUNT 1`, two delayed messages at the front made it answer "empty" until they were due (B-907).
+- bef6ac0: The server starts again after a power cut in the middle of a write. A disk can store the parts of a write in any order, so a power cut can leave a gap in the last write to the write-ahead log. Nobody was told that this write is stored, but the server took the gap for damage and refused to start, for example with `WAL record checksum mismatch`. It now drops this one write and starts with everything it has confirmed. (B-909)
+
+  A power cut while a checkpoint empties the log could stop the next start too, with `non-zero bytes found past preallocated WAL zero tail`: the disk can get the emptied first block before the new length of the file. The log is now cut to nothing and gets a new header, and a log file without a header is an empty log.
+
+  The other way round, some damage was taken for the end of the log: with a damaged length in a record, the server started without the confirmed writes behind it. It now refuses to start, leaves the log as it is, and names the position in the log. (B-910)
+
+  To tell these cases apart, each write to the log begins with a mark of 33 bytes. Going back to an older version works: it reads the marks and skips them.
+
+- 0cf1346: Indexes and unique keys stay right when transactions that change the same rows are rolled back. Until now, a row could be missing from an index after a `ROLLBACK` until the next restart, and a unique key could be stored twice: during the `ROLLBACK`, or while the transaction that had deleted or changed the key was still open. Another connection that wants the key of an open transaction now gets a serialization conflict (`40001`) and can try again.
+- a0b9b54: The server starts again when a killed process is followed by a power cut. If a process was killed between the write of a large `INSERT` and its flush, the next start read those rows but did not flush them. A power cut after the next confirmed rows could then leave a gap in the log, and the server refused to start. The server now flushes the log once when it opens it. After a failed flush of the data file it also accepts no more writes until it is started again.
+- b3acd78: The PostgreSQL port answers a broken rule with the code of PostgreSQL: `23505` also for a unique index, `23502` for a missing value and `23514` for a `CHECK`. Until now these came back as `XX000`, an internal error.
+- ceabcc8: A range read through an index no longer slows down with every deleted row after a restart (B-931). The restart gives stored versions of deleted rows an index entry again, and the read went through the whole table once for each of them. It now does so at most once for all of them, or a few times under a `LIMIT`.
+- 548d4cc: A node that is created together with edges to other nodes (`links.nodes` over HTTP, gRPC and in the bulk call) now sends these edges to the replicas. Before, a connected replica got only the node, and graph queries on it missed the edges. The node and its edges are also stored together now: all of them or none. A replica that already misses edges gets them only with a new copy of the primary: stop it, delete its data folder and start it again (B-932).
+- 65b870a: `GROUP BY` uses the column again when an aggregate in the `SELECT` list has the same name. `SELECT MIN(id) AS id FROM t GROUP BY id HAVING COUNT(*) > 0` put all rows into one group, because `id` was taken for the aggregate. The same query without `HAVING` was right. (B-939)
+- dde3076: The searches over HTTP, gRPC and MCP no longer return rows of transactions that are still open or were rolled back (B-945). They now see the same rows as a search in SQL. A search also looks further when some of the best rows are of a transaction that is still open, so it returns as many rows as it was asked for.
+- 251d6d3: `DELETE` and `UPDATE` refuse a computed value next to text that its type cannot hold, such as `COALESCE(n, 0) <> 'abc'` or `ABS(n) NOT IN ('abc')` (B-958). Before, such a condition was true for every row. With a second table, as in `DELETE ... USING`, `UPDATE ... FROM` and `MERGE`, `NOT IN` with such text is refused too, also next to a plain column.
+- 8f52c83: When many clients load large `INSERT`s at once, the changed rows between two checkpoints no longer pass what a checkpoint can write as changes. Then it copied the whole table, with every writer waiting. An `INSERT` without room now also waits for the rows that other running `INSERT`s have announced.
+- 6cf35ba: A materialized view can be refreshed after an `ALTER TABLE` on it, such as `ENABLE ROW LEVEL SECURITY` or `ADD COLUMN`. Before, every later `REFRESH`, also a scheduled one, was refused with "has the name of a collection that existed first", so the view kept its old rows. A view that is already in this state is refreshed again after the update, unless somebody wrote rows into it. That one needs `DROP MATERIALIZED VIEW`, `DROP TABLE` and `CREATE MATERIALIZED VIEW` (B-972).
+
+  The same happened from the second `REFRESH` after a `DROP TABLE` on a materialized view.
+
+- 5d139a1: `INSERT INTO <graph> EDGE` finds nodes by their label again after the restart of a primary. It was refused with "no graph node with label" for every node written before the restart.
+- 44631d6: A `FANOUT` queue no longer keeps records of single confirmations that a consumer group doesn't need any more. Some of them stayed in the store after a restart, a `NACK`, a `POP` or a transaction with a push, until their message was removed (B-986).
+- 8f12892: `JOIN (SELECT ...) AS name` works, with every kind of join. Before, it was a syntax error. A SELECT that reads the other side of the join still takes `LATERAL`.
+- 6a52a7d: A mistake in a statement about a view, schema, sequence, policy, foreign server, foreign table or savepoint now tells the reason to every client, for example "view v already exists". Before, RedWire and PostgreSQL clients only read "internal error; see the server log", and HTTP answered 500. HTTP now answers 400 or 404, and the PostgreSQL port gives the same codes as PostgreSQL, such as 42P06 for a schema that already exists.
+- 8952a19: The start of a primary needs less memory: the rows of the log take no more room than in the server that was stopped, and the memory for the scan of a table is no longer reserved twice.
+- c628031: In a cluster, a prepared read by key over the PostgreSQL port finds rows that only other servers have. It used to answer with no row.
+- 23d6a7a: Writes no longer wait an extra quarter of a second when a statement has to start a checkpoint because memory is short. Writes of tables with a foreign key or with versions, and key/value writes inside a transaction, no longer wait up to five seconds beside a checkpoint.
+- ea10e31: An `UPDATE` by key stays fast after more than two million rows of a table were updated. Before, the server could read the whole table for each row it changed.
+- 2f66ad5: `VACUUM` could stop the server while the background cleanup read the same table. A vector search or a graph query at the same time could miss rows or read some twice. When a running query keeps `VACUUM` from giving memory back, its answer now says so.
+- e285484: In `VECTOR SEARCH … WHERE`, `<>` and `NOT IN` no longer match entries without the key.
+- 8f12892: A window function in the select list of a `JOIN` is an error now. Before, it was `NULL` in every row. Write the `JOIN` in `FROM (SELECT ... JOIN ...) AS q` and the window function in the `SELECT` around it.
+
 ## 1.62.27
 
 ### Patch Changes

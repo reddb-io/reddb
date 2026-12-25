@@ -646,7 +646,7 @@ fn collect_join_side_policy(
             let Some(combined) = select_policy(runtime, &t.table, role_str.as_deref())? else {
                 return Ok(false);
             };
-            if super::rule_columns::tests_other_spellings(&combined) {
+            if super::rule_columns::needs_own_row(&combined) {
                 fold_policy(t, combined);
             } else {
                 out.push(combined);
@@ -1056,7 +1056,8 @@ impl RedDBRuntime {
             super::rule_columns::with_statement_names(&self.db(), table, &policy.name, &mut using);
             // Paths that test one row at a time don't know the column types.
             super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
-            Ok(using)
+            let using = super::policy_objects::with_its_objects(&self.db(), table, using);
+            Ok(super::rule_columns::guarded(using))
         })?;
         Ok(any_of(policies)
             .map(|policy| super::rule_columns::with_other_spellings(&self.db(), table, policy))

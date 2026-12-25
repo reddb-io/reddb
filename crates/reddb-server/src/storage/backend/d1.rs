@@ -37,7 +37,7 @@
 //! ));
 //! ```
 
-use super::{BackendError, RemoteBackend};
+use super::{curl, BackendError, RemoteBackend};
 use reddb_types::encoding::base64_encode;
 use std::fs;
 use std::path::Path;
@@ -160,21 +160,12 @@ impl D1Backend {
     fn exec_query(&self, json_body: &str) -> Result<String, BackendError> {
         let url = self.query_url();
 
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf")
-            .arg("-X")
-            .arg("POST")
-            .arg("-H")
-            .arg(format!("Authorization: Bearer {}", self.config.api_token))
-            .arg("-H")
-            .arg("Content-Type: application/json")
-            .arg("-d")
-            .arg(json_body)
-            .arg(&url);
-
-        let output = cmd
-            .output()
-            .map_err(|e| BackendError::Transport(format!("curl not available: {e}")))?;
+        let auth = format!("Bearer {}", self.config.api_token);
+        let headers = [
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let output = curl::run(&["-sf", "-X", "POST"], &url, &headers, Some(json_body))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -467,6 +458,23 @@ impl RemoteBackend for D1Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn no_argument_of_curl_holds_a_secret() {
+        let backend = D1Backend::new(D1Config::new("account", "database", "made-up"));
+        // More than Linux allows in one argument.
+        let body = format!("{{\"sql\":\"{}\"}}", "private ".repeat(100_000));
+        let (answer, seen) = curl::tests::with_stand_in("{}", || backend.exec_query(&body));
+        assert_eq!(answer.expect("answer"), "{}");
+        assert!(seen.body == body);
+        assert!(seen
+            .input
+            .contains("header = \"Authorization: Bearer made-up\"\n"));
+        for secret in ["made-up", "private"] {
+            assert!(!seen.args.contains(secret), "{}", seen.args);
+        }
+    }
 
     #[test]
     fn test_base64_encode_empty() {

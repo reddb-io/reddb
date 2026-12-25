@@ -385,48 +385,81 @@ impl MetadataFilter {
     /// Check the filter against the fields that `field` returns, without
     /// copying them. `None` is a field that is missing or null.
     pub fn matches_with<'v>(&self, field: &impl Fn(&str) -> Option<MetadataValueRef<'v>>) -> bool {
-        let compare = |key: &str, value: &MetadataValue| field(key).map(|v| v.compare(value));
-        let equal = |v: MetadataValueRef<'_>, value: &MetadataValue| {
-            v.compare(value) == Some(std::cmp::Ordering::Equal)
+        self.evaluate_with(field) == Some(true)
+    }
+
+    /// `None` is unknown, as in SQL: a missing value is neither equal to another
+    /// one nor different from it, and `NOT` keeps it unknown.
+    pub fn evaluate_with<'v>(
+        &self,
+        field: &impl Fn(&str) -> Option<MetadataValueRef<'v>>,
+    ) -> Option<bool> {
+        use std::cmp::Ordering;
+
+        let order = |key: &str, value: &MetadataValue, matches: fn(Ordering) -> bool| {
+            let found = field(key)?;
+            (*value != MetadataValue::Null).then(|| found.compare(value).is_some_and(matches))
+        };
+        let one_of = |key: &str, values: &[MetadataValue]| {
+            if values.is_empty() {
+                return Some(false);
+            }
+            let found = field(key)?;
+            let equal = |value| found.compare(value) == Some(Ordering::Equal);
+            if values.iter().any(equal) {
+                return Some(true);
+            }
+            (!values.contains(&MetadataValue::Null)).then_some(false)
+        };
+        let text = |key: &str, matches: &dyn Fn(&str) -> bool| {
+            field(key).map(|value| value.text().is_some_and(matches))
         };
         match self {
-            MetadataFilter::Eq(key, value) => field(key).is_some_and(|v| equal(v, value)),
-            MetadataFilter::Ne(key, value) => !field(key).is_some_and(|v| equal(v, value)),
-            MetadataFilter::Gt(key, value) => {
-                compare(key, value).flatten() == Some(std::cmp::Ordering::Greater)
-            }
-            MetadataFilter::Gte(key, value) => compare(key, value)
-                .flatten()
-                .is_some_and(std::cmp::Ordering::is_ge),
-            MetadataFilter::Lt(key, value) => {
-                compare(key, value).flatten() == Some(std::cmp::Ordering::Less)
-            }
-            MetadataFilter::Lte(key, value) => compare(key, value)
-                .flatten()
-                .is_some_and(std::cmp::Ordering::is_le),
-            MetadataFilter::In(key, values) => {
-                field(key).is_some_and(|v| values.iter().any(|value| equal(v, value)))
-            }
-            MetadataFilter::NotIn(key, values) => {
-                !field(key).is_some_and(|v| values.iter().any(|value| equal(v, value)))
-            }
+            MetadataFilter::Eq(key, value) => order(key, value, Ordering::is_eq),
+            MetadataFilter::Ne(key, value) => order(key, value, Ordering::is_eq).map(|same| !same),
+            MetadataFilter::Gt(key, value) => order(key, value, Ordering::is_gt),
+            MetadataFilter::Gte(key, value) => order(key, value, Ordering::is_ge),
+            MetadataFilter::Lt(key, value) => order(key, value, Ordering::is_lt),
+            MetadataFilter::Lte(key, value) => order(key, value, Ordering::is_le),
+            MetadataFilter::In(key, values) => one_of(key, values),
+            MetadataFilter::NotIn(key, values) => one_of(key, values).map(|found| !found),
             MetadataFilter::Contains(key, needle) => {
-                field(key).is_some_and(|v| v.text().is_some_and(|s| s.contains(needle.as_str())))
+                text(key, &|value| value.contains(needle.as_str()))
             }
             MetadataFilter::StartsWith(key, prefix) => {
-                field(key).is_some_and(|v| v.text().is_some_and(|s| s.starts_with(prefix.as_str())))
+                text(key, &|value| value.starts_with(prefix.as_str()))
             }
             MetadataFilter::EndsWith(key, suffix) => {
-                field(key).is_some_and(|v| v.text().is_some_and(|s| s.ends_with(suffix.as_str())))
+                text(key, &|value| value.ends_with(suffix.as_str()))
             }
-            MetadataFilter::GeoRadius { .. } => false,
-            MetadataFilter::Exists(key) => field(key).is_some(),
-            MetadataFilter::NotExists(key) => field(key).is_none(),
-            MetadataFilter::And(filters) => filters.iter().all(|f| f.matches_with(field)),
-            MetadataFilter::Or(filters) => filters.iter().any(|f| f.matches_with(field)),
-            MetadataFilter::Not(filter) => !filter.matches_with(field),
+            MetadataFilter::GeoRadius { .. } => Some(false),
+            MetadataFilter::Exists(key) => Some(field(key).is_some()),
+            MetadataFilter::NotExists(key) => Some(field(key).is_none()),
+            MetadataFilter::And(filters) => {
+                all_true(filters.iter().map(|f| f.evaluate_with(field)))
+            }
+            MetadataFilter::Or(filters) => any_true(filters.iter().map(|f| f.evaluate_with(field))),
+            MetadataFilter::Not(filter) => filter.evaluate_with(field).map(|matched| !matched),
         }
     }
+}
+
+/// `AND` over conditions that can be unknown.
+pub fn all_true(conditions: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut result = Some(true);
+    for condition in conditions {
+        match condition {
+            Some(false) => return Some(false),
+            None => result = None,
+            Some(true) => {}
+        }
+    }
+    result
+}
+
+/// `OR` over conditions that can be unknown.
+pub fn any_true(conditions: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    all_true(conditions.map(|condition| condition.map(|matched| !matched))).map(|none| !none)
 }
 
 #[cfg(test)]
@@ -526,7 +559,7 @@ mod tests {
         assert!(MetadataFilter::eq("title", "Graph Guide").matches(&entry));
         assert!(!MetadataFilter::eq("title", "Other").matches(&entry));
         assert!(MetadataFilter::ne("title", "Other").matches(&entry));
-        assert!(MetadataFilter::ne("missing", "anything").matches(&entry));
+        assert!(!MetadataFilter::ne("missing", "anything").matches(&entry));
 
         assert!(MetadataFilter::gt("pages", 99_i64).matches(&entry));
         assert!(MetadataFilter::gte("pages", 100_i64).matches(&entry));
@@ -545,7 +578,7 @@ mod tests {
         )
         .matches(&entry));
         assert!(
-            MetadataFilter::NotIn("missing".to_string(), vec![MetadataValue::from(1_i64)])
+            !MetadataFilter::NotIn("missing".to_string(), vec![MetadataValue::from(1_i64)])
                 .matches(&entry)
         );
 
@@ -554,6 +587,68 @@ mod tests {
             MetadataFilter::StartsWith("title".to_string(), "Graph".to_string()).matches(&entry)
         );
         assert!(MetadataFilter::EndsWith("title".to_string(), "Guide".to_string()).matches(&entry));
+    }
+
+    /// `field` has the value 5 or none.
+    #[test]
+    fn a_missing_value_makes_a_condition_unknown() {
+        use MetadataFilter as F;
+        let key = || "k".to_string();
+        let five = MetadataValue::from(5_i64);
+        let six = MetadataValue::from(6_i64);
+        let null = MetadataValue::Null;
+        let not = |filter: &F| F::not(filter.clone());
+        let ne = F::ne("k", 6_i64);
+        let cases = [
+            (F::eq("k", 5_i64), Some(true), None),
+            (ne.clone(), Some(true), None),
+            (not(&ne), Some(false), None),
+            (not(&F::eq("k", 6_i64)), Some(true), None),
+            (F::gt("k", 6_i64), Some(false), None),
+            (not(&F::gt("k", 6_i64)), Some(true), None),
+            (F::ne("k", "five"), Some(true), None),
+            (F::Eq(key(), null.clone()), None, None),
+            (F::Ne(key(), null.clone()), None, None),
+            (
+                F::In(key(), vec![five.clone(), null.clone()]),
+                Some(true),
+                None,
+            ),
+            (F::In(key(), vec![six.clone(), null.clone()]), None, None),
+            (
+                F::NotIn(key(), vec![five.clone(), null.clone()]),
+                Some(false),
+                None,
+            ),
+            (F::NotIn(key(), vec![six.clone(), null]), None, None),
+            (F::NotIn(key(), vec![six]), Some(true), None),
+            (F::In(key(), vec![]), Some(false), Some(false)),
+            (F::NotIn(key(), vec![]), Some(true), Some(true)),
+            (F::Contains(key(), "5".into()), Some(false), None),
+            (F::Exists(key()), Some(true), Some(false)),
+            (F::NotExists(key()), Some(false), Some(true)),
+            (
+                F::or(vec![ne.clone(), F::NotExists(key())]),
+                Some(true),
+                Some(true),
+            ),
+            (F::or(vec![ne.clone(), F::Exists(key())]), Some(true), None),
+            (
+                F::and(vec![ne.clone(), F::Exists(key())]),
+                Some(true),
+                Some(false),
+            ),
+            (F::and(vec![ne, F::NotExists(key())]), Some(false), None),
+            (F::and(vec![]), Some(true), Some(true)),
+            (F::or(vec![]), Some(false), Some(false)),
+        ];
+        for (filter, with, without) in cases {
+            let evaluate = |value: Option<&MetadataValue>| {
+                filter.evaluate_with(&|_| value.and_then(MetadataValue::borrowed))
+            };
+            assert_eq!(evaluate(Some(&five)), with, "{filter:?}");
+            assert_eq!(evaluate(None), without, "{filter:?} without the field");
+        }
     }
 
     #[test]

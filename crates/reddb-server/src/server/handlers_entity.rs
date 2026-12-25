@@ -1734,6 +1734,36 @@ mod tests {
         assert_eq!(server.handle_get_kv("snapshots", "deleted").status, 404);
     }
 
+    /// A refused edge refuses its node, as a refused node does: the items
+    /// before it stay, this one and the later ones are not stored.
+    #[test]
+    fn a_bulk_call_stops_at_a_node_whose_edge_is_refused() {
+        let server = make_server();
+        for sql in [
+            "CREATE GRAPH net",
+            "CREATE POLICY nodes ON NODES OF net USING (true)",
+            "CREATE POLICY edges ON EDGES OF net USING (false)",
+            "ALTER TABLE net ENABLE ROW LEVEL SECURITY",
+        ] {
+            let body = format!(r#"{{"query": "{sql}"}}"#);
+            assert_eq!(server.handle_query(body.into_bytes()).status, 200, "{sql}");
+        }
+        let body = r#"{"items": [{"label": "a"}, {"label": "b", "links": {"nodes": [{"id": 1}]}}, {"label": "c"}]}"#;
+        crate::runtime::mvcc::set_current_auth_identity("clerk".into(), crate::auth::Role::Write);
+        let answer = server.handle_bulk_create(
+            "net",
+            body.as_bytes().to_vec(),
+            RedDBServer::handle_create_node,
+        );
+        crate::runtime::mvcc::clear_current_auth_identity();
+        let text = String::from_utf8_lossy(&answer.body);
+        assert!(answer.status >= 400, "{text}");
+        assert!(text.contains("bulk item 1 failed"), "{text}");
+        let store = server.runtime.db().store();
+        let stored = store.get_collection("net").expect("graph").count();
+        assert_eq!(stored, 1);
+    }
+
     fn post_bulk_rows(server: &RedDBServer, collection: &str, body: &str) -> HttpResponse {
         server.handle_bulk_create_rows_fast(collection, body.as_bytes().to_vec())
     }

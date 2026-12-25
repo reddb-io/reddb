@@ -30,8 +30,18 @@ pub struct NodeBuilder {
     properties: HashMap<String, Value>,
     metadata: HashMap<String, MetadataValue>,
     embeddings: Vec<(String, Vec<f32>, String)>, // (name, vector, model)
-    links: Vec<(EntityId, String, f32)>,         // (target, label, weight)
+    links: Vec<LinkedEdge>,
     cross_links: Vec<(EntityId, String, RefType)>, // (target, collection, ref_type)
+    id: Option<EntityId>,
+}
+
+/// An edge from the new node to another one. It is a row of its own.
+struct LinkedEdge {
+    target: EntityId,
+    label: String,
+    weight: f32,
+    properties: HashMap<String, Value>,
+    metadata: HashMap<String, MetadataValue>,
 }
 
 impl NodeBuilder {
@@ -59,7 +69,14 @@ impl NodeBuilder {
             embeddings: Vec::new(),
             links: Vec::new(),
             cross_links: Vec::new(),
+            id: None,
         }
+    }
+
+    /// Store the node with an id that the store gave out before.
+    pub(crate) fn id(mut self, id: EntityId) -> Self {
+        self.id = Some(id);
+        self
     }
 
     /// Set node type (defaults to label)
@@ -127,19 +144,36 @@ impl NodeBuilder {
     }
 
     /// Link to another node (creates edge)
-    pub fn link_to(mut self, target: EntityId, edge_label: impl Into<String>) -> Self {
-        self.links.push((target, edge_label.into(), 1.0));
-        self
+    pub fn link_to(self, target: EntityId, edge_label: impl Into<String>) -> Self {
+        self.link_to_weighted(target, edge_label, 1.0)
     }
 
     /// Link to another node with weight
     pub fn link_to_weighted(
-        mut self,
+        self,
         target: EntityId,
         edge_label: impl Into<String>,
         weight: f32,
     ) -> Self {
-        self.links.push((target, edge_label.into(), weight));
+        self.link_to_with(target, edge_label, weight, Vec::new(), Vec::new())
+    }
+
+    /// Link to another node by an edge with properties and metadata.
+    pub(crate) fn link_to_with(
+        mut self,
+        target: EntityId,
+        edge_label: impl Into<String>,
+        weight: f32,
+        properties: Vec<(String, Value)>,
+        metadata: Vec<(String, MetadataValue)>,
+    ) -> Self {
+        self.links.push(LinkedEdge {
+            target,
+            label: edge_label.into(),
+            weight,
+            properties: properties.into_iter().collect(),
+            metadata: metadata.into_iter().collect(),
+        });
         self
     }
 
@@ -194,7 +228,7 @@ impl NodeBuilder {
 
         let data = EntityData::Node(Box::new(NodeData::with_properties(self.properties)));
 
-        let id = self.store.next_entity_id();
+        let id = self.id.unwrap_or_else(|| self.store.next_entity_id());
 
         let mut entity = UnifiedEntity::new(id, kind, data);
         if let Some(xmin) = xmin {
@@ -215,15 +249,19 @@ impl NodeBuilder {
 
         let mut edges = Vec::with_capacity(self.links.len());
         // Create edges for links
-        for (target, edge_label, weight) in self.links {
+        for link in self.links {
+            let target = link.target;
             let edge_kind = EntityKind::GraphEdge(Box::new(GraphEdgeKind {
-                label: edge_label,
+                label: link.label,
                 from_node: id.0.to_string(),
                 to_node: target.0.to_string(),
-                weight: (weight * 1000.0) as u32,
+                weight: (link.weight * 1000.0) as u32,
             }));
 
-            let edge_data = EntityData::Edge(Box::new(EdgeData::new(weight)));
+            let edge_data = EntityData::Edge(Box::new(EdgeData::with_properties(
+                link.weight,
+                link.properties,
+            )));
             let edge_id = self.store.next_entity_id();
             let mut edge_entity = UnifiedEntity::new(edge_id, edge_kind, edge_data);
             if let Some(xmin) = xmin {
@@ -248,10 +286,10 @@ impl NodeBuilder {
                 self.collection.clone(),
                 RefType::RelatedTo,
             ));
-            edges.push(edge_entity);
+            edges.push((edge_entity, link.metadata));
         }
         if let Some(runtime) = self.runtime.as_ref().and_then(|runtime| runtime.upgrade()) {
-            let mut added: Vec<_> = edges.iter().collect();
+            let mut added: Vec<_> = edges.iter().map(|(edge, _)| edge).collect();
             added.push(&entity);
             runtime
                 .validate_entity_changes(&self.collection, &added, &[])
@@ -260,10 +298,16 @@ impl NodeBuilder {
         self.store
             .insert_auto(&self.collection, entity)
             .map_err(|error| DevXError::Storage(error.to_string()))?;
-        for edge in edges {
-            self.store
+        for (edge, metadata) in edges {
+            let edge_id = self
+                .store
                 .insert_auto(&self.collection, edge)
                 .map_err(|error| DevXError::Storage(error.to_string()))?;
+            if !metadata.is_empty() {
+                self.store
+                    .set_metadata(&self.collection, edge_id, Metadata::with_fields(metadata))
+                    .map_err(|error| DevXError::Storage(error.to_string()))?;
+            }
         }
         if !self.metadata.is_empty() {
             self.store

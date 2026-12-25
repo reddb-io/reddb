@@ -553,6 +553,204 @@ fn a_queue_without_policies_serves_every_message() {
     );
 }
 
+/// A node with edges to `targets`, in the graph `net`.
+fn node_with_edges(
+    runtime: &RedDBRuntime,
+    label: &str,
+    org: Option<&str>,
+    targets: &[reddb_server::storage::EntityId],
+) -> RedDBResult<reddb_server::storage::EntityId> {
+    let org = org.map(|org| ("org", Value::text(org)));
+    node_with_property(runtime, label, org, targets)
+}
+
+fn node_with_property(
+    runtime: &RedDBRuntime,
+    label: &str,
+    property: Option<(&str, Value)>,
+    targets: &[reddb_server::storage::EntityId],
+) -> RedDBResult<reddb_server::storage::EntityId> {
+    use reddb_server::application::{CreateNodeGraphLinkInput, CreateNodeInput, EntityUseCases};
+    let links = targets.iter().map(|target| CreateNodeGraphLinkInput {
+        target: *target,
+        edge_label: "knows".into(),
+        weight: 1.0,
+    });
+    let input = CreateNodeInput {
+        collection: "net".into(),
+        label: label.into(),
+        node_type: None,
+        properties: property
+            .map(|(name, value)| (name.to_string(), value))
+            .into_iter()
+            .collect(),
+        metadata: Vec::new(),
+        embeddings: Vec::new(),
+        table_links: Vec::new(),
+        node_links: links.collect(),
+    };
+    Ok(EntityUseCases::new(runtime).create_node(input)?.id)
+}
+
+fn count(runtime: &RedDBRuntime, collection: &str) -> usize {
+    let store = runtime.db().store();
+    let collection = store.get_collection(collection).expect("collection");
+    collection.count()
+}
+
+fn edges_seen(runtime: &RedDBRuntime) -> usize {
+    let sql = "MATCH (a)-[e:knows]->(b) RETURN e.org AS org";
+    let found = runtime.execute_query(sql).expect(sql);
+    found.result.records.len()
+}
+
+/// An edge that comes with a new node is a row like any other: its policy
+/// decides, and if it is refused the node is not stored either.
+#[test]
+fn an_edge_of_a_new_node_must_satisfy_the_policy() {
+    for versioned in [false, true] {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        root(&runtime, &["CREATE GRAPH net"]);
+        if versioned {
+            root(&runtime, &["ALTER TABLE net SET VERSIONED = true"]);
+        }
+        let first = node_with_edges(&runtime, "a", None, &[]).expect("node");
+        root(
+            &runtime,
+            &[
+                "CREATE POLICY nodes ON NODES OF net USING (true)",
+                "CREATE POLICY edges ON EDGES OF net USING (org = CURRENT_TENANT())",
+                "ALTER TABLE net ENABLE ROW LEVEL SECURITY",
+            ],
+        );
+        let as_acme = |targets: &[_]| {
+            acting(Role::Write, Some("acme"), || {
+                node_with_edges(&runtime, "b", Some("acme"), targets)
+            })
+        };
+        // The graph has no tenancy, so nothing gives the edge its `org`.
+        let error = as_acme(&[first]).expect_err("edge").to_string();
+        assert!(error.contains("denied by row-level security"), "{error}");
+        assert_eq!(count(&runtime, "net"), 1, "versioned: {versioned}");
+        as_acme(&[]).expect("a node without edges");
+        assert_eq!(count(&runtime, "net"), 2, "versioned: {versioned}");
+    }
+}
+
+#[test]
+fn an_edge_of_a_new_node_belongs_to_its_tenant() {
+    for versioned in [false, true] {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        root(
+            &runtime,
+            &[
+                "CREATE GRAPH net",
+                "ALTER TABLE net ENABLE TENANCY ON (org)",
+            ],
+        );
+        if versioned {
+            root(&runtime, &["ALTER TABLE net SET VERSIONED = true"]);
+        }
+        let in_tenant = |tenant: &str, label: &str, targets: &[_]| {
+            acting(Role::Write, Some(tenant), || {
+                node_with_edges(&runtime, label, None, targets)
+            })
+            .expect("node")
+        };
+        let first = in_tenant("acme", "a", &[]);
+        let second = in_tenant("acme", "b", &[first]);
+        in_tenant("acme", "c", &[first, second]);
+        // Without a tenant of its own, the caller names the one of the node.
+        node_with_edges(&runtime, "d", Some("acme"), &[first]).expect("node");
+        for (tenant, expected) in [("acme", 4), ("globex", 0)] {
+            let seen = acting(Role::Read, Some(tenant), || edges_seen(&runtime));
+            assert_eq!(seen, expected, "{tenant}, versioned: {versioned}");
+        }
+    }
+}
+
+/// The tenant can be one value inside of a property. The edge gets this value
+/// only, not what else the property of the node holds.
+#[test]
+fn an_edge_of_a_new_node_gets_only_the_tenant_of_a_nested_property() {
+    use reddb_server::storage::EntityData;
+    for versioned in [false, true] {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        root(
+            &runtime,
+            &[
+                "CREATE GRAPH net",
+                "ALTER TABLE net ENABLE TENANCY ON (meta.org)",
+            ],
+        );
+        if versioned {
+            root(&runtime, &["ALTER TABLE net SET VERSIONED = true"]);
+        }
+        let node = |json: &str, targets: &[_]| {
+            let meta = Value::Json(json.as_bytes().to_vec());
+            node_with_property(&runtime, "a", Some(("meta", meta)), targets).expect("node")
+        };
+        // Once from the connection, once from the node itself.
+        let first = acting(Role::Write, Some("acme"), || node(r#"{"note": "n"}"#, &[]));
+        acting(Role::Write, Some("acme"), || {
+            node(r#"{"note": "n"}"#, &[first])
+        });
+        node(r#"{"note": "n", "org": "acme"}"#, &[first]);
+        let store = runtime.db().store();
+        let graph = store.get_collection("net").expect("graph");
+        let mut edges = 0;
+        for entity in graph.query_all(|_| true) {
+            let EntityData::Edge(edge) = &entity.data else {
+                continue;
+            };
+            edges += 1;
+            let Some(Value::Json(meta)) = edge.properties.get("meta") else {
+                panic!("versioned: {versioned}: {:?}", edge.properties);
+            };
+            let meta: serde_json::Value = serde_json::from_slice(meta).expect("json");
+            assert_eq!(meta, serde_json::json!({"org": "acme"}));
+            assert_eq!(edge.properties.len(), 1, "{:?}", edge.properties);
+        }
+        assert_eq!(edges, 2, "versioned: {versioned}");
+    }
+}
+
+/// Nobody stores a node or an edge for another tenant.
+#[test]
+fn a_new_node_with_edges_cannot_name_another_tenant() {
+    for versioned in [false, true] {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        root(
+            &runtime,
+            &[
+                "CREATE GRAPH net",
+                "ALTER TABLE net ENABLE TENANCY ON (org)",
+            ],
+        );
+        if versioned {
+            root(&runtime, &["ALTER TABLE net SET VERSIONED = true"]);
+        }
+        let as_acme = |org: Option<&str>, targets: &[_]| {
+            acting(Role::Write, Some("acme"), || {
+                node_with_edges(&runtime, "a", org, targets)
+            })
+        };
+        let first = as_acme(None, &[]).expect("node");
+        as_acme(Some("globex"), &[first]).expect_err("another tenant");
+        assert_eq!(count(&runtime, "net"), 1, "versioned: {versioned}");
+    }
+}
+
+#[test]
+fn a_node_without_policies_keeps_its_edges() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    root(&runtime, &["CREATE GRAPH net"]);
+    let first = node_with_edges(&runtime, "a", None, &[]).expect("node");
+    let second = node_with_edges(&runtime, "b", None, &[first]).expect("node");
+    node_with_edges(&runtime, "c", None, &[first, second]).expect("node");
+    assert_eq!(edges_seen(&runtime), 3);
+}
+
 #[test]
 fn a_graph_insert_must_satisfy_the_policy() {
     for protection in [

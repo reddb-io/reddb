@@ -99,6 +99,38 @@ pub(crate) fn ensure_insert_node_rls(
     ensure_insert_entity_rls(runtime, &input.collection, &candidate)
 }
 
+/// The property that names the tenant of a node, with its value. An edge that
+/// comes with the node belongs to the same tenant.
+fn tenant_field(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    properties: &[(String, Value)],
+) -> RedDBResult<Option<(String, Value)>> {
+    use crate::runtime::impl_dml_support::{dotted_tenant_text, merge_dotted_tenant};
+    let Some(column) = runtime.tenant_column(collection) else {
+        return Ok(None);
+    };
+    let (root, tail) = match column.split_once('.') {
+        Some((root, tail)) => (root, Some(tail)),
+        None => (column.as_str(), None),
+    };
+    let Some((name, value)) = properties
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(root))
+    else {
+        return Ok(None);
+    };
+    let Some(tail) = tail else {
+        return Ok(Some((name.clone(), value.clone())));
+    };
+    // Only the tenant, not what else this property holds.
+    let Some(tenant) = dotted_tenant_text(value, tail)? else {
+        return Ok(None);
+    };
+    let value = merge_dotted_tenant(Value::Null, tail, &tenant)?;
+    Ok(Some((name.clone(), value)))
+}
+
 /// [`ensure_insert_entity_rls`] for an edge, before it is stored.
 pub(crate) fn ensure_insert_edge_rls(
     runtime: &RedDBRuntime,
@@ -2080,9 +2112,29 @@ impl RedDBRuntime {
             crate::runtime::memory_admission::estimate_row_growth(&input.properties)
                 .saturating_add(vector_bytes as u64),
         )?;
+        // Each edge is a row of its own. It is checked and completed like one,
+        // before anything is stored. The node is not there yet, so a policy that
+        // looks it up with a subquery refuses the edge, and with it the node.
+        let id = db.store().next_entity_id();
+        let tenant = tenant_field(self, &input.collection, &input.properties)?;
+        let mut edges = Vec::with_capacity(input.node_links.len());
+        for link in input.node_links {
+            let mut edge = CreateEdgeInput {
+                collection: input.collection.clone(),
+                label: link.edge_label,
+                from: id,
+                to: link.target,
+                weight: Some(link.weight),
+                properties: tenant.iter().cloned().collect(),
+                metadata: Vec::new(),
+            };
+            self.check_edge_insert(&mut edge)?;
+            contract.apply_default_ttl(&mut edge.metadata);
+            edges.push((edge, link.weight));
+        }
         let mut metadata = input.metadata;
         contract.apply_default_ttl(&mut metadata);
-        let mut builder = db.node(&input.collection, &input.label);
+        let mut builder = db.node(&input.collection, &input.label).id(id);
 
         if let Some(node_type) = input.node_type {
             builder = builder.node_type(node_type);
@@ -2108,9 +2160,10 @@ impl RedDBRuntime {
             builder = builder.link_to_table(link.key, link.table);
         }
 
-        let with_links = !input.node_links.is_empty();
-        for link in input.node_links {
-            builder = builder.link_to_weighted(link.target, link.edge_label, link.weight);
+        let with_links = !edges.is_empty();
+        for (edge, weight) in edges {
+            builder =
+                builder.link_to_with(edge.to, edge.label, weight, edge.properties, edge.metadata);
         }
 
         let id = builder.save_with_mvcc(
@@ -2133,6 +2186,9 @@ impl RedDBRuntime {
                 .filter(|link| link.ref_type == crate::storage::RefType::RelatedTo)
                 .map(|link| link.target)
                 .collect();
+            for edge in &edges {
+                refresh_context_index(&db, &input.collection, *edge)?;
+            }
             self.cdc_emit_insert_batch_no_cache_invalidate(
                 &input.collection,
                 &edges,
@@ -2666,6 +2722,9 @@ impl RuntimeEntityPort for RedDBRuntime {
             &format!("node '{}'", input.collection),
         )?;
         ensure_non_tree_reserved_metadata_entries(&input.metadata)?;
+        for link in &input.node_links {
+            ensure_non_tree_structural_edge_label(&link.edge_label)?;
+        }
         self.create_node_unchecked(input)
     }
 
@@ -2900,10 +2959,12 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn patch_entity(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput> {
+        self.check_patch_by_id(&input)?;
         self.patch_entity_inner(input, None)
     }
 
     fn delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
+        self.check_change_by_id(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
         self.delete_entity_inner(input, None)
     }
 }
@@ -3060,6 +3121,15 @@ impl RedDBRuntime {
             self.emit_insert_events_for_collection(&input.collection, &[output.id], &[lsn])?;
         }
         Ok(output)
+    }
+
+    /// Writes fields that the server derives from a row back into it. No client
+    /// asked for this change, so it is also done in an append-only table.
+    pub(crate) fn patch_derived_fields(
+        &self,
+        input: PatchEntityInput,
+    ) -> RedDBResult<CreateEntityOutput> {
+        self.patch_entity_inner(input, None)
     }
 
     /// Only the review worker can resolve a pending row. Public mutations

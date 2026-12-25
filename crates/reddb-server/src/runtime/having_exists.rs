@@ -692,6 +692,8 @@ fn conditions(predicate: Expr) -> Filter {
             op: CompareOp::Eq,
             rhs: *rhs,
         },
+        // So does a part of a row policy that can fail.
+        part if super::rule_columns::holds_guard(&part) => super::rule_columns::guarded_whole(part),
         lhs => Filter::CompareExpr {
             lhs,
             op: CompareOp::Eq,
