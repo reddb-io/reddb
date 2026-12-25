@@ -338,6 +338,17 @@ impl LoggedOutbox {
     }
 }
 
+/// The client learns why the log refused its statement, a full disk for
+/// example. It can't read the text of an internal error.
+fn log_refused(error: crate::storage::StoreError) -> RedDBError {
+    match error {
+        crate::storage::StoreError::Io(error) => {
+            RedDBError::Engine(format!("the change could not be logged: {error}"))
+        }
+        other => RedDBError::Internal(other.to_string()),
+    }
+}
+
 /// A large statement gets several outbox rows, so that no single one has to
 /// hold all of its records.
 fn split_outbox(records: Vec<DurableLogicalRecord>) -> Vec<Vec<DurableLogicalRecord>> {
@@ -2087,7 +2098,7 @@ impl RedDBRuntime {
         if records.is_empty() {
             store
                 .append_deferred_store_wal_actions(actions)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(log_refused)?;
             return Ok(LoggedRecords::default());
         }
         let _publication = self.inner.logical_publication.lock();
@@ -2226,7 +2237,7 @@ impl RedDBRuntime {
                         .apply_replayed_action(&outbox.removal(), true)
                         .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
                 }
-                return Err(RedDBError::Internal(error.to_string()));
+                return Err(log_refused(error));
             }
         };
         self.inner
@@ -2279,7 +2290,7 @@ impl RedDBRuntime {
                 self.forget_pending_outboxes(logged.outboxes.iter().map(|outbox| outbox.last_lsn));
                 // A later writer may have left its durable record to this one.
                 let _ = self.publish_ready_outboxes_fast();
-                return Err(RedDBError::Internal(error.to_string()));
+                return Err(log_refused(error));
             }
             if !logged.retired_deletes.is_empty() {
                 let _storage = store.vault_publication_lock.lock();
