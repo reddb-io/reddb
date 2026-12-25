@@ -111,6 +111,20 @@ pub(super) fn set_catchup_pass_hook(
     CatchupPassHookGuard
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once, at the end of the next change of a staged tree.
+    static STAGED_CHANGE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_staged_change_hook() {
+    if let Some(hook) = STAGED_CHANGE_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// How often a checkpoint looks for collections to copy ahead.
 const COPY_ROUNDS_MAX: usize = 3;
 
@@ -1635,6 +1649,7 @@ impl UnifiedStore {
             }
         }
         if again {
+            self.end_staged_changes()?;
             return Ok(true);
         }
         // Writers went on with the first of them while the others were copied,
@@ -1654,6 +1669,11 @@ impl UnifiedStore {
                     )?;
                 }
             }
+        }
+
+        // The large rows of a delta need an epoch of their own.
+        if !prepared.collections.is_empty() {
+            self.end_staged_changes()?;
         }
 
         // Phase 2b (`M-14` `c3`): pre-verify WAL images and pre-sort/probe
@@ -1947,44 +1967,94 @@ impl UnifiedStore {
         &self,
         batches: &[(&Arc<BTree>, &[(Vec<u8>, Vec<u8>)])],
     ) -> Result<(), StoreError> {
+        let trees: Vec<_> = batches
+            .iter()
+            .filter(|(_, records)| !records.is_empty())
+            .map(|(tree, _)| Arc::clone(tree))
+            .collect();
+        self.change_staged_trees(trees, || {
+            for (tree, records) in batches {
+                tree.bulk_insert_sorted(records)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Change trees that only this preparation knows, while the writers go on.
+    ///
+    /// They stop only for the start of a page ownership epoch. It stays open
+    /// from one change to the next, until another writer of pages needs one of
+    /// its own or `end_staged_changes` ends it: a batch of 8 MiB held them for
+    /// its pages and several syncs, and a copy of 400,000 rows left them a
+    /// third of their speed for six seconds.
+    fn change_staged_trees(
+        &self,
+        trees: Vec<Arc<BTree>>,
+        change: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let commit = self.commit.as_ref().expect("logged checkpoint");
-        // Pre-drain any large pending WAL burst BEFORE acquiring
-        // `vault_publication_lock` so foreground writers aren't stalled behind
-        // an unrelated group-commit fsync.
-        commit.force_sync().map_err(StoreError::Io)?;
-        let _publication = self.vault_publication_lock.lock();
-        self.end_prewrite_epoch()?;
         let pager = self.pager.as_ref().expect("paged checkpoint");
-        let _ownership = pager.lock_ownership_mutations();
+        // No page gets ahead of the log of the rows in it.
         commit.force_sync().map_err(StoreError::Io)?;
-        let epoch = commit
-            .next_page_ownership_epoch(self)
-            .map_err(StoreError::Io)?;
-        commit
-            .begin_page_ownership_epoch(self, epoch)
-            .map_err(StoreError::Io)?;
-        struct Fence<'a>(&'a Pager, bool);
-        impl Drop for Fence<'_> {
+        let epoch = match self.volume_deltas.resume_prewrite_streaming() {
+            Some(epoch) => epoch,
+            None => {
+                let _publication = self.vault_publication_lock.lock();
+                self.end_prewrite_epoch()?;
+                let _ownership = pager.lock_ownership_mutations();
+                let epoch = commit
+                    .next_page_ownership_epoch(self)
+                    .map_err(StoreError::Io)?;
+                commit
+                    .begin_page_ownership_epoch(self, epoch)
+                    .map_err(StoreError::Io)?;
+                let started = self.volume_deltas.begin_prewrite_streaming(epoch);
+                debug_assert!(started, "the publication lock keeps others out");
+                epoch
+            }
+        };
+        // Whoever holds the publication lock may wait for the end of this
+        // change. It must not take that lock.
+        struct Change<'a> {
+            store: &'a UnifiedStore,
+            pager: &'a Pager,
+            epoch: u64,
+            complete: bool,
+        }
+        impl Drop for Change<'_> {
             fn drop(&mut self) {
-                if self.1 {
-                    self.0.fence_interrupted_ownership();
+                let epochs = &self.store.volume_deltas;
+                if self.complete {
+                    epochs.finish_prewrite_streaming(self.epoch, Vec::new());
+                } else {
+                    self.pager.fence_interrupted_ownership();
+                    epochs.fail_prewrite_streaming(self.epoch);
                 }
             }
         }
-        let mut fence = Fence(pager, true);
-        for &(tree, records) in batches {
-            if !records.is_empty() {
-                tree.bulk_insert_sorted(records)
-                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                self.retire_btree(Arc::clone(tree));
-            }
+        let mut running = Change {
+            store: self,
+            pager,
+            epoch,
+            complete: false,
+        };
+        change()?;
+        // The next catalog names them, so that their pages come back if this
+        // preparation is not used.
+        for tree in trees {
+            self.retire_btree(tree);
         }
-        self.flush_paged_registry()?;
-        commit
-            .finish_count_batch_ownership_epoch(self, epoch)
-            .map_err(StoreError::Io)?;
-        fence.1 = false;
+        #[cfg(test)]
+        fire_staged_change_hook();
+        running.complete = true;
         Ok(())
+    }
+
+    /// End the epoch that `change_staged_trees` left open, if it is still.
+    fn end_staged_changes(&self) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        self.end_prewrite_epoch()
     }
 
     fn apply_staged_catchup(
@@ -2039,59 +2109,28 @@ impl UnifiedStore {
         deletes: &[EntityId],
         postings: Option<PostingPlan<'_>>,
     ) -> Result<(), StoreError> {
-        let touched_posting_trees: Vec<Arc<BTree>> = postings
+        let mut trees: Vec<Arc<BTree>> = postings
             .as_ref()
             .map(|p| p.trees().into_iter().map(Arc::clone).collect())
             .unwrap_or_default();
-        let commit = self.commit.as_ref().expect("logged checkpoint");
-        commit.force_sync().map_err(StoreError::Io)?;
-        let _publication = self.vault_publication_lock.lock();
-        self.end_prewrite_epoch()?;
-        let pager = self.pager.as_ref().expect("paged checkpoint");
-        let _ownership = pager.lock_ownership_mutations();
-        commit.force_sync().map_err(StoreError::Io)?;
-        let epoch = commit
-            .next_page_ownership_epoch(self)
-            .map_err(StoreError::Io)?;
-        commit
-            .begin_page_ownership_epoch(self, epoch)
-            .map_err(StoreError::Io)?;
-        struct Fence<'a>(&'a Pager, bool);
-        impl Drop for Fence<'_> {
-            fn drop(&mut self) {
-                if self.1 {
-                    self.0.fence_interrupted_ownership();
-                }
+        if !upserts.is_empty() || !deletes.is_empty() {
+            trees.push(Arc::clone(tree));
+        }
+        self.change_staged_trees(trees, || {
+            if !upserts.is_empty() {
+                tree.upsert_batch_sorted(upserts)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
             }
-        }
-        let mut fence = Fence(pager, true);
-        let touched_primary = !upserts.is_empty() || !deletes.is_empty();
-        if !upserts.is_empty() {
-            tree.upsert_batch_sorted(upserts)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        for id in deletes {
-            let _ = tree
-                .delete(&id.raw().to_be_bytes())
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        if touched_primary {
-            self.retire_btree(Arc::clone(tree));
-        }
-        if let Some(postings) = postings {
-            if !postings.is_empty() {
+            for id in deletes {
+                let _ = tree
+                    .delete(&id.raw().to_be_bytes())
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            }
+            if let Some(postings) = postings.filter(|postings| !postings.is_empty()) {
                 let _ = postings.apply()?;
-                for index_tree in touched_posting_trees {
-                    self.retire_btree(index_tree);
-                }
             }
-        }
-        self.flush_paged_registry()?;
-        commit
-            .finish_count_batch_ownership_epoch(self, epoch)
-            .map_err(StoreError::Io)?;
-        fence.1 = false;
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -3498,6 +3537,8 @@ mod tests {
             const GROWN: i64 = 7_000;
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("many.rdb");
+            // Otherwise they all wait for a long log.
+            super::super::checkpoint_delta::save_by_deltas_only_for_test(true);
             let small: Vec<String> = (0..8).map(|n| format!("small_{n}")).collect();
             let mut rows = LARGE;
             {
@@ -3546,6 +3587,47 @@ mod tests {
             }
             drop(rt);
             assert_scrub_clean(&path, "many tables copied beside a writer");
+        });
+    }
+
+    /// A copy writes its pages in batches, and each of them held the writers
+    /// to its end.
+    #[test]
+    fn a_writer_does_not_wait_for_the_pages_of_a_copy() {
+        run_with_server_stack(|| {
+            const ROWS: i64 = 2_000;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("beside.rdb");
+            {
+                let rt = open_disk_runtime(&path);
+                table_with_rows(&rt, "t", ROWS);
+                let (written, answer) = std::sync::mpsc::channel();
+                let writer = rt.clone();
+                STAGED_CHANGE_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        std::thread::Builder::new()
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                insert_rows(&writer, "t", ROWS..ROWS + 1);
+                                written.send(()).expect("the test waits");
+                            })
+                            .expect("writer");
+                        answer
+                            .recv_timeout(Duration::from_secs(20))
+                            .expect("an INSERT waits for the pages of the copy");
+                    }))
+                });
+                rt.checkpoint().expect("checkpoint");
+                assert!(
+                    STAGED_CHANGE_HOOK.with(|slot| slot.borrow().is_none()),
+                    "nothing was copied ahead"
+                );
+                rt.graceful_shutdown(false).expect("shutdown");
+            }
+            let rt = open_disk_runtime(&path);
+            assert_rows(&rt, "t", ROWS + 1);
+            drop(rt);
+            assert_scrub_clean(&path, "an INSERT beside the pages of a copy");
         });
     }
 
