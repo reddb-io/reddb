@@ -2544,7 +2544,7 @@ impl SegmentManager {
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.state().is_writable() {
-                let overflow = ids.len() > super::segment::CHECKPOINT_MUTATIONS_MAX;
+                let overflow = ids.len() > super::segment::CHECKPOINT_ROWS_PLANNED;
                 let mut touched = false;
                 for &id in ids {
                     if growing.set_xmax_in_place_no_clone(id, stamp, branch_epoch, !overflow) {

@@ -288,7 +288,7 @@ impl PrimaryChanges {
     fn prepend(&mut self, prior: &Self) {
         if prior.after != Some(self.before)
             || prior.replacements.len() + self.replacements.len()
-                > super::segment::CHECKPOINT_MUTATIONS_MAX
+                > super::segment::CHECKPOINT_ROWS_PLANNED
         {
             return;
         }
