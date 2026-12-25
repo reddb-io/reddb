@@ -1841,10 +1841,11 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
         fill_side(&runtime, next, 256);
         next += 256;
     }
-    LOG_LIMIT_IGNORED.with(|ignored| ignored.set(false));
+    // This statement too: the checkpoint under test is the one below.
     runtime
         .execute_query("UPDATE ratings SET score = score + 1 WHERE id < 10")
         .expect("change ratings");
+    LOG_LIMIT_IGNORED.with(|ignored| ignored.set(false));
     let scan = HeldScan::start(&runtime, None);
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1_500));

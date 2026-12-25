@@ -3902,24 +3902,30 @@ mod tests {
     /// those rows changed more index entries than a delta took, so every
     /// checkpoint copied the whole table with its writers waiting.
     #[test]
-    fn updates_of_a_table_with_many_indexes_never_copy_it() {
-        const MIB: u64 = 1024 * 1024;
-        for (indexes, memory) in [
-            (7, 256 * MIB),
-            (8, 256 * MIB),
-            (12, 256 * MIB),
-            (12, 2048 * MIB),
-        ] {
-            let (checkpoints, copied) = update_a_table_with_indexes(indexes, memory, 8, 16_000);
-            assert!(
-                checkpoints >= 2,
-                "{indexes} indexes, {memory} bytes: {checkpoints} checkpoints by volume"
-            );
-            assert!(
-                copied.is_empty(),
-                "{indexes} indexes, {memory} bytes: {copied:?}"
-            );
-        }
+    fn updates_of_a_table_with_seven_indexes_never_copy_it() {
+        updates_never_copy_it(7, 256);
+    }
+
+    #[test]
+    fn updates_of_a_table_with_eight_indexes_never_copy_it() {
+        updates_never_copy_it(8, 256);
+    }
+
+    #[test]
+    fn updates_of_a_table_with_twelve_indexes_never_copy_it() {
+        updates_never_copy_it(12, 256);
+    }
+
+    #[test]
+    fn updates_of_a_table_with_twelve_indexes_and_more_memory_never_copy_it() {
+        updates_never_copy_it(12, 2_048);
+    }
+
+    fn updates_never_copy_it(indexes: usize, mebibytes: u64) {
+        let memory = mebibytes * 1024 * 1024;
+        let (checkpoints, copied) = update_a_table_with_indexes(indexes, memory, 8, 16_000);
+        assert!(checkpoints >= 2, "{checkpoints} checkpoints by volume");
+        assert!(copied.is_empty(), "{copied:?}");
     }
 
     /// How long the keys are is known after the first delta that was too
