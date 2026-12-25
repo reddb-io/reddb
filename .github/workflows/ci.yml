@@ -85,6 +85,8 @@ jobs:
               for kind in ${which//_/ }; do options+=(--only "$kind"); done
               exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
             probe-short) exec python3 -u scripts/probe-short-way.py --binary bin/red --dir out ;;
+            mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out ${SEED:+--seed "$SEED"} ;;
+            control-mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out --must-find ${SEED:+--seed "$SEED"} ;;
             kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
             control-kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" --must-find ;;
             cuts*|control-cuts*)     # one recording, many power cuts
