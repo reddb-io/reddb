@@ -924,6 +924,8 @@ impl crate::RedDBRuntime {
             wait_us: lock_wait_us,
             hold_started: lock_hold_started,
         };
+        // Another checkpoint may have ended while this statement got here.
+        outgrowing.take_if(|trigger| trigger.is_outdated());
         if let Some(trigger) = outgrowing.as_mut() {
             trigger.mark_started();
         }
@@ -4450,6 +4452,42 @@ mod tests {
         });
         drop(store);
         verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_401), ("side_tbl", 2_002)], true);
+    }
+
+    /// A statement that counted the rows while a checkpoint saved them asked
+    /// for another one, and every writer of the table waited for that too.
+    #[test]
+    fn rows_that_a_checkpoint_saved_meanwhile_ask_for_no_other_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("saved_meanwhile.rdb");
+        let rt = pacing_runtime(&path);
+        rt.execute_query("CREATE TABLE hot_tbl (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+        insert_pacing_rows(&rt, "hot_tbl", 1, 33_000);
+        rt.checkpoint().expect("publish hot_tbl");
+        let store = rt.db().store();
+        // No other checkpoint by volume begins during the inserts.
+        let hold = store
+            .claim_volume_delta_handoff_for_test("hot_tbl")
+            .expect("hold");
+        insert_pacing_rows(&rt, "hot_tbl", 33_001, 14_000);
+        drop(hold);
+        store.reset_delta_sample_clock_for_test();
+        let trigger = store
+            .collection_outgrowing_its_delta()
+            .expect("a checkpoint is due");
+        assert!(!trigger.is_outdated());
+
+        rt.checkpoint().expect("the checkpoint that runs meanwhile");
+        rt.execute_query("INSERT INTO hot_tbl (id, v) VALUES (47001, 1)")
+            .expect("a write since");
+        assert!(trigger.is_outdated());
+        assert!(trigger
+            .try_into_volume_delta_handoff(store.clone())
+            .is_err());
+        assert!(!store.is_volume_delta_in_flight("hot_tbl"));
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_001)], false);
     }
 
     #[test]
