@@ -1750,6 +1750,7 @@ impl RedDBRuntime {
     pub(crate) fn flush_applied_entity_mutation(
         &self,
         applied: &AppliedEntityMutation,
+        records: Option<crate::runtime::transactional_replication::StatementRecords<'_>>,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
     ) -> RedDBResult<()> {
         let store = self.db().store();
@@ -1886,6 +1887,10 @@ impl RedDBRuntime {
             &applied.collection,
             crate::runtime::MutationTestPhase::BeforeEvents,
         );
+        if let Some(records) = records {
+            // They were logged with the row. Only the event is missing.
+            return records.announce_update(&applied.collection, &applied.entity, changed_columns);
+        }
         self.cdc_emit_prebuilt_with_columns(
             crate::replication::cdc::ChangeOperation::Update,
             &applied.collection,
@@ -1930,13 +1935,22 @@ impl RedDBRuntime {
                 .map_or(applied.id, |entity| entity.id)],
         )?;
         let _reservation = self.admit_entity_mutation(&applied)?;
-        self.persist_applied_entity_mutations(std::slice::from_ref(&applied))?;
+        let mut records = self.statement_records(1);
+        if let Some(records) = &mut records {
+            self.persist_updates_with_records(
+                std::slice::from_ref(&applied),
+                |_, _, _| "entity",
+                records,
+            )?;
+        } else {
+            self.persist_applied_entity_mutations(std::slice::from_ref(&applied))?;
+        }
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             &applied.collection,
             crate::runtime::MutationTestPhase::StoragePublished,
         );
-        self.flush_applied_entity_mutation(&applied, topology_guard)?;
+        self.flush_applied_entity_mutation(&applied, records, topology_guard)?;
         // The reply carries fields the caller did not write.
         let shown = self
             .denied_columns(&applied.collection)
