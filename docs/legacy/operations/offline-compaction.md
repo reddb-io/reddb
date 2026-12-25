@@ -50,8 +50,10 @@ primary-key tree, catalog and pending-WAL corruption are not recovered by
 this command. A Vault must authenticate before recovery and again after it is
 copied. Nonempty logical WAL, replication slot or audit files, operational segments and nonempty operational collection
 files are refused because this operation cannot verify them. The compaction qualification boundaries below
-also apply. Recovery also refuses unclassified pages. A failed attempt may leave a diagnostic directory but will not
-publish the output file.
+also apply. Allocated pages that nothing names are left out, because all rows
+were verified without them; `lost_pages` says how many. Recovery refuses such a
+page if it is damaged, or a Vault or metadata page. A failed attempt may leave a
+diagnostic directory but will not publish the output file.
 
 For a legacy paged store with no cross references or physical metadata, the
 following command copies intact collections and intact leaves of damaged
@@ -66,7 +68,8 @@ unknown. A checksum-damaged single-leaf root leaves that collection empty. For
 a multi-page tree, intact parent links, leaf depth, key ordering and surviving
 overflow ownership must verify; records in damaged leaves cannot be recovered.
 Interior damage, system collection damage, unclassified pages (including
-overflow pages whose owner was in a damaged leaf), unauthenticated Vaults,
+overflow pages whose owner was in a damaged leaf, but not column blocks, which
+are copies of rows), unauthenticated Vaults,
 pending recovery, and more recent catalog formats are refused. Validate the
 recovered records and application-level relationships before using them.
 The legacy format does not provide a trusted identity high-water mark after
@@ -127,7 +130,9 @@ Probabilistic WAL deltas are materialized on the recovery copy. Turbo vector
 records are accepted only if the recovered entity contains the exact vector;
 validated turbo snapshots up to 64 MiB are discarded as rebuildable caches.
 Recovery refuses missing or mismatched vector entities, unsupported support
-files, malformed deltas and unclassified non-vector pages. Records already
+files, malformed deltas and pages without an owner that are damaged, or Vault
+or metadata pages. Other pages without an owner are left out; `lost_pages` says
+how many. Records already
 lost before recovery cannot be reconstructed from the WAL. Supported physical metadata
 is verified and copied with its sidecars, and saved Vaults must authenticate
 before publication. A populated adjacent audit log and its rotated archives
