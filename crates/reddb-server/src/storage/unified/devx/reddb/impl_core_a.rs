@@ -1223,6 +1223,9 @@ impl RedDB {
         if self.options.read_only {
             return Ok(());
         }
+        // The upload reads the file without its WAL: no checkpoint may change
+        // a page in place before it ends.
+        let _publication = self.store.lock_publication_for_pages();
         self.flush_local_only()?;
         self.upload_to_remote_backend()?;
         Ok(())

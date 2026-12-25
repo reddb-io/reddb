@@ -1001,13 +1001,6 @@ impl crate::RedDBRuntime {
                 store.note_volume_delta_inline_fallback();
             }
         }
-        if matches!(
-            boundary,
-            CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
-        ) {
-            // Behind the gate or the fence this would stop every other writer.
-            store.wait_for_late_pages();
-        }
         // The gate before the fence, as in every other checkpoint. With the
         // fence first, the statements inside the gate wait for this checkpoint
         // to give the fence back, and it waits for them to leave. A caller at
@@ -1016,7 +1009,15 @@ impl crate::RedDBRuntime {
             boundary,
             CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
         ) {
-            self.index_store_ref().admit_checkpoint()
+            loop {
+                // Behind the gate or the fence this would stop every other
+                // writer. The pages can begin just before the gate closes.
+                store.wait_for_late_pages();
+                let admission = self.index_store_ref().admit_checkpoint();
+                if admission.is_none() || !store.writes_late_pages() {
+                    break admission;
+                }
+            }
         } else {
             None
         };

@@ -13,7 +13,7 @@ jobs:
   crash:
     name: Slices, crash tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
@@ -45,6 +45,13 @@ jobs:
           sed -i 's/page\.as_bytes() != image\.as_bytes()/page.as_bytes()[..64] != image.as_bytes()[..64]/' crates/reddb-engine/src/storage/pager.rs; git diff --stat
           cargo test --locked -p reddb-io-server --lib -- a_kill_between_the_slices > torn.txt 2>&1
           grep -E -A4 "^test |panicked at|test result|^error" torn.txt | cut -c1-300 | sed 's/^/header only: /'
+          # The three repairs of the review, each taken out: its test must fail.
+          git checkout -q -- crates
+          sed -i '/fn create_named_export/,/copy_physical_export/{/lock_publication_for_pages/d}' crates/reddb-server/src/storage/unified/devx/reddb/impl_registry.rs
+          sed -i '/fn truncate_behind_writers/,/^    }/s/ == 2 {/ == 9 {/' $P/commit.rs
+          sed -i 's/if already_owned || !store\.writes_late_pages() {/if true {/; s/let publication = store\.vault_publication_lock\.lock();$/let publication = store.lock_publication_for_pages();/' crates/reddb-server/src/runtime/impl_catalog_accessors.rs; git diff --stat
+          cargo test --locked -p reddb-io-server --lib -- no_checkpoint_changes_the_file a_definition_before_the_cut comes_to_the_gate_too_late > review.txt 2>&1
+          grep -E -A4 "^test |panicked at|test result|^error" review.txt | cut -c1-300 | sed 's/^/without the review: /'
           # A step that shows a failed test must not end green.
           bad=0
           for f in new again1 again2 again3 late engine log; do
@@ -52,6 +59,7 @@ jobs:
           done
           grep -q "test result: FAILED. 0 passed; [2-9] failed" old.txt || { echo "NOT GREEN: a test passes without its repair"; bad=1; }
           grep -q "test result: FAILED. 0 passed; 1 failed" torn.txt && grep -q "half-written pages: true" torn.txt || { echo "NOT GREEN: half-written pages are not noticed"; bad=1; }
+          grep -q "test result: FAILED. 0 passed; 3 failed" review.txt || { echo "NOT GREEN: a test passes without its repair of the review"; bad=1; }
           exit $bad
   wide:
     name: Slices, checkpoint tests

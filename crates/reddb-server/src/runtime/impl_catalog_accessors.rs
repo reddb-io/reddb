@@ -334,16 +334,29 @@ impl RedDBRuntime {
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
-        if !store.vault_publication_lock.is_owned_by_current_thread() {
-            store.wait_for_late_pages();
-        }
-        checkpoint_phase(started, "wait_for_admission");
-        let mut admission = self.index_store_ref().admit_checkpoint();
-        checkpoint_phase(started, "wait_for_publication");
         let already_owned = store.vault_publication_lock.is_owned_by_current_thread();
-        let lock_wait_started = std::time::Instant::now();
-        let publication = store.lock_publication_for_pages();
-        let lock_wait_us = lock_wait_started.elapsed().as_micros() as u64;
+        let mut lock_wait = std::time::Duration::ZERO;
+        let (mut admission, publication) = loop {
+            if !already_owned {
+                store.wait_for_late_pages();
+                #[cfg(test)]
+                store.pause_for_test("gate");
+            }
+            checkpoint_phase(started, "wait_for_admission");
+            let admission = self.index_store_ref().admit_checkpoint();
+            checkpoint_phase(started, "wait_for_publication");
+            let lock_wait_started = std::time::Instant::now();
+            let publication = store.vault_publication_lock.lock();
+            lock_wait += lock_wait_started.elapsed();
+            if already_owned || !store.writes_late_pages() {
+                break (admission, publication);
+            }
+            // Another checkpoint released the writers in between. They go on
+            // until its pages are on disk.
+            drop(publication);
+            drop(admission);
+        };
+        let lock_wait_us = lock_wait.as_micros() as u64;
         let lock_hold_started = std::time::Instant::now();
         checkpoint_phase(started, "snapshot_indexes");
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
