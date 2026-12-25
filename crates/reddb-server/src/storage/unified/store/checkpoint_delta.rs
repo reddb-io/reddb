@@ -997,6 +997,21 @@ impl VolumeDeltaCoordinator {
         true
     }
 
+    /// Go on with an epoch that is open and has no pages for its checkpoint
+    /// to adopt. Not with one that somebody else ended in the meantime.
+    pub(super) fn resume_prewrite_streaming(&self) -> Option<u64> {
+        let mut state = self.state.lock();
+        let epoch = match &state.prewrite {
+            PrewriteEpochState::Ready { epoch, page_ids } if page_ids.is_empty() => *epoch,
+            _ => return None,
+        };
+        state.prewrite = PrewriteEpochState::Streaming {
+            epoch,
+            cancel_requested: false,
+        };
+        Some(epoch)
+    }
+
     pub(super) fn is_prewrite_cancel_requested(&self, epoch: u64) -> bool {
         !matches!(
             self.state.lock().prewrite,
