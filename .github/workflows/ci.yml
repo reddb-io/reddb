@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 0be0b48bce40d71b1ef35c681b75f153b8716040
+          ref: 680ade901f4aa7bef3c86e84e41f9e891a1e9959
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -42,7 +42,7 @@ jobs:
         run: if cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test wal_vfs -E 'test(records_read_at_a_start) | test(a_log_that_cannot_be_flushed)'; then exit 1; fi
       - name: Data file, must fail
         if: always()
-        run: if cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(a_failed_final_sync_stops_later_writes)'; then exit 1; fi
+        run: if cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(a_failed_header_sync_stops_later_writes)'; then exit 1; fi
   all:
     name: Log at a start, all server tests
     runs-on: ubuntu-latest
@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 4f95e8e3fe84f1256bbbd5943f933ae157def944
+          ref: caebc78bcfb0d4f318c469976172e94ebabb46b6
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -82,7 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 4f95e8e3fe84f1256bbbd5943f933ae157def944
+          ref: caebc78bcfb0d4f318c469976172e94ebabb46b6
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -112,7 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 4f95e8e3fe84f1256bbbd5943f933ae157def944
+          ref: caebc78bcfb0d4f318c469976172e94ebabb46b6
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
