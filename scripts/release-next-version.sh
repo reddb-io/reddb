@@ -7,9 +7,9 @@
 # The current folder is the checkout that `changesets/action` leaves behind:
 # HEAD is the commit it pushed to the branch of the version PR.
 #
-# Pushes and pull requests made with the workflow token start no other
-# workflow, only a dispatch does. So this script starts the checks of the
-# version PR and the release itself.
+# Pushes made with the workflow token start no other workflow, only a dispatch
+# does. So this script starts the release itself, and the checks of the version
+# PR too: without the secret RELEASE_PAT its branch is pushed with that token.
 set -euo pipefail
 
 pr="${1:?the number of the version PR}"
