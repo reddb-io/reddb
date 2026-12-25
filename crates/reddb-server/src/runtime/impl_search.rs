@@ -727,6 +727,7 @@ impl RedDBRuntime {
         k: usize,
         min_score: f32,
     ) -> RedDBResult<Vec<SimilarResult>> {
+        let _view = self.read_view()?;
         self.require_search_collection_visible(collection)?;
         crate::application::collection_contract_enforcer::ensure_collection_model_read(
             &self.db(),
@@ -764,6 +765,7 @@ impl RedDBRuntime {
         n_lists: usize,
         n_probes: Option<usize>,
     ) -> RedDBResult<RuntimeIvfSearchResult> {
+        let view = self.read_view()?;
         self.require_search_collection_visible(collection)?;
         crate::application::collection_contract_enforcer::ensure_collection_model_read(
             &self.db(),
@@ -776,24 +778,21 @@ impl RedDBRuntime {
         let manager = store
             .get_collection(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.to_string()))?;
-        let snapshot = crate::runtime::impl_core::capture_current_snapshot();
         let rls_enabled = self.is_rls_enabled(collection);
         let mut rls_cache = HashMap::new();
 
         let cold_cursor = {
             let _publication = store.vault_publication_lock.lock();
-            manager.try_paged_entity_cursor(snapshot.clone())?
+            manager.try_paged_entity_cursor(Some(view.snapshot.clone()))?
         };
         let mut vectors: Vec<(u64, Vec<f32>)> = Vec::new();
         if let Some(cursor) = cold_cursor {
             for record in cursor {
                 let (entity, metadata) = record?;
-                if (snapshot.is_none() && entity.xmax != 0)
-                    || !crate::runtime::impl_core::entity_visible_with_context(
-                        snapshot.as_ref(),
-                        &entity,
-                    )
-                {
+                if !crate::runtime::impl_core::entity_visible_with_context(
+                    Some(&view.snapshot),
+                    &entity,
+                ) {
                     continue;
                 }
                 if rls_enabled
@@ -814,7 +813,7 @@ impl RedDBRuntime {
             }
         } else {
             vectors = manager
-                .scan(snapshot.as_ref(), |_| true)
+                .scan(Some(&view.snapshot), |_| true)
                 .into_iter()
                 .filter(|entity| {
                     !rls_enabled
@@ -938,6 +937,7 @@ impl RedDBRuntime {
         capabilities: Option<Vec<String>>,
         limit: Option<usize>,
     ) -> RedDBResult<DslQueryResult> {
+        let view = self.read_view()?;
         let started = std::time::Instant::now();
         let query = query.trim().to_string();
         if query.is_empty() {
@@ -960,7 +960,6 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let fetch_limit = result_limit.saturating_mul(2).max(32);
-        let snapshot = crate::runtime::impl_core::capture_current_snapshot();
         let mut rls_cache = HashMap::new();
 
         // Use the dedicated ContextIndex instead of _mm_index metadata
@@ -973,7 +972,7 @@ impl RedDBRuntime {
                 if !self.search_entity_allowed(
                     &hit.collection,
                     &entity,
-                    snapshot.as_ref(),
+                    &view.snapshot,
                     &mut rls_cache,
                 ) {
                     continue;
@@ -995,11 +994,11 @@ impl RedDBRuntime {
                     let Some(manager) = store.get_collection(&collection) else {
                         continue;
                     };
-                    Self::visit_search_rows(&store, &manager, snapshot.as_ref(), |entity| {
+                    Self::visit_search_rows(&store, &manager, Some(&view.snapshot), |entity| {
                         if !self.search_entity_allowed(
                             &collection,
                             &entity,
-                            snapshot.as_ref(),
+                            &view.snapshot,
                             &mut rls_cache,
                         ) {
                             return true;
@@ -1073,6 +1072,7 @@ impl RedDBRuntime {
         capabilities: Option<Vec<String>>,
         limit: Option<usize>,
     ) -> RedDBResult<DslQueryResult> {
+        let view = self.read_view()?;
         let started = std::time::Instant::now();
         let index = index.trim().to_string();
         let value = value.trim().to_string();
@@ -1122,7 +1122,6 @@ impl RedDBRuntime {
             );
         }
 
-        let snapshot = crate::runtime::impl_core::capture_current_snapshot();
         let mut rls_cache = HashMap::new();
         let matches: Vec<ScoredMatch> = hits
             .into_iter()
@@ -1133,7 +1132,7 @@ impl RedDBRuntime {
                         self.search_entity_allowed(
                             &hit.collection,
                             &entity,
-                            snapshot.as_ref(),
+                            &view.snapshot,
                             &mut rls_cache,
                         )
                         .then_some(ScoredMatch {
@@ -1177,6 +1176,7 @@ impl RedDBRuntime {
         limit: Option<usize>,
         fuzzy: bool,
     ) -> RedDBResult<DslQueryResult> {
+        let view = self.read_view()?;
         let started = std::time::Instant::now();
         let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections);
@@ -1193,7 +1193,6 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         let limit = limit.map(|limit| limit.max(1));
-        let snapshot = super::execution_context::capture_current_snapshot();
         let mut rls_cache = HashMap::new();
         let mut result = DslQueryResult {
             matches: Vec::new(),
@@ -1232,11 +1231,11 @@ impl RedDBRuntime {
             let columns = columns.as_deref().map(Vec::as_slice);
             let stored = super::StoredRows::of(&self.inner.db.snapshot(), &collection);
             let found = builder
-                .execute_filtered(&store, snapshot.as_ref(), &stored, |entity| {
+                .execute_filtered(&store, Some(&view.snapshot), &stored, |entity| {
                     if !self.search_entity_allowed(
                         &collection,
                         entity,
-                        snapshot.as_ref(),
+                        &view.snapshot,
                         &mut rls_cache,
                     ) {
                         return false;
@@ -1293,7 +1292,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         entity: &UnifiedEntity,
-        snap_ctx: Option<&crate::runtime::impl_core::SnapshotContext>,
+        snapshot: &crate::runtime::impl_core::SnapshotContext,
         rls_cache: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
     ) -> bool {
         use crate::runtime::impl_core::entity_visible_with_context;
@@ -1301,7 +1300,7 @@ impl RedDBRuntime {
         if !self.search_collection_visible(collection) {
             return false;
         }
-        if !entity_visible_with_context(snap_ctx, entity) {
+        if !entity_visible_with_context(Some(snapshot), entity) {
             return false;
         }
         if let Some(denied) = self.denied_columns(collection) {
@@ -1390,20 +1389,7 @@ impl RedDBRuntime {
     }
 
     pub fn search_context(&self, input: SearchContextInput) -> RedDBResult<ContextSearchResult> {
-        // Direct API calls need the same transaction/savepoint view as RQL.
-        // Nested reads inherit the existing statement snapshot.
-        let _scope = if crate::runtime::impl_core::capture_current_snapshot().is_none() {
-            use super::statement_frame::{StatementExecutionFrame, StatementIdentity};
-            Some(
-                StatementExecutionFrame::build(
-                    self,
-                    StatementIdentity::UncachedText("SEARCH CONTEXT"),
-                )?
-                .install(self),
-            )
-        } else {
-            None
-        };
+        let view = self.read_view()?;
         let started = std::time::Instant::now();
         let result_limit = input.limit.unwrap_or(25).max(1);
         let graph_depth = input.graph_depth.unwrap_or(1).min(3);
@@ -1431,7 +1417,6 @@ impl RedDBRuntime {
         //
         // Per-collection filter is cached so we only compute once per
         // collection even if the scan touches thousands of entities.
-        let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
         let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
         let store = self.inner.db.snapshot().store();
@@ -1470,7 +1455,7 @@ impl RedDBRuntime {
                         if !self.search_entity_allowed(
                             &hit.collection,
                             &entity,
-                            snap_ctx.as_ref(),
+                            &view.snapshot,
                             &mut rls_cache,
                         ) {
                             continue;
@@ -1504,7 +1489,7 @@ impl RedDBRuntime {
                         if !self.search_entity_allowed(
                             &hit.collection,
                             &entity,
-                            snap_ctx.as_ref(),
+                            &view.snapshot,
                             &mut rls_cache,
                         ) {
                             continue;
@@ -1540,7 +1525,7 @@ impl RedDBRuntime {
                     let denied = self.denied_columns(collection_name);
                     let schema = denied.as_ref().and_then(|_| manager.column_schema());
                     let schema = schema.as_deref().map(Vec::as_slice);
-                    Self::visit_search_rows(&store, &manager, snap_ctx.as_ref(), |entity| {
+                    Self::visit_search_rows(&store, &manager, Some(&view.snapshot), |entity| {
                         if scored.contains_key(&entity.id.raw()) {
                             return true;
                         }
@@ -1621,7 +1606,7 @@ impl RedDBRuntime {
                         if !self.search_entity_allowed(
                             &xref.target_collection,
                             &target,
-                            snap_ctx.as_ref(),
+                            &view.snapshot,
                             &mut rls_cache,
                         ) {
                             continue;
@@ -8084,6 +8069,182 @@ mod search_scan_tests {
         }
         assert_eq!(search(None, None), ["notes", "people", "settings"]);
         assert!(search(Some(&["graph_node"]), Some(1)).is_empty());
+    }
+
+    /// How many rows with `word` each search finds, when the program calls it
+    /// without a statement, as HTTP and gRPC do.
+    fn found_by_each_search(
+        runtime: &RedDBRuntime,
+        collection: &str,
+        word: &str,
+        field: &str,
+    ) -> Vec<(&'static str, usize)> {
+        let scope = || owned(Some(&[collection]));
+        let index = runtime
+            .search_index(
+                field.into(),
+                word.into(),
+                true,
+                scope(),
+                None,
+                None,
+                Some(50),
+            )
+            .expect("index search");
+        let hybrid = runtime
+            .search_hybrid(
+                None,
+                Some(word.into()),
+                Some(50),
+                scope(),
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                Some(50),
+            )
+            .expect("hybrid search");
+        vec![
+            ("text", text(runtime, word, Some(&[collection]), 50).len()),
+            (
+                "multimodal",
+                multimodal(runtime, word, Some(&[collection]), None, 50).len(),
+            ),
+            ("index", index.matches.len()),
+            ("hybrid", hybrid.matches.len()),
+            (
+                "context",
+                context(runtime, word, Some(&[collection]), 50).len(),
+            ),
+        ]
+    }
+
+    /// B-945: a search without a statement had no view of the transactions, and
+    /// returned rows that nobody had committed.
+    #[test]
+    fn b945_a_direct_search_sees_only_committed_rows() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = open_paged(&directory.path().join("search.rdb"));
+        for query in [
+            "CREATE TABLE people (name TEXT)",
+            "CREATE DOCUMENT notes",
+            "CREATE GRAPH links",
+            "CREATE VECTOR faces DIM 2 METRIC cosine",
+        ] {
+            execute(&runtime, query);
+        }
+        let insert = |word: &str| {
+            for query in [
+                format!("INSERT INTO people (name) VALUES ('{word}')"),
+                format!("INSERT INTO notes DOCUMENT VALUES ({{\"name\":\"{word}\"}})"),
+                format!("INSERT INTO links NODE (label, node_type, name) VALUES ('{word}', 'n', '{word}')"),
+                format!("INSERT INTO faces VECTOR (dense, content) VALUES ([1.0, 0.0], '{word}')"),
+            ] {
+                execute(&runtime, &query);
+            }
+        };
+        let vectors = || {
+            let similar = runtime
+                .search_similar("faces", &[1.0, 0.0], 50, 0.5)
+                .expect("similar vectors")
+                .len();
+            let lists = runtime
+                .search_ivf("faces", &[1.0, 0.0], 50, 1, Some(1))
+                .expect("vector lists")
+                .matches
+                .len();
+            (similar, lists)
+        };
+        insert("kept");
+        for (connection, word, end) in [
+            (7, "undone", Some("ROLLBACK")),
+            (8, "finished", Some("COMMIT")),
+            (9, "pending", None),
+        ] {
+            set_current_connection_id(connection);
+            execute(&runtime, "BEGIN");
+            insert(word);
+            if let Some(end) = end {
+                execute(&runtime, end);
+            }
+            clear_current_connection_id();
+        }
+        let check = |when: &str, pending: usize| {
+            for collection in ["people", "notes", "links"] {
+                for (word, expected) in [
+                    ("kept", 1),
+                    ("undone", 0),
+                    ("finished", 1),
+                    ("pending", pending),
+                ] {
+                    for (search, found) in found_by_each_search(&runtime, collection, word, "name")
+                    {
+                        assert_eq!(found, expected, "{search}: {word} in {collection}, {when}");
+                    }
+                }
+            }
+            assert_eq!(vectors(), (2 + pending, 2 + pending), "{when}");
+        };
+        check("in memory", 0);
+        set_current_connection_id(9);
+        check("for the transaction itself", 1);
+        clear_current_connection_id();
+        runtime.checkpoint().expect("move rows to disk");
+        check("on disk", 0);
+        set_current_connection_id(9);
+        execute(&runtime, "COMMIT");
+        clear_current_connection_id();
+        check("after the commit", 1);
+    }
+
+    /// A search without a statement keeps to the tenant of its session.
+    #[test]
+    fn b945_a_direct_search_keeps_to_the_tenant() {
+        use crate::runtime::execution_context::SessionTenantGuard;
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = open_paged(&directory.path().join("search.rdb"));
+        execute(
+            &runtime,
+            "CREATE TABLE people (org TEXT, name TEXT) TENANT BY (org)",
+        );
+        let in_tenant = |tenant: &str| SessionTenantGuard::install(Some(tenant.into()));
+        for (connection, tenant, end) in [(7, "acme", "COMMIT"), (8, "globex", "COMMIT")] {
+            let _tenant = in_tenant(tenant);
+            set_current_connection_id(connection);
+            for query in [
+                "BEGIN",
+                &format!("INSERT INTO people (name) VALUES ('shared'), ('only{tenant}')"),
+                end,
+                "BEGIN",
+                &format!("INSERT INTO people (name) VALUES ('shared'), ('open{tenant}')"),
+            ] {
+                execute(&runtime, query);
+            }
+            clear_current_connection_id();
+        }
+        let check = |when: &str| {
+            for (tenant, other) in [("acme", "globex"), ("globex", "acme")] {
+                let _tenant = in_tenant(tenant);
+                for (word, expected) in [
+                    ("shared".to_string(), 1),
+                    (format!("only{tenant}"), 1),
+                    (format!("open{tenant}"), 0),
+                    (format!("only{other}"), 0),
+                    (format!("open{other}"), 0),
+                ] {
+                    for (search, found) in found_by_each_search(&runtime, "people", &word, "name") {
+                        assert_eq!(found, expected, "{search}: {word} for {tenant}, {when}");
+                    }
+                }
+            }
+        };
+        check("in memory");
+        runtime.checkpoint().expect("move rows to disk");
+        check("on disk");
     }
 
     /// B-344: the text of a document was never searched.

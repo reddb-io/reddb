@@ -1,5 +1,4 @@
 //! Context-search graph expansion under the enclosing statement's read view.
-use super::execution_context::capture_current_snapshot;
 use super::function_budget;
 use super::*;
 use crate::storage::unified::manager::SegmentManager;
@@ -110,7 +109,7 @@ impl<'a> SearchGraphSelection<'a> {
                 graph.runtime.search_entity_allowed(
                     &neighbor.collection,
                     entity,
-                    graph.snapshot.as_ref(),
+                    &graph.snapshot,
                     policies,
                 )
             });
@@ -180,7 +179,7 @@ impl<'a> SearchGraphSelection<'a> {
                             graph.runtime.search_entity_allowed(
                                 &neighbor.collection,
                                 entity,
-                                graph.snapshot.as_ref(),
+                                &graph.snapshot,
                                 policies,
                             )
                         })
@@ -205,7 +204,7 @@ impl<'a> SearchGraphSelection<'a> {
 struct SearchGraphRead<'a> {
     runtime: &'a RedDBRuntime,
     store: &'a UnifiedStore,
-    snapshot: Option<super::impl_core::SnapshotContext>,
+    snapshot: super::impl_core::SnapshotContext,
     collections: Vec<String>,
     nodes: HashMap<EntityId, Option<SearchGraphNodeLocation>>,
     endpoints: HashMap<String, Option<EntityId>>,
@@ -283,9 +282,7 @@ impl GraphEdgeList {
 
 impl SearchGraphRead<'_> {
     fn visible(&self, entity: &UnifiedEntity) -> bool {
-        // Preserve the scalar scan fallback for internal callers without a frame.
-        (self.snapshot.is_some() || entity.xmax == 0)
-            && super::impl_core::entity_visible_with_context(self.snapshot.as_ref(), entity)
+        super::impl_core::entity_visible_with_context(Some(&self.snapshot), entity)
     }
 
     /// The visible row `id`, from memory or disk.
@@ -396,7 +393,7 @@ impl SearchGraphRead<'_> {
         let snapshot = self.snapshot.clone();
         let mut failure = None;
         manager.scan_graph_batches(
-            snapshot.as_ref(),
+            Some(&snapshot),
             kind,
             || function_budget::charge(1).is_ok(),
             |batch| {
@@ -671,12 +668,10 @@ impl SearchGraphRead<'_> {
             // An invisible copy cannot hide a visible copy in a later
             // collection. A visible but RLS-denied copy still wins precedence.
             *last_seen = Some(*id);
-            if !self.runtime.search_entity_allowed(
-                collection,
-                &entity,
-                self.snapshot.as_ref(),
-                policies,
-            ) {
+            if !self
+                .runtime
+                .search_entity_allowed(collection, &entity, &self.snapshot, policies)
+            {
                 continue;
             }
             let EntityKind::GraphEdge(edge) = &entity.kind else {
@@ -733,7 +728,7 @@ impl RedDBRuntime {
         memory: &mut GraphMemory<'_>,
         policies: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
     ) -> RedDBResult<usize> {
-        let snapshot = capture_current_snapshot();
+        let view = self.read_view()?;
         // Retain these credits through result assembly in the caller. Input
         // payloads are owned by the preceding search stages, not cloned here.
         let graph_count = scored
@@ -753,7 +748,7 @@ impl RedDBRuntime {
             .filter(|(entity, _, _, collection)| {
                 matches!(entity.kind, EntityKind::GraphNode(_))
                     && scope.is_none_or(|scope| scope.contains(collection))
-                    && self.search_entity_allowed(collection, entity, snapshot.as_ref(), policies)
+                    && self.search_entity_allowed(collection, entity, &view.snapshot, policies)
             })
             .map(|(entity, score, _, _)| (entity.logical_id().raw().to_string(), *score))
             .collect();
@@ -773,7 +768,7 @@ impl RedDBRuntime {
         let mut graph = SearchGraphRead {
             runtime: self,
             store: store.as_ref(),
-            snapshot: snapshot.clone(),
+            snapshot: view.snapshot.clone(),
             collections,
             nodes: HashMap::new(),
             endpoints: HashMap::new(),
@@ -1172,7 +1167,7 @@ mod tests {
             let mut graph = SearchGraphRead {
                 runtime: &runtime,
                 store: store.as_ref(),
-                snapshot: None,
+                snapshot: runtime.read_view().expect("read view").snapshot,
                 collections: vec!["earlier_edges".into(), "later_edges".into(), "nodes".into()],
                 nodes: HashMap::new(),
                 endpoints: HashMap::new(),
@@ -1568,7 +1563,7 @@ mod tests {
         let graph = SearchGraphRead {
             runtime: &runtime,
             store: store.as_ref(),
-            snapshot: None,
+            snapshot: runtime.read_view().expect("read view").snapshot,
             collections: vec!["links".into()],
             nodes: HashMap::new(),
             endpoints: HashMap::new(),
