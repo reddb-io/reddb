@@ -3390,6 +3390,7 @@ mod tests {
                 .with_auto_checkpoint(0);
             options.group_commit.window_us_override = Some(0);
             let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            runtime.db().store().plan_near_checkpoints_for_test();
             runtime
                 .execute_query(
                     "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant INTEGER, balance INTEGER, payload TEXT)",
@@ -3993,12 +3994,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("m14_c3_crossover.rdb");
         let mut options = RedDBOptions::persistent(&path)
-            .with_memory_budget(2 * 1024 * 1024 * 1024)
+            .with_memory_budget(4 * 1024 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0);
         options.group_commit.window_us_override = Some(0);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        runtime.db().store().plan_near_checkpoints_for_test();
 
         runtime
             .execute_query(
@@ -4564,6 +4566,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b114c_pacing.rdb");
         let rt = pacing_runtime(&path);
+        rt.db().store().plan_near_checkpoints_for_test();
         for name in ["hot_tbl", "side_tbl"] {
             rt.execute_query(&format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)"))
                 .expect("create table");
@@ -5005,6 +5008,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b114c_triggers.rdb");
         let rt = pacing_runtime(&path);
+        rt.db().store().plan_near_checkpoints_for_test();
         rt.execute_query("CREATE TABLE light_pk (id INT PRIMARY KEY, v INT)")
             .expect("create light_pk");
         insert_pacing_rows(&rt, "light_pk", 1, 66_000);
