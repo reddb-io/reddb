@@ -58,6 +58,11 @@ pub const CONSOLIDATION_FRAGMENTATION_RATIO: f64 = 0.30;
 /// tick. No consolidation ever runs to completion in one unbounded pass.
 pub const CONSOLIDATION_ENTITIES_PER_TICK: usize = 4_096;
 
+/// How long VACUUM waits in total for queries that read a segment in batches.
+const SCAN_END_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 20 } else { 1_000 });
+const SCAN_END_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// Configuration for the segment manager
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
@@ -4730,16 +4735,51 @@ impl SegmentManager {
     /// Physically compact tombstoned slots and shrink container excess
     /// capacities across all resident segments (invoked by `VACUUM FULL`).
     pub fn compact_resident_tombstones(&self, clear_checkpoint_mutations: bool) {
-        if let Some(growing_arc) = self.growing.read().as_ref() {
-            growing_arc
-                .write()
-                .compact_dead_tombstones(clear_checkpoint_mutations);
+        self.for_each_segment_to_compact(|segment, may_move_rows| {
+            if may_move_rows {
+                segment.compact_dead_tombstones(clear_checkpoint_mutations);
+            } else if clear_checkpoint_mutations {
+                segment.forget_checkpoint_mutations();
+            }
+        });
+    }
+
+    /// Visit each segment. The removal of deleted rows moves the others, and a
+    /// query that reads in batches holds its segments and continues at a
+    /// position. Wait a moment for the end of such a query; then the segment is
+    /// visited with `false` and must keep its rows in place until the next VACUUM.
+    fn for_each_segment_to_compact(&self, mut visit: impl FnMut(&mut GrowingSegment, bool)) {
+        let give_up = std::time::Instant::now() + SCAN_END_WAIT;
+        let mut visit = |segment: &Arc<ShardedRwLock<GrowingSegment>>| {
+            // The caller holds the list for writing: nobody can start to use
+            // the segment now.
+            let may_move_rows =
+                Arc::strong_count(segment) == 1 || !segment.read().has_deleted_rows();
+            let done = may_move_rows || std::time::Instant::now() >= give_up;
+            if done {
+                visit(&mut segment.write(), may_move_rows);
+            }
+            done
+        };
+        while !self.growing.write().as_ref().is_none_or(&mut visit) {
+            std::thread::sleep(SCAN_END_POLL);
         }
-        let sealed = self.sealed.read();
-        for segment_arc in sealed.iter() {
-            segment_arc
-                .write()
-                .compact_dead_tombstones(clear_checkpoint_mutations);
+        let ids: Vec<SegmentId> = self
+            .sealed
+            .read()
+            .iter()
+            .map(|segment| segment.read().id())
+            .collect();
+        for id in ids {
+            loop {
+                let sealed = self.sealed.write();
+                let segment = sealed.iter().find(|segment| segment.read().id() == id);
+                if segment.is_none_or(&mut visit) {
+                    break;
+                }
+                drop(sealed);
+                std::thread::sleep(SCAN_END_POLL);
+            }
         }
     }
 
@@ -7429,6 +7469,53 @@ mod tests {
                 },
                 "mode={mode}"
             );
+        }
+    }
+
+    /// VACUUM moves the rows of a segment. A query that reads it in batches
+    /// must still see every row once.
+    #[test]
+    fn a_scan_keeps_its_rows_while_vacuum_compacts() {
+        for sealed in [false, true] {
+            let manager = SegmentManager::new("users");
+            let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+            manager
+                .bulk_insert((1..=2_000).map(row).collect())
+                .expect("rows");
+            if sealed {
+                manager.seal_current().expect("seal");
+            }
+            let mut maintenance = manager.physical_scan_cursor();
+            let mut found = Vec::new();
+            let mut batches = 0;
+            let complete = manager.scan_batches_where(
+                |_| true,
+                || true,
+                |batch| {
+                    found.extend(batch.iter().map(|row| row.id.raw()));
+                    batches += 1;
+                    if batches == 1 {
+                        for id in 1..=100 {
+                            manager.delete(EntityId::new(id)).expect("delete");
+                        }
+                        manager.compact_resident_tombstones(false);
+                    }
+                    true
+                },
+            );
+            assert!(complete && batches > 1, "sealed={sealed}");
+            assert_eq!(found, (1..=2_000).collect::<Vec<_>>(), "sealed={sealed}");
+
+            // Without the query its memory comes back. A maintenance cursor
+            // doesn't keep it and still finds every row.
+            let before = manager.resident_bytes();
+            manager.compact_resident_tombstones(false);
+            assert!(manager.resident_bytes() < before, "sealed={sealed}");
+            let mut left = HashSet::new();
+            while !maintenance.finished() {
+                left.extend(manager.physical_scan_batch(&mut maintenance, &mut 10_000));
+            }
+            assert_eq!(left.len(), 1_900, "sealed={sealed}");
         }
     }
 
