@@ -24,6 +24,8 @@ pub(super) mod indexed_scan;
 mod join;
 mod json_writers;
 pub(super) mod lateral;
+#[cfg(test)]
+mod named_columns_tests;
 mod row_stream;
 pub(crate) mod table;
 mod vector;
@@ -430,7 +432,18 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
     let mut hide_tenant = !universal && hides_tenant(&query.table);
     let mut hidden_tenants: HashMap<String, bool> = HashMap::new();
     // The rows of a scan mostly share one list of names: look at it once.
-    let mut checked: Option<(Arc<Vec<Arc<str>>>, Vec<(usize, usize)>)> = None;
+    struct Checked {
+        names: Arc<Vec<Arc<str>>>,
+        aliases: Vec<(usize, usize)>,
+        lost: Option<Lost>,
+    }
+    /// The places that a row of this `kind` loses, and the layout after that.
+    struct Lost {
+        kind: (usize, Value),
+        places: Vec<usize>,
+        rest: Arc<Vec<Arc<str>>>,
+    }
+    let mut checked: Option<Checked> = None;
     for record in records {
         if universal {
             hide_tenant = match record.get("rcollection") {
@@ -445,14 +458,23 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
             .is_none_or(HashMap::is_empty)
             .then(|| record.columnar_schema().cloned())
             .flatten();
-        if let (Some(names), Some((known, aliases)), false) = (&shared, &checked, hide_tenant) {
+        if let (Some(names), Some(known), false) = (&shared, &checked, hide_tenant) {
             let values = record.schema_values();
-            if Arc::ptr_eq(names, known)
-                && aliases
+            if Arc::ptr_eq(names, &known.names)
+                && values.len() == names.len()
+                && known
+                    .aliases
                     .iter()
                     .all(|(alias, own)| values.get(*alias) == values.get(*own))
             {
-                continue;
+                match &known.lost {
+                    None => continue,
+                    Some(lost) if values.get(lost.kind.0) == Some(&lost.kind.1) => {
+                        record.drop_places(&lost.places, &lost.rest);
+                        continue;
+                    }
+                    Some(_) => {}
+                }
             }
         }
 
@@ -494,14 +516,37 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
         for name in &unnamed {
             record.remove_column(name);
         }
-        if let (Some(names), true) = (shared, unnamed.is_empty()) {
+        if let Some(names) = shared.filter(|_| !hide_tenant) {
             let place = |name: &str| names.iter().rposition(|known| &**known == name);
+            let lost = if unnamed.is_empty() {
+                None
+            } else {
+                let mut places: Vec<_> = unnamed.iter().filter_map(|name| place(name)).collect();
+                places.sort_unstable_by(|a, b| b.cmp(a));
+                places.dedup();
+                let kind = place("rkind").zip(kind.map(Value::text));
+                let rest = record.columnar_schema().cloned();
+                match (kind, rest) {
+                    (Some(kind), Some(rest))
+                        if places.len() == unnamed.len()
+                            && rest.len() + places.len() == names.len()
+                            && record.schema_values().len() == rest.len() =>
+                    {
+                        Some(Lost { kind, places, rest })
+                    }
+                    _ => continue,
+                }
+            };
             let aliases = ALIASES
                 .iter()
                 .filter(|(alias, _)| !named(alias))
                 .filter_map(|(alias, own)| Some((place(alias)?, place(own)?)))
                 .collect();
-            checked = Some((names, aliases));
+            checked = Some(Checked {
+                names,
+                aliases,
+                lost,
+            });
         }
     }
 }
