@@ -1198,6 +1198,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The point the changes of a collection are counted from: the revisions of its
+/// segments, and the rows left out there. After a checkpoint that left no row
+/// in memory there is no segment, before the next one just as after it. Only
+/// the list of rows, a new one each time, tells the two apart.
+pub(crate) struct SavedPoint(Option<(Vec<(u64, u64)>, Option<Arc<Vec<EntityId>>>)>);
+
+impl PartialEq for SavedPoint {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some((segments, rows)), Some((others, other_rows))) => {
+                segments == others
+                    && match (rows, other_rows) {
+                        (Some(rows), Some(others)) => Arc::ptr_eq(rows, others),
+                        (rows, others) => rows.is_none() && others.is_none(),
+                    }
+            }
+            (saved, other) => saved.is_none() && other.is_none(),
+        }
+    }
+}
+
 /// Why the rows of a statement cannot be announced.
 enum NoRoom {
     /// The changed rows alone leave too little: a checkpoint has to write them.
@@ -2338,7 +2359,9 @@ impl UnifiedStore {
                 Ok(announced) => {
                     ANNOUNCED_ROWS.with(|slot| *slot.borrow_mut() = Some(announced));
                     #[cfg(test)]
-                    self.note_room_event(collection, &format!("has room {room:?} for {rows}"));
+                    if let Some(room) = room {
+                        self.note_room_event(collection, &format!("has room {room} for {rows}"));
+                    }
                     return true;
                 }
                 Err(refused) => refused,
@@ -2388,13 +2411,9 @@ impl UnifiedStore {
 
     /// Whether a checkpoint of the collection is on its way, or one has been
     /// published since `saved`.
-    pub(crate) fn checkpoint_makes_room(
-        &self,
-        collection: &str,
-        saved: &Option<Vec<(u64, u64)>>,
-    ) -> bool {
+    pub(crate) fn checkpoint_makes_room(&self, collection: &str, saved: &SavedPoint) -> bool {
         let collection = Self::canonical_collection(collection);
-        self.volume_deltas.is_in_flight(collection) || self.saved_segments(collection) != *saved
+        self.volume_deltas.is_in_flight(collection) || self.saved_point(collection) != *saved
     }
 
     /// Notes `what` a statement did, with the changes and the announced rows
@@ -2411,7 +2430,9 @@ impl UnifiedStore {
             self.announced_rows_for_test(collection),
             self.volume_deltas.is_in_flight(collection),
             manager.backing_is_free(),
-            self.saved_segments(collection),
+            self.saved_point(collection)
+                .0
+                .map(|(segments, rows)| (segments, rows.map(|rows| Arc::as_ptr(&rows)))),
             manager.checkpoint_revisions(),
         );
         self.volume_deltas.room_events.lock().push(event);
@@ -2423,11 +2444,13 @@ impl UnifiedStore {
     }
 
     /// The point the changes of a collection are counted from.
-    pub(crate) fn saved_segments(&self, collection: &str) -> Option<Vec<(u64, u64)>> {
+    pub(crate) fn saved_point(&self, collection: &str) -> SavedPoint {
         let versions = self.checkpoint_versions.read();
-        versions
-            .get(Self::canonical_collection(collection))
-            .map(|saved| saved.segments.clone())
+        SavedPoint(
+            versions
+                .get(Self::canonical_collection(collection))
+                .map(|saved| (saved.segments.clone(), saved.deferred_rows.clone())),
+        )
     }
 
     /// Changed rows the next checkpoint of a collection has to write, or more
@@ -2474,12 +2497,12 @@ impl UnifiedStore {
     pub(crate) fn next_checkpoint_is_a_delta_for_test(&self, collection: &str) -> bool {
         let manager = self.get_collection(collection).expect("collection");
         loop {
-            let before = self.saved_segments(collection);
+            let before = self.saved_point(collection);
             if self.checkpoint_pending_rows(collection, &manager).is_some() {
                 return true;
             }
             // A checkpoint that ended in between has made room.
-            if self.saved_segments(collection) == before {
+            if self.saved_point(collection) == before {
                 return false;
             }
         }

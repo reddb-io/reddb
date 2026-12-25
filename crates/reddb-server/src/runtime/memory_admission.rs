@@ -795,12 +795,12 @@ impl crate::RedDBRuntime {
         loop {
             // Before the changed rows are counted: a checkpoint that ends after
             // that has made room, and is not one to go on without.
-            let saved = store.saved_segments(&collection);
+            let saved = store.saved_point(&collection);
             if store.admit_rows(&collection, rows, left()) {
                 break;
             }
             // No room, and no checkpoint on its way that makes some.
-            let without_room = Some((collection.as_str(), rows));
+            let without_room = Some((collection.as_str(), rows, &saved));
             if !left().is_zero() {
                 self.take_checkpoint_when_due(
                     &store,
@@ -838,7 +838,7 @@ impl crate::RedDBRuntime {
         boundary: CheckpointBoundary,
         explicit_scope: Option<WritePaceScope<'_>>,
         deadline: std::time::Instant,
-        without_room: Option<(&str, usize)>,
+        without_room: Option<(&str, usize, &crate::storage::unified::store::SavedPoint)>,
     ) -> RedDBResult<()> {
         let left = || deadline.saturating_duration_since(std::time::Instant::now());
         // Resolve the implicit SQL target only if a worker actually needs pacing.
@@ -891,7 +891,7 @@ impl crate::RedDBRuntime {
         // By volume too: see `collection_outgrowing_its_delta`.
         let mut outgrowing = if memory || boundary == CheckpointBoundary::Growth {
             None
-        } else if let Some((collection, _)) = without_room {
+        } else if let Some((collection, ..)) = without_room {
             store.collection_without_room(collection)
         } else {
             store.collection_outgrowing_its_delta()
@@ -1005,13 +1005,15 @@ impl crate::RedDBRuntime {
                 return Ok(());
             };
             guard
-        } else if let Some((collection, rows)) = without_room {
+        } else if let Some((collection, rows, saved)) = without_room {
             // No row or index lock is held here either. Another statement may
             // have taken the checkpoint in the meantime.
             let Some(guard) = store.vault_publication_lock.try_lock_for(left()) else {
                 return Ok(());
             };
-            if store.admit_rows(collection, rows, std::time::Duration::ZERO) {
+            if store.admit_rows(collection, rows, std::time::Duration::ZERO)
+                || store.checkpoint_makes_room(collection, saved)
+            {
                 return Ok(());
             }
             guard
@@ -1072,7 +1074,7 @@ impl crate::RedDBRuntime {
         // not: it is taken to make resident rows evictable, and a deferred
         // table keeps every changed row resident and its WAL uncut.
         #[cfg(test)]
-        if let Some((collection, _)) = without_room {
+        if let Some((collection, ..)) = without_room {
             store.note_room_event(collection, "takes the checkpoint itself");
         }
         let by_volume = outgrowing.is_some();
