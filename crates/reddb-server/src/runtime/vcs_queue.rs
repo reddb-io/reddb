@@ -8,6 +8,7 @@ use crate::storage::{EntityId, UnifiedEntity, UnifiedStore};
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 
 const EPOCH: &str = "_vcs_queue_epoch";
 const META: &str = super::queue_storage_index::META_COLLECTION;
@@ -64,8 +65,8 @@ pub(super) fn record_error(error: impl std::fmt::Display) {
     });
 }
 
-/// Notes a stored or removed row for the replicas. They get all rows of an
-/// operation together after it is stored, so a refused one sends nothing.
+/// Notes a stored or removed row for the replicas. The records of all rows of an
+/// operation are logged together with the rows, so a refused one sends nothing.
 /// Returns false outside a versioned operation: there the caller sends the row.
 pub(super) fn record_change(
     store: &UnifiedStore,
@@ -116,7 +117,7 @@ pub(super) fn with_operation<T>(
         runtime.native_read_snapshot()?
     };
     let default_branch = write && runtime.vcs_on_default_branch()?;
-    let mut changes = Changes::new();
+    let mut done = None;
     let execute = || {
         snapshot.own_xids = runtime.own_transaction_xids();
         let _snapshot = CurrentSnapshotGuard::install(snapshot);
@@ -139,28 +140,56 @@ pub(super) fn with_operation<T>(
             return Err(RedDBError::Internal(error));
         }
         let value = result?;
-        if runtime.current_xid().is_some() {
-            // COMMIT sends them, together with the removals of `retire`.
-            runtime.send_queue_changes(stored)?;
-        } else {
-            changes = stored;
-        }
-        Ok(value)
+        // Logged after the rows, a crash between the two left a change that no
+        // replica ever got (B-452). In a transaction, COMMIT logs both.
+        done = Some((value, runtime.stage_queue_changes(stored)?));
+        Ok(())
     };
-    let value = if write {
-        runtime.with_versioned_graph_insert(execute)?
+    // The publication lock is still held when the records are sent, so that a
+    // later operation cannot reach the replicas before this one.
+    let sent = if write {
+        runtime.with_versioned_graph_insert(execute)
     } else {
-        execute()?
+        execute()
     };
-    // Still under the publication lock, so that a later operation cannot reach
-    // the replicas before this one.
-    if let Err(error) = runtime.send_queue_changes(changes) {
+    let stored = matches!(sent, Ok(()) | Err(RedDBError::CommitUncertain { .. }));
+    let (value, staged) = match done.filter(|_| stored) {
+        Some(done) => done,
+        None => return Err(sent.expect_err("a stored operation has a value")),
+    };
+    staged.announce();
+    if let Err(error) = sent {
         if access != Access::Deliver {
             return Err(error);
         }
         tracing::warn!(error = %error, "taken queue messages are not in the replication log yet");
     }
     Ok(value)
+}
+
+/// Changes of an operation whose records are staged. Until this is dropped, the
+/// event number that a restart continues from includes them.
+pub(super) struct StagedChanges<'a> {
+    pub(super) runtime: &'a RedDBRuntime,
+    pub(super) changes: Vec<(ChangeOperation, String, EntityId, &'static str)>,
+}
+
+impl StagedChanges<'_> {
+    /// Announces the changes. They must be stored.
+    fn announce(self) {
+        for (operation, collection, id, kind) in &self.changes {
+            let cdc = &self.runtime.inner.cdc;
+            cdc.emit(*operation, collection, id.raw(), kind);
+            self.runtime.invalidate_result_cache_for_table(collection);
+        }
+    }
+}
+
+impl Drop for StagedChanges<'_> {
+    fn drop(&mut self) {
+        let announce_later = &self.runtime.inner.changes_to_announce;
+        announce_later.fetch_sub(self.changes.len() as u64, Ordering::AcqRel);
+    }
 }
 
 pub(super) fn operational(row: &crate::storage::unified::entity::RowData) -> bool {

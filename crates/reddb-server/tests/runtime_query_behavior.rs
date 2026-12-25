@@ -5867,3 +5867,140 @@ fn an_update_reports_an_invalid_regular_expression() {
     let result = rt.execute_query("SELECT id FROM people").expect("rows");
     assert_eq!(int_at(&result, 0, "id"), 1);
 }
+
+#[test]
+fn joined_writes_read_the_fields_of_documents() {
+    let fresh = |events: bool| {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE DOCUMENT t",
+            r#"INSERT INTO t DOCUMENT VALUES ({"id":1,"name":"a","rare":1})"#,
+            r#"INSERT INTO t DOCUMENT VALUES ({"id":2,"name":"b"})"#,
+            r#"INSERT INTO t DOCUMENT VALUES ({"id":3,"name":"c"})"#,
+            "CREATE TABLE other (id INT, tag TEXT)",
+            "INSERT INTO other (id, tag) VALUES (1, 'x'), (5, 'y')",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        // From here on the documents have a table definition, without columns.
+        if events {
+            let sql = "ALTER TABLE t ENABLE EVENTS TO sent";
+            rt.execute_query(sql).expect(sql);
+        }
+        rt
+    };
+    let shown = |rt: &RedDBRuntime, table: &str, column: &str| -> Vec<String> {
+        let sql = format!("SELECT id, {column} FROM {table} ORDER BY id");
+        let result = rt.execute_query(&sql).expect(&sql);
+        (0..result.result.records.len())
+            .map(|row| {
+                let id = display_at(&result, row, "id");
+                let Some(Value::Text(text)) = result.result.records[row].get(column) else {
+                    panic!("no text in {column} at row {row}");
+                };
+                format!("{id}{text}")
+            })
+            .collect()
+    };
+    let documents = ["1a", "2b", "3c"];
+    let rows = ["1x", "5y"];
+
+    for (sql, documents, rows) in [
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id",
+            &documents[1..],
+            &rows[..],
+        ),
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id AND t.missing = 1",
+            &documents,
+            &rows,
+        ),
+        (
+            "DELETE FROM t USING other o WHERE t.rare = o.id",
+            &documents[1..],
+            &rows,
+        ),
+        // `other` has no column `name`, so it is a field of the documents.
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id AND name = 'b'",
+            &documents,
+            &rows,
+        ),
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id AND name = 'a'",
+            &documents[1..],
+            &rows,
+        ),
+        (
+            "DELETE FROM other USING t WHERE other.id = t.id",
+            &documents,
+            &rows[1..],
+        ),
+        (
+            "UPDATE t SET name = o.tag FROM other o WHERE t.id = o.id",
+            &["1x", "2b", "3c"],
+            &rows,
+        ),
+        (
+            "MERGE INTO other o USING t ON o.id = t.id \
+             WHEN MATCHED THEN UPDATE SET tag = t.name \
+             WHEN NOT MATCHED THEN INSERT (id, tag) VALUES (t.id, t.name)",
+            &documents,
+            &["1a", "2b", "3c", "5y"],
+        ),
+    ] {
+        for events in [false, true] {
+            let rt = fresh(events);
+            rt.execute_query(sql).expect(sql);
+            assert_eq!(shown(&rt, "t", "name"), documents, "{sql}");
+            assert_eq!(shown(&rt, "other", "tag"), rows, "{sql}");
+        }
+    }
+
+    let rt = fresh(true);
+    for (sql, reason) in [
+        // `id` can be a field of the documents. Read as `o.id`, the condition
+        // is true for every document.
+        ("DELETE FROM t USING other o WHERE id = o.id", "ambiguous"),
+        (
+            "UPDATE t SET name = 'z' FROM other o WHERE id = o.id",
+            "ambiguous",
+        ),
+        ("DELETE FROM t USING other o WHERE t.id = 1 AND tag = 'x'", "ambiguous"),
+        (
+            "MERGE INTO other o USING t ON id = t.id              WHEN MATCHED THEN UPDATE SET tag = 'z'              WHEN NOT MATCHED THEN INSERT (id, tag) VALUES (t.id, 'z')",
+            "ambiguous",
+        ),
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id RETURNING *",
+            "name the fields",
+        ),
+        (
+            "MERGE INTO t USING other o ON t.id = o.id \
+             WHEN MATCHED THEN UPDATE SET name = o.tag \
+             WHEN NOT MATCHED THEN INSERT (id, name) VALUES (o.id, o.tag)",
+            "MERGE into documents",
+        ),
+    ] {
+        let error = rt.execute_query(sql).expect_err(sql).to_string();
+        assert!(error.contains(reason), "{sql}: {error}");
+        assert_eq!(shown(&rt, "t", "name"), documents, "{sql}");
+        assert_eq!(shown(&rt, "other", "tag"), rows, "{sql}");
+    }
+    let sql = "DELETE FROM t USING other o WHERE t.id = o.id RETURNING id, name";
+    let deleted = rt.execute_query(sql).expect(sql);
+    assert_eq!(deleted.affected_rows, 1);
+    assert_eq!(int_at(&deleted, 0, "id"), 1);
+    assert_eq!(display_at(&deleted, 0, "name"), "'a'");
+
+    // Two tables have lists of columns: a name that one of them has is clear.
+    for sql in [
+        "CREATE TABLE plain (n INT)",
+        "INSERT INTO plain (n) VALUES (5)",
+        "DELETE FROM other USING plain WHERE id = n",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+    assert_eq!(shown(&rt, "other", "tag"), ["1x"]);
+}

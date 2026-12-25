@@ -437,6 +437,12 @@ pub(super) fn collections_referenced(expr: &QueryExpr) -> Vec<String> {
     out
 }
 
+/// Rows an `INSERT` has in its text. Those of a `SELECT` are not known before
+/// it has run.
+fn rows_written_out(insert: &reddb_rql::ast::InsertQuery) -> usize {
+    insert.values.len().max(insert.value_exprs.len())
+}
+
 impl RedDBRuntime {
     /// Execute a query under a typed scope override without embedding
     /// the tenant / user / role values into the SQL string. Use this
@@ -1540,8 +1546,10 @@ impl RedDBRuntime {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
                     .expect("invariant: the guard found the refusal"))
             }
-            QueryExpr::Insert(ref insert) => self
-                .with_active_write_collection(&insert.table, || self.execute_insert(query, insert)),
+            QueryExpr::Insert(ref insert) => {
+                let _write = self.begin_active_write(&insert.table, rows_written_out(insert));
+                self.execute_insert(query, insert)
+            }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || self.execute_update(query, update)),
             QueryExpr::Update(ref update) => {
@@ -1614,9 +1622,13 @@ impl RedDBRuntime {
             ))),
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query, cmd),
             QueryExpr::ConfigCommand(ref cmd) => self.execute_config_command(query, cmd),
-            QueryExpr::CreateTree(ref tree) => self.execute_create_tree(query, tree),
-            QueryExpr::DropTree(ref tree) => self.execute_drop_tree(query, tree),
-            QueryExpr::TreeCommand(ref cmd) => self.execute_tree_command(query, cmd),
+            QueryExpr::CreateTree(ref tree) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_create_tree(query, tree)),
+            QueryExpr::DropTree(ref tree) => {
+                self.with_deferred_store_wal_if_transaction(|| self.execute_drop_tree(query, tree))
+            }
+            QueryExpr::TreeCommand(ref cmd) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_tree_command(query, cmd)),
             // SET CONFIG key = value
             QueryExpr::SetConfig { ref key, ref value } => {
                 if key.starts_with("red.secret.") {
@@ -3456,6 +3468,19 @@ impl RedDBRuntime {
         Some(self.rewrite_view_refs_inner(views, (*view.query).clone()))
     }
 
+    /// The SELECT of the view `name`, also of a materialized one, with the
+    /// views it reads replaced.
+    pub(super) fn view_select(&self, name: &str) -> RedDBResult<Option<QueryExpr>> {
+        let views = self.inner.views.read();
+        let Some(view) = views.get(name) else {
+            return Ok(None);
+        };
+        nesting::check_views(&view.query, &views).map_err(RedDBError::Query)?;
+        Ok(Some(
+            self.rewrite_view_refs_inner(&views, (*view.query).clone()),
+        ))
+    }
+
     fn rewrite_view_refs_inner(&self, views: &nesting::Views, expr: QueryExpr) -> QueryExpr {
         use reddb_rql::ast::TableSource;
         match expr {
@@ -3619,7 +3644,7 @@ impl RedDBRuntime {
 
     /// A SELECT in FROM runs on the table scan, which has no joins, `EXISTS`,
     /// correlated subqueries, virtual columns or `red.*` tables.
-    fn runs_as_statement(&self, query: &QueryExpr) -> bool {
+    pub(super) fn runs_as_statement(&self, query: &QueryExpr) -> bool {
         let QueryExpr::Table(table) = query else {
             return true;
         };
@@ -3930,6 +3955,7 @@ impl RedDBRuntime {
                 Ok(QueryExpr::Table(table))
             }
             QueryExpr::Join(mut join) => {
+                super::where_subquery::name_join_sides(&mut join);
                 join.left = Box::new(self.resolve_select_expr_subqueries(*join.left, frame)?);
                 join.right = Box::new(self.resolve_select_expr_subqueries(*join.right, frame)?);
                 self.resolve_join_subqueries(&mut join, frame)?;
@@ -4426,10 +4452,10 @@ impl RedDBRuntime {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
                     .expect("invariant: the guard found the refusal"))
             }
-            QueryExpr::Insert(ref insert) => self
-                .with_active_write_collection(&insert.table, || {
-                    self.execute_insert(query_str, insert)
-                }),
+            QueryExpr::Insert(ref insert) => {
+                let _write = self.begin_active_write(&insert.table, rows_written_out(insert));
+                self.execute_insert(query_str, insert)
+            }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || {
                     self.execute_update(query_str, update)

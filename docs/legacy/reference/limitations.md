@@ -16,11 +16,10 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Distributed query planner | Not supported | Local cost-based planner |
 | Full ACID guarantees | Partial | Table-row single-node transaction recovery uses `TxCommitBatch`; distributed and full multi-model history-store ACID guarantees are out of scope. |
 | Automatic failover | Not supported | Manual failover only. Don't set `REDDB_SUPERVISOR_PEERS` for a primary with replicas: [it can lose confirmed rows](#known-issues). |
-| SQL joins across collections | Limited | Single-table joins supported |
 | Persistent binary index formats | In progress | Being hardened |
 | Streaming query results | Not supported | Full result sets only |
 | PG wire binary result format | Not supported | `Parse`/`Bind` extended query is supported; result rows are emitted in text format. |
-| Subqueries in `FROM`/`WHERE` | Limited | Only `SELECT ... FROM (SELECT ...) AS alias` for the simple nested-select case lands today. |
+| Subqueries in a `JOIN` | Limited | `FROM (SELECT ...) q JOIN users u ON ...` works. A subquery on the right side of the `JOIN`, and `EXISTS` in its `WHERE`, are syntax errors. Use a [view](../query/views.md) or a `WITH` name with a column list there, and `IN` instead of `EXISTS`. |
 | Partition pruning in the planner | Library ready, DDL wiring pending | Pruner (`src/storage/query/planner/partition_pruning.rs`) ships RANGE / LIST / HASH rules with AND tightening + OR widening + conservative fallback. Planner call-site lands in the sprint that follows B5 projections. |
 | Append-only tables | Shipped | `CREATE TABLE ... APPEND ONLY` (or `WITH (append_only = true)`) rejects UPDATE / DELETE at parse time. |
 | Hypertables (time-range partitioning) | Time column and chunk interval | Use `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d'`. [Supply fields on insert](../data-models/hypertables.md#sample-fields). |
@@ -199,41 +198,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **If your platform restarts the server when a check fails, let it check `/health/live`.** To
   decide whether to send requests, use `/health/ready`. Both answered `200` in this state.
   `GET /ready` answers `503` too.
-- **Don't join a view. A `JOIN` with a view gives wrong rows, and a `DELETE` that uses
-  one can delete every row** (not fixed in v1.62.24). There is no error. In v1.62.23, 50
-  of the 55 simple joins with a view that we tried were wrong, also with a view like
-  `SELECT * FROM orders`. Here `paid_orders` is a view, and the statement should delete
-  the users without a paid order. **It deletes all users:**
-
-  ```sql
-  DELETE FROM users WHERE id IN (
-    SELECT u.id FROM users u LEFT JOIN paid_orders p ON p.user_id = u.id
-    WHERE p.user_id IS NULL);
-  ```
-
-  It was the same in v1.52.0, v1.62.6 and v1.62.23. `INSERT ... SELECT` with this query
-  writes all users. Running the query as a `SELECT` first shows the same wrong rows. A
-  `JOIN` without `LEFT` often finds nothing, and a column that the view renames or
-  computes can be missing. From v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with a
-  view in a subquery of its `WHERE` is an error and changes no row.
-
-  Use the table itself. This was right in all three versions:
-
-  ```sql
-  DELETE FROM users WHERE id NOT IN (
-    SELECT user_id FROM orders WHERE state = 'paid' AND user_id IS NOT NULL);
-  ```
-
-  Or make it a materialized view. All 55 joins were right with one, and so was the
-  `DELETE` with the `LEFT JOIN`. Its rows are as old as the last refresh, so refresh it
-  before you use it:
-
-  ```sql
-  CREATE MATERIALIZED VIEW paid_orders_now AS
-    SELECT id, user_id, state FROM orders WHERE state = 'paid';
-  REFRESH MATERIALIZED VIEW paid_orders_now;
-  ```
-
 - **After `ALTER TABLE ... ADD COLUMN`, a `DELETE` that sorts by the new column can
   remove the wrong rows, until you restart the server** (measured in v1.62.23, fixed in
   v1.62.24). There is no error. v1.52.0 doesn't have this problem. This should remove
@@ -320,7 +284,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   also removes the rows with that phone number. `NOT IN ('+5511999990000')` is right.
 
   **In v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with such a subquery in `WHERE`
-  is an error:** see the next entry.
+  is an error.**
 
   The upgrade doesn't repair values that are already stored. A column that got its name
   from such a constant can have another name after it: the subquery `(SELECT '007')`
@@ -342,40 +306,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   These are right: text from a column, text that can't be read as a number, a `FLOAT`
   column, a number like `2.5`, and `n / 2.0` in `WHERE` (but not in a subquery there),
   `ORDER BY` and `UPDATE ... SET`.
-- **From v1.62.24, `UPDATE` and `ON CONFLICT DO UPDATE` refuse some subqueries in
-  `WHERE`.** They would choose the wrong rows, so the statement fails before it changes
-  a row. Up to v1.62.23, `UPDATE` ignored what a subquery in `WHERE` returned, without
-  an error: with `NOT IN` it changed every row, and with `IN` or a comparison none.
-  Refused, at any depth of the subquery:
-
-  | In the subquery | Write instead |
-  |---|---|
-  | only in v1.62.24: text like `'007'` or `''` in the select list, also in `CASE` or a function | `TRIM('007 ')`, `TRIM(' ')` |
-  | only in v1.62.24: a number like `2.0` in the select list | `CAST(2 AS FLOAT)` |
-  | only in v1.62.24: another subquery in the select list | run it first and use its value |
-  | a window function in `ORDER BY` | `SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY n DESC) AS r FROM g) s ORDER BY r LIMIT 1` |
-  | a view, except a materialized one | read its tables directly |
-
-  The first three rows also apply to `GROUP BY` and to functions in `HAVING` and
-  `ORDER BY`. `SELECT`, `DELETE` and `INSERT ... SELECT` accept all of these. They can use
-  the wrong rows, up to v1.62.24 also with the first three.
-- **Over HTTP, a parameter like `2.0` counts as an integer, so a division with it can
-  lose its fraction** (measured in v1.62.23, not fixed in v1.62.24). There is no error.
-  With `n` = 5 in an `INT` column and `"params": [2.0]`, `n / $1` is 2 instead of 2.5,
-  and `$1 / n` is 0 instead of 0.4. JavaScript sends `2.0` as `2`, so the same happens
-  there. A parameter like `2.5` is right.
-
-  JSON documents have the same problem: `2.0` in a document is stored as 2, so with
-  `n` = 5, `n / two` is 2 instead of 2.5.
-
-  `SELECT`, `WHERE` and `UPDATE ... SET` all use the wrong result. A `DELETE` with
-  `f IN (SELECT n / $1 FROM t)` deletes the rows with 2 and keeps those with 2.5. **From
-  v1.62.24, an `UPDATE` with this subquery changes the wrong rows in the same way.** Up
-  to v1.62.23 it changed none. There is no error, because the server only receives the
-  integer.
-
-  Write `n / CAST($1 AS FLOAT)`. It was right in the `SELECT`, `WHERE`, `DELETE` and
-  `SET` in both versions, and in the `UPDATE` with the subquery from v1.62.24.
+- **A whole number like `2.0` in a JSON document is stored as the integer 2, so a division
+  with it can lose its fraction.** There is no error. With `n` = 5, `n / two` is 2 instead
+  of 2.5, also in `WHERE` and `UPDATE ... SET`. Write `n / CAST(two AS FLOAT)`. A
+  parameter `2.0` keeps its type.
 - **A switch to `sync` with `SET CONFIG durability.mode` is lost at a restart, and a
   crash can then lose confirmed rows** (measured in v1.62.23, not fixed in v1.62.24).
   This happens if the server starts with `REDDB_DURABILITY=async_window(1000)` or
@@ -534,50 +468,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   2. Restart the primary.
   3. Build every replica again from an empty folder. See
      [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
-- **After a crash of the primary, a replica can keep old or deleted rows** (measured in
-  v1.62.23, not fixed in v1.62.24). If the primary stops suddenly while it runs a single
-  `UPDATE` or `DELETE`, the replica can miss that change for good. Later confirmed
-  changes to the same rows can be missing there too. The replication status doesn't show
-  it, and a restart of the replica doesn't repair it. If the crash came during the
-  `INSERT` of a single document, the replica can also have a document that the primary
-  doesn't have.
-
-  **After a crash of the primary, build each replica again, before you promote one.** Stop
-  all writes while you do it, or send them from one client only:
-  1. Use v1.62.27 or later on the primary and on the replica. With an older version, only a
-     small database can be copied. See
-     [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
-  2. Stop the replica and move its data folder away. Don't delete it yet.
-  3. Start the replica with an empty folder and its other settings unchanged. It copies
-     everything from the primary. Never start it with a copy of the primary's folder.
-  4. Compare the number of rows in your tables with the primary. Then delete the old
-     folder.
-
-  A replica can also be far behind after a large `UPDATE`, and nothing is lost then. In a
-  table with 100,000 rows, an `UPDATE` of 8,000 rows took about 40 seconds to arrive.
-  During that time the replica's own status says `healthy`, with a lag of 0. To see how
-  far it is behind, look at `replication_lag_lsn` in `/replication/status` on the primary.
-
-  **A replica that misses a row can also stop later.** If the primary deletes a row that
-  the replica doesn't have, the replica process can end, and then it can end again at
-  every start. Build it again with the same steps.
-
-  **If the primary doesn't come back,** you can't do this first. The replica that you
-  promote can then have old or deleted rows, so check your important data.
-
-  Changes inside a transaction aren't affected. Use one for an `UPDATE` or `DELETE` that
-  a replica must not miss:
-
-  ```sql
-  BEGIN;
-  DELETE FROM users WHERE id = 5;
-  COMMIT;
-  ```
-
-  We tested this only over RedWire, with all three statements on the
-  [same connection](../query/transactions.md).
-
-  Keep these transactions small. The next entry says why.
 - **A row or a transaction (`BEGIN` to `COMMIT`) with more than about 1 MiB of changes
   stops the replicas** (measured in v1.62.23). The primary confirms the change, but the
   replicas get neither this change nor any later one, also after a restart. In our test, an `UPDATE`
@@ -588,8 +478,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   `/replication/status` on the replica then shows `connecting` and
   `logical record at LSN … exceeds WAL stream chunk limit`, but `/health/ready` still
-  answers `200`. To repair it, build the replica again with the four steps of the entry
-  above.
+  answers `200`. To repair it, build the replica again from an empty folder. See
+  [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 
   **On a primary, a transaction with more than about 4 MiB of changes fails** with
   `transaction replication buffer limit exceeded`, and changes nothing. Run `ROLLBACK`,
@@ -746,28 +636,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `POST /checkpoint`: it makes the log small again. In one measurement on a single server,
   one call took it from 227 MB to under 1 MB. It also works on a primary. There, a second
   log, `data.rdb.logical.wal`, stays as large as it was.
-- **A `UNIQUE` index on a field or column named like an SQL word accepts duplicates if
-  the name isn't in quotes** (measured in v1.62.23, not fixed in v1.62.24). There is no
-  error, and `ON CONFLICT` then stores a second row or document. This affects document
-  fields, and table columns that were created with quotes, such as `"key"`.
-
-  Affected names, as far as we tested: `k`, `key`, `mode`, `level`, `priority`, `text`,
-  `data`, `path`, `format` and `order`. These work: `type`, `name`, `email`, `status` and
-  `user`.
-
-  **Write the name in quotes when you create the index:**
-
-  ```sql
-  CREATE UNIQUE INDEX tokens_key ON tokens ("key") USING HASH;
-  ```
-
-  If you already have an index made without quotes:
-
-  1. Look for duplicates:
-     `SELECT key, COUNT(*) AS n FROM tokens GROUP BY key HAVING COUNT(*) > 1`.
-  2. Remove the rows or documents that you don't want to keep.
-  3. Drop the index with `DROP INDEX tokens_key ON tokens`, and create it again with
-     quotes. While there are duplicates, this gives an error that names two of the rows.
+- **Queries don't use an index on a nested name such as `meta.level` if an older version made
+  it.** The answers are right, and a `UNIQUE` index still refuses duplicates. To make the
+  queries fast, drop the index and create it again.
 - **`red restore` reports success when the tables don't exist, but the new tables have
   no constraints** (measured in v1.62.23, not fixed in v1.62.24). They
   have no primary key, no `UNIQUE`, no `NOT NULL`, no defaults, no indexes and no column
@@ -1059,6 +930,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **Write the name exactly as in `FROM`,** here `orders.status` or `o.status`. Running a
   `SELECT` with `Orders.status` first is not a safe check: on a table, it can show no rows,
   and the `DELETE` still removes all of them.
+- **`CREATE INDEX` with the name of an existing index on the table replaces that index,
+  without an error.** When the old one was `UNIQUE`, the table accepts duplicates from then
+  on. Use a new name for every index, or `CREATE INDEX IF NOT EXISTS`, which leaves the old
+  index as it is. `SHOW INDEXES ON users` lists the names.
 - **A column, alias or index name in another case is taken as a new name, without an error.
   A `UNIQUE` index then accepts duplicates** (not new: measured in v1.62.23; a fix is
   planned). In a table `users` with the columns `email` and `n`:
@@ -1142,52 +1017,28 @@ when `id` has a `BTREE` or `UNIQUE` index.
   everywhere. From v1.62.24, the server refuses this statement with an error. In
   every version, run the subquery first and write its values in the statement:
   `CASE WHEN id IN (1, 3) THEN 'x' ELSE 'y' END`.
-- **In a `JOIN`, the columns of a `WITH` name have no value** (not new: measured in v1.52.0
-  to v1.62.23; a fix is planned). There is no error. With `LEFT JOIN v`, the conditions
-  `v.user_id IS NULL` and `v.total NOT IN (...)` match every row. A `JOIN` without `LEFT`
-  can find no rows at all. Without a `JOIN`, `WITH` is right. **An `INSERT` can store wrong
-  rows.** This one should copy the users without an order, but it copies every user:
+- **In a `JOIN`, the columns of a `WITH` name without a column list have no value.** There is
+  no error. With `LEFT JOIN v`, the conditions `v.user_id IS NULL` and `v.total NOT IN (...)`
+  match every row, and an `INSERT` or `DELETE` can then take all rows. **Write the names of
+  the columns after the `WITH` name.** This copies the users without an order:
 
   ```sql
-  WITH v AS (SELECT user_id FROM orders)
+  WITH v (user_id) AS (SELECT user_id FROM orders)
   INSERT INTO inactive (id)
   SELECT u.id FROM users u LEFT JOIN v ON v.user_id = u.id
   WHERE v.user_id IS NULL
   ```
 
-  An `UPDATE` that chooses its rows this way changes too few. Until the fix, write the query
-  in `FROM`, on the left side of the `JOIN`. Instead of a `LEFT JOIN`, use a `RIGHT JOIN`:
-
-  ```sql
-  INSERT INTO inactive (id)
-  SELECT u.id FROM (SELECT user_id FROM orders) v RIGHT JOIN users u ON v.user_id = u.id
-  WHERE v.user_id IS NULL
-  ```
-
-  Name the columns in the outer `SELECT` instead of using `*`. If the query only picks
-  columns, you can also join the table itself (`LEFT JOIN orders v ON ...`), or use
-  `WHERE id NOT IN (SELECT user_id FROM orders)`.
+  Without `(user_id)`, it copies every user. A statement without a `JOIN` is right in both
+  forms.
 - **`SUM` of an expression in a `JOIN`, and `AVG`, can lose digits of integers above
   9,007,199,254,740,992** (measured in v1.62.23, not fixed in v1.62.24). With a
   `BIGINT` column, `SUM(a.big + b.n)` in a `JOIN` and `AVG(big)` on one table can be
   wrong in the last digits, without an error. `SUM(big)` was right to the last digit in
   our tests, also in a `JOIN`. So write `SUM(a.big), SUM(b.n)` and add the two sums in
   your program.
-- **A window function in `ORDER BY` is ignored, so a `DELETE` with `LIMIT` in its
-  subquery can remove the wrong rows** (measured in v1.62.23, not fixed in v1.62.24 for
-  `SELECT` and `DELETE`). There is no error. **Later versions refuse it.** This
-  statement should delete the row with the highest `score`, but it deletes the row that
-  is stored first:
-
-  ```sql
-  DELETE FROM runs WHERE id IN (
-    SELECT id FROM runs ORDER BY ROW_NUMBER() OVER (ORDER BY score DESC) LIMIT 1)
-  ```
-
-  We saw it with `ROW_NUMBER()`, `RANK()` and `SUM(...) OVER`, also inside an
-  expression and in a `JOIN`. When a column is enough, sort by it:
-  `ORDER BY score DESC` is right. Otherwise, give the window function a name in a
-  subquery and sort by that name. This is right in both versions:
+- **`ORDER BY` doesn't take a window function.** The statement is an error and changes
+  nothing. Give the function a name in a subquery and sort by that name:
 
   ```sql
   DELETE FROM runs WHERE id IN (
@@ -1195,23 +1046,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
       SELECT id, ROW_NUMBER() OVER (ORDER BY score DESC) AS r FROM runs) q
     ORDER BY r LIMIT 1)
   ```
-- **A name from the select list is ignored inside an expression in `ORDER BY`**
-  (measured in v1.62.23, not fixed in v1.62.24), without an error. With
-  `SELECT id, score - 50 AS diff FROM runs ORDER BY ABS(diff) LIMIT 1`, you get the
-  row that is stored first, not the one closest to 50. In a subquery, a `DELETE` then
-  removes the wrong row. **From v1.62.24, an `UPDATE` changes the wrong row too;** up to
-  v1.62.23, it changed none. Write the expression again, `ORDER BY ABS(score - 50)`, or
-  use the name in an outer `SELECT`:
-  `SELECT id FROM (SELECT id, score - 50 AS diff FROM runs) q ORDER BY ABS(diff) LIMIT 1`.
-  The name alone, `ORDER BY diff`, is right. **Later versions refuse such an expression**
-  when the table can't have a column of that name. In a collection that accepts any
-  field, such as documents, it is still ignored.
-- **`EXISTS` in the `ORDER BY` of a subquery is ignored** (measured in v1.62.23, not
-  fixed in v1.62.24), without an error. With `LIMIT`, a `DELETE` can then remove the
-  wrong row. Later versions refuse it.
-  Sort by a column or a value instead.
-- **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row**
-  (measured in v1.62.23, not fixed in v1.62.24). There is no error, and
+- **In documents, a name from the select list is ignored inside an expression in
+  `ORDER BY`**, without an error. With
+  `SELECT id, score - 50 AS diff FROM docs ORDER BY ABS(diff) LIMIT 1`, you get the document
+  that is stored first, not the one closest to 50. In a subquery, a `DELETE` or `UPDATE` then
+  changes the wrong one. Write the expression again, `ORDER BY ABS(score - 50)`. On a table,
+  this statement is an error. The name alone, `ORDER BY diff`, is right.
+- **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row.**
+  There is no error, and
   `INSERT ... SELECT` stores the `NULL` values. We saw it with `ROW_NUMBER()`,
   `RANK()` and `SUM(...) OVER`. Until the fix, run the window function in a subquery,
   as the first table of the `JOIN`:
@@ -1224,18 +1066,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   The function then counts the rows of `emp` before the `JOIN`. If the `JOIN` leaves
   rows out or repeats them, the numbers have gaps or repeat too.
-- **`EXISTS` and `NOT EXISTS` don't work in a nested `SELECT`.** Up to v1.62.23 (measured
-  in v1.62.6 to v1.62.23), they find no rows in `FROM (SELECT ... WHERE EXISTS (...))`, in
-  a `WITH` query and in a view that is used in a `JOIN`, without an error. In
-  `IN (SELECT ... WHERE EXISTS (...))` the statement fails or finds no rows, so a
-  `DELETE` can remove too few, and in the `NOT IN` of a `JOIN` it can remove every row:
-  see the entry about `NOT IN` and `EXISTS` above. **From v1.62.24, all of these are an
-  error.** In the `WHERE` of the outer `SELECT`, `EXISTS` works. In the nested `SELECT`,
-  use `IN` or `NOT IN`: `WHERE id IN (SELECT user_id FROM orders)`.
 - **In a subquery on documents, write the table name in front of each column**, such as
   `docs.name` (measured in v1.62.23). A name without a table is read from the
   documents, even when only the outer table has that column. The subquery then finds
-  nothing, without an error.
+  nothing, without an error. Only `EXISTS` and `NOT EXISTS` refuse a name that can
+  belong to both.
 - **A repeated statement can use the wrong values** (at least v1.60.0 to v1.62.23).
   The first run is right. A later run with the same text, or with other values,
   can read, change or delete the wrong rows, and there is no error. Another
@@ -1253,30 +1088,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   affected. Until the fix, end these statements with a comment, such as
   `DELETE FROM sessions WHERE user_id IN (SELECT ...) -- job`. A statement with
   such a comment always uses its own values.
-- **A `SELECT` over a view can ignore the rest of the statement** (measured in v1.62.6
-  and v1.62.23, not fixed in v1.62.24). `SELECT COUNT(*) FROM v`, `GROUP BY`,
-  `ORDER BY`, `DISTINCT` and a shorter column list can return the rows of the view
-  instead, without an error. `INSERT ... SELECT` then stores these rows. Until the
-  fix, run the statement on the tables instead of the view. For `ORDER BY`,
-  `DISTINCT` and a shorter column list, you can also put the view in a subquery:
-  `SELECT id, age FROM (SELECT * FROM v) q ORDER BY age DESC`. With `COUNT(*)`, `SUM`
-  and `GROUP BY`, that form gives an error. On a materialized view, each of these
-  `SELECT` statements was right in our test, but its rows are as old as the last
-  refresh.
-- **A `JOIN` with a view that uses `GROUP BY` can show the same group several times**
-  (measured in v1.62.23, not fixed in v1.62.24). There is no error. The same happens
-  with a `WITH` query that uses `GROUP BY`. The view on its own gives the right rows,
-  so run it separately and combine the rows in your program.
-- **A filter on a view can be ignored** (measured in v1.62.6 to v1.62.23). A query
-  on a view can return rows that its `WHERE` should leave out, without an error:
-  always when the value is a parameter (`SELECT * FROM v WHERE z = $1`), and when
-  the statement runs again with another value. **An application that separates
-  tenants with such a filter shows the rows of other tenants.** The filter inside
-  the view, row policies, `TENANT BY`, masks and permissions still apply, so row
-  policies and `TENANT BY` on the table protect tenants. Until the fix, query the
-  table instead, or put the view in a subquery:
-  `SELECT * FROM (SELECT * FROM v) q WHERE z = $1`. Without parameters, a comment
-  at the end of the statement also works.
 - **Up to v1.62.23, `LIMIT` can return too few rows, or none.** There is no error,
   and it only happens without `ORDER BY`. There are two cases:
   - After a `DELETE`, the deleted rows can still count towards the `LIMIT`
@@ -1452,23 +1263,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   folder to a safe place and set `REDDB_LOCAL_BACKEND_ROOT=/`. Windows paths with a drive
   letter aren't affected. See
   [Check where your online backups are](../operations/backup.md#check-where-your-online-backups-are).
-- **With `RED_LEASE_REQUIRED=true`, a restart after a crash can drop the newest rows** (not
-  new: measured in v1.62.23 and v1.62.24, with a folder as the store). The server can load
-  the older copy from the remote store over newer rows on its own disk. There is no error.
-  A normal stop is safe: it updates the copy first.
-
-  **After a crash, copy the data folder before you start the server again.** The newer rows
-  are in that copy. To read them, start a server on it without `RED_LEASE_REQUIRED`.
-
-  **This also happens with `RED_SERVERLESS_WAL_ARCHIVE=true`.** The server then starts with a
-  copy that can be a few seconds older, and the newest confirmed rows may be missing. In our
-  tests with a vault, the data folder still had them after the restart. If you have already
-  restarted, stop the server, copy the data folder, and start a server without
-  `RED_LEASE_REQUIRED` on the copy to read them.
-
-  **After another server has taken over, don't start the old server on its old data folder.**
-  Changes that it hadn't published can overwrite rows that the new server has already
-  confirmed. Keep the old folder as a backup and start the old server with an empty one.
 - **You have no regular backups if you relied on `RED_BACKUP_INTERVAL_SECS`** (not new:
   measured in v1.62.23 and v1.62.24). This variable has no effect, although several of our
   examples used it. Check the date of your newest `.snapshot` file. Where an online backup
@@ -1510,18 +1304,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   On vectors, `SELECT * FROM c` with such a policy also returns no rows, without an
   error. `VECTOR SEARCH` returns the rows that the policy allows.
-- **A `LEFT`, `RIGHT` or `FULL JOIN` can leave out rows when a table has a row
-  policy** (measured in v1.62.23). The rows without a match are missing, and there
-  is no error. The same happens when only one of the tables is a `TENANT BY` table.
-  Two `TENANT BY` tables with the same tenant column gave the right rows in our
-  test. No hidden row is shown. To get the missing rows, run a second statement:
-
-  ```sql
-  SELECT o.id FROM orders o
-  WHERE o.customer_id NOT IN (SELECT id FROM customers WHERE id IS NOT NULL)
-  ```
-
-  We didn't test this statement with orders whose `customer_id` is empty.
 - **In a sharded cluster, a server that missed a `CREATE TABLE` accepts rows without the
   table's rules** (not new: measured in v1.62.23 and v1.62.24; a fix is planned). When the
   first row reaches that server, it makes the table by itself, without rules such as
@@ -1622,29 +1404,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   use a column that has a value in every row. Then compare `SELECT COUNT(*)` of both tables, and
   change every statement that reads from the old table. Start with `DELETE`, `UPDATE` and
   `INSERT ... SELECT`. Then remove the old table with `DROP TABLE entity`, not with `DELETE`.
-- **A key/value collection can store a key twice, and a deleted key can come back** (not new:
-  measured in v1.62.23 and v1.62.24; a fix is planned). There is no error. It happens when:
-  - one `INSERT INTO c KV (key, value)` with a single row names a key that already exists;
-  - two clients insert the same new key at the same moment with `INSERT ... KV`;
-  - two open transactions write the same new key, also with `KV PUT`.
-
-  `KV GET` then returns one of the two values. After `KV PUT` or `KV DELETE`, the other row is
-  still there with its own value.
-
-  **Write with `KV PUT`, outside a transaction.** If you need to insert many keys at once, let
-  only one client do it, inside `BEGIN` and `COMMIT` on one connection. Without a transaction,
-  an `INSERT` of many keys isn't stored as a whole if one of them already exists: after a crash,
-  a part can be missing. It was also about 20 times slower in our test.
-
-  To find such keys, and to repair one:
-
-  ```sql
-  SELECT key, COUNT(*) AS n FROM c GROUP BY key HAVING COUNT(*) > 1;
-  DELETE FROM c WHERE key = 'theme';
-  KV PUT c.theme = 'dark';
-  ```
-
-  The `DELETE` removes both rows, so note the value that you want to keep first.
 - **`KV INCR` and `KV DECR` can lose counts while a transaction is open** (not new: measured in
   v1.62.23 and v1.62.24; a fix is planned). It happens when several connections change the same
   key at the same moment and any other connection has an open transaction, even an idle one that
@@ -1759,11 +1518,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **Run queue commands outside a transaction.** Instead of `QUEUE MOVE`, read the messages,
   push them to the other queue, and then acknowledge them. If the work stops between the last
   two steps, a message can be in both queues.
-- **`ROLLBACK` doesn't undo tree commands. Data can be lost** (not new: measured in v1.62.23 and
-  v1.62.24; a fix is planned). After `TREE INSERT`, `TREE DELETE`, `TREE MOVE` or
-  `TREE REBALANCE` and a `ROLLBACK`, the links between the existing nodes are gone.
-  `TREE DELETE` also loses the node. After `DROP TREE`, the tree stays deleted. Run tree
-  commands outside a transaction.
 - **A crash can bring back queue messages that a transaction had already removed** (not new:
   measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
   `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power

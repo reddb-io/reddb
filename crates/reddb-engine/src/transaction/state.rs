@@ -307,6 +307,20 @@ impl TransactionState {
         self.contexts_count.load(Ordering::Acquire) != 0
     }
 
+    /// Whether `xid` belongs to an explicit transaction that waits for its
+    /// next statement or runs one. A transaction that is committing or rolling
+    /// back is no longer open, although its writes are still active.
+    pub fn is_open(&self, xid: Xid) -> bool {
+        if self.contexts_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.contexts.read().values().any(|context| {
+            context.xid == xid
+                || context.savepoints.iter().any(|(_, sub)| *sub == xid)
+                || context.released_sub_xids.contains(&xid)
+        })
+    }
+
     pub fn in_transaction(&self, connection_id: u64) -> bool {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return false;
