@@ -2450,6 +2450,11 @@ impl UnifiedStore {
     /// An UPDATE of 12,800 rows of a 160,000-row table takes 7.9 seconds with
     /// them instead of 4.2, and saves a checkpoint that held every writer for
     /// 5.6 while it copied the table.
+    ///
+    /// Never for a statement whose rows the next delta has room for. It holds
+    /// the locks of its table here, so nobody else writes to it until the
+    /// checkpoint ends: beside UPDATEs of 10,000 rows, others waited for a
+    /// third of the time. The worker takes that delta after the statement.
     pub(crate) fn chunks_checkpoint_by_volume(&self, collection: &str, rows: usize) -> bool {
         if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
             return false;
@@ -2457,6 +2462,10 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection(collection) else {
             return false;
         };
+        // An UPDATE changes two rows of the journal for each of its own.
+        if rows.saturating_mul(2) <= self.announced_rows_limit(collection) {
+            return false;
+        }
         let stored = manager.count() as u64;
         stored > SHORT_COPY_ROWS
             || (stored > MAINTENANCE_PACED_FROM_ROWS

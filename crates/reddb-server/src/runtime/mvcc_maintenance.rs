@@ -1650,6 +1650,10 @@ mod tests {
         };
         let before = checkpoints();
         // More rows than one delta takes: an update journals two versions a row.
+        runtime
+            .db()
+            .store()
+            .limit_delta_rows_for_test("wide", 8_192);
         let changed = runtime
             .execute_query("UPDATE wide SET grp = 1 WHERE id < 7000")
             .unwrap()
@@ -1659,6 +1663,78 @@ mod tests {
             checkpoints() - before >= 1,
             "the statement took no checkpoint between its chunks"
         );
+        runtime.checkpoint().unwrap();
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("wide:"))
+            .collect();
+        assert!(
+            copied.is_empty(),
+            "the statement copied the table: {copied:?}"
+        );
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM wide WHERE grp = 1")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            "7000"
+        );
+    }
+
+    /// The same statement holds the locks of its table, and one delta has room
+    /// for all of its rows: it leaves the checkpoint to the worker.
+    #[test]
+    fn a_statement_whose_rows_fit_a_delta_takes_no_checkpoint_itself() {
+        use crate::storage::unified::store::{
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("fits.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)")
+            .unwrap();
+        let rows = 2 * MAINTENANCE_PACED_FROM_ROWS as usize + 500;
+        for start in (0..rows).step_by(500) {
+            let values = (start..(start + 500).min(rows))
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO wide (id, grp) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+        let checkpoints = || {
+            runtime
+                .inner
+                .checkpoint_projection_stats
+                .snapshot(0)
+                .checkpoints_completed
+        };
+        let before = checkpoints();
+        // Enough for a checkpoint to be due before the last chunk.
+        runtime.db().store().plan_near_checkpoints_for_test();
+        let changed = runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 7000")
+            .unwrap()
+            .affected_rows;
+        assert_eq!(changed, 7_000);
+        assert_eq!(
+            checkpoints() - before,
+            0,
+            "the statement took a checkpoint with its locks held"
+        );
+        assert!(runtime
+            .db()
+            .store()
+            .next_checkpoint_is_a_delta_for_test("wide"));
         runtime.checkpoint().unwrap();
         let copied: Vec<_> = take_republished_collections()
             .into_iter()
