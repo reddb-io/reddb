@@ -1018,6 +1018,52 @@ pub(super) struct CopiedWal {
     primary: RetainedWal,
     /// By lane. `None` for the primary, and for a lane with little to copy.
     lanes: Vec<Option<RetainedLane>>,
+    /// What definitions that ran beside the checkpoint left to validate.
+    ownership: Option<OwnershipJournal>,
+}
+
+/// The page ownership records of a WAL, read from the part already found
+/// complete. All of the log has to be read for them. Read with the appenders
+/// stopped, a long one held every writer: so most of it is read before that.
+struct OwnershipJournal {
+    generation: u64,
+    records: Vec<u8>,
+    last: Option<reddb_file::page_ownership_journal::PageOwnershipRecord>,
+    /// Everything before this offset is read.
+    until: u64,
+    /// Where the last record before it ends.
+    records_end: u64,
+}
+
+impl OwnershipJournal {
+    /// Read on up to `end`, a frame boundary, or to the end of the log.
+    fn read(&mut self, wal_path: &Path, end: Option<u64>) -> io::Result<()> {
+        let reader = WalReader::open_at(wal_path, self.until)?;
+        let mut records = match end {
+            Some(end) => reader.iter_until(end),
+            None => reader.iter(),
+        };
+        for item in records.by_ref() {
+            match item {
+                Ok((_, WalRecord::PageOwnership { record })) => {
+                    self.records
+                        .extend_from_slice(&reddb_file::page_ownership_journal::encode(record)?);
+                    self.last = Some(record);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "incomplete WAL before ownership completion",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.until = records.position();
+        self.records_end = records.next_record_lsn();
+        Ok(())
+    }
 }
 
 pub(crate) struct StoreCommitCoordinator {
@@ -2692,7 +2738,7 @@ impl StoreCommitCoordinator {
         &self,
         boundary: CheckpointWalBoundary,
         runtime_snapshots_durable: bool,
-        ahead: Option<CopiedWal>,
+        mut ahead: Option<CopiedWal>,
     ) -> io::Result<Option<super::checkpoint_wal::KeptWalFrames>> {
         if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
             return Ok(None);
@@ -2701,7 +2747,8 @@ impl StoreCommitCoordinator {
         // and left the validation to the next cut, which is this one. The
         // caller has made sure that none is active.
         if self.ownership_wal_state.load(Ordering::Acquire) == 2 {
-            self.release_completed_ownership_wal()?;
+            let journal = ahead.as_mut().and_then(|copied| copied.ownership.take());
+            self.release_completed_ownership_wal(journal)?;
         }
         self.cut_wal(boundary, runtime_snapshots_durable, ahead)
             .map(Some)
@@ -2727,6 +2774,7 @@ impl StoreCommitCoordinator {
             let mut ahead = CopiedWal {
                 primary: self.begin_retained_wal(boundary, false)?,
                 lanes: self.lanes.iter().map(|_| None).collect(),
+                ownership: None,
             };
             for round in 0..ROUNDS_MAX {
                 let ends: Vec<u64> = self
@@ -2764,6 +2812,9 @@ impl StoreCommitCoordinator {
                 if !copied {
                     break;
                 }
+            }
+            if self.ownership_wal_state.load(Ordering::Acquire) == 2 {
+                ahead.ownership = self.read_ownership_ahead();
             }
             Ok(Some(ahead))
         })();
@@ -3132,48 +3183,71 @@ impl StoreCommitCoordinator {
         })
     }
 
-    fn release_completed_ownership_wal(&self) -> io::Result<()> {
-        use reddb_file::page_ownership_journal::{encode, pending_epoch, PageOwnershipRecord};
-        let _epoch = self.primary().queue.epoch.write();
+    /// The ownership journal of this generation, with nothing read yet.
+    fn begin_ownership_journal(&self) -> io::Result<OwnershipJournal> {
+        use reddb_file::page_ownership_journal::{encode, PageOwnershipRecord};
         let generation = self.wal_generation.load(Ordering::Acquire);
         // Resume after the part of this generation's WAL already found
         // complete. Its last finished epoch stands in for it, so that the
         // journal read now must still begin a later one.
-        let (start, finished) = match *self.ownership_validated.lock() {
+        let (until, epoch) = match *self.ownership_validated.lock() {
             Some((validated, offset, epoch)) if validated == generation => (offset, epoch),
             _ => (0, 0),
         };
-        let mut journal = Vec::new();
-        let mut last = None;
-        if finished != 0 {
-            journal.extend_from_slice(&encode(PageOwnershipRecord::Begin { epoch: finished })?);
-            journal.extend_from_slice(&encode(PageOwnershipRecord::Finish { epoch: finished })?);
-            last = Some(PageOwnershipRecord::Finish { epoch: finished });
-        }
-        let mut records = WalReader::open_at(&self.wal_path, start)?.iter();
-        for item in records.by_ref() {
-            match item {
-                Ok((_, WalRecord::PageOwnership { record })) => {
-                    journal.extend_from_slice(&encode(record)?);
-                    last = Some(record);
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "incomplete WAL before ownership completion",
-                    ));
-                }
-                Err(error) => return Err(error),
+        let mut journal = OwnershipJournal {
+            generation,
+            records: Vec::new(),
+            last: None,
+            until,
+            records_end: until,
+        };
+        if epoch != 0 {
+            let finish = PageOwnershipRecord::Finish { epoch };
+            for record in [PageOwnershipRecord::Begin { epoch }, finish] {
+                journal.records.extend_from_slice(&encode(record)?);
             }
+            journal.last = Some(finish);
         }
-        let Some(PageOwnershipRecord::Finish { epoch: finished }) = last else {
+        Ok(journal)
+    }
+
+    /// Read the ownership journal as far as it is on disk while appends go on,
+    /// for [`Self::release_completed_ownership_wal`]. It decides nothing: on
+    /// an error everything is left to that one.
+    fn read_ownership_ahead(&self) -> Option<OwnershipJournal> {
+        let read = (|| {
+            let mut journal = self.begin_ownership_journal()?;
+            let end = self.primary().wal.lock().durable_lsn();
+            if end > journal.until {
+                journal.read(&self.wal_path, Some(end))?;
+            }
+            Ok::<_, io::Error>(journal)
+        })();
+        read.map_err(
+            |error| tracing::debug!(%error, "the ownership journal was not read ahead of its end"),
+        )
+        .ok()
+    }
+
+    /// Prove that every epoch in the WAL is finished, so that a cut may drop
+    /// their records. `ahead` was read while appends went on.
+    fn release_completed_ownership_wal(&self, ahead: Option<OwnershipJournal>) -> io::Result<()> {
+        use reddb_file::page_ownership_journal::{pending_epoch, PageOwnershipRecord};
+        let _epoch = self.primary().queue.epoch.write();
+        let generation = self.wal_generation.load(Ordering::Acquire);
+        // One read from a log that was cut meanwhile says nothing about this.
+        let mut journal = match ahead.filter(|ahead| ahead.generation == generation) {
+            Some(ahead) => ahead,
+            None => self.begin_ownership_journal()?,
+        };
+        journal.read(&self.wal_path, None)?;
+        let Some(PageOwnershipRecord::Finish { epoch: finished }) = journal.last else {
             return Err(io::Error::other("page ownership WAL is not complete"));
         };
-        if pending_epoch(&journal)?.is_some() {
+        if pending_epoch(&journal.records)?.is_some() {
             return Err(io::Error::other("page ownership WAL is not complete"));
         }
-        *self.ownership_validated.lock() = Some((generation, records.next_record_lsn(), finished));
+        *self.ownership_validated.lock() = Some((generation, journal.records_end, finished));
         self.ownership_wal_state.store(1, Ordering::Release);
         Ok(())
     }
@@ -3274,7 +3348,9 @@ impl StoreCommitCoordinator {
                 std::process::exit(189);
             }
         }
-        coordinator.map_or(Ok(()), Self::release_completed_ownership_wal)
+        coordinator.map_or(Ok(()), |commit| {
+            commit.release_completed_ownership_wal(None)
+        })
     }
 
     pub(super) fn next_page_ownership_epoch(&self, store: &UnifiedStore) -> io::Result<u64> {
@@ -3376,7 +3452,8 @@ impl StoreCommitCoordinator {
         pager.clear_ownership_recorder()?;
         store.ownership_active_epoch.store(0, Ordering::Release);
         if validate_for_truncation {
-            self.release_completed_ownership_wal()
+            let journal = self.read_ownership_ahead();
+            self.release_completed_ownership_wal(journal)
         } else {
             Ok(())
         }
@@ -7221,7 +7298,7 @@ mod tests {
                     coordinator
                         .append_durable_page_ownership(PageOwnershipRecord::Finish { epoch: 1 })
                         .unwrap();
-                    coordinator.release_completed_ownership_wal().unwrap();
+                    coordinator.release_completed_ownership_wal(None).unwrap();
                     coordinator.sync_pending().unwrap();
                     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     // About 4,000 commits a second go on beside the copy.
@@ -7270,6 +7347,81 @@ mod tests {
                     assert_eq!(left, written + more);
                 }
             }
+        }
+    }
+
+    /// How long appends wait for the validation of the ownership journal with
+    /// 1 GiB of log before it, and with a definition just before the cut.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_the_validation_of_a_long_log() {
+        use reddb_file::page_ownership_journal::PageOwnershipRecord;
+        let commit = |number: u64| -> Vec<StoreWalAction> {
+            (0..400)
+                .map(|_| StoreWalAction::DeleteEntityRecord {
+                    collection: "rows".into(),
+                    entity_id: number,
+                })
+                .collect()
+        };
+        for ahead in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("data.wal");
+            let coordinator = Arc::new(
+                StoreCommitCoordinator::open_with_options(
+                    &path,
+                    DurabilityMode::Async,
+                    GroupCommitOptions::default(),
+                    1,
+                    None,
+                )
+                .unwrap(),
+            );
+            let own = |record| coordinator.append_durable_page_ownership(record).unwrap();
+            own(PageOwnershipRecord::Begin { epoch: 1 });
+            let mut number = 0;
+            while coordinator.wal_len() < 1 << 30 {
+                coordinator.append_actions(&commit(number)).unwrap();
+                number += 1;
+            }
+            own(PageOwnershipRecord::Finish { epoch: 1 });
+            coordinator.sync_pending().unwrap();
+            let boundary = coordinator.checkpoint_boundary();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer = {
+                let (coordinator, stop) = (Arc::clone(&coordinator), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut longest = Duration::ZERO;
+                    while !stop.load(Ordering::Acquire) {
+                        let started = Instant::now();
+                        coordinator.append_actions(&commit(1)).unwrap();
+                        longest = longest.max(started.elapsed());
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
+                    longest
+                })
+            };
+            let started = Instant::now();
+            let journal = ahead.then(|| coordinator.read_ownership_ahead()).flatten();
+            assert_eq!(journal.is_some(), ahead);
+            let read_ms = started.elapsed().as_secs_f64() * 1e3;
+            let started = Instant::now();
+            coordinator
+                .release_completed_ownership_wal(journal)
+                .unwrap();
+            let held_ms = started.elapsed().as_secs_f64() * 1e3;
+            stop.store(true, Ordering::Release);
+            let longest = writer.join().unwrap().as_secs_f64() * 1e3;
+            // A definition, just before the cut.
+            own(PageOwnershipRecord::Begin { epoch: 2 });
+            own(PageOwnershipRecord::Finish { epoch: 2 });
+            let started = Instant::now();
+            coordinator
+                .truncate_behind_writers(boundary, true, None)
+                .unwrap()
+                .expect("nobody else cut it");
+            let cut_ms = started.elapsed().as_secs_f64() * 1e3;
+            eprintln!("VALIDATION ahead={ahead} read_ms={read_ms:.1} held_ms={held_ms:.1} longest_append_ms={longest:.1} cut_after_definition_ms={cut_ms:.1}");
         }
     }
 
@@ -7330,7 +7482,7 @@ mod tests {
                 coordinator
                     .append_durable_page_ownership(PageOwnershipRecord::Finish { epoch: 1 })
                     .unwrap();
-                coordinator.release_completed_ownership_wal().unwrap();
+                coordinator.release_completed_ownership_wal(None).unwrap();
                 assert!(coordinator
                     .truncate_behind_writers(boundary, snapshot_durable, ahead)
                     .unwrap()
