@@ -81,6 +81,17 @@ fn has_subquery(query: &QueryExpr) -> bool {
         || selects_in_from(query).into_iter().any(has_subquery)
 }
 
+/// Gives the columns of a joined view or SELECT their short names before it
+/// runs: a join in it would call them `b.n`, and the join around it reads `n`.
+pub(super) fn name_join_sides(join: &mut JoinQuery) {
+    let right = (!join.lateral).then_some(&mut join.right);
+    for side in std::iter::once(&mut join.left).chain(right) {
+        if let QueryExpr::Table(table) = side.as_mut() {
+            super::view_select::name_columns(table, true);
+        }
+    }
+}
+
 fn sort_keys(query: &QueryExpr) -> impl Iterator<Item = &Expr> {
     let order_by = match query {
         QueryExpr::Table(table) => &table.order_by[..],
@@ -418,6 +429,7 @@ impl RedDBRuntime {
         join: &mut JoinQuery,
         frame: &dyn ReadFrame,
     ) -> RedDBResult<()> {
+        name_join_sides(join);
         let lateral = join.lateral;
         for (side, per_row) in [(&mut join.left, false), (&mut join.right, lateral)] {
             if let QueryExpr::Join(inner) = side.as_mut() {
