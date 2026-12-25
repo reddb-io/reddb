@@ -515,7 +515,10 @@ fn a_pass_gives_back_the_log_references_of_its_rows() {
     for (_, score) in workload.rows.range_mut(100..110) {
         *score += 7_000;
     }
-    store.checkpoint().expect("the checkpoint after it");
+    // Only a checkpoint by volume lets the writers go on before its pages.
+    store
+        .checkpoint_for_volume_delta(|| {})
+        .expect("the checkpoint after it");
     // The rows in memory are freed when nobody waits for it.
     let freed = super::impl_pages::REPLACED_ROWS_FREED.with(|freed| freed.borrow().clone());
     assert!(
