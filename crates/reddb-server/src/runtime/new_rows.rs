@@ -2,6 +2,7 @@
 //! for the replicas go into the log as one batch, so a crash keeps both or neither,
 //! and the statement waits for the disk once (B-886).
 
+use super::continuous_materialized_view::MaterializedViewDescriptor;
 use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
@@ -11,6 +12,15 @@ use crate::storage::{EntityId, UnifiedStore};
 
 /// Rows that are read again at once for their records.
 const ROWS_PER_READ: usize = 1024;
+
+/// The new rows of a materialized view, before they are announced.
+#[must_use = "the change is not announced yet"]
+pub(crate) enum NewViewRows<'a> {
+    /// On disk together with their record.
+    Logged(StatementRecords<'a>),
+    /// Their record if this server sends any.
+    Unsent(Option<Box<ChangeRecord>>),
+}
 
 impl RedDBRuntime {
     /// Runs `add`, which stores up to `count` new rows in `collection` and
@@ -162,6 +172,95 @@ impl RedDBRuntime {
         let ids = ids.iter().map(|id| id.raw());
         self.log_changes(operation, collection, kind, ids);
         records.send()
+    }
+
+    /// Gives the materialized view `name` the rows `rows` and nothing else.
+    /// `definition` is the one that produced them; replicas have to know it.
+    ///
+    /// On a primary the rows and their record go into the log as one batch.
+    /// The caller passes what it gets to [`Self::announce_view_rows`]. After
+    /// an error the view has the rows from before.
+    pub(crate) fn replace_view_rows(
+        &self,
+        name: &str,
+        rows: Vec<UnifiedEntity>,
+        definition: Option<MaterializedViewDescriptor>,
+    ) -> RedDBResult<NewViewRows<'_>> {
+        let store = self.inner.db.snapshot().store();
+        let failed = |error: StoreError| RedDBError::Internal(error.to_string());
+        let record = |rows: Vec<Vec<u8>>| {
+            let now = crate::utils::now_unix_millis();
+            let mut record = ChangeRecord::for_refresh(0, now, name, rows)
+                .with_term(self.current_replication_term());
+            record.metadata = definition.map(|view| ::serde_json::json!({ "view": view }));
+            record
+        };
+        let Some(mut statement) = self.records_of_rows(1) else {
+            let rows = store.refresh_collection(name, rows).map_err(failed)?;
+            let sends = self.primary_replication().is_some();
+            return Ok(NewViewRows::Unsent(sends.then(|| Box::new(record(rows)))));
+        };
+        let replace = || -> RedDBResult<_> {
+            let before = store.get_collection(name);
+            let bytes = store.refresh_collection(name, rows).map_err(failed)?;
+            Ok((before, store.get_collection(name), bytes))
+        };
+        let ((before, after, _), last_lsn) =
+            self.change_rows_with_records(0, None, replace, |(_, _, bytes)| {
+                let mut record = record(bytes.clone());
+                self.capture_publication(&mut record);
+                Ok(vec![record])
+            })?;
+        match last_lsn {
+            Ok(last_lsn) => {
+                statement.last_lsn = last_lsn;
+                Ok(NewViewRows::Logged(statement))
+            }
+            Err(error) => {
+                let _storage = store.vault_publication_lock.lock();
+                let same = match (&after, store.get_collection(name)) {
+                    (Some(after), Some(now)) => Arc::ptr_eq(after, &now),
+                    _ => false,
+                };
+                if let Some(before) = before.filter(|_| same) {
+                    let version = store.format_version();
+                    let mut records = Vec::new();
+                    before
+                        .try_for_each_entity(usize::MAX, |row| {
+                            records.push(UnifiedStore::serialize_entity_record(row, None, version));
+                            true
+                        })
+                        .map_err(failed)?;
+                    let undo = StoreWalAction::RefreshCollection {
+                        collection: name.to_string(),
+                        records,
+                    };
+                    store.apply_replayed_action(&undo, true).map_err(failed)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The change event for rows from [`Self::replace_view_rows`], and their
+    /// record unless it is logged already.
+    pub(crate) fn announce_view_rows(&self, name: &str, rows: NewViewRows<'_>) -> RedDBResult<()> {
+        if matches!(rows, NewViewRows::Unsent(None)) {
+            return Ok(());
+        }
+        let lsn = self
+            .inner
+            .cdc
+            .emit(ChangeOperation::Refresh, name, 0, "refresh");
+        self.invalidate_result_cache_for_table(name);
+        match rows {
+            NewViewRows::Logged(records) => records.send(),
+            NewViewRows::Unsent(Some(mut record)) => {
+                record.lsn = lsn;
+                self.stage_or_publish_logical_record(*record)
+            }
+            NewViewRows::Unsent(None) => Ok(()),
+        }
     }
 
     /// `None` if the rows log themselves: a statement that logs everything at
