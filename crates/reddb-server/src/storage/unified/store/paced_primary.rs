@@ -3719,6 +3719,7 @@ mod tests {
             for table in &small {
                 assert_rows(&rt, table, GROWN);
             }
+            rt.checkpoint().expect("checkpoint reopened");
             drop(rt);
             assert_scrub_clean(&path, "many tables copied beside a writer");
         });
@@ -3760,6 +3761,7 @@ mod tests {
             }
             let rt = open_disk_runtime(&path);
             assert_rows(&rt, "t", ROWS + 1);
+            rt.checkpoint().expect("checkpoint reopened");
             drop(rt);
             assert_scrub_clean(&path, "an INSERT beside the pages of a copy");
         });
@@ -3776,14 +3778,14 @@ mod tests {
             let path = dir.path().join("few.rdb");
             {
                 let rt = open_disk_runtime(&path);
-                table_with_rows(&rt, "first", ROWS);
-                table_with_rows(&rt, "second", ROWS);
+                table_with_rows(&rt, "early", ROWS);
+                table_with_rows(&rt, "late", ROWS);
                 table_with_rows(&rt, "short", 600);
                 rt.checkpoint().expect("first copies");
                 let store = rt.db().store();
-                insert_rows(&rt, "first", ROWS..ROWS + 10);
+                insert_rows(&rt, "early", ROWS..ROWS + 10);
                 forget_log_records(&store);
-                insert_rows(&rt, "second", ROWS..ROWS + 10);
+                insert_rows(&rt, "late", ROWS..ROWS + 10);
                 insert_rows(&rt, "short", 600..610);
                 copied_in_hold();
                 let staged = store.paced_primary_telemetry().staged_collections;
@@ -3806,9 +3808,10 @@ mod tests {
                 rt.graceful_shutdown(false).expect("shutdown");
             }
             let rt = open_disk_runtime(&path);
-            for (table, rows) in [("first", ROWS + 10), ("second", ROWS + 10), ("short", 610)] {
+            for (table, rows) in [("early", ROWS + 10), ("late", ROWS + 10), ("short", 610)] {
                 assert_rows(&rt, table, rows);
             }
+            rt.checkpoint().expect("checkpoint reopened");
             drop(rt);
             assert_scrub_clean(&path, "tables with few changed rows");
         });
@@ -3861,6 +3864,7 @@ mod tests {
             let rt = open_disk_runtime(&path);
             assert_rows(&rt, "a", FIRST + MEANWHILE);
             assert_rows(&rt, "b", FIRST);
+            rt.checkpoint().expect("checkpoint reopened");
             drop(rt);
             assert_scrub_clean(&path, "a copy that caught up again");
         });
