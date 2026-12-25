@@ -1077,11 +1077,11 @@ impl HashIndex {
                 }
                 HashIndexEntries::Fixed8Unique(map) => {
                     if let Some(&existing) = map.get(&k) {
-                        if self.unique {
-                            return Err(HashIndexError::DuplicateKey);
-                        }
                         if existing == entity_id {
                             return Ok(None);
+                        }
+                        if self.unique {
+                            return Err(HashIndexError::DuplicateKey);
                         }
                         // Non-unique collision: promote to Generic postings map.
                     } else {
@@ -1100,7 +1100,7 @@ impl HashIndex {
             unreachable!("promoted to generic");
         };
         if let Some(entry) = map.get_mut(key) {
-            if self.unique && !entry.is_empty() {
+            if self.unique && !entry.is_empty() && !entry.contains(&entity_id) {
                 return Err(HashIndexError::DuplicateKey);
             }
             let (already_present, sample) = match entry {
@@ -1162,7 +1162,7 @@ impl HashIndex {
             unreachable!("promoted to generic");
         };
         let entry = map.entry(InlineIndexKey::from_vec(key)).or_default();
-        if self.unique && !entry.is_empty() {
+        if self.unique && !entry.is_empty() && !entry.contains(&entity_id) {
             return Err(HashIndexError::DuplicateKey);
         }
         let (already_present, sample) = match entry {
