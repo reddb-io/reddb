@@ -3401,7 +3401,14 @@ impl StoreCommitCoordinator {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("ownership epoch requires a WAL coordinator"))?,
         );
+        // Writers stand still while this record goes to the disk.
+        let began = Instant::now();
         let recorder = Arc::new(StoreOwnershipRecorder::begin(coordinator, epoch)?);
+        tracing::debug!(
+            epoch,
+            begin_ms = began.elapsed().as_secs_f64() * 1e3,
+            "a page ownership epoch begins"
+        );
         pager.install_ownership_recorder(recorder)?;
         store.ownership_active_epoch.store(epoch, Ordering::Release);
         Ok(())
