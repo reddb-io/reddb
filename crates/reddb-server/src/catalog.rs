@@ -399,7 +399,14 @@ fn snapshot_store_observations<E>(
     collection_names: Option<&HashSet<String>>,
     mut observe: impl FnMut(&SegmentManager) -> Result<(CollectionModel, usize, usize), E>,
 ) -> Result<CatalogModelSnapshot, E> {
-    let index_statuses = index_statuses(declarations);
+    let index_statuses = declarations
+        .map(|declarations| {
+            index_statuses(
+                &declarations.declared_indexes,
+                &declarations.operational_indexes,
+            )
+        })
+        .unwrap_or_default();
     let graph_projection_statuses = graph_projection_statuses(declarations);
     let analytics_job_statuses = analytics_job_statuses(declarations);
 
@@ -786,6 +793,11 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(crate) fn note_observed_entity_for_test() {
+    OBSERVED_ENTITIES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
 pub(crate) fn take_observed_entities_for_test() -> usize {
     OBSERVED_ENTITIES.with(|count| count.replace(0))
 }
@@ -796,7 +808,7 @@ fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize,
     let mut observations = CollectionObservations::default();
     manager.for_each_entity(|entity| {
         #[cfg(test)]
-        OBSERVED_ENTITIES.with(|count| count.set(count.get() + 1));
+        note_observed_entity_for_test();
         observations.observe(entity);
         true
     });
@@ -810,6 +822,11 @@ fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize,
     }
     let (model, _, cross_refs) = observations.finish();
     (model, manager.count(), cross_refs)
+}
+
+/// The model that the entities of a collection show.
+pub(crate) fn observed_model(manager: &SegmentManager) -> CollectionModel {
+    collection_observations(manager).0
 }
 
 fn infer_schema_mode(model: CollectionModel) -> SchemaMode {
@@ -1132,27 +1149,22 @@ fn graph_projection_statuses(
         .collect()
 }
 
-fn index_statuses(declarations: Option<&CatalogDeclarations>) -> Vec<CatalogIndexStatus> {
-    let declared = declarations
-        .map(|declarations| declarations.declared_indexes.as_slice())
-        .unwrap_or(&[]);
-    let operational = declarations
-        .map(|declarations| declarations.operational_indexes.as_slice())
-        .unwrap_or(&[]);
+pub(crate) fn index_statuses(
+    declared: &[PhysicalIndexState],
+    operational: &[PhysicalIndexState],
+) -> Vec<CatalogIndexStatus> {
+    // If a name is there twice, the first entry counts.
+    let mut by_name: BTreeMap<&str, [Option<&PhysicalIndexState>; 2]> = BTreeMap::new();
+    for (side, indexes) in [declared, operational].into_iter().enumerate() {
+        for index in indexes {
+            by_name.entry(&index.name).or_default()[side].get_or_insert(index);
+        }
+    }
 
-    let mut names = declared
-        .iter()
-        .map(|index| index.name.clone())
-        .chain(operational.iter().map(|index| index.name.clone()))
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-
-    names
+    by_name
         .into_iter()
-        .map(|name| {
-            let declared_index = declared.iter().find(|index| index.name == name);
-            let operational_index = operational.iter().find(|index| index.name == name);
+        .map(|(name, [declared_index, operational_index])| {
+            let name = name.to_string();
             let collection = declared_index
                 .and_then(|index| index.collection.clone())
                 .or_else(|| operational_index.and_then(|index| index.collection.clone()));

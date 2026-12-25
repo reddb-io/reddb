@@ -263,7 +263,7 @@ impl RedDBRuntime {
         }
         let actual = crate::runtime::ddl::polymorphic_resolver::resolve(
             &query.name,
-            &self.inner.db.snapshot().catalog_model_snapshot(),
+            &self.inner.db.snapshot(),
         )?;
         if actual != crate::catalog::CollectionModel::TIME_SERIES
             && actual != crate::catalog::CollectionModel::TABLE
