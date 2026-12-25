@@ -1886,7 +1886,7 @@ impl RedDBRuntime {
     }
 
     fn wait_for_queued_log(&self) -> RedDBResult<()> {
-        (self.inner.db.store().wait_for_queued_log())
+        (self.db().store().wait_for_queued_log())
             .map_err(|error| RedDBError::Internal(error.to_string()))
     }
 
