@@ -2231,6 +2231,7 @@ mod health_connection;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
+pub(crate) use impl_catalog_accessors::checkpoint_incomplete;
 mod impl_cdc;
 mod impl_config;
 mod impl_config_secret;

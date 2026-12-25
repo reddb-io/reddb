@@ -39,6 +39,18 @@ const DEFERRING_READER_PATIENCE_DUE: std::time::Duration = std::time::Duration::
 /// A checkpoint that waited for scans for longer than this looks again which
 /// tables it has to copy.
 const PREPARED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+/// The longest pause between two attempts of a client's checkpoint to write a
+/// table that an open cursor keeps from being written.
+const CLIENT_CHECKPOINT_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a client is told whose checkpoint could not write every table.
+pub(crate) fn checkpoint_incomplete(left_out: &[String]) -> String {
+    format!(
+        "checkpoint incomplete: statements still read {}. Every other collection is written, and the changes of these are safe in the log. Try again when the statements have ended",
+        left_out.join(", ")
+    )
+}
+
 /// The wait never exceeds this, whatever the read limit is.
 const CHECKPOINT_READER_PATIENCE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -91,9 +103,65 @@ impl RedDBRuntime {
         })
     }
 
+    /// Publishes every change in the data file, whoever reads: what a
+    /// snapshot, a backup or an export needs before the file is copied. Beside
+    /// a scan that outlasts the patience, the writers wait until it ends.
     pub fn checkpoint(&self) -> RedDBResult<()> {
+        self.checkpoint_projected(Default::default())
+    }
+
+    /// The checkpoint an operator or a client asks for: every change is to be
+    /// in the data file, but no writer waits for a long scan (B-1063). It
+    /// writes every table no scan holds, waits for the scans of the others
+    /// beside the writers, and writes those once the scans end.
+    ///
+    /// Returns the tables that were still read when the time a request may
+    /// take was nearly over. Their changes are in the WAL.
+    pub(crate) fn checkpoint_for_client(&self) -> RedDBResult<Vec<String>> {
+        if !self.reader_deferral_available() {
+            return self.checkpoint().map(|()| Vec::new());
+        }
+        // Past its limit a request is answered without the names, and the
+        // store counts as not ready until its work ends.
+        let patience = self.execution_queue_timeout() / 6 * 5;
         let started = std::time::Instant::now();
-        self.checkpoint_and_publish(None)?;
+        let mut pause = std::time::Duration::from_millis(100);
+        loop {
+            self.checkpoint_projected(crate::storage::unified::store::ReaderDeferral::Allowed)?;
+            let store = self.inner.db.snapshot().store();
+            let left_out = store.checkpoint_deferred_collections();
+            if left_out.is_empty() {
+                return Ok(left_out);
+            }
+            let waiting = std::time::Instant::now();
+            store.await_scans_of(&left_out, patience.saturating_sub(started.elapsed()));
+            // An open cursor keeps a table from being written too, and isn't
+            // waited for above. Don't ask again without a pause.
+            if waiting.elapsed() < pause {
+                std::thread::sleep(pause.min(patience.saturating_sub(started.elapsed())));
+                pause = (pause * 2).min(CLIENT_CHECKPOINT_PAUSE_MAX);
+            }
+            if started.elapsed() >= patience {
+                return Ok(left_out);
+            }
+        }
+    }
+
+    /// `checkpoint_for_client`, with an error if a table was left out.
+    pub(crate) fn checkpoint_for_client_or_error(&self) -> RedDBResult<()> {
+        let left_out = self.checkpoint_for_client()?;
+        if left_out.is_empty() {
+            return Ok(());
+        }
+        Err(RedDBError::Engine(checkpoint_incomplete(&left_out)))
+    }
+
+    fn checkpoint_projected(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+    ) -> RedDBResult<()> {
+        let started = std::time::Instant::now();
+        self.checkpoint_and_publish_with(deferral, None)?;
         // A pressure flush may run synchronously inside INSERT. Never
         // rescan the growing table on every such flush.
         checkpoint_phase(started, "project_sql_tables");
@@ -113,7 +181,8 @@ impl RedDBRuntime {
             .map(|manager| manager.checkpoint_revisions());
         if metadata_rev_after != metadata_rev_before {
             checkpoint_phase(started, "publish_sql_table_projections");
-            self.checkpoint_local_metadata_cut(Default::default())?;
+            // The readers were waited for above.
+            self.checkpoint_local_metadata_cut(deferral.after_waiting())?;
         }
         Ok(())
     }
@@ -144,11 +213,19 @@ impl RedDBRuntime {
         &self,
         repack_collection: Option<&str>,
     ) -> RedDBResult<()> {
+        self.checkpoint_and_publish_with(Default::default(), repack_collection)
+    }
+
+    fn checkpoint_and_publish_with(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+        repack_collection: Option<&str>,
+    ) -> RedDBResult<()> {
         // Local fsync always allowed — losing the lease shouldn't
         // prevent us from durably persisting what's already in memory.
         // The remote upload is the side-effect that risks clobbering a
         // peer's state, so it's behind the lease gate.
-        self.checkpoint_local_with(Default::default(), repack_collection)?;
+        self.checkpoint_local_with(deferral, repack_collection)?;
         if let Err(err) = self.assert_remote_write_allowed("checkpoint") {
             tracing::warn!(
                 target: "reddb::serverless::lease",
@@ -188,6 +265,25 @@ impl RedDBRuntime {
                 .store()
                 .checkpoint_deferred_collections(),
         ))
+    }
+
+    /// The WAL kept for tables left out is at its bound: this checkpoint
+    /// writes every table, and the writers wait for the scans that hold one.
+    /// Says so before they wait, and which tables and statements are to blame.
+    fn report_scans_at_the_wal_bound(&self, store: &crate::storage::UnifiedStore) {
+        let held = store.changed_collections_read_for(std::time::Duration::ZERO);
+        if held.is_empty() {
+            return;
+        }
+        let mut held: Vec<String> = held.into_iter().collect();
+        held.sort();
+        tracing::warn!(
+            collections = ?held,
+            wal_bytes = store.wal_bytes(),
+            wal_bytes_max = store.reader_deferral_wal_bytes_max(),
+            late_statements = ?self.execution_watchdog().overdue_statements(),
+            "writers wait until the statements that read these collections end: the WAL kept for them is at its bound"
+        );
     }
 
     /// Whether this store's checkpoints may ever defer a collection a reader
@@ -274,7 +370,7 @@ impl RedDBRuntime {
         // the WAL has stayed uncut for long enough.
         if store.checkpoint_may_defer_without_waiting(deferral) {
             patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE)
-        } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
+        } else if deferral != crate::storage::unified::store::ReaderDeferral::Never {
             // Asked for over HTTP, whose handlers are cut at 30 s by
             // default: past that the request answers 503 and the store
             // reports itself not ready until the checkpoint ends.
@@ -386,11 +482,26 @@ impl RedDBRuntime {
                     break;
                 }
                 checkpoint_phase(started, "prepare_primary_again");
+                // No copy of a table that this checkpoint will leave out.
+                let read_all_along = if store.may_defer_for_reader(deferral.after_waiting()) {
+                    store.changed_collections_read_for(std::time::Duration::ZERO)
+                } else {
+                    Default::default()
+                };
                 prepared = store.prepare_paced_primary(staging_budget, &read_all_along)?;
             }
         }
         if prepared.is_none() {
             drop(reservation.take());
+        }
+        // The readers had their time. From here on the writers wait, and a
+        // scan that goes on, or one that begins now, must not decide for how
+        // long.
+        let deferral = deferral.after_waiting();
+        if deferral == crate::storage::unified::store::ReaderDeferral::Allowed
+            && !store.may_defer_for_reader(deferral)
+        {
+            self.report_scans_at_the_wal_bound(&store);
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.

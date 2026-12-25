@@ -1116,28 +1116,32 @@ impl crate::RedDBRuntime {
     }
 
     fn checkpoint_for_pressure(&self, by_volume: bool) -> RedDBResult<()> {
-        let deferral = if by_volume
-            && self.reader_deferral_available()
-            && crate::storage::unified::store::volume_checkpoint_deferral_enabled()
-        {
-            crate::storage::unified::store::ReaderDeferral::Allowed
+        // For memory pressure the rows have to leave the memory: a table left
+        // out would keep them there.
+        let deferral = if by_volume {
+            self.volume_checkpoint_deferral()
         } else {
             crate::storage::unified::store::ReaderDeferral::Never
         };
         self.checkpoint_local_with(deferral, None)
     }
 
+    fn volume_checkpoint_deferral(&self) -> crate::storage::unified::store::ReaderDeferral {
+        use crate::storage::unified::store::{volume_checkpoint_deferral_enabled, ReaderDeferral};
+        if !self.reader_deferral_available() {
+            ReaderDeferral::Never
+        } else if volume_checkpoint_deferral_enabled() {
+            ReaderDeferral::Allowed
+        } else {
+            ReaderDeferral::AfterPatience
+        }
+    }
+
     pub(crate) fn checkpoint_for_volume_delta(
         &self,
         on_cut_complete: impl FnOnce(),
     ) -> RedDBResult<()> {
-        let deferral = if self.reader_deferral_available()
-            && crate::storage::unified::store::volume_checkpoint_deferral_enabled()
-        {
-            crate::storage::unified::store::ReaderDeferral::Allowed
-        } else {
-            crate::storage::unified::store::ReaderDeferral::Never
-        };
+        let deferral = self.volume_checkpoint_deferral();
         self.checkpoint_local_with_options(deferral, None, true, on_cut_complete)
     }
 

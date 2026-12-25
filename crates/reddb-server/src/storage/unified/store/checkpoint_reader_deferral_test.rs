@@ -951,6 +951,95 @@ fn a_stop_beside_a_reader_of_500_000_rows_takes_less_than_ten_seconds() {
     assert!(stop < Duration::from_secs(10), "the stop took {stop:?}");
 }
 
+/// A long report stopped the writers of every table: the checkpoint waited for
+/// it for a while, took the lock that every writer needs, and waited on until
+/// the report ended (B-1063). The checkpoint the server takes by volume leaves
+/// the table out. The one a client asks for writes it as well, but waits for
+/// the report beside the writers.
+#[test]
+fn a_long_scan_holds_no_writer_through_a_checkpoint() {
+    let deadline = Deadline::new(
+        "a_long_scan_holds_no_writer_through_a_checkpoint",
+        Duration::from_secs(240),
+    );
+    let directory = tempfile::tempdir().expect("temporary store");
+    let path = directory.path().join("long-scan.rdb");
+    let runtime = open(&path);
+    prepare(&runtime);
+
+    // Released only once the checkpoints below have met it and the writers
+    // went on.
+    let scan = HeldScan::start(&runtime, None);
+    let writers = Writers::start(&runtime, ROWS);
+    deadline.step("checkpoint by volume");
+    runtime
+        .checkpoint_for_volume_delta(|| {})
+        .expect("checkpoint by volume");
+    assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
+    writers.wait_for_progress();
+
+    deadline.step("checkpoint of a client that runs out of time");
+    runtime.configure_execution_admission(4, 4, 600);
+    let left_out = runtime.checkpoint_for_client().expect("checkpoint");
+    assert_eq!(left_out, ["ratings"]);
+    writers.wait_for_progress();
+
+    deadline.step("checkpoint of a client that outlasts the scan");
+    runtime.configure_execution_admission(4, 4, 200_000);
+    let client = {
+        let runtime = runtime.clone();
+        std::thread::spawn(move || runtime.checkpoint_for_client())
+    };
+    let waiting = Instant::now();
+    while waiting.elapsed() < Duration::from_secs(1) {
+        writers.wait_for_progress();
+    }
+    assert!(!client.is_finished(), "it answered without the table");
+    scan.release();
+    let left_out = client.join().expect("client thread").expect("checkpoint");
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let (inserted, longest_wait) = writers.stop();
+    eprintln!("longest statement wait {longest_wait:?}");
+    assert!(of_ratings(take_republished_collections()).is_empty());
+    assert_eq!(state(&runtime), expected(inserted));
+
+    deadline.step("the next checkpoint has nothing left to wait for");
+    assert!(runtime
+        .checkpoint_for_client()
+        .expect("checkpoint after the scan")
+        .is_empty());
+    let stats = runtime.db().store().checkpoint_deferral_stats();
+    assert_eq!(
+        stats.retained_wal_bytes, 0,
+        "the WAL was not cut: {stats:?}"
+    );
+    drop(runtime);
+    deadline.step("reopen");
+    assert_eq!(state(&open(&path)), expected(inserted));
+}
+
+/// The WAL kept for a table that is left out has a bound. At the bound the
+/// checkpoint writes the table, and waits for its scan as before.
+#[test]
+fn at_the_bound_of_the_wal_a_checkpoint_waits_for_a_long_scan() {
+    let _deadline = Deadline::new(
+        "at_the_bound_of_the_wal_a_checkpoint_waits_for_a_long_scan",
+        Duration::from_secs(180),
+    );
+    let directory = tempfile::tempdir().expect("temporary store");
+    let runtime = open(&directory.path().join("bound.rdb"));
+    prepare(&runtime);
+    set_reader_deferral_wal_bytes_max_for_test(1);
+    let scan = HeldScan::start(&runtime, Some(Duration::from_millis(1_500)));
+    let left_out = runtime.checkpoint_for_client().expect("checkpoint");
+    set_reader_deferral_wal_bytes_max_for_test(0);
+    scan.release();
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let stats = runtime.db().store().checkpoint_deferral_stats();
+    assert_eq!(stats.retained_wal_bytes, 0, "{stats:?}");
+    assert_eq!(state(&runtime), expected(0));
+}
+
 /// An explicit checkpoint, which backups and snapshots take before copying
 /// the data file, never leaves a change outside of it.
 #[test]

@@ -166,6 +166,27 @@ impl ExecutionWatchdog {
         self.timed_out_inflight.load(Ordering::Acquire) == 0 && !self.has_overdue_fast_slot()
     }
 
+    /// The statements still running past their deadline, for the log only:
+    /// their text is redacted, but probes are public.
+    pub(crate) fn overdue_statements(&self) -> Vec<String> {
+        let Ok(overdue) = self.overdue.lock() else {
+            return Vec::new();
+        };
+        overdue
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|ticket| ticket.is_overdue())
+            .take(OVERDUE_LISTED_MAX)
+            .map(|ticket| {
+                format!(
+                    "{} ({} s)",
+                    ticket.describe(),
+                    ticket.origin.elapsed().as_secs()
+                )
+            })
+            .collect()
+    }
+
     /// Executions still running past their deadline, longest-running first,
     /// with the exact total. Lists at most [`OVERDUE_LISTED_MAX`].
     pub(crate) fn overdue_executions(&self) -> (usize, Vec<OverdueExecution>) {

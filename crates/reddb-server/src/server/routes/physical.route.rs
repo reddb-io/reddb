@@ -583,11 +583,13 @@ fn physical_stats(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpR
     ))
 }
 
-/// `POST /checkpoint`. A scheduler's periodic checkpoint sends
-/// `{"defer_read_collections": true}`: a large table a scan holds may then be
-/// left for a later checkpoint instead of being copied with every writer
-/// waiting (`RedDBRuntime::checkpoint_deferring_read_collections`). Without
-/// it, as an operator, a backup or a snapshot asks, every change is published.
+/// `POST /checkpoint`. Answers once every change is published, and waits for
+/// long scans beside the writers (`RedDBRuntime::checkpoint_for_client`). If a
+/// scan outlasts the time of the request, the answer is an error that names
+/// its table. A scheduler's periodic checkpoint sends
+/// `{"defer_read_collections": true}`: a large table a scan holds is then left
+/// for a later checkpoint, and that is no error
+/// (`RedDBRuntime::checkpoint_deferring_read_collections`).
 fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     // A body that is not JSON carries no flag and is ignored, as before the
     // flag existed: a scheduler that sent one keeps getting a checkpoint.
@@ -608,8 +610,9 @@ fn physical_checkpoint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
         },
     };
     if !defer {
-        return Some(match server.native_use_cases().checkpoint() {
-            Ok(()) => json_ok("checkpoint completed"),
+        return Some(match server.runtime.checkpoint_for_client() {
+            Ok(left_out) if left_out.is_empty() => json_ok("checkpoint completed"),
+            Ok(left_out) => json_error(503, crate::runtime::checkpoint_incomplete(&left_out)),
             Err(err) => json_error(500, err.to_string()),
         });
     }
@@ -916,8 +919,14 @@ mod checkpoint_route_tests {
         });
         entered_rx.recv().expect("the scan began");
         let (status, body) = post(&server, r#"{"defer_read_collections": true}"#);
+        // Without the flag an answer without the table is an error, once the
+        // time of the request is nearly over.
+        server.runtime.configure_execution_admission(4, 4, 600);
+        let (plain_status, plain_body) = post(&server, "");
         drop(release);
         scan.join().expect("scan thread");
+        assert_eq!(plain_status, 503, "{plain_body}");
+        assert!(plain_body.contains("still read busy"), "{plain_body}");
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""deferral_available":true"#), "{body}");
         assert!(

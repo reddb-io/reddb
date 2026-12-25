@@ -204,7 +204,21 @@ pub(crate) fn set_reader_deferral_wal_bytes_max_for_test(bytes: u64) {
 pub(crate) enum ReaderDeferral {
     #[default]
     Never,
+    /// Copies and waits like `Never`. A collection a scan still holds once
+    /// that patience is over is left out instead of keeping the writers of
+    /// every collection waiting until the scan ends (B-1063).
+    AfterPatience,
     Allowed,
+}
+
+impl ReaderDeferral {
+    /// What holds once the readers were waited for.
+    pub(crate) fn after_waiting(self) -> Self {
+        match self {
+            Self::AfterPatience => Self::Allowed,
+            other => other,
+        }
+    }
 }
 
 /// How long the collection has been left where an earlier checkpoint
@@ -242,10 +256,10 @@ impl PublicationDeferral {
 /// every statement, while a cursor stayed open.
 const VOLUME_CHECKPOINT_DEFERRAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether a checkpoint by volume may defer a collection a reader holds. Off
-/// unless `RED_CHECKPOINT_DEFER_BY_VOLUME=true` (or `REDDB_...`): only a
-/// checkpoint asked for with `{"defer_read_collections": true}` defers by
-/// default, so that a store defers only where its operator chose to.
+/// Whether a checkpoint by volume may defer a collection a reader holds
+/// without the usual wait for the reader. Off unless
+/// `RED_CHECKPOINT_DEFER_BY_VOLUME=true` (or `REDDB_...`): otherwise it defers
+/// one only after that wait (`ReaderDeferral::AfterPatience`).
 pub(crate) fn volume_checkpoint_deferral_enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = VOLUME_DEFERRAL_FOR_TEST.with(std::cell::Cell::get) {
@@ -2177,6 +2191,21 @@ impl UnifiedStore {
             );
         }
         Ok(read.into_iter().next())
+    }
+
+    /// Waits until no scan holds one of `collections`, for at most `patience`
+    /// and without keeping a writer waiting.
+    pub(crate) fn await_scans_of(&self, collections: &[String], patience: std::time::Duration) {
+        let managers: Vec<(String, Arc<SegmentManager>)> = {
+            let resident = self.resident.collections.read();
+            collections
+                .iter()
+                .filter_map(|name| Some((name.clone(), Arc::clone(resident.get(name)?))))
+                .collect()
+        };
+        let is_free =
+            |_: &str, manager: &SegmentManager| manager.reserve_backing(READER_PIN_WAIT).is_some();
+        outlast_scans(&managers, patience, is_free, || false);
     }
 
     /// The changed collections whose base a scan holds. Waits for the scans of
