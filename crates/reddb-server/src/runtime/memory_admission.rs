@@ -921,28 +921,37 @@ impl crate::RedDBRuntime {
         // A copy on its way makes room soon. A checkpoint beside it would copy
         // the same rows with every writer waiting, so there is one only when
         // the memory is used up, and a quarter more, and the copy still does
-        // not end. The statements that run get that quarter: the others wait.
+        // not end. That quarter is for the statements that run, and for the
+        // short ones: those with many rows wait. It is inside the budget of
+        // the server, which refuses a statement that does not fit into it.
+        let limit = working_set.unwrap_or(u64::MAX);
+        let last_room = limit.saturating_add(limit / 4);
         if memory && store.copy_expected() {
-            let limit = working_set.unwrap_or(u64::MAX);
-            let used_up = projected_segment >= limit;
             if may_wait {
-                let wait = if used_up {
-                    left()
+                let for_rows = crate::storage::unified::store::copy_wait_for_rows(rows);
+                let wait = if projected_segment < limit {
+                    for_rows
+                } else if for_rows <= crate::storage::unified::store::COPY_WAIT_MAX {
+                    crate::storage::unified::store::COPY_WAIT_MAX
                 } else {
-                    crate::storage::unified::store::copy_wait_for_rows(rows).min(left())
+                    left()
                 };
-                if store.wait_for_expected_copies(wait) || !used_up {
-                    return Ok(());
-                }
+                store.wait_for_expected_copies(wait.min(left()));
             }
-            if projected_segment < limit.saturating_add(limit / 4)
-                || (may_wait && store.wait_for_expected_copies(COPY_WAIT_WITHOUT_MEMORY))
+            if projected_segment < last_room {
+                return Ok(());
+            }
+            // It may have failed, on a full disk for example. This statement
+            // then takes the checkpoint itself, and gets the error.
+            if may_wait
+                && store.wait_for_expected_copies(COPY_WAIT_WITHOUT_MEMORY)
+                && store.segment_memory_bytes().saturating_add(growth_bytes) < last_room
             {
                 return Ok(());
             }
         } else if memory
             && !may_wait
-            && working_set.is_some_and(|limit| projected_segment < limit.saturating_add(limit / 4))
+            && projected_segment < last_room
             && store.copies_much_in_hold()
         {
             // The next statement asks the background worker for the copy. This
@@ -963,7 +972,7 @@ impl crate::RedDBRuntime {
             .background_tasks
             .as_ref()
             .is_some_and(|bg| !bg.is_stopped());
-        let mut outgrowing = if memory && may_wait && has_worker {
+        let mut outgrowing = if memory && may_wait && has_worker && projected_segment < last_room {
             store.collection_to_copy_for_memory()
         } else if memory || boundary == CheckpointBoundary::Growth {
             None
