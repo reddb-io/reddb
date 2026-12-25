@@ -69,7 +69,7 @@ READ = {
     "k_expires": "SELECT id, note FROM k_expires",
     "k_child": "SELECT id, note, up FROM k_child",
     "k_nodes": "SELECT rid, label, n FROM k_nodes",
-    "k_edges": "SELECT * FROM k_edges",
+    "k_edges": "SELECT rid, label, n, from_rid, to_rid FROM k_edges",     # `*` may leave out columns (B-475)
     "k_trees": "SELECT rid, label FROM k_trees",
     "k_vectors": "SELECT rid, content FROM k_vectors",
     "k_points": "SELECT metric, value FROM k_points",
