@@ -184,11 +184,14 @@ def again(red, process):
 
 
 def saves(since):
-    """The saves since line `since` of the log: how many held the writers, for how long, and why the first ones came."""
-    lines = [re.sub(r"\[[0-9;]*m", "", l).strip() for l in open(WORK + "/log", errors="replace")]
-    held = [int(m.group(1)) for l in lines[since:] if (m := re.search(r"checkpoint held writers held_ms=(\d+)", l))]
-    why = [l[:300] for l in lines[since:] if "checkpoint" in l or "log_limit" in l][:3]
-    return len(lines), f"SAVES {len(held)} held {sum(held)} ms, longest {max(held, default=0)} ms", why
+    """The saves since the counters `since`: how many, and how long they held the writers, from the server's own counters."""
+    text = http("/metrics")
+    def value(name):
+        return sum(float(l.rsplit(" ", 1)[1]) for l in text.splitlines() if l.split("{")[0].split(" ")[0] == name)
+    now = [value("reddb_checkpoint_lock_holds_total"), value("reddb_checkpoint_lock_hold_ms_total")]
+    if since is None or now[0] < since[0]:
+        since = [0, 0] if since else now
+    return now, f"SAVES {now[0] - since[0]:.0f} held {now[1] - since[1]:.0f} ms, longest since the start {value('reddb_checkpoint_lock_hold_ms_max'):.0f} ms"
 
 
 def size(process):
@@ -206,7 +209,9 @@ for turn, name in enumerate(names + names[::-1]):
     print("PROGRAM", turn, name, subprocess.run([red, "--version"], capture_output=True, text=True).stdout.strip()[:200], flush=True)
     process, token = begin(red, "no login", "")
     first = ROWS + 1
-    read = saves(0)[0]
+    read = saves(None)[0]
+    if not re.search(r'^reddb_checkpoint_lock_holds_total', http('/metrics'), re.M):
+        raise SystemExit('the server has no counter for saves')
     for step, load in STEPS:
         if "rest" in step:
             time.sleep(60)
@@ -216,10 +221,8 @@ for turn, name in enumerate(names + names[::-1]):
             print("  started again in", round(time.time() - began, 1), "s", flush=True)
         result, all_ = run(process, token, load, 48, 45 if "long" in step and load == "0,100" else 12, first, form="$1")
         first += all_
-        read, text, why = saves(read)
+        read, text = saves(read)
         result["saves"] = text
-        for line in why:
-            print("   ", line, flush=True)
         found.setdefault((step, name), []).append(result)
         print("CASE", turn, name, step, json.dumps(result), size(process), flush=True)
     log = [re.sub(r"\x1b\[[0-9;]*m", "", l).strip()[:260] for l in open(WORK + "/log", errors="replace") if not l.startswith("FENCE ")]
