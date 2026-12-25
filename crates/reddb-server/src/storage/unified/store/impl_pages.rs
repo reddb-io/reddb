@@ -2047,7 +2047,7 @@ impl UnifiedStore {
             .header()
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         if let Some(limit) = config.automatic_resident_bytes.take() {
-            if !existed_before || header.requires_disk_residency() {
+            if (!existed_before && config.prepare_new_files) || header.requires_disk_residency() {
                 config.resident_memory_bytes_max = Some(limit);
             }
         }

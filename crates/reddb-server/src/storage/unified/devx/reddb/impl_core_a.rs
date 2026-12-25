@@ -73,8 +73,11 @@ fn store_config_from_options(
         || (cfg!(test) && QUALIFICATION_DISK_RESIDENCY.with(|enabled| enabled.get()))
     {
         config.resident_memory_bytes_max = Some(arena);
-    } else if options.automatic_disk_residency && options.supports_disk_residency() {
+    } else if options.automatic_disk_residency {
+        // Every role opens a file that a single server prepared (B-539). New
+        // files are prepared only where all of the server can use them.
         config.automatic_resident_bytes = Some(arena);
+        config.prepare_new_files = options.supports_disk_residency();
     }
 
     let mut group_commit = config.group_commit;
@@ -801,8 +804,7 @@ impl RedDB {
         let store_config = store_config_from_options(options)?;
         // Existing snapshots keep their writer lock and factory. Native files
         // decide residency from the locked superblock inside the pager open.
-        let create_paged =
-            store_config.automatic_resident_bytes.is_some() && !path_buf.try_exists()?;
+        let create_paged = store_config.prepare_new_files && !path_buf.try_exists()?;
         // Bootstrapping runtime catalogs may update the resident view. A
         // read-only open must never attach a writer to the source artifact.
         let embedded_store_config = if options.read_only {

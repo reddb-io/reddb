@@ -3351,6 +3351,137 @@ mod receipt_tests {
         }
     }
 
+    /// B-539: a file of a single server keeps its rows on disk. A primary and a
+    /// replica refused it.
+    #[test]
+    fn a_primary_and_a_replica_open_the_file_of_a_single_server() {
+        use reddb_types::Value;
+        let on_disk = |rt: &RedDBRuntime| {
+            let store = rt.db().store();
+            store.config().resident_memory_bytes_max.is_some()
+        };
+        let numbers = |rt: &RedDBRuntime, sql: &str| -> Vec<i64> {
+            let records = rt.execute_query(sql).expect(sql).result.records;
+            let mut numbers: Vec<i64> = records
+                .iter()
+                .map(|row| match row.get("n") {
+                    Some(Value::Integer(n) | Value::BigInt(n)) => *n,
+                    other => panic!("{sql}: {other:?}"),
+                })
+                .collect();
+            numbers.sort_unstable();
+            numbers
+        };
+        let run = |rt: &RedDBRuntime, statements: &[&str]| {
+            for sql in statements {
+                rt.execute_query(sql).expect(sql);
+            }
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let single = directory.path().join("single");
+        std::fs::create_dir(&single).unwrap();
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(single.join("data.rdb")))
+                .unwrap();
+            assert!(on_disk(&rt), "the file is not the one this test is for");
+            run(
+                &rt,
+                &[
+                    "CREATE TABLE kept (id INTEGER PRIMARY KEY, grp INTEGER, n INTEGER)",
+                    "CREATE INDEX kept_grp ON kept (grp) USING BTREE",
+                    "CREATE QUEUE jobs",
+                    "QUEUE PUSH jobs 'waiting'",
+                ],
+            );
+            for from in (0..3_000).step_by(500) {
+                let rows: Vec<String> = (from..from + 500)
+                    .map(|id| format!("({id}, {}, {id})", id % 100))
+                    .collect();
+                run(
+                    &rt,
+                    &[&format!(
+                        "INSERT INTO kept (id, grp, n) VALUES {}",
+                        rows.join(", ")
+                    )],
+                );
+            }
+            rt.checkpoint().unwrap();
+            run(
+                &rt,
+                &[
+                    "UPDATE kept SET n = -1 WHERE id = 1",
+                    "DELETE FROM kept WHERE id = 2",
+                ],
+            );
+        }
+        let paths = ["primary", "replica"].map(|name| {
+            let to = directory.path().join(name);
+            b406_copy(&single, &to);
+            to.join("data.rdb")
+        });
+        let same = |rt: &RedDBRuntime, server: &str, rows: usize, checks: &[(&str, &[i64])]| {
+            assert!(on_disk(rt), "{server}");
+            assert_eq!(numbers(rt, "SELECT n FROM kept").len(), rows, "{server}");
+            for (condition, expected) in checks {
+                let found = numbers(rt, &format!("SELECT n FROM kept WHERE {condition}"));
+                assert_eq!(&found, expected, "{server}: {condition}");
+            }
+            let waiting = rt.execute_query("QUEUE PEEK jobs COUNT 5").unwrap();
+            assert_eq!(waiting.result.records.len(), 1, "{server}");
+        };
+        let before: &[(&str, &[i64])] = &[("id = 1", &[-1]), ("id = 2", &[]), ("id = 7", &[7])];
+        let after: &[(&str, &[i64])] = &[
+            ("id = 1", &[-2]),
+            ("id = 3", &[]),
+            ("id = 4", &[-4]),
+            ("id = 9000", &[9]),
+            ("grp = 777", &[-4, 9]),
+            ("id = 7", &[7]),
+        ];
+
+        let mut primary = b91_open_primary(&paths[0]);
+        let mut replica = b91_open_replica(&paths[1]);
+        for (rt, server) in [(&primary, "primary"), (&replica, "replica")] {
+            same(rt, server, 2_999, before);
+        }
+        let base = primary.primary_logical_head_lsn();
+        run(
+            &primary,
+            &[
+                "UPDATE kept SET n = -2 WHERE id = 1",
+                "DELETE FROM kept WHERE id = 3",
+                "UPDATE kept SET n = -4, grp = 777 WHERE id = 4",
+                "INSERT INTO kept (id, grp, n) VALUES (9000, 777, 9)",
+            ],
+        );
+        let (_, records) = b91_apply_spool_to_replica(&primary, &replica, base);
+        assert!(records.len() >= 4);
+        for restarted in [false, true] {
+            if restarted {
+                primary.checkpoint().unwrap();
+                replica.checkpoint().unwrap();
+                drop(primary);
+                drop(replica);
+                primary = b91_open_primary(&paths[0]);
+                replica = b91_open_replica(&paths[1]);
+            }
+            for (rt, server) in [(&primary, "primary"), (&replica, "replica")] {
+                same(rt, server, 2_999, after);
+            }
+        }
+        primary
+            .execute_query("INSERT INTO kept (id, grp, n) VALUES (9000, 1, 1)")
+            .expect_err("the key exists");
+        drop(primary);
+        let single =
+            RedDBRuntime::with_options(RedDBOptions::persistent(&paths[0])).expect("and back");
+        same(&single, "single server", 2_999, after);
+
+        // A new file of a primary is as before.
+        let new = b91_open_primary(&directory.path().join("new.rdb"));
+        assert!(!on_disk(&new));
+    }
+
     /// B-554: a scan publishes a finished write and keeps it in the tracker
     /// when a later write is unfinished. Its own writer must not send it again.
     #[test]

@@ -143,8 +143,12 @@ pub struct UnifiedStoreConfig {
     /// Shared resident arena allowance for disk-backed collections. The host
     /// supplies the segment share of its process memory budget.
     pub resident_memory_bytes_max: Option<u64>,
-    /// Pending until the native pager has locked and validated the header.
+    /// The same allowance for a file that is prepared for rows on disk. Pending
+    /// until the native pager has locked and validated the header.
     pub automatic_resident_bytes: Option<u64>,
+    /// Prepare a new file for rows on disk when `automatic_resident_bytes` is
+    /// set. Without it, only files that are already prepared keep them there.
+    pub prepare_new_files: bool,
     /// Number of striped parallel main-WAL lanes (`1..=4`). `None` defaults to 1.
     pub wal_lanes: Option<usize>,
     /// Target preallocated V4 WAL growth cap in bytes.
@@ -168,6 +172,7 @@ impl Default for UnifiedStoreConfig {
             page_cache_slots: None,
             resident_memory_bytes_max: None,
             automatic_resident_bytes: None,
+            prepare_new_files: false,
             wal_lanes: None,
             wal_prealloc_bytes: None,
         }
