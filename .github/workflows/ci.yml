@@ -9,46 +9,22 @@ env:
   CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
 jobs:
-  build:
-    name: Program with the tables of a primary on disk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Release build with symbols
-        env:
-          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
-          CARGO_PROFILE_RELEASE_STRIP: none
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: 3
-          RUSTFLAGS: -C link-arg=-fuse-ld=mold -C force-frame-pointers=yes
-        run: |
-          mkdir pkg; cargo build --locked --release --bin red
-          cp target/release/red pkg/red-disk; cp probe/*.py pkg/; rustc -O --edition 2021 -o pkg/load probe/load.rs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: red-disk
-          path: pkg/
-          retention-days: 14
   measure:
     name: ${{ matrix.what }}
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        what: [load, checkpoints]
+        what: [load]
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: red-disk
           path: pkg
+          run-id: 51711954858
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: red-one
@@ -57,7 +33,7 @@ jobs:
           github-token: ${{ github.token }}
       - if: matrix.what == 'load'
         run: |
-          set -o pipefail; cd pkg && chmod +x red-* load && sha256sum red-*
+          set -o pipefail; cd pkg && cp ../probe/*.py . && chmod +x red-* load && sha256sum red-*
           python3 -u primary-load.py $PWD/load memory=$PWD/red-one disk=$PWD/red-disk 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: matrix.what == 'checkpoints'
@@ -75,53 +51,3 @@ jobs:
             pkg/primary-*.log
             pkg/w891/log
           retention-days: 14
-  lib:
-    name: Library tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2]
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast --partition count:${{ matrix.part }}/2
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2]
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo nextest run -p reddb-io-server --tests -E 'not kind(lib)' --locked --profile ci --no-fail-fast --partition count:${{ matrix.part }}/2

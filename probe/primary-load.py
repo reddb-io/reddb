@@ -3,8 +3,7 @@ import os, sys, time
 client, programs = sys.argv[1], [a.split("=", 1) for a in sys.argv[2:]]
 sys.argv = ["b891.py", programs[0][1], client, "1"]
 import b891
-print("| program | role | mix | clients | per s | server CPUs | read p50/p99 | update p50/p99 | insert p50/p99 | memory, MB |
-|---|---|---|---|---|---|---|---|---|---|", flush=True)
+print("| program | role | mix | clients | per s | server CPUs | read p50/p99 | update p50/p99 | insert p50/p99 | memory, MB |\n|---|---|---|---|---|---|---|---|---|---|", flush=True)
 for turn in range(3):
     for name, path in programs if turn % 2 == 0 else programs[::-1]:
         for role in ("single", "primary"):
