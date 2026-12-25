@@ -582,7 +582,7 @@ mod impl_pages;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 #[cfg(test)]
-pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
+pub(crate) use checkpoint_delta::volume_deferral_setting;
 pub(crate) use checkpoint_delta::{
     volume_checkpoint_deferral_enabled, AnnouncedRowsScope, CheckpointDeferralStats,
     FirstPublicationHandoff, ReaderDeferral, SavedPoint, VolumeDeltaHandoff, VolumeDeltaTelemetry,
