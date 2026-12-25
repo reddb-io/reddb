@@ -7478,6 +7478,22 @@ mod tests {
             );
         }
         assert!(!server.runtime().write_gate().is_read_only());
+        for prefix in ["", "/v1"] {
+            let path = format!("{prefix}/admin/replication/replicas/gone");
+            for (token, expected) in [
+                (None, 401),
+                (Some(tenant_writer.as_str()), 401),
+                (Some(tenant_admin.as_str()), 403),
+                // This server has no replicas.
+                (Some(platform_admin.as_str()), 409),
+            ] {
+                assert_eq!(
+                    b108_http(&server, token, "DELETE", &path, "").0,
+                    expected,
+                    "{path}"
+                );
+            }
+        }
         assert_eq!(
             b108_http(
                 &server,

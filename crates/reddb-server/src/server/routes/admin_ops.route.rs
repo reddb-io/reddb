@@ -248,6 +248,16 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         ),
         admin_replication_confirm_rewind,
     ),
+    RouteEntry::with_aliases(
+        "admin.replication.remove_replica",
+        RouteMethod::Delete,
+        "/admin/replication/replicas/:replica",
+        admin_aliases!(
+            RouteMethod::Delete,
+            "/v1/admin/replication/replicas/:replica"
+        ),
+        admin_replication_remove_replica,
+    ),
     // Taking a replication snapshot writes to the backend; it sat in the
     // read-capability group, so any read-role bearer could trigger one.
     RouteEntry::with_aliases(
@@ -1116,6 +1126,14 @@ fn admin_replication_confirm_rewind(
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
     Some(server.handle_admin_replication_confirm_rewind(req.body.to_vec()))
+}
+
+fn admin_replication_remove_replica(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let replica = req.matched.params.get("replica")?;
+    Some(server.handle_admin_replication_remove_replica(replica))
 }
 
 fn admin_audit(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
