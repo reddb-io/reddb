@@ -153,6 +153,21 @@ fn document_by_call(runtime: &RedDBRuntime, n: u64) {
     });
 }
 
+/// The rows of the view `d`, and those of the table that it reads. No `INSERT`
+/// into `d`: without the view it would create a table with this name.
+fn view(runtime: &RedDBRuntime, n: u64) {
+    let id = n % 40;
+    match n % 4 {
+        0 => sql(runtime, "REFRESH MATERIALIZED VIEW d"),
+        1 => delete_by_call(runtime, n),
+        2 => sql(runtime, &format!("UPDATE d SET v = 'y' WHERE id = {id}")),
+        _ => sql(
+            runtime,
+            &format!("INSERT INTO base (id, v) VALUES ({n}, 'x')"),
+        ),
+    }
+}
+
 /// The server answers, whatever the order in which the threads arrive.
 fn run(cases: &[Case]) {
     for case in cases {
@@ -427,6 +442,30 @@ fn calls_without_sql() {
         rows(
             "ALTER TABLE",
             "ALTER TABLE d ENABLE TENANCY ON (v);ALTER TABLE d DISABLE TENANCY;DROP TABLE d",
+        ),
+    ]);
+}
+
+/// The rows of a materialized view go with it, also when a view without rows
+/// takes its name.
+#[test]
+fn a_materialized_view() {
+    let case = |name, change| Case {
+        name,
+        before: "CREATE TABLE base (id BIGINT PRIMARY KEY, v TEXT)",
+        create: "CREATE MATERIALIZED VIEW d AS SELECT id, v FROM base",
+        change,
+        write: view,
+    };
+    run(&[
+        case("DROP MATERIALIZED VIEW", "DROP MATERIALIZED VIEW d"),
+        case(
+            "CREATE OR REPLACE VIEW",
+            "CREATE OR REPLACE VIEW d AS SELECT id FROM base;DROP VIEW d",
+        ),
+        case(
+            "CREATE OR REPLACE MATERIALIZED VIEW",
+            "CREATE OR REPLACE MATERIALIZED VIEW d AS SELECT v FROM base;DROP MATERIALIZED VIEW d",
         ),
     ]);
 }
