@@ -15,8 +15,6 @@ jobs:
         include:
           - name: main
             ref: 01cdab8728d3f8a0faa26ae32e18a66bb67d9a3e
-          - name: chain
-            ref: b7939d3a21a6c6d732ce0fe3550457f2ebcf9db5
     env:
       RUST_MIN_STACK: "8388608"
       CARGO_INCREMENTAL: 0

@@ -1,5 +1,6 @@
 //! Clients that change one row, document, node, edge or vector by its id at
-//! the same moment. A change that was confirmed is there in the end (B-998).
+//! the same moment. A change that was confirmed is there in the end (B-998),
+//! and the row is there once (B-1065).
 
 use reddb_server::application::entity::{DeleteEntityInput, PatchEntityInput};
 use reddb_server::application::ports::RuntimeEntityPort;
@@ -27,16 +28,45 @@ fn fields(each: impl Fn(usize) -> String) -> String {
     (0..CLIENTS).map(each).collect::<Vec<_>>().join(", ")
 }
 
-/// Runs `test` on a database in memory and on one with files. It answers with
-/// what is wrong there.
-fn each_database(test: impl Fn(&RedDBRuntime, &str) -> Vec<String>) {
+/// Runs `test` on a database in memory and on one with files, and `after` on
+/// each of them and after a restart. Both answer with what is wrong there.
+fn each_database(
+    test: impl Fn(&RedDBRuntime, &str) -> Vec<String>,
+    after: impl Fn(&RedDBRuntime, &str) -> Vec<String>,
+) {
     let memory = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     let mut wrong = test(&memory, "in memory");
+    wrong.extend(after(&memory, "in memory"));
     let folder = tempfile::tempdir().expect("folder");
     let options = RedDBOptions::persistent(folder.path().join("data.rdb"));
+    {
+        let files = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        wrong.extend(test(&files, "on disk"));
+        wrong.extend(after(&files, "on disk"));
+    }
     let files = RedDBRuntime::with_options(options).expect("runtime");
-    wrong.extend(test(&files, "on disk"));
+    wrong.extend(after(&files, "after a restart"));
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// How many rows the table `t` has, by `COUNT(*)` and by reading them.
+fn count(runtime: &RedDBRuntime, place: &str, condition: &str, expected: usize) -> Vec<String> {
+    let sql = "SELECT COUNT(*) AS n FROM t";
+    let answer = runtime.execute_query(sql).expect(sql);
+    let counted = number(answer.result.records[0].get("n"));
+    let sql = format!("SELECT id FROM t{condition}");
+    let read = runtime.execute_query(&sql).expect(&sql);
+    let read = read.result.records.len();
+    println!(
+        "RESULT {} {place}: COUNT(*) {counted}, read {read}, must be {expected}",
+        std::thread::current().name().unwrap_or("?")
+    );
+    if counted as usize == expected && read == expected {
+        return Vec::new();
+    }
+    vec![format!(
+        "{place}: COUNT(*) {counted}, read {read}, not {expected}"
+    )]
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -77,11 +107,10 @@ fn update(runtime: &RedDBRuntime, sql: &str) -> Result<(), String> {
     }
 }
 
-/// `f0` to `f7` of the row or document 1.
+/// `f0` to `f7` of the row or document 1, or of one of its copies.
 fn read_sql(runtime: &RedDBRuntime, _: EntityId) -> Vec<i64> {
     let sql = format!("SELECT {} FROM t WHERE id = 1", fields(|i| format!("f{i}")));
     let answer = runtime.execute_query(&sql).expect(&sql);
-    assert_eq!(answer.result.records.len(), 1, "{sql}");
     (0..CLIENTS)
         .map(|i| number(answer.result.records[0].get(&format!("f{i}"))))
         .collect()
@@ -226,7 +255,7 @@ fn alone(field: usize, value: i64) -> String {
 /// A row or a document, changed by all clients with a `PATCH`. With `beside`
 /// every second client uses an `UPDATE`.
 fn rows(setup: Vec<String>, payload: fn(usize, i64) -> String, beside: bool) {
-    each_database(|runtime, place| {
+    let test = |runtime: &RedDBRuntime, place: &str| {
         let id = fill(runtime, &setup, is_row);
         let change = |i: usize, value: i64, _: i64| {
             if beside && i % 2 == 1 {
@@ -240,6 +269,9 @@ fn rows(setup: Vec<String>, payload: fn(usize, i64) -> String, beside: bool) {
             Ok(value)
         };
         check(runtime, place, id, change, read_sql)
+    };
+    each_database(test, |runtime, place| {
+        count(runtime, place, " WHERE id = 1", 1)
     });
 }
 
@@ -284,7 +316,7 @@ fn part_of_a_graph(edge: bool, ways: [Way; 2]) {
     } else {
         (is_node, ("NODES", "a"))
     };
-    each_database(|runtime, place| {
+    let test = |runtime: &RedDBRuntime, place: &str| {
         let id = fill(runtime, &graph(), wanted);
         let change = |i: usize, value: i64, before: i64| {
             let set = |to: String| {
@@ -299,7 +331,8 @@ fn part_of_a_graph(edge: bool, ways: [Way; 2]) {
             }
         };
         check(runtime, place, id, change, read_properties)
-    });
+    };
+    each_database(test, |_, _| Vec::new());
 }
 
 #[test]
@@ -344,7 +377,7 @@ fn edges_in_updates_only() {
 
 #[test]
 fn vectors() {
-    each_database(|runtime, place| {
+    let test = |runtime: &RedDBRuntime, place: &str| {
         let vector = "INSERT INTO t VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')";
         let id = fill(runtime, &[vector.into()], |data| {
             matches!(data, EntityData::Vector(_))
@@ -356,16 +389,19 @@ fn vectors() {
             patch(runtime, id, &payload).map(|()| value)
         };
         check(runtime, place, id, change, read_metadata)
-    });
+    };
+    each_database(test, |_, _| Vec::new());
 }
 
 /// A `DELETE` by id beside three changes. A row that was removed stays away,
 /// and one that stays has every confirmed change.
 fn beside_a_delete(create: &str, insert: fn(i64) -> String, payload: fn(usize, i64) -> String) {
-    each_database(|runtime, place| {
+    let left = std::cell::Cell::new(0);
+    let test = |runtime: &RedDBRuntime, place: &str| {
         run(runtime, create);
         let mut wrong = Vec::new();
         let (mut removed, mut refused) = (0, 0);
+        let mut rows_left = 0;
         for id in 1..=ROUNDS * 4 {
             run(runtime, &insert(id));
             let page = runtime.scan_collection("t", None, 1000).expect("scan");
@@ -399,6 +435,7 @@ fn beside_a_delete(create: &str, insert: fn(i64) -> String, payload: fn(usize, i
             let sql = format!("SELECT f0, f1, f2 FROM t WHERE id = {id}");
             let answer = runtime.execute_query(&sql).expect(&sql);
             let rows = &answer.result.records;
+            rows_left += usize::from(!rows.is_empty());
             match deleted {
                 Ok(answer) if answer.deleted => {
                     removed += 1;
@@ -428,8 +465,10 @@ fn beside_a_delete(create: &str, insert: fn(i64) -> String, payload: fn(usize, i
             std::thread::current().name().unwrap_or("?"),
             wrong.len()
         );
+        left.set(rows_left);
         wrong
-    });
+    };
+    each_database(test, |runtime, place| count(runtime, place, "", left.get()));
 }
 
 #[test]
