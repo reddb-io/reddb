@@ -274,6 +274,8 @@ fn flush_result_cache(runtime: &RedDBRuntime) {
 #[test]
 fn the_result_cache_never_writes_a_typed_secret() {
     const CACHED: &str = "SELECT id FROM ordinary WHERE v = '#'";
+    // SECRET() makes a value to store. No condition can compare with it.
+    const REFUSED: &str = "SELECT id FROM both_keyed WHERE tok = SECRET('#')";
     let queries: [(&str, bool); 15] = [
         (CACHED, false),
         ("SELECT id FROM both_keyed WHERE id = 1 AND VERIFY_PASSWORD(pw, '#') = TRUE", false),
@@ -284,7 +286,7 @@ fn the_result_cache_never_writes_a_typed_secret() {
         ("WITH a AS (SELECT id FROM both_keyed WHERE VERIFY_PASSWORD(pw, '#') = TRUE) SELECT id FROM a", false),
         ("SELECT id FROM both_keyed WHERE tok = '#'", false),
         ("SELECT id FROM both_keyed WHERE tok = $1", true),
-        ("SELECT id FROM both_keyed WHERE tok = SECRET('#')", false),
+        (REFUSED, false),
         // No row matches the key, so the server never reads the stored secret.
         ("SELECT id FROM both_keyed WHERE id = 99 AND tok = '#'", false),
         ("SELECT id FROM people WHERE id = 99 AND tok = '#'", false),
@@ -315,8 +317,14 @@ fn the_result_cache_never_writes_a_typed_secret() {
                 } else {
                     runtime.execute_query(&query.replace('#', &typed))
                 };
-                if let Err(error) = result {
-                    panic!("paged {paged}: {query}: {error}");
+                match result {
+                    Err(error) if query == REFUSED => {
+                        let error = error.to_string();
+                        assert!(error.contains("cannot be evaluated"), "{error}");
+                        assert!(!error.contains(&typed), "the error tells the secret");
+                    }
+                    Err(error) => panic!("paged {paged}: {query}: {error}"),
+                    Ok(_) => assert_ne!(query, REFUSED, "paged {paged}"),
                 }
                 flush_result_cache(&runtime);
                 let mut files = Vec::new();
