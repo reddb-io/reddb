@@ -1772,11 +1772,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **Run queue commands outside a transaction.** Instead of `QUEUE MOVE`, read the messages,
   push them to the other queue, and then acknowledge them. If the work stops between the last
   two steps, a message can be in both queues.
-- **`ROLLBACK` doesn't undo tree commands. Data can be lost** (not new: measured in v1.62.23 and
-  v1.62.24; a fix is planned). After `TREE INSERT`, `TREE DELETE`, `TREE MOVE` or
-  `TREE REBALANCE` and a `ROLLBACK`, the links between the existing nodes are gone.
-  `TREE DELETE` also loses the node. After `DROP TREE`, the tree stays deleted. Run tree
-  commands outside a transaction.
 - **A crash can bring back queue messages that a transaction had already removed** (not new:
   measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
   `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power
