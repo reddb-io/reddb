@@ -997,6 +997,7 @@ fn rpc_ack_wakes_commit_waiter_immediately_and_flushes_dirty_slots() {
 fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
     let data_path = temp_data_path("auto_spool_prune");
     let primary = PrimaryReplication::new(Some(&data_path));
+    primary.set_cleanup_min_bytes_for_test(0);
     primary.register_replica("r1".to_string());
     let mut records: Vec<(u64, Vec<u8>)> = (1..=3_500u64)
         .map(|lsn| (lsn, vec![(lsn % 251) as u8; 8]))
@@ -1006,13 +1007,13 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
         .expect("append 3500 records");
     primary.ack_replica_lsn("r1", 3_500, 3_500);
 
-    // Fork pinned at LSN 1500 must cap pruning (target = 1500 - 1024 = 476 < 1 + 2048 -> None).
+    // Fork pinned at LSN 1500 must cap pruning: 476 records could go, 3,024 would be written again.
     let blocked_by_fork = primary
         .maybe_prune_logical_wal_spool(&[1_500])
         .expect("prune check with fork");
     assert_eq!(blocked_by_fork, None);
 
-    // Without the fork pin, floor=3500 -> target=3500-1024=2476 >= 1+2048 -> prunes through 2476.
+    // Without the fork pin, floor=3500 -> prunes through 3500-1024=2476.
     let pruned = primary
         .maybe_prune_logical_wal_spool(&[])
         .expect("prune check without fork");
@@ -1063,6 +1064,7 @@ fn writers_do_not_wait_for_the_cleanup_of_a_long_log() {
     let removable = 110_000 - 1_024;
 
     let primary = open();
+    primary.set_cleanup_min_bytes_for_test(0);
     primary.register_replica("back".to_string());
     append_short_records(&primary, 1..=last);
     primary.ack_replica_lsn("back", 110_000, 110_000);
@@ -1100,10 +1102,17 @@ fn writers_do_not_wait_for_the_cleanup_of_a_long_log() {
 }
 
 thread_local! {
-    /// Runs once in a cleanup of this thread, after the long copy and before
-    /// the cleanup takes its locks.
-    pub(super) static KEPT_RECORDS_COPIED: std::cell::Cell<Option<fn(&PrimaryReplication)>> =
+    /// Runs in the cleanups of this thread as often as the number says, each
+    /// time after a copy and before the cleanup takes its locks.
+    static KEPT_RECORDS_COPIED: std::cell::Cell<Option<(u32, fn(&PrimaryReplication))>> =
         const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn kept_records_copied(primary: &PrimaryReplication) {
+    if let Some((times, run)) = KEPT_RECORDS_COPIED.take() {
+        run(primary);
+        KEPT_RECORDS_COPIED.set((times > 1).then_some((times - 1, run)));
+    }
 }
 
 /// While a cleanup copies, a replica claims a position whose records aren't in
@@ -1113,6 +1122,7 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     let data_path = temp_data_path("cleanup_older_claim");
     let config = crate::replication::ReplicationConfig::primary();
     let primary = PrimaryReplication::new_with_config(Some(&data_path), &config);
+    primary.set_cleanup_min_bytes_for_test(0);
     let spool = primary.logical_wal_spool.as_ref().expect("log file");
     let kept = || -> Vec<u64> {
         let records = spool.read_since(0, usize::MAX).expect("records");
@@ -1122,10 +1132,10 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     append_short_records(&primary, 1..=9_000);
     primary.ack_replica_lsn("fast", 9_000, 9_000);
 
-    KEPT_RECORDS_COPIED.set(Some(|primary| {
+    KEPT_RECORDS_COPIED.set(Some((1, |primary| {
         append_short_records(primary, 9_001..=9_100);
         assert!(primary.ensure_replica_registered("older", 3_000));
-    }));
+    })));
     let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
     assert_eq!(removed, None);
     assert!(kept().into_iter().eq(1..=9_100));
@@ -1133,10 +1143,10 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     // A second cleanup beside a running one does nothing, and it doesn't wait.
     primary.ack_replica_lsn("older", 9_100, 9_100);
     primary.ack_replica_lsn("fast", 9_100, 9_100);
-    KEPT_RECORDS_COPIED.set(Some(|primary| {
+    KEPT_RECORDS_COPIED.set(Some((1, |primary| {
         let second = primary.prune_retained_wal_through(5_000);
         assert_eq!(second.expect("second cleanup"), 0);
-    }));
+    })));
     let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
     assert_eq!(removed, Some(9_100 - 1_024));
     assert!(kept().into_iter().eq(9_100 - 1_024 + 1..=9_100));
@@ -1146,30 +1156,99 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
-/// Writers can be faster than the copy. What is left is too much to copy while
-/// they wait, so the cleanup gives up, and the next one works.
+/// A small log stays as it is: a cleanup costs syncs and a stop of the writers.
 #[test]
-fn a_cleanup_gives_up_when_the_writers_are_faster() {
-    let data_path = temp_data_path("cleanup_fast_writers");
+fn a_cleanup_waits_until_it_removes_enough() {
+    let data_path = temp_data_path("cleanup_enough");
     let config = crate::replication::ReplicationConfig::primary();
     let primary = PrimaryReplication::new_with_config(Some(&data_path), &config);
     let spool = primary.logical_wal_spool.as_ref().expect("log file");
     primary.register_replica("fast".to_string());
-    append_short_records(&primary, 1..=40_000);
-    primary.ack_replica_lsn("fast", 40_000, 40_000);
+    let clean_up_at = |lsn: u64| {
+        append_short_records(&primary, primary.current_logical_lsn() + 1..=lsn);
+        primary.ack_replica_lsn("fast", lsn, lsn);
+        let due = primary.begin_due_log_cleanup(lsn)?;
+        assert!(due.spool);
+        Some(primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup"))
+    };
+    assert_eq!(clean_up_at(20_000), Some(None), "64 MB are not reached");
+    primary.set_cleanup_min_bytes_for_test(6_000_000);
+    assert_eq!(clean_up_at(20_100), None, "looked a moment ago");
+    // A record takes more than 300 bytes.
+    assert_eq!(clean_up_at(24_000), Some(Some(24_000 - 1_024)));
+    let (mut number, mut at) = (0, 24_000);
+    while at < 124_000 {
+        at += 500;
+        number += u32::from(clean_up_at(at).flatten().is_some());
+    }
+    assert!((2..=6).contains(&number), "{number} cleanups for 34 MB");
+    assert!(spool.split_at(u64::MAX).0 < 8_000_000);
 
-    KEPT_RECORDS_COPIED.set(Some(|primary| {
-        append_short_records(primary, 40_001..=60_000)
-    }));
-    let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
-    let oldest = || spool.oldest_lsn().expect("oldest record");
-    assert_eq!((removed, oldest()), (None, Some(1)));
+    let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
+    let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
+    let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
+}
 
+/// Two backups run at once. The end of one doesn't release what the other needs.
+#[test]
+fn each_backup_holds_the_log_for_itself() {
+    let primary = PrimaryReplication::new(None);
+    let first = primary.hold_log_for_backup(100);
+    let second = primary.hold_log_for_backup(200);
+    let same = primary.hold_log_for_backup(200);
+    assert_eq!(primary.retention_floor_lsn(), Some(100));
+    drop(first);
+    drop(same);
+    assert_eq!(primary.retention_floor_lsn(), Some(200));
+    drop(second);
+    assert_eq!(primary.retention_floor_lsn(), None);
+}
+
+/// Too much to copy while writers wait was written meanwhile. The cleanup goes
+/// on with what it has. If that happens every time, it gives up, and the next
+/// one waits until the log is twice as long.
+#[test]
+fn a_cleanup_goes_on_when_the_writers_are_faster() {
+    let data_path = temp_data_path("cleanup_fast_writers");
+    let config = crate::replication::ReplicationConfig::primary();
+    let primary = PrimaryReplication::new_with_config(Some(&data_path), &config);
+    primary.set_cleanup_min_bytes_for_test(0);
+    let spool = primary.logical_wal_spool.as_ref().expect("log file");
+    primary.register_replica("fast".to_string());
+    append_short_records(&primary, 1..=20_000);
+    primary.ack_replica_lsn("fast", 20_000, 20_000);
+    let write = |primary: &PrimaryReplication| {
+        let last = primary.current_logical_lsn();
+        append_short_records(primary, last + 1..=last + 15_000)
+    };
+    let kept = || {
+        let records = spool.read_since(0, usize::MAX).expect("records");
+        records.into_iter().map(|(lsn, _)| lsn)
+    };
+
+    KEPT_RECORDS_COPIED.set(Some((CLEANUP_TRIES - 1, write)));
     let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
-    assert_eq!(removed, Some(40_000 - 1_024));
-    let records = spool.read_since(0, usize::MAX).expect("records");
-    let kept = records.into_iter().map(|(lsn, _)| lsn);
-    assert!(kept.eq(40_000 - 1_024 + 1..=60_000));
+    assert_eq!(removed, Some(20_000 - 1_024), "the last try works");
+    let last = 20_000 + 15_000 * u64::from(CLEANUP_TRIES - 1);
+    assert!(kept().eq(20_000 - 1_024 + 1..=last));
+
+    primary.ack_replica_lsn("fast", last, last);
+    KEPT_RECORDS_COPIED.set(Some((CLEANUP_TRIES, write)));
+    let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
+    let longer = last + 15_000 * u64::from(CLEANUP_TRIES);
+    assert_eq!(removed, None);
+    assert!(kept().eq(20_000 - 1_024 + 1..=longer));
+    assert!(KEPT_RECORDS_COPIED.take().is_none());
+
+    let next = 2 * last;
+    append_short_records(&primary, longer + 1..=next);
+    primary.ack_replica_lsn("fast", next - 30_000, next - 30_000);
+    assert!(!primary.spool_prune_candidate(), "too early");
+    primary.ack_replica_lsn("fast", next, next);
+    assert!(primary.spool_prune_candidate());
+    let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
+    assert_eq!(removed, Some(next - 1_024));
+    assert!(kept().eq(next - 1_024 + 1..=next));
 
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
@@ -1185,6 +1264,7 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
         .with_slot_retention_max_lag_lsn(1_000)
         .with_slot_idle_timeout_ms(0);
     let primary = PrimaryReplication::new_with_config(Some(&data_path), &config);
+    primary.set_cleanup_min_bytes_for_test(0);
     primary.register_replica("fast".to_string());
     primary.register_replica("late".to_string());
     let mut records: Vec<_> = (1..=9_000u64).map(|lsn| (lsn, vec![7; 8])).collect();
@@ -1195,9 +1275,12 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
 
     // 2,976 records could go, but 6,024 would have to be written again.
     primary.ack_replica_lsn("late", 4_000, 4_000);
-    assert!(primary.begin_due_log_cleanup(9_000).is_none());
+    let pruned = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
+    assert_eq!(pruned, None);
 
     primary.ack_replica_lsn("late", 6_000, 6_000);
+    assert!(primary.begin_due_log_cleanup(9_000).is_none(), "too early");
+    primary.ack_replica_lsn("late", 6_100, 6_100);
     let due = primary.begin_due_log_cleanup(9_000).expect("a cleanup");
     assert!(due.spool && !due.segments);
     let segment_bytes = primary.wal_segment_bytes().expect("segments");
@@ -1206,12 +1289,12 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
         "one cleanup at a time"
     );
     let pruned = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
-    assert_eq!(pruned, Some(4_976));
+    assert_eq!(pruned, Some(5_076));
     drop(due);
     let slots = primary.slot_snapshots();
     assert!(slots.iter().all(|slot| slot.invalidation_reason.is_none()));
     let spool = primary.logical_wal_spool.as_ref().expect("spool");
-    assert_eq!(spool.oldest_lsn().expect("oldest"), Some(4_977));
+    assert_eq!(spool.oldest_lsn().expect("oldest"), Some(5_077));
 
     // The turned down cleanup did not mark its segments as done.
     let due = primary.begin_due_log_cleanup(2 * segment_bytes);
@@ -1264,6 +1347,7 @@ fn a_cleanup_keeps_what_follows_the_snapshot_of_a_rebuilt_replica() {
 
         append(&primary, 6_001..=9_000);
         primary.ack_replica_lsn("fast", 9_000, 9_000);
+        primary.set_cleanup_min_bytes_for_test(0);
         let pruned = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
         assert_eq!(pruned, Some(6_000 - 1_024));
     }

@@ -18,7 +18,14 @@ const ADDRESS_ENV: &str = "REDDB_LOG_CLEANUP_ADDRESS";
 fn open_primary(directory: &Path) -> RedDBRuntime {
     let options = RedDBOptions::persistent(directory.join("primary.rdb"))
         .with_replication(ReplicationConfig::primary());
-    RedDBRuntime::with_options(options).expect("primary")
+    let primary = RedDBRuntime::with_options(options).expect("primary");
+    clean_up_small_logs(&primary);
+    primary
+}
+
+fn clean_up_small_logs(primary: &RedDBRuntime) {
+    let replication = primary.primary_replication().expect("primary");
+    replication.set_cleanup_min_bytes_for_test(0);
 }
 
 /// Lets replicas connect to `primary`. Needs a tokio runtime.
@@ -407,6 +414,7 @@ fn a_cleanup_keeps_what_the_next_backup_needs() {
             remote.join("HEAD.json").to_string_lossy(),
         );
     let primary = RedDBRuntime::with_options(options).expect("primary");
+    clean_up_small_logs(&primary);
     primary
         .execute_query("CREATE TABLE items (id INTEGER, note TEXT)")
         .expect("create table");
