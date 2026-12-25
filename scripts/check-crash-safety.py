@@ -76,7 +76,7 @@ class Pg:
     """The PostgreSQL protocol. An answer counts when ReadyForQuery has arrived."""
 
     def __init__(self, port, password=None, timeout=60):
-        self.prepared = {}
+        self.prepared, self.port = {}, port
         try:
             self.socket = socket.create_connection(("127.0.0.1", port), timeout=timeout)
             self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -827,11 +827,62 @@ def ints(rows):
     return [tuple(None if x is None else int(float(x)) for x in row) for row in rows]
 
 
+class Watch(threading.Thread):
+    """Says what the servers do while a statement of the comparison gets no answer for 20 s."""
+    waiting, servers, told = None, [], 0
+
+    def run(self):
+        while True:
+            time.sleep(1)
+            now = Watch.waiting
+            if now and time.monotonic() - now[0] > 20 and Watch.told < 4:
+                Watch.told += 1
+                self.tell(now)
+                while Watch.waiting is now:
+                    time.sleep(0.5)
+                print(f"?? waited {time.monotonic() - now[0]:.0f} s in total", flush=True)
+
+    def tell(self, now):
+        asked = next((s.name for s in Watch.servers if s.pg == now[1]), now[1])
+        print(f"?? no answer for {time.monotonic() - now[0]:.0f} s from the {asked}: {now[2][:150]} {str(now[3])[:80]}", flush=True)
+        for server in Watch.servers:
+            pid = server.process.pid if server.process else 0
+            print(f"?? {server.name}: process {pid}, ended {server.process.poll() if pid else None}, "
+                  f"log since its start:\n{server.log.read_bytes()[server.started_at:][-6000:].decode(errors='replace')}", flush=True)
+            for path in ("/health", "/ready", "/replication/status"):
+                try:
+                    ask = http.client.HTTPConnection("127.0.0.1", server.http, timeout=5)
+                    ask.request("GET", path)
+                    reply = ask.getresponse()
+                    print(f"?? {server.name} {path}: {reply.status} {reply.read()[:1500].decode(errors='replace')}", flush=True)
+                    ask.close()
+                except (OSError, http.client.HTTPException) as error:
+                    print(f"?? {server.name} {path}: {error!r}", flush=True)
+            try:
+                other = Pg(server.pg, timeout=5)
+                began = time.monotonic()
+                answer = other.run("SELECT id FROM item WHERE id = 1000000")
+                print(f"?? {server.name}: a read by id answers in {time.monotonic() - began:.2f} s: {answer.error}", flush=True)
+                other.close()
+            except Lost as error:
+                print(f"?? {server.name}: a read by id: {error}", flush=True)
+            # Twice, to see what moves.
+            for _ in range(2):
+                print(f"?? {server.name}: {cpu_seconds(pid):.2f} s of processor time", flush=True)
+                done = subprocess.run(["sudo", "-n", "timeout", "60", "gdb", "-p", str(pid), "-batch", "-nx", "-ex", "set pagination off",
+                                       "-ex", "thread apply all -q bt 40"], capture_output=True, text=True, errors="replace")
+                print(f"?? {server.name}, stacks:\n{(done.stdout or done.stderr)[-120000:]}", flush=True)
+                time.sleep(2)
+
+
 def must(line, sql, params=None, prepare=False):
     try:
+        Watch.waiting = (time.monotonic(), getattr(line, "port", None), sql, params)
         answer = line.run(sql, params, prepare)
     except Lost as error:
         raise RuntimeError(f"no answer to {sql[:120]}: {error}")
+    finally:
+        Watch.waiting = None
     if answer.error:
         raise RuntimeError(f"{sql[:120]}: {answer.error}")
     return answer.rows
@@ -1086,6 +1137,7 @@ class Main:
         self.work, self.broken = pathlib.Path(options.dir).resolve() / f"run-{options.case}-{options.seed}", False
         self.work.mkdir(parents=True)
         self.stop = multiprocessing.Event()
+        Watch(daemon=True).start()
         self.pipes = []
         for _ in range(WORKERS):
             here, there = multiprocessing.Pipe()
@@ -1189,6 +1241,7 @@ class Main:
         else:
             server = Server(o, base / "server", logs, login=o.case == "login")
         epoch, problems_before = Epoch(self), len(self.problems)
+        Watch.servers = [one for one in (server, replica) if one]
         try:
             server.launch()
             line = server.wait_ready()

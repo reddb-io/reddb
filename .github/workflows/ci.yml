@@ -8,6 +8,9 @@ on:
       built_in:
         description: A run of this workflow that has built the same commit
         default: ''
+      release:
+        description: Take the published program of this release, build nothing
+        default: ''
       kills:
         default: '100'
       rows:
@@ -26,7 +29,7 @@ env:
 jobs:
   build:
     name: Build ${{ inputs.commit }}
-    if: ${{ inputs.built_in == '' }}
+    if: ${{ inputs.built_in == '' && inputs.release == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -54,7 +57,17 @@ jobs:
         case: ${{ fromJSON(inputs.cases) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: ${{ inputs.release != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release }}
+        run: |
+          mkdir bin && cd bin
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p red-linux-x86_64 -p red-linux-x86_64.sha256
+          sha256sum red-linux-x86_64; cat red-linux-x86_64.sha256
+          mv red-linux-x86_64 red
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: ${{ inputs.release == '' }}
         with:
           name: red
           path: bin
@@ -67,6 +80,7 @@ jobs:
           SEED: ${{ inputs.seed }}
           ROWS: ${{ inputs.rows }}
         run: |
+          command -v gdb || { sudo apt-get update -q && sudo apt-get install -yq gdb; } > /dev/null
           chmod +x bin/red && bin/red --version; nproc; free -g | head -2; df -h . | tail -1
           options=(--binary bin/red --kills "$KILLS" --dir out)
           [ -z "$SEED" ] || options+=(--seed "$SEED")
