@@ -329,7 +329,7 @@ class Main:
                     crash.must(line, sql)
                 recording.mark("ready")
             else:       # the statement without an answer: is it there or not?
-                recording.mark(f"started {part}")
+                recording.mark(f"started-{part}")
                 gone = {}
                 for client, have in zip(clients, read(line)):
                     number, why = fits(client.done, have, 0 if self.o.no_floor else client.sure)
@@ -354,7 +354,7 @@ class Main:
             server.end()
             for thread in [*clients, marker]:
                 thread.join(30)
-            recording.mark(f"killed {part + 1}")
+            recording.mark(f"killed-{part + 1}")
             shutil.copytree(server.folder, self.work / f"killed{part + 1}", ignore_dangling_symlinks=True)
             faults = [client.fault for client in clients if client.fault and "lost" not in client.fault]
             if faults:
@@ -376,7 +376,7 @@ class Main:
                         groups.append((begin, i, sum(e.count for e in writes)))
                 begin = i
         large = [group for group in groups if group[2] > 1]
-        print("kills and starts:", {e.mark: i for i, e in enumerate(entries) if e.mark and " " in e.mark}, flush=True)
+        print("kills and starts:", {e.mark: i for i, e in enumerate(entries) if e.mark and "-" in e.mark}, flush=True)
         print(f"{len(entries)} entries, {len(groups)} groups of writes between two flushes, {len(large)} with more than one block", flush=True)
         some = [self.rng.choice(groups if n % 2 else large) for n in range(self.o.cuts)]
         return sorted((begin, end if self.rng.random() < 0.6 else self.rng.randrange(begin + 2, end + 1)) for begin, end, _ in some)
