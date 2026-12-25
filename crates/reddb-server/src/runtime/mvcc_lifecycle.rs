@@ -806,6 +806,7 @@ impl RedDBRuntime {
         previous_xmax: crate::storage::transaction::snapshot::Xid,
         branch_epoch: Option<u64>,
     ) {
+        self.note_changed_row(conn_id, collection, id);
         self.inner
             .pending_tombstones
             .write()
@@ -829,6 +830,7 @@ impl RedDBRuntime {
         stamper_xid: crate::storage::transaction::snapshot::Xid,
         previous_xmax: crate::storage::transaction::snapshot::Xid,
     ) {
+        self.note_changed_row(conn_id, collection, new_id);
         self.inner
             .pending_versioned_updates
             .write()
@@ -850,6 +852,11 @@ impl RedDBRuntime {
         dedup_key: &str,
         metadata_id: crate::storage::unified::entity::EntityId,
     ) {
+        self.note_changed_row(
+            conn_id,
+            crate::runtime::impl_queue::QUEUE_META_COLLECTION,
+            metadata_id,
+        );
         self.inner
             .pending_queue_dedup
             .write()
@@ -1381,10 +1388,12 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub(crate) fn check_table_row_write_conflicts(
+    /// `snapshot` is the one of `BEGIN`.
+    pub(super) fn check_table_row_write_conflicts(
         &self,
         conn_id: u64,
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
+        statements: &super::statement_snapshots::StatementSnapshots,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
         isolation: crate::storage::transaction::IsolationLevel,
     ) -> RedDBResult<()> {
@@ -1444,6 +1453,19 @@ impl RedDBRuntime {
                 ))
             })
             .collect::<Vec<_>>();
+        // The one that a row was changed with.
+        let read =
+            |collection: &str, version| statements.of_row(collection, version).unwrap_or(snapshot);
+        let oldest = super::statement_snapshots::StatementSnapshots::oldest(
+            versioned_updates
+                .iter()
+                .map(|update| read(&update.0, update.3))
+                .chain(
+                    tombstones
+                        .iter()
+                        .map(|tombstone| read(&tombstone.0, tombstone.2)),
+                ),
+        );
         let versions = self.written_row_versions(
             versioned_updates
                 .iter()
@@ -1453,12 +1475,13 @@ impl RedDBRuntime {
                         .iter()
                         .map(|tombstone| (tombstone.0.as_str(), tombstone.1, tombstone.6)),
                 ),
-            snapshot,
+            oldest.unwrap_or(snapshot),
             own_xids,
         );
         for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
             versioned_updates
         {
+            let snapshot = read(&collection, new_id);
             serializable_write_set.insert((collection.clone(), logical_id));
             if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
                 return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
@@ -1478,6 +1501,7 @@ impl RedDBRuntime {
         }
 
         for (collection, logical_id, id, xid, previous_xmax, xmax, epoch) in tombstones {
+            let snapshot = read(&collection, id);
             serializable_write_set.insert((collection.clone(), logical_id));
             if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
                 return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
@@ -1518,11 +1542,12 @@ impl RedDBRuntime {
     pub(super) fn record_pending_kv_keys<'k>(
         &self,
         collection: &str,
-        keys: impl Iterator<Item = &'k str>,
+        keys: impl Iterator<Item = &'k str> + Clone,
     ) {
         let Some(xid) = self.current_xid().map(OpenXid::for_bookkeeping) else {
             return;
         };
+        self.note_changed_keys(current_connection_id(), collection, keys.clone());
         self.inner
             .pending_kv_keys
             .write()
@@ -1560,11 +1585,13 @@ impl RedDBRuntime {
     }
 
     /// Refuse a COMMIT that would leave a key with two rows: another writer
-    /// stored one after this transaction began.
+    /// stored one after this transaction began, or under `READ COMMITTED` after
+    /// its statement did.
     pub(super) fn check_key_write_conflicts(
         &self,
         written: &WrittenKeys,
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
+        statements: &super::statement_snapshots::StatementSnapshots,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
@@ -1589,6 +1616,7 @@ impl RedDBRuntime {
                 serializable_reader: None,
             };
             for key in keys {
+                let snapshot = statements.of_key(collection, key).unwrap_or(snapshot);
                 for (row, _) in rows.try_visible_key_entities(key, &view)? {
                     if self.xid_conflicts_with_snapshot(row.xmin, snapshot, own_xids) {
                         return Err(RedDBError::Query(format!(
@@ -1602,10 +1630,11 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub(crate) fn check_queue_dedup_write_conflicts(
+    pub(super) fn check_queue_dedup_write_conflicts(
         &self,
         conn_id: u64,
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
+        statements: &super::statement_snapshots::StatementSnapshots,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> RedDBResult<()> {
         let pending = self
@@ -1626,6 +1655,12 @@ impl RedDBRuntime {
         };
 
         for (queue, dedup_key, metadata_id) in pending {
+            let snapshot = statements
+                .of_row(
+                    crate::runtime::impl_queue::QUEUE_META_COLLECTION,
+                    metadata_id,
+                )
+                .unwrap_or(snapshot);
             // With row policies, tenants don't share keys, see
             // `find_queue_duplicate`.
             let tenant = |row: &crate::storage::unified::entity::RowData| {
@@ -1990,6 +2025,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn release_pending_claim_locks(&self, conn_id: u64) {
+        self.take_statement_snapshots(conn_id);
         self.inner.row_reservations.release(conn_id, 0);
         self.inner
             .pending_claim_locks

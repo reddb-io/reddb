@@ -297,7 +297,7 @@ adds SSI rw-antidependency checks for SQL table rows:
 | Requested level       | Actual semantics                 |
 |-----------------------|----------------------------------|
 | `READ UNCOMMITTED`    | Snapshot (upgraded — we never expose dirty rows) |
-| `READ COMMITTED`      | Snapshot                         |
+| `READ COMMITTED`      | A new snapshot for each statement |
 | `REPEATABLE READ`     | Snapshot (PG maps RR→snapshot too) |
 | `SNAPSHOT`            | Snapshot                         |
 | _(omitted)_           | Snapshot (default)               |

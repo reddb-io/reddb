@@ -2242,6 +2242,7 @@ impl RedDBRuntime {
                             for sub in &ctx.released_sub_xids {
                                 own_xids.insert(*sub);
                             }
+                            let statements = self.take_statement_snapshots(conn_id);
                             // Autocommit publishes under this same fence. Keep it from
                             // conflict validation through WAL append and xid visibility.
                             // Undo takes index topology first and must run outside it.
@@ -2250,6 +2251,7 @@ impl RedDBRuntime {
                                 .check_table_row_write_conflicts(
                                     conn_id,
                                     &ctx.snapshot,
+                                    &statements,
                                     &own_xids,
                                     ctx.isolation,
                                 )
@@ -2257,6 +2259,7 @@ impl RedDBRuntime {
                                     self.check_key_write_conflicts(
                                         &written_keys,
                                         &ctx.snapshot,
+                                        &statements,
                                         &own_xids,
                                     )
                                 })
@@ -2274,6 +2277,7 @@ impl RedDBRuntime {
                             if let Err(err) = self.check_queue_dedup_write_conflicts(
                                 conn_id,
                                 &ctx.snapshot,
+                                &statements,
                                 &own_xids,
                             ) {
                                 drop(publication);

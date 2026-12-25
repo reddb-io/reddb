@@ -1745,6 +1745,18 @@ pub(crate) fn xids_visible_under_current_snapshot(xmin: u64, xmax: u64) -> bool 
     })
 }
 
+/// Whether the installed snapshot is this one, without a copy of it. Of two with
+/// the same last number, the older one has more transactions in progress: they
+/// can only end meanwhile.
+pub(crate) fn current_snapshot_is(other: &crate::storage::transaction::snapshot::Snapshot) -> bool {
+    CURRENT_SNAPSHOT.with(|cell| {
+        cell.borrow().as_ref().is_some_and(|ctx| {
+            ctx.snapshot.xid == other.xid
+                && ctx.snapshot.in_progress.len() == other.in_progress.len()
+        })
+    })
+}
+
 /// Clone the current thread's snapshot context. Parallel scan paths
 /// (`query_all_zoned` with `std::thread::scope`) call this on the main
 /// thread *before* spawning workers so the captured `SnapshotContext`
