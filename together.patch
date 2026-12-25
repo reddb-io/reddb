@@ -1,0 +1,375 @@
+diff --git a/.changeset/b1125-unique-in-one-update.md b/.changeset/b1125-unique-in-one-update.md
+new file mode 100644
+index 0000000000..0433f6d7ac
+--- /dev/null
++++ b/.changeset/b1125-unique-in-one-update.md
+@@ -0,0 +1,5 @@
++---
++"@reddb-io/cli": patch
++---
++
++One `UPDATE` can no longer give several rows the same value in a unique column. This also holds for several columns together and for generated columns (B-1125).
+diff --git a/crates/reddb-server/src/application/collection_contract_enforcer.rs b/crates/reddb-server/src/application/collection_contract_enforcer.rs
+index a12ca0dc62..2e092a046d 100644
+--- a/crates/reddb-server/src/application/collection_contract_enforcer.rs
++++ b/crates/reddb-server/src/application/collection_contract_enforcer.rs
+@@ -247,6 +247,53 @@ mod write_adapter {
+             Ok(())
+         }
+ 
++        /// Refuse an UPDATE that gives two of its own rows the same key. Each
++        /// item is a new row and the fields that it replaces. The rows are not
++        /// stored yet, so [`Self::enforce_updated_row_uniqueness`] can't see it.
++        pub(crate) fn enforce_updated_rows_differ<'r>(
++            &self,
++            rows: impl Iterator<
++                Item = (
++                    &'r crate::storage::UnifiedEntity,
++                    std::borrow::Cow<'r, [(String, Value)]>,
++                ),
++            >,
++        ) -> RedDBResult<()> {
++            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
++                return Ok(());
++            };
++            if contract.declared_model != crate::catalog::CollectionModel::TABLE {
++                return Ok(());
++            }
++            let mut rules: Vec<_> = resolved_uniqueness_rules(&contract)
++                .into_iter()
++                .map(|rule| (rule, std::collections::HashSet::new()))
++                .collect();
++            for (entity, previous) in rows {
++                let Some(row) = entity.data.as_row() else {
++                    continue;
++                };
++                for (rule, keys) in &mut rules {
++                    // A row that keeps its key takes no key of another row.
++                    let mut kept = true;
++                    let mut key = Vec::with_capacity(rule.columns.len());
++                    for column in &rule.columns {
++                        let value = row.get_field(column);
++                        let previous = previous.iter().find(|(name, _)| name == column);
++                        kept &= value == previous.map(|(_, value)| value);
++                        if let Some(value) = value.filter(|value| **value != Value::Null) {
++                            key.push(value_signature(value));
++                        }
++                    }
++                    let complete = key.len() == rule.columns.len();
++                    if complete && !kept && !keys.insert(key) {
++                        return Err(row_uniqueness_error(rule, self.collection).into());
++                    }
++                }
++            }
++            Ok(())
++        }
++
+         pub(crate) fn has_row_uniqueness_target(&self, target: &[String]) -> bool {
+             self.runtime.has_unique_target(self.collection, target)
+                 || self
+diff --git a/crates/reddb-server/src/runtime.rs b/crates/reddb-server/src/runtime.rs
+index d312eb6993..0f0488583c 100644
+--- a/crates/reddb-server/src/runtime.rs
++++ b/crates/reddb-server/src/runtime.rs
+@@ -2363,6 +2363,8 @@ mod short_way_tests;
+ mod short_write_tests;
+ mod side_values;
+ mod single_table_fields;
++#[cfg(test)]
++mod unique_update_tests;
+ pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
+ mod not_null_rows;
+ mod old_index_entries;
+diff --git a/crates/reddb-server/src/runtime/impl_dml.rs b/crates/reddb-server/src/runtime/impl_dml.rs
+index 0bda60638d..31055c6ae8 100644
+--- a/crates/reddb-server/src/runtime/impl_dml.rs
++++ b/crates/reddb-server/src/runtime/impl_dml.rs
+@@ -4304,6 +4304,22 @@ impl RedDBRuntime {
+         compiled_plan: &CompiledUpdatePlan,
+         applied: &PreparedRows,
+     ) -> RedDBResult<()> {
++        // The rules of `CREATE TABLE`, also over a generated column.
++        if applied.len() > 1
++            && (compiled_plan.row_touches_unique_columns
++                || compiled_plan
++                    .row_contract_plan
++                    .as_ref()
++                    .is_some_and(|plan| plan.has_expressions))
++        {
++            let db = self.db();
++            let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, collection);
++            contract.enforce_updated_rows_differ(
++                applied
++                    .iter()
++                    .map(|item| (&item.entity, item.pre_mutation_fields())),
++            )?;
++        }
+         if !compiled_plan.touches_unique_index {
+             return Ok(());
+         }
+@@ -4436,9 +4452,21 @@ impl RedDBRuntime {
+             })
+         });
+ 
++        // A generated column changes with the columns that it is made of.
++        let mut changed_columns = row_modified_columns.clone();
++        if row_contract_plan
++            .as_ref()
++            .is_some_and(|plan| plan.has_expressions)
++        {
++            if let Some(contract) = self.db().collection_contract_arc(&query.table) {
++                let columns = contract.declared_columns.iter();
++                let generated = columns.filter(|column| column.generated.is_some());
++                changed_columns.extend(generated.map(|column| column.name.clone()));
++            }
++        }
+         let touches_unique_index = self
+             .index_store_ref()
+-            .touches_unique_index(&query.table, &row_modified_columns);
++            .touches_unique_index(&query.table, &changed_columns);
+ 
+         if let Some(ttl_ms) = query.ttl_ms {
+             static_metadata_assignments
+diff --git a/crates/reddb-server/src/runtime/unique_update_tests.rs b/crates/reddb-server/src/runtime/unique_update_tests.rs
+new file mode 100644
+index 0000000000..aa6604769f
+--- /dev/null
++++ b/crates/reddb-server/src/runtime/unique_update_tests.rs
+@@ -0,0 +1,222 @@
++//! One UPDATE gives no two of its rows the same unique key (B-1125).
++
++use super::*;
++use crate::RedDBOptions;
++
++fn run(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
++    let result = runtime.execute_query(sql);
++    result.unwrap_or_else(|error| panic!("{sql}: {error}"))
++}
++
++/// A table `t` with the rows 1, 2 and 3. Its columns `a` and `v` have the
++/// number of the row, unless `v` is generated.
++fn table(columns: &str, more: &[&str]) -> RedDBRuntime {
++    let runtime = RedDBRuntime::in_memory().expect("runtime");
++    run(&runtime, &format!("CREATE TABLE t ({columns})"));
++    for sql in more {
++        run(&runtime, sql);
++    }
++    let names = if columns.contains("GENERATED") {
++        "id, a"
++    } else {
++        "id, a, v"
++    };
++    for id in 1..=3 {
++        let values = vec![id.to_string(); names.split(',').count()].join(", ");
++        let insert = format!("INSERT INTO t ({names}) VALUES ({values})");
++        run(&runtime, &insert);
++    }
++    runtime
++}
++
++fn rows(runtime: &RedDBRuntime) -> Vec<String> {
++    let found = run(runtime, "SELECT id, a, v FROM t ORDER BY id").result;
++    let row = |record: &UnifiedRecord| {
++        ["id", "a", "v"].map(|name| record.get(name).map_or("-".into(), |v| v.to_string()))
++    };
++    found.records.iter().map(|r| row(r).join(" ")).collect()
++}
++
++const COLUMN: &str = "id INT PRIMARY KEY, a INT, v INT UNIQUE";
++const GENERATED: &str = "id INT, a INT, v INT GENERATED ALWAYS AS (a * 2) STORED";
++
++#[test]
++fn one_update_gives_no_two_rows_the_same_unique_key() {
++    let pair = "id INT, a INT, v INT, UNIQUE (a, v)";
++    let generated_unique = format!("{GENERATED} UNIQUE");
++    let generated_key = format!("{GENERATED} PRIMARY KEY");
++    let index = "CREATE UNIQUE INDEX t_v ON t (v)";
++    let cases: &[(&str, &[&str], &str)] = &[
++        (COLUMN, &[], "UPDATE t SET v = 9"),
++        (COLUMN, &[], "UPDATE t SET v = 9 WHERE id < 3"),
++        (COLUMN, &[], "UPDATE t SET v = 9 WHERE id < 3 RETURNING id"),
++        (COLUMN, &[], "UPDATE t SET v = 9 ORDER BY id LIMIT 2"),
++        (COLUMN, &[], "UPDATE t SET v = 10 + id / 2"),
++        (COLUMN, &[], "UPDATE t SET id = 9"),
++        ("id INT, a INT, v TEXT UNIQUE", &[], "UPDATE t SET v = 'x'"),
++        (pair, &[], "UPDATE t SET a = 9, v = 9"),
++        (pair, &[], "UPDATE t SET a = 9, v = 9 WHERE id < 3"),
++        (&generated_unique, &[], "UPDATE t SET a = 9"),
++        (&generated_key, &[], "UPDATE t SET a = 9"),
++        (GENERATED, &[index], "UPDATE t SET a = 9"),
++        // Against a row that the statement does not change.
++        (GENERATED, &[index], "UPDATE t SET a = 2 WHERE id = 1"),
++        ("id INT, a INT, v INT", &[index], "UPDATE t SET v = 9"),
++        (
++            COLUMN,
++            &["ALTER TABLE t SET VERSIONED = true"],
++            "UPDATE t SET v = 9",
++        ),
++        (
++            COLUMN,
++            &[
++                "CREATE TABLE s (id INT, n INT)",
++                "INSERT INTO s (id, n) VALUES (1, 9), (2, 9)",
++            ],
++            "UPDATE t SET v = s.n FROM s WHERE t.id = s.id",
++        ),
++    ];
++    let mut wrong = Vec::new();
++    for (columns, more, update) in cases {
++        for in_transaction in [false, true] {
++            let runtime = table(columns, more);
++            let before = rows(&runtime);
++            if in_transaction {
++                run(&runtime, "BEGIN");
++            }
++            let answer = runtime.execute_query(update).map(|done| done.affected_rows);
++            if in_transaction {
++                run(&runtime, "ROLLBACK");
++            }
++            let after = rows(&runtime);
++            let refused = matches!(&answer, Err(error) if error.to_string().contains("violate"));
++            if !refused || after != before {
++                wrong.push(format!(
++                    "{columns} {more:?} {update}, transaction {in_transaction}: \
++                     {answer:?}, {before:?} -> {after:?}"
++                ));
++            }
++        }
++    }
++    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
++}
++
++#[test]
++fn a_right_update_of_a_unique_column_is_not_refused() {
++    let pair = "id INT, a INT, v INT, UNIQUE (a, v)";
++    let cases = [
++        (COLUMN, "UPDATE t SET v = NULL"),
++        (COLUMN, "UPDATE t SET v = v"),
++        (COLUMN, "UPDATE t SET v = v + 10"),
++        (COLUMN, "UPDATE t SET a = 9"),
++        // Only one of the two columns becomes the same.
++        (pair, "UPDATE t SET v = 9"),
++        (pair, "UPDATE t SET a = 9, v = NULL"),
++    ];
++    for (columns, update) in cases {
++        let runtime = table(columns, &[]);
++        assert_eq!(run(&runtime, update).affected_rows, 3, "{update}");
++    }
++}
++
++/// A row may be refused because another one has its new value until the end of
++/// the statement. Two rows never have the same value, and nothing is half done.
++#[test]
++fn rows_that_exchange_their_keys_keep_them_different() {
++    for update in ["UPDATE t SET v = 4 - v", "UPDATE t SET v = v + 1"] {
++        let runtime = table(COLUMN, &[]);
++        let before = rows(&runtime);
++        if runtime.execute_query(update).is_err() {
++            assert_eq!(rows(&runtime), before, "{update}");
++        }
++        let different = run(&runtime, "SELECT COUNT(DISTINCT v) AS n FROM t").result;
++        let different = different.records[0].get("n").map(|n| n.to_string());
++        assert_eq!(different.as_deref(), Some("3"), "{update}");
++    }
++}
++
++/// `INSERT … ON CONFLICT DO UPDATE` changes its rows one after the other.
++#[test]
++fn an_upsert_of_several_rows_keeps_a_unique_column() {
++    let runtime = table(COLUMN, &[]);
++    let before = rows(&runtime);
++    let upsert = "INSERT INTO t (id, a, v) VALUES (1, 1, 5), (2, 2, 6) \
++                  ON CONFLICT (id) DO UPDATE SET v = 9";
++    assert!(runtime.execute_query(upsert).is_err());
++    assert_eq!(rows(&runtime), before);
++}
++
++/// The rows of a large UPDATE are stored in blocks. The first block must not
++/// be stored when a later one has a double value.
++#[test]
++fn a_refused_large_update_changes_no_row() {
++    let runtime = RedDBRuntime::in_memory().expect("runtime");
++    run(&runtime, "CREATE TABLE t (id INT, v INT UNIQUE)");
++    let count = 20_000;
++    let ids: Vec<i32> = (0..count).collect();
++    for ids in ids.chunks(2_000) {
++        let values: Vec<_> = ids.iter().map(|id| format!("({id}, {id})")).collect();
++        let values = values.join(", ");
++        run(&runtime, &format!("INSERT INTO t (id, v) VALUES {values}"));
++    }
++    let moved = || {
++        let found = run(&runtime, "SELECT COUNT(*) AS n FROM t WHERE v >= 100000").result;
++        found.records[0].get("n").map(|n| n.to_string())
++    };
++    let last = count - 1;
++    for same_as in [0, last - 1] {
++        let update = format!(
++            "UPDATE t SET v = CASE WHEN id = {last} THEN {} ELSE v + 100000 END",
++            same_as + 100_000
++        );
++        let error = runtime.execute_query(&update).map(|_| ());
++        let error = error.expect_err(&update).to_string();
++        assert!(error.contains("uniq_v"), "{error}");
++        assert_eq!(moved().as_deref(), Some("0"), "{update}");
++    }
++    run(&runtime, "UPDATE t SET v = v + 100000");
++    assert_eq!(moved(), Some(count.to_string()));
++}
++
++/// An older version could store the same value twice.
++#[test]
++fn rows_with_the_same_key_can_be_read_changed_and_repaired() {
++    let directory = tempfile::tempdir().expect("directory");
++    let open = || {
++        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
++        RedDBRuntime::with_options(options).expect("runtime")
++    };
++    let runtime = open();
++    run(&runtime, &format!("CREATE TABLE t ({COLUMN})"));
++    run(&runtime, "INSERT INTO t (id, a, v) VALUES (1, 1, 1)");
++    // Below the rules: a second row with the same `v`.
++    let store = runtime.db().store();
++    let manager = store.get_collection("t").expect("t");
++    let first = manager.query_all(|_| true).remove(0);
++    let mut second = first.clone();
++    second.id = store.next_entity_id();
++    second.set_logical_id(second.id);
++    if let crate::storage::EntityKind::TableRow { row_id, .. } = &mut second.kind {
++        *row_id = second.id.raw();
++    }
++    let crate::storage::EntityData::Row(row) = &mut second.data else {
++        panic!("no row")
++    };
++    let names = row.schema.clone().expect("names");
++    let id = names.iter().position(|name| name == "id").expect("id");
++    row.columns[id] = Value::Integer(2);
++    store.insert_auto("t", second).expect("second row");
++    assert_eq!(rows(&runtime), ["1 1 1", "2 1 1"]);
++    runtime.checkpoint().expect("saved");
++    drop((manager, store, runtime));
++
++    let runtime = open();
++    assert_eq!(rows(&runtime), ["1 1 1", "2 1 1"]);
++    assert_eq!(run(&runtime, "UPDATE t SET a = 7").affected_rows, 2);
++    let same = "UPDATE t SET a = 8, v = v";
++    assert_eq!(run(&runtime, same).affected_rows, 2);
++    assert!(runtime.execute_query("UPDATE t SET v = 9").is_err());
++    assert_eq!(rows(&runtime), ["1 8 1", "2 8 1"]);
++    run(&runtime, "UPDATE t SET v = id + 10");
++    assert_eq!(rows(&runtime), ["1 8 11", "2 8 12"]);
++}
+diff --git a/docs/legacy/reference/limitations.md b/docs/legacy/reference/limitations.md
+index d576d8ff68..3aad987c23 100644
+--- a/docs/legacy/reference/limitations.md
++++ b/docs/legacy/reference/limitations.md
+@@ -215,6 +215,10 @@ DELETE FROM orders WHERE id IN (2, 3);
+ 
+   This also works for a table that is already slow, without a restart. In our tests,
+   `INSERT` was then fast, and duplicates were still refused.
++- **An `UPDATE` that moves unique values between rows can be refused.** The values are checked
++  row by row within the statement. `UPDATE t SET v = v + 1` fails if another row still has the
++  new value, and changes nothing. Move the values out of the way first, for example with
++  `UPDATE t SET v = v + 1000000`, and then to their place with a second `UPDATE`.
+ - **On a primary, old versions of updated rows are never removed.** The same is true for its
+   replicas. This affects tables of any size, also when no replica is connected. Every `UPDATE`
+   leaves one stored row behind, so the database folder, the memory use and the time to read a
