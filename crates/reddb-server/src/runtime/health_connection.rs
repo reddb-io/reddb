@@ -7,6 +7,11 @@ impl HealthProvider for RedDBRuntime {
 }
 
 impl RedDBRuntime {
+    /// The report with the names of collections, for the server itself.
+    pub(super) fn whole_health(&self) -> HealthReport {
+        self.health_with_runtime_diagnostics(self.inner.db.snapshot().health())
+    }
+
     pub(crate) fn health_from_catalog(
         &self,
         catalog: &crate::catalog::CatalogModelSnapshot,
@@ -18,13 +23,17 @@ impl RedDBRuntime {
     /// the totals are for everyone; the diagnostics that name collections,
     /// indexes, projections and jobs are for a platform administrator.
     fn health_for_caller(&self, mut report: HealthReport) -> HealthReport {
+        self.leave_out_names(&mut report);
+        self.health_with_runtime_diagnostics(report)
+    }
+
+    pub(super) fn leave_out_names(&self, report: &mut HealthReport) {
         if !self.caller_is_platform_admin() {
             report.diagnostics.retain(|key, _| {
                 !key.starts_with("catalog.collection.")
                     && !key.starts_with("catalog.top_attention_")
             });
         }
-        self.health_with_runtime_diagnostics(report)
     }
 
     fn health_with_runtime_diagnostics(&self, mut report: HealthReport) -> HealthReport {

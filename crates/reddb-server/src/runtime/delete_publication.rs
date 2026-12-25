@@ -354,6 +354,7 @@ impl DeletePublication {
                 self.stamp,
                 previous,
                 self.branch_epoch,
+                super::mvcc_lifecycle::ReplacedVersion::of(original, self.branch_epoch),
             );
         }
         self.finished = true;

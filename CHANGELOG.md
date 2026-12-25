@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.62.34
+
+### Patch Changes
+
+- b5e475d: In a cluster, an `INSERT` of several rows and statements with `WITHIN TENANT` run on all servers that hold the data. An `INSERT` into a table must name the column that places its rows, unless the session already gives its value.
+- b5e475d: `red connect` and a replica take `host:port`, `grpc://` and `http://` as the address of a server over gRPC. `red connect` refuses another scheme with a message.
+- b5e475d: The system views, and statements that waited for a changed definition, use the current definitions.
+
 ## 1.62.33
 
 ### Patch Changes

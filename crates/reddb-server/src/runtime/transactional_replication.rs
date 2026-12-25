@@ -1114,7 +1114,7 @@ impl RedDBRuntime {
         let mut records: Vec<_> = retained.into_iter().map(|(_, record)| record).collect();
         if self.primary_replication().is_some() {
             self.log_transaction_changes(connection_id);
-            for (collection, id, xid, _, _) in self
+            for (collection, id, xid, ..) in self
                 .inner
                 .pending_tombstones
                 .read()
