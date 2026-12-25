@@ -3415,6 +3415,12 @@ fn try_project_join_records_columnar(
                         if found.is_none() {
                             found = find_col(column.as_str());
                         }
+                    } else if found.is_none() {
+                        // A table inside a nested join, which has no name of its own.
+                        if left_table_name.is_some() || left_table_alias.is_some() {
+                            return None;
+                        }
+                        found = Some(find_col(column.as_str())?);
                     }
                     found
                 } else {

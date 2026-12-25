@@ -66,13 +66,21 @@ fn a_column_of_one_row_is_in_the_answer() {
                 .execute_query(&sql)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"))
                 .result;
+            // Without an ORDER BY, LIMIT may keep any rows.
+            let has_rare = |record: &&reddb_server::storage::query::UnifiedRecord| {
+                matches!(record.get("id"), Some(Value::Integer(WITH_RARE)))
+            };
+            let times = match sql.contains("LIMIT") && !sql.contains("ORDER BY") {
+                true => answer.records.iter().filter(has_rare).count(),
+                false => times,
+            };
             let listed = answer.columns.iter().filter(|c| *c == "rare").count();
             let values = answer
                 .records
                 .iter()
                 .filter(|record| matches!(record.get("rare"), Some(Value::Integer(7))))
                 .count();
-            if (listed, values) != (1, times) {
+            if (listed, values) != (times.min(1), times) {
                 wrong.push(format!(
                     "{sql}: listed {listed} times, {values} values, {:?}",
                     answer.columns
