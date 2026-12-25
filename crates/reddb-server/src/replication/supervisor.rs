@@ -289,10 +289,14 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
             },
             None => (addr_and_kind, None),
         };
-        let addr = normalize_endpoint_addr(addr_raw.trim());
-        if addr.is_empty() {
+        if addr_raw.trim().is_empty() {
             return Err(format!("supervisor peer `{entry}` has an empty address"));
         }
+        // The peer stays a member, so that the number of votes doesn't change.
+        let addr = reddb_wire::grpc_endpoint(addr_raw).unwrap_or_else(|message| {
+            tracing::error!("supervisor peer `{id}`: {message}; nothing connects to it");
+            String::new()
+        });
         let kind = kind_suffix.or(kind_prefix).unwrap_or(MemberKind::Data);
         if !peers
             .iter()
@@ -308,16 +312,9 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
     Ok(peers)
 }
 
+/// Empty for an address that can't be used, so that nothing connects to it.
 fn normalize_endpoint_addr(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    }
+    reddb_wire::grpc_endpoint(raw).unwrap_or_default()
 }
 
 fn parse_env_u64(name: &str) -> Result<Option<u64>, String> {
@@ -4097,6 +4094,14 @@ mod tests {
             peers[3],
             SupervisorPeer::witness("w2", "http://127.0.0.1:5004")
         );
+    }
+
+    #[test]
+    fn a_supervisor_peer_with_another_scheme_stays_a_member_without_an_address() {
+        let peers = parse_supervisor_peers("a=http://a:5001,b=red://b:5050,c=c:5001").unwrap();
+        let addresses: Vec<_> = peers.iter().map(|peer| peer.addr.as_str()).collect();
+        assert_eq!(addresses, ["http://a:5001", "", "http://c:5001"]);
+        assert!(parse_supervisor_peers("a=http://a:5001,b=").is_err());
     }
 
     #[tokio::test]

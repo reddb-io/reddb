@@ -3817,10 +3817,14 @@ impl RedDBRuntime {
         stopped: Arc<std::sync::atomic::AtomicBool>,
         shutdown_notify: Arc<tokio::sync::Notify>,
     ) {
-        let endpoint = if primary_addr.starts_with("http") {
-            primary_addr
-        } else {
-            format!("http://{primary_addr}")
+        let endpoint = match reddb_wire::grpc_endpoint(&primary_addr) {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                let message = format!("address of the primary: {message}");
+                tracing::error!("{message}; this replica receives nothing");
+                self.persist_replication_health("config_error", &message, None, None);
+                return;
+            }
         };
         let poll_ms = self
             .inner

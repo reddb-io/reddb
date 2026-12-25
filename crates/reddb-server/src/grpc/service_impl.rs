@@ -21,10 +21,12 @@ impl GrpcRuntime {
 
     /// Same rule as the HTTP `/physical/*` routes.
     fn require_platform_admin(&self) -> Result<(), Status> {
-        if self.runtime.caller_is_platform_admin() {
+        if self.runtime.caller_may_see_layout() {
             Ok(())
         } else {
-            Err(Status::permission_denied("platform admin required"))
+            Err(Status::permission_denied(
+                "platform admin required, with the right to read every collection",
+            ))
         }
     }
 

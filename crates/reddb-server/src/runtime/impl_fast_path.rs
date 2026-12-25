@@ -1883,8 +1883,7 @@ impl RedDBRuntime {
             let col_idx = plan
                 .given_columns
                 .iter()
-                .position(|c| c.eq_ignore_ascii_case(&shard_col))
-                .unwrap_or(0);
+                .position(|c| c.eq_ignore_ascii_case(&shard_col))?;
             let value = match plan.cells.get(col_idx)? {
                 FastInsertCell::Param(idx) => params.get(*idx)?.clone(),
                 FastInsertCell::Literal(val) => val.clone(),

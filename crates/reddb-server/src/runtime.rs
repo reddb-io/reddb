@@ -2486,7 +2486,7 @@ pub mod repair_secrets;
 pub(crate) mod request_connection;
 mod tree_writer;
 pub(crate) use red_schema::{
-    render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection,
+    render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection, view_names,
 };
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;

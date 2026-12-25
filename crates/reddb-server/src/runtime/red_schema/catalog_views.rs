@@ -500,6 +500,7 @@ pub(super) fn collections_snapshot(
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
     let needs_on_disk_bytes = collections_query_needs_column(query, "on_disk_bytes");
     let needs_entities = collections_query_needs_column(query, "entities");
+    let event_sources = std::cell::OnceCell::new();
 
     snapshot
         .collections
@@ -512,7 +513,15 @@ pub(super) fn collections_snapshot(
         .filter(|collection| {
             visible_collections.is_none_or(|visible| visible.contains(&collection.name))
         })
-        .filter(|collection| catalog_collection_visible(runtime, tenant, &collection.name))
+        .filter(|collection| {
+            catalog_collection_visible(runtime, tenant, &collection.name)
+                && !(collection.model == CollectionModel::Queue
+                    && runtime.has_only_hidden_events(
+                        tenant,
+                        &collection.name,
+                        event_sources.get_or_init(|| runtime.event_sources()),
+                    ))
+        })
         .map(|collection| {
             let contract = runtime.db().collection_contract(&collection.name);
             let collection_tenant = collection_tenant(store.as_ref(), &collection.name);
@@ -1809,6 +1818,8 @@ pub(super) fn columns_snapshot(
         .map(|contract| (contract.name.as_str(), contract))
         .collect();
 
+    let tenant = frame.effective_scope();
+    let event_sources = std::cell::OnceCell::new();
     for collection in snapshot.collections {
         if wanted
             .as_ref()
@@ -1817,7 +1828,14 @@ pub(super) fn columns_snapshot(
         {
             continue;
         }
-        if !catalog_collection_visible(runtime, frame.effective_scope(), &collection.name) {
+        let visible = catalog_collection_visible(runtime, tenant, &collection.name)
+            && !(collection.model == CollectionModel::Queue
+                && runtime.has_only_hidden_events(
+                    tenant,
+                    &collection.name,
+                    event_sources.get_or_init(|| runtime.event_sources()),
+                ));
+        if !visible {
             continue;
         }
         let Some(contract) = contracts_by_name.get(collection.name.as_str()).copied() else {

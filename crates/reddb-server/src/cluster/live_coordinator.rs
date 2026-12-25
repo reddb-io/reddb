@@ -114,6 +114,8 @@ mod managed;
 mod mirror_rebalance;
 mod read_coalescer;
 pub use read_coalescer::ReadCoalescerTelemetry;
+#[cfg(test)]
+mod caller_rights_tests;
 mod repair_slots;
 mod snapshot_batches;
 mod snapshot_installs;
@@ -8417,6 +8419,18 @@ impl LiveClusterCoordinator {
         incoming_hops: u8,
         local_only: bool,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        use crate::runtime::within_clause::try_strip_within_prefix;
+        if !in_cluster_local_exec() && !matches!(try_strip_within_prefix(sql), Ok(None)) {
+            return self.runtime_ref()?.in_statement_scope(sql, |statement| {
+                self.intercept_scoped_query(
+                    statement,
+                    params,
+                    requested_commit_policy,
+                    incoming_hops,
+                    local_only,
+                )
+            });
+        }
         let result = self.route_query_with_expr(
             sql,
             params,
@@ -8431,6 +8445,38 @@ impl LiveClusterCoordinator {
             self.check_every_row_is_here(&runtime.tables_of_statement(sql, preparsed_expr)?)?;
         }
         Ok(result)
+    }
+
+    /// Run `statement`, whose `WITHIN` prefix is in force on this thread. Its
+    /// parts run on other threads and other servers, and those learn the tenant
+    /// of the session.
+    fn intercept_scoped_query(
+        self: &Arc<Self>,
+        statement: &str,
+        params: &[Value],
+        requested_commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+        local_only: bool,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        use crate::runtime::execution_context::{
+            current_scope_override, current_tenant, SessionTenantGuard,
+        };
+        if current_scope_override()
+            .is_some_and(|scope| scope.user.is_active() || scope.role.is_active())
+        {
+            return Err(RedDBError::InvalidOperation(
+                "unsupported in a cluster: WITHIN can name a tenant, but no USER and no ROLE, because the other servers don't learn them".to_string(),
+            ));
+        }
+        let _tenant = SessionTenantGuard::install(current_tenant());
+        self.intercept_query_with_expr(
+            statement,
+            params,
+            None,
+            requested_commit_policy,
+            incoming_hops,
+            local_only,
+        )
     }
 
     /// Refuse a statement for which this server would need every row of one of
@@ -8580,14 +8626,18 @@ impl LiveClusterCoordinator {
             } else {
                 None
             };
+            let expr = parsed_expr
+                .as_ref()
+                .or(authenticated_expr.as_ref())
+                .expect("authenticated cluster query has a parsed expression");
             runtime
-                .check_query_privilege(
-                    parsed_expr
-                        .as_ref()
-                        .or(authenticated_expr.as_ref())
-                        .expect("authenticated cluster query has a parsed expression"),
-                )
+                .check_query_privilege(expr)
                 .map_err(RedDBError::Query)?;
+            if !local_only && !self.can_forward_client_identity() {
+                let mut tables = runtime.tables_of_statement(sql, Some(expr))?;
+                tables.extend(classified.rows_of().map(str::to_string));
+                self.check_no_column_is_denied_elsewhere(&tables)?;
+            }
         }
 
         let read_pref = current_cluster_read_preference();
@@ -10408,6 +10458,27 @@ impl LiveClusterCoordinator {
     /// authenticated end-to-end by the target data node (`B-118b`).
     fn can_forward_client_identity(&self) -> bool {
         self.supervisor.config().shared_secret.is_some()
+    }
+
+    /// Without a shared secret another owner doesn't learn who the caller is,
+    /// so it can't leave out or refuse the columns that a policy denies them.
+    fn check_no_column_is_denied_elsewhere(&self, tables: &[String]) -> RedDBResult<()> {
+        let runtime = self.runtime_ref()?;
+        let has_other_owner = |table: &str| {
+            CollectionId::new(table).is_ok_and(|id| {
+                let catalog = self.catalog.read();
+                let mut ranges = catalog.ranges_for(&id);
+                ranges.any(|range| range.owner() != &self.local_identity)
+            })
+        };
+        for table in tables {
+            if has_other_owner(table) && runtime.caller_has_denied_columns(table) {
+                return Err(RedDBError::Query(format!(
+                    "authenticated query on protected collection '{table}' must target locally owned ranges"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn capture_forwarded_identity_snapshot(&self) -> ForwardedIdentitySnapshot {
@@ -13993,6 +14064,9 @@ impl LiveClusterCoordinator {
         self.wait_for_admission(None)?;
         let runtime = self.runtime_ref()?;
         runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
+        // Another owner gets the rows without the caller, so it cannot check this.
+        runtime.check_insert_columns(&collection, columns.iter().map(String::as_str))?;
+        runtime.check_wire_fields_inserted(&collection, &columns, &rows)?;
         let caller_context = crate::runtime::execution_context::snapshot_bundle();
         let coll_id = CollectionId::new(&collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
@@ -14027,10 +14101,8 @@ impl LiveClusterCoordinator {
 
         let shard_col = self.shard_column_for(&collection);
         let time_bucket_ns = self.time_bucket_ns_for(&collection);
-        let shard_col_idx = columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(&shard_col))
-            .unwrap_or(0);
+        let shard_col_idx = placing_column(runtime, &collection, &columns, &shard_col)
+            .map_err(RedDBError::InvalidOperation)?;
 
         let mut local_groups: BTreeMap<(RangeId, OwnershipEpoch), (Vec<u8>, Vec<Vec<Value>>)> =
             BTreeMap::new();
@@ -17547,6 +17619,19 @@ enum ClusterStatement {
     Unsupported(String),
 }
 
+impl ClusterStatement {
+    /// The collection whose rows the statement reads or writes.
+    fn rows_of(&self) -> Option<&str> {
+        match self {
+            Self::SingleKeyOp { collection, .. }
+            | Self::MultiRowInsert { collection, .. }
+            | Self::ScatterRead { collection, .. }
+            | Self::ScatterWrite { collection, .. } => Some(collection),
+            _ => None,
+        }
+    }
+}
+
 fn classify_cluster_query_with_expr<F, B>(
     runtime: &RedDBRuntime,
     sql: &str,
@@ -18465,6 +18550,66 @@ fn classify_scatter_delete(del: &reddb_rql::ast::DeleteQuery) -> ClusterStatemen
     }
 }
 
+/// The position of the column that places the rows of an `INSERT`. A row of a
+/// table is refused without it: the value that the row gets later belongs to
+/// another server.
+fn placing_column(
+    runtime: &RedDBRuntime,
+    table: &str,
+    columns: &[String],
+    shard_col: &str,
+) -> Result<usize, String> {
+    let position = |name: &str| columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+    if let Some(idx) = position(shard_col) {
+        return Ok(idx);
+    }
+    use crate::catalog::CollectionModel;
+    let model = runtime
+        .db()
+        .collection_contract_arc(table)
+        .map(|contract| contract.declared_model);
+    match model {
+        Some(CollectionModel::Table(_)) if !columns.is_empty() => Err(format!(
+            "unsupported in a cluster: an INSERT into `{table}` must name the column `{shard_col}`, because its value decides which server keeps the row. A default or a generated number isn't filled in"
+        )),
+        Some(CollectionModel::TIME_SERIES) if shard_col.eq_ignore_ascii_case("metric") => {
+            Ok(position("event_name").unwrap_or(0))
+        }
+        _ => Ok(0),
+    }
+}
+
+/// The tenant that the server which stores the rows writes into the placing
+/// column, if that column is the one of the tenant and the `INSERT` leaves it out.
+fn filled_in_tenant(runtime: &RedDBRuntime, table: &str, shard_col: &str) -> Option<String> {
+    let column = runtime.tenant_column(table)?;
+    if !column.eq_ignore_ascii_case(shard_col) {
+        return None;
+    }
+    crate::runtime::execution_context::current_tenant()
+}
+
+/// All rows of the statement belong to one tenant, so they have one place. The
+/// owner runs the statement as it is and fills in the tenant.
+fn insert_for_tenant(ins: InsertQuery, tenant: String) -> ClusterStatement {
+    let shard_key = value_to_shard_key_bytes(&Value::text(tenant));
+    let rows = ins.values.len().max(ins.value_exprs.len());
+    if rows == 1 {
+        return ClusterStatement::SingleKeyOp {
+            collection: ins.table,
+            shard_key,
+            is_write: true,
+        };
+    }
+    ClusterStatement::MultiRowInsert {
+        collection: ins.table,
+        entity_type: ins.entity_type,
+        columns: ins.columns,
+        rows: ins.values,
+        shard_keys: vec![shard_key; rows],
+    }
+}
+
 fn classify_insert<F, B>(
     runtime: &RedDBRuntime,
     ins: InsertQuery,
@@ -18486,22 +18631,13 @@ where
     }
     let shard_col = shard_col_lookup(&ins.table);
     let time_bucket_ns = time_bucket_lookup(&ins.table);
-    let column = |name: &str| {
-        ins.columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(name))
+    let col_idx = match placing_column(runtime, &ins.table, &ins.columns, &shard_col) {
+        Ok(idx) => idx,
+        Err(reason) => match filled_in_tenant(runtime, &ins.table, &shard_col) {
+            Some(tenant) => return insert_for_tenant(ins, tenant),
+            None => return ClusterStatement::Unsupported(reason),
+        },
     };
-    let col_idx = column(&shard_col)
-        .or_else(|| {
-            if !shard_col.eq_ignore_ascii_case("metric") {
-                return None;
-            }
-            let event = column("event_name")?;
-            let contract = runtime.db().collection_contract_arc(&ins.table)?;
-            (contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES)
-                .then_some(event)
-        })
-        .unwrap_or(0);
 
     let rows: Vec<Vec<Value>> = if !ins.values.is_empty() {
         ins.values

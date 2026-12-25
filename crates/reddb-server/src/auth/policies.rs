@@ -1197,6 +1197,10 @@ fn statement_matches(
     if matches(action, resource) {
         return true;
     }
+    if matches!(resource.kind.as_str(), "table" | "collection" | "column") {
+        return view_aliases(resource)
+            .is_some_and(|aliases| aliases.iter().any(|resource| matches(action, resource)));
+    }
     if resource.kind != "vault" {
         return false;
     }
@@ -1220,6 +1224,26 @@ fn statement_matches(
         }
         _ => false,
     }
+}
+
+/// A statement on `red.users` reads `__red_schema_users`, and a policy can use
+/// either name for the view or its columns.
+fn view_aliases(resource: &ResourceRef) -> Option<[ResourceRef; 2]> {
+    use crate::runtime::view_names;
+
+    let name = resource.name.as_str();
+    let (names, column) = match view_names(name) {
+        Some(names) => (names, ""),
+        None if resource.kind == "column" => {
+            let (view, _) = name.rsplit_once('.')?;
+            (view_names(view)?, &name[view.len()..])
+        }
+        None => return None,
+    };
+    Some([names.0, names.1].map(|view| ResourceRef {
+        name: format!("{view}{column}"),
+        ..resource.clone()
+    }))
 }
 
 /// Evaluate a request against an ordered list of policies. See the
@@ -1596,6 +1620,55 @@ mod tests {
                     simulate(&[&policy], new_action, &resource, &context).decision,
                     decision
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_names_a_system_view_either_way() {
+        for (kind, written, asked, same) in [
+            ("table", "red.users", "__red_schema_users", true),
+            ("table", "red.users", "__RED_SCHEMA_USERS", true),
+            ("table", "red.*", "__red_schema_users", true),
+            ("collection", "red.users", "__red_schema_users", true),
+            ("collection", "__red_schema_users", "red.users", true),
+            ("table", "__red_schema_users", "red.users", true),
+            ("table", "__red_schema_users", "__Red_Schema_Users", true),
+            ("table", "__red_schema_*", "red.users", true),
+            (
+                "table",
+                "red.policy.actions",
+                "__red_schema_policy_actions",
+                true,
+            ),
+            ("column", "red.users.role", "__red_schema_users.role", true),
+            ("table", "red.api_keys", "__red_schema_users", false),
+            ("table", "users", "__red_schema_users", false),
+            ("column", "red.users.role", "__red_schema_users.name", false),
+            ("table", "red.users", "users", false),
+        ] {
+            for tenant in [None, Some("acme".to_string())] {
+                let context = EvalContext {
+                    current_tenant: tenant.clone(),
+                    ..EvalContext::default()
+                };
+                for effect in ["allow", "deny"] {
+                    let policy = Policy::from_json_str(&format!(
+                        r#"{{"id":"p","version":1,"statements":[{{"effect":"{effect}","actions":["select"],"resources":["{kind}:{written}"]}}]}}"#
+                    ))
+                    .expect("policy");
+                    let mut resource = ResourceRef::new(kind, asked);
+                    resource.tenant = tenant.clone();
+                    let decision = evaluate(&[&policy], "select", &resource, &context);
+                    let decided = matches!(
+                        (&decision, effect),
+                        (Decision::Allow { .. }, "allow") | (Decision::Deny { .. }, "deny")
+                    );
+                    assert_eq!(
+                        decided, same,
+                        "{effect} {written} for {asked}: {decision:?}"
+                    );
+                }
             }
         }
     }

@@ -385,12 +385,13 @@ fn rest_collections(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Http
 }
 
 fn collections_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let hidden = server.runtime.hidden_collections_for_caller();
     let values = server
         .runtime
         .db()
         .collections()
         .into_iter()
-        .filter(|name| server.runtime.caller_may_list_collection(name))
+        .filter(|name| !hidden.contains(name))
         .map(JsonValue::String)
         .collect();
     let mut object = Map::new();

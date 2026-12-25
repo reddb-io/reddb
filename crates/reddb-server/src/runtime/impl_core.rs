@@ -583,7 +583,7 @@ impl RedDBRuntime {
 
     /// Run a statement in the scope that its `WITHIN` prefix names, for this
     /// call only. `run` gets the statement without the prefix.
-    fn in_statement_scope<T>(
+    pub(crate) fn in_statement_scope<T>(
         &self,
         query: &str,
         run: impl FnOnce(&str) -> RedDBResult<T>,
@@ -1738,6 +1738,8 @@ impl RedDBRuntime {
                     Err(err) => Err(err),
                     Ok(()) => {
                         self.check_config_write_privilege(key)?;
+                        crate::auth::enforcement_mode::check_setting(key)
+                            .map_err(RedDBError::Query)?;
                         self.check_backup_setting(key, value)?;
                         let store = self.inner.db.snapshot().store();
                         self.change_setting(key, &json_val)?;

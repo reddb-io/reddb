@@ -4060,6 +4060,35 @@ mod tests {
         assert_eq!(call("POST", "/config", import, &boss).status, 200);
         assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
 
+        // The mode of the policies is no setting. An import leaves it out and
+        // stores the rest.
+        let mode = "/config/policy.enforcement_mode";
+        let answer = call("PUT", mode, br#"{"value": "legacy_rbac"}"#, &boss);
+        assert_eq!(answer.status, 400);
+        let text = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(text.contains("MIGRATE POLICY MODE"), "{text}");
+        let nested = br#"{"value": {"enforcement_mode": "legacy_rbac"}}"#;
+        assert_eq!(call("PUT", "/config/policy", nested, &boss).status, 400);
+        let import =
+            br#"{"config": {"policy": {"enforcement_mode": "legacy_rbac"}, "app": {"color": "blue"}}}"#;
+        assert_eq!(call("POST", "/config", import, &writer).status, 403);
+        let answer = call("POST", "/config", import, &boss);
+        assert_eq!(answer.status, 200);
+        let text = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(text.contains("not imported"), "{text}");
+        assert!(text.contains("app.color"), "{text}");
+        let settings = server.runtime.db().store();
+        assert_eq!(
+            settings.get_config("app.color"),
+            Some(reddb_types::Value::text("blue"))
+        );
+        assert_eq!(settings.get_config("policy.enforcement_mode"), None);
+        let refusal = server
+            .runtime
+            .execute_query("SET CONFIG policy.enforcement_mode = 'legacy_rbac'")
+            .expect_err("no setting");
+        assert!(refusal.to_string().contains("MIGRATE POLICY MODE"));
+
         // A write role cannot delete one either. (An admin's DELETE hits a
         // pre-existing refusal of kv operations on red.config.)
         assert_eq!(call("DELETE", key, b"", &writer).status, 403);

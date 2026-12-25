@@ -6,6 +6,9 @@
 //! attention-summary / `stats` readers.
 use super::*;
 
+/// The names of the collections that send events, by the name of the queue.
+pub(crate) type EventSources = std::collections::HashMap<String, Vec<String>>;
+
 fn runtime_pool_lock(runtime: &RedDBRuntime) -> std::sync::MutexGuard<'_, PoolState> {
     runtime
         .inner
@@ -766,6 +769,75 @@ impl RedDBRuntime {
         )
     }
 
+    /// Which collections send their events to each queue.
+    pub(crate) fn event_sources(&self) -> EventSources {
+        let db = self.inner.db.snapshot();
+        let mut sources = EventSources::new();
+        for name in db.store().list_collections() {
+            let Some(contract) = db.collection_contract_arc(&name) else {
+                continue;
+            };
+            for subscription in &contract.subscriptions {
+                let queue = sources.entry(subscription.target_queue.clone());
+                queue.or_default().push(name.clone());
+            }
+        }
+        sources
+    }
+
+    /// Whether `queue` takes only the events of collections that the current
+    /// caller may not read. Its name can hold theirs, so no list shows it. The
+    /// right to read the queue stays as it is.
+    pub(crate) fn has_only_hidden_events(
+        &self,
+        tenant: Option<&str>,
+        queue: &str,
+        sources: &EventSources,
+    ) -> bool {
+        // A tenant's queue has the tenant in front, and events that don't fit
+        // go to a second one.
+        let queue = queue.rsplit_once('/').map_or(queue, |(_, queue)| queue);
+        let queue = queue.strip_suffix("_outbox_dlq").unwrap_or(queue);
+        sources.get(queue).is_some_and(|sources| {
+            !sources
+                .iter()
+                .any(|source| super::red_schema::catalog_collection_visible(self, tenant, source))
+        })
+    }
+
+    /// The collections that no list names to the current caller: those that
+    /// caller may not read, and the queues of their events. With a `tenant`,
+    /// what belongs to another one is hidden too.
+    pub(crate) fn hidden_collections(
+        &self,
+        tenant: Option<&str>,
+    ) -> std::collections::HashSet<String> {
+        let sources = self.event_sources();
+        let mut names = self.inner.db.snapshot().store().list_collections();
+        names.retain(|name| {
+            !super::red_schema::catalog_collection_visible(self, tenant, name)
+                || self.has_only_hidden_events(tenant, name, &sources)
+        });
+        names.into_iter().collect()
+    }
+
+    /// [`Self::hidden_collections`] with the tenant of the request.
+    pub(crate) fn hidden_collections_for_caller(&self) -> std::collections::HashSet<String> {
+        self.hidden_collections(super::execution_context::current_tenant().as_deref())
+    }
+
+    /// Whether the current caller may see how the database is laid out on
+    /// disk. That names every collection, so it takes a platform administrator
+    /// from whom none is hidden. Those of the system don't count: some are
+    /// refused to everybody.
+    pub(crate) fn caller_may_see_layout(&self) -> bool {
+        self.caller_is_platform_admin()
+            && self
+                .hidden_collections(None)
+                .iter()
+                .all(|name| super::impl_ddl::is_system_schema_name(name))
+    }
+
     /// Drop the entries of collections the current caller may not read.
     /// Entries without a collection describe the database and stay.
     pub(crate) fn retain_listable<T>(
@@ -821,11 +893,14 @@ impl RedDBRuntime {
     /// totals of that part.
     pub(crate) fn catalog_for_caller(&self) -> CatalogModelSnapshot {
         let mut catalog = self.catalog();
-        if self.caller_is_platform_admin() {
-            return catalog;
-        }
+        // A platform administrator sees all tenants here, whichever is chosen.
+        let tenant =
+            super::execution_context::current_tenant().filter(|_| !self.caller_is_platform_admin());
+        let hidden = self.hidden_collections(tenant.as_deref());
         let total = catalog.collections.len();
-        self.retain_listable(&mut catalog.collections, |item| Some(item.name.as_str()));
+        catalog
+            .collections
+            .retain(|item| !hidden.contains(&item.name));
         if catalog.collections.len() == total {
             self.leave_out_row_counts(&mut catalog);
             return catalog;
