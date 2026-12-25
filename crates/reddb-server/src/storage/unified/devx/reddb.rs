@@ -82,6 +82,7 @@ pub struct RedDB {
     /// (ensure_model, enforce_uniqueness, normalize_fields) and dominated
     /// the insert hot path at ~30%.
     collection_contract_cache: contract_cache::CollectionContractCache,
+    index_view_cache: index_view::IndexViewCache,
     /// Optional remote storage backend for snapshot transport.
     pub(crate) remote_backend: Option<Arc<dyn crate::storage::backend::RemoteBackend>>,
     /// Optional CAS-capable handle for backends that implement
@@ -409,6 +410,7 @@ mod impl_core_b;
 mod impl_ec;
 mod impl_metadata;
 mod impl_registry;
+mod index_view;
 mod registrations;
 
 impl Default for RedDB {

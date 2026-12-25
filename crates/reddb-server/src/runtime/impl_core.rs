@@ -3436,12 +3436,10 @@ impl RedDBRuntime {
                 );
             }
         }
-        let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
-        let Some(found) = snapshot.collections.iter().find(|c| c.name == name) else {
+        let Some(mut actual_model) = self.inner.db.snapshot().collection_model(name) else {
             return Ok(());
         };
-        let mut actual_model = found.declared_model.unwrap_or(found.model);
-        if found.declared_model.is_none() && actual_model != expected_model {
+        if actual_model != expected_model {
             // Another client may just be creating it, with the store lock.
             let store = self.inner.db.snapshot().store();
             let _created = (!publication_fence::held_by_current_thread())

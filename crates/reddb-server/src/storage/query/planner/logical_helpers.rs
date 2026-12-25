@@ -35,8 +35,15 @@ pub(crate) fn base_collection_cardinality(db: &RedDB, collection: &str) -> Cardi
 }
 
 pub(crate) fn universal_entity_cardinality(db: &RedDB) -> CardinalityEstimate {
+    let store = db.store();
+    let rows: usize = store
+        .list_collections()
+        .iter()
+        .filter_map(|name| store.get_collection(name))
+        .map(|manager| manager.count())
+        .sum();
     CardinalityEstimate {
-        rows: db.catalog_snapshot().total_entities as f64,
+        rows: rows as f64,
         selectivity: 1.0,
         confidence: 0.7,
     }
@@ -87,10 +94,10 @@ pub(crate) fn heuristic_selectivity(
 
 pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPathDecision {
     let collection = query.table.as_str();
-    let all_indexes = db.index_statuses();
-    let mut indexes = all_indexes
-        .clone()
-        .into_iter()
+    let view = db.index_view();
+    let mut indexes = view
+        .statuses
+        .iter()
         .filter(|status| {
             status.collection.as_deref() == Some(collection)
                 && status.declared
@@ -127,8 +134,9 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
         };
     }
 
-    let warning = all_indexes
-        .into_iter()
+    let warning = view
+        .statuses
+        .iter()
         .find(|status| status.collection.as_deref() == Some(collection))
         .and_then(index_lifecycle_warning);
 
@@ -147,7 +155,7 @@ pub(crate) fn uses_document_path_filter(db: &RedDB, query: &TableQuery) -> bool 
         || (effective_table_filter(query).is_some()
             && !is_universal_entity_source(query.table.as_str())
             && is_document_like_collection(db, query.table.as_str())
-            && db.index_statuses().into_iter().any(|status| {
+            && db.index_view().statuses.iter().any(|status| {
                 status.collection.as_deref() == Some(query.table.as_str())
                     && status.kind == "document.pathvalue"
                     && status.declared
@@ -401,24 +409,12 @@ pub(crate) fn join_expr_exposes_field_table(expr: &QueryExpr, table: &str) -> bo
 }
 
 pub(crate) fn is_document_like_collection(db: &RedDB, collection: &str) -> bool {
-    // The catalog takes a declared model over the one it infers by walking
-    // every resident entity of every collection: read the declaration first.
-    if db
-        .store()
-        .list_collections()
-        .iter()
-        .any(|name| name == collection)
-    {
-        if let Some(contract) = db.collection_contract_arc(collection) {
-            return contract.declared_model == crate::catalog::CollectionModel::Document;
-        }
-    }
-    db.catalog_model_snapshot()
-        .collections
-        .into_iter()
-        .find(|descriptor| descriptor.name == collection)
-        .map(|descriptor| descriptor.model == crate::catalog::CollectionModel::Document)
-        .unwrap_or(false)
+    // Entities never show this model, only a declaration does.
+    db.collection_contract_arc(collection)
+        .is_some_and(|contract| {
+            contract.declared_model == crate::catalog::CollectionModel::Document
+        })
+        && db.store().get_collection(collection).is_some()
 }
 
 pub(crate) fn is_universal_entity_source(table: &str) -> bool {
@@ -458,10 +454,10 @@ pub(crate) fn vector_access_path_hint(
             warning: None,
         };
     }
-    let all_indexes = db.index_statuses();
-    let indexes = all_indexes
-        .clone()
-        .into_iter()
+    let view = db.index_view();
+    let indexes = view
+        .statuses
+        .iter()
         .filter(|status| {
             status.collection.as_deref() == Some(collection)
                 && status.declared
@@ -499,20 +495,22 @@ pub(crate) fn vector_access_path_hint(
         } else {
             "runtime VECTOR SEARCH uses exact scan; no TurboQuant runtime is available"
         }.to_string(),
-        warning: all_indexes
-            .into_iter()
+        warning: view
+            .statuses
+            .iter()
             .find(|status| status.collection.as_deref() == Some(collection))
             .and_then(index_lifecycle_warning),
     }
 }
 
 pub(crate) fn graph_access_path_hint(db: &RedDB) -> AccessPathDecision {
-    if let Some(index) = db.index_statuses().into_iter().find(|status| {
+    let view = db.index_view();
+    if let Some(index) = view.statuses.iter().find(|status| {
         status.kind == "graph.adjacency" && status.declared && status.operational && status.enabled
     }) {
         return AccessPathDecision {
             path: "graph_adjacency_expand",
-            index_hint: Some(index.name),
+            index_hint: Some(index.name.clone()),
             reason: "graph adjacency index is declared, operational, and enabled".to_string(),
             warning: None,
         };
@@ -522,16 +520,16 @@ pub(crate) fn graph_access_path_hint(db: &RedDB) -> AccessPathDecision {
         path: "graph_scan",
         index_hint: None,
         reason: "no usable graph adjacency index was available".to_string(),
-        warning: db
-            .index_statuses()
-            .into_iter()
+        warning: view
+            .statuses
+            .iter()
             .find(|status| status.kind == "graph.adjacency")
             .and_then(index_lifecycle_warning),
     }
 }
 
 pub(crate) fn index_lifecycle_warning(
-    status: crate::catalog::CatalogIndexStatus,
+    status: &crate::catalog::CatalogIndexStatus,
 ) -> Option<String> {
     match status.lifecycle_state.as_str() {
         "disabled" => Some(format!("index {} is disabled", status.name)),

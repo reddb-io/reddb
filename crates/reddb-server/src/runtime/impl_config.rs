@@ -287,12 +287,7 @@ impl RedDBRuntime {
             | ConfigCommand::History { collection, .. }
             | ConfigCommand::List { collection, .. }
             | ConfigCommand::Watch { collection, .. } => {
-                let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
-                let Some(actual_model) = snapshot
-                    .collections
-                    .iter()
-                    .find(|c| c.name == *collection)
-                    .map(|c| c.declared_model.unwrap_or(c.model))
+                let Some(actual_model) = self.inner.db.snapshot().collection_model(collection)
                 else {
                     return Ok(());
                 };
