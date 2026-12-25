@@ -1740,8 +1740,9 @@ mod tests {
 
         let before = runtime.snapshot_manager().fresh_read_snapshot();
         on(61, "BEGIN");
-        on(61, "UPDATE pairs SET n = 1 WHERE id = 1");
-        // Every way in which somebody else closes versions.
+        // Every way in which somebody else closes versions. The transaction has
+        // not written yet: a checkpoint keeps the changed rows of a table in
+        // memory while one of its writers is open.
         for change in [
             "UPDATE pairs SET n = 2 WHERE id = 100",
             "UPDATE pairs SET n = 2 WHERE id > 100 AND id < 120",
@@ -1769,6 +1770,7 @@ mod tests {
         assert!(left > 0, "this test needs one that left the memory");
         assert!(closed.iter().all(|version| version.row.is_some()));
 
+        on(61, "UPDATE pairs SET n = 1 WHERE id = 1");
         on(61, "UPDATE pairs SET n = 1 WHERE id = 2");
         let walks = || COMMIT_CONFLICT_WALKS.with(|walks| walks.get());
         let walked = walks();
