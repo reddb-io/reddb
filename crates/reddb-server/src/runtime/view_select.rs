@@ -154,6 +154,11 @@ fn has_own_steps(query: &TableQuery) -> bool {
     !query.order_by.is_empty() || query.expand.is_some() || changes_rows(query)
 }
 
+/// Steps that need all rows of the source before the first row of the result.
+pub(super) fn needs_all_rows(query: &TableQuery) -> bool {
+    changes_rows(query) || has_window_function(query)
+}
+
 /// Steps whose result depends on which rows they get.
 fn changes_rows(query: &TableQuery) -> bool {
     query.distinct
