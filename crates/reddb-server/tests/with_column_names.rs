@@ -141,14 +141,16 @@ fn a_column_list_that_does_not_fit_is_an_error() {
             "WITH q (x) AS (SELECT * FROM wa) INSERT INTO wb (n) SELECT x FROM q",
             "instead of *",
         ),
-        // A join inside another SELECT is not supported, with or without a list.
-        (
-            "WITH q (a, b) AS (SELECT wa.id, wb.m FROM wa JOIN wb ON wa.id = wb.n) SELECT a, b FROM q",
-            "of kind join is not yet supported",
-        ),
     ] {
         let error = runtime.execute_query(sql).expect_err(sql).to_string();
         assert!(error.contains(expected), "{sql}: {error}");
     }
     assert_eq!(answer(&runtime, "SELECT n FROM wb", &["n"]).len(), 2);
+}
+
+#[test]
+fn the_column_list_names_the_columns_of_a_join() {
+    let runtime = runtime();
+    let sql = "WITH q (a, b) AS (SELECT wa.id, wb.m FROM wa JOIN wb ON wa.id = wb.n) SELECT a, b FROM q ORDER BY a";
+    assert_eq!(answer(&runtime, sql, &["a", "b"]), ["2 20", "3 30"]);
 }
