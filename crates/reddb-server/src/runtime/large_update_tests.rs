@@ -669,3 +669,35 @@ fn rows_that_come_go_and_roll_back_inside_a_range() {
     let sum = "SELECT SUM(n) AS n FROM stock";
     assert_eq!(get(sum), 300 * LARGE_TURNS);
 }
+
+/// While a checkpoint writes what is left, a large `UPDATE` waits before it
+/// locks a row: its rows are free for others, and what they wrote stays.
+#[test]
+fn a_large_update_waits_for_the_last_pass_without_a_row_lock() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = long_table(&directory);
+    let index_store = runtime.index_store_ref();
+    let last_pass = index_store.begin_last_pass().expect("nobody has it");
+    assert!(index_store.begin_last_pass().is_none());
+    let large = {
+        let runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            affected(
+                &runtime,
+                "UPDATE stock SET n = n + 1 WHERE id >= 1000 AND id < 3000",
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!large.is_finished());
+    assert!(!index_store.large_statement_runs());
+    let small = "UPDATE stock SET n = n + 10 WHERE id = 1500";
+    assert_eq!(affected(&runtime, small), 1);
+    assert!(!large.is_finished());
+    drop(last_pass);
+    assert_eq!(large.join().expect("large UPDATE"), 2_000);
+    assert!(!index_store.large_statement_runs());
+    let n = |sql: &str| number(&runtime, sql);
+    assert_eq!(n("SELECT n FROM stock WHERE id = 1500"), 11);
+    assert_eq!(n("SELECT SUM(n) AS n FROM stock"), 2_010);
+}
