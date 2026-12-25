@@ -7206,10 +7206,22 @@ mod tests {
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "ev_conc", None, None)
             .is_empty());
-        // After full drain of both groups, zero residual per-message ACK rows remain!
-        assert!(ps
-            .subject_rows(KIND_ACKED_LC, "ev_conc", None, None)
-            .is_empty());
+        // The last ACK of a group can share its write with an earlier one. The
+        // row of that one stays until the next ACK, inside the group's progress.
+        let positions: HashMap<_, _> = ps
+            .list_queue_messages("ev_conc")
+            .iter()
+            .map(|message| (message.id.raw(), message.position))
+            .collect();
+        for (_, row) in ps.subject_rows(KIND_ACKED_LC, "ev_conc", None, None) {
+            let group = row_text(&row, "group").expect("group");
+            let message = row_u64(&row, "message_id").expect("message");
+            assert!(
+                Some((positions[&message], message))
+                    <= ps.group_offset_watermark("ev_conc", &group),
+                "group {group} has not finished message {message}"
+            );
+        }
         // Fanout retains messages so instant replay works via QUEUE GROUP SEEK.
         let len = rt.execute_query("QUEUE LEN ev_conc").expect("len");
         assert_eq!(
