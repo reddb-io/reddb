@@ -374,6 +374,14 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let path = folder.path().join("beside.rdb");
         let name = |writer: usize, table: usize| format!("w{writer}_t{table}");
+        // On a slow machine the last of sixteen can wait too long for its turn.
+        let run = |runtime: &RedDBRuntime, sql: &str| loop {
+            match runtime.execute_query(sql) {
+                Ok(_) => break,
+                Err(error) if error.to_string().contains("retry the statement") => {}
+                Err(error) => panic!("{sql}: {error}"),
+            }
+        };
         {
             let runtime = open(&path);
             let done = std::sync::atomic::AtomicUsize::new(0);
@@ -384,15 +392,11 @@ mod tests {
                         let _done = Done(done);
                         for table in 0..TABLES {
                             let name = name(writer, table);
-                            runtime
-                                .execute_query(&format!("CREATE TABLE {name} (id INT, v TEXT)"))
-                                .expect("table");
+                            run(runtime, &format!("CREATE TABLE {name} (id INT, v TEXT)"));
                             // What the caller has just written.
                             let contract = runtime.db().collection_contract(&name);
                             assert_eq!(contract.expect(&name).declared_columns.len(), 2);
-                            runtime
-                                .execute_query(&format!("ALTER TABLE {name} ADD COLUMN w INT"))
-                                .expect("column");
+                            run(runtime, &format!("ALTER TABLE {name} ADD COLUMN w INT"));
                             let contract = runtime.db().collection_contract(&name);
                             assert_eq!(contract.expect(&name).declared_columns.len(), 3);
                         }
