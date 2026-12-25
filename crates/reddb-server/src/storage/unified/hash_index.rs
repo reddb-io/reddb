@@ -15,10 +15,10 @@ use parking_lot::RwLock;
 
 use super::entity::EntityId;
 
-pub(crate) fn bounded_integer_range_size(keys: &RangeInclusive<i64>) -> Option<usize> {
-    const HASH_RANGE_KEYS_MAX: usize = 128;
+/// How many keys an integer range has, `None` for an empty one.
+pub(crate) fn integer_range_size(keys: &RangeInclusive<i64>) -> Option<usize> {
     let width = usize::try_from(keys.end().checked_sub(*keys.start())?).ok()?;
-    (width < HASH_RANGE_KEYS_MAX).then(|| width + 1)
+    width.checked_add(1)
 }
 
 /// An owned candidate allocation. A governed provider keeps its memory reservation
@@ -150,8 +150,9 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
         Ok(None)
     }
-    /// Answer a bounded integer range using point postings, or decline the
-    /// whole range when it would require visiting the source collection.
+    /// Answer an integer range with one lookup for each of its keys, or decline
+    /// the whole range when it would require visiting the source collection.
+    /// The caller decides whether the range is short enough for its table.
     fn lookup_integer_range(
         &self,
         _keys: RangeInclusive<i64>,
