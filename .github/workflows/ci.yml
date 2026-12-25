@@ -88,6 +88,9 @@ jobs:
             trees*)     # trees1, trees-tx1, trees-replica1
               case "$CASE" in *tx*) options+=(--transaction) ;; *replica*) options+=(--replica) ;; esac
               exec python3 -u scripts/check-tree-kills.py "${options[@]}" ;;
+            definitions*)     # definitions, definitions-v1.62.27 for a published version
+              case "$CASE" in *-v*) gh release download "${CASE#definitions-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
+              exec python3 -u scripts/check-definitions-after-kill.py --binary bin/red --kills "$KILLS" --dir out ;;
             mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out ${SEED:+--seed "$SEED"} ;;
             control-mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out --must-find ${SEED:+--seed "$SEED"} ;;
             kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;

@@ -22,6 +22,7 @@ import pathlib
 import random
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -67,7 +68,7 @@ class State:
 
 
 class Client(threading.Thread):
-    KINDS = {"INSERT": 40, "DELETE": 20, "MOVE": 25, "REBALANCE": 8, "CREATE": 6, "DROP": 5}
+    KINDS = {"INSERT": 40, "DELETE": 20, "MOVE": 25, "REBALANCE": 8, "CREATE": 6, "DROP": 12}
 
     def __init__(self, state, port, seed, stop, transaction):
         super().__init__(daemon=True)
@@ -281,6 +282,17 @@ class Main:
         both = set(before.children if before else ()) & set(after.children if after else ())
         self.repair[kind]["confirmed nodes lost by that"] += len(both - set(labels.values()))
 
+    @staticmethod
+    def stacks(server):
+        """Where each thread of a server that hangs is, beside its log."""
+        if not shutil.which("gdb"):
+            subprocess.run("sudo apt-get update -q && sudo apt-get install -yq gdb", shell=True, stdout=subprocess.DEVNULL)
+        for number in range(2):
+            with open(server.log.with_name(f"{server.name}-stacks{number}.txt"), "w") as file:
+                subprocess.run(["sudo", "gdb", "-p", str(server.process.pid), "-batch", "-ex", "set pagination off", "-ex", "thread apply all bt 40"],
+                               stdout=file, stderr=subprocess.STDOUT, timeout=300)
+            time.sleep(3)
+
     def follow(self, line, replica, states):
         self.marker += 1
         base.must(line, f"INSERT INTO marker (id) VALUES ({self.marker})")
@@ -296,6 +308,7 @@ class Main:
             if there:
                 there.close()
             if time.monotonic() - started > 120:
+                self.stacks(replica)
                 raise RuntimeError(f"the replica doesn't follow any more: {replica.tail()}")
             time.sleep(0.05)
         for state, doubt in states:
