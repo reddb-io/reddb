@@ -23,10 +23,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arm: main
-            ref: c2660dad7dc4086c895b5a6c08da967bf9ca32cb
-          - arm: list
-            ref: 9d4bbfa7490f132ca8cd94ec1c8f02a45cdcfce0
+          - arm: head
+            ref: f5501664144facd7504208c9993138ec49ded27c
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
