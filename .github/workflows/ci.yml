@@ -11,13 +11,9 @@ env:
   RUST_MIN_STACK: "8388608"
 jobs:
   build:
-    name: Build ${{ matrix.p }}
+    name: Build five programs
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      max-parallel: 4
-      matrix:
-        p: [main, repair, door, step1, both]
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -29,16 +25,21 @@ jobs:
       - shell: bash
         env:
           RUSTFLAGS: -C link-arg=-fuse-ld=mold
-          P: ${{ matrix.p }}
         run: |
-          if [ "$P" != main ]; then git apply --whitespace=nowarn .github/rights/$P.patch; fi
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          cargo build --locked --release -p reddb-io --bin red
-          mv target/release/red red-$P; sha256sum red-$P
+          for p in main repair door step1 both; do
+            if [ "$p" != main ]; then git apply --whitespace=nowarn .github/rights/$p.patch; fi
+            cargo build --locked --release -p reddb-io --bin red
+            cp target/release/red red-$p
+            if [ "$p" != main ]; then git apply -R --whitespace=nowarn .github/rights/$p.patch; fi
+            git diff --exit-code --stat -- crates src
+          done
+          sha256sum red-*
+          test "$(sha256sum red-* | cut -d' ' -f1 | sort -u | wc -l)" = 5
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: red-${{ matrix.p }}
-          path: red-${{ matrix.p }}
+          name: programs
+          path: red-*
   reads:
     name: Five programs on one machine
     needs: build
@@ -52,7 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir w; for p in main repair door step1 both; do gh run download ${{ github.run_id }} -R "$GITHUB_REPOSITORY" -n red-$p -D w; done
+          gh run download ${{ github.run_id }} -R "$GITHUB_REPOSITORY" -n programs -D w; ls -l w
           cp .github/rights/doorfive.py w/; cd w; chmod +x red-*
           lscpu | grep -E 'Model name|^CPU\(s\)'
           there="main=./red-main repair=./red-repair door=./red-door step1=./red-step1 both=./red-both"
