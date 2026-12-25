@@ -521,7 +521,13 @@ fn prepare_catalog_root(
     let non_deferred = retired.len();
     retired.extend_from_slice(released_deferred);
     if !retired.is_empty() {
+        let began = std::time::Instant::now();
         pager.record_retirement_intent(&retired)?;
+        tracing::debug!(
+            pages = retired.len(),
+            retire_ms = began.elapsed().as_secs_f64() * 1e3,
+            "the log names the pages a checkpoint replaces"
+        );
     }
     // The deferred-reclamation ledger returns its pages to the allocator.
     retired.truncate(non_deferred);
