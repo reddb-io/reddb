@@ -1876,6 +1876,41 @@ impl RedDBRuntime {
         raw_query: &str,
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let answer = self.run_queue_command(raw_query, cmd);
+        // "This message is gone", "the queue is empty", "this group exists":
+        // an answer without a write of its own must stay true after a crash.
+        let may_rest_on_others = match (&answer, cmd) {
+            (Err(_), _) => true,
+            (
+                _,
+                QueueCommand::Purge { .. }
+                | QueueCommand::Move { .. }
+                | QueueCommand::GroupCreate { .. },
+            ) => true,
+            (
+                Ok(answer),
+                QueueCommand::Pop { .. }
+                | QueueCommand::GroupRead { .. }
+                | QueueCommand::Claim { .. },
+            ) => answer.result.records.is_empty(),
+            _ => false,
+        };
+        if may_rest_on_others {
+            self.wait_for_queued_log()?;
+        }
+        answer
+    }
+
+    fn wait_for_queued_log(&self) -> RedDBResult<()> {
+        (self.db().store().wait_for_queued_log())
+            .map_err(|error| RedDBError::Internal(error.to_string()))
+    }
+
+    fn run_queue_command(
+        &self,
+        raw_query: &str,
+        cmd: &QueueCommand,
+    ) -> RedDBResult<RuntimeQueryResult> {
         let queues = match cmd {
             QueueCommand::Move {
                 source,
@@ -1998,6 +2033,7 @@ impl RedDBRuntime {
                     if let Some(existing_id) =
                         self.find_queue_duplicate(store.as_ref(), queue, dedup_key, now)?
                     {
+                        self.wait_for_queued_log()?;
                         return Ok(queue_push_answer(raw_query, queue, *side, existing_id));
                     }
                 }
@@ -3909,6 +3945,8 @@ impl RedDBRuntime {
         let affected_rows = delivered.len() as u64;
         if affected_rows > 0 {
             self.invalidate_result_cache();
+        } else {
+            self.wait_for_queued_log()?;
         }
 
         Ok(RuntimeQueryResult {
