@@ -4744,13 +4744,33 @@ impl SegmentManager {
         wait: std::time::Duration,
         clear_checkpoint_mutations: bool,
     ) -> usize {
-        self.for_each_segment_to_compact(wait, |segment, may_move_rows| {
+        let compact = |segment: &mut GrowingSegment, may_move_rows| {
             if may_move_rows || !segment.has_deleted_rows() {
                 segment.compact_dead_tombstones(clear_checkpoint_mutations);
             } else if clear_checkpoint_mutations {
                 segment.forget_checkpoint_mutations();
             }
-        })
+            false
+        };
+        self.for_each_segment_to_compact(wait, compact, || {})
+    }
+
+    /// Give back the memory of deleted rows, one segment after the other, and
+    /// leave segments without any alone. Segments with other rows are left too
+    /// if `only_empty`: their rows would have to move. `freed` runs after each
+    /// segment without a lock, so that the next one can use its memory. A
+    /// segment that a query reads keeps its rows; the caller doesn't wait.
+    pub fn free_deleted_rows(&self, only_empty: bool, freed: impl Fn()) {
+        let free = |segment: &mut GrowingSegment, may_move_rows| {
+            let frees = may_move_rows
+                && segment.has_deleted_rows()
+                && (!only_empty || segment.live_entity_count() == 0);
+            if frees {
+                segment.compact_dead_tombstones(false);
+            }
+            frees
+        };
+        self.for_each_segment_to_compact(std::time::Duration::ZERO, free, freed);
     }
 
     /// Whether a segment still holds rows that are deleted.
@@ -4765,10 +4785,12 @@ impl SegmentManager {
     /// position. Wait up to `wait` in total for the end of such queries, without
     /// a lock; then the segment is visited with `false` and must keep its rows
     /// in place until the next VACUUM. Returns how many still have deleted rows.
+    /// After a visit that returns `true`, `freed` runs without a lock.
     fn for_each_segment_to_compact(
         &self,
         wait: std::time::Duration,
-        mut visit: impl FnMut(&mut GrowingSegment, bool),
+        mut visit: impl FnMut(&mut GrowingSegment, bool) -> bool,
+        freed: impl Fn(),
     ) -> usize {
         let give_up = std::time::Instant::now() + wait;
         let segments: Vec<Weak<ShardedRwLock<GrowingSegment>>> = {
@@ -4793,7 +4815,11 @@ impl SegmentManager {
                 if unused {
                     let mut segment = held.write();
                     drop((growing, sealed));
-                    visit(&mut segment, true);
+                    let frees = visit(&mut segment, true);
+                    drop(segment);
+                    if frees {
+                        freed();
+                    }
                     break;
                 }
                 drop((growing, sealed));
@@ -7626,6 +7652,58 @@ mod tests {
             let kept: HashSet<_> = (3_501..=4_000).map(EntityId::new).collect();
             assert_eq!(left, kept, "sealed={sealed}");
         }
+    }
+
+    /// `VACUUM` at the memory limit has no room for a hash map next to the
+    /// rows it keeps, however the deleted rows are spread.
+    #[test]
+    fn vacuum_keeps_rows_flat_after_deletes_all_over_a_table() {
+        let mut config = ManagerConfig::default();
+        config.segment_config.max_entities = 4_000;
+        let manager = SegmentManager::with_config("users", config);
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+        for first in (1..=6_000).step_by(500) {
+            let rows = (first..first + 500).map(row).collect();
+            manager.bulk_insert(rows).expect("insert");
+        }
+        let deleted: Vec<_> = (1..=6_000)
+            .filter(|id| id % 2 == 0)
+            .map(EntityId::new)
+            .collect();
+        manager.delete_batch(&deleted).expect("delete");
+        assert_eq!(manager.compact_resident_tombstones(false), 0);
+
+        let (growing, sealed) = manager.segments_at_once();
+        for segment in growing.iter().chain(sealed.iter()) {
+            assert!(segment.read().all_rows_flat());
+        }
+        drop((growing, sealed));
+        for id in 1..=6_000 {
+            let found = manager.get_with(EntityId::new(id), |row| row.id.raw());
+            assert_eq!(found, (id % 2 == 1).then_some(id));
+        }
+
+        // The next rows find their place too.
+        for id in [6_001, 6_002, 6_010] {
+            manager.insert(row(id)).expect("insert");
+        }
+        manager
+            .bulk_insert((6_020..6_030).map(row).collect())
+            .expect("insert");
+        let mut seen = Vec::new();
+        manager.for_each_entity(|row| {
+            seen.push(row.id.raw());
+            true
+        });
+        seen.sort_unstable();
+        let kept = (1..=6_000).filter(|id| id % 2 == 1);
+        let wanted: Vec<u64> = kept
+            .chain([6_001, 6_002, 6_010])
+            .chain(6_020..6_030)
+            .collect();
+        assert_eq!(seen, wanted);
+        assert!(manager.get(EntityId::new(6_010)).is_some());
+        assert!(manager.get(EntityId::new(6_025)).is_some());
     }
 
     fn growing_tombstones_fixture() -> SegmentManager {

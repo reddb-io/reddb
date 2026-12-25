@@ -1956,6 +1956,12 @@ impl RedDBRuntime {
                 }
 
                 ensure_graph_insert_contract(self, &query.table)?;
+                let growth = prepared.iter().map(|item| {
+                    let (PreparedGraphInsert::Node { fields, .. }
+                    | PreparedGraphInsert::Edge { fields, .. }) = item;
+                    super::memory_admission::estimate_row_growth(fields)
+                });
+                self.check_memory_line(&query.table, growth.sum())?;
                 let mut batch = self.inner.db.snapshot().batch();
                 let mut graph_index_fields: Vec<Vec<(String, Value)>> =
                     Vec::with_capacity(prepared.len());
@@ -2845,12 +2851,14 @@ impl RedDBRuntime {
             ],
         );
         let index_fields = fields.clone();
+        let growth = crate::runtime::memory_admission::estimate_timeseries_point_growth(
+            &metric, &tags, &fields,
+        );
+        self.check_memory_line(collection, growth)?;
         let _segment_reservation = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             &format!("insert into {collection}"),
-            crate::runtime::memory_admission::estimate_timeseries_point_growth(
-                &metric, &tags, &fields,
-            ),
+            growth,
         )?;
         let indexed_columns = self
             .inner
@@ -4800,6 +4808,7 @@ impl RedDBRuntime {
             (ids, batch_size)
         };
 
+        self.check_memory_for_delete(&query.table, ids_to_delete.len())?;
         let needs_delete_events =
             !query.suppress_events && self.collection_has_delete_subscriptions(&query.table);
         // Final cooperative checkpoint before DELETE begins publishing its
