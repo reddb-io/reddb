@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.62.32
+
+### Patch Changes
+
+- [#4329](https://github.com/reddb-io/reddb/pull/4329) [`c7e58fc`](https://github.com/reddb-io/reddb/commit/c7e58fc46d41b9c36848a28150ab86185ed2551d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A `PATCH` of a document no longer deletes the document because it has a field called `ttl`, `ttl_ms`, `expires_at`, `_ttl`, `_ttl_ms` or `_expires_at`. Such a name is a field when the document has it and the `PATCH` changes other fields too. `{"ttl": "30m"}` alone still sets the lifetime. (B-1051)
+
+  A `PATCH` of a row, node, edge, vector or key with a name that the server doesn't know is refused, and the message names all of them. Until now the answer was OK and the value was lost. Values to change belong into `fields`. (B-1057)
+
+  `ttl`, `ttl_ms` and `expires_at` beside `body` in a new or replaced document, and beside `value` in a key, now set the lifetime. Until now they were ignored. Any other name there is refused. (B-1058)
+
+- [#4329](https://github.com/reddb-io/reddb/pull/4329) [`7d5169f`](https://github.com/reddb-io/reddb/commit/7d5169fec3fd7da7d8ce090076548a53ae90bf5b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `INSERT` and `UPDATE` store the value of a declared column called `_ttl`, `_ttl_ms` or `_expires_at`. Until now the value set the lifetime of the row, and the column stayed empty. A table without such a column works as before. (B-1059)
+
+- [#4313](https://github.com/reddb-io/reddb/pull/4313) [`a921d51`](https://github.com/reddb-io/reddb/commit/a921d519abac4ea56779866eff0d4d7e6c0704b4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Writes to other tables no longer wait for the disk together with the queue commands `PUSH`, `READ`, `ACK`, `NACK` and `POP` on a server without replicas (B-855).
+
+- [#4331](https://github.com/reddb-io/reddb/pull/4331) [`a04c49f`](https://github.com/reddb-io/reddb/commit/a04c49f6742a944996c05bd49f352654c6814aff) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `COMMIT` no longer gets slower with the number of tables. Each one copied the definition of every table to see whether a graph has rules; now that answer is kept until a definition changes (B-1111).
+
+- [#4331](https://github.com/reddb-io/reddb/pull/4331) [`1cc7eb4`](https://github.com/reddb-io/reddb/commit/1cc7eb4bdef919a564d73c2c94581b636d5f58b0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Servers with many tables and little free memory write faster: the memory of all tables is counted again only when a statement might not fit, no longer for every statement and every `COMMIT`.
+
+- [#4330](https://github.com/reddb-io/reddb/pull/4330) [`c566963`](https://github.com/reddb-io/reddb/commit/c5669636845f5aa427926e02b26d850a4c1800c5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `CREATE VIEW`, `DROP VIEW` and other definitions no longer wait for seconds, or give up after 5 s, beside reads of the same table or view that overlap: new reads let a waiting definition go first for at most 0.1 s in each second, so one long read does not stop the others (B-1093).
+
+- [#4295](https://github.com/reddb-io/reddb/pull/4295) [`3c9ca67`](https://github.com/reddb-io/reddb/commit/3c9ca672a063296f23bfc1337bb0e4b82fdd7f78) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `SELECT *` lists every column that some row of the answer has. Before, a column that only a few rows have could be missing in the whole answer, without an error: with documents that have different fields, and with tables after `ADD COLUMN`. The same is true for the rows of the other servers of a cluster. `SELECT *` is also faster and needs less memory: rows with the same columns share the names. A `UNION` of two `SELECT *` still needs the same number of columns on both sides, as in PostgreSQL: if one side has a column more that was left out before, the statement is refused now. (B-475)
+
 ## 1.62.31
 
 ### Patch Changes
