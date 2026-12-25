@@ -140,6 +140,120 @@ fn runtime_creates_chunked_primary_replica_basebackup() {
 }
 
 #[test]
+fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
+    use reddb_server::replication::cdc::ChangeRecord;
+    use reddb_server::replication::logical::{ApplyMode, LogicalChangeApplier};
+    use reddb_server::replication::primary::LogicalWalSpool;
+    use reddb_server::runtime::mvcc::{clear_current_tenant, set_current_tenant};
+    use reddb_server::ReplicationConfig;
+
+    fn labels(runtime: &RedDBRuntime) -> Vec<String> {
+        let result = runtime
+            .execute_query("SELECT label FROM recovery_items ORDER BY id")
+            .expect("read recovered rows");
+        result
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                row.get("label")
+                    .and_then(reddb_types::Value::as_text)
+                    .expect("named text column")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    let dir = tempfile::tempdir().expect("temporary store");
+    let source = dir.path().join("primary.rdb");
+    let target = dir.path().join("late.rdb");
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&source).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("open primary");
+    let create = |name: &str| {
+        set_current_tenant("acme".into());
+        let created = primary.execute_query(&format!("CREATE TABLE {name} (id INT, label TEXT)"));
+        clear_current_tenant();
+        created.expect("create table");
+    };
+    // The tenant that made a table stays its owner in the copy and in the log.
+    let check_owner = |runtime: &RedDBRuntime, name: &str| {
+        let db = runtime.db();
+        let made = db.collection_contract(name).expect("definition");
+        let key = format!("collection_tenants.red.created.{name}");
+        assert_eq!(
+            db.store().get_config(&key),
+            Some(reddb_types::Value::text(format!(
+                "{} acme",
+                made.created_at_unix_ms
+            ))),
+            "{name}"
+        );
+    };
+    create("recovery_items");
+    check_owner(&primary, "recovery_items");
+    primary
+        .execute_query("INSERT INTO recovery_items (id, label) VALUES (1, 'before')")
+        .expect("seed backup");
+    primary.flush().expect("checkpoint initial row");
+    let manifest = primary
+        .create_primary_replica_basebackup(64 * 1024)
+        .expect("make backup")
+        .expect("backup manifest");
+    let plan = primary.primary_replica_file_plan().expect("file plan");
+
+    // No replica exists yet. Both writes must come from replay, not the snapshot.
+    for sql in [
+        "INSERT INTO recovery_items (id, label) VALUES (3, 'third')",
+        "INSERT INTO recovery_items (id, label) VALUES (2, 'second')",
+    ] {
+        primary.execute_query(sql).expect("write after backup");
+    }
+    create("made_later");
+    primary.flush().expect("publish logical changes");
+    let expected = ["before", "second", "third"];
+    assert_eq!(labels(&primary), expected);
+    let cut = primary
+        .materialize_primary_replica_basebackup_snapshot(&manifest, plan.basebackup_dir(), &target)
+        .expect("restore the earlier cut");
+    assert_eq!(cut, manifest.checkpoint_lsn);
+    let mut options = RedDBOptions::persistent(&target)
+        .with_replication(ReplicationConfig::replica("http://127.0.0.1:1"));
+    options.replica_loop_enabled = false;
+    let replica = RedDBRuntime::with_options(options.clone()).expect("open late replica");
+    assert_eq!(labels(&replica), ["before"]);
+    check_owner(&replica, "recovery_items");
+
+    let spool = LogicalWalSpool::open(&source).expect("open logical WAL");
+    let end = spool.current_lsn();
+    assert!(end > cut);
+    let applier = LogicalChangeApplier::new(cut);
+    let mut cursor = cut;
+    while cursor < end {
+        let batch = spool.read_since(cursor, 1).expect("read next record");
+        let [(lsn, data)] = batch.as_slice() else {
+            panic!("missing logical record after {cursor} up to {end}");
+        };
+        assert!(*lsn > cursor && *lsn <= end);
+        let change = ChangeRecord::decode(data).expect("decode change");
+        assert_eq!(change.lsn, *lsn);
+        applier
+            .apply(replica.db().as_ref(), &change, ApplyMode::Replica)
+            .expect("apply change");
+        cursor = *lsn;
+    }
+    assert_eq!(applier.last_applied_lsn(), end);
+    assert_eq!(labels(&replica), expected);
+    replica.flush().expect("checkpoint caught-up replica");
+    drop(replica);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen the complete replica");
+    assert_eq!(labels(&reopened), expected);
+    check_owner(&reopened, "recovery_items");
+    check_owner(&reopened, "made_later");
+}
+
+#[test]
 fn runtime_basebackup_retry_recovers_orphaned_parts_after_crash() {
     if std::env::var(BASEBACKUP_CRASH_CHILD_ENV).ok().as_deref() == Some("1") {
         return;

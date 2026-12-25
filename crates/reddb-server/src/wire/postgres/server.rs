@@ -147,6 +147,21 @@ fn pg_frame_requires_execution(frame: &FrontendMessage) -> bool {
     )
 }
 
+/// Whether this message runs a statement and so counts for the quota per caller.
+/// Fetching more rows of a portal does not count again.
+fn pg_frame_counts(frame: &FrontendMessage, portals: &HashMap<String, PgPortal>) -> bool {
+    use crate::runtime::quota_bucket::ends_transaction;
+    match frame {
+        FrontendMessage::Query(sql) => !ends_transaction(sql),
+        FrontendMessage::Execute(msg) => portals.get(&msg.portal).is_none_or(|portal| {
+            portal.result.is_none()
+                && portal.completed_rows.is_none()
+                && !ends_transaction(&portal.plan.text)
+        }),
+        _ => false,
+    }
+}
+
 async fn acquire_pg_pre_auth(
     runtime: &RedDBRuntime,
 ) -> Result<Option<crate::transport::execution_admission::PreAuthPermit>, &'static str> {
@@ -781,6 +796,12 @@ where
     let mut snapshot = super::replication::SyncSnapshot::default();
     let notification_signal = SESSION.with(Session::notification_signal);
     let mut account = auth_context.as_ref().map(|context| context.lease.account());
+    let caller = auth_context.as_ref().map_or_else(
+        || crate::runtime::quota_bucket::ANONYMOUS_CALLER.to_string(),
+        |context| {
+            crate::runtime::quota_bucket::user_caller(context.tenant.as_deref(), &context.username)
+        },
+    );
     // Held only while an explicit `BEGIN ... COMMIT/ROLLBACK` block is open;
     // autocommit statements release their transaction permit immediately after
     // completing so idle sessions never occupy transaction admission capacity.
@@ -864,6 +885,22 @@ where
             .await?;
             discard_until_sync = true;
             continue;
+        }
+
+        if pg_frame_counts(&frame, &portals) {
+            if let Err(message) = runtime.quota_bucket().admit(&caller) {
+                send_error(&mut stream, "53400", &message).await?;
+                if matches!(frame, FrontendMessage::Query(_)) {
+                    write_frame(
+                        &mut stream,
+                        &BackendMessage::ReadyForQuery(transaction_status()),
+                    )
+                    .await?;
+                } else {
+                    discard_until_sync = true;
+                }
+                continue;
+            }
         }
 
         // Acquire transaction-grain admission *before* taking an execution slot

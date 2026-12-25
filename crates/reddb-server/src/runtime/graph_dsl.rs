@@ -175,10 +175,14 @@ pub(super) fn resolve_graph_node_id(graph: &GraphStore, input: &str) -> RedDBRes
     match matches.len() {
         0 => Err(RedDBError::NotFound(input.to_string())),
         1 => Ok(matches.into_iter().next().unwrap().id),
-        n => Err(RedDBError::Query(format!(
-            "ambiguous graph node reference '{input}': matches {n} nodes by label; use the numeric id"
-        ))),
+        n => Err(ambiguous_graph_node(input, n)),
     }
+}
+
+pub(super) fn ambiguous_graph_node(input: &str, count: usize) -> RedDBError {
+    RedDBError::Query(format!(
+        "ambiguous graph node reference '{input}': matches {count} nodes by label; use the numeric id"
+    ))
 }
 
 pub(super) fn stored_node_to_runtime(node: StoredNode) -> RuntimeGraphNode {
@@ -431,189 +435,92 @@ pub(super) fn push_runtime_edge(
     }
 }
 
-#[derive(Clone)]
-pub(super) struct RuntimeDijkstraState {
-    node: String,
-    cost: f64,
-}
-
-impl PartialEq for RuntimeDijkstraState {
-    fn eq(&self, other: &Self) -> bool {
-        self.node == other.node && self.cost == other.cost
-    }
-}
-
-impl Eq for RuntimeDijkstraState {}
-
-impl Ord for RuntimeDijkstraState {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .cost
-            .partial_cmp(&self.cost)
-            .unwrap_or(Ordering::Equal)
-    }
-}
-
-impl PartialOrd for RuntimeDijkstraState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-pub(super) fn shortest_path_runtime(
+/// The path with the smallest sum of weights in any direction, also with
+/// negative weights.
+pub(super) fn bellman_ford_runtime(
     graph: &GraphStore,
     source: &str,
     target: &str,
     direction: RuntimeGraphDirection,
-    algorithm: RuntimeGraphPathAlgorithm,
     edge_filters: Option<&BTreeSet<String>>,
-) -> RedDBResult<RuntimeGraphPathResult> {
+) -> RuntimeGraphPathResult {
     let mut nodes_visited = 0;
-    let (path, negative_cycle_detected) = match algorithm {
-        RuntimeGraphPathAlgorithm::Bfs => {
-            let mut queue = VecDeque::new();
-            let mut visited = HashSet::new();
-            let mut previous: HashMap<String, (String, RuntimeGraphEdge)> = HashMap::new();
+    let nodes: Vec<String> = graph.iter_nodes().map(|node| node.id.clone()).collect();
+    let mut dist: HashMap<String, f64> = nodes
+        .iter()
+        .map(|node| (node.clone(), f64::INFINITY))
+        .collect();
+    let mut previous: HashMap<String, (String, RuntimeGraphEdge)> = HashMap::new();
 
-            queue.push_back(source.to_string());
-            visited.insert(source.to_string());
+    dist.insert(source.to_string(), 0.0);
 
-            while let Some(current) = queue.pop_front() {
-                nodes_visited += 1;
-                if current == target {
-                    break;
-                }
-                let mut adjacent = graph_adjacent_edges(graph, &current, direction, edge_filters);
-                adjacent.sort_by(|left, right| left.0.cmp(&right.0));
-                for (neighbor, edge) in adjacent {
-                    if visited.insert(neighbor.clone()) {
-                        previous.insert(neighbor.clone(), (current.clone(), edge));
-                        queue.push_back(neighbor);
-                    }
-                }
-            }
+    for _ in 0..nodes.len().saturating_sub(1) {
+        let mut changed = false;
 
-            (rebuild_runtime_path(graph, source, target, &previous), None)
-        }
-        RuntimeGraphPathAlgorithm::Dijkstra | RuntimeGraphPathAlgorithm::AStar => {
-            let mut dist: HashMap<String, f64> = HashMap::new();
-            let mut previous: HashMap<String, (String, RuntimeGraphEdge)> = HashMap::new();
-            let mut heap = BinaryHeap::new();
-
-            dist.insert(source.to_string(), 0.0);
-            heap.push(RuntimeDijkstraState {
-                node: source.to_string(),
-                cost: 0.0,
-            });
-
-            while let Some(RuntimeDijkstraState { node, cost }) = heap.pop() {
-                nodes_visited += 1;
-                if node == target {
-                    break;
-                }
-                if let Some(best) = dist.get(&node) {
-                    if cost > *best {
-                        continue;
-                    }
-                }
-
-                let mut adjacent = graph_adjacent_edges(graph, &node, direction, edge_filters);
-                adjacent.sort_by(|left, right| left.0.cmp(&right.0));
-                for (neighbor, edge) in adjacent {
-                    let next_cost = cost + edge.weight as f64;
-                    if dist.get(&neighbor).is_none_or(|best| next_cost < *best) {
-                        dist.insert(neighbor.clone(), next_cost);
-                        previous.insert(neighbor.clone(), (node.clone(), edge));
-                        heap.push(RuntimeDijkstraState {
-                            node: neighbor,
-                            cost: next_cost,
-                        });
-                    }
-                }
-            }
-
-            (rebuild_runtime_path(graph, source, target, &previous), None)
-        }
-        RuntimeGraphPathAlgorithm::BellmanFord => {
-            let nodes: Vec<String> = graph.iter_nodes().map(|node| node.id.clone()).collect();
-            let mut dist: HashMap<String, f64> = nodes
-                .iter()
-                .map(|node| (node.clone(), f64::INFINITY))
-                .collect();
-            let mut previous: HashMap<String, (String, RuntimeGraphEdge)> = HashMap::new();
-
-            dist.insert(source.to_string(), 0.0);
-
-            for _ in 0..nodes.len().saturating_sub(1) {
-                let mut changed = false;
-
-                for node in &nodes {
-                    nodes_visited += 1;
-                    let Some(current_dist) = dist.get(node).copied() else {
-                        continue;
-                    };
-                    if !current_dist.is_finite() {
-                        continue;
-                    }
-
-                    let mut adjacent = graph_adjacent_edges(graph, node, direction, edge_filters);
-                    adjacent.sort_by(|left, right| left.0.cmp(&right.0));
-                    for (neighbor, edge) in adjacent {
-                        let next_cost = current_dist + edge.weight as f64;
-                        if dist.get(&neighbor).is_none_or(|best| next_cost < *best) {
-                            dist.insert(neighbor.clone(), next_cost);
-                            previous.insert(neighbor, (node.clone(), edge));
-                            changed = true;
-                        }
-                    }
-                }
-
-                if !changed {
-                    break;
-                }
-            }
-
-            let mut has_negative_cycle = false;
-            for node in &nodes {
-                let Some(current_dist) = dist.get(node).copied() else {
-                    continue;
-                };
-                if !current_dist.is_finite() {
-                    continue;
-                }
-
-                let adjacent = graph_adjacent_edges(graph, node, direction, edge_filters);
-                for (neighbor, edge) in adjacent {
-                    let next_cost = current_dist + edge.weight as f64;
-                    if dist.get(&neighbor).is_none_or(|best| next_cost < *best) {
-                        has_negative_cycle = true;
-                        break;
-                    }
-                }
-
-                if has_negative_cycle {
-                    break;
-                }
-            }
-
-            let path = if has_negative_cycle {
-                None
-            } else {
-                rebuild_runtime_path(graph, source, target, &previous)
+        for node in &nodes {
+            nodes_visited += 1;
+            let Some(current_dist) = dist.get(node).copied() else {
+                continue;
             };
-            (path, Some(has_negative_cycle))
+            if !current_dist.is_finite() {
+                continue;
+            }
+
+            let mut adjacent = graph_adjacent_edges(graph, node, direction, edge_filters);
+            adjacent.sort_by(|left, right| left.0.cmp(&right.0));
+            for (neighbor, edge) in adjacent {
+                let next_cost = current_dist + edge.weight as f64;
+                if dist.get(&neighbor).is_none_or(|best| next_cost < *best) {
+                    dist.insert(neighbor.clone(), next_cost);
+                    previous.insert(neighbor, (node.clone(), edge));
+                    changed = true;
+                }
+            }
         }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let mut has_negative_cycle = false;
+    for node in &nodes {
+        let Some(current_dist) = dist.get(node).copied() else {
+            continue;
+        };
+        if !current_dist.is_finite() {
+            continue;
+        }
+
+        let adjacent = graph_adjacent_edges(graph, node, direction, edge_filters);
+        for (neighbor, edge) in adjacent {
+            let next_cost = current_dist + edge.weight as f64;
+            if dist.get(&neighbor).is_none_or(|best| next_cost < *best) {
+                has_negative_cycle = true;
+                break;
+            }
+        }
+
+        if has_negative_cycle {
+            break;
+        }
+    }
+
+    let path = if has_negative_cycle {
+        None
+    } else {
+        rebuild_runtime_path(graph, source, target, &previous)
     };
 
-    Ok(RuntimeGraphPathResult {
+    RuntimeGraphPathResult {
         source: source.to_string(),
         target: target.to_string(),
         direction,
-        algorithm,
+        algorithm: RuntimeGraphPathAlgorithm::BellmanFord,
         nodes_visited,
-        negative_cycle_detected,
+        negative_cycle_detected: Some(has_negative_cycle),
         path,
-    })
+    }
 }
 
 pub(super) fn rebuild_runtime_path(

@@ -1043,6 +1043,11 @@ impl RedDBRuntime {
             )?;
             return Ok(());
         }
+        // Two first values at once make one contract, with one creator.
+        let _publication = store.vault_publication_lock.lock();
+        if self.db().collection_contract(collection).is_some() {
+            return Ok(());
+        }
         let now = current_unix_ms();
         self.inner
             .db

@@ -527,3 +527,348 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
         );
     }
 }
+
+/// B-846: a policy found no value in a document that is saved as text, so
+/// `NOT` and `IS NULL` admitted every row wherever a rule tests a stored row.
+#[test]
+fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
+    use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
+    use crate::application::ports::RuntimeEntityPort;
+    for binary in [true, false] {
+        for (policy, admits_ana) in [
+            ("n = 2", true),
+            ("n <> 1", true),
+            ("NOT (n = 1)", true),
+            ("n NOT IN (1)", true),
+            ("COALESCE(n, 2) = 2", true),
+            ("n IS NULL", false),
+            // The mask takes these out of the query.
+            ("NOT (email = 'boss@example.com')", true),
+            ("email IS NULL", false),
+        ] {
+            let place = format!("{policy}, binary {binary}");
+            let runtime = setup_documents(binary);
+            let mut boss = None;
+            let manager = runtime.db().store().get_collection("t").expect("t");
+            manager
+                .try_scan_for_each(None, usize::MAX, |entity| {
+                    let id = entity.logical_id();
+                    if boss.is_none_or(|first: crate::storage::EntityId| id.raw() < first.raw()) {
+                        boss = Some(id);
+                    }
+                    true
+                })
+                .expect("scan");
+            let boss = boss.expect("the first document");
+            ok(
+                &runtime,
+                "admin",
+                &format!("CREATE POLICY own ON t USING ({policy})"),
+            );
+            let expected = usize::from(admits_ana);
+            let writer = |work: &dyn Fn()| as_user("writer", Role::Write, work);
+
+            let rows = ok(&runtime, "writer", "SELECT name FROM t");
+            assert!(!rows.contains("Boss"), "query, {place}: {rows}");
+            assert_eq!(rows.contains("Ana"), admits_ana, "query, {place}: {rows}");
+            writer(&|| {
+                let page = runtime.scan_collection("t", None, 10).expect("scan");
+                assert_eq!(
+                    (page.total, page.items.len()),
+                    (expected, expected),
+                    "{place}"
+                );
+                let one = runtime.get_collection_entity("t", boss).expect("get");
+                assert!(one.is_none(), "one document, {place}");
+                let changed = runtime.patch_entity(PatchEntityInput {
+                    collection: "t".into(),
+                    id: boss,
+                    payload: crate::json::Value::Object(Default::default()),
+                    operations: Vec::new(),
+                });
+                assert!(
+                    matches!(changed, Err(crate::RedDBError::NotFound(_))),
+                    "change, {place}"
+                );
+                let removed = runtime
+                    .delete_entity(DeleteEntityInput {
+                        collection: "t".into(),
+                        id: boss,
+                    })
+                    .expect("delete");
+                assert!(!removed.deleted, "delete, {place}");
+            });
+            // The same rule decides which documents may be stored.
+            let hidden = r#"{"n":1,"name":"Copy","email":"boss@example.com"}"#;
+            let insert = format!("INSERT INTO t DOCUMENT VALUES ({hidden})");
+            assert!(run(&runtime, "writer", &insert).is_err(), "insert, {place}");
+            let all = without_policies(&runtime, "SELECT * FROM t");
+            assert!(
+                all.contains("Boss") && !all.contains("Copy"),
+                "{place}: {all}"
+            );
+
+            ok(&runtime, "admin", "ALTER TABLE t ENABLE EVENTS TO changes");
+            let sent = as_user("admin", Role::Admin, || {
+                runtime.execute_query("EVENTS BACKFILL t TO changes")
+            });
+            let sent = sent.unwrap_or_else(|error| panic!("backfill, {place}: {error}"));
+            assert_eq!(sent.affected_rows as usize, expected, "backfill, {place}");
+        }
+    }
+}
+
+/// A table with a JSON column named `body` is no document.
+#[test]
+fn b846_a_json_column_named_body_of_a_table_gives_a_policy_no_fields() {
+    let (runtime, _auth) = setup_auth_runtime();
+    for statement in [
+        "CREATE TABLE t (id INT PRIMARY KEY, body JSON)",
+        r#"INSERT INTO t (id, body) VALUES (1, {"n":1})"#,
+        "CREATE POLICY own ON t USING (n = 1)",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+    ] {
+        // Refusing a policy on a column that the table lacks is right too.
+        if let Err(error) = run(&runtime, "admin", statement) {
+            assert!(
+                statement.starts_with("CREATE POLICY"),
+                "{statement}: {error}"
+            );
+            return;
+        }
+    }
+    as_user("writer", Role::Write, || {
+        let page = runtime.scan_collection("t", None, 10).expect("scan");
+        assert_eq!(page.total, 0);
+    });
+}
+
+/// A list or a plain value has no fields, so a field of it is missing. What is
+/// not JSON could hold anything, so no policy admits it.
+#[test]
+fn b846_no_policy_admits_a_document_that_cannot_be_read() {
+    use crate::runtime::rls_injection::entity_passes_rls_action;
+    use crate::storage::EntityData;
+
+    let runtime = setup_documents(false);
+    let manager = runtime.db().store().get_collection("t").expect("t");
+    let mut document = None;
+    manager
+        .try_scan_for_each(None, usize::MAX, |entity| {
+            document = Some(entity.clone());
+            false
+        })
+        .expect("scan");
+    let mut document = document.expect("a document");
+    for policy in ["n IS NULL", "NOT (n = 1)", "COALESCE(n, 2) = 2"] {
+        ok(
+            &runtime,
+            "admin",
+            &format!("CREATE POLICY own ON t USING ({policy})"),
+        );
+        for (body, admitted) in [
+            ("[1, 2]", true),
+            ("7", true),
+            ("{}", true),
+            (r#"{"n":1}"#, false),
+            (r#"{"n":1"#, false),
+            ("", false),
+        ] {
+            let EntityData::Row(row) = &mut document.data else {
+                panic!("a document is a row");
+            };
+            let fields = row.named.as_mut().expect("named fields");
+            fields.insert("body".into(), Value::Json(body.as_bytes().to_vec()));
+            let passes = as_user("writer", Role::Write, || {
+                let action = reddb_rql::ast::PolicyAction::Select;
+                entity_passes_rls_action(&runtime, "t", action, &document)
+            });
+            assert_eq!(passes.expect("test"), admitted, "{policy}: {body}");
+        }
+        ok(&runtime, "admin", "DROP POLICY own ON t");
+    }
+}
+
+/// The document after an `UPDATE` has to satisfy the policy as well.
+#[test]
+fn b846_an_update_cannot_store_a_document_that_the_policy_forbids() {
+    for binary in [true, false] {
+        for (policy, change) in [
+            ("n <> 1", "n = 1"),
+            ("NOT (n = 1)", "n = 1"),
+            ("n NOT IN (1)", "n = 1"),
+            ("COALESCE(n, 2) = 2", "n = 1"),
+            // The mask takes this one out of the query.
+            (
+                "NOT (email = 'boss@example.com')",
+                "email = 'boss@example.com'",
+            ),
+        ] {
+            let place = format!("{policy}, binary {binary}");
+            let runtime = setup_documents(binary);
+            ok(
+                &runtime,
+                "admin",
+                &format!("CREATE POLICY own ON t USING ({policy})"),
+            );
+            // The control: this user can change this document.
+            ok(
+                &runtime,
+                "trusted",
+                "UPDATE t SET note = 'seen' WHERE name = 'Ana'",
+            );
+            let update = format!("UPDATE t SET {change} WHERE name = 'Ana'");
+            let answer = run(&runtime, "trusted", &update);
+            assert!(answer.is_err(), "{place}: {answer:?}");
+            let stored =
+                without_policies(&runtime, "SELECT name, n, email, note FROM t WHERE n = 2");
+            assert!(
+                stored.contains("Ana") && stored.contains(RAW) && stored.contains("seen"),
+                "{place}: {stored}"
+            );
+        }
+    }
+}
+
+/// The document that a new one conflicts with can be hidden from the caller.
+/// `DO SELECT` works on tables only.
+#[test]
+fn b846_a_conflict_does_not_change_a_hidden_document() {
+    let insert = r#"INSERT INTO t DOCUMENT VALUES ({"n":3,"name":"Boss","email":"new@example.com"}) ON CONFLICT (name) DO UPDATE SET note = 'taken'"#;
+    for binary in [true, false] {
+        for policy in [
+            "n <> 1",
+            "NOT (n = 1)",
+            "n NOT IN (1)",
+            "NOT (email = 'boss@example.com')",
+        ] {
+            let place = format!("{policy}, binary {binary}");
+            let runtime = setup_documents(binary);
+            for statement in [
+                "CREATE UNIQUE INDEX one_name ON t (name) USING HASH",
+                &format!("CREATE POLICY own ON t USING ({policy})"),
+            ] {
+                ok(&runtime, "admin", statement);
+            }
+            let answer = run(&runtime, "trusted", insert);
+            let stored = without_policies(&runtime, "SELECT n, name, note FROM t");
+            assert!(!stored.contains("taken"), "{place}: {answer:?}, {stored}");
+            // The control: without the policy the same statement changes it.
+            ok(
+                &runtime,
+                "admin",
+                "ALTER TABLE t DISABLE ROW LEVEL SECURITY",
+            );
+            ok(&runtime, "trusted", insert);
+            let stored = ok(&runtime, "admin", "SELECT n, name, note FROM t");
+            assert!(stored.contains("taken"), "{place}: {stored}");
+        }
+    }
+}
+
+/// A policy whose condition joins a view admits the rows that the condition
+/// names, however the view is written (B-911).
+#[test]
+fn b911_a_policy_that_joins_a_view_admits_only_its_rows() {
+    const VIEWS: [(&str, &str); 3] = [
+        ("plain_v", "SELECT o_id, n FROM base WHERE o_id IN (7, 9)"),
+        (
+            "join_as",
+            "SELECT b.o_id AS o_id, b.n AS n FROM base b JOIN s ON s.w = b.o_id",
+        ),
+        (
+            "join_v",
+            "SELECT b.o_id, b.n FROM base b JOIN s ON s.w = b.o_id",
+        ),
+    ];
+    const CASES: [(&str, &[i64]); 5] = [
+        ("id IN (SELECT y.n FROM s JOIN {} y ON s.id = y.n)", &[1, 3]),
+        (
+            "id NOT IN (SELECT y.n FROM s JOIN {} y ON s.id = y.n)",
+            &[2],
+        ),
+        (
+            "id IN (SELECT s.id FROM s LEFT JOIN {} y ON s.id = y.n WHERE y.n IS NULL)",
+            &[2],
+        ),
+        (
+            "id NOT IN (SELECT COALESCE(y.n, 0) FROM s LEFT JOIN {} y ON s.id = y.n)",
+            &[2],
+        ),
+        ("(SELECT COUNT(*) FROM s JOIN {} y ON s.id = y.n) = 0", &[]),
+    ];
+    let ids = |runtime: &RedDBRuntime, name: &str, role: Role, sql: &str| -> Vec<i64> {
+        let result = as_user(name, role, || runtime.execute_query(sql))
+            .unwrap_or_else(|error| panic!("{name} {sql}: {error}"));
+        let mut ids: Vec<i64> = result
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get("id") {
+                Some(Value::Integer(id)) => *id,
+                other => panic!("{sql}: {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    let (runtime, _auth) = setup_auth_runtime();
+    for statement in [
+        "CREATE TABLE base (o_id INT, n INT)",
+        "INSERT INTO base (o_id, n) VALUES (7, 1), (8, 2), (9, 3), (10, 3)",
+        "CREATE TABLE s (id INT, w INT)",
+        "INSERT INTO s (id, w) VALUES (1, 7), (2, 9), (3, 11)",
+    ] {
+        ok(&runtime, "admin", statement);
+    }
+    let mut wrong = Vec::new();
+    for (view, select) in VIEWS {
+        ok(
+            &runtime,
+            "admin",
+            &format!("CREATE VIEW {view} AS {select}"),
+        );
+        for (number, (condition, admitted)) in CASES.into_iter().enumerate() {
+            let table = format!("{view}_{number}");
+            let condition = condition.replace("{}", view);
+            for statement in [
+                format!("CREATE TABLE {table} (id INT, mark INT)"),
+                format!("INSERT INTO {table} (id, mark) VALUES (1, 0), (2, 0), (3, 0)"),
+                format!("CREATE POLICY own ON {table} USING ({condition})"),
+                format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
+            ] {
+                ok(&runtime, "admin", &statement);
+            }
+            let select = format!("SELECT id FROM {table}");
+            let read = ids(&runtime, "writer", Role::Write, &select);
+            ok(&runtime, "writer", &format!("UPDATE {table} SET mark = 1"));
+            ok(
+                &runtime,
+                "writer",
+                &format!("DELETE FROM {table} WHERE mark = 0"),
+            );
+            ok(
+                &runtime,
+                "admin",
+                &format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"),
+            );
+            let all = ids(&runtime, "admin", Role::Admin, &select);
+            let select = format!("SELECT id FROM {table} WHERE mark = 1");
+            let changed = ids(&runtime, "admin", Role::Admin, &select);
+            if read != admitted || changed != admitted || all != [1, 2, 3] {
+                wrong.push(format!(
+                    "{condition}: read {read:?}, changed {changed:?}, left {all:?}, admitted {admitted:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+}

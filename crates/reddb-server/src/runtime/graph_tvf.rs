@@ -807,12 +807,16 @@ impl RedDBRuntime {
                     let EntityKind::GraphNode(ref node) = entity.kind else {
                         return Ok(());
                     };
-                    if !matches_graph_node_projection(
-                        &node.label,
-                        &node.node_type,
-                        node_labels.as_ref(),
-                        node_types.as_ref(),
-                    ) {
+                    let selected = |node: &crate::storage::unified::GraphNodeKind| {
+                        matches_graph_node_projection(
+                            &node.label,
+                            &node.node_type,
+                            node_labels.as_ref(),
+                            node_types.as_ref(),
+                        )
+                    };
+                    // With a mask the filter has to wait until after it.
+                    if mask.is_none() && !selected(node) {
                         return Ok(());
                     }
                     if !node_passes_rls(self, collection, role.as_deref(), &mut node_rls, &entity)?
@@ -827,6 +831,9 @@ impl RedDBRuntime {
                     let EntityKind::GraphNode(ref node) = entity.kind else {
                         return Ok(());
                     };
+                    if mask.is_some() && !selected(node) {
+                        return Ok(());
+                    }
                     let id_str = entity.logical_id().raw().to_string();
                     graph
                         .add_node_with_label(
@@ -867,7 +874,9 @@ impl RedDBRuntime {
                     let EntityKind::GraphEdge(ref edge) = entity.kind else {
                         return Ok(());
                     };
-                    if !matches_graph_edge_projection(&edge.label, edge_labels.as_ref()) {
+                    if mask.is_none()
+                        && !matches_graph_edge_projection(&edge.label, edge_labels.as_ref())
+                    {
                         return Ok(());
                     }
                     if !edge_passes_rls(self, collection, role.as_deref(), &mut edge_rls, &entity)?
@@ -880,6 +889,11 @@ impl RedDBRuntime {
                     let EntityKind::GraphEdge(ref edge) = entity.kind else {
                         return Ok(());
                     };
+                    if mask.is_some()
+                        && !matches_graph_edge_projection(&edge.label, edge_labels.as_ref())
+                    {
+                        return Ok(());
+                    }
                     let Some(from_node) = resolve_materialized_graph_endpoint(
                         &edge.from_node,
                         &allowed_nodes,

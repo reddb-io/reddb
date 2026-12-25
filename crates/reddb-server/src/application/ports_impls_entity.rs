@@ -3259,6 +3259,8 @@ impl RedDBRuntime {
         // Store delete first (source of truth). Crash between here and index removal
         // leaves the entity invisible to most queries but recoverable; the reverse
         // (remove index first, then crash) leaves the entity permanently orphaned.
+        let delete = crate::replication::cdc::ChangeOperation::Delete;
+        self.note_deleted_tenants(delete, &input.collection, &[input.id]);
         let deleted = store
             .delete(&input.collection, input.id)
             .map_err(|err| crate::RedDBError::Internal(err.to_string()))?;

@@ -56,7 +56,8 @@ fn read_session_uses_engine_policy_and_tenancy_on_native_rest() {
         call("DELETE", "/rest/v1/projects/a", Some(&token)).status,
         403
     );
-    assert_eq!(call("POST", "/query", Some(&token)).status, 401);
+    // Any role may ask here; this request has no statement.
+    assert_eq!(call("POST", "/query", Some(&token)).status, 400);
     rt.execute_query("SET CONFIG rest.cache.enabled = true")
         .expect("enable native REST result reuse");
     for expected in ["miss", "hit"] {

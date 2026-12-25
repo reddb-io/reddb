@@ -265,8 +265,15 @@ fn say(message: &str) {
 }
 
 /// The first name of a path, and the rest with its dot.
-fn split_root(column: &str) -> (&str, &str) {
+pub(super) fn split_root(column: &str) -> (&str, &str) {
     column.split_at(column.find('.').unwrap_or(column.len()))
+}
+
+/// Whether the parser can have given `name` for a keyword without quotes.
+pub(super) fn is_keyword_in_capitals(name: &str) -> bool {
+    name.bytes().any(|byte| byte.is_ascii_uppercase())
+        && !name.bytes().any(|byte| byte.is_ascii_lowercase())
+        && reddb_rql::lexer::is_keyword_or_special_token(name)
 }
 
 /// The name that a condition reads for `column` as an older version stored it.
@@ -275,10 +282,7 @@ fn split_root(column: &str) -> (&str, &str) {
 /// so `meta.LEVEL` has the right values.
 fn read_name(column: &str) -> String {
     let (root, _) = split_root(column);
-    let is_keyword = root.bytes().any(|byte| byte.is_ascii_uppercase())
-        && !root.bytes().any(|byte| byte.is_ascii_lowercase())
-        && reddb_rql::lexer::is_keyword_or_special_token(root);
-    if !is_keyword {
+    if !is_keyword_in_capitals(root) {
         return column.to_string();
     }
     let name = |part: &str| {

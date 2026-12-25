@@ -4,10 +4,11 @@
 use reddb_server::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb_server::auth::{policies::Policy, store::PrincipalRef};
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
+use reddb_server::grpc::proto::{red_db_client::RedDbClient, QueryRequest};
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::wire::redwire::start_redwire_listener_on;
-use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime, RedDBServer};
 use reddb_wire::query_with_params::{encode_query_with_params, FEATURE_PARAMS};
 use reddb_wire::redwire::{
     build_auth_response_bearer_payload, build_auth_response_frame, build_client_hello_frame,
@@ -60,6 +61,7 @@ type Answer = Result<String, String>;
 enum Way {
     Inside(RedDBRuntime, &'static str, Role),
     Http(SocketAddr, String),
+    Grpc(RedDbClient<tonic::transport::Channel>, String),
     Postgres(TcpStream),
     RedWire(TcpStream),
 }
@@ -128,6 +130,7 @@ impl Way {
         match self {
             Self::Inside(..) => "inside",
             Self::Http(..) => "HTTP",
+            Self::Grpc(..) => "gRPC",
             Self::Postgres(_) => "PostgreSQL",
             Self::RedWire(_) => "RedWire",
         }
@@ -165,6 +168,22 @@ impl Way {
                 } else {
                     Err(body.to_string())
                 }
+            }
+            Self::Grpc(client, token) => {
+                let mut request = tonic::Request::new(QueryRequest {
+                    query: sql.to_string(),
+                    entity_types: vec![],
+                    capabilities: vec![],
+                    params: vec![],
+                });
+                let token = format!("Bearer {token}").parse().expect("header");
+                request.metadata_mut().insert("authorization", token);
+                let answer = client.query(request).await;
+                let answer = answer.map_err(|status| status.message().to_string())?;
+                let answer: serde_json::Value =
+                    serde_json::from_str(&answer.into_inner().result_json).expect("JSON");
+                let records = answer["records"].as_array().expect("records");
+                Ok(serde_json::to_string(records).expect("JSON"))
             }
             Self::Postgres(stream) => {
                 send(stream, b'Q', &format!("{sql}\0")).await;
@@ -252,6 +271,17 @@ impl Server {
         RedDBServer::new(self.runtime.clone())
             .with_auth(Arc::clone(&self.users))
             .serve_in_background_on(http);
+        let grpc = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let grpc_address = grpc.local_addr().expect("address");
+        let options = GrpcServerOptions {
+            bind_addr: grpc_address.to_string(),
+            tls: None,
+        };
+        let users = Arc::clone(&self.users);
+        let served = RedDBGrpcServer::with_options(self.runtime.clone(), options, users);
+        tokio::spawn(async move {
+            let _ = served.serve_on(grpc).await;
+        });
         let postgres = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let postgres_address = postgres.local_addr().expect("address");
         let served = Arc::new(self.runtime.clone());
@@ -273,9 +303,10 @@ impl Server {
             ways.push((user, role, way));
             let way = Way::redwire(redwire_address, &token).await;
             ways.push((user, role, way));
-            if role != Role::Read {
-                ways.push((user, role, Way::Http(http_address, token)));
-            }
+            let client = RedDbClient::connect(format!("http://{grpc_address}")).await;
+            let way = Way::Grpc(client.expect("connect"), token.clone());
+            ways.push((user, role, way));
+            ways.push((user, role, Way::Http(http_address, token)));
         }
         ways
     }

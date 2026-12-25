@@ -13,8 +13,10 @@ use reddb_rql::ast::{
     SelectItem, TableQuery, TableSource, UnaryOp,
 };
 use reddb_rql::sql_lowering::filter_to_expr;
-use reddb_types::value_compare::{is_unreadable, number_as_moment, number_as_type, text_as_type};
-use reddb_types::{DataType, Value};
+use reddb_types::value_compare::{
+    is_unreadable, list_as_type, number_as_moment, number_as_type, text_as_type,
+};
+use reddb_types::{CronSchedule, DataType, SqlTypeName, Value};
 use std::cell::OnceCell;
 use std::sync::Arc;
 
@@ -72,7 +74,9 @@ impl<'a> ColumnTypes<'a> {
             return self.variant(field, value);
         }
         let typed = match value {
+            Value::Text(text) if target == DataType::Cron => self.schedule(field, text),
             Value::Text(text) => text_as_type(text, target),
+            Value::Array(_) | Value::Json(_) => list_as_type(value, target),
             number => number_as_type(number, target),
         };
         let number = match typed.as_ref().unwrap_or(value) {
@@ -88,6 +92,15 @@ impl<'a> ColumnTypes<'a> {
             return number_as_moment(number, target).or(typed);
         }
         typed
+    }
+
+    /// A CRON rule in the time zone that the column declares.
+    fn schedule(&self, field: &FieldRef, text: &str) -> Option<Value> {
+        let declared = self.declared(self.name_of(field)?)?;
+        let sql_type = SqlTypeName::parse_declared(&declared.data_type);
+        let timezone = reddb_types::cron::column_timezone(&sql_type).ok()?;
+        let rule = CronSchedule::parse(text.trim(), timezone).ok()?;
+        Some(Value::Cron(Arc::new(rule)))
     }
 
     /// The name of a variant as its place in the list, which is what a row holds.

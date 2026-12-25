@@ -467,6 +467,8 @@ impl RedDBRuntime {
             }
         }
 
+        let delete = crate::replication::cdc::ChangeOperation::Delete;
+        self.note_deleted_tenants(delete, collection, &physical_delete_ids);
         let deleted_ids = self.log_deletions(
             collection,
             &old_keys,
@@ -569,6 +571,7 @@ impl RedDBRuntime {
         if !records_logged {
             return self.cdc_emit_batch_no_cache_invalidate(operation, collection, ids, "entity");
         }
+        self.note_deleted_tenants(operation, collection, ids);
         Ok(self.inner.cdc.emit_batch_same_collection(
             operation,
             collection,

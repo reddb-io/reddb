@@ -18,7 +18,7 @@ use crate::physical::{
     SnapshotDescriptor,
 };
 use crate::serde_json::Value as JsonValue;
-use crate::storage::engine::pathfinding::{AStar, BellmanFord, Dijkstra, BFS, DFS};
+use crate::storage::engine::pathfinding::{BellmanFord, DFS};
 use crate::storage::engine::{
     BetweennessCentrality, ClosenessCentrality, ClusteringCoefficient, ConnectedComponents,
     CycleDetector, DegreeCentrality, EigenvectorCentrality, GraphStore, IvfConfig, IvfIndex,
@@ -651,6 +651,34 @@ pub struct RuntimeQueryExplain {
     /// inlined Table node verbatim). This list lets renderers prepend
     /// `CteScan` markers so operators see which CTEs were resolved.
     pub cte_materializations: Vec<String>,
+}
+
+impl RuntimeQueryExplain {
+    /// Drop the estimates: they come from the number of stored rows. Answers
+    /// show them as `null`.
+    fn leave_out_estimates(&mut self) {
+        fn of_node(node: &mut crate::storage::query::planner::CanonicalLogicalNode) {
+            node.estimated_rows = f64::NAN;
+            node.estimated_selectivity = f64::NAN;
+            node.operator_cost = f64::NAN;
+            node.details.retain(|name, _| !name.starts_with("chunks_"));
+            node.children.iter_mut().for_each(of_node);
+        }
+        let cost = &mut self.plan_cost;
+        for number in [
+            &mut cost.cpu,
+            &mut cost.io,
+            &mut cost.network,
+            &mut cost.memory,
+            &mut cost.startup_cost,
+            &mut cost.total,
+            &mut self.estimated_rows,
+            &mut self.estimated_selectivity,
+        ] {
+            *number = f64::NAN;
+        }
+        of_node(&mut self.logical_plan.root);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2158,6 +2186,7 @@ pub mod audit_query;
 pub mod authorized_search;
 pub(crate) mod authz;
 pub(crate) use authz::denied_columns::DENIED_COLUMN;
+pub(crate) use authz::privilege::ASK_ADMINISTRATOR;
 mod background_tasks;
 mod backup_schedule;
 pub mod batch_insert;
@@ -2294,6 +2323,7 @@ pub(crate) use table_projection::{key as table_projection_key, verify_table_proj
 mod impl_tree;
 mod impl_vcs;
 mod index_columns;
+mod index_rights;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
@@ -2331,6 +2361,7 @@ pub mod integrity_tombstone;
 mod join_filter;
 mod join_own_columns;
 mod keyed_spine;
+pub(crate) mod keyword_columns;
 mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
@@ -2373,6 +2404,8 @@ mod recovery_io_faults;
 pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
 #[cfg(test)]
+mod session_policy_index_tests;
+#[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
@@ -2399,7 +2432,9 @@ mod record_search;
 mod red_schema;
 pub mod repair_secrets;
 pub(crate) mod request_connection;
-pub(crate) use red_schema::{render_filter_for_catalog, set_collection_tenant};
+pub(crate) use red_schema::{
+    render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection,
+};
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;
 mod result_cache_runtime;

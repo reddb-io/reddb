@@ -1116,6 +1116,14 @@ mod tests {
         });
     }
 
+    /// Creates `items` for a tenant.
+    fn create_items(runtime: &RedDBRuntime, tenant: &str) {
+        crate::runtime::mvcc::set_current_tenant(tenant.into());
+        let created = runtime.execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)");
+        crate::runtime::mvcc::clear_current_tenant();
+        created.expect("create items");
+    }
+
     fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
         let dir = tempfile::tempdir().expect("tempdir");
         let replica_path = dir.path().join("replica.rdb");
@@ -1124,9 +1132,7 @@ mod tests {
         // Seed v1 database on replica_path.
         {
             let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("seed v1");
-            seed_v1
-                .execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)")
-                .expect("create v1");
+            create_items(&seed_v1, "globex");
             seed_v1
                 .execute_query("INSERT INTO items (id, tag) VALUES (1, 'v1-old')")
                 .expect("insert v1");
@@ -1144,9 +1150,7 @@ mod tests {
         // Materialize v2 replacement database at pending_path.
         {
             let seed_v2 = RedDBRuntime::with_options(options(&pending_path)).expect("seed v2");
-            seed_v2
-                .execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)")
-                .expect("create v2");
+            create_items(&seed_v2, "acme");
             seed_v2
                 .execute_query("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')")
                 .expect("insert v2");
@@ -1218,6 +1222,8 @@ mod tests {
                 .len()
         };
         assert_eq!(all_rows("after a failed switch"), 40);
+        let owner = || crate::runtime::red_schema::collection_creator(&runtime.db(), "items");
+        assert_eq!(owner(), Some(Some("globex".to_string())));
         assert!(runtime.db_causal().is_err());
         assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&replica_path).exists());
         assert!(!reddb_file::layout::rebootstrap_previous_path(&replica_path).exists());
@@ -1276,6 +1282,7 @@ mod tests {
             .expect("old id gone");
         assert_eq!(old_lookup.result.records.len(), 0);
         assert_eq!(all_rows("after the switch"), 1);
+        assert_eq!(owner(), Some(Some("acme".to_string())));
         let new_lookup = runtime
             .execute_query("SELECT id, tag FROM items WHERE id = 42")
             .expect("new id visible");
