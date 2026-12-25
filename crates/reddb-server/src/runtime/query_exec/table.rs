@@ -1592,15 +1592,16 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
         return execute_runtime_canonical_table_query_indexed(db, query, index_store);
     }
     let deadline = std::time::Instant::now() + TABLE_WRITERS_WAIT;
+    let mut writers_ended = true;
     loop {
         if let Some(result) = try_indexed_table_query(db, query, store, snapshot.clone()) {
             return result;
         }
         let now = std::time::Instant::now();
-        if now >= deadline {
+        if now >= deadline || !writers_ended {
             break;
         }
-        snapshot
+        writers_ended = snapshot
             .manager
             .await_real_writers_of(&query.table, deadline - now);
         snapshot.snapshot = snapshot.manager.fresh_read_snapshot();
@@ -1644,7 +1645,15 @@ fn try_indexed_table_query(
     {
         return None;
     }
+    #[cfg(test)]
+    index_store.mutation_test_hook(
+        &query.table,
+        crate::runtime::MutationTestPhase::IndexedReadChecked,
+    );
     let result = execute_runtime_canonical_table_query_inner(db, query, Some(index_store));
+    // The writers come last. An open transaction reports its first change of
+    // the table before it touches an index entry (`write_xid`), so a change
+    // that this read met is reported by now, whatever the generation says.
     if index_store.indexed_mutation_active_for(&query.table)
         || start != index_store.indexed_mutation_generation_for(&query.table)
         || snapshot_index_is_stale(&snapshot, &query.table)
@@ -6842,6 +6851,88 @@ mod tests {
         let rows = attempt().expect("retry should use the index").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
+    }
+
+    #[test]
+    fn b700_an_open_transaction_blocks_only_the_indexes_of_tables_it_changed() {
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INT, marker TEXT)",
+            "CREATE TABLE others (id INT, marker TEXT)",
+            "INSERT INTO items (id, marker) VALUES (1, 'match'), (2, 'none')",
+            "INSERT INTO others (id, marker) VALUES (1, 'match')",
+            "CREATE INDEX items_marker ON items (marker) USING HASH",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = {
+            let runtime = runtime.clone();
+            move |sql: &'static str| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    set_current_connection_id(7_001);
+                    exec(&runtime, sql);
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+            }
+        };
+        let sql = "SELECT * FROM items WHERE marker = 'match'";
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected a table query")
+        };
+        let db = runtime.db();
+        let store = runtime.index_store_ref();
+        let snapshot = || {
+            let (mut context, retention) = runtime.native_read_snapshot().unwrap();
+            let hides = context
+                .manager
+                .snapshot_hides_real_writers(&context.snapshot);
+            context.requires_index_fallback = hides;
+            context.hidden_writers_only = hides;
+            (context, retention)
+        };
+        let by_index = |context: &crate::runtime::impl_core::SnapshotContext| {
+            super::try_indexed_table_query(&db, &query, store, context.clone())
+                .map(|rows| rows.unwrap().len())
+        };
+        let rows = || runtime.execute_query(sql).unwrap().result.records.len();
+
+        transaction("BEGIN");
+        assert_eq!(by_index(&snapshot().0), Some(1), "nothing changed yet");
+        transaction("UPDATE others SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&snapshot().0), Some(1), "another table changed");
+
+        // The change comes after the snapshot and before the read.
+        let earlier = snapshot();
+        transaction("SAVEPOINT s");
+        transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), None);
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("ROLLBACK TO SAVEPOINT s");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), Some(1), "the change is undone");
+
+        // The change comes while the read runs.
+        let running = snapshot();
+        let change = std::sync::Mutex::new(Some(transaction.clone()));
+        *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
+            if table == "items" && phase == crate::runtime::MutationTestPhase::IndexedReadChecked {
+                if let Some(transaction) = change.lock().unwrap().take() {
+                    transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+                }
+            }
+        }));
+        assert_eq!(by_index(&running.0), None);
+        *store.mutation_hook.lock() = None;
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("COMMIT");
+        assert_eq!(rows(), 0);
+        assert_eq!(by_index(&snapshot().0), Some(0));
+        assert_eq!(by_index(&earlier.0), None, "it still sees the old value");
     }
 
     #[test]

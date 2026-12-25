@@ -2641,6 +2641,7 @@ pub(crate) enum MutationTestPhase {
     DmlTargetsSelected,
     DmlIndexLookupStarted,
     DirectWireQueryStarted,
+    IndexedReadChecked,
     DmlPostImageCandidate,
     StoragePublished,
     BeforeResultCacheInvalidation,
