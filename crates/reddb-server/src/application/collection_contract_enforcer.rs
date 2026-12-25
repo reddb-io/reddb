@@ -1122,6 +1122,7 @@ impl RowConstraintLock {
         if self.serial.is_owned_by_current_thread() {
             return None;
         }
+        crate::runtime::lock_order::check_first("the row constraint lock");
         let stripe_gate = self.stripe_gate.read();
         let stripe_guards = (0..64)
             .filter(|stripe| stripes & (1 << stripe) != 0)
