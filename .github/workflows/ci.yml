@@ -58,6 +58,50 @@ jobs:
           [ -z "${bad:-}" ]
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings
+  main:
+    name: Record of released pages on main, tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    env:
+      RUST_MIN_STACK: 8388608
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with: { components: "clippy, rustfmt" }
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - run: git checkout -q 3fb01245d9908eb73c610d75419799bc9f455515 && cargo fmt --all -- --check
+      - name: The new tests, three times
+        if: ${{ !cancelled() }}
+        run: |
+          for i in 1 2 3; do
+            cargo test --locked -p reddb-io-server --lib -- what_a_catalog_releases a_deferred_retirement_waits native_pager_records catalog_generation_publication interrupted_gc_registry > new$i.txt 2>&1 || bad=1
+            grep -E -A8 "^test |panicked at|test result|^error" new$i.txt | grep -v duration_ms | cut -c1-500 | head -60
+          done
+          [ -z "${bad:-}" ] && grep -q "test result: ok. 5 passed" new3.txt
+      - name: Without the changes the test must fail
+        if: ${{ !cancelled() }}
+        run: |
+          A=crates/reddb-engine/src/storage/pager.rs
+          sed -i 's/self.record_ownership(|wal| wal.retire_deferred_pages(pages))/self.record_ownership(|wal| wal.retire_pages(pages))/' $A; ! git diff --quiet -- $A
+          cargo test --locked -p reddb-io-server --lib -- what_a_catalog_releases > old.txt 2>&1 || true
+          git checkout -q -- $A
+          grep -E -A3 "panicked at|test result|^error" old.txt | cut -c1-300
+          grep -q "test result: FAILED. 0 passed; 1 failed" old.txt
+      - name: Checkpoints, large statements, memory
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p reddb-io-engine > engine.txt 2>&1 || bad=1
+          cargo test --locked -p reddb-io-server --lib -- checkpoint memory_admission mvcc_maintenance backing paced_primary catalog_publication legacy_generation ownership recovery pager commit:: > wide.txt 2>&1 || bad=1
+          grep -E -A8 "^test .*FAILED|panicked at|test result|^error" engine.txt wide.txt | grep -v duration_ms | cut -c1-500 | head -150
+          [ -z "${bad:-}" ]
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings
   build:
     name: Build ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -66,6 +110,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { name: groupq, ref: 81dd83a2a9b8b9015a941694acf3ea42fd8f1e2d }
           - { name: joined, ref: 93a011699ad72a8f2a87afc1b046345e5aed1115 }
           - { name: queued, ref: 4c8b4d8647b158906ba30eeb9efdfe6f942d1ddf }
           - { name: whole, ref: d14518b1bc95b1064cc8a94779e2f4b814ff15bd }
@@ -91,6 +136,7 @@ jobs:
           - { gib: 8, millions: 1, what: rows of 1 KB }
           - { gib: 2, millions: 1, what: rows of 1 KB }
           - { gib: 8, millions: 1, what: short rows }
+          - { gib: 1, millions: 1, what: rows of 1 KB }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Measure
@@ -99,12 +145,12 @@ jobs:
         run: |
           set -euo pipefail
           gh run download 51770983257 -R reddb-io/reddb -n red-base -D base; mv base/red red-base
-          for n in joined queued whole; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
-          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 4 ]
+          for n in groupq joined queued whole; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 5 ]
           lscpu | grep "Model name"; free -m | head -2
           what='${{ matrix.what }}'; shapes=4x10000,16x1000 kinds=key,index
           case "$what" in *1\ KB) export NOTE_BYTES=1000; shapes=4x2000,16x1000;; esac
-          BUDGET=$((${{ matrix.gib }} << 30)) SERVER_CPUS=0-3 CLIENT_CPUS="{0, 1, 2, 3}" python3 -u shapes.py ${{ matrix.millions }}000000 4 $shapes $kinds base=./red-base joined=./red-joined queued=./red-queued whole=./red-whole
+          BUDGET=$((${{ matrix.gib }} << 30)) SERVER_CPUS=0-3 CLIENT_CPUS="{0, 1, 2, 3}" python3 -u shapes.py ${{ matrix.millions }}000000 4 $shapes $kinds base=./red-base groupq=./red-groupq joined=./red-joined queued=./red-queued whole=./red-whole
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "logs-hold-${{ matrix.gib }}-${{ matrix.millions }}-${{ matrix.what }}", path: logs, retention-days: 30, if-no-files-found: ignore }
