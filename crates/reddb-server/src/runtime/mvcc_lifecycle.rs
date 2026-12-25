@@ -519,10 +519,12 @@ impl RedDBRuntime {
         let capture = DmlWalCapture::begin(self, false);
         let result = f();
         let CapturedDmlWal {
-            actions,
+            mut actions,
             mut graph_writer,
         } = capture.finish();
+        let inserted = actions.take_inserted();
         if result.is_err() {
+            self.remove_refused_rows(inserted);
             self.flush_deferred_cache_invalidation();
             return result;
         }
@@ -585,9 +587,45 @@ impl RedDBRuntime {
                 }
                 Ok(())
             });
+        if published.is_err() {
+            self.remove_refused_rows(inserted);
+        }
         self.flush_deferred_cache_invalidation();
         published?;
         result
+    }
+
+    /// Take the rows of a statement out of memory whose log record was
+    /// refused.
+    fn remove_refused_rows(&self, inserted: Vec<(String, Vec<EntityId>)>) {
+        let store = self.db().store();
+        for (collection, ids) in inserted {
+            // Another statement can use a new series as soon as it is listed.
+            if collection == super::impl_timeseries::TIMESERIES_SERIES_COLLECTION {
+                continue;
+            }
+            let topology = self.index_store_ref().collection_topology_lock(&collection);
+            // The topology lock comes before the store lock.
+            let _topology = (!store.vault_publication_lock.is_owned_by_current_thread())
+                .then(|| topology.read());
+            let _publication = store.vault_publication_lock.lock();
+            if let Some(manager) = store.get_collection(&collection) {
+                let removed = self.index_store_ref().index_entity_delete_from_manager(
+                    &collection,
+                    &manager,
+                    &ids,
+                );
+                if let Err(error) = removed {
+                    tracing::error!(%error, collection, "an index keeps a refused row");
+                }
+            }
+            if store.context_index().is_collection_enabled(&collection) {
+                for id in &ids {
+                    store.context_index().remove_entity(*id);
+                }
+            }
+            store.remove_refused_rows(&collection, &ids);
+        }
     }
 
     pub(crate) fn with_graph_insert_for_dml<T>(
@@ -744,9 +782,11 @@ impl RedDBRuntime {
         let capture = DmlWalCapture::begin(self, true);
         let result = f();
         let CapturedDmlWal {
-            actions,
+            mut actions,
             graph_writer,
         } = capture.finish();
+        // A rollback hides these rows, so nothing has to remember them.
+        drop(actions.take_inserted());
         if graph_writer.is_some() {
             return Err(RedDBError::InvalidOperation(
                 "autocommit graph writer cannot join a transaction WAL capture".to_string(),
@@ -860,10 +900,12 @@ impl RedDBRuntime {
         let capture = DmlWalCapture::begin(self, false);
         let result = f();
         let CapturedDmlWal {
-            actions,
+            mut actions,
             mut graph_writer,
         } = capture.finish();
+        let inserted = actions.take_inserted();
         if result.is_err() && (deletions.has_pending() || graph_writer.is_some()) {
+            self.remove_refused_rows(inserted);
             self.flush_deferred_cache_invalidation();
             return result;
         }
@@ -881,6 +923,9 @@ impl RedDBRuntime {
             updates.commit();
             Ok(())
         });
+        if published.is_err() {
+            self.remove_refused_rows(inserted);
+        }
         self.flush_deferred_cache_invalidation();
         published?;
         result

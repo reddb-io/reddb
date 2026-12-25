@@ -296,6 +296,9 @@ pub(crate) use reddb_engine::storage::store_wal::StoreWalAction;
 #[derive(Debug, Default)]
 pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
+    /// Rows that `actions` adds. They already stand in memory, so they must
+    /// go again if the log refuses the actions.
+    inserted: Vec<(String, Vec<EntityId>)>,
 }
 
 pub(crate) struct StoreWalCaptureGuard<'a> {
@@ -345,13 +348,17 @@ impl DeferredStoreWalActions {
         self.actions.is_empty()
     }
 
+    pub(crate) fn take_inserted(&mut self) -> Vec<(String, Vec<EntityId>)> {
+        std::mem::take(&mut self.inserted)
+    }
+
     pub(crate) fn extend(&mut self, other: Self) {
         self.actions.extend(other.actions);
     }
 }
 
 thread_local! {
-    static DEFERRED_STORE_WAL_ACTIONS: RefCell<Option<Vec<StoreWalAction>>> =
+    static DEFERRED_STORE_WAL_ACTIONS: RefCell<Option<DeferredStoreWalActions>> =
         const { RefCell::new(None) };
 }
 
@@ -359,7 +366,23 @@ fn begin_deferred_store_wal_capture() {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
         debug_assert!(guard.is_none());
-        *guard = Some(Vec::new());
+        *guard = Some(DeferredStoreWalActions::default());
+    });
+}
+
+/// Remember rows that were added to memory while their log record waits.
+pub(super) fn note_deferred_insert(collection: &str, ids: &[EntityId]) {
+    DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(pending) = guard.as_mut() else {
+            return;
+        };
+        match pending.inserted.last_mut() {
+            Some((last, rows)) if last == collection => rows.extend_from_slice(ids),
+            _ => pending
+                .inserted
+                .push((collection.to_string(), ids.to_vec())),
+        }
     });
 }
 
@@ -367,7 +390,7 @@ fn capture_deferred_store_wal_actions(actions: Vec<StoreWalAction>) -> bool {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
         if let Some(pending) = guard.as_mut() {
-            pending.extend(actions);
+            pending.actions.extend(actions);
             true
         } else {
             false
@@ -380,9 +403,7 @@ fn deferred_store_wal_capture_active() -> bool {
 }
 
 fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
-    DEFERRED_STORE_WAL_ACTIONS.with(|cell| DeferredStoreWalActions {
-        actions: cell.borrow_mut().take().unwrap_or_default(),
-    })
+    DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow_mut().take().unwrap_or_default())
 }
 
 #[derive(Debug)]
