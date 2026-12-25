@@ -119,7 +119,7 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // declared route always has a live handler behind it.
 
 fn metrics_scrape(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_metrics())
+    Some(server.metrics_for_probe(crate::runtime::probe_answers::METRICS_WAIT))
 }
 
 fn prometheus_query_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

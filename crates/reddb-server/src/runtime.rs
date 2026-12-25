@@ -1371,6 +1371,7 @@ struct RuntimeInner {
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
     pub(crate) memory_line: memory_line::MemoryLine,
     memory_count: memory_accounting::LastCount,
+    probe_answers: probe_answers::ProbeAnswers,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -2459,6 +2460,7 @@ mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
+pub(crate) mod probe_answers;
 pub mod query_audit;
 pub(crate) mod query_budget;
 pub(crate) mod query_exec;
