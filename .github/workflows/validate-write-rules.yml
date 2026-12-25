@@ -1,0 +1,67 @@
+name: Validate write rules
+on:
+  push:
+    branches: [validate/write-rules]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+jobs:
+  test:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [all]
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - name: Prepare
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          echo "TMPDIR=$RUNNER_TEMP/tests" >> "$GITHUB_ENV"
+      - name: With the change
+        shell: bash
+        run: cargo nextest run -p reddb-io-server -p reddb-io-engine -p reddb-io-rql --locked --profile ci --no-fail-fast -E 'test(whole_list) | test(unique) | test(insert) | test(bulk) | test(upsert) | test(conflict) | test(patch) | test(keyed) | test(fault) | test(pager) | test(recovery) | test(checkpoint_undo) | test(grpc) | test(redwire) | test(rows_with_the_same_key) | test(rows_that_exchange) | test(refused) | test(panic) | test(rpc_stdio) | binary(generated_columns_are_not_written) | binary(copy_from_file) | binary(declared_type_persistence) | test(generated) | test(dump) | test(merge) | binary(enum_lists) | binary(virtual_columns_in_writes) | binary(runtime_query_behavior) | test(between) | test(foreign_key) | test(copy) | test(insert_select)'
+      - name: Dump and restore
+        if: always()
+        shell: bash
+        run: |
+          cargo build --locked --bin red
+          REDDB_BINARY_PATH="$PWD/target/debug/red" python3 tests/cli_dump_restore.py
+      - name: Format
+        if: always()
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: always()
+        shell: bash
+        run: |
+          git checkout -q -- crates
+          cargo clippy --locked --all -- -D warnings
