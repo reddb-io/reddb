@@ -42,6 +42,10 @@ const OFF_LOCK_FINAL_CUT_HANDOFF_MAX: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
 /// With more the checkpoint copies the collection again, all of it in its hold.
 const CHANGES_IN_HOLD_MAX: usize = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 16;
+/// Pages of a copy that wait in memory for the disk: 64 MB.
+const STAGED_PAGES_IN_MEMORY_MAX: usize = 4_096;
+/// Pages written to the disk in one go: 16 MB. Reads of the file wait for it.
+const WRITTEN_BACK_AT_ONCE: usize = 1_024;
 /// What a statement waits first where the copy does not keep up.
 const COPY_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(12);
 
@@ -110,6 +114,12 @@ pub(super) fn set_catchup_pass_hook(
         *slot.borrow_mut() = Some(Box::new(hook));
     });
     CatchupPassHookGuard
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most pages that a copy of this thread left for the publication.
+    static PAGES_LEFT_FOR_THE_HOLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -2136,12 +2146,44 @@ impl UnifiedStore {
         #[cfg(test)]
         fire_staged_change_hook();
         running.complete = true;
+        drop(running);
+        // A smaller cache writes pages itself, and leaves their sync to others.
+        let keep = STAGED_PAGES_IN_MEMORY_MAX.min(pager.cache_target() / 4);
+        self.write_back_staged_pages(keep)
+    }
+
+    /// Bring pages of the copy to the disk, a few at a time, until at most
+    /// `keep` are left in memory. The next catalog is published with the
+    /// writers waiting, and forces out every page that is still there: the
+    /// 1.2 GB of one copy took seven seconds.
+    fn write_back_staged_pages(&self, keep: usize) -> Result<(), StoreError> {
+        let pager = self.pager.as_ref().expect("paged checkpoint");
+        // Counted, so that pages others change meanwhile do not keep it here.
+        let rounds = pager.dirty_page_count() / WRITTEN_BACK_AT_ONCE + 1;
+        for _ in 0..rounds {
+            if pager.dirty_page_count() <= keep {
+                break;
+            }
+            let written = pager
+                .flush_some_dirty(WRITTEN_BACK_AT_ONCE)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            if written == 0 {
+                break;
+            }
+        }
         Ok(())
     }
 
     /// End the epoch that `change_staged_trees` left open, if it is still.
     fn end_staged_changes(&self) -> Result<(), StoreError> {
+        self.write_back_staged_pages(0)?;
         let _publication = self.vault_publication_lock.lock();
+        let _timing = super::impl_pages::CheckpointPhase::start("end_staged_changes", "");
+        #[cfg(test)]
+        PAGES_LEFT_FOR_THE_HOLD.with(|left| {
+            let pager = self.pager.as_ref().expect("paged checkpoint");
+            left.set(left.get().max(pager.dirty_page_count()));
+        });
         self.end_prewrite_epoch()
     }
 
@@ -3871,10 +3913,16 @@ mod tests {
                             .expect("an INSERT waits for the pages of the copy");
                     }))
                 });
+                PAGES_LEFT_FOR_THE_HOLD.with(|left| left.set(0));
                 rt.checkpoint().expect("checkpoint");
                 assert!(
                     STAGED_CHANGE_HOOK.with(|slot| slot.borrow().is_none()),
                     "nothing was copied ahead"
+                );
+                assert_eq!(
+                    PAGES_LEFT_FOR_THE_HOLD.with(std::cell::Cell::get),
+                    0,
+                    "pages of the copy are written with the writers waiting"
                 );
                 rt.graceful_shutdown(false).expect("shutdown");
             }
