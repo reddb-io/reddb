@@ -759,33 +759,16 @@ impl crate::RedDBRuntime {
         self.checkpoint_when_due_for(0, CheckpointBoundary::PostCommit, Some(scope))
     }
 
-    /// After an autocommit UPDATE, with none of its locks held: a very large
-    /// one asks for a save. Until the next save the log has all of its rows,
-    /// and a start after a crash reads every one of them from there. No
-    /// statement asks for it by volume, because the list of changed rows has
-    /// overflowed: it would come by memory pressure or by time.
-    pub(super) fn save_after_large_update(&self, collection: &str, rows: u64) {
-        // The rows it had in memory are free, but the allocator keeps their
-        // pages for this thread. A save needs memory on another one.
+    /// After an autocommit UPDATE, with none of its locks held. The rows that a
+    /// large one had in memory are free, but the allocator keeps their pages
+    /// for this thread, and the next save needs memory on another one.
+    pub(super) fn give_memory_back_after_update(&self, rows: u64) {
         if rows > MEMORY_GIVEN_BACK_FROM_ROWS {
             let accounting = self.memory_accounting();
             super::allocator_pressure::release_unused_pages_now(
                 accounting.total_used_bytes(),
                 accounting.budget().resolved_bytes,
             );
-        }
-        let store = self.inner.db.snapshot().store();
-        if self.current_xid().is_some()
-            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-        {
-            return;
-        }
-        let Some(tasks) = self.background_tasks.as_ref().filter(|t| !t.is_stopped()) else {
-            return;
-        };
-        if let Some(handoff) = store.claim_save_after(collection, rows) {
-            // Refused only while the server stops, and a stop saves anyway.
-            drop(tasks.enqueue_volume_delta(&self.inner, handoff));
         }
     }
 

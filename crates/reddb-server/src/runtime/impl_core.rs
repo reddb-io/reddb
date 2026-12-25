@@ -1566,7 +1566,7 @@ impl RedDBRuntime {
                         || self.execute_update(query, update),
                     )
                 })
-                .inspect(|done| self.save_after_large_update(&update.table, done.affected_rows)),
+                .inspect(|done| self.give_memory_back_after_update(done.affected_rows)),
             QueryExpr::Delete(ref delete) => self
                 .with_active_write_collection(&delete.table, || {
                     self.execute_delete_statement(query, delete)
@@ -4530,7 +4530,7 @@ impl RedDBRuntime {
                         || self.execute_update(query_str, update),
                     )
                 })
-                .inspect(|done| self.save_after_large_update(&update.table, done.affected_rows)),
+                .inspect(|done| self.give_memory_back_after_update(done.affected_rows)),
             QueryExpr::Delete(ref delete) => self
                 .with_active_write_collection(&delete.table, || {
                     self.execute_delete_statement(query_str, delete)

@@ -2284,33 +2284,6 @@ impl UnifiedStore {
         })
     }
 
-    /// The lease for a checkpoint right after a statement that changed `rows`
-    /// rows of `collection`: more than fit in a delta, so it copies the whole
-    /// collection, and enough of them that the copy costs less than the
-    /// statement did. `None` too if one is on its way.
-    pub(crate) fn claim_save_after(
-        self: &Arc<Self>,
-        collection: &str,
-        rows: u64,
-    ) -> Option<VolumeDeltaHandoff> {
-        self.pager.as_ref()?;
-        if rows <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 {
-            return None;
-        }
-        let collection = Self::canonical_collection(collection);
-        let stored = self.get_collection(collection)?.count() as u64;
-        if rows.saturating_mul(COPIED_ROWS_PER_UPDATED_ROW) < stored
-            || !self.volume_deltas.try_claim(collection)
-        {
-            return None;
-        }
-        Some(VolumeDeltaHandoff {
-            store: Arc::clone(self),
-            collection: collection.to_owned(),
-            completed: false,
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn claim_volume_delta_handoff_for_test(
         self: &Arc<Self>,
