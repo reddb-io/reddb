@@ -343,11 +343,18 @@ fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
     let hook = {
         let workload = Arc::clone(&workload);
         let gaps = Arc::clone(&gaps);
+        let paged = Arc::clone(&paged);
         move || {
-            let gap = gaps.fetch_add(1, Ordering::AcqRel) as i64;
-            if gap >= 3 {
+            // One at the start, and two when the slices have made room.
+            let gap = gaps.load(Ordering::Acquire) as i64;
+            let written = paged
+                .volume_deltas
+                .slice_progress("scores")
+                .map_or(0.0, |progress| progress.written);
+            if gap >= 3 || written < gap as f64 * 0.35 {
                 return;
             }
+            gaps.fetch_add(1, Ordering::AcqRel);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let first = 10_000 + gap * 2_000;
@@ -361,7 +368,7 @@ fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
     take_republished_collections();
     store.checkpoint().expect("checkpoint in slices");
     super::checkpoint_slices::BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
-    assert!(gaps.load(Ordering::Acquire) >= 3);
+    assert_eq!(gaps.load(Ordering::Acquire), 3);
     assert_eq!(waits(), 0, "statements that waited for the checkpoint");
     assert_eq!(take_republished_collections(), Vec::<String>::new());
     drop(in_flight);
@@ -508,7 +515,7 @@ fn a_statement_without_room_goes_on_when_the_slices_begin() {
         let waiting = scope.spawn(|| paged.wait_for_volume_delta_or_slices("scores", limit));
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!waiting.is_finished(), "nothing has made room yet");
-        paged.volume_deltas.begin_list("scores", Vec::new());
+        paged.volume_deltas.begin_list("scores", Vec::new(), 0);
         waiting.join().expect("statement");
     });
     assert!(
@@ -517,6 +524,54 @@ fn a_statement_without_room_goes_on_when_the_slices_begin() {
     );
     paged.volume_deltas.end_slices("scores");
     drop(in_flight);
+}
+
+/// Writers that are faster than the slices filled the room for the next delta
+/// and then stood still until the last slice. Each slice makes some room.
+#[test]
+fn a_statement_without_room_waits_for_a_slice_and_not_for_the_last_one() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("room.rdb"));
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.insert(0..40_000);
+    store.checkpoint().expect("first checkpoint");
+    let paged = store.db().store();
+    let manager = paged.get_collection("scores").expect("collection");
+    let limit = std::time::Duration::from_secs(60);
+    let pace = || paged.pace_in_flight_volume_deltas(|name| name == "scores", limit);
+    paged
+        .volume_deltas
+        .begin_list("scores", manager.checkpoint_revisions(), 0);
+    // A quarter of the room is open, and this takes more than that.
+    pace();
+    workload.add(0..2_000, 100);
+    let waits = || paged.volume_delta_telemetry().handoff_headroom_waits;
+    assert_eq!(waits(), 0);
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(pace);
+        let still_waits = || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            !waiting.is_finished()
+        };
+        assert!(still_waits(), "no slice has made room yet");
+        paged.volume_deltas.note_slice("scores", 1, 1_000);
+        assert!(still_waits(), "a thousandth of the room isn't enough");
+        paged.volume_deltas.note_slice("scores", 500, 1_000);
+        waiting.join().expect("statement");
+    });
+    assert!(
+        started.elapsed() < limit / 2,
+        "it waited for the last slice"
+    );
+    assert_eq!(waits(), 1, "one statement that waited for two slices");
+    paged.volume_deltas.end_slices("scores");
+    check(&store, &workload.rows, "after the wait");
+    store.graceful_shutdown(false).expect("shutdown");
 }
 
 /// Run `between` on another thread in the gap after slice `at`.
