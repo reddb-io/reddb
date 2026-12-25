@@ -183,7 +183,14 @@ pub fn try_sort_records_by_order_by_with_host<H: FallibleOrderingHost>(
     table_name: Option<&str>,
     table_alias: Option<&str>,
 ) -> Result<(), H::Error> {
-    if order_by.is_empty() || records.len() < 2 {
+    if order_by.is_empty() || records.is_empty() {
+        return Ok(());
+    }
+    if let [record] = records.as_slice() {
+        // A single row needs no sorting, but computing its sort key can fail.
+        for expr in order_by.iter().filter_map(|clause| clause.expr.as_ref()) {
+            host.try_evaluate_expression(expr, record)?;
+        }
         return Ok(());
     }
 

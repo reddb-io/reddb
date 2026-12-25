@@ -934,7 +934,8 @@ impl<'a> KvAtomicOps<'a> {
         let current: i64 = match existing.as_ref() {
             None => 0,
             Some((reddb_types::Value::Integer(n), _)) => *n,
-            Some((reddb_types::Value::Float(f), _)) => *f as i64,
+            Some((reddb_types::Value::Float(f), _)) => reddb_types::types::f64_to_i64(*f)
+                .ok_or_else(|| RedDBError::Internal(format!("INCR overflow: {f} + {by}")))?,
             Some((other, _)) => {
                 return Err(RedDBError::Internal(format!(
                     "INCR on non-integer value: {:?}",

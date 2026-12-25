@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
+use reddb_server::replication::ReplicationConfig;
 use reddb_server::storage::backend::{BackendError, LocalBackend, RemoteBackend};
 use reddb_server::storage::wal::PointInTimeRecovery;
 use reddb_server::{RedDBOptions, RedDBRuntime};
@@ -334,4 +335,287 @@ fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() 
             .len(),
         1
     );
+}
+
+#[test]
+fn a_primary_restores_to_a_time_between_two_backups() {
+    let directory = tempfile::tempdir().expect("test directory");
+    let folder = |name: &str| {
+        let folder = directory.path().join(name);
+        std::fs::create_dir_all(&folder).expect("folder");
+        folder
+    };
+    let remote = folder("remote");
+    let snapshots = format!("{}/", remote.join("snapshots").display());
+    let wal = format!("{}/", remote.join("wal").display());
+    let backend = Arc::new(LocalBackend);
+    let options = RedDBOptions::persistent(folder("source").join("data.rdb"))
+        .with_replication(ReplicationConfig::primary())
+        .with_remote_backend(backend.clone(), remote.join("head.rdb").to_string_lossy())
+        .with_metadata("red.config.backup.snapshot_prefix", &snapshots)
+        .with_metadata("red.config.wal.archive.prefix", &wal)
+        .with_metadata(
+            "red.config.backup.head_key",
+            remote.join("HEAD.json").to_string_lossy(),
+        );
+    let primary = RedDBRuntime::with_options(options).expect("primary");
+    // A database of an older version has this, and its log went to another folder.
+    primary.db().store().set_config_tree(
+        "wal",
+        &reddb_server::json!({ "archive": reddb_server::json!({ "prefix": "wal/" }) }),
+    );
+    // Changes and backups must not share a millisecond with the chosen times.
+    let now = || {
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+        wait();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time");
+        wait();
+        now.as_millis() as u64
+    };
+    let run = |sql: &str| primary.execute_query(sql).expect("write");
+    run("CREATE TABLE orders (id INTEGER, note TEXT)");
+    let mut times = Vec::new();
+    // Three backups with two inserts each, and one time after every insert.
+    for id in 1..=6 {
+        run(&format!(
+            "INSERT INTO orders (id, note) VALUES ({id}, 'order {id}')"
+        ));
+        times.push((now(), id));
+        if id % 2 == 0 {
+            assert!(primary.trigger_backup().expect("backup").uploaded);
+        }
+    }
+    // The first backup was made after the second insert.
+    for (time, last) in times.into_iter().filter(|(_, id)| *id > 2) {
+        let path = folder(&format!("restored-{last}")).join("data.rdb");
+        PointInTimeRecovery::new(backend.clone(), &snapshots, &wal)
+            .restore_to(time, &path)
+            .unwrap_or_else(|error| panic!("restore to order {last}: {error}"));
+        let restored =
+            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
+        let found = restored
+            .execute_query("SELECT id, note FROM orders ORDER BY id")
+            .expect("read")
+            .result
+            .records
+            .iter()
+            .map(|row| (row.get("id").cloned(), row.get("note").cloned()))
+            .collect::<Vec<_>>();
+        let expected = (1..=last)
+            .map(|id| {
+                (
+                    Some(reddb_types::Value::Integer(id)),
+                    Some(reddb_types::Value::text(format!("order {id}"))),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected, "restored to order {last}");
+    }
+}
+
+/// The notes of the restored orders, and the warning.
+fn restored_orders(
+    recovery: &PointInTimeRecovery,
+    time: u64,
+    path: &Path,
+) -> Result<(usize, Option<String>), BackendError> {
+    let report = recovery.restore_to(time, path)?;
+    let restored = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
+    let rows = restored
+        .execute_query("SELECT id FROM orders")
+        .expect("read")
+        .result
+        .len();
+    Ok((rows, report.warning))
+}
+
+fn backup_options(source: &Path, remote: &Path, replication: ReplicationConfig) -> RedDBOptions {
+    RedDBOptions::persistent(source.join("data.rdb"))
+        .with_replication(replication)
+        .with_remote_backend(
+            Arc::new(LocalBackend),
+            remote.join("head.rdb").to_string_lossy(),
+        )
+        .with_metadata(
+            "red.config.backup.snapshot_prefix",
+            format!("{}/", remote.join("snapshots").display()),
+        )
+        .with_metadata(
+            "red.config.wal.archive.prefix",
+            format!("{}/", remote.join("wal").display()),
+        )
+        .with_metadata(
+            "red.config.backup.head_key",
+            remote.join("HEAD.json").to_string_lossy(),
+        )
+}
+
+/// Three backups with one more order each. Returns a time between the last two.
+fn three_backups(source: &Path, remote: &Path, replication: ReplicationConfig) -> u64 {
+    let options = backup_options(source, remote, replication);
+    let server = RedDBRuntime::with_options(options).expect("server");
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut between = 0;
+    server
+        .execute_query("CREATE TABLE orders (id INTEGER)")
+        .expect("table");
+    for id in 1..=3 {
+        server
+            .execute_query(&format!("INSERT INTO orders (id) VALUES ({id})"))
+            .expect("order");
+        if id == 3 {
+            wait();
+            between = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_millis() as u64;
+        }
+        wait();
+        assert!(server.trigger_backup().expect("backup").uploaded);
+        wait();
+    }
+    between
+}
+
+/// Removes the newest file of a backup folder and its description.
+fn remove_newest(folder: &Path, is_wanted: fn(&str) -> bool, order: fn(&str) -> u64) {
+    let newest = std::fs::read_dir(folder)
+        .expect("backup folder")
+        .map(|entry| entry.expect("entry").path().to_string_lossy().into_owned())
+        .filter(|path| is_wanted(path))
+        .max_by_key(|path| order(path))
+        .expect("newest file");
+    let name = Path::new(&newest).file_name().expect("name").to_owned();
+    for entry in std::fs::read_dir(folder).expect("backup folder") {
+        let path = entry.expect("entry").path();
+        let found = path.file_name().expect("name").to_string_lossy();
+        if found.starts_with(&*name.to_string_lossy()) {
+            std::fs::remove_file(&path).expect("remove");
+        }
+    }
+}
+
+fn remove_newest_snapshot(remote: &Path) {
+    remove_newest(
+        &remote.join("snapshots"),
+        |path| reddb_file::parse_archived_snapshot_key(path).is_some(),
+        |path| {
+            reddb_file::parse_archived_snapshot_key(path)
+                .expect("snapshot")
+                .1
+        },
+    );
+}
+
+#[test]
+fn a_restore_without_a_part_of_the_backup_is_refused() {
+    let directory = tempfile::tempdir().expect("test directory");
+    let folder = |name: &str| {
+        let folder = directory.path().join(name);
+        std::fs::create_dir_all(&folder).expect("folder");
+        folder
+    };
+    let restore = |remote: &Path, time: u64, name: &str, allow: bool| {
+        let recovery = PointInTimeRecovery::new(
+            Arc::new(LocalBackend),
+            format!("{}/", remote.join("snapshots").display()),
+            format!("{}/", remote.join("wal").display()),
+        )
+        .with_head_key(remote.join("HEAD.json").to_string_lossy())
+        .allow_incomplete(allow);
+        let path = folder(name).join("data.rdb");
+        let result = restored_orders(&recovery, time, &path);
+        // A refused restore must not touch the database that is there.
+        assert_eq!(path.exists(), result.is_ok(), "{name}");
+        result
+    };
+    let refused = |result: Result<(usize, Option<String>), BackendError>, name: &str| {
+        let error = result.expect_err(name).to_string();
+        assert!(error.contains("would not be complete"), "{name}: {error}");
+        assert!(error.contains("--allow-incomplete"), "{name}: {error}");
+    };
+    let incomplete = |result: Result<(usize, Option<String>), BackendError>, name: &str| {
+        let (rows, warning) = result.expect(name);
+        assert_eq!(rows, 2, "{name}");
+        assert!(warning.expect(name).contains("not complete"), "{name}");
+    };
+
+    let remote = folder("primary-backups");
+    let between = three_backups(&folder("primary"), &remote, ReplicationConfig::primary());
+    assert_eq!(
+        restore(&remote, 0, "newest", false).expect("newest"),
+        (3, None)
+    );
+    // The change that made this time complete is the last one, so the log ends there.
+    assert_eq!(
+        restore(&remote, between, "between", false).expect("between"),
+        (3, None)
+    );
+    remove_newest_snapshot(&remote);
+    // The log still has everything.
+    assert_eq!(
+        restore(&remote, 0, "from-the-log", false).expect("from the log"),
+        (3, None)
+    );
+    remove_newest(
+        &remote.join("wal"),
+        |path| reddb_file::parse_archived_wal_segment_key(path).is_some(),
+        |path| {
+            reddb_file::parse_archived_wal_segment_key(path)
+                .expect("segment")
+                .1
+        },
+    );
+    refused(restore(&remote, 0, "no-log", false), "no log");
+    refused(restore(&remote, between, "no-log-2", false), "no log, time");
+    incomplete(restore(&remote, 0, "allowed", true), "allowed");
+    incomplete(
+        restore(&remote, between, "allowed-2", true),
+        "allowed, time",
+    );
+    // An old backup, or one whose description is lost.
+    std::fs::remove_file(remote.join("HEAD.json")).expect("remove the description");
+    let (rows, warning) = restore(&remote, 0, "unknown", false).expect("no description");
+    assert_eq!(rows, 2);
+    assert!(warning.expect("warning").contains("nobody can say"));
+
+    let remote = folder("single-backups");
+    let between = three_backups(&folder("single"), &remote, ReplicationConfig::standalone());
+    assert_eq!(
+        restore(&remote, 0, "single", false).expect("single"),
+        (3, None)
+    );
+    let (rows, warning) = restore(&remote, between, "single-2", false).expect("single, time");
+    assert_eq!(rows, 2);
+    assert!(warning.expect("warning").contains("nobody can say"));
+    // A server with an empty folder restores itself.
+    let start = |name: &str| {
+        let folder = folder(name);
+        let options = backup_options(&folder, &remote, ReplicationConfig::standalone());
+        let started = RedDBRuntime::with_options(options).map(|server| {
+            server
+                .execute_query("SELECT id FROM orders")
+                .expect("read")
+                .result
+                .len()
+        });
+        assert_eq!(folder.join("data.rdb").exists(), started.is_ok(), "{name}");
+        started.map_err(|error| error.to_string())
+    };
+    assert_eq!(start("start"), Ok(3));
+    remove_newest_snapshot(&remote);
+    refused(
+        restore(&remote, 0, "single-3", false),
+        "single, no snapshot",
+    );
+    incomplete(restore(&remote, 0, "single-4", true), "single, allowed");
+    let error = start("start-2").expect_err("no newest backup");
+    assert!(error.contains("would not be complete"), "{error}");
+    assert!(error.contains("RED_RESTORE_INCOMPLETE=true"), "{error}");
+    remove_newest_snapshot(&remote);
+    remove_newest_snapshot(&remote);
+    let error = start("start-3").expect_err("no backup at all");
+    assert!(error.contains("is missing"), "{error}");
 }
