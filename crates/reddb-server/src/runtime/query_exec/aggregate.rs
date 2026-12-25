@@ -1551,6 +1551,7 @@ fn aggregate_rows(
                 }
                 if !bitmap_handled && !doc_agg_handled {
                     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
+                    use reddb_engine::storage::manager::PinnedBackingView;
 
                     let fence_spec = hypertable.as_ref().filter(|_| {
                         !table_masked
@@ -1574,30 +1575,33 @@ fn aggregate_rows(
                             table_alias,
                         ) {
                             let mut cb_err: Option<RedDBError> = None;
-                            let run_result = manager.try_with_pinned_backing(|view| {
+                            let plan = |view: &PinnedBackingView<'_>| {
                                 let Some(fence) = ht_cache::lookup_cached_fence(
                                     table_name,
                                     &spec.time_column,
                                     view,
                                 ) else {
                                     should_learn_fence = true;
-                                    return Ok(false);
+                                    return Ok(None);
                                 };
+                                Ok(match window_opt {
+                                    None => {
+                                        Some((Vec::new(), fence.blocks.len(), fence.blocks.len()))
+                                    }
+                                    Some((low_ts, high_ts)) => {
+                                        ht_cache::plan_windowed_block_spans(&fence, low_ts, high_ts)
+                                            .map(|plan| {
+                                                (plan.spans, plan.total_blocks, plan.skipped_blocks)
+                                            })
+                                    }
+                                })
+                            };
+                            let run_result = manager.try_walk_pinned_backing(plan, |view, planned| {
+                                let (spans, total_blocks, skipped_blocks) = planned;
                                 let resident_ids = view.resident_identities();
                                 let resident_set: std::collections::HashSet<
                                     crate::storage::EntityId,
                                 > = resident_ids.iter().copied().collect();
-                                let (spans, total_blocks, skipped_blocks) = match window_opt {
-                                    None => (Vec::new(), fence.blocks.len(), fence.blocks.len()),
-                                    Some((low_ts, high_ts)) => {
-                                        let Some(plan) = ht_cache::plan_windowed_block_spans(
-                                            &fence, low_ts, high_ts,
-                                        ) else {
-                                            return Ok(false);
-                                        };
-                                        (plan.spans, plan.total_blocks, plan.skipped_blocks)
-                                    }
-                                };
                                 let cancel =
                                     crate::runtime::query_budget::QueryCancellationHandle::capture(
                                     );
@@ -1610,7 +1614,7 @@ fn aggregate_rows(
                                     db: &RedDB,
                                     table_name: &str,
                                     manager: &crate::storage::unified::SegmentManager,
-                                    view: &reddb_engine::storage::manager::PinnedBackingView<'_>,
+                                    view: &PinnedBackingView<'_>,
                                     resident_ids: &[crate::storage::EntityId],
                                     limit_id: Option<crate::storage::EntityId>,
                                     res_idx: &mut usize,

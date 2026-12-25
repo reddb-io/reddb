@@ -256,6 +256,7 @@ fn try_scan_hypertable_filtered_top_k_records(
     entity_count: usize,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
+    use reddb_engine::storage::manager::PinnedBackingView;
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashSet};
 
@@ -367,20 +368,32 @@ fn try_scan_hypertable_filtered_top_k_records(
     };
 
     let mut cb_err: Option<RedDBError> = None;
-    let outcome = manager.try_with_pinned_backing(|view| {
-        let Some(fence) =
-            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view)?
-        else {
-            return Ok(None);
-        };
+    let usable = |fence: &ht_cache::HypertableBlockFence, total_entities: u64| {
         // Fence learning accepts only exact i64 timestamps. An aggregate can
         // publish a partial fence, leaving an unseen NULL that would sort first.
-        if first_clause.nulls_first && fence.total_rows != view.total_entities() {
-            return Ok(None);
-        }
-        if fence.is_top_k_auto_disabled() || fence.blocks.len() < 4 {
-            return Ok(None);
-        }
+        !(first_clause.nulls_first && fence.total_rows != total_entities)
+            && !fence.is_top_k_auto_disabled()
+            && fence.blocks.len() >= 4
+    };
+    let plan = |view: &PinnedBackingView<'_>| {
+        let cached = ht_cache::lookup_cached_fence(table_name, &spec.time_column, view);
+        Ok(cached
+            .as_ref()
+            .is_none_or(|fence| usable(fence, view.total_entities()))
+            .then_some(cached))
+    };
+    let outcome = manager.try_walk_pinned_backing(plan, |view, cached| {
+        let fence = match cached {
+            Some(fence) => fence,
+            None => {
+                let built =
+                    ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view)?;
+                let Some(fence) = built.filter(|fence| usable(fence, view.total_entities())) else {
+                    return Ok(None);
+                };
+                fence
+            }
+        };
 
         let mut top_ts: BinaryHeap<Reverse<i64>> = BinaryHeap::with_capacity(top_k + 1);
         let mut candidates: Vec<(i64, crate::storage::EntityId, UnifiedRecord)> =

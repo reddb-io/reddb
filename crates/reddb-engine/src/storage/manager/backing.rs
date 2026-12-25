@@ -203,57 +203,101 @@ impl BaseWalk {
     }
 }
 
-/// Borrowed view of a collection's pinned immutable backing generation and
-/// live overlay under `self.backing.read()`.
+/// Borrowed view of a collection's pinned immutable backing generation and its
+/// overlay of rows in memory, for a derived accelerator (such as the Frozen
+/// RDOC Document Bitmap-Cache) that learns leaf/row bitmaps or skips empty
+/// leaves while merging the overlay in strict ascending `EntityId` order.
 ///
-/// Holding the backing read lock prevents in-place backing replacement while a
-/// derived accelerator (such as the Frozen RDOC Document Bitmap-Cache) learns
-/// leaf/row bitmaps or skips empty leaves while merging resident overlay rows
-/// in strict ascending `EntityId` order.
+/// Either the caller holds the base's lock (`try_with_pinned_backing`), or the
+/// view is of one moment and holds none (the walk of `try_walk_pinned_backing`).
 pub struct PinnedBackingView<'a> {
     manager: &'a SegmentManager,
-    backing: &'a BackingRead,
+    base: ViewedBase<'a>,
+    root_page: u32,
+    total_entities: u64,
+    backing_revision: u64,
+}
+
+enum ViewedBase<'a> {
+    Locked(&'a BackingRead),
+    Walk(&'a BaseWalk),
+}
+
+impl<'a> PinnedBackingView<'a> {
+    /// Under the base's lock, so the revision is the one of `backing`.
+    fn locked(manager: &'a SegmentManager, backing: &'a BackingRead) -> Self {
+        Self {
+            manager,
+            root_page: backing.root_page,
+            total_entities: backing.total_entities,
+            backing_revision: manager.backing_revision(),
+            base: ViewedBase::Locked(backing),
+        }
+    }
 }
 
 impl PinnedBackingView<'_> {
     #[inline]
     pub fn source(&self) -> &Arc<dyn CollectionRead + Send + Sync> {
-        &self.backing.source
+        match &self.base {
+            ViewedBase::Locked(backing) => &backing.source,
+            ViewedBase::Walk(walk) => &walk.source,
+        }
     }
 
     #[inline]
     pub fn root_page(&self) -> u32 {
-        self.backing.root_page
+        self.root_page
     }
 
     #[inline]
     pub fn total_entities(&self) -> u64 {
-        self.backing.total_entities
+        self.total_entities
     }
 
     #[inline]
     pub fn format_version(&self) -> u32 {
-        self.backing.format_version
+        match &self.base {
+            ViewedBase::Locked(backing) => backing.format_version,
+            ViewedBase::Walk(walk) => walk.format_version,
+        }
     }
 
     #[inline]
     pub fn read_bytes_max(&self) -> usize {
-        self.backing.read_bytes_max
+        match &self.base {
+            ViewedBase::Locked(backing) => backing.read_bytes_max,
+            ViewedBase::Walk(walk) => walk.read_bytes_max,
+        }
     }
 
+    /// The revision of the base that is viewed.
     #[inline]
     pub fn backing_revision(&self) -> u64 {
-        self.manager.backing_revision()
+        self.backing_revision
+    }
+
+    /// Whether the viewed base is still the installed one. What a walk learned
+    /// about an older one is of no use to later reads.
+    #[inline]
+    pub fn is_installed(&self) -> bool {
+        self.backing_revision == self.manager.backing_revision()
     }
 
     #[inline]
     pub fn is_removed(&self, id: EntityId) -> bool {
-        self.backing.removed.contains(&id)
+        match &self.base {
+            ViewedBase::Locked(backing) => backing.removed.contains(&id),
+            ViewedBase::Walk(walk) => walk.removed.contains(&id),
+        }
     }
 
     /// Sorted, deduplicated resident overlay entity IDs shadowing or augmenting
     /// the published immutable base.
     pub fn resident_identities(&self) -> Vec<EntityId> {
+        if let ViewedBase::Walk(walk) = &self.base {
+            return walk.resident.clone();
+        }
         let mut identities = Vec::new();
         self.manager.for_each_entity(|entity| {
             identities.push(entity.id);
@@ -273,8 +317,8 @@ impl PinnedBackingView<'_> {
         limit_bytes: usize,
         visit: impl FnOnce(&UnifiedEntity) -> bool,
     ) -> Result<Option<bool>, StoreError> {
-        let effective_limit = limit_bytes.min(self.backing.read_bytes_max);
-        let result = self.manager.get_with(id, |entity| {
+        let effective_limit = limit_bytes.min(self.read_bytes_max());
+        let visit = |entity: &UnifiedEntity| {
             let required_bytes = crate::storage::memory_size::entity_bytes(entity);
             if required_bytes > effective_limit {
                 return Err(StoreError::ReadLimitExceeded {
@@ -283,7 +327,11 @@ impl PinnedBackingView<'_> {
                 });
             }
             Ok(visit(entity))
-        });
+        };
+        let result = match &self.base {
+            ViewedBase::Locked(_) => self.manager.get_with(id, visit),
+            ViewedBase::Walk(walk) => walk.get_with(id, visit),
+        };
         result.transpose()
     }
 
@@ -300,8 +348,8 @@ impl PinnedBackingView<'_> {
         project_borrowed_entity_record(
             payload,
             id,
-            self.backing.format_version,
-            limit_bytes.min(self.backing.read_bytes_max),
+            self.format_version(),
+            limit_bytes.min(self.read_bytes_max()),
             spec,
             vocab_cache,
         )
@@ -314,9 +362,8 @@ impl PinnedBackingView<'_> {
         record: &EncodedRecord,
         limit_bytes: usize,
     ) -> Result<UnifiedEntity, StoreError> {
-        let effective_limit = limit_bytes.min(self.backing.read_bytes_max);
-        let (mut entity, _) =
-            record.decode_with_budget(self.backing.format_version, effective_limit)?;
+        let effective_limit = limit_bytes.min(self.read_bytes_max());
+        let (mut entity, _) = record.decode_with_budget(self.format_version(), effective_limit)?;
         self.manager
             .restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(entity)
@@ -644,11 +691,41 @@ impl SegmentManager {
         let Some(backing) = guard.as_ref() else {
             return Ok(None);
         };
+        f(&PinnedBackingView::locked(self, backing)).map(Some)
+    }
+
+    /// A read of the collection that `plan` decides on. `plan` runs under the
+    /// base's lock and must be short. `walk` may take as long as it needs: it
+    /// holds no lock and sees the collection as `plan` saw it.
+    ///
+    /// `Ok(None)` when the collection has no paged backing or `plan` returned
+    /// `None`; only a read that goes on pays for the list of rows in memory.
+    pub fn try_walk_pinned_backing<P, T>(
+        &self,
+        plan: impl FnOnce(&PinnedBackingView<'_>) -> Result<Option<P>, StoreError>,
+        walk: impl FnOnce(&PinnedBackingView<'_>, P) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let guard = self.backing_for_a_walk();
+        let Some(backing) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let view = PinnedBackingView::locked(self, backing);
+        let Some(planned) = plan(&view)? else {
+            return Ok(None);
+        };
+        let (root_page, total_entities, backing_revision) =
+            (view.root_page, view.total_entities, view.backing_revision);
+        let rows = self.base_walk(backing);
+        drop(guard);
+        let rows = rows.in_id_order();
         let view = PinnedBackingView {
             manager: self,
-            backing,
+            base: ViewedBase::Walk(&rows),
+            root_page,
+            total_entities,
+            backing_revision,
         };
-        f(&view).map(Some)
+        walk(&view, planned).map(Some)
     }
 
     /// Identity of the immutable base currently installed by the host.

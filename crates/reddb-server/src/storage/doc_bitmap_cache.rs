@@ -2412,22 +2412,34 @@ pub(crate) fn try_scan_document_collection_with_geo_region(
         return Ok(DocBitmapScanOutcome::FallbackToRowScan);
     };
     let cache = db.doc_bitmap_cache();
-    let outcome = manager.try_with_pinned_backing(|view| {
-        try_scan_pinned_document_backing(
-            cache,
-            table_name,
-            view,
-            &query,
-            limit_bytes,
-            allow_learn,
-            global_budget,
-            None,
-            |entity| {
-                !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
-                    || visit(entity)
-            },
-        )
-    })?;
+    let outcome = manager.try_walk_pinned_backing(
+        |view| {
+            Ok(plan_document_walk(
+                cache,
+                table_name,
+                view,
+                &query,
+                allow_learn,
+                global_budget,
+            ))
+        },
+        |view, planned| {
+            walk_document_backing(
+                cache,
+                table_name,
+                view,
+                planned,
+                &query,
+                limit_bytes,
+                global_budget,
+                None,
+                |entity| {
+                    !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
+                        || visit(entity)
+                },
+            )
+        },
+    )?;
     Ok(outcome.unwrap_or(DocBitmapScanOutcome::FallbackToRowScan))
 }
 
@@ -2524,7 +2536,7 @@ pub(crate) fn try_count_document_ge(
 /// Enforces all pilot eligibility guards (rollback switch, paged backing,
 /// `CollectionModel::Document`, non-serializable snapshot, no active tenant or
 /// RLS policy, prunable top-level document filter, and `MemoryPool::IndexMemory`
-/// budget) before delegating to [`SegmentManager::try_with_pinned_backing`].
+/// budget) before delegating to [`SegmentManager::try_walk_pinned_backing`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_scan_document_collection_with_bitmap(
     db: &crate::storage::unified::RedDB,
@@ -2582,12 +2594,14 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
                 .existing_h3_filter_candidate_ids(table_name, table_alias, filter)
                 .filter(|_| snapshot.is_none_or(|ctx| !ctx.writer_began_after(table_name)))
             {
-                let mut used_h3 = false;
-                let _ = manager.try_with_pinned_backing(|view| {
-                    let total = view.total_entities() as usize;
-                    if total >= MIN_DOC_BITMAP_ROWS as usize
-                        && candidate_ids.len().saturating_mul(4) < total.saturating_mul(3)
-                    {
+                let used_h3 = manager.try_walk_pinned_backing(
+                    |view| {
+                        let total = view.total_entities() as usize;
+                        Ok((total >= MIN_DOC_BITMAP_ROWS as usize
+                            && candidate_ids.len().saturating_mul(4) < total.saturating_mul(3))
+                        .then_some(total))
+                    },
+                    |view, total| {
                         visit_sorted_candidate_ids(
                             view,
                             &candidate_ids,
@@ -2599,11 +2613,10 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
                         let skipped = total.saturating_sub(candidate_ids.len()) as u64;
                         record_h3_reuse(0);
                         record_query_hit(0, skipped);
-                        used_h3 = true;
-                    }
-                    Ok(())
-                })?;
-                if used_h3 {
+                        Ok(())
+                    },
+                )?;
+                if used_h3.is_some() {
                     return Ok(DocBitmapScanOutcome::Handled);
                 }
             }
@@ -2615,56 +2628,69 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
     };
     query.prefer_borrowed = borrowed_fallback && query.expr.compares_only_integers();
     let cache = db.doc_bitmap_cache();
-    let outcome = manager.try_with_pinned_backing(|view| {
-        try_scan_pinned_document_backing(
-            cache,
-            table_name,
-            view,
-            &query,
-            limit_bytes,
-            allow_learn,
-            global_budget,
-            observed,
-            |entity| {
-                !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
-                    || visit(entity)
-            },
-        )
-    })?;
+    let outcome = manager.try_walk_pinned_backing(
+        |view| {
+            Ok(plan_document_walk(
+                cache,
+                table_name,
+                view,
+                &query,
+                allow_learn,
+                global_budget,
+            ))
+        },
+        |view, planned| {
+            walk_document_backing(
+                cache,
+                table_name,
+                view,
+                planned,
+                &query,
+                limit_bytes,
+                global_budget,
+                observed,
+                |entity| {
+                    !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
+                        || visit(entity)
+                },
+            )
+        },
+    )?;
     Ok(outcome.unwrap_or(DocBitmapScanOutcome::FallbackToRowScan))
 }
 
-/// Attempt a bitmap-cached scan over a pinned paged Document collection,
-/// merging live resident overlay rows in strict ascending `EntityId` order.
-///
-/// Every surviving candidate (and every resident overlay row) is handed to
-/// `visit`, which MUST still enforce MVCC visibility, RLS/policy, TTL, and
-/// authoritative filter evaluation.
-#[allow(clippy::too_many_arguments)]
-pub fn try_scan_pinned_document_backing(
+/// How a scan of a paged Document collection uses the bitmaps, decided before
+/// it visits any row.
+enum DocumentWalk {
+    Learn {
+        image: (u32, [u8; 32]),
+        budget: usize,
+    },
+    Probe {
+        index: Arc<DocBitmapIndex>,
+        candidates: CandidatePlan,
+    },
+}
+
+/// `None` when the rows are to be read without the bitmaps.
+fn plan_document_walk(
     cache: &DocBitmapCache,
     collection: &str,
     view: &PinnedBackingView<'_>,
     query: &DocBitmapQuery,
-    limit_bytes: usize,
     allow_learn: bool,
     global_budget: usize,
-    mut observed: Option<&mut CountScan>,
-    visit: impl FnMut(&UnifiedEntity) -> bool,
-) -> Result<DocBitmapScanOutcome, StoreError> {
+) -> Option<DocumentWalk> {
     if !doc_bitmap_cache_enabled() {
-        return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+        return None;
     }
     let total_entities = view.total_entities();
     if total_entities < MIN_DOC_BITMAP_ROWS {
-        return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+        return None;
     }
     let source = view.source();
-    let Some(image) = source.sealed_primary_image() else {
-        return Ok(DocBitmapScanOutcome::FallbackToRowScan);
-    };
+    let image = source.sealed_primary_image()?;
     let backing_revision = view.backing_revision();
-    let effective_limit = limit_bytes.min(view.read_bytes_max());
 
     match cache.decide_action(
         collection,
@@ -2675,24 +2701,8 @@ pub fn try_scan_pinned_document_backing(
         allow_learn,
         global_budget,
     ) {
-        AdmissionDecision::SkipToRowScan => Ok(DocBitmapScanOutcome::FallbackToRowScan),
-        AdmissionDecision::Learn { budget } => {
-            let learned = execute_learn_scan(
-                view,
-                image,
-                backing_revision,
-                total_entities,
-                query,
-                effective_limit,
-                budget,
-                observed.as_deref_mut(),
-                visit,
-            )?;
-            if let Some(index) = learned {
-                cache.publish_learned(collection, index, global_budget);
-            }
-            Ok(DocBitmapScanOutcome::Handled)
-        }
+        AdmissionDecision::SkipToRowScan => None,
+        AdmissionDecision::Learn { budget } => Some(DocumentWalk::Learn { image, budget }),
         AdmissionDecision::Probe { index, covered } => {
             let candidates = index.compute_candidates(query, None);
             cache.note_probe_outcome(
@@ -2714,8 +2724,50 @@ pub fn try_scan_pinned_document_backing(
                 if query.geo_count() > 0 && geo_envelope_enabled() {
                     record_hollow_fallback();
                 }
-                return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+                return None;
             }
+            Some(DocumentWalk::Probe { index, candidates })
+        }
+    }
+}
+
+/// Merges the rows in memory in strict ascending `EntityId` order. Every
+/// surviving candidate (and every resident overlay row) is handed to `visit`,
+/// which MUST still enforce MVCC visibility, RLS/policy, TTL, and authoritative
+/// filter evaluation.
+#[allow(clippy::too_many_arguments)]
+fn walk_document_backing(
+    cache: &DocBitmapCache,
+    collection: &str,
+    view: &PinnedBackingView<'_>,
+    planned: DocumentWalk,
+    query: &DocBitmapQuery,
+    limit_bytes: usize,
+    global_budget: usize,
+    observed: Option<&mut CountScan>,
+    visit: impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<DocBitmapScanOutcome, StoreError> {
+    let effective_limit = limit_bytes.min(view.read_bytes_max());
+    match planned {
+        DocumentWalk::Learn { image, budget } => {
+            let learned = execute_learn_scan(
+                view,
+                image,
+                view.backing_revision(),
+                view.total_entities(),
+                query,
+                effective_limit,
+                budget,
+                observed,
+                visit,
+            )?;
+            // A save can install a newer base while the walk runs. Bitmaps of
+            // the older one would only push out those of the newer.
+            if let Some(index) = learned.filter(|_| view.is_installed()) {
+                cache.publish_learned(collection, index, global_budget);
+            }
+        }
+        DocumentWalk::Probe { index, candidates } => {
             let (pages_skipped, rows_skipped) =
                 execute_probe_scan(view, &index, &candidates, effective_limit, observed, visit)?;
             record_query_hit(pages_skipped, rows_skipped);
@@ -2727,9 +2779,9 @@ pub fn try_scan_pinned_document_backing(
                     record_h3_reuse(pages_skipped);
                 }
             }
-            Ok(DocBitmapScanOutcome::Handled)
         }
     }
+    Ok(DocBitmapScanOutcome::Handled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4172,6 +4224,83 @@ mod tests {
             assert_eq!(snap_post.hits_total, snap_pre.hits_total);
             assert_eq!(snap_post.learns_total, snap_pre.learns_total);
         }
+    }
+
+    /// Changes and a save go on beside a filter that learns or uses the
+    /// bitmaps, and the filter doesn't see them (B-1114).
+    #[test]
+    fn a_document_filter_holds_up_neither_writers_nor_a_save() {
+        let _lock = doc_bitmap_override_lock();
+        let dir = tempfile::tempdir().expect("directory");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("filter.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0),
+        )
+        .expect("runtime");
+        rt.execute_query("CREATE DOCUMENT orders").expect("create");
+        for i in 0..240 {
+            rt.execute_query(&format!(
+                r#"INSERT INTO orders DOCUMENT VALUES ({{"score":{i},"region":"sp"}})"#
+            ))
+            .expect("insert");
+        }
+        rt.checkpoint().expect("save");
+        let db = rt.db();
+        let manager = db.store().get_collection("orders").expect("orders");
+        let filter = Filter::Compare {
+            field: FieldRef::TableColumn {
+                table: String::new(),
+                column: "score".into(),
+            },
+            op: CompareOp::Lt,
+            value: Value::Integer(8),
+        };
+        // The rows that the filter was shown. `beside` runs at the first one,
+        // on this thread: a lock held by the filter would never end.
+        let walk = |beside: Option<&str>| {
+            let mut beside = beside;
+            let mut shown = Vec::new();
+            let outcome = try_scan_document_collection_with_bitmap(
+                &db,
+                &manager,
+                "orders",
+                "orders",
+                &filter,
+                None,
+                usize::MAX,
+                true,
+                false,
+                None,
+                |entity| {
+                    if let Some(sql) = beside.take() {
+                        rt.execute_query(sql).expect("write beside the filter");
+                        rt.execute_query(
+                            r#"INSERT INTO orders DOCUMENT VALUES ({"score":2,"region":"rj"})"#,
+                        )
+                        .expect("insert beside the filter");
+                        rt.checkpoint().expect("save beside the filter");
+                    }
+                    shown.push(entity.id);
+                    true
+                },
+            )
+            .expect("filter");
+            (outcome == DocBitmapScanOutcome::Handled).then_some(shown)
+        };
+        // The second filter over the same base learns, and shows every row.
+        assert_eq!(walk(None), None);
+        let learned = walk(Some("DELETE FROM orders WHERE score = 7")).expect("learns");
+        assert_eq!(learned.len(), 240, "the rows from before the changes");
+
+        // Later filters learn the new base and then skip most of its rows.
+        let quiet = (0..20)
+            .find_map(|_| walk(None).filter(|shown| shown.len() < 100))
+            .expect("a filter that uses the bitmaps");
+        assert!(quiet.len() >= 8, "{}", quiet.len());
+        let disturbed = walk(Some("DELETE FROM orders WHERE score = 6"));
+        assert_eq!(disturbed.as_ref(), Some(&quiet));
     }
 
     #[test]
