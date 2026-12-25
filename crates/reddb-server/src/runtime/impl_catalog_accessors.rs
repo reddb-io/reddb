@@ -328,6 +328,10 @@ impl RedDBRuntime {
             checkpoint_phase(started, "wait_for_readers");
             store.await_readers_of_changed_collections(patience);
         }
+        checkpoint_phase(started, "keep_page_images");
+        if repack_collection.is_none() {
+            store.keep_page_images_ahead()?;
+        }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
         checkpoint_phase(started, "wait_for_admission");

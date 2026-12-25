@@ -384,6 +384,37 @@ struct PreparedSecondaryTree {
     sealed: (u32, [u8; 32]),
 }
 
+/// From how many changed rows on a checkpoint has its page images kept ahead.
+/// Below it they are a few syncs' worth, inside the checkpoint or before it.
+const IMAGES_AHEAD_FROM_ROWS: usize = 64;
+
+/// Images per log flush. A commit that arrives meanwhile waits for one flush
+/// at most: 1 MiB.
+const IMAGES_AHEAD_BATCH_PAGES: usize = 64;
+
+/// An ownership epoch opened before the checkpoint that takes it over.
+struct PrewriteStreamGuard<'a> {
+    store: &'a UnifiedStore,
+    pager: &'a Pager,
+    epoch: Option<u64>,
+    page_ids: Vec<u32>,
+    io_failed: bool,
+}
+impl Drop for PrewriteStreamGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(epoch) = self.epoch.take() {
+            if self.io_failed {
+                self.pager.fence_interrupted_ownership();
+                self.store.volume_deltas.fail_prewrite_streaming(epoch);
+            } else {
+                self.store
+                    .volume_deltas
+                    .finish_prewrite_streaming(epoch, std::mem::take(&mut self.page_ids));
+            }
+        }
+    }
+}
+
 impl UnifiedStore {
     fn sparse_delta_trees(&self) -> parking_lot::RwLockReadGuard<'_, HashMap<String, Arc<BTree>>> {
         #[cfg(test)]
@@ -401,6 +432,165 @@ impl UnifiedStore {
                 .expect("sparse preparation blocked publication while waiting for the tree map");
         }
         self.btree_indices.read()
+    }
+
+    /// Open the ownership epoch of the next checkpoint ahead of it, only when
+    /// no other pager mutator or background count build is active. The lock is
+    /// held for the one record that begins the epoch.
+    fn open_prewrite_epoch(
+        &self,
+        pager: &Pager,
+        commit: &StoreCommitCoordinator,
+    ) -> Result<Option<u64>, StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        let _ownership = pager.lock_ownership_mutations();
+        if self.ownership_active_epoch.load(Ordering::Acquire) != 0
+            || !self.volume_deltas.is_prewrite_idle()
+            || !self.count_builds.read().is_empty()
+        {
+            return Ok(None);
+        }
+        let epoch = commit
+            .next_page_ownership_epoch(self)
+            .map_err(StoreError::Io)?;
+        commit
+            .begin_page_ownership_epoch(self, epoch)
+            .map_err(StoreError::Io)?;
+        let started = self.volume_deltas.begin_prewrite_streaming(epoch);
+        debug_assert!(started);
+        Ok(Some(epoch))
+    }
+
+    /// Keep the old images of the row pages the next checkpoint will change,
+    /// and take its block of free pages, while writers still run.
+    ///
+    /// A checkpoint overwrites the leaves of its changed rows in place, and
+    /// the old image of each has to be durable before. With many tables and
+    /// rows spread over them that is a page per changed row: writing those
+    /// images was the longest part of the time the checkpoint held writers.
+    ///
+    /// Writers never change a published page, only a checkpoint does, so an
+    /// image kept now is the one the checkpoint would keep. The checkpoint
+    /// takes the epoch over and keeps the images that are still missing: of
+    /// rows changed since, and of index pages.
+    pub(crate) fn keep_page_images_ahead(&self) -> Result<(), StoreError> {
+        let (Some(pager), Some(commit)) = (self.pager.as_ref(), self.commit.as_ref()) else {
+            return Ok(());
+        };
+        if self.is_read_only()
+            || self.config.resident_memory_bytes_max.is_none()
+            || self.vault_publication_lock.is_owned_by_current_thread()
+        {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let managers: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .filter(|(_, manager)| manager.has_backing())
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        let mut changed = Vec::new();
+        let mut changed_rows = 0usize;
+        for (name, manager) in managers {
+            let (ids, deferred) = {
+                let versions = self.checkpoint_versions.read();
+                let version = versions
+                    .get(&name)
+                    .filter(|version| version.manager.ptr_eq(&Arc::downgrade(&manager)));
+                (
+                    version
+                        .and_then(|version| manager.checkpoint_mutations_since(&version.segments)),
+                    version.and_then(|version| version.deferred_rows.clone()),
+                )
+            };
+            // A table that is copied whole goes to new pages.
+            let Some(mut ids) = ids.filter(|ids| {
+                !ids.is_empty() && self.delta_not_ready(&name, &manager, ids).is_none()
+            }) else {
+                continue;
+            };
+            // The checkpoint deletes these from the same leaves. The replaced
+            // versions of rows are among them, and the journal has none.
+            ids.extend(manager.backing_removed_rows());
+            ids.extend(deferred.iter().flat_map(|rows| rows.iter().copied()));
+            ids.sort_unstable();
+            ids.dedup();
+            changed_rows += ids.len();
+            changed.push((name, ids));
+        }
+        if changed_rows < IMAGES_AHEAD_FROM_ROWS {
+            return Ok(());
+        }
+
+        let mut guard = PrewriteStreamGuard {
+            store: self,
+            pager,
+            epoch: None,
+            page_ids: Vec::new(),
+            io_failed: false,
+        };
+        // Declared after the guard: the handles are gone when the epoch is
+        // handed over, and the checkpoint finds the trees to itself. No other
+        // checkpoint can change a tree while the epoch is being prepared.
+        let trees: Vec<(Arc<BTree>, Vec<EntityId>)> = {
+            let _publication = self.vault_publication_lock.lock();
+            let Some(epoch) = self.open_prewrite_epoch(pager, commit)? else {
+                return Ok(());
+            };
+            guard.epoch = Some(epoch);
+            let published = self.btree_indices.read();
+            changed
+                .into_iter()
+                .filter_map(|(name, ids)| Some((Arc::clone(published.get(&name)?), ids)))
+                .collect()
+        };
+        let epoch = guard.epoch.expect("epoch opened above");
+        let mut kept = 0usize;
+        let mut keep = |guard: &mut PrewriteStreamGuard<'_>, pages: &mut Vec<u32>| {
+            guard.io_failed = true;
+            let allocated = pager
+                .prepare_page_writes(pages)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            guard.io_failed = false;
+            guard.page_ids.extend(allocated);
+            kept += pages.len();
+            pages.clear();
+            Ok::<_, StoreError>(())
+        };
+        let mut pages = Vec::with_capacity(IMAGES_AHEAD_BATCH_PAGES);
+        'trees: for (tree, ids) in &trees {
+            let mut probe = tree.sorted_probe();
+            let mut last = None;
+            for id in ids {
+                let leaf = probe
+                    .leaf_of(&id.raw().to_be_bytes())
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                if leaf == last {
+                    continue;
+                }
+                last = leaf;
+                pages.extend(leaf);
+                if pages.len() == IMAGES_AHEAD_BATCH_PAGES {
+                    keep(&mut guard, &mut pages)?;
+                    if self.volume_deltas.is_prewrite_cancel_requested(epoch) {
+                        break 'trees;
+                    }
+                }
+            }
+        }
+        if !self.volume_deltas.is_prewrite_cancel_requested(epoch) {
+            keep(&mut guard, &mut pages)?;
+        }
+        tracing::debug!(
+            pages = kept,
+            rows = changed_rows,
+            took_ms = started.elapsed().as_millis() as u64,
+            "kept old page images ahead of a checkpoint"
+        );
+        Ok(())
     }
 
     /// Prepare off-lock pre-verified WAL images and pre-sorted, tree-checked
@@ -590,27 +780,6 @@ impl UnifiedStore {
         const PREWRITE_MIN_TOTAL_BYTES: usize = 128 * 1024;
         const PREENCODED_ROW_META_COST: usize = 96;
 
-        struct PrewriteStreamGuard<'a> {
-            store: &'a UnifiedStore,
-            pager: &'a Pager,
-            epoch: Option<u64>,
-            page_ids: Vec<u32>,
-            io_failed: bool,
-        }
-        impl Drop for PrewriteStreamGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(epoch) = self.epoch.take() {
-                    if self.io_failed {
-                        self.pager.fence_interrupted_ownership();
-                        self.store.volume_deltas.fail_prewrite_streaming(epoch);
-                    } else {
-                        self.store
-                            .volume_deltas
-                            .finish_prewrite_streaming(epoch, std::mem::take(&mut self.page_ids));
-                    }
-                }
-            }
-        }
         let mut prewrite_guard = PrewriteStreamGuard {
             store: self,
             pager,
@@ -661,30 +830,7 @@ impl UnifiedStore {
                 return Ok(());
             }
             if guard.epoch.is_none() {
-                // Brief metadata-only lock (~50 us, zero disk I/O) to claim a
-                // clean ownership epoch only when no other pager mutator or
-                // background count build is active.
-                let opened = {
-                    let _pub_guard = self.vault_publication_lock.lock();
-                    let _ownership = pager.lock_ownership_mutations();
-                    if self.ownership_active_epoch.load(Ordering::Acquire) == 0
-                        && self.volume_deltas.is_prewrite_idle()
-                        && self.count_builds.read().is_empty()
-                    {
-                        let epoch = commit
-                            .next_page_ownership_epoch(self)
-                            .map_err(StoreError::Io)?;
-                        commit
-                            .begin_page_ownership_epoch(self, epoch)
-                            .map_err(StoreError::Io)?;
-                        let started = self.volume_deltas.begin_prewrite_streaming(epoch);
-                        debug_assert!(started);
-                        Some(epoch)
-                    } else {
-                        None
-                    }
-                };
-                match opened {
+                match self.open_prewrite_epoch(pager, commit)? {
                     Some(epoch) => guard.epoch = Some(epoch),
                     None => {
                         *disabled = true;

@@ -5082,4 +5082,230 @@ mod tests {
         }
         b114b2_assert_scrub_clean(&path);
     }
+
+    const AHEAD_ROWS: u64 = 4_000;
+    const AHEAD_CHANGED_EVERY: usize = 40;
+
+    /// A table of short rows with a list of free pages in its file, and
+    /// changed rows spread over all of it that no checkpoint has seen.
+    fn with_spread_updates(path: &std::path::Path) -> crate::RedDBRuntime {
+        let rt = b114b2_open_runtime(path);
+        rt.execute_query("CREATE TABLE spread (id INTEGER PRIMARY KEY, n INTEGER, pad TEXT)")
+            .expect("create table");
+        let pad = "x".repeat(200);
+        let ids: Vec<u64> = (1..=AHEAD_ROWS).collect();
+        for chunk in ids.chunks(500) {
+            let rows: Vec<String> = chunk
+                .iter()
+                .map(|id| format!("({id}, 0, '{pad}')"))
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO spread (id, n, pad) VALUES {}",
+                rows.join(", ")
+            ))
+            .expect("insert");
+        }
+        rt.checkpoint().expect("first checkpoint");
+        for round in 1..=3u64 {
+            for id in (1..=AHEAD_ROWS).step_by(AHEAD_CHANGED_EVERY) {
+                rt.execute_query(&format!("UPDATE spread SET n = {round} WHERE id = {id}"))
+                    .expect("update");
+            }
+            if round < 3 {
+                rt.checkpoint().expect("later checkpoint");
+            }
+        }
+        rt
+    }
+
+    fn assert_spread_updates(rt: &crate::RedDBRuntime) {
+        let found = rt
+            .execute_query("SELECT id, n FROM spread")
+            .expect("read back");
+        assert_eq!(found.result.records.len() as u64, AHEAD_ROWS);
+        for record in &found.result.records {
+            let Some(Value::Integer(id)) = record.get("id").cloned() else {
+                panic!("id of {record:?}");
+            };
+            let changed = (id - 1) % AHEAD_CHANGED_EVERY as i64 == 0;
+            assert_eq!(
+                record.get("n").cloned(),
+                Some(Value::Integer(if changed { 3 } else { 0 })),
+                "row {id}"
+            );
+        }
+    }
+
+    fn page_images_in_log(path: &std::path::Path) -> usize {
+        crate::storage::wal::WalReader::open(reddb_file::layout::unified_wal_path(path))
+            .expect("log")
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    Ok((_, crate::storage::wal::WalRecord::FullPageImage { .. }))
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn page_images_are_kept_before_a_checkpoint_holds_writers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ahead.rdb");
+        let rt = with_spread_updates(&path);
+        let store = rt.db().store();
+        let before = page_images_in_log(&path);
+        store.keep_page_images_ahead().expect("images");
+        let kept = page_images_in_log(&path) - before;
+        assert!(kept > 40, "{kept} images");
+        assert_ne!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+
+        // A second call finds the epoch open and adds nothing.
+        store.keep_page_images_ahead().expect("nothing to do");
+        assert_eq!(page_images_in_log(&path) - before, kept);
+
+        rt.checkpoint().expect("checkpoint that takes them over");
+        assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+        assert_spread_updates(&rt);
+        drop(store);
+        rt.graceful_shutdown(false).expect("shutdown");
+        drop(rt);
+        b114b2_assert_scrub_clean(&path);
+        assert_spread_updates(&b114b2_open_runtime(&path));
+    }
+
+    /// Another change of the catalog comes between the images and the
+    /// checkpoint: it ends the epoch, and the next checkpoint keeps its own.
+    #[test]
+    fn kept_page_images_give_way_to_another_change_of_the_catalog() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ahead-ddl.rdb");
+        let rt = with_spread_updates(&path);
+        let store = rt.db().store();
+        store.keep_page_images_ahead().expect("images");
+        store.flush_paged_registry().expect("registry");
+        assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+        rt.checkpoint().expect("checkpoint");
+        assert_spread_updates(&rt);
+        drop(store);
+        rt.graceful_shutdown(false).expect("shutdown");
+        drop(rt);
+        b114b2_assert_scrub_clean(&path);
+    }
+
+    /// The checkpoint the images were kept for gives up, or cannot change the
+    /// table in place: the catalog is written in between, or a reader stays and
+    /// the table is copied. The images of one round are of no use to the next,
+    /// and the pages taken with them are not lost.
+    #[test]
+    fn page_images_kept_for_nothing_lose_no_pages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ahead-nothing.rdb");
+        let rt = with_spread_updates(&path);
+        let store = rt.db().store();
+        let pages = || {
+            store
+                .pager
+                .as_ref()
+                .expect("pager")
+                .page_count()
+                .expect("page count")
+        };
+        let mut after_round = Vec::new();
+        for round in 0..20 {
+            for id in (1..=AHEAD_ROWS).step_by(AHEAD_CHANGED_EVERY) {
+                rt.execute_query(&format!("UPDATE spread SET n = 3 WHERE id = {id}"))
+                    .expect("update");
+            }
+            let images = page_images_in_log(&path);
+            store.keep_page_images_ahead().expect("images");
+            assert!(
+                page_images_in_log(&path) > images,
+                "round {round} kept no images of its own"
+            );
+            if round % 4 == 3 {
+                let reader = store.btree_indices.read()["spread"].clone();
+                rt.checkpoint().expect("checkpoint beside a reader");
+                drop(reader);
+            } else {
+                store.flush_paged_registry().expect("registry");
+            }
+            assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+            after_round.push(pages());
+        }
+        let settled = after_round[4..12].iter().max().expect("rounds");
+        assert!(
+            after_round[19] <= *settled,
+            "pages after each round: {after_round:?}"
+        );
+        rt.checkpoint().expect("last checkpoint");
+        assert_spread_updates(&rt);
+        drop(store);
+        rt.graceful_shutdown(false).expect("shutdown");
+        drop(rt);
+        b114b2_assert_scrub_clean(&path);
+        assert_spread_updates(&b114b2_open_runtime(&path));
+    }
+
+    /// The process ends after the images and before the checkpoint, inside the
+    /// checkpoint, and between the syncs that take a block of free pages.
+    #[test]
+    fn a_kill_around_page_images_kept_ahead_loses_nothing() {
+        const CHILD: &str = "REDDB_TEST_IMAGES_AHEAD_CHILD";
+        const STOP: &str = "REDDB_TEST_IMAGES_AHEAD_STOP";
+        const TEST: &str = "storage::unified::store::checkpoint_delta::tests::a_kill_around_page_images_kept_ahead_loses_nothing";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let rt = with_spread_updates(std::path::Path::new(&path));
+            let store = rt.db().store();
+            let free = store
+                .pager
+                .as_ref()
+                .expect("pager")
+                .free_page_count()
+                .expect("free pages");
+            assert!(free > 0, "the file has no free pages to take");
+            match std::env::var(STOP).expect("where to stop").as_str() {
+                "images" => store.keep_page_images_ahead().expect("images"),
+                "inside" => {
+                    std::env::set_var("REDDB_TEST_EXIT_AFTER_SPARSE_BATCH", "1");
+                    rt.checkpoint().expect("checkpoint");
+                    panic!("the checkpoint did not stop");
+                }
+                sync => {
+                    let successful = sync.parse().expect("a number of syncs");
+                    crate::storage::engine::pager::test_fail_pager_sync_after(successful);
+                    let error = store
+                        .keep_page_images_ahead()
+                        .expect_err("a failed sync is reported");
+                    assert!(error.to_string().contains("injected pager"), "{error}");
+                }
+            }
+            std::process::exit(193);
+        }
+        for stop in ["images", "inside", "0", "1"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("ahead-kill.rdb");
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, &path)
+                .env(STOP, stop)
+                .output()
+                .expect("child");
+            assert_eq!(
+                child.status.code(),
+                Some(193),
+                "{stop}: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(page_images_in_log(&path) > 0, "{stop}: no image in the log");
+            let rt = b114b2_open_runtime(&path);
+            assert_spread_updates(&rt);
+            rt.checkpoint().expect("checkpoint after the kill");
+            assert_spread_updates(&rt);
+            rt.graceful_shutdown(false).expect("shutdown");
+            drop(rt);
+            b114b2_assert_scrub_clean(&path);
+        }
+    }
 }

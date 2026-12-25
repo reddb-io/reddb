@@ -1544,6 +1544,40 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(())
     }
 
+    /// Do ahead of a checkpoint what it would do while writers wait: keep the
+    /// old images of `pages`, which it is about to overwrite, and take the
+    /// next block of free pages off the list in the file, when none is in
+    /// memory. Both are durable on return.
+    ///
+    /// The caller has an ownership epoch open, which that checkpoint takes
+    /// over. A block is taken with a first page allocated from it: the caller
+    /// attaches the returned page or frees it.
+    pub fn prepare_page_writes(&self, pages: &[u32]) -> Result<Option<u32>, PagerError> {
+        self.ensure_writeback_available()?;
+        for &page_id in pages {
+            let _ownership = self.lock_ownership_mutations();
+            self.capture_page_before_write(page_id)?;
+        }
+        let allocated = {
+            let _ownership = self.lock_ownership_mutations();
+            let block_is_due = {
+                let freelist = self.freelist_write()?;
+                freelist.next_in_memory_page().is_none() && freelist.trunk_head() != 0
+            };
+            if block_is_due
+                && !self
+                    .evacuate_to_tail
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                Some(self.allocate_page(PageType::Overflow)?.page_id())
+            } else {
+                None
+            }
+        };
+        self.record_ownership(|wal| wal.flush_page_ownership())?;
+        Ok(allocated)
+    }
+
     /// Allocate a new page
     pub fn allocate_page(&self, page_type: PageType) -> Result<Page, PagerError> {
         let _ownership = self.lock_ownership_mutations();
