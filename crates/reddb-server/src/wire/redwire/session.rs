@@ -1080,6 +1080,36 @@ fn primary_answers_point_reads_inline(runtime: &RedDBRuntime) -> bool {
     runtime.primary_replication().is_some() && runtime.cluster_coordinator().is_none()
 }
 
+/// Waits for a statement on its own thread. A statement of a primary may wait
+/// long for a replica, so there the connection is watched meanwhile: when the
+/// client goes away, the statement is cancelled. What the client sends stays in
+/// the buffer for the next turn.
+async fn direct_statement_done<S, T>(
+    mut statement: tokio::task::JoinHandle<T>,
+    watched: Option<(
+        &mut tokio::io::BufReader<S>,
+        &crate::runtime::query_budget::RequestCancellation,
+    )>,
+) -> Result<T, tokio::task::JoinError>
+where
+    S: AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let Some((stream, cancellation)) = watched else {
+        return statement.await;
+    };
+    tokio::select! {
+        biased;
+        done = &mut statement => return done,
+        read = stream.fill_buf() => {
+            if !read.is_ok_and(|bytes| !bytes.is_empty()) {
+                cancellation.cancel();
+            }
+        }
+    }
+    statement.await
+}
+
 pub(super) async fn redwire_spawn_blocking_with_permit<F, R>(
     runtime: &RedDBRuntime,
     permit: crate::transport::execution_admission::ExecutionPermit,
@@ -1189,13 +1219,21 @@ where
 
     // Single-task direct socket fast path (zero extra reader/writer Tokio tasks,
     // zero mpsc channel hops, zero per-frame OperationContext/catalog overhead)
-    // for ordinary request/response sessions on standalone & read-replica nodes.
+    // for ordinary request/response sessions on standalone & read-replica nodes,
+    // and on a primary, where every statement but a point read leaves the I/O
+    // workers as before.
     // On the very first streaming/multiplexed/parking frame, seamlessly promotes
     // to the full 3-task multiplexed session loop preserving all buffered bytes.
     let mut pending_first_frame: Option<Frame> = None;
     let mut leftover_read_bytes: Vec<u8> = Vec::new();
-    let inline_capable =
-        session.browser_login.is_none() && can_run_redwire_inline(runtime.as_ref());
+    // Held only while an explicit `BEGIN ... COMMIT/ROLLBACK` block is open;
+    // autocommit statements release their transaction permit immediately on
+    // completion so idle sessions never hold admission slots across socket waits.
+    let mut active_txn_permit: Option<crate::transport::execution_admission::TransactionPermit> =
+        None;
+    let direct_primary = primary_answers_point_reads_inline(runtime.as_ref());
+    let inline_capable = session.browser_login.is_none()
+        && (direct_primary || can_run_redwire_inline(runtime.as_ref()));
     if inline_capable {
         let mut direct_stream = tokio::io::BufReader::with_capacity(8192, stream);
         let mut direct_send_buf = crate::wire::adaptive_buf::AdaptiveWireSendBuf::new();
@@ -1328,6 +1366,26 @@ where
                 | MessageKind::ExecutePrepared
                     if !redwire_query_may_park(&frame) =>
                 {
+                    let stmt_txn_permit = if direct_primary && active_txn_permit.is_none() {
+                        match redwire_transaction_permit(runtime.as_ref()).await {
+                            Ok(permit) => permit,
+                            Err(error) => {
+                                write_frame_direct(
+                                    direct_stream.get_mut(),
+                                    &mut direct_send_buf,
+                                    runtime.as_ref(),
+                                    build_error_frame_lossy(
+                                        frame.correlation_id,
+                                        &error.client_message(),
+                                    ),
+                                )
+                                .await?;
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let latency_sensitive =
                         redwire_frame_is_latency_sensitive(&frame, &prepared_latency);
                     let permit =
@@ -1387,12 +1445,16 @@ where
                                 let watchdog_c = Arc::clone(&fast_watchdog);
                                 let op_ctx_c = base_op_ctx.clone();
                                 let peer = crate::runtime::execution_context::current_peer_ip();
-                                match tokio::task::spawn_blocking(move || {
+                                let task_connection = Arc::clone(&connection);
+                                let statement = tokio::task::spawn_blocking(move || {
+                                    let _connection = task_connection;
                                     let _permit = permit;
                                     let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
                                     let _watchdog =
                                         watchdog_c.arm(runtime_c.execution_queue_timeout());
                                     let _cancellation_scope = cancellation.map(|c| c.install());
+                                    #[cfg(test)]
+                                    redwire_test_blocking_gate(corr);
                                     let resp = execute_with_redwire_session_context(
                                         &op_ctx_c,
                                         role,
@@ -1414,9 +1476,10 @@ where
                                         },
                                     );
                                     (moved_stmts, resp)
-                                })
-                                .await
-                                {
+                                });
+                                let watched = direct_primary
+                                    .then_some((&mut direct_stream, &session_cancellation));
+                                match direct_statement_done(statement, watched).await {
                                     Ok((returned_stmts, resp)) => {
                                         prepared_stmts = returned_stmts;
                                         resp
@@ -1435,15 +1498,21 @@ where
                             let watchdog_c = Arc::clone(&fast_watchdog);
                             let op_ctx_c = base_op_ctx.clone();
                             let peer = crate::runtime::execution_context::current_peer_ip();
-                            match tokio::task::spawn_blocking(move || {
+                            let task_connection = Arc::clone(&connection);
+                            let statement = tokio::task::spawn_blocking(move || {
+                                let _connection = task_connection;
                                 let _permit = permit;
-                                let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
+                                let _peer =
+                                    crate::runtime::execution_context::RequestPeerGuard::install(
+                                        peer,
+                                    );
                                 let _watchdog = watchdog_c.arm(runtime_c.execution_queue_timeout());
                                 let resp = execute_with_redwire_session_context(
                                     &op_ctx_c,
                                     role,
                                     read_only,
-                                    || match frame.kind {
+                                    || {
+                                        match frame.kind {
                                         MessageKind::QueryBinary => {
                                             match crate::wire::listener::handle_query_binary_or_moved(
                                                 runtime_c.as_ref(),
@@ -1480,12 +1549,14 @@ where
                                             }
                                         }
                                         _ => unreachable!(),
+                                    }
                                     },
                                 );
                                 (moved_stmts, resp)
-                            })
-                            .await
-                            {
+                            });
+                            let watched = direct_primary
+                                .then_some((&mut direct_stream, &session_cancellation));
+                            match direct_statement_done(statement, watched).await {
                                 Ok((returned_stmts, resp)) => {
                                     prepared_stmts = returned_stmts;
                                     resp
@@ -1518,6 +1589,14 @@ where
                             )
                             .await?;
                         }
+                    }
+                    if direct_primary {
+                        sync_redwire_txn_permit(
+                            runtime.as_ref(),
+                            connection.id(),
+                            &mut active_txn_permit,
+                            stmt_txn_permit,
+                        );
                     }
                 }
                 _ => {
@@ -1594,11 +1673,6 @@ where
     // (AC #2/#4) independently of this connection-scoped abort.
     let mut queue_wait_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let queue_subs = Arc::new(super::queue_stream::QueueSubscriptionRegistry::new());
-    // Held only while an explicit `BEGIN ... COMMIT/ROLLBACK` block is open;
-    // autocommit statements release their transaction permit immediately on
-    // completion so idle sessions never hold admission slots across socket waits.
-    let mut active_txn_permit: Option<crate::transport::execution_admission::TransactionPermit> =
-        None;
 
     loop {
         while output_stream_tasks.try_join_next().is_some() {}
@@ -5619,18 +5693,16 @@ mod tests {
         assert_eq!(guard.counter(C::SourceBans), 1);
     }
 
-    /// The gate holds a statement on the blocking worker. A point read on a
-    /// primary never gets there; a write does, it may wait for a replica.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_primary_answers_point_reads_without_another_thread() {
-        use reddb_wire::query_with_params::{encode_query_with_params, ParamValue};
-        use std::sync::atomic::Ordering;
-        const READ: u64 = 7_310_001;
-        const WRITE: u64 = 7_310_002;
-
-        let dir = tempfile::tempdir().expect("directory");
+    /// A primary with two rows and a client that has logged in.
+    async fn primary_session(
+        dir: &std::path::Path,
+    ) -> (
+        Arc<RedDBRuntime>,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
         let runtime = RedDBRuntime::with_options(
-            crate::RedDBOptions::persistent(dir.path().join("primary.rdb"))
+            crate::RedDBOptions::persistent(dir.join("primary.rdb"))
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary runtime");
@@ -5660,6 +5732,75 @@ mod tests {
             read_frame_async(&mut client).await.unwrap().kind,
             MessageKind::AuthOk
         );
+        (runtime, client, server)
+    }
+
+    /// A write that waits is given up when its client goes away, and the
+    /// session ends. A transaction follows the same way as single statements.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_primary_gives_up_a_waiting_statement_when_its_client_is_gone() {
+        use std::sync::atomic::Ordering;
+        const WAITS: u64 = 7_310_101;
+
+        let dir = tempfile::tempdir().expect("directory");
+        let (runtime, mut client, server) = primary_session(dir.path()).await;
+        let ask = |correlation: u64, sql: &str| {
+            encode_frame(
+                &build_request_frame(correlation, MessageKind::Query, sql.as_bytes().to_vec())
+                    .unwrap(),
+            )
+        };
+        let read = "SELECT note FROM point_reads WHERE id = 1";
+        for (number, sql, note) in [
+            (11, "BEGIN", None),
+            (
+                12,
+                "UPDATE point_reads SET note = 'undone' WHERE id = 1",
+                None,
+            ),
+            (13, read, Some("undone")),
+            (14, "ROLLBACK", None),
+            (15, read, Some("first")),
+        ] {
+            client.write_all(&ask(number, sql)).await.unwrap();
+            let reply = read_frame_async(&mut client).await.unwrap();
+            let body = String::from_utf8_lossy(&reply.payload).into_owned();
+            assert_ne!(reply.kind, MessageKind::Error, "{sql}: {body}");
+            assert!(note.is_none_or(|note| body.contains(note)), "{sql}: {body}");
+        }
+
+        REDWIRE_TEST_BLOCKING_GATE_CORRELATION.store(WAITS, Ordering::Release);
+        let update = "UPDATE point_reads SET note = 'late' WHERE id = 1";
+        client.write_all(&ask(WAITS, update)).await.unwrap();
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while REDWIRE_TEST_BLOCKING_GATE_ENTERED.load(Ordering::Acquire) != WAITS {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        drop(client);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), server).await;
+        REDWIRE_TEST_BLOCKING_GATE_CORRELATION.store(0, Ordering::Release);
+        entered.expect("the write runs on its own thread");
+        ended
+            .expect("the statement still waits for a client that is gone")
+            .unwrap();
+        let kept = runtime.execute_query(read).expect(read);
+        let kept = format!("{:?}", kept.result.records);
+        assert!(kept.contains("first") && !kept.contains("late"), "{kept}");
+    }
+
+    /// The gate holds a statement on the blocking worker. A point read on a
+    /// primary never gets there; a write does, it may wait for a replica.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_primary_answers_point_reads_without_another_thread() {
+        use reddb_wire::query_with_params::{encode_query_with_params, ParamValue};
+        use std::sync::atomic::Ordering;
+        const READ: u64 = 7_310_001;
+        const WRITE: u64 = 7_310_002;
+
+        let dir = tempfile::tempdir().expect("directory");
+        let (_runtime, mut client, server) = primary_session(dir.path()).await;
 
         let read = |correlation: u64, id: i64| {
             let payload = encode_query_with_params(
