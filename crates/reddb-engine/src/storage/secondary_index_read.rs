@@ -233,20 +233,17 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         }
     }
 
-    /// Check whether ANY ascending sorted fixed-width digest in `sorted_digests`
-    /// has at least one physical posting in this immutable secondary tree,
-    /// reusing leaves via [`BTree::sorted_probe`] without per-key cursor
-    /// allocation (`B-35a`).
-    pub fn any_digest_present_sorted(
+    /// Check whether ANY of the ascending `sorted_keys` may have a physical
+    /// posting in this immutable secondary tree, reusing leaves via
+    /// [`BTree::sorted_probe`] without per-key cursor allocation (`B-35a`).
+    /// `false` is certain. A longer key that begins with one of them counts.
+    pub fn any_key_present_sorted<'a>(
         &self,
-        sorted_digests: &[[u8; 32]],
+        sorted_keys: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<bool, StoreError> {
-        if sorted_digests.is_empty() {
-            return Ok(false);
-        }
         let mut probe = self.tree.sorted_probe();
-        for digest in sorted_digests {
-            if probe.has_prefix(digest).map_err(read_error)? {
+        for key in sorted_keys {
+            if probe.has_prefix(key).map_err(read_error)? {
                 return Ok(true);
             }
         }
