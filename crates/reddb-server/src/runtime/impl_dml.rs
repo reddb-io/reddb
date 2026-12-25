@@ -3535,7 +3535,13 @@ impl RedDBRuntime {
         // first-committer-wins conflict detection.
         let autocommit_table_update =
             matches!(query.target, UpdateTarget::Rows) && self.current_xid().is_none();
-        let needs_rmw_lock = autocommit_table_update || update_needs_rmw_lock(query);
+        // A node or an edge without old versions is written over as a whole, with
+        // the fields that this statement does not name (B-1062).
+        let writes_over = matches!(query.target, UpdateTarget::Nodes | UpdateTarget::Edges)
+            && self.current_xid().is_none()
+            && !self.update_keeps_old_version(&query.table)?;
+        let computes = update_needs_rmw_lock(query);
+        let needs_rmw_lock = autocommit_table_update || writes_over || computes;
         let claim_model = update_model_name(update_target_model(query.target));
         if query.claim_limit.is_some() {
             self.inner
@@ -3651,6 +3657,10 @@ impl RedDBRuntime {
                     fast_single_pk_ids = Some(found);
                 }
             }
+        }
+        if writes_over && !computes {
+            // The locks of its nodes are enough. They are taken in one order.
+            _table_rmw_guard = Some(self.inner.rmw_locks.lock_update_table_shared(&query.table));
         }
         if needs_rmw_lock && _table_rmw_guard.is_none() {
             #[cfg(test)]
