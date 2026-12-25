@@ -2238,6 +2238,7 @@ mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
+mod identity_columns;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
@@ -2356,6 +2357,8 @@ mod index_rights;
 mod index_store;
 #[cfg(test)]
 mod bulk_rule_tests;
+#[cfg(test)]
+mod identity_tests;
 #[cfg(test)]
 mod insert_admission_tests;
 pub(crate) mod lock_order;

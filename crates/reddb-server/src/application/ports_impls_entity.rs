@@ -2540,7 +2540,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         RedDBRuntime::check_direct_write(self)
     }
 
-    fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
+    fn create_row(&self, mut input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(
             &input.collection,
@@ -2551,6 +2551,8 @@ impl RuntimeEntityPort for RedDBRuntime {
             &input.collection,
             fields.map(|(name, value)| (name.as_str(), value)),
         )?;
+        let table = input.collection.clone();
+        self.fill_identity_fields(&table, std::slice::from_mut(&mut input))?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let branch_locks = (self.vcs_is_versioned(&input.collection)?
@@ -3630,8 +3632,9 @@ impl RedDBRuntime {
             crate::reserved_fields::ensure_no_moderation_mark_set(values.clone(), &collection)?;
         }
         self.check_fields_inserted(&collection, values)?;
-        let given_columns = std::sync::Arc::clone(&column_names);
         let (mut column_names, mut rows) = (column_names, rows);
+        self.fill_identity_columns(&collection, &mut column_names, &mut rows)?;
+        let given_columns = std::sync::Arc::clone(&column_names);
         let columnar = !self.insert_needs_named_rows(&collection)?;
         let mut left_out = Vec::new();
         if columnar {
@@ -4682,7 +4685,7 @@ impl RedDBRuntime {
 
     fn create_rows_batch_internal(
         &self,
-        input: CreateRowsBatchInput,
+        mut input: CreateRowsBatchInput,
         fetch_entities: bool,
         return_pending_to_caller: bool,
     ) -> RedDBResult<(
@@ -4690,6 +4693,10 @@ impl RedDBRuntime {
         Vec<CreateEntityOutput>,
         Option<crate::runtime::mutation::PendingSingleRowCommit>,
     )> {
+        if !input.rows.is_empty() {
+            self.check_insert_columns(&input.collection, batch_columns(&input))?;
+            self.fill_identity_fields(&input.collection, &mut input.rows)?;
+        }
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let branch_locks = (self.vcs_is_versioned(&input.collection)?
@@ -4704,7 +4711,6 @@ impl RedDBRuntime {
         if input.rows.is_empty() {
             return Ok((0, Vec::new(), None));
         }
-        self.check_insert_columns(&input.collection, batch_columns(&input))?;
         self.check_new_values(&input.collection, batch_fields(&input))?;
         self.check_batch_size(input.rows.len())?;
         self.check_db_size()?;
