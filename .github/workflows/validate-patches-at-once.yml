@@ -1,0 +1,43 @@
+name: Many changes of one row at once
+on:
+  push:
+    branches: [validate/patches-at-once]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: main
+            ref: 01cdab8728d3f8a0faa26ae32e18a66bb67d9a3e
+          - name: chain
+            ref: b7939d3a21a6c6d732ce0fe3550457f2ebcf9db5
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: test
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.ref }}
+          path: source
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./source/.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - name: Test
+        shell: bash
+        working-directory: source
+        run: |
+          cp ../test/crates/reddb-server/tests/patches_at_once.rs crates/reddb-server/tests/
+          cargo test --locked -p reddb-io-server --test patches_at_once --no-fail-fast -- --nocapture --test-threads=2
