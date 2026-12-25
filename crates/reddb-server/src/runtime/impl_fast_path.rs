@@ -5061,7 +5061,11 @@ impl RedDBRuntime {
         }
 
         let xid = snap_mgr.begin_listed_in(&plan.table);
-        snap_mgr.will_close(xid, &plan.table, Some(old_id));
+        let closes = crate::storage::transaction::snapshot::ClosedVersion {
+            id: old_id,
+            row: Some(logical_id),
+        };
+        snap_mgr.will_close(xid, &plan.table, Some(closes));
         let new_id = store.next_entity_id();
         old_version.set_xmax(xid);
         new_version.id = new_id;

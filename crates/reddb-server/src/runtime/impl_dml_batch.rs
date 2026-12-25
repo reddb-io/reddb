@@ -12,6 +12,7 @@ use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::application::entity::AppliedEntityMutation;
 use crate::application::ports::entity_row_fields_snapshot;
+use crate::storage::transaction::snapshot::ClosedVersion;
 use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
 
 #[cfg(test)]
@@ -64,6 +65,10 @@ impl RedDBRuntime {
         let bulk_table_lock = ids.len() > 256
             && self.current_xid().is_none()
             && !super::delete_publication::is_captured();
+        let mut closes: Vec<_> = ids
+            .iter()
+            .map(|&id| ClosedVersion { id, row: None })
+            .collect();
         let (row_locks, _row_reservations) = if bulk_table_lock {
             let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
             let reservations = self.reserve_table_bulk_write(collection)?;
@@ -73,12 +78,14 @@ impl RedDBRuntime {
             )
         } else {
             let mut logical_ids = Vec::with_capacity(ids.len());
-            for &id in ids {
-                if let Some(logical_id) = manager.get_with(id, |entity| entity.logical_id()) {
-                    logical_ids.push(logical_id);
-                } else if let Some(entity) = store.try_get(collection, id, usize::MAX)? {
-                    logical_ids.push(entity.logical_id());
-                }
+            for version in &mut closes {
+                version.row = match manager.get_with(version.id, |entity| entity.logical_id()) {
+                    None => store
+                        .try_get(collection, version.id, usize::MAX)?
+                        .map(|entity| entity.logical_id()),
+                    found => found,
+                };
+                logical_ids.extend(version.row);
             }
             let locks =
                 super::delete_publication::lock_delete_rows(self, collection, &logical_ids)?;
@@ -92,7 +99,7 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         self.await_confirmed_rows(collection, ids);
         // In a transaction, no other row than these can be deleted.
-        let active_xid = self.write_xid_closing(collection, ids.iter().copied());
+        let active_xid = self.write_xid_closing(collection, closes);
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
         let published = self.primary_replication().is_some()
@@ -233,8 +240,13 @@ impl RedDBRuntime {
                 reservations.admit_growth(scratch_bytes, "delete")?;
                 let _admission = self.index_store_ref().admit_mutation();
                 let stamp = self.snapshot_manager().begin_listed_in(collection);
-                self.snapshot_manager()
-                    .will_close(stamp, collection, matched_ids.iter().copied());
+                self.snapshot_manager().will_close(
+                    stamp,
+                    collection,
+                    matched_ids
+                        .iter()
+                        .map(|&id| ClosedVersion { id, row: None }),
+                );
                 let missed = manager.set_xmax_batch_growing_in_place(&matched_ids, stamp, None);
                 debug_assert!(
                     missed.is_empty(),
