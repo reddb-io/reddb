@@ -2022,6 +2022,42 @@ impl RedDBRuntime {
         self.finish_logged_records(logged)
     }
 
+    /// Changes rows on a primary, outside a transaction, and logs them in one
+    /// batch with their records for the replicas: a crash keeps both or neither.
+    ///
+    /// `change` changes the rows in memory. If it fails, it must leave nothing
+    /// behind. `records` makes the records from the changed rows. No checkpoint
+    /// sees the rows without their records. The wait for the disk comes after
+    /// the store lock, so other writers share it. `xid` is the transaction of
+    /// the rows, or 0 if they need none.
+    ///
+    /// Returns what `change` did, and the position of the last record once it
+    /// is on disk. If that is an error, the rows are changed in memory only,
+    /// and the caller has to take them back.
+    pub(super) fn change_rows_with_records<T>(
+        &self,
+        xid: u64,
+        change: impl FnOnce() -> RedDBResult<T>,
+        records: impl FnOnce(&T) -> RedDBResult<Vec<ChangeRecord>>,
+    ) -> RedDBResult<(T, RedDBResult<u64>)> {
+        let store = self.inner.db.snapshot().store();
+        let storage = store.vault_publication_lock.lock();
+        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+        let changed = change();
+        let actions = capture.finish();
+        let changed = changed?;
+        let logged = records(&changed)
+            .and_then(|records| self.log_rows_and_records(actions, records, 0))
+            .inspect(|_| {
+                if xid != 0 {
+                    self.snapshot_manager().note_logged(xid);
+                }
+            });
+        drop(storage);
+        let last_lsn = logged.and_then(|logged| self.finish_logged_records(logged));
+        Ok((changed, last_lsn))
+    }
+
     /// Puts rows (`actions`) and their records for the replicas into the log
     /// as one batch, so a crash keeps both or neither. The rows must have been
     /// staged under the same hold of `vault_publication_lock`.
