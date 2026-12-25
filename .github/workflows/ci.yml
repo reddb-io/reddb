@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  series:
-    name: Index of a time series
+  old:
+    name: Older index trees, 60 times
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 0271c7317d4d22c95ae3d8705e327b2f756b8764
+          ref: 0000000000000000000000000000000000000000
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,14 +37,11 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: New tests
+      - name: Sixty times
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(an_index_of_a_time_series) | test(a_replica_finds_the_points)'
-      - name: Indexes, series, replicas
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(old_index_entries) | test(index_store) | test(index_registry) | test(timeseries) | test(time_series) | test(logical::) | test(paged_btree)'
-  seriesclippy:
-    name: Index of a time series, Clippy
+        run: "bad=0; for i in $(seq 60); do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(an_older_tree_answers_what_it_can)' > out.txt 2>&1 || { bad=$((bad+1)); grep -A3 panicked out.txt | head -8; }; done; echo \"failed $bad of 60\"; [ $bad = 0 ]"
+  base:
+    name: Older index trees before B-999, 60 times
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -52,11 +49,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 0271c7317d4d22c95ae3d8705e327b2f756b8764
+          ref: <function b at 0x000001F8977741A0>
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -68,6 +63,10 @@ jobs:
           workspaces: |
             . -> target
             . -> target/persistent-tests
-      - name: Clippy
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Sixty times
         if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: "bad=0; for i in $(seq 60); do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(an_older_tree_answers_what_it_can)' > out.txt 2>&1 || { bad=$((bad+1)); grep -A3 panicked out.txt | head -8; }; done; echo \"failed $bad of 60\"; [ $bad = 0 ]"
