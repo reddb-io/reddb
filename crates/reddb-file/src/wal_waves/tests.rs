@@ -119,6 +119,39 @@ fn the_last_wave_is_dropped_whichever_of_its_blocks_are_missing() {
     }
 }
 
+/// A full disk can stop a write at any byte.
+#[test]
+fn the_last_wave_is_dropped_wherever_its_write_stopped() {
+    for offset in [8, 100, 490, 505] {
+        let mut log = Log::new();
+        log.wave_up_to(1, offset);
+        let wave = log.wave(&three_commits());
+        for stop in wave.clone() {
+            for restart in [0, 1] {
+                let (found, end) = read_from(&log.0[..stop], restart);
+                let context = format!("offset {offset}, stop {stop}, {found:?}, {end:?}");
+                assert!([1, 2, 3].starts_with(&found), "{context}");
+                assert!(!found.is_empty(), "{context}");
+                // Without a part of the last checksum only, it can be damage.
+                if stop + 4 <= wave.end {
+                    assert_ne!(end, Some(InvalidData), "{context}");
+                } else {
+                    assert!(end.is_some(), "{context}");
+                }
+            }
+        }
+        // The mark that a start writes behind the log stopped.
+        let end = log.0.len();
+        let mark = log.wave(&[]);
+        for stop in mark {
+            let (found, ends) = read(&log.0[..stop]);
+            assert_eq!(found, [1, 2, 3, 4], "{offset}, {stop}");
+            assert_eq!(ends.is_none(), stop == end, "{offset}, {stop}");
+            assert_ne!(ends, Some(InvalidData), "{offset}, {stop}");
+        }
+    }
+}
+
 #[test]
 fn the_first_wave_after_a_checkpoint_is_dropped_too() {
     let mut log = Log::new();

@@ -183,6 +183,13 @@ struct ScannedLog {
     dropped_end: bool,
 }
 
+fn refused_at_a_start(log: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot write to the log {}: {error}", log.display()),
+    )
+}
+
 /// Whether a `fallocate` failure means "this filesystem can't preallocate"
 /// (tmpfs, overlayfs, many network filesystems) rather than a real I/O error.
 /// Those are soft failures that flip the feature off; anything else is left to
@@ -443,7 +450,8 @@ impl<V: Vfs> WalWriter<V> {
                 header_marked = decoded.marked;
                 let found = Self::scan_v4(&mut raw, decoded)?;
                 if let Some(start) = found.last_wave_start.filter(|_| !fs_profile.is_volatile) {
-                    Self::write_again(&mut raw, start, found.end)?;
+                    Self::write_again(&mut raw, start, found.end)
+                        .map_err(|error| refused_at_a_start(path, &error))?;
                 }
                 let logical_end = if found.incomplete_tail {
                     found.records_end
@@ -489,7 +497,8 @@ impl<V: Vfs> WalWriter<V> {
         // them, but a write-through append flushes only its own range: a power cut
         // would then leave a hole in front of records that were confirmed.
         if existing_len > 0 && !fs_profile.is_volatile {
-            raw.sync_all()?;
+            raw.sync_all()
+                .map_err(|error| refused_at_a_start(path, &error))?;
         }
 
         let sync_handle = Arc::new(raw.try_clone()?);
@@ -541,7 +550,9 @@ impl<V: Vfs> WalWriter<V> {
             writer.ensure_preallocated()?;
         }
         if let Some(found) = scanned.filter(|found| !found.incomplete_tail) {
-            writer.close_scanned_log(&found)?;
+            writer
+                .close_scanned_log(&found)
+                .map_err(|error| refused_at_a_start(path, &error))?;
         }
         Ok(writer)
     }

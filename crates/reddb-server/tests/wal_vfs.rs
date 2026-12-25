@@ -397,6 +397,94 @@ fn v4_reopen_does_not_require_more_space_after_a_small_checkpoint() {
     assert_eq!(vfs.state.lock().unwrap().bytes.len(), len);
 }
 
+fn wave(position: u64, records: &[WalRecord]) -> Vec<u8> {
+    let mut wave = vec![0; reddb_file::WAL_WAVE_MARK_BYTES];
+    for record in records {
+        wave.extend(record.encode());
+    }
+    reddb_file::complete_wal_wave_mark(&mut wave, position).unwrap();
+    wave
+}
+
+/// The records a start finds. Behind them can stand a write that stopped.
+fn records_of(vfs: &RecordingVfs) -> Vec<WalRecord> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    std::fs::write(&path, &vfs.state.lock().unwrap().bytes).unwrap();
+    let mut records = Vec::new();
+    for record in WalReader::open(&path).unwrap().iter() {
+        match record {
+            Ok((_, record)) => records.push(record),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}"),
+        }
+    }
+    records
+}
+
+/// A start that the disk refuses names the log and the cause, and the next one
+/// reads every record.
+#[test]
+fn a_start_on_a_full_disk_loses_nothing() {
+    let records = [
+        WalRecord::Commit { tx_id: 1 },
+        WalRecord::TxCommitBatch {
+            tx_id: 2,
+            actions: vec![vec![7; 700]],
+        },
+    ];
+    let log = |records: &[WalRecord]| {
+        let vfs = RecordingVfs::default();
+        let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+        let start = writer.current_lsn();
+        writer.append_bytes(&wave(start, records)).unwrap();
+        writer.sync().unwrap();
+        vfs
+    };
+    let open = |vfs: &RecordingVfs| WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal");
+    let refused = |vfs: &RecordingVfs| {
+        let Err(error) = open(vfs) else {
+            return false;
+        };
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let error = error.to_string();
+        assert!(error.contains("the log wal: disk full"), "{error}");
+        true
+    };
+
+    // The last write is written again, and a mark follows: each can stop at
+    // any byte.
+    let last_write = wave(0, &records).len();
+    let mut stops = 0;
+    loop {
+        let vfs = log(&records);
+        vfs.state.lock().unwrap().write_budget = Some(stops);
+        if !refused(&vfs) {
+            break;
+        }
+        vfs.state.lock().unwrap().write_budget = None;
+        open(&vfs).unwrap_or_else(|error| panic!("stopped after {stops} bytes: {error}"));
+        assert_eq!(records_of(&vfs), records, "stopped after {stops} bytes");
+        stops += 1;
+    }
+    assert_eq!(stops, last_write + reddb_file::WAL_WAVE_MARK_BYTES);
+
+    // Without room in the file: a whole log needs none.
+    let vfs = log(&records);
+    let end = reddb_file::WAL_FILE_HEADER_BYTES + last_write;
+    vfs.state.lock().unwrap().bytes.truncate(end);
+    vfs.state.lock().unwrap().disk_full = true;
+    assert!(!refused(&vfs));
+    assert_eq!(records_of(&vfs), records);
+
+    // Its last write never finished: the mark behind the rest needs room.
+    let end = end - records[1].encode().len();
+    vfs.state.lock().unwrap().bytes.truncate(end);
+    assert!(refused(&vfs));
+    vfs.state.lock().unwrap().disk_full = false;
+    open(&vfs).unwrap();
+    assert_eq!(records_of(&vfs), records[..1]);
+}
+
 #[test]
 fn v4_small_checkpoint_can_grow_past_the_reduced_reserve() {
     let dir = tempfile::tempdir().unwrap();

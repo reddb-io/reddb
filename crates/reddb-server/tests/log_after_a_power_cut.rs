@@ -59,7 +59,9 @@ fn records(log: &Path) -> (Vec<u64>, u64, u64) {
 /// A server that stored `ROWS` rows, each with a commit of its own of several
 /// blocks, and was killed. Returns a log that ends with one of these rows.
 fn killed_server(folder: &Path) -> PathBuf {
-    let runtime = open(folder).expect("start");
+    let running = folder.with_extension("running");
+    std::fs::create_dir_all(&running).expect("folder");
+    let runtime = open(&running).expect("start");
     let run = |sql: &str| {
         runtime
             .execute_query(sql)
@@ -73,19 +75,23 @@ fn killed_server(folder: &Path) -> PathBuf {
         run(&format!("INSERT INTO t (id, v) VALUES ({id}, '{text}')"));
     }
     assert_eq!(ids(&runtime).len(), ROWS);
+    // What a kill leaves. An ordinary stop could still write something.
+    copy(&running, folder);
     drop(runtime);
     let log = reddb_file::layout::unified_wal_path(&folder.join("data.rdb"));
-    let lanes = (0..reddb_file::MAX_WAL_LANES)
+    let lanes: Vec<_> = (0..reddb_file::MAX_WAL_LANES)
         .map(|lane| reddb_file::unified_wal_lane_path(&log, lane))
-        .filter(|lane| lane.exists());
-    let ends_with_a_row = |lane: &PathBuf| {
-        let (_, last, end) = records(lane);
-        end - last > (5 * BLOCK) as u64
+        .filter(|lane| lane.exists())
+        .map(|lane| {
+            let (starts, last, end) = records(&lane);
+            (starts.len(), end - last, lane)
+        })
+        .collect();
+    let ends_with_a_row = |lane: &&(usize, u64, PathBuf)| lane.1 > (5 * BLOCK) as u64;
+    let Some((_, _, longest)) = lanes.iter().filter(ends_with_a_row).max() else {
+        panic!("no log ends with a row: {lanes:?}");
     };
-    lanes
-        .filter(ends_with_a_row)
-        .max_by_key(|lane| records(lane).0.len())
-        .expect("a log")
+    longest.clone()
 }
 
 /// Any block of the last write can be missing. Nobody was told that this write

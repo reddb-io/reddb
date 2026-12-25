@@ -7765,7 +7765,12 @@ mod tests {
                 reopened.truncate().is_err(),
                 "reopen must rediscover ownership records"
             );
-            assert_eq!(std::fs::read(&path).expect("preserved WAL"), before);
+            use crate::storage::wal::reader::log_up_to_its_last_record;
+            let after = std::fs::read(&path).expect("preserved WAL");
+            assert_eq!(
+                log_up_to_its_last_record(&after),
+                log_up_to_its_last_record(&before)
+            );
         }
     }
 

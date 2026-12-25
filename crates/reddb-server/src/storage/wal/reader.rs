@@ -4,6 +4,21 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// The bytes of a log up to the end of its last record. Each start adds a mark
+/// behind it.
+#[cfg(test)]
+pub(crate) fn log_up_to_its_last_record(log: &[u8]) -> &[u8] {
+    let mut reader = io::Cursor::new(log);
+    let header = reddb_file::read_wal_file_header(&mut reader)
+        .expect("log header")
+        .expect("log header");
+    let mut frames = WalFrames::new(reader, header, WAL_DEFAULT_TERM);
+    for frame in frames.by_ref() {
+        frame.expect("log record");
+    }
+    &log[..frames.records_end() as usize]
+}
+
 /// Reader for the Write-Ahead Log
 pub struct WalReader {
     frames: WalFrames<BufReader<File>>,

@@ -5,7 +5,8 @@
 //! flushed once, and the next wave is written only after that. So a power cut
 //! can leave only the last wave incomplete. Any of its 512-byte blocks can be
 //! missing, not only its end, and a missing block reads as zeros, because the
-//! space of a V4 log is zeroed and flushed before it is used.
+//! space of a V4 log is zeroed and flushed before it is used. A write that the
+//! system stopped, for example on a full disk, can end at any byte.
 //!
 //! Nobody was told that the records of an unfinished wave are stored, so
 //! recovery drops them. Every other record was confirmed: if it can't be read,
@@ -30,6 +31,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 const BLOCK: u64 = 512;
 /// Size of the mark at the beginning of a wave.
 pub const WAL_WAVE_MARK_BYTES: usize = 33;
+/// Every record, and so every wave, ends with a checksum.
+const CHECKSUM_BYTES: u64 = 4;
 const LENGTH_BITS: u32 = 36;
 const LENGTH_MASK: u64 = (1 << LENGTH_BITS) - 1;
 
@@ -321,18 +324,21 @@ impl<R: Read + Seek> WalFrames<R> {
             None => self.waves_before(at)?,
         };
         let begins_unfinished = begins_unfinished(&mut self.reader, at)?;
+        // Nothing stands behind the place of a mark, so no record is lost with
+        // it: the write stopped inside of its mark.
+        let mark_alone = !has_content(&mut self.reader, at + WAL_WAVE_MARK_BYTES as u64, None)?
+            && (begins_unfinished || begins_a_mark(&mut self.reader, at)?);
         if let Some(wave) = waves.last.filter(|wave| at < wave.end) {
             // The wave was cut here at a start, and the mark that closes it
             // was not finished.
-            if begins_unfinished
-                && !has_content(&mut self.reader, at + WAL_WAVE_MARK_BYTES as u64, None)?
-            {
+            if mark_alone {
                 return Ok(Unreadable::Unfinished);
             }
             if has_content(&mut self.reader, wave.end, None)? {
                 return Ok(Unreadable::Damaged("and a later write is there"));
             }
-            if self.zero_blocks(wave)? > wave.zero_blocks {
+            let stopped = !has_content(&mut self.reader, wave.end - CHECKSUM_BYTES, None)?;
+            if stopped || self.zero_blocks(wave)? > wave.zero_blocks {
                 return Ok(Unreadable::Unfinished);
             }
             return Ok(Unreadable::Damaged("and nothing of its write is missing"));
@@ -341,7 +347,7 @@ impl<R: Read + Seek> WalFrames<R> {
             return Ok(Unreadable::Damaged("and a later write is there"));
         }
         if waves.end_at(at) {
-            if begins_unfinished {
+            if begins_unfinished || mark_alone {
                 return Ok(Unreadable::Unfinished);
             }
             let term = read_at(&mut self.reader, at + 1, size_of::<u64>())?;
@@ -523,10 +529,13 @@ fn begins_unfinished<R: Read + Seek>(reader: &mut R, at: u64) -> io::Result<bool
     if !has_content(reader, at, Some(border))? {
         return Ok(true);
     }
-    let first = read_at(reader, at, 1)?;
-    Ok(first == [MainWalRecordType::TxCommitBatch as u8]
-        && at + WAL_WAVE_MARK_BYTES as u64 > border
+    Ok(at + WAL_WAVE_MARK_BYTES as u64 > border
+        && begins_a_mark(reader, at)?
         && !has_content(reader, border, Some(border + BLOCK))?)
+}
+
+fn begins_a_mark<R: Read + Seek>(reader: &mut R, at: u64) -> io::Result<bool> {
+    Ok(read_at(reader, at, 1)? == [MainWalRecordType::TxCommitBatch as u8])
 }
 
 #[cfg(test)]
