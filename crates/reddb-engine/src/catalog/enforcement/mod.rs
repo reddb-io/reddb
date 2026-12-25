@@ -382,7 +382,9 @@ impl<'a> InsertNormalizer<'a> {
     /// The columns that a row with these names stores, in the order of the
     /// table: the named ones and those with a default. Each has its place in
     /// `names`, or `None` for the default. A column that is left out and has no
-    /// default is not stored, as in the named-field path.
+    /// default is not stored, as in the named-field path. Only `created_at` and
+    /// `updated_at` are stored as `NULL` then: a row without them answers with
+    /// the times that the server keeps for it.
     ///
     /// `None` when only that path can decide: an unknown or repeated name,
     /// managed timestamps, generated columns, `CHECK`, or a `NOT NULL` column
@@ -406,6 +408,8 @@ impl<'a> InsertNormalizer<'a> {
                 stored.push((place, column));
             } else if column.not_null {
                 return None;
+            } else if matches!(column.name.as_str(), "created_at" | "updated_at") {
+                stored.push((None, column));
             }
         }
         (found == names.len()).then_some(stored)

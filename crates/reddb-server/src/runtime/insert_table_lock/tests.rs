@@ -457,3 +457,55 @@ fn one_of_two_inserts_of_a_key_wins_in_every_pair_of_forms() {
         }
     });
 }
+
+/// The server keeps times of its own for each row. They are not the values of
+/// columns that the table declares with these names.
+#[test]
+fn a_left_out_time_column_is_null() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = open(&directory);
+    run(
+        &runtime,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, created_at BIGINT, note TEXT, updated_at BIGINT)",
+    );
+    let check = |runtime: &RedDBRuntime, id: i64, created: &str| {
+        let sql = format!("SELECT created_at, updated_at FROM t WHERE id = {id}");
+        let found = run(runtime, &sql).result.records;
+        assert_eq!(found.len(), 1, "{id}");
+        for (column, value) in [("created_at", created), ("updated_at", "NULL")] {
+            let found = found[0].get(column).map(ToString::to_string);
+            assert_eq!(found.as_deref(), Some(value), "{id} {column}");
+        }
+    };
+    let rows = [
+        ("(id) VALUES (1)", vec![(1, "NULL")]),
+        ("(created_at, id) VALUES (11, 2)", vec![(2, "11")]),
+        ("(id, note) VALUES (3, 'a') RETURNING id", vec![(3, "NULL")]),
+        (
+            "(id, note) VALUES (4, 'a'), (5, 'b')",
+            vec![(4, "NULL"), (5, "NULL")],
+        ),
+    ];
+    for (form, _) in &rows {
+        let sql = format!("INSERT INTO t {form}");
+        assert_eq!(table_lock(&runtime, &sql), None, "{sql}");
+    }
+    let with_values = "INSERT INTO t (id, note) VALUES ($1, $2)";
+    for id in [6, 7] {
+        let values = [Value::Integer(id), Value::text("a")];
+        let stored = runtime.execute_query_with_params(with_values, &values);
+        stored.unwrap_or_else(|error| panic!("{id}: {error}"));
+    }
+    let check_all = |runtime: &RedDBRuntime| {
+        for (id, created) in rows.iter().flat_map(|(_, rows)| rows) {
+            check(runtime, *id, created);
+        }
+        check(runtime, 6, "NULL");
+        check(runtime, 7, "NULL");
+    };
+    check_all(&runtime);
+    runtime.checkpoint().expect("save");
+    check_all(&runtime);
+    drop(runtime);
+    check_all(&open(&directory));
+}
