@@ -1,0 +1,421 @@
+diff --git a/.changeset/b1044-copy-beside-a-reader.md b/.changeset/b1044-copy-beside-a-reader.md
+new file mode 100644
+index 000000000..fca908b5b
+--- /dev/null
++++ b/.changeset/b1044-copy-beside-a-reader.md
+@@ -0,0 +1,5 @@
++---
++"@reddb-io/cli": patch
++---
++
++A save no longer copies a whole table with all writers waiting because one statement reads that table at the moment the save begins (B-1044). With a million rows, a change waited three to five seconds. If a save still can't copy a table beside the writers, the log says why.
+diff --git a/crates/reddb-server/src/runtime/impl_catalog_accessors.rs b/crates/reddb-server/src/runtime/impl_catalog_accessors.rs
+index 7fc5eee3d..737cf782d 100644
+--- a/crates/reddb-server/src/runtime/impl_catalog_accessors.rs
++++ b/crates/reddb-server/src/runtime/impl_catalog_accessors.rs
+@@ -246,6 +246,38 @@ impl RedDBRuntime {
+         self.checkpoint_local_with_options(deferral, repack_collection, false, noop as fn())
+     }
+ 
++    /// How long a checkpoint waits for the scans of the tables it will write,
++    /// before it holds the writers.
++    fn reader_patience(
++        &self,
++        store: &crate::storage::UnifiedStore,
++        deferral: crate::storage::unified::store::ReaderDeferral,
++    ) -> std::time::Duration {
++        // A read is stopped at the store's limit on its duration: a wait
++        // a little longer than that outlasts every scan there is.
++        let patience = self
++            .resource_limits()
++            .max_query_duration
++            .filter(|limit| !limit.is_zero())
++            .map_or(CHECKPOINT_READER_PATIENCE, |limit| {
++                (limit + std::time::Duration::from_secs(2))
++                    .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
++            });
++        // A checkpoint that can leave a scanned table for later waits for
++        // a short scan, which costs nothing, and defers a long one, until
++        // the WAL has stayed uncut for long enough.
++        if store.checkpoint_may_defer_without_waiting(deferral) {
++            patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE)
++        } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
++            // Asked for over HTTP, whose handlers are cut at 30 s by
++            // default: past that the request answers 503 and the store
++            // reports itself not ready until the checkpoint ends.
++            patience.min(DEFERRING_READER_PATIENCE_DUE)
++        } else {
++            patience
++        }
++    }
++
+     /// `deferral`: see `checkpoint_deferring_read_collections`.
+     ///
+     /// When `is_volume_delta` is `true` (a background or inline volume-only
+@@ -285,16 +317,38 @@ impl RedDBRuntime {
+         // writer of the store for minutes, at about nine fsyncs per 512 rows,
+         // and began again after each restart. The checkpoint's own copy is
+         // the same wait and many times shorter.
++        let mut waited_for_readers = std::time::Duration::ZERO;
++        let mut read_all_along = std::collections::HashSet::new();
+         let staged = if repack_collection.is_some()
+             || store.vault_publication_lock.is_owned_by_current_thread()
+         {
+             None
+         } else {
+-            self.try_reserve_query_buffer(staging_budget)
++            // A checkpoint that may leave a scanned table for later does not
++            // copy it either. One that may not has to write the table in any
++            // case, and does it beside the writers whoever reads (B-1044).
++            if store.may_defer_for_reader(deferral) {
++                checkpoint_phase(started, "wait_for_readers_to_copy");
++                let waiting = std::time::Instant::now();
++                read_all_along =
++                    store.changed_collections_read_for(self.reader_patience(&store, deferral));
++                waited_for_readers = waiting.elapsed();
++            }
++            let staged = self.try_reserve_query_buffer(staging_budget);
++            if staged.is_none() {
++                let limit = accounting.budget().resolved_bytes;
++                tracing::info!(
++                    asked_bytes = staging_budget,
++                    free_bytes = limit.saturating_sub(accounting.total_used_bytes()),
++                    limit_bytes = limit,
++                    "checkpoint copies no collection beside the writers: not enough free memory"
++                );
++            }
++            staged
+         };
+         checkpoint_phase(started, "prepare_primary");
+         let (prepared, _reservation) = match staged {
+-            Some(guard) => match store.prepare_paced_primary(staging_budget)? {
++            Some(guard) => match store.prepare_paced_primary(staging_budget, &read_all_along)? {
+                 Some(prepared) => (Some(prepared), Some(guard)),
+                 None => (None, None),
+             },
+@@ -304,27 +358,9 @@ impl RedDBRuntime {
+         // while nobody waits on the checkpoint. A caller that already holds
+         // the publication lock has others waiting on it and does not wait.
+         if !store.vault_publication_lock.is_owned_by_current_thread() {
+-            // A read is stopped at the store's limit on its duration: a wait
+-            // a little longer than that outlasts every scan there is.
+-            let mut patience = self
+-                .resource_limits()
+-                .max_query_duration
+-                .filter(|limit| !limit.is_zero())
+-                .map_or(CHECKPOINT_READER_PATIENCE, |limit| {
+-                    (limit + std::time::Duration::from_secs(2))
+-                        .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
+-                });
+-            // A checkpoint that can leave a scanned table for later waits for
+-            // a short scan, which costs nothing, and defers a long one, until
+-            // the WAL has stayed uncut for long enough.
+-            if store.checkpoint_may_defer_without_waiting(deferral) {
+-                patience = patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE);
+-            } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
+-                // Asked for over HTTP, whose handlers are cut at 30 s by
+-                // default: past that the request answers 503 and the store
+-                // reports itself not ready until the checkpoint ends.
+-                patience = patience.min(DEFERRING_READER_PATIENCE_DUE);
+-            }
++            let patience = self
++                .reader_patience(&store, deferral)
++                .saturating_sub(waited_for_readers);
+             checkpoint_phase(started, "wait_for_readers");
+             store.await_readers_of_changed_collections(patience);
+         }
+diff --git a/crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs b/crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs
+index 1cdda3a58..980c0d734 100644
+--- a/crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs
++++ b/crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs
+@@ -2119,6 +2119,38 @@ impl UnifiedStore {
+         }
+     }
+ 
++    /// The changed collections that somebody reads without a pause. Waits for
++    /// a pause of the large ones for at most `patience`; a lookup leaves one
++    /// at once, a scan when it ends.
++    pub(crate) fn changed_collections_read_for(
++        &self,
++        patience: std::time::Duration,
++    ) -> std::collections::HashSet<String> {
++        if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
++            return Default::default();
++        }
++        let mut read: Vec<(String, Arc<SegmentManager>)> = self
++            .resident
++            .collections
++            .read()
++            .iter()
++            .filter(|(name, manager)| {
++                !manager.backing_is_free() && self.checkpoint_mutations(name, manager) > 0
++            })
++            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
++            .collect();
++        let started = std::time::Instant::now();
++        while started.elapsed() < patience
++            && read
++                .iter()
++                .any(|(_, manager)| manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS)
++        {
++            std::thread::sleep(std::time::Duration::from_millis(2));
++            read.retain(|(_, manager)| !manager.backing_is_free());
++        }
++        read.into_iter().map(|(name, _)| name).collect()
++    }
++
+     /// Whether a statement about to change `rows` rows of `collection` in
+     /// chunks should let a checkpoint by volume come between them.
+     ///
+@@ -3301,7 +3333,7 @@ impl UnifiedStore {
+ 
+     /// Whether a checkpoint `deferral` allows may leave a collection a reader
+     /// holds unpublished now.
+-    pub(super) fn may_defer_for_reader(&self, deferral: ReaderDeferral) -> bool {
++    pub(crate) fn may_defer_for_reader(&self, deferral: ReaderDeferral) -> bool {
+         deferral == ReaderDeferral::Allowed && self.reader_wal_has_room()
+     }
+ 
+@@ -4753,7 +4785,7 @@ mod tests {
+             b114b2_insert_blobs(&rt, 41..641);
+             let store = rt.db().store();
+             let prepared = store
+-                .prepare_paced_primary(16 * 1024 * 1024)
++                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
+                 .expect("prepare_paced_primary")
+                 .expect("expected prepared sparse delta");
+             let prewritten_a = store
+@@ -4800,7 +4832,7 @@ mod tests {
+             // BEFORE the checkpoint consumes `prepared_b`.
+             b114b2_insert_blobs(&rt, 646..1246);
+             let prepared_b = store
+-                .prepare_paced_primary(16 * 1024 * 1024)
++                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
+                 .expect("prepare_b")
+                 .expect("expected prepared_b");
+             let prewritten_b_total = store
+@@ -4904,7 +4936,7 @@ mod tests {
+                 },
+             )));
+             preparing
+-                .prepare_paced_primary(16 * 1024 * 1024)
++                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
+                 .expect("preparation");
+             prepared.send(()).unwrap();
+         });
+@@ -4950,7 +4982,7 @@ mod tests {
+         b114b2_insert_blobs(&rt, 41..641);
+         let store = rt.db().store();
+         let prepared = store
+-            .prepare_paced_primary(16 * 1024 * 1024)
++            .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
+             .expect("preparation");
+         assert_ne!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+         (rt, prepared)
+@@ -5034,7 +5066,7 @@ mod tests {
+             b114b2_insert_blobs(&rt, 41..641);
+             let store = rt.db().store();
+             let _prepared = store
+-                .prepare_paced_primary(16 * 1024 * 1024)
++                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
+                 .expect("prepare_paced_primary")
+                 .expect("expected prepared sparse delta");
+ 
+diff --git a/crates/reddb-server/src/storage/unified/store/impl_pages.rs b/crates/reddb-server/src/storage/unified/store/impl_pages.rs
+index 71f4f0e74..6985c83de 100644
+--- a/crates/reddb-server/src/storage/unified/store/impl_pages.rs
++++ b/crates/reddb-server/src/storage/unified/store/impl_pages.rs
+@@ -3646,7 +3646,12 @@ impl UnifiedStore {
+                 let budget =
+                     usize::try_from((limit / 16).min(32 * 1024 * 1024)).unwrap_or(32 * 1024 * 1024);
+                 if budget >= 1024 * 1024 {
+-                    self.prepare_paced_primary(budget)?
++                    let read_all_along = if self.may_defer_for_reader(deferral) {
++                        self.changed_collections_read_for(std::time::Duration::ZERO)
++                    } else {
++                        Default::default()
++                    };
++                    self.prepare_paced_primary(budget, &read_all_along)?
+                 } else {
+                     None
+                 }
+diff --git a/crates/reddb-server/src/storage/unified/store/paced_primary.rs b/crates/reddb-server/src/storage/unified/store/paced_primary.rs
+index 55555ff0c..8c9762bd6 100644
+--- a/crates/reddb-server/src/storage/unified/store/paced_primary.rs
++++ b/crates/reddb-server/src/storage/unified/store/paced_primary.rs
+@@ -1364,9 +1364,13 @@ impl UnifiedStore {
+     /// freely between batches — even to the same collection being staged — and
+     /// `persist_checkpoint_scoped` catches up only the bounded post-cutoff delta
+     /// under the final lock.
++    ///
++    /// The collections of `read_all_along` stay out: the checkpoint will leave
++    /// them for later, so their copy would be thrown away.
+     pub(crate) fn prepare_paced_primary(
+         &self,
+         budget: usize,
++        read_all_along: &HashSet<String>,
+     ) -> Result<Option<PreparedPrimary>, StoreError> {
+         if self.is_read_only()
+             || self.config.resident_memory_bytes_max.is_none()
+@@ -1461,9 +1465,12 @@ impl UnifiedStore {
+                 {
+                     continue;
+                 }
+-                // Skip collections whose base is actively held by a scan: a
+-                // deferring checkpoint will leave them unpublished anyway.
+-                if manager.has_backing() && !manager.backing_is_free() {
++                if read_all_along.contains(&name) {
++                    tracing::info!(
++                        collection = %name,
++                        rows = manager.count(),
++                        "checkpoint doesn't copy a collection beside the writers: a reader holds it"
++                    );
+                     continue;
+                 }
+                 let before = versions
+@@ -1567,6 +1574,7 @@ impl UnifiedStore {
+         // 16,384 changed-ID final cut window (`M-14` Stage 1).
+         let mut prepared_collections = HashMap::with_capacity(candidates.len());
+         for candidate in candidates {
++            let name = candidate.collection.clone();
+             if let Some(staged) = self.stage_candidate_off_lock(
+                 pager,
+                 candidate,
+@@ -1582,6 +1590,16 @@ impl UnifiedStore {
+             )? {
+                 self.paced_primary_telemetry.lock().staged_collections += 1;
+                 prepared_collections.insert(staged.collection.clone(), staged);
++            } else {
++                tracing::info!(
++                    collection = %name,
++                    reason = self
++                        .paced_primary_telemetry
++                        .lock()
++                        .last_fallback_reason
++                        .unwrap_or("its rows or indexes could not be read"),
++                    "checkpoint gave up a copy beside the writers"
++                );
+             }
+         }
+ 
+@@ -2340,7 +2358,7 @@ mod tests {
+             let mut step = |now: usize| {
+                 if now == prepare {
+                     prepared = store
+-                        .prepare_paced_primary(16 * 1024 * 1024)
++                        .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
+                         .expect("prepare");
+                     let prepared = prepared.as_ref().expect("prepared work");
+                     assert!(prepared.sparse_delta("logged").is_some(), "{case}");
+@@ -2441,7 +2459,7 @@ mod tests {
+ 
+             let store = rt.db().store();
+             let prepared = store
+-                .prepare_paced_primary(16 * 1024 * 1024)
++                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
+                 .expect("prepare")
+                 .expect("prepared work");
+             assert!(prepared.sparse_delta("kept").is_some(), "no delta");
+@@ -2573,7 +2591,7 @@ mod tests {
+             run(2, "UPDATE late SET val = 'committed late' WHERE id = 2");
+ 
+             let prepared = store
+-                .prepare_paced_primary(16 * 1024 * 1024)
++                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
+                 .expect("prepare")
+                 .expect("a prepared delta");
+             assert!(prepared.get("late").is_none(), "the table was copied");
+@@ -2626,6 +2644,57 @@ mod tests {
+         });
+     }
+ 
++    /// A lookup that is on its way when a checkpoint begins must not make it
++    /// copy the whole table with the writers waiting (B-1044).
++    #[test]
++    fn a_table_is_copied_beside_the_writers_while_somebody_reads_it() {
++        run_with_server_stack(|| {
++            let dir = tempfile::tempdir().expect("tempdir");
++            let rt = open_disk_runtime(&dir.path().join("busy.rdb"));
++            rt.execute_query("CREATE TABLE busy (id INTEGER, grp INTEGER, val TEXT)")
++                .expect("create table");
++            insert_rows(&rt, "busy", 0..36_000);
++            rt.checkpoint().expect("first copy");
++            let store = rt.db().store();
++            let manager = store.get_collection("busy").expect("table");
++            // More changes than a delta takes.
++            let change_all = || {
++                rt.execute_query("UPDATE busy SET grp = grp + 1")
++                    .expect("update");
++            };
++
++            // One checkpoint has to write the table, the other one may leave
++            // it for later. The reader ends in time for both.
++            for deferring in [false, true] {
++                change_all();
++                let before = store.paced_primary_telemetry().staged_collections;
++                let reader = manager.backing_source().expect("saved copy");
++                let reader = std::thread::spawn(move || {
++                    std::thread::sleep(Duration::from_millis(500));
++                    drop(reader);
++                });
++                if deferring {
++                    let left = rt.checkpoint_deferring_read_collections();
++                    assert_eq!(left.expect("checkpoint"), Some(Vec::new()));
++                } else {
++                    rt.checkpoint().expect("checkpoint");
++                }
++                let after = store.paced_primary_telemetry().staged_collections;
++                assert_eq!(after - before, 1, "deferring: {deferring}");
++                reader.join().expect("reader");
++            }
++
++            change_all();
++            let _reader = manager.backing_source().expect("saved copy");
++            let read_all_along = store.changed_collections_read_for(Duration::from_millis(20));
++            assert!(read_all_along.contains("busy"), "{read_all_along:?}");
++            let prepared = store
++                .prepare_paced_primary(16 * 1024 * 1024, &read_all_along)
++                .expect("prepare");
++            assert!(prepared.is_none_or(|prepared| prepared.get("busy").is_none()));
++        });
++    }
++
+     #[test]
+     fn paced_primary_stages_multiple_dirty_collections_off_lock_and_catches_up() {
+         run_with_server_stack(|| {
+@@ -2647,7 +2716,7 @@ mod tests {
+ 
+                 let store = rt.db().store();
+                 let prepared = store
+-                    .prepare_paced_primary(32 * 1024 * 1024)
++                    .prepare_paced_primary(32 * 1024 * 1024, &Default::default())
+                     .expect("prepare multi")
+                     .expect("expected staged collections");
+                 assert!(
+@@ -2974,7 +3043,7 @@ mod tests {
+                 // Stage off-lock while both Conn 1 and Conn 2 are uncommitted.
+                 let store = rt.db().store();
+                 let prepared = store
+-                    .prepare_paced_primary(32 * 1024 * 1024)
++                    .prepare_paced_primary(32 * 1024 * 1024, &Default::default())
+                     .expect("stage")
+                     .expect("expected staged mvcc_t");
+                 assert!(prepared.collections.contains_key("mvcc_t"));
+@@ -3180,7 +3249,7 @@ mod tests {
+ 
+                 let store = rt.db().store();
+                 let prepared = store
+-                    .prepare_paced_primary(32 * 1024 * 1024)
++                    .prepare_paced_primary(32 * 1024 * 1024, &Default::default())
+                     .expect("prepare_paced_primary");
+                 drop(hook);
+                 let prepared = prepared.unwrap_or_else(|| {
+@@ -3290,7 +3359,7 @@ mod tests {
+ 
+                 let store = rt.db().store();
+                 let prepared = store
+-                    .prepare_paced_primary(32 * 1024 * 1024)
++                    .prepare_paced_primary(32 * 1024 * 1024, &Default::default())
+                     .expect("prepare_paced_primary returns Ok(None) on single-interval overflow");
+                 drop(hook);
+                 assert!(

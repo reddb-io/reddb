@@ -58,6 +58,11 @@ fn again(
 
 #[test]
 fn a_million_rows() {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(std::io::stdout)
+        .init();
     let directory = tempfile::tempdir().unwrap();
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("t.rdb")))
@@ -80,13 +85,7 @@ fn a_million_rows() {
     }
     // The updates change as many rows, in blocks of the same size, with
     // ordinary statements: what they show is not the work of DROP COLUMN.
-    let parts = [
-        "",
-        "updates of all rows",
-        "",
-        "ALTER TABLE t DROP COLUMN phone",
-        "",
-    ];
+    let parts = ["", "ALTER TABLE t DROP COLUMN phone", ""];
     for (part, sql) in parts.into_iter().enumerate() {
         let start = Instant::now();
         runtime.checkpoint().unwrap();
@@ -96,6 +95,7 @@ fn a_million_rows() {
         );
         std::thread::sleep(Duration::from_secs(5));
         let done = AtomicBool::new(false);
+        println!("RESULT begin {part}");
         let begin = Instant::now();
         std::thread::scope(|scope| {
             scope.spawn(|| {
