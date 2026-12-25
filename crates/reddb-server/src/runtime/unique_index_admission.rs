@@ -1410,7 +1410,8 @@ mod tests {
         let insert = std::thread::spawn(move || {
             let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
             let insert = || match rows {
-                1 => writer.execute_query_with_params(INSERT_KEYED, &row),
+                // With parameters it takes the same way as without a login.
+                1 if !login => writer.execute_query_with_params(INSERT_KEYED, &row),
                 rows => writer.execute_query(&insert_ids(100..100 + rows)),
             };
             let result = if login { as_writer(insert) } else { insert() };
