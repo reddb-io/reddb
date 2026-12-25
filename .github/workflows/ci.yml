@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  b831:
-    name: Common inserts
+  b868:
+    name: Lock order
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: c3c805a58250da8cdedd543c03346ed765bb7f36
+          ref: befc5ae78991e7e4110373e28fecc5b8a87103b7
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,11 +37,11 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Inserts and their locks
+      - name: Changes beside writes
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(insert_table_lock) | test(unique_index_admission) | test(impl_fast_path) | test(insert_admission) | test(query_request)'
-  b831clippy:
-    name: Common inserts Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(lock_order) | test(kv_write) | test(kv_counter) | test(impl_kv)'
+  b868clippy:
+    name: Lock order Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -49,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: c3c805a58250da8cdedd543c03346ed765bb7f36
+          ref: befc5ae78991e7e4110373e28fecc5b8a87103b7
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
