@@ -407,7 +407,7 @@ fn returning_answers_with_the_rows_as_they_were_stored() {
 
                 assert_eq!(answer.result.records.len(), ids.len(), "{what}");
                 for (id, row) in ids.iter().zip(&answer.result.records) {
-                    let value = |column| row.get(column).map(|value| value.display_string());
+                    let value = |column| row.get(column).map(|value| value.plain_text());
                     assert_eq!(value("id"), Some(id.to_string()), "{what}");
                     assert_eq!(value("v"), Some(format!("v{id}")), "{what}");
                     assert_eq!(value("state").as_deref(), Some("new"), "{what}, {id}");
