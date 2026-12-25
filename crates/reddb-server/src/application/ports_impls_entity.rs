@@ -3360,6 +3360,11 @@ impl RedDBRuntime {
                     false,
                     Some(held),
                 )?;
+                #[cfg(test)]
+                self.index_store_ref().mutation_test_hook(
+                    &input.collection,
+                    crate::runtime::MutationTestPhase::BeforeEvents,
+                );
                 if send_events {
                     self.emit_delete_events(&input.collection, &deleted)?;
                 }
