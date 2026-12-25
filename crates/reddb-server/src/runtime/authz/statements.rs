@@ -767,8 +767,8 @@ impl RedDBRuntime {
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
 
-        let pols = match filter {
-            None => auth_store.list_policies(),
+        let pols: Arc<[Arc<crate::auth::policies::Policy>]> = match filter {
+            None => auth_store.list_policies().into(),
             Some(PolicyPrincipalRef::User(u)) => {
                 let id = UserId::from_parts(
                     u.tenant.as_deref().or(current_tenant().as_deref()),
@@ -776,7 +776,7 @@ impl RedDBRuntime {
                 );
                 auth_store.effective_policies(&id)
             }
-            Some(PolicyPrincipalRef::Group(g)) => auth_store.group_policies(g),
+            Some(PolicyPrincipalRef::Group(g)) => auth_store.group_policies(g).into(),
         };
 
         let mut records = Vec::with_capacity(pols.len() + 1);
