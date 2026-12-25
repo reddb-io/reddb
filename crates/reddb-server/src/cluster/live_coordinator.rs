@@ -25153,7 +25153,7 @@ mod tests {
         use crate::replication::cdc::change_record_from_entity;
         use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
 
-        let entity = UnifiedEntity::new(
+        let mut entity = UnifiedEntity::new(
             EntityId::new(lsn),
             EntityKind::TableRow {
                 table: Arc::from("kv"),
@@ -25164,6 +25164,9 @@ mod tests {
                 vec!["id".into()],
             )),
         );
+        // Not the clock: a row that is sent again is the same row, also a second later.
+        entity.created_at = 1;
+        entity.updated_at = 1;
         change_record_from_entity(
             lsn,
             lsn,
