@@ -83,6 +83,68 @@ fn a_column_of_one_row_is_in_the_answer() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Rows that were changed come in no fixed order, so one table is not enough.
+#[test]
+fn a_declared_column_that_few_rows_fill_is_in_the_answer() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let mut wrong = Vec::new();
+    for table in (0..40).map(|number| format!("t{number}")) {
+        run(
+            &runtime,
+            &format!("CREATE TABLE {table} (id INT PRIMARY KEY, home JSON, note TEXT, plain TEXT)"),
+        );
+        run(
+            &runtime,
+            &format!(
+                r#"INSERT INTO {table} (id, home, note, plain) VALUES (1, {{"zip":1}}, 'n', 'p')"#
+            ),
+        );
+        for change in [
+            "plain = 'q'",
+            "note = 'm'",
+            r#"home = {"zip":2}"#,
+            "plain = 'r'",
+        ] {
+            run(
+                &runtime,
+                &format!("UPDATE {table} SET {change} WHERE id = 1"),
+            );
+        }
+        for id in 2..22 {
+            run(
+                &runtime,
+                &format!("INSERT INTO {table} (id, plain) VALUES ({id}, 'p')"),
+            );
+        }
+        run(
+            &runtime,
+            &format!(r#"INSERT INTO {table} (id, home) VALUES (30, {{"city":"Lima"}})"#),
+        );
+        for condition in ["", " WHERE 1 = 1"] {
+            let sql = format!("SELECT * FROM {table}{condition}");
+            let answer = runtime.execute_query(&sql).expect(&sql).result;
+            assert_eq!(answer.records.len(), 22, "{sql}");
+            let listed = |name: &str| answer.columns.iter().filter(|c| *c == name).count();
+            let home = answer
+                .records
+                .iter()
+                .filter(|record| matches!(record.get("home"), Some(Value::Json(_))))
+                .count();
+            if (listed("home"), listed("note"), home) != (1, 1, 2) {
+                wrong.push(format!("{sql}: {home} values, {:?}", answer.columns));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+}
+
 #[test]
 fn a_column_without_a_value_in_the_answer_is_not_listed() {
     let runtime = start();

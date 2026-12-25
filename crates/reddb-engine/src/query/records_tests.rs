@@ -165,3 +165,116 @@ fn rows_with_every_column_share_one_layout() {
         ));
     }
 }
+
+#[test]
+fn a_built_record_has_the_last_value_of_every_name() {
+    let shapes: [&[&str]; 9] = [
+        &["a", "b", "c"],
+        &["a", "b"],
+        &["a", "b", "a"],
+        &["b", "a", "b", "a", "a"],
+        &["a", "b", "c", "d"],
+        &["x"],
+        &[],
+        &["c", "b", "a"],
+        &["a"],
+    ];
+    // Every shape follows every other one, and itself.
+    for first in shapes {
+        for second in shapes {
+            for shape in [first, second, second, first] {
+                let mut builder = RowRecordBuilder::with_capacity(4);
+                let mut expected = BTreeMap::new();
+                for (place, name) in shape.iter().enumerate() {
+                    let value = Value::Integer(place as i64);
+                    builder.push(name, value.clone());
+                    expected.insert(name.to_string(), value);
+                }
+                let record = builder.finish();
+                assert_eq!(fields(&record), expected, "{first:?}, {second:?}");
+                for (name, value) in &expected {
+                    assert_eq!(record.get(name), Some(value));
+                }
+            }
+        }
+    }
+}
+
+/// Every reader of whole rows.
+fn whole_rows(entity: &UnifiedEntity) -> [UnifiedRecord; 4] {
+    [
+        runtime_table_record_from_entity(entity.clone()),
+        runtime_table_record_from_entity_ref(entity),
+        runtime_table_record_lean(entity.clone()),
+        runtime_table_record_lean_ref(entity),
+    ]
+    .map(|record| record.expect("record"))
+}
+
+#[test]
+fn whole_rows_share_their_names() {
+    let row = |a| {
+        table_row(&[
+            ("a", Value::Integer(a)),
+            ("b", Value::Null),
+            ("created_at", Value::Integer(3)),
+        ])
+    };
+    let document = |a| {
+        document(
+            &[("a", Value::Integer(a)), ("kind", Value::Integer(4))],
+            &[("note", Value::Null), ("a", Value::Integer(9))],
+        )
+    };
+    // A document that was read back from the disk holds its fields as columns.
+    let stored = |a| {
+        let mut entity = document(a);
+        let row = entity.data.as_row().expect("row");
+        let mut fields: Vec<_> = row
+            .iter_fields()
+            .map(|(n, v)| (n.to_string(), v.clone()))
+            .collect();
+        fields.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let (names, values): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+        let mut row = RowData::new(values);
+        row.schema = Some(Arc::new(names));
+        entity.data = EntityData::Row(row);
+        entity
+    };
+    // The rows of a table share the list of its columns.
+    let first_row = row(1);
+    let mut second_row = first_row.clone();
+    if let EntityData::Row(row) = &mut second_row.data {
+        row.columns[0] = Value::Integer(2);
+    }
+    for (first, second) in [
+        (first_row, second_row),
+        (document(1), document(2)),
+        (stored(1), stored(2)),
+    ] {
+        for (first, second) in whole_rows(&first).iter().zip(&whole_rows(&second)) {
+            assert!(first.overflow().is_none() && second.overflow().is_none());
+            assert!(Arc::ptr_eq(
+                first.columnar_schema().expect("layout"),
+                second.columnar_schema().expect("layout")
+            ));
+            assert_eq!(first.get("a"), Some(&Value::Integer(1)));
+            assert_eq!(second.get("a"), Some(&Value::Integer(2)));
+            assert_eq!(first.get("rid"), Some(&Value::UnsignedInteger(7)));
+        }
+    }
+    for record in whole_rows(&row(1)) {
+        assert_eq!(fields(&record).len(), 3 + 6 + 4);
+        assert_eq!(record.get("created_at"), Some(&Value::Integer(3)));
+        assert_eq!(record.get("updated_at"), Some(&Value::UnsignedInteger(12)));
+    }
+    for record in whole_rows(&document(1))
+        .into_iter()
+        .chain(whole_rows(&stored(1)))
+    {
+        // The fields, `note` and `body`, and the server's own without `kind`.
+        assert_eq!(fields(&record).len(), 2 + 2 + 6 + 4);
+        assert_eq!(record.get("kind"), Some(&Value::Integer(4)));
+        assert_eq!(record.get("rkind"), Some(&Value::text("document")));
+    }
+}

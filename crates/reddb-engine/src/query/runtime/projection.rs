@@ -234,17 +234,26 @@ pub fn projected_columns(records: &[UnifiedRecord], projections: &[Projection]) 
         .collect()
 }
 
+/// How many lists of names `collect_visible_columns` recognizes.
+const KNOWN_LISTS: usize = 8;
+
 /// The columns of `SELECT *`: every one that some record has.
 pub fn collect_visible_columns(records: &[UnifiedRecord]) -> Vec<String> {
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut previous: Option<&Arc<Vec<Arc<str>>>> = None;
+    let mut known: Vec<&Arc<Vec<Arc<str>>>> = Vec::with_capacity(KNOWN_LISTS);
+    let mut oldest = 0;
     for record in records {
-        // The records of a scan share their names, so most of them need no look
-        // at the single names.
+        // The records of a scan share a few lists of names, so most of them need
+        // no look at the single names.
         if let Some(schema) = record.columnar_schema() {
-            if !previous.is_some_and(|known| same_names(known, schema)) {
+            if !known.iter().any(|list| Arc::ptr_eq(list, schema)) {
                 seen.extend(schema.iter().map(|name| &**name));
-                previous = Some(schema);
+                if known.len() < KNOWN_LISTS {
+                    known.push(schema);
+                } else {
+                    known[oldest] = schema;
+                    oldest = (oldest + 1) % KNOWN_LISTS;
+                }
             }
         }
         seen.extend(
@@ -262,13 +271,6 @@ pub fn collect_visible_columns(records: &[UnifiedRecord]) -> Vec<String> {
         .collect();
     columns.sort();
     columns
-}
-
-/// Whether two lists hold the same names. It can say no for names that are only
-/// stored twice.
-fn same_names(a: &Arc<Vec<Arc<str>>>, b: &Arc<Vec<Arc<str>>>) -> bool {
-    Arc::ptr_eq(a, b)
-        || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| Arc::ptr_eq(a, b)))
 }
 
 pub fn visible_value_keys(record: &UnifiedRecord) -> Vec<String> {

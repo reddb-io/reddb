@@ -1381,6 +1381,17 @@ fn materialize_borrowed_document_record(
     projected_roots: Option<&[&str]>,
     include_json_body: bool,
 ) -> Result<Option<UnifiedRecord>, DocBodyError> {
+    let body = if include_json_body {
+        document_body_codec::decode_container_to_json(doc.body)
+            .and_then(|json| reddb_types::json::to_vec(&json).ok())
+            .map(Value::Json)
+    } else {
+        None
+    };
+    let projected_roots = projected_roots.filter(|cols| cols.len() <= MAX_DOC_ROOT_FIELDS);
+    if projected_roots.is_none() {
+        return whole_document_record(doc, table_name, body);
+    }
     let mut record =
         UnifiedRecord::with_capacity(12 + projected_roots.map_or(8, |cols| cols.len()));
     // Apply canonical r* envelope and default legacy aliases BEFORE body fields
@@ -1405,34 +1416,54 @@ fn materialize_borrowed_document_record(
     record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(doc.created_at));
     record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(doc.updated_at));
 
-    if include_json_body {
-        if let Some(body_json) = document_body_codec::decode_container_to_json(doc.body) {
-            if let Ok(json_bytes) = reddb_types::json::to_vec(&body_json) {
-                record.set("body", Value::Json(json_bytes));
-            }
-        }
+    if let Some(body) = body {
+        record.set("body", body);
     }
 
     if let Some(cols) = projected_roots {
-        if cols.len() <= MAX_DOC_ROOT_FIELDS {
-            let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-            resolve_field_offsets_last_wins(doc.body, None, cols, &mut offsets)?;
-            for (idx, &col_name) in cols.iter().enumerate() {
-                if let Some(off) = offsets[idx] {
-                    let borrowed = decode_borrowed_value_at_offset(doc.body, off)?;
-                    if matches!(borrowed, BorrowedDocValue::Secret { .. }) {
-                        return Ok(None);
-                    }
-                    let val = borrowed.to_owned_value(doc.body)?;
-                    record.set(col_name, val);
+        let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
+        resolve_field_offsets_last_wins(doc.body, None, cols, &mut offsets)?;
+        for (idx, &col_name) in cols.iter().enumerate() {
+            if let Some(off) = offsets[idx] {
+                let borrowed = decode_borrowed_value_at_offset(doc.body, off)?;
+                if matches!(borrowed, BorrowedDocValue::Secret { .. }) {
+                    return Ok(None);
                 }
+                let val = borrowed.to_owned_value(doc.body)?;
+                record.set(col_name, val);
             }
-            return Ok(Some(record));
         }
     }
+    Ok(Some(record))
+}
 
-    // Full expansion (SELECT * or > MAX_DOC_ROOT_FIELDS): single pass in encode
-    // order with last-wins overwrite via `record.set`.
+/// Every field of a document (`SELECT *`, or more than `MAX_DOC_ROOT_FIELDS`
+/// names): one pass in the order of the body, where the last value of a name
+/// counts.
+fn whole_document_record(
+    doc: &BorrowedDocumentEnvelope<'_>,
+    table_name: &str,
+    body: Option<Value>,
+) -> Result<Option<UnifiedRecord>, DocBodyError> {
+    let mut record = reddb_engine::query::records::RowRecordBuilder::with_capacity(20);
+    let collection = Value::text(table_name);
+    let kind = Value::text("document");
+    let created_at = Value::UnsignedInteger(doc.created_at);
+    let updated_at = Value::UnsignedInteger(doc.updated_at);
+    record.push("rid", Value::UnsignedInteger(doc.logical_id.raw()));
+    record.push("rcollection", collection.clone());
+    record.push("rkind", kind.clone());
+    record.push("rtenant", Value::Null);
+    record.push("rcreated_at", created_at.clone());
+    record.push("rupdated_at", updated_at.clone());
+    record.push("collection", collection);
+    record.push("kind", kind);
+    record.push("tenant", Value::Null);
+    record.push("created_at", created_at);
+    record.push("updated_at", updated_at);
+    if let Some(body) = body {
+        record.push("body", body);
+    }
     let mut decode_err: Option<DocBodyError> = None;
     let mut saw_secret = false;
     visit_field_offsets_with_dict(doc.body, None, |name, off| {
@@ -1444,7 +1475,7 @@ fn materialize_borrowed_document_record(
                 saw_secret = true;
             }
             Ok(borrowed) => match borrowed.to_owned_value(doc.body) {
-                Ok(val) => record.set(name, val),
+                Ok(val) => record.push(name, val),
                 Err(err) => decode_err = Some(err),
             },
             Err(err) => decode_err = Some(err),
@@ -1456,7 +1487,7 @@ fn materialize_borrowed_document_record(
     if saw_secret {
         return Ok(None);
     }
-    Ok(Some(record))
+    Ok(Some(record.finish()))
 }
 
 fn entity_record_contains_secret_on_cols(record: &UnifiedRecord, cols: Option<&[String]>) -> bool {
