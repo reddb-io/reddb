@@ -1665,17 +1665,7 @@ impl RuntimeHashIndex {
                 None
             }
         }) {
-            // A checkpoint raises the revision and then counts the readers of
-            // the tree it changes. Either it counts this one, or this one sees
-            // the revision and waits below for the map of the trees. An index
-            // that is dropped or published again raises the epoch, and gives
-            // its pages back later.
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if manager.backing_revision() == backing_revision
-                && secondary_index_mutation_epoch() == secondary_epoch
-            {
-                return Some(SecondaryIndexRead::new(tree));
-            }
+            return Some(SecondaryIndexRead::new(tree));
         }
 
         let Some((tree, tree_weak, data_weak)) = store.resolve_secondary_index_unfenced_handles(
