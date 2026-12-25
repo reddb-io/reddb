@@ -132,3 +132,55 @@ fn a_refused_statement_leaves_no_points() {
     assert_eq!(run(&restarted, tagged), 1);
     assert_eq!(run(&restarted, "SELECT metric FROM t"), 1);
 }
+
+/// A series that was new in a transaction stays known after a `ROLLBACK`, so
+/// a point that uses it later has its tags after a kill, and no other series
+/// gets its number.
+#[test]
+fn a_series_outlives_the_transaction_that_added_it() {
+    let point = |host: &str, time: u32| {
+        format!(
+            "INSERT INTO t (metric, value, tags, timestamp) VALUES \
+             ('a', 1.5, '{{\"host\":\"{host}\"}}', {time})"
+        )
+    };
+    let refused = "INSERT INTO t (metric, value, tags, timestamp) VALUES \
+        ('a', 1.5, '{\"host\":\"x\"}', 1000), (NULL, 1.5, '{\"host\":\"y\"}', 2000)";
+    let x = point("x", 1000);
+    let cases: [&[&str]; 4] = [
+        &["BEGIN", &x, "ROLLBACK"],
+        &[
+            "BEGIN",
+            "SAVEPOINT s",
+            &x,
+            "ROLLBACK TO SAVEPOINT s",
+            "COMMIT",
+        ],
+        &[
+            "BEGIN",
+            "SAVEPOINT s",
+            &x,
+            "ROLLBACK TO SAVEPOINT s",
+            "ROLLBACK",
+        ],
+        &["BEGIN", refused, "ROLLBACK"],
+    ];
+    for case in cases {
+        let directory = tempfile::tempdir().expect("directory");
+        let killed = tempfile::tempdir().expect("directory");
+        let runtime = primary(&directory);
+        run(&runtime, "CREATE TIMESERIES t");
+        for sql in case {
+            let answer = runtime.execute_query(sql);
+            assert_eq!(answer.is_err(), *sql == refused, "{case:?}: {sql}");
+        }
+        run(&runtime, &point("x", 3000));
+        copy_files(directory.path(), killed.path());
+        let restarted = primary(&killed);
+        run(&restarted, &point("z", 4000));
+        for host in ["x", "z"] {
+            let sql = format!("SELECT metric FROM t WHERE tags.host = '{host}'");
+            assert_eq!(run(&restarted, &sql), 1, "{case:?}: {host}");
+        }
+    }
+}

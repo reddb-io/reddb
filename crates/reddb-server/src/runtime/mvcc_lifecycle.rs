@@ -583,11 +583,7 @@ impl RedDBRuntime {
         } = capture.finish();
         if result.is_err() {
             self.flush_deferred_cache_invalidation();
-            // Later points can use a series that this statement added.
-            let series = actions.only(super::impl_timeseries::is_series_catalog);
-            if let Err(error) = store.append_deferred_store_wal_actions(series) {
-                tracing::error!(%error, "the new series of a failed INSERT are not saved");
-            }
+            self.save_new_series(actions);
             return result;
         }
         #[cfg(test)]
@@ -838,6 +834,8 @@ impl RedDBRuntime {
                 Ok(value)
             }
             Err(err) => {
+                let series = actions.only(super::impl_timeseries::is_series_catalog);
+                self.record_pending_store_wal_actions(conn_id, series);
                 if let Some(records) = self.inner.pending_logical_records.lock().get_mut(&conn_id) {
                     records.truncate(logical_start);
                 }
@@ -1089,6 +1087,8 @@ impl RedDBRuntime {
         for (xid, group) in groups {
             if !self.snapshot_manager().is_aborted(xid) {
                 actions.extend(group);
+            } else {
+                actions.extend(group.only(super::impl_timeseries::is_series_catalog));
             }
         }
         self.commit_transactional_replication(conn_id, actions)?;
@@ -1099,10 +1099,30 @@ impl RedDBRuntime {
     pub(crate) fn discard_pending_store_wal_actions(&self, conn_id: u64) {
         self.inner.pending_commit_policies.lock().remove(&conn_id);
         self.inner.pending_logical_records.lock().remove(&conn_id);
-        self.inner
+        let groups = self
+            .inner
             .pending_store_wal_actions
             .write()
             .remove(&conn_id);
+        let mut dropped = crate::storage::unified::DeferredStoreWalActions::default();
+        for (_, group) in groups.unwrap_or_default() {
+            dropped.extend(group);
+        }
+        self.save_new_series(dropped);
+    }
+
+    /// Of `dropped`, the changes of a statement or transaction that failed or
+    /// was rolled back, saves the series of points it added. They stay in
+    /// memory, and later points use them (B-1012).
+    fn save_new_series(&self, dropped: crate::storage::unified::DeferredStoreWalActions) {
+        let series = dropped.only(super::impl_timeseries::is_series_catalog);
+        if series.is_empty() {
+            return;
+        }
+        let store = self.db().store();
+        if let Err(error) = store.append_deferred_store_wal_actions(series) {
+            tracing::error!(%error, "new series of points could not be saved");
+        }
     }
 
     fn xid_conflicts_with_snapshot(
