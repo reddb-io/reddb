@@ -1,0 +1,22 @@
+name: Speed of the word search
+on:
+  push:
+    branches: [validate/two-words-speed]
+permissions:
+  contents: read
+jobs:
+  speed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - name: Speed
+        shell: bash
+        run: |
+          cargo build --locked --release -p reddb-io-rql --example anew_speed
+          for _ in 1 2 3; do target/release/examples/anew_speed; done
