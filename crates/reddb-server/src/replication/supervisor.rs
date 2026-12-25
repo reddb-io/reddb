@@ -1660,11 +1660,14 @@ impl SupervisorNode {
         // A data LSN does not cover committed ownership changes. Compare the
         // durable log tips during both rounds, including the uncommitted tail
         // that another voter may already have acknowledged to the old leader.
-        if ballot.is_some() && self.config.mode == SupervisorMode::ShardedCluster {
-            let tip = metadata.get("x-reddb-control-tip").and_then(|v| {
-                let (term, index) = v.to_str().ok()?.split_once('/')?;
-                Some((term.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
-            });
+        // Without an inventory a candidate of an older version names no tip and
+        // is judged as before. Whoever names one is checked, also by a witness.
+        let tip = metadata.get("x-reddb-control-tip").and_then(|v| {
+            let (term, index) = v.to_str().ok()?.split_once('/')?;
+            Some((term.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
+        });
+        if tip.is_some() || (ballot.is_some() && self.config.mode == SupervisorMode::ShardedCluster)
+        {
             let covered =
                 self.control_log()
                     .summary()
@@ -3440,7 +3443,7 @@ impl SupervisorNode {
         req: SupervisorVoteRequest,
     ) -> Result<Request<SupervisorVoteRequest>, String> {
         let mut request = self.decorate_outbound(req);
-        if self.inventory_id.is_some() && self.config.mode == SupervisorMode::ShardedCluster {
+        if self.config.mode == SupervisorMode::ShardedCluster {
             let (_, last_index, last_term) = self
                 .control_log()
                 .summary()
@@ -5006,6 +5009,88 @@ mod tests {
         // The candidate has the durable entry. Its commit notification was lost.
         let eligible = candidate.vote_request(vote(false)).unwrap();
         assert!(voter.handle_vote_rpc(eligible).granted);
+    }
+
+    #[test]
+    fn a_member_without_the_last_decision_does_not_become_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |id: &str| {
+            SupervisorConfig::from_failover_profile(
+                id,
+                format!("http://{id}:5001"),
+                ["a", "b", "c"]
+                    .map(|name| SupervisorPeer::data(name, format!("http://{name}:5001")))
+                    .into(),
+                FailoverProfile::AGGRESSIVE,
+            )
+        };
+        let data = |id: &str, file: &str| {
+            let path = dir.path().join(file);
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
+            SupervisorNode::new_data(rt, config(id).with_mode(SupervisorMode::ShardedCluster))
+        };
+        let kind = DurableControlPlaneKind::OwnershipTransition;
+        let witness = SupervisorNode::new_witness(&dir.path().join("c"), config("c")).unwrap();
+        for (name, voter) in [("data member", data("a", "a.rdb")), ("witness", witness)] {
+            let candidate = data("b", &format!("b-{}.rdb", voter.node_id()));
+            let first = voter.control_log().append(1, kind, vec![1]).unwrap();
+            voter.control_log().commit_entry(&first).unwrap();
+            candidate
+                .control_log()
+                .replicate_entries(&[first], 1)
+                .unwrap();
+            // The candidate was away while this one was committed.
+            let decision = voter.control_log().append(1, kind, vec![2]).unwrap();
+            voter.control_log().commit_entry(&decision).unwrap();
+            let vote = |term, dry_run| SupervisorVoteRequest {
+                candidate_id: "b".into(),
+                term,
+                dry_run,
+                ..Default::default()
+            };
+            let mut elected = true;
+            for dry_run in [true, false] {
+                let request = candidate.vote_request(vote(2, dry_run)).unwrap();
+                elected &= voter.handle_vote_rpc(request).granted;
+            }
+            if elected {
+                // As leader it puts another decision in the same place.
+                let other = candidate.control_log().append(2, kind, vec![9]).unwrap();
+                candidate.control_log().commit_entry(&other).unwrap();
+                let (commit_index, entries) = candidate.control_log_entries().unwrap();
+                let reply = voter.handle_heartbeat(SupervisorHeartbeatRequest {
+                    leader_id: "b".into(),
+                    term: 2,
+                    control_plane_commit_index: commit_index,
+                    control_plane_entries: entries
+                        .into_iter()
+                        .map(|entry| SupervisorControlPlaneEntry {
+                            index: entry.index,
+                            term: entry.term,
+                            kind: entry.kind.as_u8().into(),
+                            payload: entry.payload,
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+                let kept = voter.control_log_entries().unwrap().1;
+                panic!(
+                    "{name}: elected without decision {decision:?}, wrote {other:?}; the member keeps {:?} and answers accepted={}",
+                    kept.last(),
+                    reply.accepted
+                );
+            }
+            // With the decision it is elected, also if it missed that it was committed.
+            let entries = voter.control_log_entries().unwrap().1;
+            candidate
+                .control_log()
+                .replicate_entries(&entries, 1)
+                .unwrap();
+            let request = candidate.vote_request(vote(3, false)).unwrap();
+            assert!(voter.handle_vote_rpc(request).granted, "{name}");
+            // A member of an older version doesn't say how far its decisions go.
+            assert!(voter.handle_request_vote(vote(4, false)).granted, "{name}");
+        }
     }
 
     #[test]
