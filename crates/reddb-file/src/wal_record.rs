@@ -8,12 +8,20 @@
 //! starts with a stable record type tag, carries a versioned body, and ends with
 //! a CRC32 checksum over the persisted bytes that precede the checksum.
 
+use crate::store_wal::store_wal_action_end;
 use crate::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
 use std::io::{self, Read};
 
 pub const MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD: usize = 256;
-const MAX_MAIN_WAL_PAYLOAD: usize = 256 * 1024 * 1024;
-const MAX_MAIN_WAL_ITEMS: usize = 1_000_000;
+/// What a length or a count read from the log may reserve before the bytes
+/// themselves have been read. These are no limits for the log: the writer has
+/// none, so whatever it wrote has to be readable (B-904).
+const RESERVED_PAYLOAD_BYTES: usize = if cfg!(test) {
+    1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+const RESERVED_ITEMS: usize = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -646,7 +654,12 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             let page_id = read_u32_tracked(reader, &mut checksum)?;
             let compression = read_compression_tracked(reader, &mut checksum)?;
             let original_len = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_len(original_len, "main WAL original page length")?;
+            if original_len > RESERVED_PAYLOAD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("implausible main WAL original page length: {original_len}"),
+                ));
+            }
             let compressed = read_bytes_tracked(reader, &mut checksum)?;
             let data = match compression {
                 MainWalCompression::Zstd => {
@@ -669,12 +682,7 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         }
         MainWalRecordType::TxCommitBatch => {
             let tx_id = read_u64_tracked(reader, &mut checksum)?;
-            let count = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_count(count, "main WAL action count")?;
-            let mut actions = Vec::with_capacity(count);
-            for _ in 0..count {
-                actions.push(read_bytes_tracked(reader, &mut checksum)?);
-            }
+            let actions = read_actions_tracked(reader, &mut checksum)?;
             MainWalRecordFrame::TxCommitBatch { tx_id, actions }
         }
         MainWalRecordType::FullPageImage => {
@@ -699,13 +707,14 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
                 })?;
             let entity_id = read_u64_tracked(reader, &mut checksum)?;
             let count = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_count(count, "main WAL vector length")?;
-            let mut vector = Vec::with_capacity(count);
+            let mut vector = Vec::with_capacity(count.min(RESERVED_ITEMS));
             let mut buffer = [0u8; 1024];
             while vector.len() < count {
                 let values = (count - vector.len()).min(buffer.len() / size_of::<f32>());
                 let chunk = &mut buffer[..values * size_of::<f32>()];
-                reader.read_exact(chunk)?;
+                reader
+                    .read_exact(chunk)
+                    .map_err(|error| damaged_if(count > RESERVED_ITEMS, error))?;
                 checksum.update(chunk);
                 vector.extend(chunk.chunks_exact(size_of::<f32>()).map(|bytes| {
                     f32::from_le_bytes(bytes.try_into().expect("chunks match the WAL float width"))
@@ -728,10 +737,12 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
                     )
                 })?;
             let count = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_count(count, "main WAL probabilistic operand count")?;
-            let mut operands = Vec::with_capacity(count);
+            let mut operands = Vec::with_capacity(count.min(RESERVED_ITEMS));
             for _ in 0..count {
-                operands.push(read_bytes_tracked(reader, &mut checksum)?);
+                operands.push(
+                    read_bytes_tracked(reader, &mut checksum)
+                        .map_err(|error| damaged_if(count > RESERVED_ITEMS, error))?,
+                );
             }
             MainWalRecordFrame::ProbabilisticDelta {
                 kind,
@@ -801,31 +812,129 @@ fn read_bytes_tracked<R: Read>(
     checksum: &mut crc32fast::Hasher,
 ) -> io::Result<Vec<u8>> {
     let len = read_u32_tracked(reader, checksum)? as usize;
-    validate_len(len, "main WAL payload length")?;
-    let mut bytes = vec![0u8; len];
-    reader.read_exact(&mut bytes)?;
+    let bytes = read_up_to(reader, len)?;
+    if bytes.len() < len {
+        let there = bytes.len();
+        return Err(damaged_if(
+            len > RESERVED_PAYLOAD_BYTES,
+            ends_early(format!("{there} of the {len} bytes of a field follow")),
+        ));
+    }
     checksum.update(&bytes);
     Ok(bytes)
 }
 
-fn validate_len(len: usize, label: &'static str) -> io::Result<()> {
-    if len > MAX_MAIN_WAL_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("implausible {label}: {len}"),
-        ));
+/// `len` bytes, or fewer if the log ends before. `len` may be the bytes of a
+/// damaged log, so the memory grows with the bytes that are really there.
+fn read_up_to<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0u8; len.min(RESERVED_PAYLOAD_BYTES)];
+    let mut filled = 0;
+    while filled < len {
+        if filled == bytes.len() {
+            bytes.resize(len.min(filled + RESERVED_PAYLOAD_BYTES), 0);
+        }
+        match reader.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
+    bytes.truncate(filled);
+    Ok(bytes)
 }
 
-fn validate_count(count: usize, label: &'static str) -> io::Result<()> {
-    if count > MAX_MAIN_WAL_ITEMS {
-        return Err(io::Error::new(
+fn ends_early(text: String) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, text)
+}
+
+/// The end of the log inside a record is a write that a crash cut off, and
+/// recovery drops it. That must not happen for a length that no writer is
+/// known to give and nothing confirms: good records may follow it.
+fn damaged_if(implausible: bool, error: io::Error) -> io::Error {
+    if implausible && error.kind() == io::ErrorKind::UnexpectedEof {
+        return io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("implausible {label}: {count}"),
-        ));
+            format!("the log is damaged: {error}"),
+        );
     }
-    Ok(())
+    error
+}
+
+fn read_actions_tracked<R: Read>(
+    reader: &mut R,
+    checksum: &mut crc32fast::Hasher,
+) -> io::Result<Vec<Vec<u8>>> {
+    let before = checksum.clone();
+    let count = read_u32_tracked(reader, checksum)? as usize;
+    let mut actions: Vec<Vec<u8>> = Vec::with_capacity(count.min(RESERVED_ITEMS));
+    while actions.len() < count {
+        let last = match read_u32_tracked(reader, checksum) {
+            Ok(len) => {
+                let bytes = read_up_to(reader, len as usize)?;
+                if bytes.len() == len as usize {
+                    checksum.update(&bytes);
+                    actions.push(bytes);
+                    continue;
+                }
+                Some((len, bytes))
+            }
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => None,
+            Err(error) => return Err(error),
+        };
+        return Err(cut_off_or_damaged(before, count, &actions, last));
+    }
+    Ok(actions)
+}
+
+/// The log ends inside a commit of `count` actions. A crash can do that while
+/// the commit is written, and then nobody was told that it is stored. But a
+/// damaged length or count looks the same, and then this commit and all behind
+/// it were confirmed. The actions give their own lengths, and the checksum
+/// stands behind the last one: both show the difference.
+fn cut_off_or_damaged(
+    mut before: crc32fast::Hasher,
+    count: usize,
+    actions: &[Vec<u8>],
+    last: Option<(u32, Vec<u8>)>,
+) -> io::Error {
+    let damaged = |text: String| damaged_if(true, ends_early(text));
+    for (index, action) in actions.iter().enumerate() {
+        if let Some(end) = store_wal_action_end(action).filter(|end| *end != action.len()) {
+            return damaged(format!(
+                "entry {index} of a commit is given as {} bytes, but takes {end}",
+                action.len()
+            ));
+        }
+    }
+    let index = actions.len();
+    if let Some((len, bytes)) = last {
+        let given = len as usize;
+        let there = bytes.len();
+        let wrong = match store_wal_action_end(&bytes) {
+            Some(end) => end <= there || (given > RESERVED_PAYLOAD_BYTES && end > given),
+            None => given > RESERVED_PAYLOAD_BYTES || count > RESERVED_ITEMS,
+        };
+        if wrong {
+            return damaged(format!(
+                "entry {index} of a commit is given as {given} bytes, which does not agree with \
+                 the {there} bytes that follow"
+            ));
+        }
+        before.update(&(index as u32).to_le_bytes());
+        for action in actions {
+            before.update(&(action.len() as u32).to_le_bytes());
+            before.update(action);
+        }
+        if before.finalize() == len {
+            return damaged(format!(
+                "a commit is given as {count} entries, but ends after {index}"
+            ));
+        }
+    }
+    ends_early(format!(
+        "the log ends in entry {index} of a commit of {count}"
+    ))
 }
 
 fn read_u64_tracked<R: Read>(reader: &mut R, checksum: &mut crc32fast::Hasher) -> io::Result<u64> {
@@ -1060,12 +1169,145 @@ mod tests {
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
                 .unwrap_err()
                 .to_string(),
-            "implausible main WAL payload length: 4294967295"
+            "the log is damaged: 0 of the 4294967295 bytes of a field follow"
         );
     }
 
+    fn commit(actions: &[Vec<u8>]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        let frame = MainWalRecordFrameRef::TxCommitBatch { tx_id: 7, actions };
+        encode_main_wal_record_frame_into(frame, 1, &mut encoded).unwrap();
+        encoded
+    }
+
+    fn read_commit(encoded: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+        let read = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 1)?;
+        match read {
+            Some((_, MainWalRecordFrame::TxCommitBatch { actions, .. })) => Ok(actions),
+            _ => panic!("not a commit"),
+        }
+    }
+
+    /// A commit has its type, term, ownership and transaction before these.
+    const COUNT_AT: usize = 1 + 8 + 8 + 8;
+    const LENGTH_AT: usize = COUNT_AT + 4;
+
+    /// Actions of every kind that the store writes.
+    fn store_actions() -> Vec<Vec<u8>> {
+        use crate::StoreWalActionFrame as Action;
+        let collection = String::from("t\u{e4}ble");
+        let stamp = |branch_epoch| Action::BulkStampXmax {
+            collection: collection.clone(),
+            stamp: 4,
+            branch_epoch,
+            entity_ids: vec![1, 2, 3],
+        };
+        let actions = [
+            Action::CreateCollection {
+                name: collection.clone(),
+            },
+            Action::DropCollection {
+                name: collection.clone(),
+            },
+            Action::UpsertEntityRecord {
+                collection: collection.clone(),
+                record: vec![0; 9],
+            },
+            Action::DeleteEntityRecord {
+                collection: collection.clone(),
+                entity_id: 5,
+            },
+            Action::BulkUpsertEntityRecords {
+                collection: collection.clone(),
+                records: vec![vec![3; 50]; 40],
+            },
+            Action::RefreshCollection {
+                collection: collection.clone(),
+                records: Vec::new(),
+            },
+            Action::SetAuxMetadata {
+                bytes: vec![0xFF; 30],
+            },
+            stamp(Some(1)),
+            stamp(None),
+            Action::BulkDeleteEntityRecords {
+                collection: collection.clone(),
+                entity_ids: vec![1, 2, 3],
+            },
+        ];
+        let encode = |action| crate::encode_store_wal_action_frame(action).unwrap();
+        actions.iter().map(encode).collect()
+    }
+
+    fn assert_kind(log: &[u8], kind: io::ErrorKind, what: &str) {
+        let error = read_commit(log).unwrap_err();
+        assert_eq!(error.kind(), kind, "{what}: {error}");
+    }
+
     #[test]
-    fn main_wal_record_rejects_implausible_count_before_allocating() {
+    fn main_wal_record_reads_a_commit_of_any_size() {
+        for actions in [
+            vec![store_actions()[0].clone(); RESERVED_ITEMS + 1],
+            vec![vec![7; 2 * RESERVED_PAYLOAD_BYTES + 1]],
+        ] {
+            assert!(read_commit(&commit(&actions)).unwrap() == actions);
+        }
+    }
+
+    #[test]
+    fn a_commit_that_a_crash_cut_off_ends_the_log() {
+        let encoded = commit(&store_actions());
+        for end in 1..encoded.len() {
+            let what = format!("cut off at {end}");
+            assert_kind(&encoded[..end], io::ErrorKind::UnexpectedEof, &what);
+        }
+        // More than is reserved at once: in one action, and in many.
+        let large = crate::StoreWalActionFrame::BulkUpsertEntityRecords {
+            collection: "t".into(),
+            records: vec![vec![1; 1000]; 2 * RESERVED_PAYLOAD_BYTES / 1000],
+        };
+        let large = crate::encode_store_wal_action_frame(&large).unwrap();
+        let small = store_actions()[2].clone();
+        for (actions, step) in [
+            (vec![large], 100_003),
+            (vec![small; RESERVED_ITEMS + 1], 5_000_017),
+        ] {
+            let encoded = commit(&actions);
+            let first = LENGTH_AT..LENGTH_AT + 40;
+            for end in first.chain((LENGTH_AT..encoded.len()).step_by(step)) {
+                let what = format!("cut off at {end} of {}", encoded.len());
+                assert_kind(&encoded[..end], io::ErrorKind::UnexpectedEof, &what);
+            }
+        }
+    }
+
+    /// Confirmed commits stand behind the damaged one: they must not vanish
+    /// without a word.
+    #[test]
+    fn a_damaged_length_or_count_never_ends_the_log() {
+        for action in store_actions() {
+            let good = commit(&[action.clone(), action.clone()]);
+            let log = good.repeat(4);
+            let right = action.len() as u32;
+            let whole = log.len() as u32;
+            let large = RESERVED_PAYLOAD_BYTES as u32 + 1;
+            for length in [right - 1, right + 1, whole, large, u32::MAX] {
+                let mut log = log.clone();
+                log[LENGTH_AT..LENGTH_AT + 4].copy_from_slice(&length.to_le_bytes());
+                let what = format!("kind {}, length {length} for {right}", action[1]);
+                assert_kind(&log, io::ErrorKind::InvalidData, &what);
+            }
+            for count in [1, 3, 1000, RESERVED_ITEMS as u32 + 1, u32::MAX] {
+                let mut log = log.clone();
+                log[COUNT_AT..COUNT_AT + 4].copy_from_slice(&count.to_le_bytes());
+                let what = format!("kind {}, count {count} for 2", action[1]);
+                assert_kind(&log, io::ErrorKind::InvalidData, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn main_wal_record_reserves_no_memory_for_a_count_without_actions() {
         let mut encoded = Vec::new();
         write_type_and_authority(
             &mut encoded,
@@ -1082,8 +1324,8 @@ mod tests {
         assert_eq!(
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
                 .unwrap_err()
-                .to_string(),
-            "implausible main WAL action count: 4294967295"
+                .kind(),
+            io::ErrorKind::UnexpectedEof
         );
     }
 

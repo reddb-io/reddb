@@ -1934,7 +1934,15 @@ mod catalog_observation_tests {
                 if name.to_string_lossy().ends_with(".warmup") {
                     continue;
                 }
-                assert!(after.get(name) == Some(bytes), "{model}: {name:?} changed");
+                let after = after.get(name).expect("a file is gone");
+                // An older version skips the mark that a start adds.
+                let same = if name.to_string_lossy().contains("wal") {
+                    use crate::storage::wal::reader::log_up_to_its_last_record;
+                    log_up_to_its_last_record(after) == log_up_to_its_last_record(bytes)
+                } else {
+                    after == bytes
+                };
+                assert!(same, "{model}: {name:?} changed");
             }
         }
     }
