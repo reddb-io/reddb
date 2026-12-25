@@ -582,17 +582,17 @@ mod impl_native_a;
 mod impl_native_b;
 mod impl_native_c;
 mod impl_pages;
+pub(crate) use checkpoint_delta::{
+    copy_wait_for_rows, volume_checkpoint_deferral_enabled, AnnouncedRowsScope,
+    CheckpointDeferralStats, FirstPublicationHandoff, ReaderDeferral, SavedPoint,
+    VolumeDeltaHandoff, VolumeDeltaTelemetry, DEFERRING_READER_PATIENCE, ROWS_NOT_ANNOUNCED,
+};
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{
     save_by_deltas_only_for_test, set_reader_deferral_wal_bytes_max_for_test,
 };
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
-pub(crate) use checkpoint_delta::{
-    volume_checkpoint_deferral_enabled, AnnouncedRowsScope, CheckpointDeferralStats,
-    FirstPublicationHandoff, ReaderDeferral, SavedPoint, VolumeDeltaHandoff, VolumeDeltaTelemetry,
-    DEFERRING_READER_PATIENCE, ROWS_NOT_ANNOUNCED,
-};
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{
     DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
