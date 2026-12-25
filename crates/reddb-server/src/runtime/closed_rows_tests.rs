@@ -2,7 +2,7 @@
 //! answer is compared with a full read of the same snapshot, and each test says
 //! which way the read has to go.
 
-use super::closed_rows::LISTED_READS;
+use super::closed_rows::{INDEX_READ, LISTED_READS};
 use super::impl_dml_batch::{FAIL_INDEX_ENTRY, UPDATE_COMMITTED};
 use super::transaction_index_tests::{first_rows, Server, SETUPS};
 use super::transaction_writers_tests::rows;
@@ -153,6 +153,43 @@ fn a_change_of_the_whole_table_is_not_listed() {
         check_five(&server, 1, &first_rows(5), false, &step);
         server.run(1, "COMMIT");
         server.run(3, "COMMIT");
+    }
+}
+
+/// The index is read first and the list second. The other way round, a row that
+/// is closed in between would be in neither of them.
+#[test]
+fn a_row_closed_between_the_index_and_the_list_is_found() {
+    for (method, on_disk) in SETUPS {
+        let server = Server::start(method, on_disk);
+        let step = format!("{method}, on disk: {on_disk}");
+        server.run(1, "BEGIN");
+        assert_eq!(read(&server, 1, "v = 5").0, first_rows(5));
+        // From here on, connection 1 needs the list.
+        server.run(2, "UPDATE items SET owner = owner + 1 WHERE id = 7");
+        let (paused, is_paused) = channel();
+        let (go_on, may_go_on) = channel();
+        let found = std::thread::scope(|scope| {
+            let server = &server;
+            scope.spawn(move || {
+                if is_paused.recv().is_ok() {
+                    server.run(2, "UPDATE items SET v = 50 WHERE id = 5");
+                    let _ = go_on.send(());
+                }
+            });
+            INDEX_READ.set(Some(Box::new(move || {
+                paused.send(()).expect("the writer waits");
+                may_go_on
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the UPDATE does not wait for the reader");
+            })));
+            let found = rows(server, 1, "v = 5");
+            assert!(INDEX_READ.take().is_none(), "{step}: no list was read");
+            found
+        });
+        let ids: Vec<i64> = found.into_iter().map(|row| row.0).collect();
+        assert_eq!(ids, first_rows(5), "{step}");
+        server.run(1, "COMMIT");
     }
 }
 
