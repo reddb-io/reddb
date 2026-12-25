@@ -3552,25 +3552,6 @@ impl SegmentManager {
             .collect()
     }
 
-    /// Whether an `UPDATE` or a `DELETE` touched the table after the revisions
-    /// `before`. A table that only got new rows answers no.
-    #[doc(hidden)]
-    pub fn rows_changed_since(&self, before: &[(u64, u64)]) -> bool {
-        // Rows of the base that were removed are in no segment.
-        if self.backing_removed_count() > 0 {
-            return true;
-        }
-        let growing = self.growing.read();
-        let sealed = self.sealed.read();
-        growing.iter().chain(sealed.iter()).any(|segment| {
-            let segment = segment.read();
-            let revision = before
-                .iter()
-                .find_map(|&(id, revision)| (id == segment.id()).then_some(revision));
-            segment.rows_changed_since(revision.unwrap_or(0))
-        })
-    }
-
     /// Conservative foreground pacing estimate, with no row scans. An ID in
     /// multiple segments or in the removal set can only inflate this bound.
     #[doc(hidden)]
