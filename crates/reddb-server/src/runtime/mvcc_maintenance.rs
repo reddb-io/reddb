@@ -1412,11 +1412,12 @@ mod tests {
         );
     }
 
-    /// On a table too large to copy in a delta's time the same statement does
-    /// take its deltas between chunks: leaving it to the next checkpoint held
-    /// every writer for 8.3 seconds while 172,800 rows were copied.
+    /// On a table too large to copy in a delta's time the same statement takes
+    /// no checkpoint between its chunks either: until it ends, no log record
+    /// covers its rows. The journal still reaches back after this many changes,
+    /// so the next checkpoint writes them and doesn't copy the table.
     #[test]
-    fn a_statement_on_a_table_too_large_to_copy_checkpoints_between_its_chunks() {
+    fn a_statement_on_a_table_too_large_to_copy_leaves_its_rows_to_one_checkpoint() {
         use crate::storage::unified::store::{
             take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
         };
@@ -1451,15 +1452,17 @@ mod tests {
                 .checkpoints_completed
         };
         let before = checkpoints();
-        // More rows than one delta takes: an update journals two versions a row.
+        // More than one delta takes, less than the journal keeps: an update
+        // journals two versions a row.
         let changed = runtime
             .execute_query("UPDATE wide SET grp = 1 WHERE id < 7000")
             .unwrap()
             .affected_rows;
         assert_eq!(changed, 7_000);
-        assert!(
-            checkpoints() - before >= 1,
-            "the statement took no checkpoint between its chunks"
+        assert_eq!(
+            checkpoints() - before,
+            0,
+            "a checkpoint ran between the chunks of one statement"
         );
         runtime.checkpoint().unwrap();
         let copied: Vec<_> = take_republished_collections()
