@@ -30,8 +30,8 @@ use reddb_rql::ast::{
     UpdateTarget,
 };
 use reddb_rql::sql_lowering::{
-    effective_delete_filter, effective_insert_rows, effective_update_filter, failed_constant_cast,
-    fold_expr_to_value,
+    constant_value, effective_delete_filter, effective_insert_rows, effective_update_filter,
+    failed_constant_cast, fold_expr_to_value,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -355,11 +355,7 @@ impl RedDBRuntime {
             .collect::<RedDBResult<Vec<_>>>()?;
         let literal_assignments = assignment_exprs
             .iter()
-            .filter_map(|(column, expr)| {
-                fold_expr_to_value(expr.clone())
-                    .ok()
-                    .map(|value| (column.clone(), value))
-            })
+            .filter_map(|(column, expr)| constant_value(expr).map(|value| (column.clone(), value)))
             .collect();
         let update = UpdateQuery {
             table: insert.table.clone(),
@@ -4224,7 +4220,7 @@ impl RedDBRuntime {
                 return Err(RedDBError::Query(format!("SET {column}: {reason}")));
             }
             if compound_op.is_none() {
-                if let Ok(value) = fold_expr_to_value(expr.clone()) {
+                if let Some(value) = constant_value(expr) {
                     // Without a declared type, a text constant may overwrite an
                     // existing Secret. Resolve it per row to preserve encryption.
                     let unknown_text_target = metadata_key.is_none()

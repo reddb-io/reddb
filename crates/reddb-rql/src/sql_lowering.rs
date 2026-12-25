@@ -1253,6 +1253,19 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
     }
 }
 
+/// [`fold_expr_to_value`] for a caller that only asks whether `expr` is a
+/// constant. The error of the other one prints the whole expression, which
+/// costs more than the rest of a one-row `UPDATE t SET n = n + 1`.
+pub fn constant_value(expr: &Expr) -> Option<Value> {
+    match expr {
+        Expr::Literal { value, .. } => Some(value.clone()),
+        Expr::FunctionCall { .. } | Expr::UnaryOp { .. } | Expr::Cast { .. } => {
+            fold_expr_to_value(expr.clone()).ok()
+        }
+        _ => None,
+    }
+}
+
 /// Why the constant of a `CAST` can't have the type. `None` for everything else.
 pub fn failed_constant_cast(expr: &Expr) -> Option<String> {
     let Expr::Cast { inner, .. } = expr else {
