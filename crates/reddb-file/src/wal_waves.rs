@@ -339,7 +339,12 @@ impl<R: Read + Seek> WalFrames<R> {
             if has_content(&mut self.reader, wave.end, None)? || self.mark_behind(at)? {
                 return Ok(Unreadable::Damaged("and a later write is there"));
             }
-            let stopped = !has_content(&mut self.reader, wave.end - CHECKSUM_BYTES, None)?;
+            // The file was not even extended to the end of the write. With zeros
+            // behind the log only a whole checksum tells: one to three zeros at
+            // its end can also be damage.
+            let too_short = self.reader.seek(SeekFrom::End(0))? < wave.end;
+            let stopped =
+                too_short || !has_content(&mut self.reader, wave.end - CHECKSUM_BYTES, None)?;
             if stopped || self.zero_blocks(wave)? > wave.zero_blocks {
                 return Ok(Unreadable::Unfinished);
             }
