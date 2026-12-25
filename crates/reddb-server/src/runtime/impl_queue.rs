@@ -1453,8 +1453,9 @@ impl RedDBRuntime {
         query: &DropQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let locks = self.locks_to_change(&query.name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -1508,7 +1509,7 @@ impl RedDBRuntime {
                 collection: query.name.clone(),
             },
         );
-        drop(_publication);
+        drop(_held);
         if self.primary_replication().is_some() && !deleted_meta_ids.is_empty() {
             self.cdc_emit_batch_no_cache_invalidate(
                 crate::replication::cdc::ChangeOperation::Delete,

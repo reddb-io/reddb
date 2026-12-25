@@ -1014,7 +1014,8 @@ fn current_unix_ms_u64() -> u64 {
 /// reserve keys until their creator/deleter's outcome is known.
 ///
 /// Lock hierarchy (strictly ascending, cycle-free):
-///   `serial` -> `stripe_gate` -> `stripes[i]` -> `updates` -> `topology_lock` -> `vault_publication_lock`.
+///   `serial` -> `stripe_gate` -> `stripes[i]` -> `updates`, all before the
+///   topology of the collection. `runtime::lock_order` has the whole order.
 ///
 /// Exclusive collection-wide callers (`lock()`) take `serial` -> `stripe_gate.write()` -> `updates.write()`.
 /// Single-PK striped inserts (`lock_pk_stripe(h)`) take `stripe_gate.read()` -> `stripes[h & 63].lock()` -> `updates.read()`,
@@ -1077,6 +1078,9 @@ impl RowConstraintLock {
         // updates and PK-striped inserts. INSERT ... ON CONFLICT can enter
         // this lock recursively.
         let outer = !self.serial.is_owned_by_current_thread();
+        if outer {
+            crate::runtime::lock_order::check_first("the row constraint lock");
+        }
         let serial = self.serial.lock();
         let stripe_gate = outer.then(|| self.stripe_gate.write());
         let updates = outer.then(|| self.updates.write());
@@ -1091,6 +1095,7 @@ impl RowConstraintLock {
         if self.serial.is_owned_by_current_thread() {
             return None;
         }
+        crate::runtime::lock_order::check_first("the row constraint lock");
         let stripe_gate = self.stripe_gate.read();
         let idx = stripe & (reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES - 1);
         let stripe_guard = self.stripes[idx].lock();

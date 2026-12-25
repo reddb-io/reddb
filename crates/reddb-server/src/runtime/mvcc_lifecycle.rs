@@ -192,7 +192,7 @@ impl Drop for DeferredUpdate {
                 self.new_id,
                 self.update.xid,
                 self.previous_xmax,
-                topology.read_recursive(),
+                topology.read(),
             ) {
                 tracing::error!(%error, "autocommit update rollback failed");
             }
@@ -352,6 +352,15 @@ impl Drop for Confirming {
             self.manager.set_confirming(*xid, false);
         }
     }
+}
+
+/// The collections of the updates that this thread has captured.
+pub(super) fn captured_update_collections() -> std::collections::BTreeSet<String> {
+    DEFERRED_UPDATES.with(|slot| {
+        let pending = slot.borrow();
+        let updates = pending.iter().flatten();
+        updates.map(|update| update.collection.clone()).collect()
+    })
 }
 
 pub(crate) fn autocommit_update_capture_available() -> bool {
@@ -595,7 +604,7 @@ impl RedDBRuntime {
                 && !deletions.has_pending()
                 && DEFERRED_UPDATES.with(|slot| slot.borrow().as_ref().is_some_and(Vec::is_empty))
         });
-        let _topology = topology.as_ref().map(|lock| lock.read_recursive());
+        let _topology = topology.as_ref().map(|lock| lock.read_with_rows_locked());
         let mut pending = None;
         let published = deletions
             .publish(self, || {
@@ -933,6 +942,23 @@ impl RedDBRuntime {
             capture_autocommit_events,
             CheckpointBoundary::Statement,
             None,
+            None,
+            f,
+        )
+    }
+
+    /// A `DELETE` with events keeps its row locks until everything is written,
+    /// and that step needs the topology. So the topology comes first and stays.
+    pub(crate) fn with_deferred_store_wal_for_delete<T>(
+        &self,
+        query: &DeleteQuery,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        self.with_deferred_store_wal(
+            self.delete_may_emit_events(query),
+            CheckpointBoundary::Statement,
+            Some(&query.table),
+            None,
             f,
         )
     }
@@ -951,7 +977,7 @@ impl RedDBRuntime {
         } else {
             CheckpointBoundary::Growth
         };
-        self.with_deferred_store_wal(true, boundary, locked_rows, f)
+        self.with_deferred_store_wal(true, boundary, None, locked_rows, f)
     }
 
     /// Decide, for the chunks a statement is about to write, whether a
@@ -970,6 +996,7 @@ impl RedDBRuntime {
         &self,
         capture_autocommit_events: bool,
         boundary: CheckpointBoundary,
+        deletes_from: Option<&str>,
         locked_rows: Option<LockedRows<'_, '_>>,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
@@ -982,6 +1009,17 @@ impl RedDBRuntime {
             return f();
         }
 
+        // The same choice as in `execute_delete`.
+        let (mut all_locks, mut row_locks) = (None, None);
+        if let Some(table) = deletes_from {
+            if self.vcs_is_versioned(table)? || self.needs_constraint_publication(table) {
+                all_locks = Some(self.locks_to_change(table));
+            } else {
+                row_locks = Some(self.locks_before_keys(table));
+            }
+        }
+        let _all_locks = all_locks.as_ref().map(|locks| locks.lock());
+        let _row_locks = row_locks.as_ref().map(|locks| locks.lock());
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
@@ -1129,7 +1167,7 @@ impl RedDBRuntime {
         &self,
         conn_id: u64,
         collections: &[String],
-    ) -> Vec<Arc<parking_lot::RwLock<()>>> {
+    ) -> Vec<super::lock_order::CollectionTopology> {
         use crate::storage::transaction::IsolationLevel::Serializable;
         let store = self.inner.db.snapshot().store();
         let isolation = self.inner.transaction_state.characteristics(conn_id);
@@ -1729,6 +1767,25 @@ impl RedDBRuntime {
         }
     }
 
+    /// The collections with updates of the open transaction, sorted by name.
+    pub(crate) fn topologies_of_updates(
+        &self,
+        conn_id: u64,
+    ) -> Vec<crate::runtime::lock_order::CollectionTopology> {
+        let updates = self.inner.pending_versioned_updates.read();
+        let collections: std::collections::BTreeSet<&String> = updates
+            .get(&conn_id)
+            .into_iter()
+            .flatten()
+            .map(|(collection, ..)| collection)
+            .collect();
+        let indexes = self.index_store_ref();
+        collections
+            .into_iter()
+            .map(|collection| indexes.collection_topology_lock(collection))
+            .collect()
+    }
+
     pub(crate) fn revive_pending_versioned_updates(&self, conn_id: u64) -> RedDBResult<()> {
         let Some(pending) = self
             .inner
@@ -1765,7 +1822,7 @@ impl RedDBRuntime {
         new_id: crate::storage::EntityId,
         xid: u64,
         previous_xmax: u64,
-        _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<()> {
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
         let store = self.inner.db.snapshot().store();
