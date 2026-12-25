@@ -1185,6 +1185,7 @@ impl crate::RedDBRuntime {
                 trigger_dirty_bytes = vd.trigger_dirty_bytes,
                 trigger_refs_handoff = vd.trigger_refs_handoff,
                 trigger_refs_critical = vd.trigger_refs_critical,
+                trigger_log_limit = vd.trigger_log_limit,
                 trigger_headroom_critical = vd.trigger_headroom_critical,
                 headroom_wait_ms_max = vd.handoff_headroom_wait_ms_max,
                 lock_hold_ms_last = vd.lock_hold_ms_last,
