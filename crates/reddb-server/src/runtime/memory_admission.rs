@@ -988,6 +988,18 @@ impl crate::RedDBRuntime {
                 store.note_volume_delta_inline_fallback();
             }
         }
+        // The gate before the fence, as in every other checkpoint. With the
+        // fence first, the statements inside the gate wait for this checkpoint
+        // to give the fence back, and it waits for them to leave. A caller at
+        // one of these boundaries holds no lock a statement could wait for.
+        let _admission = if matches!(
+            boundary,
+            CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+        ) {
+            self.index_store_ref().admit_checkpoint()
+        } else {
+            None
+        };
         let lock_wait_started = std::time::Instant::now();
         let _publication = if memory
             && matches!(
@@ -1085,6 +1097,7 @@ impl crate::RedDBRuntime {
             self.checkpoint_for_pressure(by_volume)
         };
         drop(_publication);
+        drop(_admission);
         drop(_outer_timing);
         if result.is_ok() && (!by_volume || tight_memory_headroom) {
             // Memory-pressure or tight-headroom checkpoint evicted resident
@@ -3058,6 +3071,79 @@ mod tests {
         assert!(
             manager.has_backing(),
             "first publication must install backing after bounded backoff instead of 30s stall"
+        );
+    }
+
+    /// A statement that has marked its table needs the publication fence. The
+    /// checkpoint of another statement lets it finish first. It does not take
+    /// the fence and then wait for that statement to leave.
+    #[test]
+    fn a_checkpoint_at_the_memory_limit_lets_the_statements_inside_finish_first() {
+        const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("limit.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0),
+        )
+        .expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+            .expect("table");
+        let store = runtime.db().store();
+        let manager = store.get_collection("notes").expect("notes");
+        let schema = manager.column_schema();
+        let body = "x".repeat(8 * 1024);
+        let rows = (1..=4_000u64).map(|id| {
+            let mut entity = UnifiedEntity::new(
+                crate::storage::EntityId::new(1_000 + id),
+                crate::storage::EntityKind::TableRow {
+                    table: std::sync::Arc::from("notes"),
+                    row_id: id,
+                },
+                crate::storage::EntityData::Row(crate::storage::RowData {
+                    columns: vec![Value::Integer(id as i64), Value::text(body.clone())],
+                    named: None,
+                    schema: schema.clone(),
+                }),
+            );
+            entity.xmin = 1;
+            entity.set_logical_id(entity.id);
+            entity
+        });
+        manager.bulk_insert(rows.collect()).expect("rows");
+        assert!(!manager.has_backing(), "no checkpoint yet");
+
+        let index_store = runtime.index_store_ref();
+        let (marked, is_marked) = std::sync::mpsc::channel();
+        let saved_first = std::thread::scope(|scope| {
+            let statement = scope.spawn(|| {
+                let _inside = index_store.begin_indexed_mutation("notes");
+                marked.send(()).expect("test waits");
+                let started = std::time::Instant::now();
+                while !index_store.checkpoint_closed_the_gate() && !manager.has_backing() {
+                    assert!(started.elapsed() < LONG, "no checkpoint began");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let _fence = store.vault_publication_lock.lock();
+                manager.has_backing()
+            });
+            is_marked.recv_timeout(LONG).expect("the statement marks");
+            runtime
+                .checkpoint_after_commit_for(WritePaceScope::None)
+                .expect("checkpoint");
+            statement.join().expect("statement")
+        });
+        assert!(
+            manager.has_backing(),
+            "the memory limit asks for a checkpoint"
+        );
+        assert!(
+            !saved_first,
+            "the statement waited for a checkpoint that waited for it"
         );
     }
 
