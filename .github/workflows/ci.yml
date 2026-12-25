@@ -15,7 +15,7 @@ defaults:
     shell: bash
 jobs:
   speed:
-    name: Saves that wait less for the log
+    name: Saves that wait less for the log, 10 ms for each flush
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
@@ -36,15 +36,40 @@ jobs:
           rustc --edition 2021 -O -o forms .github/rights/forms.rs
           chmod +x red-*; sha256sum red-*; ./red-old --version; ./red-new --version
           lscpu | grep "Model name"; df -h . | tail -1
+      - name: A disk that needs 10 ms to confirm a write
+        run: |
+          set -euo pipefail
+          sudo modprobe dm-delay || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-delay; }
+          truncate -s 40G "$RUNNER_TEMP/slow.img"
+          dev=$(sudo losetup --show -f --direct-io=on "$RUNNER_TEMP/slow.img")
+          # Read, write, flush: only a flush waits.
+          echo "0 $(sudo blockdev --getsz "$dev") delay $dev 0 0 $dev 0 0 $dev 0 10" | sudo dmsetup create slow
+          sudo dmsetup table slow
+          sudo mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 /dev/mapper/slow
+          mkdir slow; sudo mount /dev/mapper/slow slow; sudo chown "$USER" slow
+          python3 - <<'E'
+          import os, statistics, time
+          f = os.open("slow/try", os.O_CREAT | os.O_WRONLY)
+          took = []
+          for n in range(60):
+              os.pwrite(f, b"x" * 4096, 4096 * (n % 8))
+              began = time.perf_counter()
+              os.fdatasync(f)
+              took.append((time.perf_counter() - began) * 1000)
+          print("FLUSH median", round(statistics.median(took[10:]), 2), "ms, longest", round(max(took), 2), "ms")
+          assert 9 < statistics.median(took[10:]) < 25
+          E
       - name: Small statements on 16 tables, before and after a restart
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         env:
           PERF: "true"
           PYTHONIOENCODING: utf8
         run: |
           set -euo pipefail
-          for order in "old=./red-old new=./red-new" "new=./red-new old=./red-old"; do
-            python3 -u .github/rights/slow1045.py ./forms 2 $order > one.txt 2>&1 || { tail -40 one.txt; exit 1; }
+          top=$PWD; cd slow
+          ! cmp -s "$top/red-old" "$top/red-new" || exit 1
+          for order in "old=$top/red-old new=$top/red-new" "new=$top/red-new old=$top/red-old"; do
+            python3 -u "$top/.github/rights/slow1045.py" "$top/forms" 2 $order > one.txt 2>&1 || { tail -40 one.txt; exit 1; }
             cat one.txt >> result.txt
             grep -E "^(PROGRAM|DISK|CASE|SECONDS)|^  (CHECKPOINT|started)|/s .* held " one.txt | cut -c1-900
             grep -q '^END' one.txt
@@ -52,4 +77,4 @@ jobs:
           done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "whole-log", path: "whole2/*\nresult.txt", retention-days: 30, if-no-files-found: ignore }
+        with: { name: "whole-log", path: "slow/whole2/*\nslow/result.txt", retention-days: 30, if-no-files-found: ignore }
