@@ -3895,7 +3895,13 @@ impl RedDBRuntime {
         let statement = crate::application::entity::StatementUpdate::default();
         let mut prepared = PreparedRows::new(store.get_collection(&query.table));
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
-        for chunk in ids_to_update.chunks(UPDATE_APPLY_CHUNK_SIZE) {
+        for (place, chunk) in ids_to_update.chunks(UPDATE_APPLY_CHUNK_SIZE).enumerate() {
+            self.check_memory_for_update(
+                &query.table,
+                prepared.len(),
+                ids_to_update.len() - place * UPDATE_APPLY_CHUNK_SIZE,
+                reservations.admitted_bytes(),
+            )?;
             for id in chunk {
                 #[cfg(test)]
                 self.index_store_ref().mutation_test_hook(
@@ -3946,6 +3952,12 @@ impl RedDBRuntime {
             // Standalone UNIQUE keys are admitted for the whole statement
             // before any chunk is published.
             self.enforce_unique_update_post_images(&query.table, &compiled_plan, &prepared)?;
+            self.check_memory_for_update(
+                &query.table,
+                prepared.len(),
+                0,
+                reservations.admitted_bytes(),
+            )?;
             // This is the cancellation boundary. Once durable publication
             // starts, finish the prepared statement rather than exposing a
             // timeout with only a prefix of its chunks committed.
@@ -4130,7 +4142,15 @@ impl RedDBRuntime {
         let statement = crate::application::entity::StatementUpdate::default();
         let mut applied_chunk = PreparedRows::new(store.get_collection(&query.table));
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
-        for (_, logical_id, _, selected) in &lock_entries {
+        for (place, (_, logical_id, _, selected)) in lock_entries.iter().enumerate() {
+            if place % UPDATE_APPLY_CHUNK_SIZE == 0 {
+                self.check_memory_for_update(
+                    &query.table,
+                    applied_chunk.len(),
+                    lock_entries.len() - place,
+                    reservations.admitted_bytes(),
+                )?;
+            }
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
                 &query.table,
@@ -4198,6 +4218,12 @@ impl RedDBRuntime {
         let persistence = (|| -> RedDBResult<()> {
             super::query_budget::charge(0)?;
             self.enforce_unique_update_post_images(&query.table, compiled_plan, &applied_chunk)?;
+            self.check_memory_for_update(
+                &query.table,
+                applied_chunk.len(),
+                0,
+                reservations.admitted_bytes(),
+            )?;
             // Final cooperative checkpoint before the first durable chunk.
             // Cancellation after this point cannot safely abort a prefix.
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);

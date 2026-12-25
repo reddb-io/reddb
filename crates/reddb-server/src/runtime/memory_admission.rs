@@ -366,6 +366,7 @@ pub(super) struct MutationMemoryReservations<'runtime> {
     runtime: &'runtime crate::RedDBRuntime,
     guards: Vec<MemoryReservation<'runtime>>,
     available_bytes: u64,
+    admitted_bytes: u64,
 }
 
 impl<'runtime> MutationMemoryReservations<'runtime> {
@@ -374,7 +375,13 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
             runtime,
             guards: Vec::new(),
             available_bytes: 0,
+            admitted_bytes: 0,
         }
+    }
+
+    /// The bytes of all changes that were admitted.
+    pub(super) fn admitted_bytes(&self) -> u64 {
+        self.admitted_bytes
     }
 
     pub(super) fn admit(
@@ -412,6 +419,7 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
             self.guards.push(guard);
         }
         self.available_bytes -= growth;
+        self.admitted_bytes = self.admitted_bytes.saturating_add(growth);
         Ok(())
     }
 

@@ -1787,6 +1787,25 @@ impl UnifiedStore {
         pager.retarget_cache(target);
     }
 
+    /// Give back `bytes` of the pages that are saved, those first that weren't
+    /// read lately. Writes nothing and doesn't wait for the pager.
+    pub(crate) fn shrink_page_cache(&self, bytes: u64) {
+        // One call looks at a limited number of pages, and passes over a page
+        // that was read since the last look.
+        const CALLS: usize = 256;
+        let Some(pager) = &self.pager else { return };
+        let give_back = bytes.div_ceil(crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES);
+        let pages = pager.cache_len().saturating_sub(give_back as usize);
+        let target = pager.cache_target();
+        for _ in 0..CALLS {
+            if pager.cache_len() <= pages {
+                break;
+            }
+            pager.retarget_cache(target.min(pages));
+        }
+        pager.retarget_cache(target);
+    }
+
     /// Bytes of page-cache memory currently occupied by resident pages
     /// (ADR 0073 §2). Slots are fixed size, so occupancy times the page size
     /// *is* the footprint; a store without a pager occupies none.
