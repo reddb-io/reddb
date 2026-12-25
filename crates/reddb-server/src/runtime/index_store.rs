@@ -2678,6 +2678,8 @@ pub struct IndexStore {
     pub sorted: SortedIndexManager,
     pub(super) paged_btrees: RwLock<PagedBtreeProviders>,
     pub(super) has_paged_btrees: std::sync::atomic::AtomicBool,
+    /// Held for reading by a save that may copy index trees beside statements.
+    pub(super) tree_copies: RwLock<()>,
     /// Registry of all created indices: (collection, index_name) → metadata
     pub(super) registry: RwLock<HashMap<(String, String), RegisteredIndex>>,
     /// Collections whose physical candidate artifacts are not authoritative.
@@ -2936,6 +2938,7 @@ impl IndexStore {
             sorted: SortedIndexManager::new(),
             paged_btrees: RwLock::new(HashMap::new()),
             has_paged_btrees: std::sync::atomic::AtomicBool::new(false),
+            tree_copies: RwLock::new(()),
             registry: RwLock::new(HashMap::new()),
             non_queryable_collections: RwLock::new(HashSet::new()),
             non_queryable_count: AtomicUsize::new(0),
@@ -5525,6 +5528,17 @@ impl IndexStore {
         let fields = self.bound_fields(collection, fields);
         let fields = fields.as_ref();
         self.paged_btree_overlay_insert(collection, entity_id, fields)?;
+        self.insert_column_entries(collection, entity_id, fields)
+    }
+
+    /// Every index but the paged B-trees, whose entries need the whole row:
+    /// `fields` may be the one column that changed.
+    fn insert_column_entries(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<(), String> {
         self.hash
             .paged_overlay_insert(collection, entity_id, fields);
         let is_document = self.is_document_collection(collection);
@@ -5655,6 +5669,17 @@ impl IndexStore {
         };
         let fields = delete_fields.as_ref();
         self.paged_btree_overlay_delete(collection, entity_id, fields)?;
+        self.delete_column_entries(collection, entity_id, fields)
+    }
+
+    /// As [`Self::insert_column_entries`], for the entries to remove.
+    fn delete_column_entries(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<(), String> {
+        let is_document = self.is_document_collection(collection);
         self.hash
             .paged_overlay_delete(collection, entity_id, fields);
         self.hash.note_paged_retired(collection, entity_id);
@@ -5762,15 +5787,16 @@ impl IndexStore {
             self.moved_key_count.store(held.len(), Ordering::Release);
         }
 
+        // A row without any indexed column has an entry in a B-tree too.
+        self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
+        self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
         // The new version first: an INSERT that checks a primary key beside
         // this update must never find the key without any version.
         if !new_fields.is_empty() {
-            self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
             self.hash
                 .paged_overlay_insert(collection, new_id, new_fields);
         }
         if !old_fields.is_empty() {
-            self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
             if keep_moved {
                 let (kept, removed): (Vec<_>, Vec<_>) = old_fields
                     .iter()
@@ -6277,20 +6303,20 @@ impl IndexStore {
             if !indexed_cols.contains(col) {
                 continue;
             }
-            self.index_entity_delete(collection, entity_id, &[(col.clone(), old_value.clone())])?;
-            self.index_entity_insert(collection, entity_id, &[(col.clone(), new_value.clone())])?;
+            self.delete_column_entries(collection, entity_id, &[(col.clone(), old_value.clone())])?;
+            self.insert_column_entries(collection, entity_id, &[(col.clone(), new_value.clone())])?;
         }
         for (col, old_value) in &damage.removed {
             if !indexed_cols.contains(col) {
                 continue;
             }
-            self.index_entity_delete(collection, entity_id, &[(col.clone(), old_value.clone())])?;
+            self.delete_column_entries(collection, entity_id, &[(col.clone(), old_value.clone())])?;
         }
         for (col, new_value) in &damage.added {
             if !indexed_cols.contains(col) {
                 continue;
             }
-            self.index_entity_insert(collection, entity_id, &[(col.clone(), new_value.clone())])?;
+            self.insert_column_entries(collection, entity_id, &[(col.clone(), new_value.clone())])?;
         }
 
         // Single-source documents: an index on a promoted field (`score` or a
@@ -6310,12 +6336,12 @@ impl IndexStore {
             match (old_value, new_value) {
                 (Some(old), Some(new)) => {
                     if old.as_ref() != new.as_ref() {
-                        self.index_entity_delete(
+                        self.delete_column_entries(
                             collection,
                             entity_id,
                             &[(col.clone(), old.into_owned())],
                         )?;
-                        self.index_entity_insert(
+                        self.insert_column_entries(
                             collection,
                             entity_id,
                             &[(col.clone(), new.into_owned())],
@@ -6323,14 +6349,14 @@ impl IndexStore {
                     }
                 }
                 (Some(old), None) => {
-                    self.index_entity_delete(
+                    self.delete_column_entries(
                         collection,
                         entity_id,
                         &[(col.clone(), old.into_owned())],
                     )?;
                 }
                 (None, Some(new)) => {
-                    self.index_entity_insert(
+                    self.insert_column_entries(
                         collection,
                         entity_id,
                         &[(col.clone(), new.into_owned())],

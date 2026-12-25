@@ -1702,6 +1702,7 @@ impl RedDBRuntime {
             && !runtime.db().options().read_only
         {
             runtime.start_count_projection_worker();
+            runtime.start_old_index_check();
         }
 
         // Issue #583 slice 10 — ContinuousMaterializedView scheduler.
