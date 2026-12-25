@@ -255,7 +255,8 @@ mod tests {
         assert_eq!(
             super::super::config_overlay::apply_config_file(
                 store.as_ref(),
-                overlay.to_str().unwrap()
+                overlay.to_str().unwrap(),
+                false
             ),
             0
         );

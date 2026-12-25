@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use reddb::api::RedDBOptions;
-use reddb::wire::redwire::{start_redwire_listener, RedWireConfig};
+use reddb::wire::redwire::{start_redwire_listener, start_redwire_listener_on, RedWireConfig};
 use reddb::RedDBRuntime;
 use reddb_client::redwire::{
     Auth, BinaryValue, ConnectOptions, Flags, Frame, MessageKind, RedWireClient,
@@ -18,25 +18,22 @@ use reddb_client::redwire::{
 use reddb_client::{Value, ValueOut};
 use tokio::net::TcpListener;
 
+#[path = "../../support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     // Bind to :0 so the OS picks a free port — keeps tests
     // parallelisable and isolated from any running server.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
 
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
-    let cfg = RedWireConfig {
-        bind_addr: addr.to_string(),
-        auth_store: None,
-        oauth: None,
-    };
     let handle = tokio::spawn(async move {
-        let _ = start_redwire_listener(cfg, runtime).await;
+        start_redwire_listener_on(listener, runtime)
+            .await
+            .expect("RedWire server");
     });
-    // Give the listener a moment to bind. 50 ms is overkill but
-    // makes the test stable on slow CI runners.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     (addr, handle)
 }
 
@@ -204,9 +201,7 @@ async fn scram_sha_256_end_to_end() {
     // Engine listener with auth.enabled = true and a user that
     // has a SCRAM verifier. Client sends client-first / parses
     // server-first / sends client-final / receives AuthOk.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
@@ -221,7 +216,9 @@ async fn scram_sha_256_end_to_end() {
         oauth: None,
     };
     tokio::spawn(async move {
-        let _ = reddb::wire::redwire::start_redwire_listener(cfg, runtime).await;
+        start_redwire_listener(cfg, runtime)
+            .await
+            .expect("RedWire server");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -243,9 +240,7 @@ async fn scram_sha_256_end_to_end() {
 async fn bearer_required_when_anonymous_unsupported() {
     // Spin up a listener with an auth store that has auth.enabled.
     // A client offering only `anonymous` should be refused.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
@@ -257,7 +252,9 @@ async fn bearer_required_when_anonymous_unsupported() {
         oauth: None,
     };
     tokio::spawn(async move {
-        let _ = start_redwire_listener(cfg, runtime).await;
+        start_redwire_listener(cfg, runtime)
+            .await
+            .expect("RedWire server");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -271,9 +268,7 @@ async fn bearer_required_when_anonymous_unsupported() {
 
 #[tokio::test]
 async fn configured_listener_cannot_bypass_runtime_authentication() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
@@ -290,7 +285,9 @@ async fn configured_listener_cannot_bypass_runtime_authentication() {
     };
     let server_runtime = Arc::clone(&runtime);
     let handle = tokio::spawn(async move {
-        let _ = start_redwire_listener(cfg, server_runtime).await;
+        start_redwire_listener(cfg, server_runtime)
+            .await
+            .expect("RedWire server");
     });
     let mut ready = false;
     for _ in 0..100 {

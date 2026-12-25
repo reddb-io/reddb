@@ -308,6 +308,33 @@ impl ChangeRecord {
         buf
     }
 
+    /// Whether these bytes are an insert or update that was logged without its
+    /// row. Doesn't decode the record.
+    pub fn lacks_row(bytes: &[u8]) -> bool {
+        const KEY: &[u8] = b"\"entity_bytes_hex\"";
+        if let Some(rest) = bytes.strip_prefix(&CHANGE_RECORD_BINARY_MAGIC) {
+            let [low, high, operation, ..] = rest else {
+                return false;
+            };
+            let flags = u16::from_le_bytes([*low, *high]);
+            return flags & (BIN_FLAG_ENTITY_BYTES | BIN_FLAG_RANGE_ID) == 0
+                && ChangeOperation::from_wire_byte(*operation).is_some_and(Self::writes_row);
+        }
+        bytes.first() == Some(&b'{')
+            && !bytes.windows(KEY.len()).any(|part| part == KEY)
+            && Self::decode(bytes).is_ok_and(|record| record.is_without_row())
+    }
+
+    /// An insert or update without its row. The owner of a cluster's range never
+    /// logs one.
+    pub fn is_without_row(&self) -> bool {
+        Self::writes_row(self.operation) && self.entity_bytes.is_none() && self.range_id.is_none()
+    }
+
+    fn writes_row(operation: ChangeOperation) -> bool {
+        matches!(operation, ChangeOperation::Insert | ChangeOperation::Update)
+    }
+
     pub fn with_term(mut self, term: u64) -> Self {
         self.term = term;
         self
@@ -1292,6 +1319,45 @@ mod tests {
         assert!(decode_change_batch_binary(b"RDCB\x01\x00\x01\x00\x00\x00").is_err());
         // Valid 0-record batch with trailing garbage rejected.
         assert!(decode_change_batch_binary(b"RDCB\x01\x00\x00\x00\x00\x00\xff").is_err());
+    }
+
+    #[test]
+    fn a_record_without_its_row_is_found_in_both_forms() {
+        let record = |operation| ChangeRecord {
+            term: 1,
+            lsn: 1,
+            timestamp: 1,
+            operation,
+            collection: "jobs".into(),
+            entity_id: 9,
+            entity_kind: "queue_message".into(),
+            entity_bytes: None,
+            metadata: None,
+            old_key: None,
+            publication: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        let lacks_row = |record: &ChangeRecord| {
+            let found = ChangeRecord::lacks_row(&record.encode_compact());
+            assert_eq!(found, ChangeRecord::lacks_row(&record.encode()));
+            assert_eq!(found, record.is_without_row());
+            found
+        };
+        for operation in [ChangeOperation::Insert, ChangeOperation::Update] {
+            let mut record = record(operation);
+            assert!(lacks_row(&record));
+            record.range_id = Some(3);
+            assert!(!lacks_row(&record));
+            record.range_id = None;
+            record.entity_bytes = Some(vec![1]);
+            assert!(!lacks_row(&record));
+        }
+        assert!(!lacks_row(&record(ChangeOperation::Delete)));
+        for other in [&b""[..], b"RCB1", b"RCB1\0", b"{", b"\x42"] {
+            assert!(!ChangeRecord::lacks_row(other));
+        }
     }
 
     #[test]

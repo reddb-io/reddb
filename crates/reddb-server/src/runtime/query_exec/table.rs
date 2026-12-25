@@ -12,8 +12,8 @@
 //! explicit imports from sibling helpers/indexed_scan submodules.
 
 use super::helpers::{
-    extract_all_eq_candidates, extract_index_candidate, extract_select_column_names,
-    extract_zone_predicates,
+    extract_all_eq_candidates, extract_select_column_names, extract_zone_predicates,
+    find_equality_index,
 };
 use super::indexed_scan::{
     extract_cross_index_predicates, find_range_predicate_with_sorted_index,
@@ -2091,6 +2091,61 @@ fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Fi
     })
 }
 
+/// The steps after WHERE for rows that no collection holds.
+fn finish_derived_rows(
+    db: &RedDB,
+    query: &TableQuery,
+    mut records: Vec<UnifiedRecord>,
+    projections: &[Projection],
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let alias = query.alias.as_deref();
+    // A window sees every row, so it runs before OFFSET and LIMIT.
+    crate::runtime::window_phase::apply(Some(db), &mut records, projections, alias, alias)?;
+    if !query.order_by.is_empty() {
+        // Issue #769 — the ORDER BY buffer is materialized in
+        // full before sorting; cap it.
+        crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+        let name = alias.unwrap_or(&query.table);
+        let order_by =
+            resolve_order_by_projection_aliases(&query.order_by, projections, name, name);
+        materialize_order_by_computed_keys(
+            db,
+            &mut records,
+            &order_by,
+            projections,
+            name,
+            name,
+            false,
+            false,
+        );
+        super::super::join_filter::try_sort_or_top_k_records_with_db(
+            Some(db),
+            &mut records,
+            &order_by,
+            query.offset,
+            query.limit,
+            alias,
+            alias,
+        )?;
+    }
+    records
+        .iter()
+        .skip(query.offset.unwrap_or(0) as usize)
+        .take(query.limit.map_or(usize::MAX, |limit| limit as usize))
+        .map(|record| {
+            project_runtime_record_with_db(
+                Some(db),
+                record,
+                projections,
+                alias,
+                alias,
+                false,
+                false,
+            )
+        })
+        .collect()
+}
+
 fn execute_runtime_canonical_table_query_inner(
     db: &RedDB,
     query: &TableQuery,
@@ -2148,33 +2203,7 @@ fn execute_runtime_canonical_table_query_inner(
             }
             records.push(record);
         }
-        if !query.order_by.is_empty() {
-            super::super::join_filter::try_sort_or_top_k_records_with_db(
-                Some(db),
-                &mut records,
-                &query.order_by,
-                query.offset,
-                query.limit,
-                alias,
-                alias,
-            )?;
-        }
-        return records
-            .iter()
-            .skip(query.offset.unwrap_or(0) as usize)
-            .take(query.limit.map_or(usize::MAX, |limit| limit as usize))
-            .map(|record| {
-                project_runtime_record_with_db(
-                    Some(db),
-                    record,
-                    &effective_projections,
-                    alias,
-                    alias,
-                    false,
-                    false,
-                )
-            })
-            .collect();
+        return finish_derived_rows(db, query, records, &effective_projections);
     }
 
     // Hypertable chunk pruning (PRD #850, Phase 0): when this table is a
@@ -2222,9 +2251,20 @@ fn execute_runtime_canonical_table_query_inner(
             reddb_rql::ast::QueryExpr::Table(inner_table) => {
                 // Run it like the same statement on its own: the table scan
                 // alone skips GROUP BY, aggregates and DISTINCT.
-                let mut records =
-                    super::execute_runtime_table_query_materialized(db, inner_table, index_store)?
-                        .records;
+                let result =
+                    super::execute_runtime_table_query_materialized(db, inner_table, index_store)?;
+                let mut records = result.records;
+                // A group also holds its key under the name of the table's column.
+                if !inner_table.group_by_exprs.is_empty() {
+                    let names = result.columns.iter().map(|name| name.as_str().into());
+                    let schema = std::sync::Arc::new(names.collect::<Vec<std::sync::Arc<str>>>());
+                    for record in &mut records {
+                        let value = |name: &String| record.get(name).cloned();
+                        let values = result.columns.iter().map(value);
+                        let values = values.map(|value| value.unwrap_or(Value::Null)).collect();
+                        *record = UnifiedRecord::with_schema(schema.clone(), values);
+                    }
+                }
 
                 // Outer WHERE: re-evaluate the legacy filter walker
                 // against each materialised record. The alias is the
@@ -2244,60 +2284,7 @@ fn execute_runtime_canonical_table_query_inner(
                     })?;
                 }
 
-                // Outer ORDER BY: sort the materialised records
-                // using the same comparator as the normal table
-                // path. Expression-shaped sort keys run through
-                // expr_eval, bare columns through resolve_field.
-                if !query.order_by.is_empty() {
-                    // Issue #769 — the ORDER BY buffer is materialized in
-                    // full before sorting; cap it.
-                    crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
-                    super::super::join_filter::try_sort_or_top_k_records_with_db(
-                        Some(db),
-                        &mut records,
-                        &query.order_by,
-                        query.offset,
-                        query.limit,
-                        outer_alias,
-                        outer_alias,
-                    )?;
-                }
-
-                // Outer OFFSET / LIMIT.
-                if let Some(offset) = query.offset {
-                    let offset = offset as usize;
-                    if offset >= records.len() {
-                        records.clear();
-                    } else {
-                        records.drain(..offset);
-                    }
-                }
-                if let Some(limit) = query.limit {
-                    records.truncate(limit as usize);
-                }
-
-                crate::runtime::window_phase::apply(
-                    Some(db),
-                    &mut records,
-                    &effective_projections,
-                    None,
-                    outer_alias,
-                )?;
-
-                return records
-                    .iter()
-                    .map(|record| {
-                        project_runtime_record_with_db(
-                            Some(db),
-                            record,
-                            &effective_projections,
-                            None,
-                            outer_alias,
-                            false,
-                            false,
-                        )
-                    })
-                    .collect();
+                return finish_derived_rows(db, query, records, &effective_projections);
             }
             other => {
                 return Err(RedDBError::Query(format!(
@@ -2463,6 +2450,9 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
+    // Two paths below ask for it; a statement looks it up at most once.
+    let equality_index = std::cell::OnceCell::new();
+
     // ── INDEX-ASSISTED PATH: sorted (BTREE) index for BETWEEN / >/>= ──
     //
     // Piggy-backs on `try_sorted_index_lookup`, which already knows how
@@ -2500,15 +2490,8 @@ fn execute_runtime_canonical_table_query_inner(
             } else {
                 None
             };
-        // The provider restricts comparison reuse to document indexes.
-        let reuse_rows = matches!(
-            filter,
-            Filter::Between { .. }
-                | Filter::Compare {
-                    op: CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
-                    ..
-                }
-        );
+        // The lookup reads each row to check its entry. A few rows stay in
+        // memory for the answer, so that they are not read twice.
         let mut validated = None;
         // The keys of an index on `n` are not in the order of `deep.n`.
         let alias = query.alias.as_deref().unwrap_or(&query.table);
@@ -2525,7 +2508,7 @@ fn execute_runtime_canonical_table_query_inner(
             &query.table,
             lookup_filter,
             key_order,
-            reuse_rows.then_some(&mut validated),
+            Some(&mut validated),
         )?;
         let (mut sorted_res, mut lookup_limit) = match paged_result {
             Some(ids) => (Some(ids), None),
@@ -2540,21 +2523,18 @@ fn execute_runtime_canonical_table_query_inner(
             ),
         };
         // An equality index, below, names fewer rows than a wide range.
-        let equality_column = match filter {
+        let has_equality_index = || match filter {
             Filter::In {
                 field: FieldRef::TableColumn { column, .. },
                 ..
-            } => Some(column.clone()),
-            _ => extract_index_candidate(filter).map(|(column, _)| column),
+            } => idx_store
+                .find_hash_index_for_column(&query.table, column)
+                .is_some(),
+            _ => equality_index
+                .get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+                .is_some(),
         };
-        if sorted_res.is_none()
-            && needs_every_row(query)
-            && equality_column.is_none_or(|column| {
-                idx_store
-                    .find_hash_index_for_column(&query.table, &column)
-                    .is_none()
-            })
-        {
+        if sorted_res.is_none() && needs_every_row(query) && !has_equality_index() {
             sorted_res = idx_store.paged_btree_wide_lookup(&query.table, lookup_filter)?;
             lookup_limit = None;
         }
@@ -2820,15 +2800,18 @@ fn execute_runtime_canonical_table_query_inner(
         extract_all_eq_candidates(filter, &mut eq_candidates);
         // Avoid allocating candidate metadata for predicates without resident
         // postings. Each lookup below rechecks the backing after this hint.
-        eq_candidates.retain(|(column, _, _)| {
-            idx_store
-                .find_hash_index_for_column(&query.table, column)
-                .is_some_and(|index| {
-                    !idx_store
-                        .hash
-                        .is_paged(&query.table, &index.hash_lookup_name())
-                })
-        });
+        // One equality has nothing to intersect with.
+        if eq_candidates.len() >= 2 {
+            eq_candidates.retain(|(column, _, _)| {
+                idx_store
+                    .find_hash_index_for_column(&query.table, column)
+                    .is_some_and(|index| {
+                        !idx_store
+                            .hash
+                            .is_paged(&query.table, &index.hash_lookup_name())
+                    })
+            });
+        }
 
         if eq_candidates.len() >= 2 {
             let metadata_bytes = eq_candidates
@@ -2981,111 +2964,105 @@ fn execute_runtime_canonical_table_query_inner(
         &effective_filter,
         uses_document_projection,
     ) {
-        if let Some((column, value_bytes)) = extract_index_candidate(filter) {
-            if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, &column) {
-                cluster_scatter_read_record_hash_probe(&query.table);
-                let generation = idx_store.indexed_mutation_generation_for(&query.table);
-                let entity_ids = idx_store
-                    .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
-                    .map_err(|err| {
-                        RedDBError::Internal(format!("hash index lookup failed: {err}"))
-                    })?;
-                // No row has the key: answer now instead of walking the
-                // collection to find nothing. UPDATE and DELETE already take
-                // the index at its word, under the same mutation guard.
-                if entity_ids.is_empty()
-                    && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
-                    && !idx_store.indexed_mutation_active_for(&query.table)
-                    && generation == idx_store.indexed_mutation_generation_for(&query.table)
-                {
+        if let Some((value_bytes, idx)) =
+            equality_index.get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+        {
+            cluster_scatter_read_record_hash_probe(&query.table);
+            let generation = idx_store.indexed_mutation_generation_for(&query.table);
+            let entity_ids = idx_store
+                .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
+                .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
+            // No row has the key: answer now instead of walking the
+            // collection to find nothing. UPDATE and DELETE already take
+            // the index at its word, under the same mutation guard.
+            if entity_ids.is_empty()
+                && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
+                && !idx_store.indexed_mutation_active_for(&query.table)
+                && generation == idx_store.indexed_mutation_generation_for(&query.table)
+            {
+                cluster_scatter_read_mark_enforced(&query.table);
+                return Ok(Vec::new());
+            }
+            if !entity_ids.is_empty() {
+                if query.limit == Some(0) {
                     cluster_scatter_read_mark_enforced(&query.table);
                     return Ok(Vec::new());
                 }
-                if !entity_ids.is_empty() {
-                    if query.limit == Some(0) {
-                        cluster_scatter_read_mark_enforced(&query.table);
-                        return Ok(Vec::new());
-                    }
-                    let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
-                        .unwrap_or(usize::MAX);
+                let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
+                    .unwrap_or(usize::MAX);
 
-                    // A sequential scan may fill an unordered window sooner than
-                    // the index when many candidates also need a residual filter.
-                    let is_simple_eq = matches!(
-                        effective_filter.as_ref(),
-                        Some(Filter::Compare {
-                            op: CompareOp::Eq,
-                            ..
-                        })
-                    );
-                    if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) {
-                        // Compile and re-apply the FULL filter.
-                        // The hash lookup extracted only one equality predicate from the AND tree
-                        // (e.g. city = 'X'); secondary predicates (e.g. age > 30) would be silently
-                        // dropped without this step, producing wrong row counts.
-                        //
-                        // Use compile_with_schema when the collection schema is available so that
-                        // user column accesses use O(1) index lookup (RowFieldFast) instead of
-                        // O(n) linear search (RowField) — matters for 50K+ candidate sets.
-                        let table_name = query.table.as_str();
-                        let table_alias = query.alias.as_deref().unwrap_or(table_name);
-                        let schema_arc = db
-                            .store()
-                            .get_collection(table_name)
-                            .and_then(|m| m.column_schema());
-                        let compiled_filter = effective_filter.as_ref().map(|f| {
-                            match schema_arc
-                        .as_ref()
-                    {
+                // A sequential scan may fill an unordered window sooner than
+                // the index when many candidates also need a residual filter.
+                let is_simple_eq = matches!(
+                    effective_filter.as_ref(),
+                    Some(Filter::Compare {
+                        op: CompareOp::Eq,
+                        ..
+                    })
+                );
+                if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) {
+                    // Compile and re-apply the FULL filter.
+                    // The hash lookup extracted only one equality predicate from the AND tree
+                    // (e.g. city = 'X'); secondary predicates (e.g. age > 30) would be silently
+                    // dropped without this step, producing wrong row counts.
+                    //
+                    // Use compile_with_schema when the collection schema is available so that
+                    // user column accesses use O(1) index lookup (RowFieldFast) instead of
+                    // O(n) linear search (RowField) — matters for 50K+ candidate sets.
+                    let table_name = query.table.as_str();
+                    let table_alias = query.alias.as_deref().unwrap_or(table_name);
+                    let schema_arc = db
+                        .store()
+                        .get_collection(table_name)
+                        .and_then(|m| m.column_schema());
+                    let compiled_filter = match schema_arc.as_ref() {
                         Some(schema) => {
                             super::filter_compiled::CompiledEntityFilter::compile_with_schema(
-                                f,
+                                filter,
                                 table_name,
                                 table_alias,
                                 schema.as_ref(),
                             )
                         }
                         None => super::filter_compiled::CompiledEntityFilter::compile(
-                            f,
+                            filter,
                             table_name,
                             table_alias,
                         ),
-                    }
-                        });
-                        let mut explicit_cols = extract_select_column_names(&effective_projections);
-                        let has_added_order_by_columns =
-                            append_order_by_columns(&mut explicit_cols, query);
-                        let Some(records) = indexed_table_records(
-                            db,
-                            &query.table,
-                            &entity_ids,
-                            &explicit_cols,
-                            limit,
-                            |entity| {
-                                optional_compiled_entity_filter_matches(
-                                    db,
-                                    compiled_filter.as_ref(),
-                                    entity,
-                                    effective_filter.as_ref(),
-                                    table_name,
-                                    table_alias,
-                                )
-                            },
-                        )?
-                        else {
-                            return execute_runtime_canonical_table_query_inner(db, query, None);
-                        };
-                        return finish_ordered_index_records(
-                            db,
-                            query,
-                            &effective_projections,
-                            false,
-                            records,
-                            table_name,
-                            table_alias,
-                            has_added_order_by_columns,
-                        );
-                    }
+                    };
+                    let mut explicit_cols = extract_select_column_names(&effective_projections);
+                    let has_added_order_by_columns =
+                        append_order_by_columns(&mut explicit_cols, query);
+                    let Some(records) = indexed_table_records(
+                        db,
+                        &query.table,
+                        &entity_ids,
+                        &explicit_cols,
+                        limit,
+                        |entity| {
+                            optional_compiled_entity_filter_matches(
+                                db,
+                                Some(&compiled_filter),
+                                entity,
+                                Some(filter),
+                                table_name,
+                                table_alias,
+                            )
+                        },
+                    )?
+                    else {
+                        return execute_runtime_canonical_table_query_inner(db, query, None);
+                    };
+                    return finish_ordered_index_records(
+                        db,
+                        query,
+                        &effective_projections,
+                        false,
+                        records,
+                        table_name,
+                        table_alias,
+                        has_added_order_by_columns,
+                    );
                 }
             }
         } else if let Filter::In {
@@ -4474,11 +4451,16 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
                     .unwrap_or(usize::MAX);
 
-                // The canonical parent still evaluates WHERE and ORDER BY
-                // before applying aliases. Keep its source fields available.
+                // The canonical parent still evaluates WHERE, ORDER BY and window
+                // functions before applying aliases. Keep its source fields available.
                 let select_cols = if !context.query.order_by.is_empty()
                     || effective_projections.iter().any(|p| {
-                        matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_)))
+                        matches!(
+                            p,
+                            Projection::Alias(_, _)
+                                | Projection::Field(_, Some(_))
+                                | Projection::Window { .. }
+                        )
                     })
                 {
                     Vec::new()
@@ -6267,7 +6249,8 @@ mod tests {
             panic!("table query")
         };
         let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
-        let (column, bytes) = super::extract_index_candidate(&filter).expect("index candidate");
+        let (column, bytes) =
+            super::super::helpers::extract_index_candidate(&filter).expect("index candidate");
         assert_eq!(column, "seq");
         for reopen in [false, true] {
             let runtime =
@@ -7070,6 +7053,49 @@ mod tests {
             "travelers",
             &payload_fields
         ));
+    }
+
+    #[test]
+    fn a_statement_searches_the_index_of_its_equality_once() {
+        use crate::runtime::index_store::HASH_INDEX_SEARCHES;
+
+        let rt = rt();
+        exec(
+            &rt,
+            "CREATE TABLE searched_once (code INTEGER, item TEXT, note TEXT)",
+        );
+        exec(
+            &rt,
+            "INSERT INTO searched_once (code, item, note) VALUES
+                (1, 'a', 'x'), (2, 'b', 'x'), (2, 'c', 'y')",
+        );
+        exec(
+            &rt,
+            "CREATE INDEX searched_once_code ON searched_once (code) USING HASH",
+        );
+        for (condition, rows) in [
+            ("code = 2", 2),
+            ("code = 2 LIMIT 1", 1),
+            ("code = 9", 0),
+            ("code = 2 AND note > 'x'", 1),
+            // Without an index the answer "there is none" is kept too.
+            ("item = 'b'", 1),
+        ] {
+            let sql = format!("SELECT item FROM searched_once WHERE {condition}");
+            let QueryExpr::Table(query) = reddb_rql::parser::parse(&sql).expect("parse").query
+            else {
+                panic!("table query")
+            };
+            HASH_INDEX_SEARCHES.set(0);
+            let records = super::execute_runtime_canonical_table_query_indexed(
+                &rt.db(),
+                &query,
+                Some(rt.index_store_ref()),
+            )
+            .expect(&sql);
+            assert_eq!(records.len(), rows, "{sql}");
+            assert_eq!(HASH_INDEX_SEARCHES.get(), 1, "{sql}");
+        }
     }
 
     #[test]

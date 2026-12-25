@@ -21,11 +21,10 @@ use tonic::transport::Endpoint;
 
 use support::prometheus::get;
 
-fn pick_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+fn bind_port() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let port = listener.local_addr().expect("gRPC address").port();
+    (listener, port)
 }
 
 async fn wait_for_port(port: u16) {
@@ -220,7 +219,7 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         .unwrap();
     install_replication_policy(&store, "replica_a");
 
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
         GrpcServerOptions {
@@ -230,7 +229,7 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         store,
     );
     let handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port).await;
 
@@ -342,7 +341,7 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         .expect("create replica API key");
     install_replication_policy(&store, "replica_binary");
 
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
         GrpcServerOptions {
@@ -352,7 +351,7 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         store,
     );
     let handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port).await;
 

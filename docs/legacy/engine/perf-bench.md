@@ -78,8 +78,8 @@ Env vars are in-memory only — re-read every boot, never written to
 
 ### Mounted config file
 
-Don't use the file `/etc/reddb/config.json` for the settings on this page. A new database stores
-its own defaults for them at its first start, and the file doesn't replace a stored value. See
+The file `/etc/reddb/config.json` sets these settings for a new database, at its first start. It
+doesn't replace a stored value later. Up to v1.62.26, it doesn't set most of them at all. See
 [Known Issues](../reference/limitations.md#known-issues).
 
 ### SET CONFIG at runtime
@@ -99,8 +99,8 @@ SHOW CONFIG storage.bulk_insert.max_buffered_rows;
 Highest wins:
 
 1. `REDDB_<KEY>` env var (in-memory, per-boot)
-2. Stored value: `SET CONFIG`, or the default that the database stored at its first start
-3. `/etc/reddb/config.json`, only for a setting that isn't stored yet
+2. Stored value: `SET CONFIG`, or the value of the first start
+3. `/etc/reddb/config.json`, at the first start or for a setting that isn't stored yet
 4. Built-in default
 
 ## Baseline reference

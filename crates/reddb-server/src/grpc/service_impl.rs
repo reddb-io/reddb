@@ -533,16 +533,33 @@ async fn read_wal_records_fast_or_blocking(
     max_count: usize,
     max_payload_bytes: usize,
 ) -> Result<Vec<(u64, bytes::Bytes)>, Status> {
-    if let Some(records) =
+    let mut records = if let Some(records) =
         try_read_wal_records_from_ram(primary, since_lsn, max_count, max_payload_bytes)
+    {
+        records
+    } else {
+        let primary_for_read = Arc::clone(primary);
+        grpc_spawn_blocking_admitted(runtime, &primary.wal_read_admission, move || {
+            read_wal_records_bounded(&primary_for_read, since_lsn, max_count, max_payload_bytes)
+        })
+        .await??
+    };
+    if records
+        .iter()
+        .all(|(_, data)| !crate::replication::cdc::ChangeRecord::lacks_row(data))
     {
         return Ok(records);
     }
-    let primary_for_read = Arc::clone(primary);
+    let owner = runtime.clone();
     grpc_spawn_blocking_admitted(runtime, &primary.wal_read_admission, move || {
-        read_wal_records_bounded(&primary_for_read, since_lsn, max_count, max_payload_bytes)
+        for (_, data) in &mut records {
+            if let Some(completed) = owner.completed_logical_record_bytes(data) {
+                *data = completed.into();
+            }
+        }
+        records
     })
-    .await?
+    .await
 }
 
 #[inline]
@@ -5426,6 +5443,85 @@ mod tests {
         assert_eq!(alone.records.len(), 1);
         assert_eq!(alone.records[0].data.as_ptr(), ptrs[0]);
         assert_eq!(oversize_pending.len(), 1);
+    }
+
+    /// The row of a record is read after the write, and a consumer can be faster.
+    /// Its replicas stopped for good at a record without a row.
+    #[tokio::test]
+    async fn a_record_without_its_row_is_completed_before_a_replica_gets_it() {
+        use crate::replication::cdc::{ChangeOperation, ChangeRecord};
+        const GONE: u64 = 9_000_000;
+        let (service, _) = grpc_primary_with_wal(&[]);
+        let runtime = service.runtime.clone();
+        let primary = runtime.primary_replication().expect("primary");
+        runtime.execute_query("CREATE QUEUE jobs").expect("queue");
+        runtime.execute_query("QUEUE PUSH jobs 'a'").expect("push");
+        let store = runtime.db().store();
+        let stored = store
+            .get_collection("jobs")
+            .expect("jobs")
+            .query_all(|_| true)[0]
+            .id
+            .raw();
+        let start = primary.current_logical_lsn();
+
+        // Written by this version.
+        runtime
+            .cdc_emit(ChangeOperation::Insert, "jobs", GONE, "queue_message")
+            .expect("log the insert");
+        // Written by an earlier one.
+        let old = |lsn, collection: &str, entity_id, range_id| {
+            let record = ChangeRecord {
+                term: crate::replication::DEFAULT_REPLICATION_TERM,
+                lsn,
+                timestamp: 1,
+                operation: ChangeOperation::Insert,
+                collection: collection.to_string(),
+                entity_id,
+                entity_kind: "queue_message".to_string(),
+                entity_bytes: None,
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id,
+                ownership_epoch: None,
+            };
+            primary.append_logical_record(lsn, record.encode_compact());
+        };
+        old(start + 2, "jobs", GONE, None);
+        old(start + 3, "jobs", stored, None);
+        old(start + 4, "no_such_queue", GONE, None);
+        old(start + 5, "jobs", GONE, Some(3));
+
+        let request = Request::new(wal_stream_request(start, 0));
+        let mut stream = RedDb::stream_wal_records(&service, request)
+            .await
+            .expect("open stream")
+            .into_inner();
+        let mut sent = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            for record in chunk.expect("chunk").records {
+                let change = ChangeRecord::decode(&record.data).expect("record");
+                assert_eq!(change.lsn, record.lsn);
+                sent.push((
+                    change.lsn - start,
+                    change.operation,
+                    change.entity_id,
+                    change.entity_bytes.is_some(),
+                ));
+            }
+        }
+        assert_eq!(
+            sent,
+            [
+                (1, ChangeOperation::Delete, GONE, false),
+                (2, ChangeOperation::Delete, GONE, false),
+                (3, ChangeOperation::Insert, stored, true),
+                (4, ChangeOperation::Delete, GONE, false),
+                (5, ChangeOperation::Insert, GONE, false),
+            ]
+        );
     }
 
     #[tokio::test]

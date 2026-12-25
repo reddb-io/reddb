@@ -205,10 +205,10 @@ the same targets in its filter.
 | Option or variable | Default | Description |
 |-----------------------|---------|-------------|
 | `RUST_LOG` | `info` | `tracing`-style filter for the developer log. Example: `info,reddb::wire=debug`. Wins over `--log-level`. |
-| `--log-level` | `info` | `trace`, `debug`, `info`, `warn`, `error` or a `RUST_LOG` filter. |
-| `--log-format` | `pretty` | `pretty` (human-readable) or `json` (NDJSON for aggregators). |
+| `--log-level`, stored setting `logging.level` | `info` | `trace`, `debug`, `info`, `warn`, `error` or a `RUST_LOG` filter. |
+| `--log-format`, stored setting `logging.format` | `pretty` | `pretty` (human-readable) or `json` (NDJSON for aggregators). |
 | `--log-dir` | `logs` next to the data file | Folder for the log files. |
-| `--log-keep-days` | `14` | Days of log files to keep. |
+| `--log-keep-days`, stored setting `logging.keep_days` | `14` | Days of log files to keep. |
 | `--no-log-file` | off | Write only to stderr. |
 | `RED_AUDIT_MAX_BYTES` | `67108864` | Size at which the audit log rotates. |
 | `RED_AUDIT_MAX_ARCHIVES` | `16` | Audit archives to keep. `0` keeps all. |
@@ -221,8 +221,10 @@ The `pretty` / `json` selector also applies to the rotating file sink — both
 sinks use the same format so log-shipping agents do not need to handle mixed
 formats from the same process.
 
-`SET CONFIG logging.dir = '…'` and `logging.file_prefix` also work, from the next start.
-`logging.level`, `logging.format` and `logging.keep_days` have no effect at the moment: use
+The stored settings `logging.level`, `logging.format`, `logging.keep_days`, `logging.dir` and
+`logging.file_prefix` count from the next start, for example after
+`SET CONFIG logging.format = 'json'`. An option of the start wins over the stored setting.
+Up to v1.62.26, `logging.level`, `logging.format` and `logging.keep_days` have no effect: use
 the options.
 
 ---

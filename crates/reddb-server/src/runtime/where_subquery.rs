@@ -1,8 +1,10 @@
 //! Run the subqueries of a WHERE clause once, before any row is read.
 
 use super::authz::policy_columns::returning_public_envelope_column;
+use super::having_exists::rewrite_expr;
 use super::impl_core_outer_scope::{
-    relation_scopes_for_query, selects_in_from, OuterScope, SelectReads,
+    derived_row, query_references_outer_scope, relation_scopes_for_query, selects_in_from,
+    OuterScope, SelectReads,
 };
 use super::join_filter::may_have_undeclared_field;
 use super::statement_frame::ReadFrame;
@@ -300,21 +302,14 @@ impl RedDBRuntime {
     }
 
     fn refuse_wrong_select(&self, query: &QueryExpr, outer: &[String]) -> RedDBResult<()> {
-        // A SELECT over a view uses only some of its own clauses (B-350).
+        // The SELECT of a view runs too.
+        let query = &self.rewrite_view_refs(query.clone())?;
         if let QueryExpr::Table(table) = query {
             // A subquery reads the current rows, whatever its AS OF says.
             if table.as_of.is_some() {
                 return Err(RedDBError::Query(
                     "NOT_YET_SUPPORTED: AS OF in the subquery of an UPDATE or ON CONFLICT; run SELECT id ... AS OF ... first, then UPDATE ... WHERE id IN (...) with the values it returned".to_string(),
                 ));
-            }
-            let named = matches!(table.source, None | Some(TableSource::Name(_)));
-            let views = self.inner.views.read();
-            if named && views.get(&table.table).is_some_and(|v| !v.materialized) {
-                return Err(RedDBError::Query(format!(
-                    "NOT_YET_SUPPORTED: the view '{}' in the subquery of an UPDATE or ON CONFLICT; read its tables directly instead",
-                    table.table
-                )));
             }
         }
         // The sort ignores a window function (B-464).
@@ -436,24 +431,7 @@ impl RedDBRuntime {
         enclosing: &[&QueryExpr],
     ) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
-        let reads = SelectReads::of(query);
-        let unqualified = |field: &FieldRef| match field {
-            FieldRef::TableColumn { table, column } if table.is_empty() => Some(column.clone()),
-            _ => None,
-        };
-        let is_alias = |name: &String| {
-            output_columns(query).iter().any(
-                |item| matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == name),
-            )
-        };
-        let mut names: BTreeSet<String> = reads
-            .fields_after_grouping
-            .iter()
-            .filter_map(unqualified)
-            .filter(|name| !is_alias(name))
-            .collect();
-        names.extend(reads.fields.iter().filter_map(unqualified));
-
+        let names = unqualified_names(query);
         let mut visible = enclosing.to_vec();
         visible.push(query);
         for name in &names {
@@ -484,11 +462,156 @@ impl RedDBRuntime {
         for select in selects_in_from(query) {
             self.refuse_unqualified_outer_columns(select, outer, around)?;
         }
-        for select in &reads.subqueries {
+        for select in &SelectReads::of(query).subqueries {
             self.refuse_unqualified_outer_columns(select, outer, &visible)?;
         }
         Ok(())
     }
+
+    /// The unqualified names in `inner` that none of its tables can have.
+    fn names_from_outside(&self, inner: &TableQuery) -> BTreeSet<String> {
+        let db = self.inner.db.snapshot();
+        let inner = QueryExpr::Table(inner.clone());
+        let mut names = unqualified_names(&inner);
+        names.retain(|name| !is_row_field(name) && !may_read(&db, &inner, name));
+        names
+    }
+
+    /// The names without a table that `query` may read from the row around it:
+    /// all but those that its own FROM has for certain.
+    pub(super) fn names_from_around(&self, query: &QueryExpr) -> BTreeSet<String> {
+        let db = self.inner.db.snapshot();
+        let mut names = unqualified_names(query);
+        names.retain(|name| name != "*" && !is_row_field(name) && !surely_reads(&db, query, name));
+        names
+    }
+
+    /// Whether the rows of `table` can have a column `name`.
+    pub(super) fn may_have_column(&self, table: &TableQuery, name: &str) -> bool {
+        let table = QueryExpr::Table(table.clone());
+        is_row_field(name) || may_read(&self.inner.db.snapshot(), &table, name)
+    }
+
+    /// Whether a nested SELECT in `expr` reads the current row of `scopes`.
+    pub(super) fn reads_outer_row(&self, expr: &Expr, scopes: &[String]) -> bool {
+        any_part(expr, |part| match part {
+            Expr::FunctionCall { name, .. } => name == EXISTS_EXPR,
+            Expr::Subquery { query, .. } => {
+                query_references_outer_scope(&query.query, scopes)
+                    || matches!(query.query.as_ref(), QueryExpr::Table(inner)
+                        if !self.names_from_outside(inner).is_empty())
+            }
+            _ => false,
+        })
+    }
+
+    /// Puts the values of `row` into the nested SELECTs of `expr`, and answers
+    /// each EXISTS.
+    pub(super) fn bind_outer_row(
+        &self,
+        expr: &mut Expr,
+        relation: &str,
+        columns: &[String],
+        row: &[Expr],
+        frame: &dyn ReadFrame,
+    ) -> RedDBResult<()> {
+        // A join can name its columns `b.n`.
+        let ends_with = |column: &String, name: &str| {
+            column
+                .rsplit_once('.')
+                .is_some_and(|(_, last)| last == name)
+        };
+        let value = |name: &str| {
+            let position = columns.iter().position(|column| column == name);
+            position.or_else(|| columns.iter().position(|column| ends_with(column, name)))
+        };
+        rewrite_expr(expr, &mut |part| {
+            let exists = matches!(part, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR);
+            let subquery = match part {
+                Expr::FunctionCall { args, .. } if exists => match args.as_mut_slice() {
+                    [Expr::Subquery { query, .. }] => query,
+                    _ => return Err(RedDBError::Query("EXISTS requires a SELECT".into())),
+                },
+                Expr::Subquery { query, .. } => query,
+                _ => return Ok(false),
+            };
+            let QueryExpr::Table(inner) = subquery.query.as_mut() else {
+                return Err(RedDBError::Query(
+                    "correlated subqueries of derived rows require a single inner table".into(),
+                ));
+            };
+            let from_outside = self.names_from_outside(inner);
+            let is_own_name = inner.alias.as_deref().unwrap_or(&inner.table) == relation;
+            if let Some(predicate) = &mut inner.where_expr {
+                rewrite_expr(predicate, &mut |part| {
+                    let Expr::Column {
+                        field: FieldRef::TableColumn { table, column },
+                        ..
+                    } = part
+                    else {
+                        return Ok(false);
+                    };
+                    let index = if table == relation && !is_own_name {
+                        Some(value(column).ok_or_else(|| {
+                            RedDBError::Query(format!("unknown column {relation}.{column}"))
+                        })?)
+                    } else if table.is_empty() && from_outside.contains(column) {
+                        value(column)
+                    } else {
+                        None
+                    };
+                    if let Some(index) = index {
+                        *part = row[index].clone();
+                    }
+                    Ok(index.is_some())
+                })?;
+                inner.filter = None;
+            }
+            if let Some(name) = self
+                .names_from_outside(inner)
+                .iter()
+                .find(|name| value(name).is_some())
+            {
+                return Err(RedDBError::Query(format!(
+                    "a subquery can read the outer column '{name}' only in WHERE"
+                )));
+            }
+            if exists {
+                inner.limit = Some(inner.limit.unwrap_or(1).min(1));
+            }
+            self.check_query_privilege(&subquery.query)
+                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+            if exists {
+                let outer = derived_row(relation, columns);
+                let outer = OuterScope::of([&outer]);
+                let rows = self.execute_expr_subquery_values(subquery.clone(), &outer, frame)?;
+                *part = Expr::lit(Value::Boolean(!rows.is_empty()));
+            }
+            Ok(true)
+        })
+    }
+}
+
+/// The names that `query` reads without the name of a table.
+fn unqualified_names(query: &QueryExpr) -> BTreeSet<String> {
+    let reads = SelectReads::of(query);
+    let unqualified = |field: &FieldRef| match field {
+        FieldRef::TableColumn { table, column } if table.is_empty() => Some(column.clone()),
+        _ => None,
+    };
+    let is_alias = |name: &String| {
+        output_columns(query).iter().any(
+            |item| matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == name),
+        )
+    };
+    let mut names: BTreeSet<String> = reads
+        .fields_after_grouping
+        .iter()
+        .filter_map(unqualified)
+        .filter(|name| !is_alias(name))
+        .collect();
+    names.extend(reads.fields.iter().filter_map(unqualified));
+    names
 }
 
 /// `None` if `table` doesn't say which columns it has.
@@ -500,6 +623,20 @@ fn declares(db: &RedDB, table: &str, name: &str) -> Option<bool> {
             .iter()
             .any(|column| column.name.eq_ignore_ascii_case(name))
     })
+}
+
+/// Whether the FROM of `query` declares a column `name`.
+fn surely_reads(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
+    match query {
+        QueryExpr::Table(table) => match &table.source {
+            None | Some(TableSource::Name(_)) => declares(db, &table.table, name) == Some(true),
+            _ => false,
+        },
+        QueryExpr::Join(join) => {
+            surely_reads(db, &join.left, name) || surely_reads(db, &join.right, name)
+        }
+        _ => false,
+    }
 }
 
 /// Whether a column `name` can come from the FROM of `query`.

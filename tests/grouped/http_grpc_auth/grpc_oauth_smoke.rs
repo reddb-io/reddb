@@ -31,11 +31,10 @@ use reddb::{GrpcServerOptions, RedDBGrpcServer};
 
 use tonic::metadata::MetadataValue;
 
-fn pick_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    drop(l);
-    p
+fn bind_port() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let port = listener.local_addr().expect("gRPC address").port();
+    (listener, port)
 }
 
 fn now_secs() -> i64 {
@@ -304,7 +303,7 @@ async fn oauth_validator_rejects_not_yet_valid() {
 
 #[tokio::test]
 async fn grpc_e2e_jwt_accepted_by_interceptor() {
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
 
     // Auth must be enabled or the interceptor never consults the
@@ -320,7 +319,7 @@ async fn grpc_e2e_jwt_accepted_by_interceptor() {
     let validator = validator_for("https://id.example.com", "reddb");
     let (_db, server) = make_server(addr.clone(), auth_cfg, Some(validator));
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
@@ -341,7 +340,7 @@ async fn grpc_e2e_jwt_accepted_by_interceptor() {
 
 #[tokio::test]
 async fn grpc_e2e_expired_jwt_denied() {
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
 
     let mut auth_cfg = AuthConfig::default();
@@ -354,7 +353,7 @@ async fn grpc_e2e_expired_jwt_denied() {
     let validator = validator_for("https://id.example.com", "reddb");
     let (_db, server) = make_server(addr.clone(), auth_cfg, Some(validator));
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
@@ -378,7 +377,7 @@ async fn grpc_e2e_expired_jwt_denied() {
 
 #[tokio::test]
 async fn grpc_e2e_wrong_issuer_denied() {
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
 
     let mut auth_cfg = AuthConfig::default();
@@ -391,7 +390,7 @@ async fn grpc_e2e_wrong_issuer_denied() {
     let validator = validator_for("https://id.example.com", "reddb");
     let (_db, server) = make_server(addr.clone(), auth_cfg, Some(validator));
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
@@ -412,7 +411,7 @@ async fn grpc_e2e_wrong_issuer_denied() {
 
 #[tokio::test]
 async fn grpc_e2e_non_jwt_falls_back_to_authstore() {
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
 
     // Validator IS configured, but the bearer is not JWT-shaped.
@@ -429,7 +428,7 @@ async fn grpc_e2e_non_jwt_falls_back_to_authstore() {
     let validator = validator_for("https://id.example.com", "reddb");
     let (_db, server) = make_server(addr.clone(), auth_cfg, Some(validator));
     let h = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
 
