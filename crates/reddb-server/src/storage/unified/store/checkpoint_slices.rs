@@ -36,8 +36,10 @@ const PAUSE_MAX: Duration = Duration::from_millis(25);
 /// Slices in a row that a reader may refuse before the checkpoint has to
 /// deal with it.
 const REFUSED_MAX: usize = 8;
-/// Each pass takes what was written during the one before it.
-const PASSES_MAX: usize = 8;
+/// Each pass takes what was written during the one before it. A row that is
+/// changed all the time is written once by every pass, so there are few, and
+/// the checkpoint takes the rest.
+const PASSES_MAX: usize = 3;
 
 /// The part of a delta that one call writes.
 #[derive(Clone, Copy)]
@@ -117,11 +119,24 @@ impl UnifiedStore {
                 continue;
             }
             let mut before = usize::MAX;
-            for _ in 0..PASSES_MAX {
-                match self.publish_delta_in_slices(pager, commit, &name, &manager)? {
-                    Some(rows) if rows < before => before = rows,
-                    _ => break,
+            let mut passes = 0;
+            let ended = loop {
+                if passes == PASSES_MAX {
+                    break "limit";
                 }
+                match self.publish_delta_in_slices(pager, commit, &name, &manager)? {
+                    Some(rows) => {
+                        passes += 1;
+                        if rows >= before {
+                            break "not shorter";
+                        }
+                        before = rows;
+                    }
+                    None => break "short, or left to the checkpoint",
+                }
+            };
+            if passes > 0 {
+                tracing::info!(collection = %name, passes, last_rows = before, ended, "the slices of a delta end");
             }
         }
         Ok(())
