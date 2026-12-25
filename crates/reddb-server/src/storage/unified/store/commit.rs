@@ -241,6 +241,59 @@ type WalMutex = parking_lot::Mutex<WalWriter>;
 /// WalDurableGrouped transaction.
 type CommitStateMutex = parking_lot::Mutex<CommitState>;
 type CommitStateCondvar = parking_lot::Condvar;
+
+/// Where threads wait for the log of one lane.
+///
+/// A writer waits for the one wave that saves its bytes: the wave on its way
+/// to the disk, or the next one. The two groups sleep apart, so the end of a
+/// wave does not wake the writers of the next one only to put them back to
+/// sleep.
+struct CommitWakeups {
+    /// Background flusher, inline flushes and full async rings.
+    shared: CommitStateCondvar,
+    /// Writers of even and of odd waves.
+    waves: [CommitStateCondvar; 2],
+}
+
+impl CommitWakeups {
+    fn new() -> Self {
+        Self {
+            shared: CommitStateCondvar::new(),
+            waves: [CommitStateCondvar::new(), CommitStateCondvar::new()],
+        }
+    }
+
+    /// Wake every waiter, for each change that is not the end of a leader's
+    /// wave.
+    fn notify_all(&self) {
+        self.shared.notify_all();
+        for wave in &self.waves {
+            wave.notify_all();
+        }
+    }
+
+    fn wait(&self, state: &mut parking_lot::MutexGuard<'_, CommitState>) {
+        self.shared.wait(state);
+    }
+
+    fn wait_for(
+        &self,
+        state: &mut parking_lot::MutexGuard<'_, CommitState>,
+        timeout: Duration,
+    ) -> parking_lot::WaitTimeoutResult {
+        self.shared.wait_for(state, timeout)
+    }
+
+    fn wait_for_wave(&self, state: &mut parking_lot::MutexGuard<'_, CommitState>, wave: u64) {
+        self.wave(wave).wait(state);
+    }
+
+    /// The writers of a wave.
+    fn wave(&self, wave: u64) -> &CommitStateCondvar {
+        &self.waves[(wave % 2) as usize]
+    }
+}
+
 use std::time::{Duration, Instant};
 
 /// 128-byte cache-line-pair padded `AtomicU64` (`#[repr(align(128))]`)
@@ -400,6 +453,8 @@ struct CommitState {
     /// lowest uncovered waiter (`target_lsn > flushing_target_lsn`) claims the
     /// single-leader `next_leader_cond` baton.
     flushing_target_lsn: u64,
+    /// Number of the last wave that a caller-thread leader took from the queue.
+    wave: u64,
     /// True while a caller-thread leader is inside its bounded EWMA
     /// micro-linger waiting for returning peers to fill `linger_target_*`.
     lingering: bool,
@@ -413,6 +468,9 @@ struct CommitState {
     /// Number of uncovered direct-leader-eligible threads parked on
     /// `next_leader_cond` waiting to receive the wave `N+1` flush baton.
     handoff_waiters: usize,
+    /// Writers woken before their bytes were on disk.
+    #[cfg(test)]
+    empty_wakes: usize,
     shutdown: bool,
     last_error: Option<String>,
 }
@@ -428,12 +486,15 @@ impl CommitState {
             next_pending_at: None,
             flushing: false,
             flushing_target_lsn: 0,
+            wave: 0,
             lingering: false,
             linger_target_stmts: 1,
             linger_target_bytes: 1,
             flushing_min_tx_id: 0,
             waiters: 0,
             handoff_waiters: 0,
+            #[cfg(test)]
+            empty_wakes: 0,
             shutdown: false,
             last_error: None,
         }
@@ -768,7 +829,7 @@ struct WalLane {
     wal_path: PathBuf,
     wal: Arc<WalMutex>,
     queue: Arc<WalAppendQueue>,
-    state: Arc<(CommitStateMutex, CommitStateCondvar)>,
+    state: Arc<(CommitStateMutex, CommitWakeups)>,
     /// Dedicated condvar for waking only the lingering caller-thread leader
     /// once `linger_target_*` is reached, avoiding thundering-herd wakeups on
     /// sleeping durability waiters.
@@ -1064,7 +1125,7 @@ impl StoreCommitCoordinator {
         let queue = Arc::new(WalAppendQueue::new(initial_current_lsn));
         let state = Arc::new((
             CommitStateMutex::new(CommitState::new(initial_durable_lsn)),
-            CommitStateCondvar::new(),
+            CommitWakeups::new(),
         ));
         let linger_cond = Arc::new(CommitStateCondvar::new());
         let next_leader_cond = Arc::new(CommitStateCondvar::new());
@@ -4174,6 +4235,7 @@ impl StoreCommitCoordinator {
                         state.flushing_min_tx_id = wave.min_tx_id;
                         state.flushing_target_lsn =
                             wave.start_lsn.saturating_add(wave.bytes.len() as u64);
+                        state.wave = state.wave.wrapping_add(1);
                         drop(state);
 
                         let sync_result = Self::write_and_sync_wave(
@@ -4224,17 +4286,19 @@ impl StoreCommitCoordinator {
                                 // Handoff baton: if wave N+1 is already pending, wake
                                 // the dedicated next-leader waiter FIRST so it starts
                                 // the next fdatasync immediately before waking followers.
-                                if state.handoff_waiters > 0 {
-                                    if remaining_pending > 0 {
-                                        lane.next_leader_cond.notify_one();
-                                    } else {
-                                        lane.next_leader_cond.notify_all();
-                                    }
+                                if remaining_pending == 0 {
+                                    lane.next_leader_cond.notify_all();
+                                } else if !lane.next_leader_cond.notify_one() {
+                                    // Nobody sleeps there: the thread it counts is
+                                    // awake already and may find its bytes saved. A
+                                    // writer of the next wave has to lead it then.
+                                    cond.wave(state.wave.wrapping_add(1)).notify_one();
                                 }
+                                cond.wave(state.wave).notify_all();
                                 if state.waiters > 0
                                     || self.has_background_flusher.load(Ordering::Relaxed)
                                 {
-                                    cond.notify_all();
+                                    cond.shared.notify_all();
                                 }
                                 if state.durable_lsn >= target_lsn {
                                     return Ok(());
@@ -4265,16 +4329,22 @@ impl StoreCommitCoordinator {
                     // first UNCOVERED waiter (`target_lsn > flushing_target_lsn`)
                     // claims the single-leader `next_leader_cond` baton so wave
                     // `N+1` starts `fdatasync` immediately before waking wave
-                    // `N`'s followers.
+                    // `N`'s followers. The other uncovered waiters sleep until
+                    // the end of wave `N+1`, which takes all of the queue.
                     let uncovered = target_lsn > state.flushing_target_lsn;
                     if direct_leader_eligible && uncovered && state.handoff_waiters == 0 {
                         state.handoff_waiters = state.handoff_waiters.saturating_add(1);
                         lane.next_leader_cond.wait(&mut state);
                         state.handoff_waiters = state.handoff_waiters.saturating_sub(1);
                     } else {
+                        let wave = state.wave.wrapping_add(u64::from(uncovered));
                         state.waiters = state.waiters.saturating_add(1);
-                        cond.wait(&mut state);
+                        cond.wait_for_wave(&mut state, wave);
                         state.waiters = state.waiters.saturating_sub(1);
+                    }
+                    #[cfg(test)]
+                    if state.durable_lsn < target_lsn {
+                        state.empty_wakes += 1;
                     }
                     #[cfg(test)]
                     if let Some(probe) = probe {
@@ -4292,7 +4362,7 @@ impl StoreCommitCoordinator {
     fn run_group_commit_loop(
         wal: Arc<WalMutex>,
         queue: Arc<WalAppendQueue>,
-        state: Arc<(CommitStateMutex, CommitStateCondvar)>,
+        state: Arc<(CommitStateMutex, CommitWakeups)>,
         next_leader_cond: Arc<CommitStateCondvar>,
         predictor: Arc<reddb_file::BurstLingerPredictor>,
         fsync_count: Arc<CachePaddedAtomicU64>,
@@ -6727,6 +6797,106 @@ mod tests {
         assert!(wait(third).is_err());
         assert_eq!(coordinator.primary().state.0.lock().durable_lsn, third);
         assert_eq!(coordinator.fsync_count(), 3);
+    }
+
+    /// Six waves with the disk held back, so that each one collects writers
+    /// while the one before it is on its way.
+    #[test]
+    fn a_saved_wave_does_not_wake_the_writers_of_the_next_one() {
+        const WRITERS: usize = 8;
+        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        let coordinator = Arc::new(
+            StoreCommitCoordinator::open(
+                &directory.path().join("waves.wal"),
+                DurabilityMode::WalDurableGrouped,
+                GroupCommitOptions {
+                    // No leader waits for more writers.
+                    window_ms: 0,
+                    window_us_override: Some(0),
+                    ..GroupCommitOptions::default()
+                },
+            )
+            .expect("coordinator"),
+        );
+        let (ended, end) = std::sync::mpsc::channel();
+        let write = |tx_id: u64| {
+            let (coordinator, ended) = (Arc::clone(&coordinator), ended.clone());
+            std::thread::spawn(move || {
+                coordinator
+                    .append_single_record(WalRecord::Commit { tx_id })
+                    .expect("commit");
+                ended.send(()).expect("test waits");
+            });
+        };
+        let until = |ready: &dyn Fn(&CommitState) -> bool| {
+            let started = Instant::now();
+            while !ready(&coordinator.primary().state.0.lock()) {
+                assert!(started.elapsed() < Duration::from_secs(20), "writers hang");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        };
+        for round in 0..6u64 {
+            let disk = coordinator.primary().wal.lock();
+            write(100 * round + 1);
+            until(&|state| state.flushing_target_lsn > 0);
+            for writer in 0..WRITERS as u64 {
+                write(100 * round + 2 + writer);
+            }
+            until(&|state| state.handoff_waiters == 1 && state.waiters == WRITERS - 1);
+            drop(disk);
+            for _ in 0..=WRITERS {
+                end.recv_timeout(Duration::from_secs(20))
+                    .expect("every writer returns");
+            }
+        }
+        // Only the leader of each second wave wakes before its bytes are saved.
+        let woken = coordinator.primary().state.0.lock().empty_wakes;
+        assert!(woken <= 6, "{woken} writers woken for nothing");
+        assert_eq!(coordinator.fsync_count(), 12);
+    }
+
+    /// Writers of all kinds at once: no lost wake-up may leave one asleep.
+    #[test]
+    fn writers_and_barriers_at_once_all_return() {
+        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        for mode in [DurabilityMode::WalDurableGrouped, DurabilityMode::Async] {
+            for window_ms in [0, 1] {
+                let coordinator = Arc::new(
+                    StoreCommitCoordinator::open(
+                        &directory.path().join(format!("{mode:?}-{window_ms}.wal")),
+                        mode,
+                        GroupCommitOptions {
+                            window_ms,
+                            ..GroupCommitOptions::default()
+                        },
+                    )
+                    .expect("coordinator"),
+                );
+                let (ended, end) = std::sync::mpsc::channel();
+                for writer in 0..12u64 {
+                    let (coordinator, ended) = (Arc::clone(&coordinator), ended.clone());
+                    std::thread::spawn(move || {
+                        for index in 0..200 {
+                            coordinator
+                                .append_single_record(WalRecord::Commit {
+                                    tx_id: writer * 1000 + index + 1,
+                                })
+                                .expect("commit");
+                            match (writer, index % 50) {
+                                (0, 0) => coordinator.truncate().expect("checkpoint"),
+                                (1, 0) => coordinator.force_sync().expect("barrier"),
+                                _ => {}
+                            }
+                        }
+                        ended.send(()).expect("test waits");
+                    });
+                }
+                for _ in 0..12 {
+                    end.recv_timeout(Duration::from_secs(60))
+                        .unwrap_or_else(|_| panic!("a writer hangs: {mode:?}, {window_ms} ms"));
+                }
+            }
+        }
     }
 
     #[test]
