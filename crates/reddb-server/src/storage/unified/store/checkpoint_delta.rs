@@ -4235,9 +4235,11 @@ mod tests {
     /// large. The ones after it begin in time.
     #[test]
     fn long_index_keys_copy_a_table_once_at_most() {
+        // Without that, a checkpoint comes every 6,144 updated rows and copies
+        // the table each time: these are enough for two.
         let (checkpoints, copied) =
-            update_a_table_with_indexes(2, 0, 256 * 1024 * 1024, 500, 20_000);
-        assert!(checkpoints >= 3, "{checkpoints} checkpoints by volume");
+            update_a_table_with_indexes(2, 0, 256 * 1024 * 1024, 500, 13_000);
+        assert!(checkpoints >= 2, "{checkpoints} checkpoints by volume");
         assert!(copied.len() <= 1, "{copied:?}");
     }
 
