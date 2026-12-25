@@ -28,7 +28,7 @@ jobs:
           python3 - "$F" <<'PY'
           import sys
           p = sys.argv[1]; t = open(p).read()
-          look = '''{ let (p, q) = pager.deferred_reclamation_pages().unwrap(); for id in &mixed_pages { eprintln!("LOOK %s page {id} pending {} published {} type {:?}", p.contains(id), q.contains(id), pager.read_page(*id).map(|page| page.page_type().unwrap()).ok()); } }\n'''
+          look = '''{ let (p, q) = pager.deferred_reclamation_pages().unwrap(); for id in &mixed_pages { use std::io::Write; writeln!(std::fs::OpenOptions::new().create(true).append(true).open("/tmp/look.txt").unwrap(), "LOOK %s page {id} pending {} published {} type {:?}", p.contains(id), q.contains(id), pager.read_page(*id).map(|page| page.page_type().unwrap()).ok()).unwrap(); } }\n'''
           for name, line in (("retired", 'rt.checkpoint().expect("checkpoint retention outcome");\n'), ("first", 'rt.checkpoint().expect("release published retirements");\n')):
               assert t.count(line) == 1
               t = t.replace(line, look % name + line)
@@ -38,5 +38,9 @@ jobs:
           open(p, "w").write(t)
           PY
           cargo test --locked -p reddb-io --test grouped_analytics_metrics --no-run
-          for i in 1 2 3 4 5; do cargo test --locked -p reddb-io --test grouped_analytics_metrics -- --nocapture prometheus_retention_retires 2>&1 | grep -aE 'LOOK|panicked|awaiting|test result'; done
-          cargo test --locked -p reddb-io --test grouped_analytics_metrics
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            echo "ROUND $i" >> /tmp/look.txt
+            cargo test --locked -p reddb-io --test grouped_analytics_metrics -- prometheus_retention_retires 2>&1 | grep -aE 'panicked|awaiting|test result'
+          done
+          cat /tmp/look.txt
+          test "$(grep -c '^LOOK second' /tmp/look.txt)" -ge 10
