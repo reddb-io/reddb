@@ -28,9 +28,44 @@ fn open_with(path: &Path, limited: bool) -> RedDBRuntime {
     .expect("open")
 }
 
+/// What an HTTP or gRPC client sends for the row with `id` 2 of `d`.
+const PATCH: &str = "patch row 2";
+const REMOVE: &str = "delete row 2";
+
+fn call(runtime: &RedDBRuntime, name: &str) -> Result<u64, String> {
+    use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
+    use crate::application::ports::RuntimeEntityPort;
+    let rows = runtime.db().store().get_collection("d").expect("d");
+    let found = rows.query_all(|row| {
+        use reddb_types::Value::{BigInt, Integer};
+        let id = row.data.as_row().and_then(|row| row.get_field("id"));
+        matches!(id, Some(BigInt(2) | Integer(2)))
+    });
+    let id = found.first().expect("a version of row 2").logical_id();
+    let collection = "d".to_string();
+    let changed = if name == PATCH {
+        runtime
+            .patch_entity(PatchEntityInput {
+                collection,
+                id,
+                payload: crate::json!({"fields": crate::json!({"v": "x"})}),
+                operations: Vec::new(),
+            })
+            .map(|_| true)
+    } else {
+        runtime
+            .delete_entity(DeleteEntityInput { collection, id })
+            .map(|answer| answer.deleted)
+    };
+    changed.map(u64::from).map_err(|error| error.to_string())
+}
+
 /// Runs `sql` as a client of its own. Returns the number of rows, or the error.
 fn run(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<u64, String> {
     set_current_connection_id(client);
+    if [PATCH, REMOVE].contains(&sql) {
+        return call(runtime, sql);
+    }
     match runtime.execute_query(sql) {
         Ok(answer) if sql.starts_with("SELECT") => Ok(answer.result.records.len() as u64),
         Ok(answer) => Ok(answer.affected_rows),
@@ -386,6 +421,8 @@ fn writers_of_the_same_row_wait_for_the_commit() {
         (false, "UPDATE d SET v = 'x' WHERE id IN (2, 3)"),
         (false, "DELETE FROM d WHERE id = 1"),
         (false, "DELETE FROM d WHERE id = 2"),
+        (false, PATCH),
+        (false, REMOVE),
         // The key of the deleted row, of the changed one and of the new one.
         (false, "INSERT INTO d (id, v) VALUES (1, 'x')"),
         (false, "INSERT INTO d (id, v) VALUES (2, 'x')"),

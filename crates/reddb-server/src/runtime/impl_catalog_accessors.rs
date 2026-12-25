@@ -660,6 +660,14 @@ impl RedDBRuntime {
         });
         // Public IDs are logical identities. A direct physical lookup can
         // return a superseded version or miss the version visible to a reader.
+        // The newest version is known without a walk of the collection.
+        if entity.is_none() {
+            entity = store
+                .try_live_table_row_head(collection, id)?
+                .filter(|head| {
+                    super::impl_core::entity_visible_with_context(Some(&snapshot), head)
+                });
+        }
         if entity.is_none() {
             manager.try_for_each_entity(read_bytes, |candidate| {
                 if candidate.logical_id() == id
