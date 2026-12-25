@@ -108,7 +108,7 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 
 | Preset | Users created at first boot | Allow-all policy | Auth/vault auto-enabled | Managed guardrails installed |
 |---|---|---|---|---|
-| `simple` (default) | None | — | No (auth knobs stay as configured) | None |
+| `simple` (default) | None. With `--auth` or `--require-auth`: one admin from `REDDB_USERNAME` and `REDDB_PASSWORD`, if you set both | — | No (auth knobs stay as configured) | None |
 | `production` | One first admin from `--bootstrap-admin` / `REDDB_USERNAME` (+ password) | Yes, attached to the admin | Yes | `system.bootstrap.first-admin-allow-all` |
 | `cloud` | Two: a head/platform admin (`--cloud-head-admin`) and a customer admin (`--customer-admin`) | Yes, attached to both | Yes | `system.cloud.protect-managed`; `red.config.cloud.*` registered managed |
 | `regulated` | None | — | No | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
