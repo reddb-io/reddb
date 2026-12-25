@@ -627,3 +627,122 @@ fn a_kill_after_the_check_leaves_right_answers() {
     assert_eq!(ids(&runtime, "SELECT id FROM whole WHERE a = 1"), [1, 2, 9]);
     same_answers(&runtime, "after a kill");
 }
+
+/// A point keeps its tags outside of the fields that an index reads.
+#[test]
+fn an_index_of_a_time_series_changes_no_answer() {
+    const COLUMNS: [&str; 10] = [
+        "metric",
+        "value",
+        "timestamp",
+        "timestamp_ns",
+        "tags",
+        "tags.host",
+        "region",
+        "event_name",
+        "payload",
+        "region, tags.host",
+    ];
+    const CONDITIONS: [&str; 17] = [
+        "metric = 'cpu'",
+        "metric IS NULL",
+        "value = 1.5",
+        "value > 2",
+        "timestamp = 200",
+        "timestamp_ns > 150",
+        "tags.host = 'a'",
+        "tags.host IN ('a', 'c')",
+        "tags.host > 'a'",
+        "tags.host IS NULL",
+        "tags.host IS NOT NULL",
+        "region = 'eu'",
+        "region IS NULL",
+        "region = 'eu' AND tags.host = 'a'",
+        "event_name = 'buy'",
+        "event_name IS NULL",
+        "payload IS NULL",
+    ];
+    let first = [
+        "(metric, value, tags, timestamp, id, region) VALUES ('cpu', 1.5, {host: 'a'}, 100, 1, 'eu')",
+        "(metric, value, tags, timestamp, id) VALUES ('cpu', 2.5, {host: 'b'}, 200, 2)",
+        "(metric, value, timestamp, id, region) VALUES ('ram', 3.5, 300, 3, 'us')",
+    ];
+    let second = [
+        "(metric, value, tags, timestamp, id, region) VALUES ('ram', 1.5, {host: 'a'}, 400, 4, 'eu')",
+        "(metric, value, tags, timestamp, id) VALUES ('cpu', 4.5, {host: 'c'}, 500, 5)",
+        "(event_name, payload, id) VALUES ('buy', '{\"n\": 1}', 6)",
+    ];
+    let answer = |runtime: &RedDBRuntime, series: &str, condition: &str| {
+        runtime.invalidate_result_cache();
+        let sql = format!("SELECT id FROM {series} WHERE {condition}");
+        let answer = runtime.execute_query(&sql);
+        answer.map_err(|error| error.to_string()).map(|answer| {
+            let rows = answer.result.records.iter();
+            let mut ids: Vec<_> = rows.map(|row| format!("{:?}", row.get("id"))).collect();
+            ids.sort();
+            ids
+        })
+    };
+    let mut wrong = Vec::new();
+    for on_disk in [false, true] {
+        let store = Store::new();
+        let mut runtime = match on_disk {
+            true => store.open(),
+            false => RedDBRuntime::in_memory().expect("runtime"),
+        };
+        run(&runtime, "CREATE TIMESERIES plain");
+        let mut indexed = Vec::new();
+        for method in ["BTREE", "HASH"] {
+            for column in COLUMNS {
+                let series = format!("s{}", indexed.len());
+                run(&runtime, &format!("CREATE TIMESERIES {series}"));
+                indexed.push((series, format!("({column}) USING {method}")));
+            }
+        }
+        for (step, rows) in [&first[..], &second[..]].into_iter().enumerate() {
+            for row in rows {
+                let accepted = runtime.execute_query(&format!("INSERT INTO plain {row}"));
+                for (series, index) in &indexed {
+                    let same = runtime.execute_query(&format!("INSERT INTO {series} {row}"));
+                    if same.is_ok() != accepted.is_ok() {
+                        wrong.push(format!("{index}: {row}: accepted {}", same.is_ok()));
+                    }
+                }
+                if let Err(error) = accepted {
+                    println!("{row}: {error}");
+                }
+            }
+            if step == 0 {
+                for (series, index) in &indexed {
+                    let sql = format!("CREATE INDEX i_{series} ON {series} {index}");
+                    if let Err(error) = runtime.execute_query(&sql) {
+                        println!("{sql}: {error}");
+                    }
+                }
+            }
+        }
+        for when in ["new", "saved", "after a restart"] {
+            if on_disk && when == "saved" {
+                runtime.checkpoint().expect("save");
+            }
+            if on_disk && when == "after a restart" {
+                drop(runtime);
+                runtime = store.open();
+                check_old_indexes(&runtime);
+            }
+            for condition in CONDITIONS {
+                let right = answer(&runtime, "plain", condition);
+                println!("disk {on_disk}, {when}, {condition}: {right:?}");
+                for (series, index) in &indexed {
+                    let found = answer(&runtime, series, condition);
+                    if found != right {
+                        wrong.push(format!(
+                            "disk {on_disk}, {when}, {index}, {condition}: {found:?}, not {right:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
