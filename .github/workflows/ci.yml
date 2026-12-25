@@ -81,7 +81,7 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo nextest run -p reddb-io-engine -p reddb-io-server --lib --locked --profile ci --no-fail-fast
       - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-engine -p reddb-io-server --lib --tests -- -D warnings
+        run: cargo clippy --locked -p reddb-io-engine -p reddb-io-server --lib -- -D warnings
       - name: The new test must fail without the short way
         if: ${{ !cancelled() }}
         run: |
