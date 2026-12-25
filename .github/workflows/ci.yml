@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  addcol:
-    name: NOT NULL for a new column
+  ends:
+    name: ORDER BY from the end of an index
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: be01d6909200db42d12a90e62491047e11d0cbef
+          ref: 3d41df3a394ec1fd8b0a31cfbfa84496a17826bd
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -39,12 +39,12 @@ jobs:
       - run: rm -rf target/nextest
       - name: Its tests
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(not_null_rows) | test(old_index_entries) | test(a_broken_rule_has_the_code) | test(classify)'
-      - name: Tests that change tables
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(ordered_end) | test(old_index_entries)'
+      - name: Tests that read through an index
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --test added_column_reads --test declared_type_persistence --test group_by_after_restart --test positional_rows --test concurrent_ddl_issue_2376 --test runtime_query_behavior --test sql_result_parity --test administrator_work --test denied_columns --test row_policy_typed_columns --test result_cache_access -E 'not kind(lib) | test(alter) | test(ddl) | test(migration) | test(schema_diff) | test(definition) | test(masking) | test(virtual_columns) | test(contract)'
-  addcolclippy:
-    name: NOT NULL for a new column, Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(btree) | test(query_exec) | test(index_store) | test(secondary_index) | test(transaction) | test(mvcc) | test(snapshot) | test(masking) | test(tenant)'
+  endsclippy:
+    name: ORDER BY from the end of an index, Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: be01d6909200db42d12a90e62491047e11d0cbef
+          ref: 3d41df3a394ec1fd8b0a31cfbfa84496a17826bd
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
