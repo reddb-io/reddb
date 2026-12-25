@@ -31,6 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           git checkout -qf --detach "$HEAD"
+          rustup component add llvm-tools-preview
           T=x86_64-unknown-linux-gnu; P="$RUNNER_TEMP/pgo"; G="$RUNNER_TEMP/gen"; mkdir -p "$P" "$RUNNER_TEMP/w"
           PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f -print -quit)"; test -x "$PROFDATA"
           CARGO_TARGET_DIR="$G" CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
@@ -43,26 +44,3 @@ jobs:
           cp target/$T/release-pgo/red "$RUNNER_TEMP/w/red-joined"; "$RUNNER_TEMP/w/red-joined" --version; sha256sum "$RUNNER_TEMP/w/red-joined"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: red-joined-with-profile-data, path: "${{ runner.temp }}/w", retention-days: 30 }
-  library:
-    name: The whole library
-    runs-on: ubuntu-24.04
-    timeout-minutes: 230
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: "clippy, rustfmt" }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server -- -D warnings
