@@ -221,6 +221,12 @@ impl Iterator for WalIterator {
                         )));
                     }
                 }
+                if e.kind() == io::ErrorKind::InvalidData {
+                    return Some(Err(io::Error::new(
+                        e.kind(),
+                        format!("log record at byte {start_pos}: {e}"),
+                    )));
+                }
                 Some(Err(e))
             }
         }

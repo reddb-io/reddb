@@ -26,9 +26,6 @@ pub const SERVERLESS_WAL_SEGMENT_VERSION: u16 = 1;
 pub const SERVERLESS_GENERATION_MANIFEST_FORMAT_VERSION: u64 = 1;
 const SEGMENT_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 8 + 8 + 8 + 1 + 32 + 8;
 const SEGMENT_TRAILER_BYTES: usize = 32;
-/// Hard cap for one archived frame. The local WAL rejects larger frames long
-/// before this; the cap only keeps a corrupted length from allocating.
-const MAX_ARCHIVED_FRAME_BYTES: u32 = 1 << 30;
 
 /// One writer claim's ownership of the archive stream. A claim owns every
 /// stream LSN from `start_lsn` up to the next claim's `start_lsn`. Segments a
@@ -181,7 +178,7 @@ pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWa
             payload[cursor + 2],
             payload[cursor + 3],
         ]);
-        if len == 0 || len > MAX_ARCHIVED_FRAME_BYTES {
+        if len == 0 {
             return Err(invalid("archived WAL segment frame length is invalid"));
         }
         cursor += 4;

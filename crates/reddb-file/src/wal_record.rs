@@ -12,8 +12,15 @@ use crate::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
 use std::io::{self, Read};
 
 pub const MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD: usize = 256;
-const MAX_MAIN_WAL_PAYLOAD: usize = 256 * 1024 * 1024;
-const MAX_MAIN_WAL_ITEMS: usize = 1_000_000;
+/// What a length or a count read from the log may reserve before the bytes
+/// themselves have been read. These are no limits for the log: the writer has
+/// none, so whatever it wrote has to be readable (B-904).
+const RESERVED_PAYLOAD_BYTES: usize = if cfg!(test) {
+    1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+const RESERVED_ITEMS: usize = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -646,7 +653,12 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             let page_id = read_u32_tracked(reader, &mut checksum)?;
             let compression = read_compression_tracked(reader, &mut checksum)?;
             let original_len = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_len(original_len, "main WAL original page length")?;
+            if original_len > RESERVED_PAYLOAD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("implausible main WAL original page length: {original_len}"),
+                ));
+            }
             let compressed = read_bytes_tracked(reader, &mut checksum)?;
             let data = match compression {
                 MainWalCompression::Zstd => {
@@ -670,8 +682,7 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         MainWalRecordType::TxCommitBatch => {
             let tx_id = read_u64_tracked(reader, &mut checksum)?;
             let count = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_count(count, "main WAL action count")?;
-            let mut actions = Vec::with_capacity(count);
+            let mut actions = Vec::with_capacity(count.min(RESERVED_ITEMS));
             for _ in 0..count {
                 actions.push(read_bytes_tracked(reader, &mut checksum)?);
             }
@@ -699,8 +710,7 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
                 })?;
             let entity_id = read_u64_tracked(reader, &mut checksum)?;
             let count = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_count(count, "main WAL vector length")?;
-            let mut vector = Vec::with_capacity(count);
+            let mut vector = Vec::with_capacity(count.min(RESERVED_ITEMS));
             let mut buffer = [0u8; 1024];
             while vector.len() < count {
                 let values = (count - vector.len()).min(buffer.len() / size_of::<f32>());
@@ -728,8 +738,7 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
                     )
                 })?;
             let count = read_u32_tracked(reader, &mut checksum)? as usize;
-            validate_count(count, "main WAL probabilistic operand count")?;
-            let mut operands = Vec::with_capacity(count);
+            let mut operands = Vec::with_capacity(count.min(RESERVED_ITEMS));
             for _ in 0..count {
                 operands.push(read_bytes_tracked(reader, &mut checksum)?);
             }
@@ -801,31 +810,44 @@ fn read_bytes_tracked<R: Read>(
     checksum: &mut crc32fast::Hasher,
 ) -> io::Result<Vec<u8>> {
     let len = read_u32_tracked(reader, checksum)? as usize;
-    validate_len(len, "main WAL payload length")?;
-    let mut bytes = vec![0u8; len];
-    reader.read_exact(&mut bytes)?;
+    let bytes = if len > RESERVED_PAYLOAD_BYTES {
+        read_large_payload(reader, len)?
+    } else {
+        let mut bytes = vec![0u8; len];
+        reader.read_exact(&mut bytes)?;
+        bytes
+    };
     checksum.update(&bytes);
     Ok(bytes)
 }
 
-fn validate_len(len: usize, label: &'static str) -> io::Result<()> {
-    if len > MAX_MAIN_WAL_PAYLOAD {
+/// `len` can be right, or the bytes of a damaged log read as a length. So the
+/// memory grows with the bytes that are really there. If the log ends before
+/// `len`, this is a write that a crash cut off only if it begins as an entry
+/// does. Otherwise the log is damaged, and nothing behind it may be dropped.
+fn read_large_payload<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.by_ref().take(len as u64).read_to_end(&mut bytes)?;
+    if bytes.len() == len {
+        return Ok(bytes);
+    }
+    if crate::store_wal::begins_as_store_wal_action(&bytes) {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("implausible {label}: {len}"),
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "the log ends in an entry of {len} bytes after {} bytes",
+                bytes.len()
+            ),
         ));
     }
-    Ok(())
-}
-
-fn validate_count(count: usize, label: &'static str) -> io::Result<()> {
-    if count > MAX_MAIN_WAL_ITEMS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("implausible {label}: {count}"),
-        ));
-    }
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "the log is damaged: it gives an entry of {len} bytes, but only {} bytes follow and \
+             they are no entry",
+            bytes.len()
+        ),
+    ))
 }
 
 fn read_u64_tracked<R: Read>(reader: &mut R, checksum: &mut crc32fast::Hasher) -> io::Result<u64> {
@@ -1060,12 +1082,58 @@ mod tests {
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
                 .unwrap_err()
                 .to_string(),
-            "implausible main WAL payload length: 4294967295"
+            "the log is damaged: it gives an entry of 4294967295 bytes, but only 0 bytes follow and \
+             they are no entry"
         );
     }
 
     #[test]
-    fn main_wal_record_rejects_implausible_count_before_allocating() {
+    fn main_wal_record_reads_a_commit_of_any_size() {
+        let round_trip = |actions: Vec<Vec<u8>>| {
+            let mut encoded = Vec::new();
+            encode_main_wal_record_frame_into(
+                MainWalRecordFrameRef::TxCommitBatch {
+                    tx_id: 7,
+                    actions: &actions,
+                },
+                1,
+                &mut encoded,
+            )
+            .unwrap();
+            let read =
+                decode_main_wal_record_frame(&mut Cursor::new(&encoded), WAL_FILE_VERSION, 1)
+                    .unwrap()
+                    .unwrap()
+                    .1;
+            let MainWalRecordFrame::TxCommitBatch { actions: read, .. } = read else {
+                panic!("not a commit");
+            };
+            assert!(read == actions, "the actions differ");
+            encoded
+        };
+        round_trip(vec![vec![1, 1]; RESERVED_ITEMS + 1]);
+
+        // Version, kind and the name of the collection, as in the store's log.
+        let mut large = vec![1, 5, 1, 0, 0, 0, b't'];
+        large.resize(RESERVED_PAYLOAD_BYTES + 1, 7);
+        let mut encoded = round_trip(vec![large]);
+
+        // A crash while it was written.
+        let error = |encoded: &[u8]| {
+            decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 1)
+                .unwrap_err()
+                .kind()
+        };
+        encoded.truncate(1024);
+        assert_eq!(error(&encoded), io::ErrorKind::UnexpectedEof);
+        // Not a write that was cut off: these bytes begin no entry.
+        let first = 1 + 8 + 8 + 8 + 4 + 4;
+        encoded[first] = 0xEE;
+        assert_eq!(error(&encoded), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn main_wal_record_reserves_no_memory_for_a_count_without_actions() {
         let mut encoded = Vec::new();
         write_type_and_authority(
             &mut encoded,
@@ -1082,8 +1150,8 @@ mod tests {
         assert_eq!(
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
                 .unwrap_err()
-                .to_string(),
-            "implausible main WAL action count: 4294967295"
+                .kind(),
+            io::ErrorKind::UnexpectedEof
         );
     }
 
