@@ -71,7 +71,7 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
             *lookup.lock().expect("lookup") = Some(reader);
         }
     };
-    super::checkpoint_cold_append::BEFORE_THE_TREES_CHANGE.set(Some(Box::new(hook)));
+    super::checkpoint_cold_append::BEFORE_THE_TREES_CHANGE.set(Some(("scores", Box::new(hook))));
     runtime.checkpoint().expect("checkpoint beside a lookup");
     let reader = lookup.lock().expect("lookup").take().expect("a delta");
     assert!(
