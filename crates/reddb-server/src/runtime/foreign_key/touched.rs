@@ -9,10 +9,13 @@
 //! the keys that it touched, and `COMMIT` looks at each of them once more,
 //! with a fresh view and under the publication fence.
 
-use super::super::execution_context::current_connection_id;
+use super::super::execution_context::{current_connection_id, CurrentSnapshotGuard};
+use super::super::index_store::IndexMethodKind;
 use super::super::memory_admission::QueryBufferReservation;
 use super::*;
 use crate::storage::transaction::snapshot::SnapshotRetentionGuard;
+use crate::storage::unified::hash_index::HashCandidates;
+use reddb_rql::ast::{CompareOp, FieldRef, Filter};
 use std::collections::HashMap;
 
 /// Keys by their encoded form, with the value of each column. A row with a
@@ -436,12 +439,108 @@ impl RedDBRuntime {
                 _ => Ok(true),
             }
         };
+        if let Some(ids) = self.rows_by_index(table, columns, wanted, view, manager.count()) {
+            let (_memory, max_bytes) =
+                self.reserve_index_probe_with_limit(self.index_read_bytes_max(), 1)?;
+            for id in ids {
+                super::super::query_budget::charge(1)?;
+                if let Some(entity) = store.try_get(table, id, max_bytes)? {
+                    if !check(&entity, max_bytes)? {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
         let (_memory, max_bytes) = self.reserve_index_scan(&manager)?;
         super::super::function_budget::try_scan_result(
             |visit| manager.try_for_each_entity(max_bytes, visit),
             |entity| check(entity, max_bytes),
         )?;
         Ok(())
+    }
+
+    /// The ids of all rows of `table` that can have one of the keys `wanted`,
+    /// or `None` if a pass over its `rows` rows is needed or costs less.
+    fn rows_by_index(
+        &self,
+        table: &str,
+        columns: &[String],
+        wanted: &Keys,
+        view: &SnapshotContext,
+        rows: usize,
+    ) -> Option<Vec<EntityId>> {
+        if wanted.len() > (rows / 8).max(1) {
+            return None;
+        }
+        let _view = CurrentSnapshotGuard::install(view.clone());
+        super::super::closed_rows::candidates(self.index_store_ref(), view, table, rows, || {
+            let mut found = Vec::new();
+            for values in wanted.values() {
+                let Some(ids) = self.index_entries_of_key(table, columns, values)? else {
+                    return Ok(None);
+                };
+                found.extend_from_slice(&ids);
+            }
+            Ok(Some(found.into()))
+        })
+    }
+
+    /// The index entries of the rows that have `values` in `columns`, or `None`
+    /// without an index that can tell.
+    fn index_entries_of_key(
+        &self,
+        table: &str,
+        columns: &[String],
+        values: &[Value],
+    ) -> RedDBResult<Option<HashCandidates>> {
+        let indexes = self.index_store_ref();
+        let exact = indexes.list_indices(table).into_iter().find(|index| {
+            let has_keys = match index.method {
+                IndexMethodKind::Hash => true,
+                IndexMethodKind::BTree => index.unique,
+                _ => false,
+            };
+            has_keys
+                && index.columns.len() == columns.len()
+                && columns.iter().all(|column| index.columns.contains(column))
+        });
+        if let Some(index) = exact {
+            let fields: Vec<_> = columns
+                .iter()
+                .cloned()
+                .zip(values.iter().cloned())
+                .collect();
+            let Some(key) = self.index_key(&index, &fields) else {
+                return Ok(None);
+            };
+            return indexes
+                .hash_lookup(table, &index.hash_lookup_name(), &key)
+                .map(Some)
+                .map_err(RedDBError::Internal);
+        }
+        let filter = columns
+            .iter()
+            .zip(values)
+            .map(|(column, value)| Filter::Compare {
+                field: FieldRef::TableColumn {
+                    table: String::new(),
+                    column: column.clone(),
+                },
+                op: CompareOp::Eq,
+                value: value.clone(),
+            })
+            .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)));
+        let Some(filter) = filter else {
+            return Ok(None);
+        };
+        let found = super::super::dml_target_scan::table_index_candidates(self, table, &filter)?;
+        // Some values are in the index under another form. Then "nothing" is
+        // not an answer.
+        Ok(found.filter(|ids| {
+            !ids.is_empty()
+                || super::super::query_exec::hash_miss_answers_filter(&self.db(), table, &filter)
+        }))
     }
 
     /// The keys that the rows `ids` of `table` have in `columns`.

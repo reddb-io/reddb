@@ -54,7 +54,11 @@ thread_local! {
 }
 
 impl RedDBRuntime {
-    fn index_key(&self, index: &RegisteredIndex, fields: &[(String, Value)]) -> Option<Vec<u8>> {
+    pub(super) fn index_key(
+        &self,
+        index: &RegisteredIndex,
+        fields: &[(String, Value)],
+    ) -> Option<Vec<u8>> {
         // Match the physical writer exactly, including legacy numeric encodings.
         // Logical SQL equality is not its key representation. A composite index
         // keys on every column; a NULL column reserves no key (`unique_index_key`).
