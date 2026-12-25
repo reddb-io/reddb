@@ -360,6 +360,11 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
         serving,
         "server never came up — first boot did not serve.\nstderr:\n{stderr}"
     );
+    // Said while the database is opened, before the settings of the log are known.
+    let log = server.stderr();
+    let opening = log.find("probed backing filesystem");
+    let started = log.find("telemetry initialised");
+    assert!(opening.is_some() && opening < started, "{log}");
     assert!(
         !stderr.contains("vault requires a paged database"),
         "first boot must NOT abort at the vault gate.\nstderr:\n{stderr}"

@@ -2103,6 +2103,9 @@ fn build_runtime_with_bootstrap(
     if db_options.scratch_dir.is_some() {
         warn_legacy_temp_audit_logs(&db_options);
     }
+    let telemetry = cli_telemetry
+        .unwrap_or_else(|| default_telemetry_for_path(db_options.data_path.as_deref()));
+    let log_while_opening = crate::telemetry::log_while_opening(&telemetry);
     let runtime = RedDBRuntime::with_options(db_options.clone()).map_err(|err| {
         // Issue #205 — runtime construction failure is the canonical
         // StartupFailed phase. The audit sink isn't installed yet
@@ -2165,11 +2168,8 @@ fn build_runtime_with_bootstrap(
 
     // Phase 6 logging: merge red.config overrides onto the CLI-built
     // telemetry config, then install the global subscriber.
-    let merged = merge_telemetry_with_config(
-        cli_telemetry
-            .unwrap_or_else(|| default_telemetry_for_path(db_options.data_path.as_deref())),
-        &runtime,
-    );
+    let merged = merge_telemetry_with_config(telemetry, &runtime);
+    drop(log_while_opening);
     let telemetry_guard = crate::telemetry::init(merged);
     // The options are resolved before logging starts, so repeat it here.
     if let Some(problem) = db_options.metadata.get(REMOTE_BACKEND_PROBLEM_META) {
