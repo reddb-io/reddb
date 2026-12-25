@@ -149,6 +149,46 @@ fn an_answer_about_a_removed_message_waits_for_the_removal() {
     assert!(second.is_err(), "{second:?}");
 }
 
+/// "The queue is empty" and "this group exists already" as well.
+#[test]
+fn empty_answers_and_known_groups_wait_for_the_disk() {
+    let directory = tempfile::tempdir().expect("directory");
+    let rt = open(directory.path());
+    run(&rt, 1, "CREATE QUEUE q").expect("queue");
+    run(&rt, 1, "CREATE QUEUE target").expect("queue");
+    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("group");
+    run(&rt, 1, "CREATE QUEUE fast WORK LEASE_DURABILITY VOLATILE").expect("queue");
+    run(&rt, 1, "QUEUE GROUP CREATE fast g").expect("group");
+    run(&rt, 1, "QUEUE PUSH q 'a'").expect("push");
+    let store = rt.db().store();
+    let disk = store.test_hold_wal();
+    let pop = ask(&rt, 2, "QUEUE POP q");
+    wait_for_rows(&rt, "q", 0);
+    let others: Vec<_> = [
+        "QUEUE POP q",
+        "QUEUE READ q GROUP g CONSUMER c COUNT 1",
+        "QUEUE READ fast GROUP g CONSUMER c COUNT 1",
+        "QUEUE MOVE FROM q TO target LIMIT 5",
+        "QUEUE GROUP CREATE q g",
+        "UPDATE q SET status = 'taken' CLAIM LIMIT 1 ORDER BY enqueued_at ASC",
+    ]
+    .into_iter()
+    .zip(3..)
+    .map(|(sql, connection)| (sql, ask(&rt, connection, sql)))
+    .collect();
+    silent(&pop);
+    for (sql, answer) in &others {
+        let heard = answer.try_recv();
+        assert!(heard.is_err(), "{sql} answered before the flush: {heard:?}");
+    }
+    drop(disk);
+    pop.recv_timeout(LONG).expect("answer").expect("popped");
+    for (sql, answer) in others {
+        let answer = answer.recv_timeout(LONG).expect(sql);
+        assert_eq!(answer.expect(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
 /// "0 messages purged" as well.
 #[test]
 fn a_purge_that_finds_nothing_waits_for_the_removal() {

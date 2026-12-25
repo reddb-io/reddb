@@ -1877,9 +1877,25 @@ impl RedDBRuntime {
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         let answer = self.run_queue_command(raw_query, cmd);
-        if answer.is_err() || matches!(cmd, QueueCommand::Purge { .. }) {
-            // "This message is gone" and "nothing to purge" must stay true
-            // after a crash.
+        // "This message is gone", "the queue is empty", "this group exists":
+        // an answer without a write of its own must stay true after a crash.
+        let may_rest_on_others = match (&answer, cmd) {
+            (Err(_), _) => true,
+            (
+                _,
+                QueueCommand::Purge { .. }
+                | QueueCommand::Move { .. }
+                | QueueCommand::GroupCreate { .. },
+            ) => true,
+            (
+                Ok(answer),
+                QueueCommand::Pop { .. }
+                | QueueCommand::GroupRead { .. }
+                | QueueCommand::Claim { .. },
+            ) => answer.result.records.is_empty(),
+            _ => false,
+        };
+        if may_rest_on_others {
             self.wait_for_queued_log()?;
         }
         answer
@@ -3929,6 +3945,8 @@ impl RedDBRuntime {
         let affected_rows = delivered.len() as u64;
         if affected_rows > 0 {
             self.invalidate_result_cache();
+        } else {
+            self.wait_for_queued_log()?;
         }
 
         Ok(RuntimeQueryResult {
