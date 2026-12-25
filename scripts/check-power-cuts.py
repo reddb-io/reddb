@@ -762,7 +762,7 @@ class Main:
         recording, clients = self.record()
         folder, target = self.work / "after", self.work / "cut.img"
         folder.mkdir()
-        self.bad = ("refuses to start", "wrong rows", "no save", "damaged file", "file system")
+        self.bad = ("refuses to start", "wrong rows", "no save", "damaged file", "scrub refused", "file system")
         self.limit, self.used_again = time.monotonic() + self.o.minutes * 60, 0
         results = self.epochs(recording, clients, folder, target)
         target.unlink(missing_ok=True)
