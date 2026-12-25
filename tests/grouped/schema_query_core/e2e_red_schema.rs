@@ -2630,6 +2630,27 @@ fn red_collections_admin_identity_bypasses_tenant_requirement() {
 }
 
 #[test]
+fn a_table_whose_name_ends_in_red_accepts_writes() {
+    cleanup_scope();
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE shared (id INT, n INT)");
+    exec(&rt, "INSERT INTO shared (id, n) VALUES (1, 10), (2, 20)");
+    for sql in [
+        "UPDATE shared SET n = shared.n + 1 WHERE shared.id = 1",
+        "DELETE FROM shared WHERE shared.n = 20",
+        "INSERT INTO shared (id, n) SELECT shared.id + 2, shared.n FROM shared",
+    ] {
+        let changed = rt.execute_query(sql).expect(sql).affected_rows;
+        assert_eq!(changed, 1, "{sql}");
+    }
+    let rows = rt
+        .execute_query("SELECT id FROM shared WHERE n = 11")
+        .expect("rows");
+    assert_eq!(rows.result.records.len(), 2);
+    cleanup_scope();
+}
+
+#[test]
 fn red_schema_dml_is_read_only() {
     cleanup_scope();
     let rt = runtime();
@@ -2637,6 +2658,12 @@ fn red_schema_dml_is_read_only() {
         "INSERT INTO red.collections (name) VALUES ('x')",
         "UPDATE red.collections SET name = 'x'",
         "DELETE FROM red.collections WHERE name = 'x'",
+        "UPDATE RED.collections SET name = 'x'",
+        "UPDATE \"red\".collections SET name = 'x'",
+        "UPDATE \"red.collections\" SET name = 'x'",
+        "DELETE FROM \"red\".collections",
+        "INSERT INTO \"red\".collections (name) VALUES ('x')",
+        "TRUNCATE TABLE \"red\".collections",
     ] {
         let err = match rt.execute_query(sql) {
             Ok(_) => panic!("expected read-only error for {sql}"),

@@ -764,8 +764,27 @@ fn rewrite_virtual_names_full(query: &str) -> Option<String> {
     changed.then_some(rewritten)
 }
 
+/// Whether `red.` stands anywhere in `query` outside quotes. In `shared.n` it
+/// is only the end of a longer name.
 pub(super) fn references_system_schema(query: &str) -> bool {
-    contains_case_insensitive_outside_quotes(query, "red.")
+    const PREFIX: &str = "red.";
+    let mut start = 0;
+    while let Some(found) = find_case_insensitive_outside_quotes(&query[start..], PREFIX) {
+        let at = start + found;
+        let before = query[..at]
+            .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+            .len();
+        // The lexer reads `1red` as a number and a name.
+        let ends_a_name = query[before..at]
+            .chars()
+            .next()
+            .is_some_and(|first| !first.is_numeric());
+        if !ends_a_name {
+            return true;
+        }
+        start = at + PREFIX.len();
+    }
+    false
 }
 
 pub(super) fn is_computed_stats_query(query: &str) -> bool {
@@ -1602,6 +1621,35 @@ use helpers::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_ends_in_red_is_not_the_system_schema() {
+        for write in [
+            "UPDATE shared SET n = shared.n + 1",
+            "DELETE FROM Shared WHERE SHARED.n = 1",
+            "INSERT INTO shared (n) SELECT _red.n FROM _red",
+            "UPDATE t SET n = db2red.n",
+            "UPDATE t SET n = \u{e9}red.n",
+            "UPDATE t SET n = 'red.x'",
+            "TRUNCATE TABLE shared",
+        ] {
+            assert!(!is_system_schema_write(write), "{write}");
+        }
+        for write in [
+            "UPDATE red.config SET n = 1",
+            "UPDATE RED.config SET n = 1",
+            "UPDATE\u{a0}red.config SET n = 1",
+            "DELETE FROM red.collections",
+            "TRUNCATE TABLE red.stats",
+            "INSERT INTO shared (n) SELECT shared.n FROM shared, red.stats",
+            "INSERT INTO shared (n) SELECT n FROM (red.stats)",
+            "UPDATE shared SET n = 1red.x",
+            "UPDATE shared SET n = $1red.x",
+            "INSERT INTO x.red.y (n) VALUES (1)",
+        ] {
+            assert!(is_system_schema_write(write), "{write}");
+        }
+    }
 
     #[test]
     fn collection_columns_includes_queue_mode() {
