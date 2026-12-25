@@ -589,46 +589,89 @@ mod tests {
         }
     }
 
+    fn state(rt: &RedDBRuntime, line: usize, step: &str) {
+        let db = rt.db();
+        let manager = db.store().get_collection("cpu").expect("cpu");
+        let base = manager.base_identity();
+        let snapshots = rt.snapshot_manager();
+        let left_out = snapshots.checkpoint_excluded_state();
+        let Some(proof) = db.hypertables().sql_projection("cpu") else {
+            println!("DIAG {line} {step}: no proof, base {base:?}, left out {left_out:?}");
+            return;
+        };
+        let mut rows = Vec::new();
+        let beside = proof.backing_revision.map(|revision| {
+            manager.visit_rows_beside_base(revision, proof.rows, |entity| {
+                rows.push((entity.id.raw(), entity.xmin, entity.xmax));
+                true
+            })
+        });
+        println!(
+            "DIAG {line} {step}: base {base:?}, proof revision {:?} rows {} writers {:?} absent {:?} unsealed {:?} unpacked {:?}, beside {beside:?} {rows:?}, left out {left_out:?}",
+            proof.backing_revision, proof.rows, proof.writer_range, proof.absent_writers, proof.unsealed_windows, proof.unpacked
+        );
+    }
+
     #[test]
     fn transactions_get_exact_counts_from_finished_blocks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let rt = filled(&dir.path().join("blocks.rdb"), 310);
         rt.checkpoint().expect("checkpoint");
+        state(&rt, 3, "rt.checkpoint().expect('checkpoint');");
         let late = "INSERT INTO cpu (ts, value) VALUES (50000000000, 1)";
 
         on(&rt, 1, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        state(
+            &rt,
+            6,
+            "on(&rt, 1, 'BEGIN ISOLATION LEVEL REPEATABLE READ');",
+        );
         seen(&rt, 1, 300, 300);
         // Another connection adds rows, and a third one hasn't committed yet.
         on(&rt, 2, late);
+        state(&rt, 9, "on(&rt, 2, late);");
         on(&rt, 3, "BEGIN");
+        state(&rt, 10, "on(&rt, 3, 'BEGIN');");
         on(&rt, 3, late);
+        state(&rt, 11, "on(&rt, 3, late);");
         for saved in [false, true] {
             if saved {
                 save_by_volume(&rt);
+                state(&rt, 14, "save_by_volume(&rt);");
             }
             seen(&rt, 1, 300, 300);
             seen(&rt, 2, 301, 301);
             seen(&rt, 3, 302, 302);
         }
         on(&rt, 3, "ROLLBACK");
+        state(&rt, 20, "on(&rt, 3, 'ROLLBACK');");
         seen(&rt, 1, 300, 300);
         seen(&rt, 2, 301, 301);
         save_by_volume(&rt);
+        state(&rt, 23, "save_by_volume(&rt);");
         on(&rt, 1, "COMMIT");
+        state(&rt, 24, "on(&rt, 1, 'COMMIT');");
         // The row of an open transaction isn't saved. Later rows are.
         on(&rt, 4, "BEGIN");
+        state(&rt, 26, "on(&rt, 4, 'BEGIN');");
         on(&rt, 4, late);
+        state(&rt, 27, "on(&rt, 4, late);");
         insert(&rt, 310..312);
+        state(&rt, 28, "insert(&rt, 310..312);");
         save_by_volume(&rt);
+        state(&rt, 29, "save_by_volume(&rt);");
         let others = "ts >= 100000000000 AND ts < 300000000000";
         assert_eq!(count(&rt, others, 200).1, 0);
         seen(&rt, 2, 301, 301);
         on(&rt, 4, "COMMIT");
+        state(&rt, 33, "on(&rt, 4, 'COMMIT');");
         seen(&rt, 1, 302, 302);
         seen(&rt, 2, 302, 302);
         save_by_volume(&rt);
+        state(&rt, 36, "save_by_volume(&rt);");
         seen(&rt, 1, 302, 302);
         rt.checkpoint().expect("checkpoint");
+        state(&rt, 38, "rt.checkpoint().expect('checkpoint');");
         seen(&rt, 1, 302, 302);
     }
 
