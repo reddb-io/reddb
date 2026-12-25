@@ -44,7 +44,7 @@ def one(turn, clients, per, kind, name, red):
         for x in ps:
             if not ready.acquire(timeout=120): raise RuntimeError("a client is not ready")
         c, d, t0 = cpu(p.pid), io(p.pid), time.time(); go.set(); done = []
-        for _ in ps: done += q.get(timeout=400)
+        for _ in ps: done += q.get(timeout=1500)
         done.sort(); end = done[-1][0]; lat = sorted(x for _, x in done); seconds = [0] * (int(end - t0) + 1)
         for t, _ in done: seconds[int(t - t0)] += per // 1000 or per / 1000
         used, m = cpu(p.pid) - c, metrics(); saved = save(); wrote = io(p.pid) - d; top = peak(p.pid)
@@ -54,8 +54,10 @@ def one(turn, clients, per, kind, name, red):
         for l in text.splitlines():
             how = "writers wait" if "republishes a whole collection" in l else "ahead" if "is copied ahead" in l else None
             if how: r = re.search(r'reason="?([^"]*?)"?(?: \w+=|$)', l); r = f"{how}: {r[1] if r else '?'}"; reasons[r] = reasons.get(r, 0) + 1
-        r = dict(shape=f"{clients}x{per}", kind=kind, program=name, turn=turn, rows_per_s=round(rows / (end - t0)), until_saved=round(rows / (saved - t0)), wait_p50_ms=round(lat[len(lat) // 2] * 1e3), wait_p99_ms=round(lat[len(lat) * 99 // 100] * 1e3), longest_ms=round(lat[-1] * 1e3), bytes_per_row=round(wrote / rows), files_mib=files, peak_mib=top, cpus=round(used / (end - t0), 2), cpu_us_per_row=round(used * 1e6 / rows, 2), checkpoints=int(m.get("volume_delta_completed_total", -1)), room_waits=int(m.get("volume_delta_headroom_waits_total", -1)), room_wait_max_ms=int(m.get("volume_delta_headroom_wait_ms_max", -1)), hold_max_ms=int(m.get("lock_hold_ms_max", -1)), hold_total_ms=int(m.get("lock_hold_ms_total", -1)), aborted=int(m.get("volume_delta_off_lock_aborted_total", -1)), right=right)
-        print("SHAPE", json.dumps(dict(r, whole_copies=reasons, thousand_rows_each_second=seconds)), flush=True); return r
+        took = [(int(m[2]), int(m[3])) for m in re.finditer(r'source="?([^" ]*)"? elapsed_ms=(\d+).*? rows=(\d+).*background checkpoint completed|background checkpoint completed.*?source="?([^" ]*)"? elapsed_ms=(\d+).*? rows=(\d+)', text) if m[2]] or [(int(m[1]), int(m[2])) for m in re.finditer(r'background checkpoint completed.*? elapsed_ms=(\d+).*? rows=(\d+)', text)]
+        ten = lambda v: round(statistics.median(x for x, _ in v)) if v else -1
+        r = dict(first_ten_ms=ten(took[:10]), last_ten_ms=ten(took[-10:]), background=len(took), rows_each=round(statistics.median(x for _, x in took)) if took else -1, shape=f"{clients}x{per}", kind=kind, program=name, turn=turn, rows_per_s=round(rows / (end - t0)), until_saved=round(rows / (saved - t0)), wait_p50_ms=round(lat[len(lat) // 2] * 1e3), wait_p99_ms=round(lat[len(lat) * 99 // 100] * 1e3), longest_ms=round(lat[-1] * 1e3), bytes_per_row=round(wrote / rows), files_mib=files, peak_mib=top, cpus=round(used / (end - t0), 2), cpu_us_per_row=round(used * 1e6 / rows, 2), checkpoints=int(m.get("volume_delta_completed_total", -1)), room_waits=int(m.get("volume_delta_headroom_waits_total", -1)), room_wait_max_ms=int(m.get("volume_delta_headroom_wait_ms_max", -1)), hold_max_ms=int(m.get("lock_hold_ms_max", -1)), hold_total_ms=int(m.get("lock_hold_ms_total", -1)), aborted=int(m.get("volume_delta_off_lock_aborted_total", -1)), right=right)
+        print("SHAPE", json.dumps(dict(r, each_checkpoint_ms=[x for x, _ in took], whole_copies=reasons, thousand_rows_each_second=seconds)), flush=True); return r
     except Exception as e:
         print("SHAPEFAIL", name, clients, per, kind, turn, repr(e)[:300], open(D + "/log", errors="replace").read()[-800:], flush=True)
     finally:
@@ -68,7 +70,7 @@ for turn in range(turns):
             for name, red in order if turn % 2 == 0 else order[::-1]:
                 r = one(turn, clients, per, kind, name, os.path.abspath(red)); fails += not (r and r["right"])
                 if r: got.setdefault((r["shape"], kind, name), []).append(r)
-cols = ("rows_per_s", "until_saved", "longest_ms", "wait_p99_ms", "bytes_per_row", "files_mib", "peak_mib", "cpus", "cpu_us_per_row", "checkpoints", "room_wait_max_ms", "hold_max_ms", "hold_total_ms")
+cols = ("rows_per_s", "until_saved", "longest_ms", "wait_p99_ms", "bytes_per_row", "files_mib", "peak_mib", "cpus", "cpu_us_per_row", "checkpoints", "room_wait_max_ms", "hold_max_ms", "hold_total_ms", "background", "rows_each", "first_ten_ms", "last_ten_ms")
 print("\n| shape | kind | program | " + " | ".join(cols) + " |\n|" + "---|" * (3 + len(cols)))
 for (s, k, n), v in got.items(): print(f"| {s} | {k} | {n} | " + " | ".join(f"{statistics.median(r[c] for r in v):g}" for c in cols) + " |")
 print("END fails", fails); sys.exit(bool(fails))

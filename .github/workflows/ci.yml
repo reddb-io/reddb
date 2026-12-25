@@ -82,6 +82,31 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "logs-large-${{ matrix.gib }}", path: logs, retention-days: 30, if-no-files-found: ignore }
+  three:
+    name: Three million rows ${{ matrix.gib }} GiB ${{ matrix.kind }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        gib: [2, 8]
+        kind: [key, index]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Measure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for n in v26 base far log both; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 5 ]
+          lscpu | grep "Model name"; free -m | head -2
+          BUDGET=$((${{ matrix.gib }} << 30)) python3 -u shapes.py 3000000 4 8x500 ${{ matrix.kind }} v26=./red-v26 base=./red-base far=./red-far
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "logs-three-${{ matrix.gib }}-${{ matrix.kind }}", path: logs, retention-days: 30, if-no-files-found: ignore }
   update:
     name: One-row UPDATEs ${{ matrix.gib }} GiB
     needs: build
