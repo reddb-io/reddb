@@ -4854,7 +4854,7 @@ impl RedDBRuntime {
         let topology_lock = self.index_store_ref().collection_topology_lock(table);
         let mut affected = 0;
         for chunk in ids.chunks(batch_size.max(1)) {
-            let deleted = self.delete_entities_batch(
+            let mut deleted = self.delete_entities_batch(
                 table,
                 chunk,
                 topology_lock.read(),
@@ -4867,12 +4867,10 @@ impl RedDBRuntime {
                 .mutation_test_hook(table, super::index_store::MutationTestPhase::BeforeEvents);
             affected += deleted.affected;
             if let Some(rows) = returning.as_deref_mut() {
-                rows.extend(deleted.returned);
+                rows.append(&mut deleted.returned);
             }
-            if needs_delete_events && !deleted.changes.is_empty() {
-                let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
-                let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
-                self.emit_delete_events_for_collection(table, &ids, &lsns, &deleted.pre_images)?;
+            if needs_delete_events {
+                self.emit_delete_events(table, &deleted)?;
             }
         }
 
@@ -4881,6 +4879,16 @@ impl RedDBRuntime {
         }
 
         Ok(affected)
+    }
+
+    /// The events of rows deleted with their old versions kept.
+    pub(crate) fn emit_delete_events(
+        &self,
+        table: &str,
+        deleted: &super::impl_dml_batch::DeleteBatchResult,
+    ) -> RedDBResult<()> {
+        let (ids, lsns): (Vec<_>, Vec<_>) = deleted.changes.iter().copied().unzip();
+        self.emit_delete_events_for_collection(table, &ids, &lsns, &deleted.pre_images)
     }
 }
 
