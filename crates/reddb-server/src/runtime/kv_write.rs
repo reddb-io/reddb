@@ -105,6 +105,8 @@ pub(crate) fn create_batch(
     let vault = db
         .collection_contract_arc(collection)
         .is_some_and(|contract| contract.declared_model == CollectionModel::VAULT);
+    let locks = runtime.locks_before_keys(collection);
+    let _held = locks.lock();
     let mut _keys = Vec::new();
     let mut latest = None;
     if vault {

@@ -5135,7 +5135,7 @@ impl RedDBRuntime {
                 new_id,
                 xid,
                 0,
-                topology_lock.read_recursive(),
+                topology_lock.read(),
             );
             return Some(Err(RedDBError::Internal(error.to_string())));
         }
@@ -6228,8 +6228,9 @@ mod tests {
         let store = rt.db().store();
 
         let (took, inserted) = std::thread::scope(|scope| {
-            // The INSERT takes the fence again below; this is its first part.
-            let fence = store.vault_publication_lock.lock();
+            // The INSERT takes these locks again below; this is its first part.
+            let locks = rt.locks_to_change("pets");
+            let held = locks.lock();
             let checkpoint = scope.spawn(|| {
                 let _gate = index_store.admit_checkpoint().expect("nobody is inside");
                 let _fence = store.vault_publication_lock.lock();
@@ -6242,7 +6243,7 @@ mod tests {
             let started = std::time::Instant::now();
             let inserted = rt.execute_query("INSERT INTO pets (id, owner) VALUES (7, 1)");
             let took = started.elapsed();
-            drop(fence);
+            drop(held);
             checkpoint.join().expect("checkpoint");
             (took, inserted)
         });

@@ -4,6 +4,7 @@ use crate::auth::UserId;
 use crate::catalog::CollectionModel;
 use crate::replication::cdc::ChangeRecord;
 use crate::storage::query::nesting;
+use crate::storage::unified::store::publication_fence;
 use crate::utils::contains_ascii_ci;
 use reddb_rql::ast::TableSource;
 // Authorization surface moved to `super::authz` (issue #1622). Re-export the
@@ -2168,6 +2169,10 @@ impl RedDBRuntime {
                             .iter()
                             .any(|contract| contract.graph_contract.is_some());
                         let has_foreign_keys = self.db().has_foreign_keys(None);
+                        // A COMMIT that fails undoes its updates while it holds the
+                        // keys and the store lock.
+                        let updated = self.topologies_of_updates(conn_id);
+                        let updated: Vec<_> = updated.iter().map(|lock| lock.read()).collect();
                         let written_keys = self.lock_written_keys(conn_id);
                         let _vault_guard =
                             (has_vault_writes || has_graph_contracts || has_foreign_keys)
@@ -2286,6 +2291,7 @@ impl RedDBRuntime {
                                     .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 drop(written_keys);
+                                drop(updated);
                                 if had_writes {
                                     let pace_scope =
                                         if !has_vault_writes && !committed_collections.is_empty() {
@@ -3421,8 +3427,10 @@ impl RedDBRuntime {
         };
         let mut actual_model = found.declared_model.unwrap_or(found.model);
         if found.declared_model.is_none() && actual_model != expected_model {
-            // Another client may just be creating it.
-            let _creating = polymorphic_resolver::CREATING_KV.lock();
+            // Another client may just be creating it, with the store lock.
+            let store = self.inner.db.snapshot().store();
+            let _created = (!publication_fence::held_by_current_thread())
+                .then(|| store.vault_publication_lock.lock());
             if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
                 actual_model = contract.declared_model;
             }
