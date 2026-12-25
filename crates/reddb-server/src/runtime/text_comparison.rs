@@ -13,6 +13,7 @@ use reddb_rql::ast::{
     SelectItem, TableQuery, TableSource, UnaryOp,
 };
 use reddb_rql::sql_lowering::filter_to_expr;
+use reddb_types::function_catalog;
 use reddb_types::value_compare::{
     is_unreadable, list_as_type, number_as_moment, number_as_type, text_as_type,
 };
@@ -152,12 +153,22 @@ impl<'a> ColumnTypes<'a> {
     }
 }
 
+/// Which comparisons with a literal that is no value of the type are refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refuse {
+    /// `<`, `>` and `BETWEEN`. `=` and `<>` have an answer: no value equals it.
+    Order,
+    /// Also `=`, `<>` and `IN` with a plain column.
+    OfColumns,
+    /// Also those with a computed value such as `COALESCE(n, 0)`.
+    All,
+}
+
 /// The refusal of a write whose own condition compares a column with a literal
 /// that is no value of its type.
 pub(super) fn refuse_write(db: &RedDB, statement: &QueryExpr) -> Option<RedDBError> {
     let (table, condition, filter) = match statement {
-        // With another table in the statement, the expression evaluator tests
-        // the rows. It refuses such a comparison itself.
+        // With another table in the statement, see `refuse_joined_write`.
         QueryExpr::Update(update) if update.source.is_none() => (
             &update.table,
             update.where_expr.as_ref(),
@@ -178,7 +189,21 @@ pub(super) fn refuse_write(db: &RedDB, statement: &QueryExpr) -> Option<RedDBErr
         _ => return None,
     };
     let columns = ColumnTypes::new(db, table, table);
-    unreadable(&columns, condition, filter, false)
+    unreadable(&columns, condition, filter, Refuse::All)
+}
+
+/// The same for a write with a second table. Call it after both tables were
+/// read with the rights of the caller: the refusal tells the type of a column.
+pub(super) fn refuse_joined_write(
+    db: &RedDB,
+    condition: Option<&Expr>,
+    tables: [(&str, &str); 2],
+) -> Option<RedDBError> {
+    let condition = condition?;
+    tables.into_iter().find_map(|(table, name)| {
+        let columns = ColumnTypes::new(db, table, name);
+        find(&columns, condition, Refuse::All)
+    })
 }
 
 /// The same for a read. `=` and `<>` keep their answer: no value equals the text.
@@ -193,7 +218,7 @@ pub(super) fn refuse_read(db: &RedDB, query: &TableQuery) -> Option<RedDBError> 
         &columns,
         query.where_expr.as_ref(),
         query.filter.as_ref(),
-        true,
+        Refuse::Order,
     )
 }
 
@@ -205,7 +230,12 @@ pub(super) fn refuse_policy(
     is_new: bool,
 ) -> Option<RedDBError> {
     let columns = ColumnTypes::new(db, &policy.table, &policy.table);
-    unreadable(&columns, None, Some(&*policy.using), !is_new)
+    let refuse = if is_new {
+        Refuse::OfColumns
+    } else {
+        Refuse::Order
+    };
+    unreadable(&columns, None, Some(&*policy.using), refuse)
 }
 
 /// The condition of a join, with its literals as values of the columns' types.
@@ -219,7 +249,7 @@ pub(super) fn bind_join_filter(db: &RedDB, query: &JoinQuery) -> RedDBResult<Opt
                 let alias = table.alias.as_deref().unwrap_or(&table.table);
                 super::query_exec::bind_typed_filter(db, &table.table, alias, filter);
                 let columns = ColumnTypes::new(db, &table.table, alias);
-                unreadable(&columns, None, Some(&*filter), true).map_or(Ok(()), Err)
+                unreadable(&columns, None, Some(&*filter), Refuse::Order).map_or(Ok(()), Err)
             }
             QueryExpr::Join(join) => {
                 bind(db, &join.left, filter)?;
@@ -258,22 +288,31 @@ fn unreadable(
     columns: &ColumnTypes<'_>,
     condition: Option<&Expr>,
     filter: Option<&Filter>,
-    only_order: bool,
+    refuse: Refuse,
 ) -> Option<RedDBError> {
     match (condition, filter) {
-        (Some(condition), _) => find(columns, condition, only_order),
-        (None, Some(filter)) => find(columns, &filter_to_expr(filter), only_order),
+        (Some(condition), _) => find(columns, condition, refuse),
+        (None, Some(filter)) => find(columns, &filter_to_expr(filter), refuse),
         (None, None) => None,
     }
 }
 
-fn find(columns: &ColumnTypes<'_>, expr: &Expr, only_order: bool) -> Option<RedDBError> {
-    let next = |expr: &Expr| find(columns, expr, only_order);
+fn find(columns: &ColumnTypes<'_>, expr: &Expr, refuse: Refuse) -> Option<RedDBError> {
+    let only_order = refuse == Refuse::Order;
+    let next = |expr: &Expr| find(columns, expr, refuse);
+    let computed = |expr: &Expr, literal: &Expr| {
+        (refuse == Refuse::All)
+            .then(|| computed_refusal(columns, expr, literal))
+            .flatten()
+    };
     let pair = |column: &Expr, literal: &Expr| {
         refusal(columns, column, literal, false)
             .or_else(|| expression_refusal(columns, column, literal).filter(|_| !only_order))
+            .or_else(|| computed(column, literal))
     };
-    let equal = |column: &Expr, literal: &Expr| refusal(columns, column, literal, only_order);
+    let equal = |column: &Expr, literal: &Expr| {
+        refusal(columns, column, literal, only_order).or_else(|| computed(column, literal))
+    };
     match expr {
         Expr::BinaryOp { op, lhs, rhs, .. } => match op {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -356,31 +395,116 @@ fn expression_refusal(
         return None;
     };
     let target = type_of(columns, expr)?;
-    (target != DataType::Enum && is_unreadable(literal, target)).then(|| {
-        let shown = shown(literal);
-        RedDBError::Query(format!(
-            "an expression of type {target} cannot be compared with {shown}"
-        ))
-    })
+    (target != DataType::Enum && is_unreadable(literal, target))
+        .then(|| not_comparable(target, literal))
+}
+
+fn not_comparable(target: DataType, literal: &Value) -> RedDBError {
+    let shown = shown(literal);
+    RedDBError::Query(format!(
+        "an expression of type {target} cannot be compared with {shown}"
+    ))
+}
+
+/// The refusal of `COALESCE(n, 0) <> 'abc'`, if the literal is no value of any
+/// type that the expression can give (B-958).
+fn computed_refusal(columns: &ColumnTypes<'_>, expr: &Expr, literal: &Expr) -> Option<RedDBError> {
+    let Expr::Literal { value: literal, .. } = literal else {
+        return None;
+    };
+    if matches!(expr, Expr::Column { .. }) {
+        return None;
+    }
+    let types = types_of(columns, expr)?;
+    let first = *types.first()?;
+    types
+        .iter()
+        .all(|target| is_unreadable(literal, *target))
+        .then(|| not_comparable(first, literal))
+}
+
+/// The types that the values of `expr` can have. `None` if one is not known.
+fn types_of(columns: &ColumnTypes<'_>, expr: &Expr) -> Option<Vec<DataType>> {
+    match expr {
+        Expr::Literal { value, .. } => match value {
+            Value::Null => Some(Vec::new()),
+            Value::Text(_) => None,
+            value => Some(vec![value.data_type()]),
+        },
+        Expr::Column { .. } | Expr::BinaryOp { .. } => type_of(columns, expr)
+            .filter(|target| *target != DataType::Enum)
+            .map(|target| vec![target]),
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => types_of(columns, operand),
+        Expr::Cast { target, .. } => Some(vec![*target]),
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            let values = branches.iter().map(|(_, value)| value);
+            types_of_any(columns, values.chain(else_.as_deref()))
+        }
+        Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
+            types_of_any(columns, args)
+        }
+        Expr::FunctionCall { name, .. } => {
+            let types: Vec<_> = function_catalog::lookup(name)
+                .iter()
+                .map(|entry| entry.return_type)
+                .collect();
+            // Only a number can't be written as any text.
+            (!types.is_empty() && types.iter().all(|target| is_number(*target))).then_some(types)
+        }
+        _ => None,
+    }
+}
+
+/// The types of an expression that gives one of `values`. In
+/// `COALESCE(day, '2020-01-01')`, the text stands for a date, but in
+/// `COALESCE(n, 'none')` it is a value of its own.
+fn types_of_any<'e>(
+    columns: &ColumnTypes<'_>,
+    values: impl IntoIterator<Item = &'e Expr>,
+) -> Option<Vec<DataType>> {
+    let (mut types, mut texts) = (Vec::new(), Vec::new());
+    for value in values {
+        match value {
+            Expr::Literal {
+                value: text @ Value::Text(_),
+                ..
+            } => texts.push(text),
+            value => types.extend(types_of(columns, value)?),
+        }
+    }
+    let all_stand_for_values = texts.is_empty()
+        || !types.is_empty()
+            && texts
+                .iter()
+                .all(|text| types.iter().all(|target| !is_unreadable(text, *target)));
+    all_stand_for_values.then_some(types)
+}
+
+fn is_number(data_type: DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Integer
+            | DataType::UnsignedInteger
+            | DataType::BigInt
+            | DataType::Float
+            | DataType::Decimal
+    )
 }
 
 /// The type of `n + 1` and of `COALESCE(n, 0)`, if the columns say it.
 fn type_of(columns: &ColumnTypes<'_>, expr: &Expr) -> Option<DataType> {
-    let is_number = |expr: &Expr| {
+    let gives_number = |expr: &Expr| {
         let data_type = match expr {
             Expr::Literal { value, .. } => Some(value.data_type()),
             expr => type_of(columns, expr),
         };
-        matches!(
-            data_type,
-            Some(
-                DataType::Integer
-                    | DataType::UnsignedInteger
-                    | DataType::BigInt
-                    | DataType::Float
-                    | DataType::Decimal
-            )
-        )
+        data_type.is_some_and(is_number)
     };
     match expr {
         Expr::Column { field, .. } => columns.get(field),
@@ -389,7 +513,7 @@ fn type_of(columns: &ColumnTypes<'_>, expr: &Expr) -> Option<DataType> {
             lhs,
             rhs,
             ..
-        } => (is_number(lhs) && is_number(rhs)).then_some(DataType::Float),
+        } => (gives_number(lhs) && gives_number(rhs)).then_some(DataType::Float),
         Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
             type_of(columns, args.first()?)
         }
