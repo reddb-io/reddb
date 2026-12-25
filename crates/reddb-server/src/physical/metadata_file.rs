@@ -309,17 +309,13 @@ impl PhysicalMetadataFile {
             last_loaded_from: self.last_loaded_from.clone(),
             last_healed_at_unix_ms: self.last_healed_at_unix_ms,
             manifest_json: manifest_to_json(&self.manifest).to_string_compact(),
-            catalog_json: catalog_to_json(&self.catalog).to_string_compact(),
+            catalog_json: catalog_text(&self.catalog),
             manifest_events_json: self
                 .manifest_events
                 .iter()
-                .map(|event| manifest_event_to_json(event).to_string_compact())
+                .map(manifest_event_text)
                 .collect(),
-            indexes_json: self
-                .indexes
-                .iter()
-                .map(|index| index_state_to_json(index).to_string_compact())
-                .collect(),
+            indexes_json: self.indexes.iter().map(index_state_text).collect(),
             graph_projections_json: self
                 .graph_projections
                 .iter()
@@ -348,7 +344,7 @@ impl PhysicalMetadataFile {
                 .iter()
                 .map(|export| export_descriptor_to_json(export).to_string_compact())
                 .collect(),
-            superblock_json: superblock_to_json(&self.superblock).to_string_compact(),
+            superblock_json: superblock_text(&self.superblock),
             snapshots_json: self
                 .snapshots
                 .iter()
@@ -425,6 +421,16 @@ impl PhysicalMetadataFile {
                 snapshot_descriptor_from_json,
             )?,
         };
+        metadata.canonicalize_system_collection_names()?;
+        Ok(metadata)
+    }
+
+    /// What [`Self::from_document_json`] says after this was stored: the text
+    /// has times in milliseconds, a part of the options and canonical names.
+    pub(super) fn as_read_back(&self) -> io::Result<Self> {
+        let mut metadata = self.clone();
+        metadata.manifest = manifest_from_json(&manifest_to_json(&self.manifest))?;
+        metadata.catalog.updated_at = stored_time(self.catalog.updated_at);
         metadata.canonicalize_system_collection_names()?;
         Ok(metadata)
     }

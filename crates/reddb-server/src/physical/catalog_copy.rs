@@ -1,15 +1,16 @@
 //! The stored catalog, decoded once.
 //!
 //! Every change of a definition reads the whole catalog and writes it again.
-//! With many tables nearly all of that work was decoding and encoding the
-//! definitions that had not changed.
+//! With many tables nearly all of that work was decoding and encoding what had
+//! not changed.
 //!
 //! The store stays the only source: whoever asks has read the text there, and
-//! the copy is used only if it was made from the same text. So a definition
-//! that was just written, taken back or replaced by a replica can't be missed.
+//! the copy is used only if it belongs to the same text. So a definition that
+//! was just written, taken back or replaced by a replica can't be missed.
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 
@@ -18,7 +19,8 @@ use super::{CollectionContract, PhysicalMetadataFile};
 
 #[derive(Default)]
 pub(crate) struct CatalogCopy {
-    state: Mutex<State>,
+    /// The catalog that was read or written last.
+    last: Mutex<Option<Arc<Decoded>>>,
     bytes: AtomicU64,
     #[cfg(test)]
     pub(crate) contracts_encoded: AtomicU64,
@@ -26,19 +28,7 @@ pub(crate) struct CatalogCopy {
     pub(crate) contracts_decoded: AtomicU64,
 }
 
-#[derive(Default)]
-struct State {
-    read: Option<Decoded>,
-    /// Written last, and not read since.
-    written: Option<EncodedCatalog>,
-}
-
-/// A catalog in the form that is stored, and the parts it was made of.
-pub(crate) struct EncodedCatalog {
-    pub(crate) text: String,
-    parts: reddb_file::PhysicalMetadataDocumentEnvelope,
-}
-
+/// The text of a catalog and what it says.
 struct Decoded {
     text: String,
     metadata: PhysicalMetadataFile,
@@ -47,7 +37,31 @@ struct Decoded {
     contracts: Vec<String>,
 }
 
+/// A catalog in the form that is stored.
+pub(crate) struct EncodedCatalog {
+    pub(crate) text: String,
+    contracts: Vec<String>,
+}
+
 impl Decoded {
+    fn new(text: String, metadata: PhysicalMetadataFile, mut contracts: Vec<String>) -> Self {
+        // A document of an old version can hold definitions that are left out,
+        // or names that this version changes. Those are encoded anew.
+        if metadata.collection_contracts.len() != contracts.len() {
+            contracts = Vec::new();
+        }
+        for (text, contract) in contracts.iter_mut().zip(&metadata.collection_contracts) {
+            if !names(text, &contract.name) {
+                *text = String::new();
+            }
+        }
+        Self {
+            text,
+            metadata,
+            contracts,
+        }
+    }
+
     fn contracts(&self) -> impl Iterator<Item = (&CollectionContract, &str)> {
         self.metadata
             .collection_contracts
@@ -58,25 +72,31 @@ impl Decoded {
 
     /// The decoded form takes about twice the space of the text.
     fn bytes(&self) -> usize {
-        3 * self.text.len() + text_bytes(&self.contracts)
+        3 * self.text.len()
+            + self
+                .contracts
+                .iter()
+                .map(|text| text.len() + std::mem::size_of::<String>())
+                .sum::<usize>()
     }
 }
 
-fn text_bytes(texts: &[String]) -> usize {
-    texts
-        .iter()
-        .map(|text| text.len() + std::mem::size_of::<String>())
-        .sum()
-}
-
 impl CatalogCopy {
-    /// Encodes only the definitions that differ from the ones read last.
+    fn last(&self) -> Option<Arc<Decoded>> {
+        self.last.lock().clone()
+    }
+
+    fn keep(&self, decoded: Decoded) {
+        self.bytes.store(decoded.bytes() as u64, Ordering::Release);
+        *self.last.lock() = Some(Arc::new(decoded));
+    }
+
+    /// Encodes only the definitions that differ from the last ones.
     pub(crate) fn encode(&self, metadata: &PhysicalMetadataFile) -> io::Result<EncodedCatalog> {
-        let state = self.state.lock();
-        let known: HashMap<&str, (&CollectionContract, &str)> = state
-            .read
+        let last = self.last();
+        let known: HashMap<&str, (&CollectionContract, &str)> = last
             .iter()
-            .flat_map(Decoded::contracts)
+            .flat_map(|last| last.contracts())
             .map(|(contract, text)| (contract.name.as_str(), (contract, text)))
             .collect();
         let contracts = metadata
@@ -91,18 +111,28 @@ impl CatalogCopy {
                 }
             })
             .collect();
-        drop(known);
-        drop(state);
-        let parts = metadata.to_document_envelope(contracts);
+        let mut parts = metadata.to_document_envelope(contracts);
         let text = PhysicalMetadataFile::encode_envelope(&parts, false)?;
-        Ok(EncodedCatalog { text, parts })
+        Ok(EncodedCatalog {
+            text,
+            contracts: std::mem::take(&mut parts.collection_contracts_json),
+        })
     }
 
-    /// Call it after the store has taken the text.
-    pub(crate) fn written(&self, catalog: EncodedCatalog) {
-        let mut state = self.state.lock();
-        state.written = Some(catalog);
-        self.count(&state);
+    /// Call it after the store has taken the text of `metadata`.
+    pub(crate) fn written(&self, metadata: &PhysicalMetadataFile, catalog: EncodedCatalog) {
+        // Whoever reads it next decodes the text and gets the error.
+        let Ok(metadata) = metadata.as_read_back() else {
+            return;
+        };
+        // The copy must not differ from the text.
+        #[cfg(test)]
+        if metadata.collection_contracts.len() < 40 {
+            let read = PhysicalMetadataFile::from_document_json(&catalog.text, "written")
+                .expect("a catalog that can be read again");
+            assert_eq!(format!("{metadata:?}"), format!("{read:?}"));
+        }
+        self.keep(Decoded::new(catalog.text, metadata, catalog.contracts));
     }
 
     /// What `text`, just read from the store, says.
@@ -111,37 +141,14 @@ impl CatalogCopy {
         text: &str,
         context: &'static str,
     ) -> io::Result<PhysicalMetadataFile> {
-        let mut state = self.state.lock();
-        if let Some(read) = &state.read {
-            if read.text == text {
-                return Ok(read.metadata.clone());
-            }
+        let last = self.last();
+        if let Some(last) = last.as_ref().filter(|last| last.text == text) {
+            return Ok(last.metadata.clone());
         }
-        let parts = match state.written.take() {
-            Some(written) if written.text == text => written.parts,
-            _ => PhysicalMetadataFile::decode_envelope(text, context)?,
-        };
-        let previous = state.read.take();
-        let decoded = self.decode_parts(text, parts, previous.as_ref());
-        drop(previous);
-        let answer = decoded.map(|decoded| {
-            let metadata = decoded.metadata.clone();
-            state.read = Some(decoded);
-            metadata
-        });
-        self.count(&state);
-        answer
-    }
-
-    fn decode_parts(
-        &self,
-        text: &str,
-        mut parts: reddb_file::PhysicalMetadataDocumentEnvelope,
-        previous: Option<&Decoded>,
-    ) -> io::Result<Decoded> {
-        let known: HashMap<&str, &CollectionContract> = previous
-            .into_iter()
-            .flat_map(Decoded::contracts)
+        let mut parts = PhysicalMetadataFile::decode_envelope(text, context)?;
+        let known: HashMap<&str, &CollectionContract> = last
+            .iter()
+            .flat_map(|last| last.contracts())
             .map(|(contract, text)| (text, contract))
             .collect();
         #[cfg(test)]
@@ -153,31 +160,10 @@ impl CatalogCopy {
                 .count() as u64,
             Ordering::Relaxed,
         );
-        let mut contracts = std::mem::take(&mut parts.collection_contracts_json);
+        let contracts = std::mem::take(&mut parts.collection_contracts_json);
         let metadata = PhysicalMetadataFile::from_document_parts(parts, &contracts, &known)?;
-        // A document of an old version can hold definitions that are left out,
-        // or names that this version changes. Those are encoded anew.
-        if metadata.collection_contracts.len() != contracts.len() {
-            contracts = Vec::new();
-        }
-        for (text, contract) in contracts.iter_mut().zip(&metadata.collection_contracts) {
-            if !names(text, &contract.name) {
-                *text = String::new();
-            }
-        }
-        Ok(Decoded {
-            text: text.to_string(),
-            metadata,
-            contracts,
-        })
-    }
-
-    fn count(&self, state: &State) {
-        let read = state.read.as_ref().map_or(0, Decoded::bytes);
-        let written = state.written.as_ref().map_or(0, |written| {
-            2 * written.text.len() + text_bytes(&written.parts.collection_contracts_json)
-        });
-        self.bytes.store((read + written) as u64, Ordering::Release);
+        self.keep(Decoded::new(text.to_string(), metadata.clone(), contracts));
+        Ok(metadata)
     }
 
     pub(crate) fn bytes_in_use(&self) -> u64 {
@@ -330,7 +316,7 @@ mod tests {
         let refused = db.catalog_copy.encode(&metadata).expect("encode");
         assert_eq!(names(), before);
         // The store took it, and something else afterwards.
-        db.catalog_copy.written(refused);
+        db.catalog_copy.written(&metadata, refused);
         assert_eq!(names(), before);
         agrees(&db);
 

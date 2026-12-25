@@ -128,11 +128,9 @@ fn schema_manifest_from_persisted(
     })
 }
 
-pub(super) fn catalog_to_json(catalog: &CatalogSnapshot) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_catalog_snapshot_json(&catalog_to_persisted(catalog))
-            .expect("reddb-file must encode physical catalog snapshot JSON"),
-    )
+pub(super) fn catalog_text(catalog: &CatalogSnapshot) -> String {
+    reddb_file::encode_physical_catalog_snapshot_json(&catalog_to_persisted(catalog))
+        .expect("reddb-file must encode physical catalog snapshot JSON")
 }
 
 pub(super) fn catalog_from_json(value: &JsonValue) -> io::Result<CatalogSnapshot> {
@@ -140,6 +138,19 @@ pub(super) fn catalog_from_json(value: &JsonValue) -> io::Result<CatalogSnapshot
         reddb_file::decode_physical_catalog_snapshot_json(&value.to_string_compact())
             .map_err(|err| invalid_data(format!("decode physical catalog snapshot: {err}")))?;
     catalog_from_persisted(persisted)
+}
+
+/// The time that a catalog has after it was stored and read again.
+pub(super) fn stored_time(time: SystemTime) -> SystemTime {
+    let ms = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    time_from_ms(ms)
+}
+
+fn time_from_ms(ms: u128) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_millis(ms.try_into().unwrap_or(u64::MAX))
 }
 
 fn catalog_to_persisted(catalog: &CatalogSnapshot) -> reddb_file::PhysicalCatalogSnapshot {
@@ -191,20 +202,15 @@ fn catalog_from_persisted(
         total_entities: catalog.total_entities,
         total_collections: catalog.total_collections,
         stats_by_collection,
-        updated_at: UNIX_EPOCH
-            + std::time::Duration::from_millis(
-                catalog.updated_at_unix_ms.try_into().unwrap_or(u64::MAX),
-            ),
+        updated_at: time_from_ms(catalog.updated_at_unix_ms),
     })
 }
 
 pub(super) use reddb_engine::catalog::codec::*;
 
-pub(super) fn superblock_to_json(superblock: &SuperblockHeader) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_superblock_json(superblock)
-            .expect("reddb-file must encode physical superblock JSON"),
-    )
+pub(super) fn superblock_text(superblock: &SuperblockHeader) -> String {
+    reddb_file::encode_physical_superblock_json(superblock)
+        .expect("reddb-file must encode physical superblock JSON")
 }
 
 pub(super) fn superblock_from_json(value: &JsonValue) -> io::Result<SuperblockHeader> {
@@ -212,11 +218,9 @@ pub(super) fn superblock_from_json(value: &JsonValue) -> io::Result<SuperblockHe
         .map_err(|err| invalid_data(format!("decode physical superblock: {err}")))
 }
 
-pub(super) fn manifest_event_to_json(event: &ManifestEvent) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_manifest_event_json(event)
-            .expect("reddb-file must encode physical manifest event JSON"),
-    )
+pub(super) fn manifest_event_text(event: &ManifestEvent) -> String {
+    reddb_file::encode_physical_manifest_event_json(event)
+        .expect("reddb-file must encode physical manifest event JSON")
 }
 
 pub(super) fn manifest_event_from_json(value: &JsonValue) -> io::Result<ManifestEvent> {
@@ -264,11 +268,9 @@ pub(super) fn snapshot_descriptor_from_json(value: &JsonValue) -> io::Result<Sna
         .map_err(|err| invalid_data(format!("decode physical snapshot descriptor: {err}")))
 }
 
-pub(super) fn index_state_to_json(index: &PhysicalIndexState) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_persisted_physical_index_state_json(&index_state_to_persisted(index))
-            .expect("reddb-file must encode physical index state JSON"),
-    )
+pub(super) fn index_state_text(index: &PhysicalIndexState) -> String {
+    reddb_file::encode_persisted_physical_index_state_json(&index_state_to_persisted(index))
+        .expect("reddb-file must encode physical index state JSON")
 }
 
 pub(super) fn index_state_from_json(value: &JsonValue) -> io::Result<PhysicalIndexState> {

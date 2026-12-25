@@ -52,7 +52,7 @@ impl RedDB {
         store(&value)?;
         if let crate::serde_json::Value::String(text) = value {
             encoded.text = text;
-            self.catalog_copy.written(encoded);
+            self.catalog_copy.written(metadata, encoded);
         }
         Ok(())
     }
