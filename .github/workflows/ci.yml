@@ -8,15 +8,16 @@ defaults:
   run:
     shell: bash
 jobs:
-  edge:
-    name: Who uses the time between large UPDATEs (${{ matrix.rows }} rows)
-    strategy: { fail-fast: false, matrix: { rows: [2000, 10000] } }
+  group:
+    name: Large UPDATEs of 10,000 rows, group and v1.62.27
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - env: { GH_TOKEN: "${{ github.token }}", STATEMENT_ROWS: "${{ matrix.rows }}" }
+      - env: { GH_TOKEN: "${{ github.token }}", STATEMENT_ROWS: "10000" }
         run: |
           set -euo pipefail
-          gh run download 51769960424 -R reddb-io/reddb -n red-slices; mv red-slices red-timed; chmod +x red-timed; sha256sum red-timed; lscpu | grep "Model name"; free -m | head -2
-          python3 -u b1016_gaps_load.py timed=./red-timed
+          gh run download 51766547688 -R reddb-io/reddb -n red-main; mv red-main red-group
+          gh release download v1.62.27 -R reddb-io/reddb -p red-linux-x86_64; mv red-linux-x86_64 red-v1.62.27
+          chmod +x red-*; sha256sum red-*; ./red-v1.62.27 --version; lscpu | grep "Model name"; free -m | head -2
+          python3 -u b1016_gaps_load.py group=./red-group v1.62.27=./red-v1.62.27

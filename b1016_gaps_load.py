@@ -78,6 +78,9 @@ def case(name, red, large):
         after = metrics(); print("  METRICS", json.dumps({k: round(v - before.get(k, 0), 3) for k, v in after.items() if v != before.get(k, 0)}), flush=True)
         if large: gaps(text, seen, end - SECONDS)
         print("  LONG LINES", *[l[:420] for l in text.splitlines() if re.search(r"B1016 checkpoint us=[0-9]{6,}|held_ms=[0-9]{4,}|WARN|ERROR|checkpoint held", l)][:60], sep=chr(10) + "    ", flush=True)
+        # A checkpoint that a statement takes itself is logged inside the statement (query{...}).
+        own = [(int(m[2]), int(m[1])) for l in text.splitlines() if (m := re.search(r"query\{[^}]*query_len=(\d+)[^}]*\}.*checkpoint held writers.*?held_ms=(\d+)", l))]
+        print("  TAKEN BY A STATEMENT (held_ms, length of its text)", len(own), sorted(own, reverse=True)[:40], flush=True)
         num = lambda pattern: [int(x) for x in re.findall(pattern, text)]
         inside = [tuple(map(int, x)) for x in re.findall(r"B1016 rows=\d+ rows_locked_ms=(\d+) prepared_ms=(\d+) fence_ms=(\d+)", text)]; ended = [tuple(map(int, x)) for x in re.findall(r"B1016 written_ms=(\d+) indexed_ms=(\d+)", text)]
         gate = [(int(a), int(b)) for a, b in re.findall(r"B1016 gate waited_ms=(\d+) held_ms=(\d+)", text)]
@@ -96,6 +99,6 @@ def case(name, red, large):
         if p: p.kill(); p.wait()
         shutil.rmtree(D, True)
 good = True
-for large in (0, 1, 4):
-    for name, red in sides: good &= case(name, red, large)
+for turn in range(2):
+    for name, red in (sides if turn == 0 else sides[::-1]): good &= case(name, red, 4)
 sys.exit(not good)
