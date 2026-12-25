@@ -643,6 +643,13 @@ impl SnapshotManager {
         self.allocate_committed_xid()
     }
 
+    /// Whether a change was replayed with [`allocate_replayed_xid`](Self::allocate_replayed_xid).
+    /// Such an id counts as committed before its change is written, so a new
+    /// snapshot can show one half of a replayed update.
+    pub fn replays_changes(&self) -> bool {
+        self.replays_changes.load(Ordering::Acquire)
+    }
+
     /// Capture and register under the same lock used by GC cutoff selection.
     /// Registering only when the snapshot is installed leaves a capture-to-read
     /// interval in which a committed writer's old versions can be reclaimed.

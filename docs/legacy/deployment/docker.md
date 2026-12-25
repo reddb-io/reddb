@@ -366,7 +366,8 @@ Docker secrets, either inject them with `valueFrom`/secret env vars or use the
 ## Config File Precedence
 
 Mount JSON at `/etc/reddb/config.json` or set `REDDB_CONFIG_FILE` to another
-path. The file is parsed on boot and seeds missing keys into `red.config`.
+path. The file sets the values of a new database at its first start. Later it only
+fills in settings that are not stored yet.
 
 Separate boot/topology config from runtime config:
 
@@ -380,10 +381,10 @@ Set the durability with `REDDB_DURABILITY`, for example `REDDB_DURABILITY=sync`.
 [Known Issues](../reference/limitations.md#known-issues).
 
 For runtime config, env overrides for matrix keys such as
-`REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted. The
-mounted config file only writes settings that are not stored yet. A new database
-stores its own default for most settings, so **the file doesn't set most of
-them**. Don't use it for backups, the log or the durability:
+`REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted.
+
+**Up to v1.62.26, the file doesn't set most settings.** Don't use it for backups
+or the log there:
 [see what to use instead](../reference/limitations.md#known-issues).
 
 You can still pass flags via the Docker `command` for ad hoc overrides:

@@ -2313,6 +2313,8 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.table)?;
+        let named = self.name_index_columns(query)?;
+        let query = named.as_ref();
         if query.concurrently {
             return self.create_concurrent_btree(raw_query, query);
         }
@@ -2756,7 +2758,9 @@ impl RedDBRuntime {
                     || index.unique != query.unique)
         }) {
             self.inner.index_store.drop_index(&query.name, &query.table);
-            self.persist_runtime_index_drop(&query.table, &query.name)?;
+            // The old definition stays until the new one takes its place, so
+            // that a kill in between loses no index: the next start builds it.
+            self.unregister_index_storage(&query.table, &query.name);
         }
         Ok(())
     }

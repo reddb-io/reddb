@@ -16,11 +16,10 @@ use reddb::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
 
-fn pick_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+fn bind_port() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
+    let port = listener.local_addr().expect("gRPC address").port();
+    (listener, port)
 }
 
 async fn wait_for_port(port: u16) {
@@ -126,7 +125,7 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         .unwrap();
     install_replication_policy(&store, "replica_a");
 
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
         GrpcServerOptions {
@@ -136,7 +135,7 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         store,
     );
     let handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port).await;
 
@@ -214,7 +213,7 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         .unwrap();
     install_replication_policy(&store, "replica_c");
 
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
         GrpcServerOptions {
@@ -224,7 +223,7 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         store,
     );
     let handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port).await;
 
@@ -312,7 +311,7 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         .unwrap();
     install_replication_policy(&store, "replica_b");
 
-    let port = pick_port();
+    let (listener, port) = bind_port();
     let primary_for_server = primary.clone();
     let server = RedDBGrpcServer::with_options(
         primary_for_server,
@@ -323,7 +322,7 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         store,
     );
     let handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port).await;
 

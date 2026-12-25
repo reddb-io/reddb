@@ -26,12 +26,9 @@ fn red_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_red"))
 }
 
-/// Grab an OS-assigned free TCP port, then release it so the child can
-/// bind it. Small TOCTOU window, acceptable for a test.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    listener.local_addr().expect("local_addr").port()
-}
+#[path = "../../support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
 
 fn port_is_free(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_ok()

@@ -2318,8 +2318,9 @@ impl RuntimeBtreeIndex {
                     } else {
                         RANGE_REUSE_BYTES
                     };
+                    // Reserving `output` has just sampled the memory in use.
                     runtime
-                        .try_reserve_query_buffer(limit_bytes)
+                        .try_reserve_query_buffer_from_sample(limit_bytes)
                         .map(|charge| ValidatedRangeRows {
                             rows: Vec::new(),
                             limit_bytes,
@@ -3071,6 +3072,24 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Drops the entries of rows of a rolled back transaction that were just
+    /// removed. A checkpoint writes an entry for such a row while the row is
+    /// still there. Left behind, it names a row that does not exist, and until
+    /// the next checkpoint each range with it reads the whole table (B-850).
+    pub(crate) fn paged_btree_forget_rows(&self, collection: &str, rows: &[EntityId]) {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return;
+        }
+        for provider in self.paged_btrees.read().values() {
+            if provider.collection == collection {
+                let mut overlay = provider.overlay.write();
+                for row in rows {
+                    overlay.remove(*row);
+                }
+            }
+        }
+    }
+
     pub(crate) fn paged_btree_overlay_update(
         &self,
         collection: &str,
@@ -3494,9 +3513,7 @@ impl IndexStore {
                 false,
                 &not_selective,
                 None,
-                reuse.as_deref_mut().filter(|_| {
-                    provider.projection.is_document || matches!(filter, Filter::Between { .. })
-                }),
+                reuse.as_deref_mut(),
             )? {
                 Some(candidates) => return Ok((Some(candidates), ordered)),
                 None if not_selective.get() => {}
@@ -6125,6 +6142,72 @@ mod tests {
         );
     }
 
+    /// The cleanup removes the row of a rolled back `INSERT`. Its index entry
+    /// stayed until the next checkpoint, and each range with it read the whole
+    /// table.
+    #[test]
+    fn b850_a_range_uses_its_index_after_a_rolled_back_insert_is_removed() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let (_directory, mut runtime, options) = numbers(0);
+        // Only this test decides when the cleanup runs.
+        drop(runtime.background_tasks.take());
+        add_numbers(&runtime, 0..1000);
+        let rolled_back = |runtime: &RedDBRuntime, id: i64, v: i64| {
+            set_current_connection_id(85001);
+            for sql in [
+                "BEGIN".to_string(),
+                format!("INSERT INTO numbers (id, v) VALUES ({id}, {v})"),
+                "ROLLBACK".to_string(),
+            ] {
+                runtime.execute_query(&sql).expect(&sql);
+            }
+            clear_current_connection_id();
+        };
+        let clean_up = |runtime: &RedDBRuntime, low: i64, when: &str| {
+            let range = v_between(low, low + 9);
+            assert_eq!(named(runtime, &range).0, Some(11), "{when}: the extra row");
+            for _ in 0..200 {
+                runtime.try_reclaim_history_tick();
+                if named(runtime, &range).0 != Some(11) {
+                    break;
+                }
+            }
+            let sql = format!(
+                "SELECT id FROM numbers WHERE v BETWEEN {low} AND {}",
+                low + 9
+            );
+            let expected: Vec<_> = (low..low + 10).collect();
+            assert_eq!(sorted_ids(runtime, &sql), expected, "{when}: {sql}");
+            assert_eq!(named(runtime, &range).0, Some(10), "{when}: after cleanup");
+        };
+        rolled_back(&runtime, 2000, 12);
+        clean_up(&runtime, 10, "entry in memory");
+        rolled_back(&runtime, 2001, 32);
+        runtime.flush().expect("checkpoint with the extra row");
+        clean_up(&runtime, 30, "entry on disk");
+
+        // A row with the same value is still found, and all of it survives
+        // the next checkpoint and a restart.
+        runtime
+            .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 32)")
+            .expect("same value");
+        let verify = |runtime: &RedDBRuntime, when: &str| {
+            let sql = "SELECT id FROM numbers WHERE v BETWEEN 30 AND 39";
+            let mut expected: Vec<_> = (30..40).collect();
+            expected.push(3000);
+            assert_eq!(sorted_ids(runtime, sql), expected, "{when}");
+            assert_eq!(named(runtime, &v_between(30, 39)).0, Some(11), "{when}");
+        };
+        verify(&runtime, "before the checkpoint");
+        runtime.flush().expect("checkpoint");
+        verify(&runtime, "after the checkpoint");
+        drop(runtime);
+        verify(
+            &RedDBRuntime::with_options(options).expect("reopen"),
+            "after a restart",
+        );
+    }
+
     #[test]
     fn b610_ranges_find_every_row_during_the_first_checkpoint() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -6286,6 +6369,9 @@ mod tests {
             ("> 51", 52..64, 12),
             (">= 52", 52..64, 12),
             ("< 60", 0..60, 120),
+            (">= 20 AND score < 32", 20..32, 12),
+            ("> 19 AND score <= 31", 20..32, 12),
+            ("= 40", 40..41, 1),
         ] {
             let sql = format!("SELECT score FROM range_docs WHERE score {predicate}");
             POINT_FETCHES.set(0);
@@ -6387,6 +6473,23 @@ mod tests {
             let mut found = ids(&runtime, &sql);
             found.sort_unstable();
             assert_eq!(found, (3..=end).collect::<Vec<_>>());
+            assert_eq!(POINT_FETCHES.get(), expected_fetches, "{sql}");
+        }
+        // Every other filter that an index answers reads a row once too.
+        for (filter, expected, expected_fetches) in [
+            ("id >= 3 AND id < 6", vec![3, 4, 5], 3),
+            ("id < 3", vec![0, 1, 2], 3),
+            ("label = 'key-04'", vec![4], 1),
+            ("label LIKE 'key-3%'", vec![30, 31], 2),
+            ("id >= 3 AND id < 6 AND payload <> 'x'", vec![3, 4, 5], 3),
+            ("id >= 3 AND id < 6 AND payload = 'x'", vec![], 3),
+            ("label LIKE 'key-0%'", (0..10).collect(), 20),
+        ] {
+            POINT_FETCHES.set(0);
+            let sql = format!("SELECT id FROM ordered_rows WHERE {filter}");
+            let mut found = ids(&runtime, &sql);
+            found.sort_unstable();
+            assert_eq!(found, expected, "{sql}");
             assert_eq!(POINT_FETCHES.get(), expected_fetches, "{sql}");
         }
         assert_eq!(ids(&runtime, "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5 ORDER BY id DESC LIMIT 1 OFFSET 1"), [4]);

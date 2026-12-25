@@ -64,6 +64,7 @@ pub(super) fn indices_snapshot(
             if !seen.insert(key) {
                 continue;
             }
+            let is_right = !runtime.is_unrepaired_index(&index);
             rows.push(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
@@ -73,10 +74,10 @@ pub(super) fn indices_snapshot(
                     Value::Boolean(true),
                     Value::Boolean(true),
                     Value::Boolean(true),
-                    Value::text("ready"),
-                    Value::Boolean(true),
-                    Value::Boolean(true),
-                    Value::Boolean(false),
+                    Value::text(if is_right { "ready" } else { "stale" }),
+                    Value::Boolean(is_right),
+                    Value::Boolean(is_right),
+                    Value::Boolean(!is_right),
                 ],
             ));
         }

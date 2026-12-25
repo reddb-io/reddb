@@ -9,6 +9,10 @@ use reddb_server::runtime::ai::transport::{
     AiHttpRequest, AiRetryConfig, AiTransport, AiTransportConfig,
 };
 
+#[path = "../../../tests/support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
+
 #[tokio::test]
 async fn ai_transport_retries_429_and_5xx_then_returns_success() {
     let stub = SequencedStub::start(vec![500, 429, 200]);
@@ -83,9 +87,7 @@ async fn ai_transport_error_includes_context_after_retry_exhaustion() {
 
 #[tokio::test]
 async fn ai_transport_retries_connection_refused() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind unused local port");
-    let addr = listener.local_addr().expect("local addr");
-    drop(listener);
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let transport = test_transport(2);
 
     let err = transport

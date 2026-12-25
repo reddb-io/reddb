@@ -39,13 +39,14 @@ impl TextSearchBuilder {
         self
     }
 
-    /// Search specific fields
+    /// Search the text of this field only: a column, a property or a path in a
+    /// document. Several fields add up.
     pub fn in_field(mut self, field: impl Into<String>) -> Self {
         self.fields.get_or_insert_with(Vec::new).push(field.into());
         self
     }
 
-    /// Enable fuzzy matching
+    /// Also find words with a few wrong letters, after the exact ones
     pub fn fuzzy(mut self) -> Self {
         self.fuzzy = true;
         self
@@ -65,8 +66,15 @@ impl TextSearchBuilder {
         self,
         store: &Arc<UnifiedStore>,
         snapshot: Option<&crate::runtime::execution_context::SnapshotContext>,
+        stored: &crate::runtime::StoredRows,
         allowed: impl FnMut(&super::super::super::entity::UnifiedEntity) -> bool,
     ) -> Result<QueryResult, ExecutionError> {
-        super::super::execution::execute_text_query_filtered(self, store, snapshot, allowed)
+        super::super::execution::execute_text_query_filtered(
+            self,
+            store,
+            snapshot,
+            Some(stored),
+            allowed,
+        )
     }
 }

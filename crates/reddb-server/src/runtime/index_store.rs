@@ -2623,6 +2623,13 @@ impl IndexMethodKind {
 pub(crate) const DEFAULT_H3_RESOLUTION: u8 = 9;
 
 #[cfg(test)]
+thread_local! {
+    /// How often this thread searched for the index of an equality.
+    pub(crate) static HASH_INDEX_SEARCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 type MutationTestHook = std::sync::Arc<dyn Fn(&str, MutationTestPhase) + Send + Sync>;
 
 #[cfg(test)]
@@ -2688,6 +2695,8 @@ pub struct IndexStore {
     // selection on one table must not lose its indexes to writes on another.
     collection_mutations: RwLock<HashMap<String, std::sync::Arc<CollectionMutationState>>>,
     checkpoint_gate: std::sync::Arc<CheckpointGate>,
+    /// Indexes with a wrong column name that the start could not repair.
+    pub(super) unrepaired: parking_lot::RwLock<Vec<RegisteredIndex>>,
     #[cfg(test)]
     pub(super) before_build: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -2916,6 +2925,7 @@ impl IndexStore {
             indexed_mutation_generation: AtomicU64::new(0),
             collection_mutations: RwLock::new(HashMap::new()),
             checkpoint_gate: std::sync::Arc::default(),
+            unrepaired: parking_lot::RwLock::default(),
             #[cfg(test)]
             before_build: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -4433,6 +4443,8 @@ impl IndexStore {
         collection: &str,
         column: &str,
     ) -> Option<RegisteredIndex> {
+        #[cfg(test)]
+        HASH_INDEX_SEARCHES.with(|searches| searches.set(searches.get() + 1));
         self.registry
             .read()
             .values()

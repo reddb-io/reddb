@@ -66,6 +66,57 @@ impl RedDBRuntime {
             .map(|metadata| server_json_to_wire_json(metadata_to_json(&metadata)))
     }
 
+    /// Repairs an insert or update without its row: the row was read again for
+    /// the record, and it was gone or could not be read. A row that provably
+    /// doesn't exist becomes a delete. One that exists is added as it is now;
+    /// its later changes have records of their own. Otherwise the record stays
+    /// as it is and a replica refuses it.
+    fn complete_logical_record(&self, record: &mut ChangeRecord) {
+        if !record.is_without_row() {
+            return;
+        }
+        let store = self.inner.db.snapshot().store();
+        // Under this lock no other write has taken a row away to put it back.
+        let _publication = store.vault_publication_lock.lock();
+        let row = store
+            .get_collection(&record.collection)
+            .map_or(Ok(None), |manager| {
+                manager.try_get(EntityId::new(record.entity_id), usize::MAX)
+            });
+        match row {
+            // Not finished: the deletion can still be rolled back.
+            Ok(Some(row)) if self.snapshot_manager().is_active(row.xmax) => {}
+            Ok(Some(row)) => {
+                record.entity_bytes =
+                    Some(UnifiedStore::serialize_entity(&row, store.format_version()));
+                record.metadata = self.latest_metadata_for(&record.collection, record.entity_id);
+            }
+            Ok(None) => {
+                record.operation = crate::replication::cdc::ChangeOperation::Delete;
+                record.metadata = None;
+            }
+            Err(error) => tracing::warn!(
+                target: "reddb::replication",
+                lsn = record.lsn,
+                collection = %record.collection,
+                entity_id = record.entity_id,
+                %error,
+                "a record for the replicas has no row"
+            ),
+        }
+    }
+
+    /// [`Self::complete_logical_record`] for a record from the log, where an
+    /// earlier version can have left one. `None`: it is complete.
+    pub(crate) fn completed_logical_record_bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        if !ChangeRecord::lacks_row(bytes) {
+            return None;
+        }
+        let mut record = ChangeRecord::decode(bytes).ok()?;
+        self.complete_logical_record(&mut record);
+        (!record.is_without_row()).then(|| record.encode_compact())
+    }
+
     /// Emit a CDC record without invalidating the result cache.
     ///
     /// Used by `MutationEngine::append_batch` which calls
@@ -88,7 +139,7 @@ impl RedDBRuntime {
             } else {
                 store.get(collection, EntityId::new(entity_id))
             };
-            let record = ChangeRecord {
+            let mut record = ChangeRecord {
                 term: self.current_replication_term(),
                 lsn,
                 timestamp: SystemTime::now()
@@ -109,6 +160,7 @@ impl RedDBRuntime {
                 range_id: None,
                 ownership_epoch: None,
             };
+            self.complete_logical_record(&mut record);
             self.stage_or_publish_logical_record(record)?;
         }
         Ok(lsn)
@@ -169,7 +221,7 @@ impl RedDBRuntime {
             } else {
                 store.get(collection, id)
             };
-            records.push(ChangeRecord {
+            let mut record = ChangeRecord {
                 term,
                 lsn,
                 timestamp,
@@ -186,7 +238,9 @@ impl RedDBRuntime {
                 refresh_records: None,
                 range_id: None,
                 ownership_epoch: None,
-            });
+            };
+            self.complete_logical_record(&mut record);
+            records.push(record);
         }
         self.stage_or_publish_logical_records(records)?;
         Ok(lsns)
@@ -245,7 +299,7 @@ impl RedDBRuntime {
             } else {
                 store.get(collection, EntityId::new(entity_id))
             };
-            let record = ChangeRecord {
+            let mut record = ChangeRecord {
                 term: self.current_replication_term(),
                 lsn,
                 timestamp: SystemTime::now()
@@ -266,6 +320,7 @@ impl RedDBRuntime {
                 range_id: None,
                 ownership_epoch: None,
             };
+            self.complete_logical_record(&mut record);
             // One source commit and one replica cursor for the entire keyed replacement.
             let record = if let Some(previous) = replaced_id {
                 let deletion = ChangeRecord {

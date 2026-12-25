@@ -729,6 +729,15 @@ impl RedDBRuntime {
                     deleted.push(id);
                 }
             }
+            if self.primary_replication().is_some() && self.current_xid().is_none() {
+                // The statement logs these rows at its end, without records.
+                self.cdc_emit_batch_no_cache_invalidate(
+                    ChangeOperation::Delete,
+                    collection,
+                    &deleted,
+                    "kv",
+                )?;
+            }
             return Ok(deleted);
         }
 
@@ -4386,6 +4395,41 @@ mod receipt_tests {
             ];
             b91_assert_kv_state_parity(&primary, "sample", &expected, &[], "primary post-reopen");
             b91_assert_kv_state_parity(&replica, "sample", &expected, &[], "replica post-reopen");
+        }
+    }
+
+    /// With an event subscription a statement logs all its rows at its end.
+    #[test]
+    fn a_replaced_key_has_one_row_on_the_replica_too() {
+        for events in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = b91_open_primary(&dir.path().join("primary.rdb"));
+            let replica = b91_open_replica(&dir.path().join("replica.rdb"));
+            primary.execute_query("CREATE KV sample").unwrap();
+            if events {
+                primary
+                    .execute_query("ALTER TABLE sample ENABLE EVENTS (INSERT) TO sample_events")
+                    .unwrap();
+            }
+            let mut cursor = 0;
+            for (statement, expected) in [
+                ("('a', 1)", &[("a", 1)][..]),
+                ("('a', 2)", &[("a", 2)]),
+                ("('a', 3), ('b', 3)", &[("a", 3), ("b", 3)]),
+                ("('b', 4), ('b', 5)", &[("a", 3), ("b", 5)]),
+            ] {
+                let statement = format!("INSERT INTO sample KV (key, value) VALUES {statement}");
+                primary.execute_query(&statement).unwrap();
+                cursor = b91_apply_spool_to_replica(&primary, &replica, cursor).0;
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|(key, value)| (*key, reddb_types::Value::Integer(*value)))
+                    .collect();
+                for (server, runtime) in [("primary", &primary), ("replica", &replica)] {
+                    let place = format!("{server}, events {events}, {statement}");
+                    b91_assert_kv_state_parity(runtime, "sample", &expected, &[], &place);
+                }
+            }
         }
     }
 

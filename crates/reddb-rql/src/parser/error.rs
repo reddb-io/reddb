@@ -63,6 +63,9 @@ pub enum ParseErrorKind {
     /// The lexer recognized this token, but the parser does not support
     /// it in the current grammar position.
     UnsupportedToken { token: String },
+    /// A call of a function that does not exist, or with a wrong number of
+    /// arguments.
+    FunctionCall,
 }
 
 impl ParseError {
@@ -105,6 +108,17 @@ impl ParseError {
             expected: Vec::new(),
             kind: ParseErrorKind::UnsupportedToken { token },
         })
+    }
+
+    /// A call that can't have a value. The name in `message` is escaped for the
+    /// reason given in [`Self::expected`].
+    pub fn function_call(message: String, position: Position) -> Self {
+        Self {
+            message,
+            position,
+            expected: Vec::new(),
+            kind: ParseErrorKind::FunctionCall,
+        }
     }
 
     /// Recursion depth limit hit. The structured `kind` carries the
@@ -289,6 +303,10 @@ fn recognized_keyword_name(token: &Token) -> Option<String> {
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not a syntax error. The server and its clients recognize this text.
+        if self.kind == ParseErrorKind::FunctionCall {
+            return f.write_str(&self.message);
+        }
         write!(f, "Parse error at {}: {}", self.position, self.message)?;
         if !self.expected.is_empty() {
             write!(f, " (expected: {})", self.expected.join(", "))?;

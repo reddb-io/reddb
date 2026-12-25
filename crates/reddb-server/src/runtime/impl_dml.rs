@@ -783,12 +783,19 @@ impl RedDBRuntime {
             .then(|| self.index_store_ref().begin_indexed_mutation(&query.table));
         let branch_store = self.db().store();
         let versioned = self.vcs_is_versioned(&query.table)?;
-        let _branch_publication = (versioned || self.needs_constraint_publication(&query.table))
-            .then(|| branch_store.vault_publication_lock.lock());
-        let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
-            self,
-            &query.table,
-        );
+        // A key/value write takes the locks of its keys before these two.
+        let keyed = query.entity_type == InsertEntityType::Kv;
+        let _branch_publication = (!keyed
+            && (versioned || self.needs_constraint_publication(&query.table)))
+        .then(|| branch_store.vault_publication_lock.lock());
+        let constraint_lock = (!keyed)
+            .then(|| {
+                crate::application::collection_contract_enforcer::row_constraint_lock(
+                    self,
+                    &query.table,
+                )
+            })
+            .flatten();
         let mut outer_constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
         // CollectionContract gate (#49): single entry point for the
         // operator's collection-level write rules. Today this is a

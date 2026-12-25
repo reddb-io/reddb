@@ -9,8 +9,8 @@ auth bootstrap is rejected instead of guessing.
 Every `red server` boot follows this order:
 
 1. Open storage using the selected storage profile/preset.
-2. Seed built-in `red.config` defaults and apply `REDDB_CONFIG_FILE` with
-   write-if-absent semantics.
+2. On the first start, store the built-in `red.config` defaults and replace them with the
+   values in `REDDB_CONFIG_FILE`. Later, the file only fills in what isn't stored yet.
 3. Build the auth store. If `--vault` is active, open the encrypted vault from
    `REDDB_CERTIFICATE` or `REDDB_VAULT_PASSPHRASE` and their `_FILE` companions.
 4. If `--no-auth` or `--dev` is active, skip every auth bootstrap path.
@@ -108,7 +108,7 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 
 | Preset | Users created at first boot | Allow-all policy | Auth/vault auto-enabled | Managed guardrails installed |
 |---|---|---|---|---|
-| `simple` (default) | None | — | No (auth knobs stay as configured) | None |
+| `simple` (default) | None. With `--auth` or `--require-auth`: one admin from `REDDB_USERNAME` and `REDDB_PASSWORD`, if you set both | — | No (auth knobs stay as configured) | None |
 | `production` | One first admin from `--bootstrap-admin` / `REDDB_USERNAME` (+ password) | Yes, attached to the admin | Yes | `system.bootstrap.first-admin-allow-all` |
 | `cloud` | Two: a head/platform admin (`--cloud-head-admin`) and a customer admin (`--customer-admin`) | Yes, attached to both | Yes | `system.cloud.protect-managed`; `red.config.cloud.*` registered managed |
 | `regulated` | None | — | No | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
@@ -232,10 +232,12 @@ Initial config comes from three layers:
 - Built-in defaults seeded into `red.config` on first boot.
 - Critical config-matrix defaults healed on every boot when missing.
 - Optional `REDDB_CONFIG_FILE`, mounted by Compose/Helm at
-  `/etc/reddb/config.json`, written only when a key is absent.
+  `/etc/reddb/config.json`. It replaces the defaults on the first start. Later it is written
+  only when a key is absent.
 
-The built-in defaults are written first, so **the file doesn't set most settings**. Don't use it
-for backups, the log or the durability: [see what to use instead](../reference/limitations.md#known-issues).
+**Up to v1.62.26, the file doesn't set most settings.** Don't use it for backups or the log
+there: [see what to use instead](../reference/limitations.md#known-issues). The durability is
+set with `REDDB_DURABILITY` in every version.
 
 ## Policy-First Bootstrap
 

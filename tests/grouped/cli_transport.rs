@@ -57,6 +57,9 @@ mod e2e_issue_762_redwire_output_stream;
 #[path = "redwire_protocol/e2e_issue_764_redwire_input_stream.rs"]
 mod e2e_issue_764_redwire_input_stream;
 
+#[path = "cli_transport/ignored_settings.rs"]
+mod ignored_settings;
+
 #[path = "cli_transport/online_backup_place.rs"]
 mod online_backup_place;
 
@@ -74,6 +77,9 @@ mod http_handler_metrics;
 
 #[path = "graph_analytics/http_query_grimms_graph.rs"]
 mod http_query_grimms_graph;
+
+#[path = "cli_transport/port_zero.rs"]
+mod port_zero;
 
 #[path = "redwire_protocol/postgres_wire_extended.rs"]
 mod postgres_wire_extended;

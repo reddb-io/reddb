@@ -150,11 +150,16 @@ impl SnapshotPublicationStore {
             local.claims = head.claim_id.iter().cloned().collect();
             local.copy_of = None;
             local.stamp = None;
+            local.stream = None;
         })
     }
 
-    /// The writer has stopped and its last snapshot holds every change.
-    pub(crate) fn note_clean_stop(&self) -> Result<(), SnapshotPublicationError> {
+    /// The writer has stopped and the remote store holds every change.
+    /// `stream`: where the archived write log ends, if there is one.
+    pub(crate) fn note_clean_stop(
+        &self,
+        stream: Option<reddb_file::ServerlessStreamPosition>,
+    ) -> Result<(), SnapshotPublicationError> {
         let state = self
             .state
             .lock()
@@ -170,6 +175,7 @@ impl SnapshotPublicationStore {
         self.update_local_state(|local| {
             local.copy_of = Some(head);
             local.stamp = stamp;
+            local.stream = stream;
         })
     }
 

@@ -32,6 +32,13 @@ thread_local! {
     static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Keys written by a transaction that is about to commit. See
+/// [`RedDBRuntime::lock_written_keys`].
+pub(super) struct WrittenKeys {
+    keys: std::collections::BTreeMap<String, Vec<String>>,
+    _locks: Vec<super::OwnedRmwRowLockGuard>,
+}
+
 // One synchronous SQL autocommit statement owns the projection. The
 // deferred entity WAL already contains each dense vector. A second,
 // per-vector WAL append would replay a prefix after a crash.
@@ -189,6 +196,21 @@ impl Drop for DeferredUpdate {
             ) {
                 tracing::error!(%error, "autocommit update rollback failed");
             }
+        }
+    }
+}
+
+/// Until dropped, no group finishes the queue messages that this autocommit
+/// statement sends as events. They appear only when the statement is published.
+struct EventPushes<'a>(&'a RedDBRuntime);
+
+impl Drop for EventPushes<'_> {
+    fn drop(&mut self) {
+        let connection = current_connection_id();
+        if !UnifiedStore::deferred_store_wal_capture_active()
+            && !self.0.connection_in_transaction(connection)
+        {
+            self.0.inner.queue_hot_index.flush_txn_dirty(connection);
         }
     }
 }
@@ -485,6 +507,7 @@ impl RedDBRuntime {
             return result;
         }
         self.checkpoint_before_statement()?;
+        let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
@@ -840,6 +863,7 @@ impl RedDBRuntime {
             return f();
         }
 
+        let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let capture = DmlWalCapture::begin(self, false);
@@ -1198,6 +1222,94 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// The running transaction stores rows for these keys.
+    pub(super) fn record_pending_kv_keys<'k>(
+        &self,
+        collection: &str,
+        keys: impl Iterator<Item = &'k str>,
+    ) {
+        let Some(xid) = self.current_xid() else {
+            return;
+        };
+        self.inner
+            .pending_kv_keys
+            .write()
+            .entry(current_connection_id())
+            .or_default()
+            .extend(keys.map(|key| (xid, collection.to_string(), key.to_string())));
+    }
+
+    /// The keys that the transaction wrote, with their locks. COMMIT holds
+    /// them, as `KV PUT` does, from its look for rows of other writers until
+    /// its own rows are visible. Take them before the publication fence.
+    pub(super) fn lock_written_keys(&self, conn_id: u64) -> WrittenKeys {
+        let mut keys = std::collections::BTreeMap::<_, Vec<_>>::new();
+        if let Some(pending) = self.inner.pending_kv_keys.read().get(&conn_id) {
+            for (_, collection, key) in pending {
+                keys.entry(collection.clone())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+        let mut locks = Vec::new();
+        for (collection, keys) in &mut keys {
+            keys.sort_unstable();
+            keys.dedup();
+            locks.extend(
+                self.inner
+                    .rmw_locks
+                    .lock_all(collection, keys.iter().map(String::as_str)),
+            );
+        }
+        WrittenKeys {
+            keys,
+            _locks: locks,
+        }
+    }
+
+    /// Refuse a COMMIT that would leave a key with two rows: another writer
+    /// stored one after this transaction began.
+    pub(super) fn check_key_write_conflicts(
+        &self,
+        written: &WrittenKeys,
+        snapshot: &crate::storage::transaction::snapshot::Snapshot,
+        own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
+    ) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        for (collection, keys) in &written.keys {
+            let Some(rows) = store.get_collection(collection) else {
+                continue;
+            };
+            let manager = self.snapshot_manager();
+            let now = manager.fresh_read_snapshot();
+            let branch = if self.vcs_is_versioned(collection)? {
+                self.vcs_branch_read_view(&now, None)?
+            } else {
+                None
+            };
+            let view = super::impl_core::SnapshotContext {
+                branch,
+                snapshot: now,
+                manager,
+                own_xids: own_xids.clone(),
+                requires_index_fallback: false,
+                hidden_writers_only: false,
+                serializable_reader: None,
+            };
+            for key in keys {
+                for (row, _) in rows.try_visible_key_entities(key, &view)? {
+                    if self.xid_conflicts_with_snapshot(row.xmin, snapshot, own_xids) {
+                        return Err(RedDBError::Query(format!(
+                            "serialization conflict: key {collection}.{key} was modified by concurrent transaction {}",
+                            row.xmin
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_queue_dedup_write_conflicts(
         &self,
         conn_id: u64,
@@ -1539,6 +1651,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn finalize_pending_kv_watch_events(&self, conn_id: u64) {
+        self.inner.pending_kv_keys.write().remove(&conn_id);
         let Some(pending) = self.inner.pending_kv_watch_events.write().remove(&conn_id) else {
             return;
         };
@@ -1555,6 +1668,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn discard_pending_kv_watch_events(&self, conn_id: u64) {
+        self.inner.pending_kv_keys.write().remove(&conn_id);
         self.inner.pending_kv_watch_events.write().remove(&conn_id);
         self.discard_transaction_changes(conn_id);
     }
