@@ -278,7 +278,7 @@ impl WalRecord {
         }
     }
 
-    fn from_file_frame(frame: MainWalRecordFrame) -> Self {
+    pub(super) fn from_file_frame(frame: MainWalRecordFrame) -> Self {
         match frame {
             MainWalRecordFrame::PageOwnership { record } => WalRecord::PageOwnership { record },
             MainWalRecordFrame::Begin { tx_id } => WalRecord::Begin { tx_id },
