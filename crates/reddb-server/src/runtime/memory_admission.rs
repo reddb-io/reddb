@@ -608,6 +608,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// A statement that found no room for its rows in the next checkpoint.
+#[derive(Clone, Copy)]
+struct WithoutRoom<'a> {
+    collection: &'a str,
+    rows: usize,
+    /// Set when no checkpoint is taken because somebody reads the base.
+    base_is_read: &'a std::cell::Cell<bool>,
+}
+
 struct ActiveWrite {
     runtime: usize,
     collection: String,
@@ -800,7 +809,12 @@ impl crate::RedDBRuntime {
                 break;
             }
             // No room, and no checkpoint on its way that makes some.
-            let without_room = Some((collection.as_str(), rows));
+            let base_is_read = std::cell::Cell::new(false);
+            let without_room = Some(WithoutRoom {
+                collection: &collection,
+                rows,
+                base_is_read: &base_is_read,
+            });
             if !left().is_zero() {
                 self.take_checkpoint_when_due(
                     &store,
@@ -817,7 +831,15 @@ impl crate::RedDBRuntime {
             // Others may have used the room a checkpoint made, so it asks
             // again after each. If none can be taken the statement goes on, as
             // one without a checkpoint to wait for always did.
-            if left().is_zero() || !store.checkpoint_makes_room(&collection, &saved) {
+            let makes_room = store.checkpoint_makes_room(&collection, &saved);
+            if !makes_room
+                && !left().is_zero()
+                && (base_is_read.get() || store.deferred_for_a_reader(&collection))
+            {
+                store.wait_for_free_base(&collection, left());
+                continue;
+            }
+            if left().is_zero() || !makes_room {
                 if !store.admit_rows(&collection, rows, std::time::Duration::ZERO) {
                     store.announce_rows_without_room(&collection, rows);
                     #[cfg(test)]
@@ -838,7 +860,7 @@ impl crate::RedDBRuntime {
         boundary: CheckpointBoundary,
         explicit_scope: Option<WritePaceScope<'_>>,
         deadline: std::time::Instant,
-        without_room: Option<(&str, usize)>,
+        without_room: Option<WithoutRoom<'_>>,
     ) -> RedDBResult<()> {
         let left = || deadline.saturating_duration_since(std::time::Instant::now());
         // Resolve the implicit SQL target only if a worker actually needs pacing.
@@ -891,8 +913,8 @@ impl crate::RedDBRuntime {
         // By volume too: see `collection_outgrowing_its_delta`.
         let mut outgrowing = if memory || boundary == CheckpointBoundary::Growth {
             None
-        } else if let Some((collection, _)) = without_room {
-            store.collection_without_room(collection)
+        } else if let Some(statement) = without_room {
+            store.collection_without_room(statement.collection, statement.base_is_read)
         } else {
             store.collection_outgrowing_its_delta()
         };
@@ -1005,7 +1027,10 @@ impl crate::RedDBRuntime {
                 return Ok(());
             };
             guard
-        } else if let Some((collection, rows)) = without_room {
+        } else if let Some(WithoutRoom {
+            collection, rows, ..
+        }) = without_room
+        {
             // No row or index lock is held here either. Another statement may
             // have taken the checkpoint in the meantime.
             let Some(guard) = store.vault_publication_lock.try_lock_for(left()) else {
@@ -1072,8 +1097,8 @@ impl crate::RedDBRuntime {
         // not: it is taken to make resident rows evictable, and a deferred
         // table keeps every changed row resident and its WAL uncut.
         #[cfg(test)]
-        if let Some((collection, _)) = without_room {
-            store.note_room_event(collection, "takes the checkpoint itself");
+        if let Some(statement) = without_room {
+            store.note_room_event(statement.collection, "takes the checkpoint itself");
         }
         let by_volume = outgrowing.is_some();
         let is_volume_delta = outgrowing.as_ref().is_some_and(|t| !t.first_publication);

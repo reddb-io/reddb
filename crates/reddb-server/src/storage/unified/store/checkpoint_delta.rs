@@ -1818,16 +1818,46 @@ impl UnifiedStore {
 
     /// The same for one collection, which has no room for the rows of a
     /// statement: a checkpoint is due however few rows changed.
+    ///
+    /// Sets `base_is_read` when it is not due only because somebody reads the
+    /// base of the collection.
     pub(crate) fn collection_without_room(
         &self,
         collection: &str,
+        base_is_read: &std::cell::Cell<bool>,
     ) -> Option<VolumeCheckpointTrigger<'_>> {
-        self.outgrowing_collection(Some(Self::canonical_collection(collection)))
+        base_is_read.set(false);
+        self.outgrowing_collection(Some((Self::canonical_collection(collection), base_is_read)))
+    }
+
+    /// Wait until nobody reads the base of a collection, for at most
+    /// `max_wait`. An `INSERT` that looks for its keys there reads it, and a
+    /// checkpoint cannot write a delta meanwhile.
+    pub(crate) fn wait_for_free_base(&self, collection: &str, max_wait: std::time::Duration) {
+        let Some(manager) = self.get_collection(Self::canonical_collection(collection)) else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1).min(max_wait));
+            if manager.backing_is_free() || std::time::Instant::now() >= deadline {
+                return;
+            }
+        }
+    }
+
+    /// Whether a reader of its base has kept the last checkpoint from writing
+    /// the changes of a collection.
+    pub(crate) fn deferred_for_a_reader(&self, collection: &str) -> bool {
+        self.checkpoint_versions
+            .read()
+            .get(Self::canonical_collection(collection))
+            .is_some_and(|version| version.publication_deferral.is_some())
     }
 
     fn outgrowing_collection(
         &self,
-        without_room: Option<&str>,
+        without_room: Option<(&str, &std::cell::Cell<bool>)>,
     ) -> Option<VolumeCheckpointTrigger<'_>> {
         use std::sync::atomic::Ordering;
         self.pager.as_ref()?;
@@ -1847,7 +1877,7 @@ impl UnifiedStore {
             .collections
             .read()
             .iter()
-            .filter(|(name, _)| without_room.is_none_or(|one| one == name.as_str()))
+            .filter(|(name, _)| without_room.is_none_or(|(one, _)| one == name.as_str()))
             .filter(|(_, manager)| manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS)
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
             .collect();
@@ -1885,7 +1915,7 @@ impl UnifiedStore {
             .map(|(name, _)| name.clone())
             .collect();
         large.into_iter().find_map(|(name, manager)| {
-            if recently_deferred.contains(name.as_str()) {
+            if without_room.is_none() && recently_deferred.contains(name.as_str()) {
                 return None;
             }
             // A table no checkpoint has published has no delta to
@@ -2018,6 +2048,9 @@ impl UnifiedStore {
                 .checkpoint_pending_rows(&name, &manager)
                 .filter(|&rows| rows >= due)?;
             if !manager.backing_is_free() {
+                if let Some((_, base_is_read)) = without_room {
+                    base_is_read.set(true);
+                }
                 return None;
             }
             let headroom_critical = references_critical || pending_rows >= room.writers_wait;
