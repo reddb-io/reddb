@@ -90,6 +90,88 @@ fn a_kill_never_leaves_a_part_of_a_statement_with_points() {
     }
 }
 
+/// How many changes of `t` this primary has for its replicas after `from`.
+fn sent_since(runtime: &RedDBRuntime, from: u64) -> usize {
+    let primary = runtime.primary_replication().expect("primary");
+    primary.sync_durable_projections().expect("sent");
+    let spool = primary.logical_wal_spool.as_ref().expect("records");
+    let sent = spool.read_since(from, 10_000).expect("records");
+    let sent = sent
+        .iter()
+        .map(|(_, bytes)| ChangeRecord::decode(bytes).expect("record"));
+    sent.filter(|record| record.collection == "t").count()
+}
+
+/// The files of the log below `folder`.
+fn log_files(folder: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(folder).expect("files") {
+        let path = entry.expect("file").path();
+        let name = path.file_name().expect("name").to_string_lossy();
+        if path.is_dir() {
+            log_files(&path, found);
+        } else if name.contains("rdb-uwal") {
+            found.push(path);
+        }
+    }
+}
+
+/// A kill while the statement is being written to the log (B-1085): wherever
+/// the log ends, all of its points are there or none, for the replicas too.
+#[test]
+fn a_log_that_ends_inside_a_statement_has_none_of_its_points() {
+    let directory = tempfile::tempdir().expect("directory");
+    let before = tempfile::tempdir().expect("directory");
+    let after = tempfile::tempdir().expect("directory");
+    let runtime = primary(&directory);
+    run(&runtime, "CREATE TIMESERIES t");
+    // From here on the series are known.
+    run(&runtime, THREE_POINTS);
+    assert!(sent_since(&runtime, 0) >= 3);
+    let from = runtime
+        .primary_replication()
+        .expect("primary")
+        .current_logical_lsn();
+    copy_files(directory.path(), before.path());
+    run(&runtime, THREE_POINTS);
+    copy_files(directory.path(), after.path());
+
+    let mut logs = Vec::new();
+    log_files(after.path(), &mut logs);
+    let (mut without, mut with) = (0, 0);
+    for log in logs {
+        let name = log.strip_prefix(after.path()).expect("below the folder");
+        let new = std::fs::read(&log).expect("log");
+        let old = std::fs::read(before.path().join(name)).unwrap_or_default();
+        let differs = |at: &usize| old.get(*at) != Some(&new[*at]);
+        let Some(first) = (0..new.len()).find(differs) else {
+            continue;
+        };
+        let end = (first..new.len()).rfind(differs).expect("a last one") + 1;
+        let mut cuts: Vec<_> = (0..24).map(|n| first + (end - first) * n / 24).collect();
+        // Without the checksum at its end. A write with only a part of it can
+        // also be damage, and the server does not start with it.
+        cuts.extend([end - 4, end]);
+        for cut in cuts {
+            let killed = tempfile::tempdir().expect("directory");
+            copy_files(before.path(), killed.path());
+            let mut bytes = new[..cut].to_vec();
+            bytes.extend(old.iter().skip(cut));
+            std::fs::write(killed.path().join(name), bytes).expect("cut log");
+            let restarted = primary(&killed);
+            let points = run(&restarted, "SELECT metric FROM t");
+            let case = format!("{} of {first}..{end}", cut);
+            assert!(points == 3 || points == 6, "{case}: {points}");
+            assert_eq!(sent_since(&restarted, from), points - 3, "{case}");
+            if points == 3 {
+                without += 1;
+            } else {
+                with += 1;
+            }
+        }
+    }
+    assert!(without > 0 && with > 0, "{without} without, {with} with");
+}
+
 /// The first point of a refused statement goes too, but its series stays: a
 /// later point uses it, and has its tags after a kill.
 #[test]
