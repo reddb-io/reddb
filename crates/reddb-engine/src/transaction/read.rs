@@ -32,6 +32,40 @@ pub struct SnapshotContext {
 }
 
 impl SnapshotContext {
+    /// Whether the indexes of `collection` cannot answer for this snapshot,
+    /// because another writer can have changed them. Inside of a transaction
+    /// they can, as long as nobody else changed the collection since; the
+    /// transaction's own changes are in them.
+    ///
+    /// Serializable transactions, branches and `AS OF` never use an index.
+    pub fn index_is_behind(&self, collection: &str) -> bool {
+        if !self.requires_index_fallback {
+            return false;
+        }
+        if self.hidden_writers_only {
+            return self
+                .manager
+                .snapshot_hides_real_writers_of(&self.snapshot, collection);
+        }
+        self.own_xids.is_empty()
+            || self.serializable_reader.is_some()
+            || self.branch.is_some()
+            || self.writer_began_after(collection)
+    }
+
+    /// Whether another writer of `collection` can have changed its indexes
+    /// since the snapshot was taken. Ask again after the last index entry was
+    /// read: a writer reports itself before it changes the first one.
+    pub fn writer_began_after(&self, collection: &str) -> bool {
+        if self.own_xids.is_empty() {
+            self.manager
+                .real_writer_of_began_after(&self.snapshot, collection)
+        } else {
+            self.manager
+                .others_changed(&self.snapshot, &self.own_xids, collection)
+        }
+    }
+
     pub fn hides_contested_predecessor(&self, id: crate::storage::entity::EntityId) -> bool {
         self.manager.hides_contested_predecessor(
             id,

@@ -1491,12 +1491,8 @@ fn scan_collection_with_candidates(
 /// older visible version. Also check for writes since an autocommit frame
 /// captured its snapshot, including those racing candidate collection.
 pub(crate) fn spatial_snapshot_requires_scan(collection: &str) -> bool {
-    super::impl_core::capture_current_snapshot().is_some_and(|ctx| {
-        super::dml_target_scan::snapshot_requires_index_fallback_for(&ctx, collection)
-            || ctx
-                .manager
-                .real_writer_of_began_after(&ctx.snapshot, collection)
-    })
+    super::impl_core::capture_current_snapshot()
+        .is_some_and(|ctx| ctx.index_is_behind(collection) || ctx.writer_began_after(collection))
 }
 
 /// Like [`scan_collection_with_candidates`], falling back to the Lazy 32-Byte

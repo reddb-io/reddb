@@ -286,15 +286,15 @@ fn indexed_aggregate_rows<'a>(
         || query.sessionize.is_some()
         || !aggregate_filter_can_repeat(&filter)
         || crate::runtime::function_budget::stored_function_active()
-        || snapshot.as_ref().is_some_and(|ctx| {
-            crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(ctx, table)
-        })
+        || snapshot
+            .as_ref()
+            .is_some_and(|ctx| ctx.index_is_behind(table))
         || !super::runtime_indexes_queryable(table, index_store)
         || index_store.indexed_mutation_active_for(table)
         || !index_store.await_insert_publications(table, snapshot.as_ref().map(|ctx| &ctx.snapshot))
         || snapshot
             .as_ref()
-            .is_some_and(|ctx| ctx.manager.real_writer_of_began_after(&ctx.snapshot, table))
+            .is_some_and(|ctx| ctx.writer_began_after(table))
     {
         return Ok(None);
     }
@@ -1930,10 +1930,9 @@ fn aggregate_rows(
             if !complete
                 || rows.index_store.indexed_mutation_active_for(table_name)
                 || rows.generation != rows.index_store.indexed_mutation_generation_for(table_name)
-                || snapshot.as_ref().is_some_and(|ctx| {
-                    ctx.manager
-                        .real_writer_of_began_after(&ctx.snapshot, table_name)
-                })
+                || snapshot
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.writer_began_after(table_name))
             {
                 return Ok(None);
             }
@@ -5397,9 +5396,7 @@ fn try_execute_covering_btree_ordered_agg(
                 || ctx
                     .manager
                     .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
-                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-                    ctx, table_name,
-                )
+                || ctx.index_is_behind(table_name)
                 || ctx
                     .manager
                     .real_writer_of_began_after(&ctx.snapshot, table_name)
@@ -6021,9 +6018,7 @@ fn try_execute_btree_subtree_range_agg(
                 || ctx
                     .manager
                     .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
-                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-                    ctx, table_name,
-                )
+                || ctx.index_is_behind(table_name)
                 || ctx
                     .manager
                     .real_writer_of_began_after(&ctx.snapshot, table_name)
@@ -6370,9 +6365,7 @@ fn try_execute_btree_subtree_grouped_agg(
                 || ctx
                     .manager
                     .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
-                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-                    ctx, table_name,
-                )
+                || ctx.index_is_behind(table_name)
                 || ctx
                     .manager
                     .real_writer_of_began_after(&ctx.snapshot, table_name)
