@@ -31,8 +31,9 @@ fn call(runtime: &RedDBRuntime, name: &str) -> Result<u64, String> {
     use crate::application::ports::RuntimeEntityPort;
     let rows = runtime.db().store().get_collection("d").expect("d");
     let found = rows.query_all(|row| {
-        row.data.as_row().and_then(|row| row.get_field("id"))
-            == Some(&reddb_types::Value::BigInt(2))
+        use reddb_types::Value::{BigInt, Integer};
+        let id = row.data.as_row().and_then(|row| row.get_field("id"));
+        matches!(id, Some(BigInt(2) | Integer(2)))
     });
     let id = found.first().expect("a version of row 2").logical_id();
     let collection = "d".to_string();
@@ -175,6 +176,75 @@ const KINDS: &[Kind] = &[
         before: 2,
         after: 0,
     },
+    Kind {
+        name: "an update of two rows",
+        setup: &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        ],
+        sql: "UPDATE d SET v = 'new' WHERE id IN (1, 2)",
+        read: "SELECT id FROM d WHERE v = 'new'",
+        before: 0,
+        after: 2,
+    },
+    Kind {
+        name: "a document with a unique index",
+        setup: &[
+            "CREATE DOCUMENT d",
+            "CREATE UNIQUE INDEX d_code ON d (code) USING HASH",
+            r#"INSERT INTO d DOCUMENT VALUES ({"code":1,"v":"a"})"#,
+        ],
+        sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":2,"v":"b"})"#,
+        read: "SELECT code FROM d",
+        before: 1,
+        after: 2,
+    },
+    Kind {
+        name: "two documents",
+        setup: &["CREATE DOCUMENT d"],
+        sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":1}), ({"code":2})"#,
+        read: "SELECT code FROM d",
+        before: 0,
+        after: 2,
+    },
+    Kind {
+        name: "a new document with ON CONFLICT",
+        setup: &[
+            "CREATE DOCUMENT d",
+            "CREATE UNIQUE INDEX d_code ON d (code) USING HASH",
+        ],
+        sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":1,"v":"a"}) ON CONFLICT (code) DO UPDATE SET v = 'b'"#,
+        read: "SELECT code FROM d WHERE v = 'a'",
+        before: 0,
+        after: 1,
+    },
+];
+
+/// These waited without the lock of the store before, but kept the lock of
+/// their table. The log keeps their numbers apart from the epoch of a lane.
+const ONE_ROW: &[Kind] = &[
+    Kind {
+        name: "an update of one row",
+        setup: &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        ],
+        sql: "UPDATE d SET v = 'new' WHERE id = 2",
+        read: "SELECT id FROM d WHERE v = 'new'",
+        before: 0,
+        after: 1,
+    },
+    Kind {
+        name: "an update of one row with a function",
+        setup: &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        ],
+        sql: "UPDATE d SET v = LOWER('NEW') WHERE id = 2",
+        read: "SELECT id FROM d WHERE v = 'new'",
+        before: 0,
+        after: 1,
+    },
 ];
 
 fn prepared(kind: &Kind) -> (tempfile::TempDir, RedDBRuntime) {
@@ -194,7 +264,7 @@ fn assert_rows(runtime: &RedDBRuntime, kind: &Kind, rows: u64, when: &str) {
 
 #[test]
 fn others_write_while_a_statement_waits_for_the_disk() {
-    for kind in KINDS {
+    for kind in KINDS.iter().chain(ONE_ROW) {
         let (_directory, runtime) = prepared(kind);
         paused(&runtime, "d", WaitingForDisk, kind.sql, |_| {
             std::thread::scope(|scope| {
@@ -215,7 +285,7 @@ fn others_write_while_a_statement_waits_for_the_disk() {
 /// The statement releases the lock of its table too, once it is in the log.
 #[test]
 fn others_write_other_rows_of_the_same_table_meanwhile() {
-    for kind in &KINDS[..1] {
+    for kind in [&KINDS[0], &KINDS[2], &ONE_ROW[0], &ONE_ROW[1]] {
         for (sql, read, rows) in [
             (
                 "DELETE FROM d WHERE id = 3",
@@ -267,7 +337,7 @@ fn others_write_other_rows_of_the_same_table_meanwhile() {
 
 #[test]
 fn a_reader_sees_no_change_that_is_not_on_the_disk() {
-    for kind in KINDS {
+    for kind in KINDS.iter().chain(ONE_ROW) {
         for phase in [WaitingForDisk, LoggedBeforeCommit] {
             let (_directory, runtime) = prepared(kind);
             paused(&runtime, "d", phase, kind.sql, |_| {
@@ -285,7 +355,7 @@ fn a_reader_sees_no_change_that_is_not_on_the_disk() {
 
 #[test]
 fn a_kill_leaves_the_whole_statement_or_nothing() {
-    for kind in KINDS {
+    for kind in KINDS.iter().chain(ONE_ROW) {
         // Queued, not yet written: this process holds the only copy.
         let (directory, runtime) = prepared(kind);
         paused(&runtime, "d", WaitingForDisk, kind.sql, |_| {
@@ -355,6 +425,52 @@ fn a_checkpoint_waits_for_a_statement_that_is_on_the_disk() {
     }
 }
 
+/// A writer marks its number while it holds the epoch of its log lane. If it
+/// needed the lock of the store for that, a checkpoint that holds this lock and
+/// wants the epoch would wait for ever.
+#[test]
+fn a_statement_becomes_visible_without_the_lock_of_the_store() {
+    for kind in KINDS {
+        let (_directory, runtime) = prepared(kind);
+        paused(&runtime, "d", LoggedBeforeCommit, kind.sql, |release| {
+            let store = runtime.db().store();
+            let _locked = store.vault_publication_lock.lock();
+            assert_rows(&runtime, kind, kind.before, "during the wait");
+            release();
+            let end = std::time::Instant::now() + LONG / 2;
+            loop {
+                runtime.invalidate_result_cache();
+                if ok(&runtime, 9, kind.read) == kind.after {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end, "{}", kind.name);
+                std::thread::yield_now();
+            }
+        })
+        .unwrap_or_else(|error| panic!("{}: {error}", kind.name));
+    }
+}
+
+/// The flush of any of these statements fails: nothing of it stays.
+#[test]
+fn a_failed_flush_undoes_the_whole_statement() {
+    for kind in KINDS.iter().chain(ONE_ROW) {
+        let (directory, runtime) = prepared(kind);
+        let answer = paused(&runtime, "d", WaitingForDisk, kind.sql, |_| {
+            runtime.db().store().test_fail_wal_flush_after(0);
+        });
+        assert!(answer.is_err(), "{}: {answer:?}", kind.name);
+        assert_rows(&runtime, kind, kind.before, "after the failed flush");
+        assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
+        assert_rows(
+            &killed(directory.path()).1,
+            kind,
+            kind.before,
+            "after a kill",
+        );
+    }
+}
+
 /// The saved index still has the entry of the deleted row. Its key is free.
 #[test]
 fn a_kill_before_the_index_entries_are_removed_frees_the_key() {
@@ -389,11 +505,11 @@ fn a_kill_before_the_index_entries_are_removed_frees_the_key() {
 }
 
 /// Whoever wants the same row waits, then finds what it finds after a
-/// deletion that ended before it.
+/// statement that ended before it.
 #[test]
-fn writers_of_a_row_that_is_being_deleted_wait() {
-    let table = &KINDS[0];
-    for (begin, sql) in [
+fn writers_of_a_row_that_is_being_written_wait() {
+    let tables = [&KINDS[0], &KINDS[2], &ONE_ROW[0], &ONE_ROW[1]];
+    let cases = [
         (true, "UPDATE d SET v = 'x' WHERE id = 2"),
         (true, "UPDATE d SET v = 'x' WHERE id IN (2, 3)"),
         (true, "DELETE FROM d WHERE id = 2"),
@@ -407,7 +523,11 @@ fn writers_of_a_row_that_is_being_deleted_wait() {
             false,
             "INSERT INTO d (id, v) VALUES (2, 'x') ON CONFLICT (id) DO UPDATE SET v = 'x'",
         ),
-    ] {
+    ];
+    let cases = tables
+        .iter()
+        .flat_map(|table| cases.iter().map(move |(begin, sql)| (*table, *begin, *sql)));
+    for (table, begin, sql) in cases {
         let start = |runtime: &RedDBRuntime| {
             if begin {
                 ok(runtime, 2, "BEGIN");
@@ -436,9 +556,9 @@ fn writers_of_a_row_that_is_being_deleted_wait() {
         paused(&runtime, "d", WaitingForDisk, table.sql, |release| {
             answer = Some(waits(&runtime, sql, release));
         })
-        .expect("deletion");
+        .expect(table.name);
         let found = end(&runtime, answer.expect("answer"));
-        assert_eq!(found, expected, "{sql}, in a transaction: {begin}");
+        assert_eq!(found, expected, "{}, {sql}, begin: {begin}", table.name);
         let copy = killed(directory.path()).1;
         assert_eq!(
             ok(&copy, 9, "SELECT id FROM d"),

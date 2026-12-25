@@ -223,7 +223,17 @@ impl DeferredUpdates {
         Self
     }
 
-    fn commit(self) {
+    fn begin_confirming(&self) {
+        DEFERRED_UPDATES.with(|slot| {
+            for pending in slot.borrow().iter().flatten() {
+                pending.update.begin_confirming();
+            }
+        });
+    }
+
+    /// Only marks the numbers of the updates as committed. The caller may hold
+    /// the epoch of a log lane, so this takes no lock of the store.
+    fn commit(&self) {
         DEFERRED_UPDATES.with(|slot| {
             for mut pending in slot.borrow_mut().take().expect("update WAL scope") {
                 let update = &pending.update;
@@ -272,12 +282,22 @@ impl Drop for DeferredUpdates {
     fn drop(&mut self) {
         let pending = DEFERRED_UPDATES.with(|slot| slot.borrow_mut().take());
         if let Some(pending) = pending {
+            // Undoing needs the lock of the store.
+            for pending in &pending {
+                pending.update.end_confirming();
+            }
             for update in pending.into_iter().rev() {
                 drop(update);
             }
         }
     }
 }
+
+/// A chunk of rows that all get a new version, in the collection of this name.
+/// The caller keeps their row locks and the definition lock until the indexes
+/// have the new rows. The function releases the row constraint lock of the
+/// table; it runs once the chunk is in the log, before the wait for the disk.
+pub(crate) type LockedRows<'a, 'b> = (&'a str, &'b mut dyn FnMut());
 
 pub(crate) fn autocommit_update_capture_available() -> bool {
     DEFERRED_UPDATES.with(|slot| slot.borrow().is_some())
@@ -489,10 +509,16 @@ impl RedDBRuntime {
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
         let store = self.db().store();
+        let rows_of = document.map(|query| query.table.as_str());
         let document = document.filter(|query| {
             query.values.len().max(query.value_exprs.len()) == 1 && query.on_conflict.is_none()
         });
         let _document_writer = document.map(|_| store.track_document_writer());
+        // The definition of the collection stays as it is during the wait. The
+        // definition lock comes before the lock of the store.
+        let topology = rows_of
+            .filter(|_| !store.vault_publication_lock.is_owned_by_current_thread())
+            .map(|table| self.index_store_ref().collection_topology_lock(table));
         let capture = DmlWalCapture::begin(self, false);
         let result = f();
         let CapturedDmlWal {
@@ -505,29 +531,22 @@ impl RedDBRuntime {
         }
         #[cfg(test)]
         crate::runtime::insert_wait::run_before_commit()?;
-        let simple_document = document.filter(|query| {
-            graph_writer.is_none()
+        // Another `INSERT` of one of these keys waits for this transaction.
+        // The updates of an `ON CONFLICT` no longer have their row locks.
+        let rows_of = rows_of.filter(|_| {
+            topology.is_some()
+                && graph_writer.is_none()
                 && !deletions.has_pending()
                 && DEFERRED_UPDATES.with(|slot| slot.borrow().as_ref().is_some_and(Vec::is_empty))
-                && !store.vault_publication_lock.is_owned_by_current_thread()
-                && matches!(
-                    self.replication_role(),
-                    crate::replication::ReplicationRole::Standalone
-                )
-                && !self.has_cluster_coordinator()
-                && self.primary_replication().is_none()
-                && !self.insert_may_emit_events(query)
-                && !self.needs_constraint_publication(&query.table)
-                && !self.index_store_ref().has_unique_index(&query.table)
-                && matches!(self.vcs_is_versioned(&query.table), Ok(false))
         });
+        let _topology = topology.as_ref().map(|lock| lock.read_recursive());
         let mut pending = None;
         let published = deletions
             .publish(self, || {
                 updates.prepare()?;
-                if simple_document
-                    .is_some_and(|q| store.can_group_document_insert(&q.table, &actions))
-                {
+                if rows_of.is_some_and(|table| {
+                    actions.only_write_rows_of(table) && self.may_wait_unlocked(table)
+                }) {
                     // The outer delete scope and the nested enqueue fence must
                     // both be gone before waiting for other document writers.
                     pending = store
@@ -558,9 +577,7 @@ impl RedDBRuntime {
                             pause();
                         }
                     });
-                    append
-                        .complete_before_visible(|| writer.commit())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    self.wait_for_disk(rows_of.unwrap_or_default(), append, || writer.commit())?;
                 }
                 Ok(())
             });
@@ -782,6 +799,32 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// Waits until the changes of a statement on `collection` are on the disk,
+    /// then lets `commit` mark its numbers. The caller has released the lock
+    /// of the store.
+    fn wait_for_disk(
+        &self,
+        _collection: &str,
+        pending: crate::storage::unified::PendingResultCacheAppend,
+        commit: impl FnOnce(),
+    ) -> RedDBResult<()> {
+        #[cfg(test)]
+        self.index_store_ref().mutation_test_hook(
+            _collection,
+            super::index_store::MutationTestPhase::WaitingForDisk,
+        );
+        pending
+            .complete_before_visible(|| {
+                #[cfg(test)]
+                self.index_store_ref().mutation_test_hook(
+                    _collection,
+                    super::index_store::MutationTestPhase::LoggedBeforeCommit,
+                );
+                commit();
+            })
+            .map_err(|error| RedDBError::Internal(error.to_string()))
+    }
+
     /// Whether a statement on `collection` may release the lock of the store,
     /// which it holds once, before it waits for the disk. Keys and queues
     /// change their rows without the row locks that others would wait for.
@@ -830,7 +873,12 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_deferred_store_wal(capture_autocommit_events, CheckpointBoundary::Statement, f)
+        self.with_deferred_store_wal(
+            capture_autocommit_events,
+            CheckpointBoundary::Statement,
+            None,
+            f,
+        )
     }
 
     /// One chunk of a statement that is already running. The statement took
@@ -839,6 +887,7 @@ impl RedDBRuntime {
     /// collection is one a checkpoint should not be left to copy.
     pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
         &self,
+        locked_rows: Option<LockedRows<'_, '_>>,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let boundary = if CHUNKS_CHECKPOINT_BY_VOLUME.with(|allowed| allowed.get()) {
@@ -846,7 +895,7 @@ impl RedDBRuntime {
         } else {
             CheckpointBoundary::Growth
         };
-        self.with_deferred_store_wal(true, boundary, f)
+        self.with_deferred_store_wal(true, boundary, locked_rows, f)
     }
 
     /// Decide, for the chunks a statement is about to write, whether a
@@ -865,6 +914,7 @@ impl RedDBRuntime {
         &self,
         capture_autocommit_events: bool,
         boundary: CheckpointBoundary,
+        locked_rows: Option<LockedRows<'_, '_>>,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
@@ -888,12 +938,27 @@ impl RedDBRuntime {
             self.flush_deferred_cache_invalidation();
             return result;
         }
+        let locked_rows =
+            locked_rows.filter(|_| graph_writer.is_none() && !deletions.has_pending());
+        let mut pending = None;
+        let mut confirming = false;
         let published = deletions.publish(self, || {
             updates.prepare()?;
-            self.inner
-                .db
-                .snapshot()
-                .store()
+            let store = self.inner.db.snapshot().store();
+            if locked_rows.as_ref().is_some_and(|(table, _)| {
+                actions.only_write_rows_of(table) && self.may_wait_unlocked(table)
+            }) {
+                updates.begin_confirming();
+                confirming = true;
+                pending = store
+                    .enqueue_deferred_store_wal_actions(actions)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                if pending.is_none() {
+                    updates.commit();
+                }
+                return Ok(());
+            }
+            store
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             if let Some(writer) = &mut graph_writer {
@@ -902,7 +967,19 @@ impl RedDBRuntime {
             updates.commit();
             Ok(())
         });
-        self.flush_deferred_cache_invalidation();
+        let published = published.and_then(|()| match (pending, locked_rows) {
+            (Some((append, _)), Some((table, unlock_table))) => {
+                unlock_table();
+                self.wait_for_disk(table, append, || updates.commit())
+            }
+            _ => Ok(()),
+        });
+        // This may need the lock of the store, which whoever waits for these
+        // rows may hold. `flush_update_chunk` does it once nobody waits.
+        if published.is_err() || !confirming {
+            drop(updates);
+            self.flush_deferred_cache_invalidation();
+        }
         published?;
         result
     }
@@ -2020,16 +2097,11 @@ mod b109a_document_mvcc_tests {
         store.set_collection_async_window_ms("docs", Some(10));
         exec_conn(&rt, 1, B138_INSERT);
         store.set_collection_async_window_ms("docs", None);
-        exec_conn(
-            &rt,
-            1,
-            &format!(r#"{B138_INSERT}, ({{"doc_id":2,"score":20}})"#),
-        );
         exec_conn(&rt, 1, "BEGIN");
         exec_conn(&rt, 1, B138_INSERT);
         exec_conn(&rt, 1, "ROLLBACK");
         DOCUMENT_BEFORE_WAIT.with(|hook| assert!(hook.take().is_some()));
-        assert_eq!(doc_tuples(&exec_conn(&rt, 1, B138_READ)).len(), 5);
+        assert_eq!(doc_tuples(&exec_conn(&rt, 1, B138_READ)).len(), 3);
     }
 
     fn verify_rr_cycle(rt: &RedDBRuntime, insert_id: i64, update_id: i64, delete_id: i64) {
