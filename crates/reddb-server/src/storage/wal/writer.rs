@@ -460,6 +460,11 @@ impl<V: Vfs> WalWriter<V> {
         } else if prefer_v4 {
             header_marked = true;
             raw.write_all(&reddb_file::encode_marked_wal_file_header())?;
+            // Before the zeros: the disk could get only those in a power cut,
+            // and zeros in place of the header are damage.
+            if !fs_profile.is_volatile {
+                raw.sync_all()?;
+            }
             let target = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
             Self::zero_fill_range(&mut raw, reddb_file::WAL_FILE_HEADER_BYTES as u64, target)?;
             if !fs_profile.is_volatile {

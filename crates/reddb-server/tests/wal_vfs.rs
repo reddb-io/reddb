@@ -516,6 +516,25 @@ fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
     }
 }
 
+/// Also a log that a power cut left with zeros only.
+#[test]
+fn a_new_log_has_its_header_on_the_disk_before_the_zeros() {
+    let header = reddb_file::encode_marked_wal_file_header();
+    for left in [&[][..], &[0; 8]] {
+        let vfs = RecordingVfs::default();
+        vfs.state.lock().unwrap().bytes = left.to_vec();
+        drop(WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap());
+        let state = vfs.state.lock().unwrap();
+        let writes = |event: &Event| matches!(event, Event::Write(_));
+        let first = state.events.iter().position(writes).expect("a write");
+        assert_eq!(state.events[first], Event::Write(header.to_vec()));
+        assert_eq!(state.events[first + 1], Event::Sync);
+        assert!(matches!(&state.events[first + 2], Event::Write(zeros)
+            if zeros.iter().all(|byte| *byte == 0)));
+        assert_eq!(state.on_disk[..8], header);
+    }
+}
+
 /// A cut inside of a block zeroes the rest of the block, and the disk can get
 /// these zeros before the new length: zeros in front of old records.
 #[test]
