@@ -51,7 +51,7 @@ impl RedDBRuntime {
             return Ok(DeleteBatchResult::default());
         }
 
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
+        let _indexed_mutation = self.begin_row_mutation(collection);
 
         let store = self.db().store();
         let Some(manager) = store.get_collection(collection) else {
@@ -87,7 +87,8 @@ impl RedDBRuntime {
         };
         // Lock order remains topology, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
-        let active_xid = self.write_xid(collection);
+        // In a transaction, no other row than these can be deleted.
+        let active_xid = self.write_xid_closing(collection, ids.iter().copied());
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
         let published = self.primary_replication().is_some()
@@ -227,7 +228,9 @@ impl RedDBRuntime {
                 let scratch_bytes = (matched_ids.len() * std::mem::size_of::<EntityId>()) as u64;
                 reservations.admit_growth(scratch_bytes, "delete")?;
                 let _admission = self.index_store_ref().admit_mutation();
-                let stamp = self.snapshot_manager().begin_in(collection);
+                let stamp = self.snapshot_manager().begin_listed_in(collection);
+                self.snapshot_manager()
+                    .will_close(stamp, collection, matched_ids.iter().copied());
                 let missed = manager.set_xmax_batch_growing_in_place(&matched_ids, stamp, None);
                 debug_assert!(
                     missed.is_empty(),

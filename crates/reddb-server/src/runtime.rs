@@ -2163,6 +2163,7 @@ mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
 pub(crate) mod chunk_list;
+pub(crate) mod closed_rows;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;
@@ -2313,6 +2314,8 @@ mod startup_io_budget;
 pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
 #[cfg(test)]
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
+#[cfg(test)]
+mod closed_rows_tests;
 #[cfg(test)]
 mod cold_keyed_models;
 #[cfg(test)]

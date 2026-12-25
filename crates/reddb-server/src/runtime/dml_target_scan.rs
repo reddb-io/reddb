@@ -99,6 +99,17 @@ fn integer_range<'a>(filter: &'a Filter, table: &str) -> Option<(&'a str, RangeI
     }
 }
 
+/// The entries of the indexes of the declared table `table` that can match
+/// `filter`, or `None` if no index helps.
+pub(super) fn table_index_candidates(
+    runtime: &RedDBRuntime,
+    table: &str,
+    filter: &Filter,
+) -> RedDBResult<Option<HashCandidates>> {
+    DmlTargetScan::with_update_target(runtime, table, Some(filter), None, UpdateTarget::Rows)
+        .lookup_index(filter)
+}
+
 impl<'a> DmlTargetScan<'a> {
     pub(super) fn new(
         runtime: &'a RedDBRuntime,
@@ -303,6 +314,26 @@ impl<'a> DmlTargetScan<'a> {
                     {
                         return result;
                     }
+                }
+            }
+        }
+
+        // The indexes alone cannot answer. Together with the versions that the
+        // writers of this table closed they can.
+        if can_retry
+            && !reads_tags
+            && self.limit.is_none()
+            && self.declares_table()
+            && query_exec::runtime_indexes_queryable(self.table, index_store)
+        {
+            if let (Some(context), Some(filter)) = (snapshot.as_ref(), self.filter) {
+                let rows = manager.count();
+                let candidates =
+                    super::closed_rows::candidates(index_store, context, self.table, rows, || {
+                        self.lookup_index(filter)
+                    });
+                if let Some(ids) = candidates {
+                    return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
                 }
             }
         }
@@ -709,6 +740,19 @@ impl<'a> DmlTargetScan<'a> {
             combined.dedup();
         }
         Ok(Some(combined.into()))
+    }
+
+    /// Whether the target holds the rows of a declared table and nothing else.
+    fn declares_table(&self) -> bool {
+        matches!(self.target, None | Some(UpdateTarget::Rows))
+            && (self.declared_table
+                || self
+                    .runtime
+                    .db()
+                    .collection_contract_arc(self.table)
+                    .is_some_and(|contract| {
+                        contract.declared_model == crate::catalog::CollectionModel::TABLE
+                    }))
     }
 
     fn try_integer_primary_key_range(

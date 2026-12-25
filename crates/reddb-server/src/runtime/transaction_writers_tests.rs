@@ -1,6 +1,7 @@
 //! Reads by index in a transaction while others change the same table (B-715).
 //! Every answer is compared with a full read of the same snapshot.
 
+use super::closed_rows::LISTED_READS;
 use super::index_store::MutationTestPhase;
 use super::transaction_index_tests::{first_rows, Server, READS_BY_INDEX, SETUPS};
 use reddb_types::Value;
@@ -9,9 +10,9 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 /// `id`, `v` and `owner` of the rows of `items`.
-type Rows = Vec<(i64, i64, i64)>;
+pub(super) type Rows = Vec<(i64, i64, i64)>;
 
-fn rows(server: &Server, connection: u64, condition: &str) -> Rows {
+pub(super) fn rows(server: &Server, connection: u64, condition: &str) -> Rows {
     let sql = format!("SELECT id, v, owner FROM items WHERE {condition}");
     let answer = server
         .try_run(connection, &sql)
@@ -113,10 +114,11 @@ fn eight_writers_read_what_their_snapshot_holds() {
     const TRANSACTIONS: usize = 25;
     for (setup, (method, on_disk)) in SETUPS.into_iter().enumerate() {
         let server = Server::start(method, on_disk);
-        let by_index = AtomicUsize::new(0);
+        let (by_index, by_list) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let running = AtomicUsize::new(WRITERS as usize);
         std::thread::scope(|scope| {
-            let (server, by_index, running) = (&server, &by_index, &running);
+            let (server, by_index, by_list) = (&server, &by_index, &by_list);
+            let running = &running;
             /// Also when a writer panics, so that the test ends.
             struct Done<'a>(&'a AtomicUsize);
             impl Drop for Done<'_> {
@@ -133,6 +135,7 @@ fn eight_writers_read_what_their_snapshot_holds() {
                         one_transaction(server, 10 + writer, &mut random, &mut new_id);
                     }
                     by_index.fetch_add(READS_BY_INDEX.get(), Ordering::SeqCst);
+                    by_list.fetch_add(LISTED_READS.get(), Ordering::SeqCst);
                 });
             }
             // Statements without a transaction, checkpoints and the removal of
@@ -161,8 +164,12 @@ fn eight_writers_read_what_their_snapshot_holds() {
                 }
             });
         });
-        let by_index = by_index.load(Ordering::SeqCst);
-        println!("WRITERS {method}, on disk: {on_disk}: {by_index} reads by index");
+        let (by_index, by_list) = (by_index.into_inner(), by_list.into_inner());
+        println!("WRITERS {method}, on disk: {on_disk}: {by_index} reads by index, {by_list} with the list");
+        assert!(
+            by_list > 0,
+            "{method}, on disk: {on_disk}: no read used the list"
+        );
         for v in 0..12 {
             let (one, every) = conditions(1, 0, v, 0);
             assert_eq!(rows(&server, 1, &one), rows(&server, 1, &every), "{one}");

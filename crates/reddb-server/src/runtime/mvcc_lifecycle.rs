@@ -1620,7 +1620,7 @@ impl RedDBRuntime {
         previous_xmax: u64,
         _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
     ) -> RedDBResult<()> {
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
+        let _indexed_mutation = self.begin_row_mutation(collection);
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.snapshot_manager().note_undoing(xid);
@@ -1956,6 +1956,64 @@ impl RedDBRuntime {
             .writer_xid(current_connection_id())?;
         self.snapshot_manager().will_change(xid, collection);
         Some(xid)
+    }
+
+    /// [`write_xid`](Self::write_xid) for a change that closes the row
+    /// versions `closes` and no other, or none at all. A reader that still
+    /// needs one of them finds it although the indexes have lost it.
+    pub(crate) fn write_xid_closing<I>(
+        &self,
+        collection: &str,
+        closes: I,
+    ) -> Option<crate::storage::transaction::snapshot::Xid>
+    where
+        I: IntoIterator<Item = crate::storage::EntityId>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let xid = self
+            .inner
+            .transaction_state
+            .writer_xid(current_connection_id())?;
+        let manager = self.snapshot_manager();
+        manager.will_change_listed(xid, collection);
+        manager.will_close(xid, collection, closes);
+        Some(xid)
+    }
+
+    /// Marks `collection` while one of its writers that lists what it closes
+    /// changes its index entries. Only the rows of a table are listed.
+    pub(crate) fn begin_row_mutation(
+        &self,
+        collection: &str,
+    ) -> super::index_store::IndexedMutationGuard<'_> {
+        let indexes = self.index_store_ref();
+        if self
+            .db()
+            .collection_contract_arc(collection)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::TABLE
+            })
+        {
+            indexes.begin_listed_mutation(collection)
+        } else {
+            indexes.begin_indexed_mutation(collection)
+        }
+    }
+
+    /// Marks the time between the commit of the first of `applied` and the
+    /// last of their index entries, for autocommit UPDATEs.
+    pub(crate) fn begin_update_publication(
+        &self,
+        collection: &str,
+        applied: &[crate::application::entity::AppliedEntityMutation],
+    ) -> Option<super::index_store::IndexedMutationGuard<'_>> {
+        let first = applied
+            .iter()
+            .find_map(|item| item.autocommit_update.as_ref())?;
+        Some(
+            self.index_store_ref()
+                .begin_update_publication(collection, first.xid),
+        )
     }
 
     pub(crate) fn own_transaction_xids(&self) -> std::collections::HashSet<u64> {
