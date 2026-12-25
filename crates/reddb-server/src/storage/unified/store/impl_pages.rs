@@ -386,6 +386,9 @@ pub(super) fn checkpoint_kill_point(point: &str) {
 thread_local! {
     static AT_CHECKPOINT_POINT: std::cell::RefCell<Option<AtCheckpointPoint>> = const { std::cell::RefCell::new(None) };
     static CHECKPOINT_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs when this thread's next checkpoint has shut reads out of the map
+    /// of the trees, before it replaces the map and the versions.
+    pub(super) static TREES_CLOSED_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static AFTER_REGISTRY_ROOTS: std::cell::Cell<Option<fn(&UnifiedStore)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -4530,6 +4533,10 @@ impl UnifiedStore {
             }
         }
         let mut btree_indices = btree_indices.close();
+        #[cfg(test)]
+        if let Some(hook) = TREES_CLOSED_HOOK.take() {
+            hook();
+        }
         *btree_indices = rebuilt_indices;
         *self.key_indices.write() = rebuilt_keys;
         drop(previous_versions);
