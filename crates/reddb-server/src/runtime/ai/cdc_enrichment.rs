@@ -700,7 +700,7 @@ impl RedDBRuntime {
             let detections_json = detections_to_json(&result.detections);
             self.patch_derived_fields(PatchEntityInput {
                 collection: collection.to_string(),
-                id: entity.id,
+                id: entity.logical_id(),
                 payload: vision_detections_payload(detections_json),
                 operations: Vec::new(),
             })?;

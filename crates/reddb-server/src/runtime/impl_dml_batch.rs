@@ -46,10 +46,34 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         ids: &[EntityId],
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
+        capture_pre_images: bool,
+        capture_returning: bool,
+    ) -> RedDBResult<DeleteBatchResult> {
+        self.delete_entities_batch_holding(
+            collection,
+            ids,
+            topology_guard,
+            filter,
+            capture_pre_images,
+            capture_returning,
+            None,
+        )
+    }
+
+    /// [`Self::delete_entities_batch`] for a caller that holds the row already.
+    /// `ids` is then the version it has read.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delete_entities_batch_holding(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
         _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
         capture_returning: bool,
+        held: Option<super::row_reservation::HeldRow<'_>>,
     ) -> RedDBResult<DeleteBatchResult> {
         if ids.is_empty() {
             return Ok(DeleteBatchResult::default());
@@ -69,7 +93,16 @@ impl RedDBRuntime {
             .iter()
             .map(|&id| ClosedVersion { id, row: None })
             .collect();
-        let (row_locks, _row_reservations) = if bulk_table_lock {
+        let (row_locks, _row_reservations) = if let Some(held) = held {
+            debug_assert_eq!(ids.len(), 1, "one row is held");
+            for version in &mut closes {
+                version.row = manager.get_with(version.id, |entity| entity.logical_id());
+            }
+            (
+                super::delete_publication::DeleteLocks::PerRow(held.locks),
+                held.reservation,
+            )
+        } else if bulk_table_lock {
             let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
             let reservations = self.reserve_table_bulk_write(collection)?;
             (
@@ -663,22 +696,7 @@ impl RedDBRuntime {
             );
         }
 
-        // The rows are stored. If one of them can't get its entries, the
-        // others still do, and no query uses these indexes any more. The check
-        // of a UNIQUE key still reads them.
-        let mut refreshed = Ok(());
-        for item in applied {
-            if let Err(error) = self.refresh_update_secondary_indexes(item) {
-                self.index_store_ref()
-                    .mark_collection_incomplete(&item.collection);
-                refreshed = refreshed.and(Err(error));
-            }
-        }
-        if refreshed.is_err() {
-            self.invalidate_plan_cache();
-            self.invalidate_result_cache();
-        }
-        refreshed?;
+        self.refresh_indexes_of_updates(applied)?;
 
         drop(topology_guard);
         #[cfg(test)]
@@ -714,6 +732,28 @@ impl RedDBRuntime {
             records.send()?;
         }
         Ok(lsns)
+    }
+
+    /// The index entries of changed rows. The rows are stored. If one of them
+    /// can't get its entries, the others still do, and no query uses these
+    /// indexes any more. The check of a UNIQUE key still reads them.
+    pub(crate) fn refresh_indexes_of_updates(
+        &self,
+        applied: &[AppliedEntityMutation],
+    ) -> RedDBResult<()> {
+        let mut refreshed = Ok(());
+        for item in applied {
+            if let Err(error) = self.refresh_update_secondary_indexes(item) {
+                self.index_store_ref()
+                    .mark_collection_incomplete(&item.collection);
+                refreshed = refreshed.and(Err(error));
+            }
+        }
+        if refreshed.is_err() {
+            self.invalidate_plan_cache();
+            self.invalidate_result_cache();
+        }
+        refreshed
     }
 
     /// Stores new versions and logs what the replicas get for them in the same
