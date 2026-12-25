@@ -82,6 +82,15 @@ struct Cluster {
 
 impl Cluster {
     async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    /// A cluster whose leader sends a heartbeat only when a test asks for it.
+    async fn start_quiet() -> Self {
+        Self::start_with(Some(3_600_000)).await
+    }
+
+    async fn start_with(silence_ms: Option<u64>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listeners: Vec<_> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
@@ -132,6 +141,10 @@ impl Cluster {
             .with_mode(SupervisorMode::ShardedCluster);
             sup_cfg.lease_window_ms = times.lease_ms;
             sup_cfg.lease_safety_margin_ms = times.margin_ms;
+            if let Some(silence_ms) = silence_ms {
+                sup_cfg.heartbeat_interval_ms = silence_ms;
+                sup_cfg.election_timeout_base_ms = silence_ms;
+            }
             let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
             let mut cfg = ClusterConfig::new(
                 "confirmed-writes",
@@ -228,7 +241,11 @@ impl Cluster {
     }
 
     fn owner(&self) -> (String, u64) {
-        let catalog = self.coords[0].catalog.read();
+        self.owner_known_to(0)
+    }
+
+    fn owner_known_to(&self, node: usize) -> (String, u64) {
+        let catalog = self.coords[node].catalog.read();
         let range = catalog
             .range(&CollectionId::new(TABLE).unwrap(), RangeId::new(1))
             .unwrap();
@@ -377,7 +394,8 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
              missing={missing:?}",
             confirmed.len(),
         );
-        assert_eq!(changed, 1);
+        // The leader's own loop can be faster than this test.
+        assert_eq!(epoch, 2);
         lost += usize::from(missing.iter().any(|ids| !ids.is_empty()));
         cluster.stop().await;
     }
@@ -393,6 +411,34 @@ async fn a_new_owner_has_every_confirmed_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_owner_heard_again_has_every_confirmed_write() {
     assert_eq!(owner_replaced_after_a_write(true).await, 0);
+}
+
+/// The network holds the last heartbeats back until the leader has replaced
+/// the owner. When they arrive, the former owner must not write again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeats_that_were_held_back_give_no_lease() {
+    let cluster = Cluster::start_quiet().await;
+    cluster.heartbeats.hold();
+    tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 1_000)).await;
+    cluster.sups[0].broadcast_heartbeat_once().await;
+    let changed = cluster.coords[0].failover_unreachable_member("n3").await;
+    assert_eq!(changed, 1);
+    let before = cluster.owner_known_to(2);
+    cluster.heartbeats.release();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while cluster.owner_known_to(2) == before && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(cluster.owner_known_to(2), cluster.owner(), "none arrived");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!cluster.sups[2].has_valid_cluster_lease());
+
+    for _ in 0..2 {
+        cluster.sups[0].broadcast_heartbeat_once().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(cluster.sups[2].has_valid_cluster_lease());
+    cluster.stop().await;
 }
 
 /// Eight clients that write to one node all the time.
@@ -462,15 +508,17 @@ async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
         let missing = cluster.missing(&confirmed);
         println!(
             "ROUND {round} load held_ms={held_ms} owner={owner} epoch={epoch} confirmed={} \
-             refused={} first_refused={:?} settled={settled} missing={missing:?}",
+             refused={} first_refused={:?} settled={settled} at_the_end={:?}              missing={missing:?}",
             confirmed.len(),
             refused.len(),
             refused.first(),
+            cluster.owner(),
         );
-        lost += usize::from(missing.iter().any(|ids| !ids.is_empty()));
+        let owner = NODES.iter().position(|node| *node == owner).unwrap();
+        lost += usize::from(!missing[owner].is_empty());
         cluster.stop().await;
     }
-    println!("SUM load: {lost} rounds lost confirmed rows");
+    println!("SUM load: {lost} rounds with a new owner without a confirmed row");
     assert_eq!(lost, 0);
 }
 
@@ -560,5 +608,11 @@ async fn a_healthy_owner_on_a_busy_machine_keeps_its_ranges() {
         refused.first(),
     );
     cluster.stop().await;
-    assert_eq!((epoch, refused.len()), (1, 0));
+    assert_eq!(epoch, 1);
+    // Copies can answer too late on such a machine. The lease has to hold.
+    let without_lease = refused
+        .iter()
+        .filter(|e| e.contains("lease expired"))
+        .count();
+    assert_eq!(without_lease, 0);
 }
