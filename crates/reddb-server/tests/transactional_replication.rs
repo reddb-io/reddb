@@ -2058,7 +2058,7 @@ const AUDIT: &[(&str, &[&str], &[&str], &str)] = &[
     ("versioned delete", &["CREATE TABLE c (id INT, n INT)", "ALTER TABLE c SET VERSIONED = true"], &["INSERT INTO c (id, n) VALUES (1, 1)"], "DELETE FROM c WHERE id = 1"),
     ("versioned document", &["CREATE DOCUMENT c", "ALTER TABLE c SET VERSIONED = true"], &["INSERT INTO c DOCUMENT VALUES ({id: 1, n: 1})"], "INSERT INTO c DOCUMENT VALUES ({id: 2, n: 1})"),
     ("merge into", &["CREATE TABLE c (id INT, n INT)", "CREATE TABLE d (id INT, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1)", "INSERT INTO d (id, n) VALUES (1, 5), (2, 6)"], "MERGE INTO c USING d ON c.id = d.id WHEN MATCHED THEN UPDATE SET n = d.n WHEN NOT MATCHED THEN INSERT (id, n) VALUES (d.id, d.n)"),
-    ("cascade", &["CREATE TABLE d (id INT PRIMARY KEY)", "CREATE TABLE c (id INT, d INT REFERENCES d(id) ON DELETE CASCADE)"], &["INSERT INTO d (id) VALUES (1), (2)", "INSERT INTO c (id, d) VALUES (1, 1), (2, 2)"], "DELETE FROM d WHERE id = 1"),
+    ("cascade", &["CREATE TABLE d (id INT PRIMARY KEY)", "CREATE TABLE c (id INT, d INT, FOREIGN KEY (d) REFERENCES d (id) ON DELETE CASCADE)"], &["INSERT INTO d (id) VALUES (1), (2)", "INSERT INTO c (id, d) VALUES (1, 1), (2, 2)"], "DELETE FROM d WHERE id = 1"),
     ("truncate", &["CREATE TABLE c (id INT, n INT)"], &["INSERT INTO c (id, n) VALUES (1, 1), (2, 2)"], "TRUNCATE COLLECTION c"),
     ("truncate queue", &["CREATE QUEUE c"], &["QUEUE PUSH c 'a'"], "TRUNCATE COLLECTION c"),
     ("queue purge", &["CREATE QUEUE c"], &["QUEUE PUSH c 'a'"], "QUEUE PURGE c"),
@@ -2103,6 +2103,62 @@ fn audit_rows(runtime: &RedDBRuntime) -> Rows {
     rows
 }
 
+#[cfg(debug_assertions)]
+fn changed(before: &Rows, now: &Rows) -> Vec<String> {
+    let mut found = Vec::new();
+    for (name, rows) in now {
+        for (id, row) in rows {
+            match before.get(name).and_then(|rows| rows.get(id)) {
+                None => found.push(format!("+{name}/{id}")),
+                Some(old) if old != row => {
+                    let at = old
+                        .bytes()
+                        .zip(row.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let from = (0..=at.saturating_sub(20))
+                        .rev()
+                        .find(|n| row.is_char_boundary(*n) && old.is_char_boundary(*n))
+                        .unwrap_or(0);
+                    found.push(format!(
+                        "~{name}/{id} {} => {}",
+                        old[from..].chars().take(60).collect::<String>(),
+                        row[from..].chars().take(60).collect::<String>()
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    for (name, rows) in before {
+        for id in rows.keys() {
+            if !now.get(name).is_some_and(|rows| rows.contains_key(id)) {
+                found.push(format!("-{name}/{id}"));
+            }
+        }
+    }
+    found
+}
+
+#[cfg(debug_assertions)]
+fn fill_ids(primary: &RedDBRuntime, sql: &str) -> String {
+    let mut sql = sql.to_string();
+    for which in ["first", "last"] {
+        let mark = format!("{{{which}:c}}");
+        if sql.contains(&mark) {
+            let rows = audit_rows(primary);
+            let mut ids = rows["c"].keys().copied();
+            let id = if which == "first" {
+                ids.next()
+            } else {
+                ids.last()
+            };
+            sql = sql.replace(&mark, &id.unwrap().to_string());
+        }
+    }
+    sql
+}
+
 #[test]
 #[cfg(debug_assertions)]
 fn audit_of_every_command() {
@@ -2115,30 +2171,24 @@ fn audit_of_every_command() {
                 RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
             let ready = (|| -> Result<(Rows, String), String> {
                 let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
-                let fill = |sql: &str| {
-                    let mut sql = sql.to_string();
-                    for which in ["first", "last"] {
-                        let mark = format!("{{{which}:c}}");
-                        if sql.contains(&mark) {
-                            let rows = audit_rows(&primary);
-                            let ids: Vec<u64> = rows["c"].keys().copied().collect();
-                            let id = if which == "first" {
-                                ids[0]
-                            } else {
-                                ids[ids.len() - 1]
-                            };
-                            sql = sql.replace(&mark, &id.to_string());
-                        }
-                    }
-                    sql
-                };
-                for sql in setup.iter().chain(*seed) {
+                for sql in *setup {
+                    primary
+                        .execute_query(sql)
+                        .map_err(|error| format!("{sql}: {error}"))?;
+                }
+                drop(primary);
+                let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+                let fill = |sql: &str| fill_ids(&primary, sql);
+                for sql in *seed {
                     let sql = fill(sql);
                     primary
                         .execute_query(&sql)
                         .map_err(|error| format!("{sql}: {error}"))?;
                 }
-                Ok((audit_rows(&primary), fill(command)))
+                let command = fill(command);
+                drop(primary);
+                let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+                Ok((audit_rows(&primary), command))
             })();
             let (before, command) = match ready {
                 Ok(ready) => ready,
@@ -2195,7 +2245,8 @@ fn audit_of_every_command() {
                 _ => "look",
             };
             lines.push(format!(
-                "{name:20} {point:11} {verdict:10} kept {kept} same {same} data same {} errors {:?} here {:?} there {:?}",
+                "{name:20} {point:11} {verdict:10} kept {kept} same {same} changed {:?} data same {} errors {:?} here {:?} there {:?}",
+                changed(&before, &here),
                 here == there,
                 errors.first(),
                 if verdict == "ok" { Vec::new() } else { ids(&here) },
