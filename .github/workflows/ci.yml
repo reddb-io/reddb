@@ -10,86 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  old:
-    name: Hang before
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 0bf981386a8e9b2660f1ac47b6ccee906f980e3a
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: gdb
-        if: always()
-        run: 'command -v gdb || (sudo apt-get update -qq && sudo apt-get install -y -qq gdb)'
-      - name: Build
-        if: always()
-        run: 'B=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json 2>/dev/null | jq -r ''select(.executable != null and .target.kind[0] != "bin") | .executable'' | tail -1); echo BIN $B; echo $B > bin.txt; test -x $B'
-      - name: Times
-        if: always()
-        run: 'for i in 1 2 3; do $(cat bin.txt) --exact runtime::lock_order::changes_beside_writes::views_defined_twice_at_once --nocapture 2>&1 | grep ''TIME\|client\|result''; done'
-      - name: Sixty times
-        if: always()
-        run: 'echo IyEvYmluL2Jhc2gKIyBoYW5nLnNoIEJJTkFSWSBSVU5TICAgdGhlIGIxODcgdGVzdCBSVU5TIHRpbWVzLCB0d28gYXQgb25jZTsgdGhlIHN0YWNrcyBvZiBhbGwgdGhyZWFkcyB3aGVuIG9uZSB0YWtlcyBsb25nZXIgdGhhbiA0NSBzClQ9cnVudGltZTo6YXV0aHo6OnByaXZpbGVnZTo6YjE4N190ZXN0czo6YjE4N19hX3JlcGxhY2VkX3ZpZXdfbmV2ZXJfcnVuc193aXRoX3RoZV9wcmV2aW91c19vd25lcnNfcmlnaHRzCm9uZSgpIHsKICBzPSQoZGF0ZSArJXMpOyAiJDEiIC0tZXhhY3QgJFQgLS1ub2NhcHR1cmUgPm91dC4kMiAyPiYxICYgcD0kIQogIGZvciBrIGluICQoc2VxIDQ1KTsgZG8gc2xlZXAgMTsga2lsbCAtMCAkcCAyPi9kZXYvbnVsbCB8fCBicmVhazsgZG9uZQogIGlmIGtpbGwgLTAgJHAgMj4vZGV2L251bGw7IHRoZW4KICAgIGZvciBkIGluIDEgMjsgZG8gc3VkbyBnZGIgLXAgJHAgLWJhdGNoIC1leCAndGhyZWFkIGFwcGx5IGFsbCBidCA0MCcgPnN0YWNrLiQyLiRkIDI+L2Rldi9udWxsOyBzbGVlcCA0OyBkb25lCiAgICBpZiBraWxsIC0wICRwIDI+L2Rldi9udWxsOyB0aGVuIGtpbGwgLTkgJHA7IGVjaG8gIlJVTiAkMiBIVU5HIjsgZWxzZSBlY2hvICJSVU4gJDIgc2xvdyI7IGZpCiAgZWxpZiB3YWl0ICRwOyB0aGVuIGVjaG8gIlJVTiAkMiBvayAkKCggJChkYXRlICslcykgLSBzICkpIHMiCiAgZWxzZSBlY2hvICJSVU4gJDIgUkVEIjsgdGFpbCAtMzAgb3V0LiQyOyBmaQp9CmV4cG9ydCAtZiBvbmU7IGV4cG9ydCBUCnNlcSAkMiB8IHhhcmdzIC1QIDIgLUl7fSBiYXNoIC1jICJvbmUgJyQxJyB7fSIgfCB0ZWUgcnVucy50eHQKZWNobyAiPT09IG9mICQyOiBvayAkKGdyZXAgLWMgJyBvayAnIHJ1bnMudHh0KSwgaHVuZyAkKGdyZXAgLWMgSFVORyBydW5zLnR4dCksIHNsb3cgJChncmVwIC1jIHNsb3cgcnVucy50eHQpLCByZWQgJChncmVwIC1jIFJFRCBydW5zLnR4dCkiCmZvciBmIGluICQobHMgc3RhY2suKi4xIDI+L2Rldi9udWxsIHwgaGVhZCAtMik7IGRvIGVjaG8gIiMjIyMjICRmIjsgZ3JlcCAtdiAnXlxbTmV3XHxed2FybmluZycgJGYgfCBjdXQgLWMxLTI2MDsgbj0ke2YlLjF9LjI7IGVjaG8gIiMjIyMjICRuICg0IHMgbGF0ZXIpIjsgZ3JlcCAtdiAnXlxbTmV3XHxed2FybmluZycgJG4gfCBjdXQgLWMxLTI2MDsgZG9uZQohIGdyZXAgLXEgJ0hVTkdcfFJFRCcgcnVucy50eHQK | base64 -d > hang.sh; bash hang.sh $(cat bin.txt) 60'
-  old2:
-    name: Hang before again
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 0bf981386a8e9b2660f1ac47b6ccee906f980e3a
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: gdb
-        if: always()
-        run: 'command -v gdb || (sudo apt-get update -qq && sudo apt-get install -y -qq gdb)'
-      - name: Build
-        if: always()
-        run: 'B=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json 2>/dev/null | jq -r ''select(.executable != null and .target.kind[0] != "bin") | .executable'' | tail -1); echo BIN $B; echo $B > bin.txt; test -x $B'
-      - name: Times
-        if: always()
-        run: 'for i in 1 2 3; do $(cat bin.txt) --exact runtime::lock_order::changes_beside_writes::views_defined_twice_at_once --nocapture 2>&1 | grep ''TIME\|client\|result''; done'
-      - name: Sixty times
-        if: always()
-        run: 'echo IyEvYmluL2Jhc2gKIyBoYW5nLnNoIEJJTkFSWSBSVU5TICAgdGhlIGIxODcgdGVzdCBSVU5TIHRpbWVzLCB0d28gYXQgb25jZTsgdGhlIHN0YWNrcyBvZiBhbGwgdGhyZWFkcyB3aGVuIG9uZSB0YWtlcyBsb25nZXIgdGhhbiA0NSBzClQ9cnVudGltZTo6YXV0aHo6OnByaXZpbGVnZTo6YjE4N190ZXN0czo6YjE4N19hX3JlcGxhY2VkX3ZpZXdfbmV2ZXJfcnVuc193aXRoX3RoZV9wcmV2aW91c19vd25lcnNfcmlnaHRzCm9uZSgpIHsKICBzPSQoZGF0ZSArJXMpOyAiJDEiIC0tZXhhY3QgJFQgLS1ub2NhcHR1cmUgPm91dC4kMiAyPiYxICYgcD0kIQogIGZvciBrIGluICQoc2VxIDQ1KTsgZG8gc2xlZXAgMTsga2lsbCAtMCAkcCAyPi9kZXYvbnVsbCB8fCBicmVhazsgZG9uZQogIGlmIGtpbGwgLTAgJHAgMj4vZGV2L251bGw7IHRoZW4KICAgIGZvciBkIGluIDEgMjsgZG8gc3VkbyBnZGIgLXAgJHAgLWJhdGNoIC1leCAndGhyZWFkIGFwcGx5IGFsbCBidCA0MCcgPnN0YWNrLiQyLiRkIDI+L2Rldi9udWxsOyBzbGVlcCA0OyBkb25lCiAgICBpZiBraWxsIC0wICRwIDI+L2Rldi9udWxsOyB0aGVuIGtpbGwgLTkgJHA7IGVjaG8gIlJVTiAkMiBIVU5HIjsgZWxzZSBlY2hvICJSVU4gJDIgc2xvdyI7IGZpCiAgZWxpZiB3YWl0ICRwOyB0aGVuIGVjaG8gIlJVTiAkMiBvayAkKCggJChkYXRlICslcykgLSBzICkpIHMiCiAgZWxzZSBlY2hvICJSVU4gJDIgUkVEIjsgdGFpbCAtMzAgb3V0LiQyOyBmaQp9CmV4cG9ydCAtZiBvbmU7IGV4cG9ydCBUCnNlcSAkMiB8IHhhcmdzIC1QIDIgLUl7fSBiYXNoIC1jICJvbmUgJyQxJyB7fSIgfCB0ZWUgcnVucy50eHQKZWNobyAiPT09IG9mICQyOiBvayAkKGdyZXAgLWMgJyBvayAnIHJ1bnMudHh0KSwgaHVuZyAkKGdyZXAgLWMgSFVORyBydW5zLnR4dCksIHNsb3cgJChncmVwIC1jIHNsb3cgcnVucy50eHQpLCByZWQgJChncmVwIC1jIFJFRCBydW5zLnR4dCkiCmZvciBmIGluICQobHMgc3RhY2suKi4xIDI+L2Rldi9udWxsIHwgaGVhZCAtMik7IGRvIGVjaG8gIiMjIyMjICRmIjsgZ3JlcCAtdiAnXlxbTmV3XHxed2FybmluZycgJGYgfCBjdXQgLWMxLTI2MDsgbj0ke2YlLjF9LjI7IGVjaG8gIiMjIyMjICRuICg0IHMgbGF0ZXIpIjsgZ3JlcCAtdiAnXlxbTmV3XHxed2FybmluZycgJG4gfCBjdXQgLWMxLTI2MDsgZG9uZQohIGdyZXAgLXEgJ0hVTkdcfFJFRCcgcnVucy50eHQK | base64 -d > hang.sh; bash hang.sh $(cat bin.txt) 60'
   new:
-    name: Hang with the repair
+    name: Still with the repair
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -121,92 +43,11 @@ jobs:
       - name: Build
         if: always()
         run: 'B=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json 2>/dev/null | jq -r ''select(.executable != null and .target.kind[0] != "bin") | .executable'' | tail -1); echo BIN $B; echo $B > bin.txt; test -x $B'
-      - name: Times
+      - name: Forty times
         if: always()
-        run: 'for i in 1 2 3; do $(cat bin.txt) --exact runtime::lock_order::changes_beside_writes::views_defined_twice_at_once --nocapture 2>&1 | grep ''TIME\|client\|result''; done'
-      - name: Sixty times
-        if: always()
-        run: 'echo IyEvYmluL2Jhc2gKIyBoYW5nLnNoIEJJTkFSWSBSVU5TICAgdGhlIGIxODcgdGVzdCBSVU5TIHRpbWVzLCB0d28gYXQgb25jZTsgdGhlIHN0YWNrcyBvZiBhbGwgdGhyZWFkcyB3aGVuIG9uZSB0YWtlcyBsb25nZXIgdGhhbiA0NSBzClQ9cnVudGltZTo6YXV0aHo6OnByaXZpbGVnZTo6YjE4N190ZXN0czo6YjE4N19hX3JlcGxhY2VkX3ZpZXdfbmV2ZXJfcnVuc193aXRoX3RoZV9wcmV2aW91c19vd25lcnNfcmlnaHRzCm9uZSgpIHsKICBzPSQoZGF0ZSArJXMpOyAiJDEiIC0tZXhhY3QgJFQgLS1ub2NhcHR1cmUgPm91dC4kMiAyPiYxICYgcD0kIQogIGZvciBrIGluICQoc2VxIDQ1KTsgZG8gc2xlZXAgMTsga2lsbCAtMCAkcCAyPi9kZXYvbnVsbCB8fCBicmVhazsgZG9uZQogIGlmIGtpbGwgLTAgJHAgMj4vZGV2L251bGw7IHRoZW4KICAgIGZvciBkIGluIDEgMjsgZG8gc3VkbyBnZGIgLXAgJHAgLWJhdGNoIC1leCAndGhyZWFkIGFwcGx5IGFsbCBidCA0MCcgPnN0YWNrLiQyLiRkIDI+L2Rldi9udWxsOyBzbGVlcCA0OyBkb25lCiAgICBpZiBraWxsIC0wICRwIDI+L2Rldi9udWxsOyB0aGVuIGtpbGwgLTkgJHA7IGVjaG8gIlJVTiAkMiBIVU5HIjsgZWxzZSBlY2hvICJSVU4gJDIgc2xvdyI7IGZpCiAgZWxpZiB3YWl0ICRwOyB0aGVuIGVjaG8gIlJVTiAkMiBvayAkKCggJChkYXRlICslcykgLSBzICkpIHMiCiAgZWxzZSBlY2hvICJSVU4gJDIgUkVEIjsgdGFpbCAtMzAgb3V0LiQyOyBmaQp9CmV4cG9ydCAtZiBvbmU7IGV4cG9ydCBUCnNlcSAkMiB8IHhhcmdzIC1QIDIgLUl7fSBiYXNoIC1jICJvbmUgJyQxJyB7fSIgfCB0ZWUgcnVucy50eHQKZWNobyAiPT09IG9mICQyOiBvayAkKGdyZXAgLWMgJyBvayAnIHJ1bnMudHh0KSwgaHVuZyAkKGdyZXAgLWMgSFVORyBydW5zLnR4dCksIHNsb3cgJChncmVwIC1jIHNsb3cgcnVucy50eHQpLCByZWQgJChncmVwIC1jIFJFRCBydW5zLnR4dCkiCmZvciBmIGluICQobHMgc3RhY2suKi4xIDI+L2Rldi9udWxsIHwgaGVhZCAtMik7IGRvIGVjaG8gIiMjIyMjICRmIjsgZ3JlcCAtdiAnXlxbTmV3XHxed2FybmluZycgJGYgfCBjdXQgLWMxLTI2MDsgbj0ke2YlLjF9LjI7IGVjaG8gIiMjIyMjICRuICg0IHMgbGF0ZXIpIjsgZ3JlcCAtdiAnXlxbTmV3XHxed2FybmluZycgJG4gfCBjdXQgLWMxLTI2MDsgZG9uZQohIGdyZXAgLXEgJ0hVTkdcfFJFRCcgcnVucy50eHQK | base64 -d > hang.sh; bash hang.sh $(cat bin.txt) 60'
-  new2:
-    name: Hang with the repair again
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 5955dba5f2e4da7e60c10f593c72c1aedf0562b9
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: gdb
-        if: always()
-        run: 'command -v gdb || (sudo apt-get update -qq && sudo apt-get install -y -qq gdb)'
-      - name: Build
-        if: always()
-        run: 'B=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json 2>/dev/null | jq -r ''select(.executable != null and .target.kind[0] != "bin") | .executable'' | tail -1); echo BIN $B; echo $B > bin.txt; test -x $B'
-      - name: Times
-        if: always()
-        run: 'for i in 1 2 3; do $(cat bin.txt) --exact runtime::lock_order::changes_beside_writes::views_defined_twice_at_once --nocapture 2>&1 | grep ''TIME\|client\|result''; done'
-      - name: Sixty times
-        if: always()
-        run: 'echo IyEvYmluL2Jhc2gKIyBoYW5nLnNoIEJJTkFSWSBSVU5TICAgdGhlIGIxODcgdGVzdCBSVU5TIHRpbWVzLCB0d28gYXQgb25jZTsgdGhlIHN0YWNrcyBvZiBhbGwgdGhyZWFkcyB3aGVuIG9uZSB0YWtlcyBsb25nZXIgdGhhbiA0NSBzClQ9cnVudGltZTo6YXV0aHo6OnByaXZpbGVnZTo6YjE4N190ZXN0czo6YjE4N19hX3JlcGxhY2VkX3ZpZXdfbmV2ZXJfcnVuc193aXRoX3RoZV9wcmV2aW91c19vd25lcnNfcmlnaHRzCm9uZSgpIHsKICBzPSQoZGF0ZSArJXMpOyAiJDEiIC0tZXhhY3QgJFQgLS1ub2NhcHR1cmUgPm91dC4kMiAyPiYxICYgcD0kIQogIGZvciBrIGluICQoc2VxIDQ1KTsgZG8gc2xlZXAgMTsga2lsbCAtMCAkcCAyPi9kZXYvbnVsbCB8fCBicmVhazsgZG9uZQogIGlmIGtpbGwgLTAgJHAgMj4vZGV2L251bGw7IHRoZW4KICAgIGZvciBkIGluIDEgMjsgZG8gc3VkbyBnZGIgLXAgJHAgLWJhdGNoIC1leCAndGhyZWFkIGFwcGx5IGFsbCBidCA0MCcgPnN0YWNrLiQyLiRkIDI+L2Rldi9udWxsOyBzbGVlcCA0OyBkb25lCiAgICBpZiBraWxsIC0wICRwIDI+L2Rldi9udWxsOyB0aGVuIGtpbGwgLTkgJHA7IGVjaG8gIlJVTiAkMiBIVU5HIjsgZWxzZSBlY2hvICJSVU4gJDIgc2xvdyI7IGZpCiAgZWxpZiB3YWl0ICRwOyB0aGVuIGVjaG8gIlJVTiAkMiBvayAkKCggJChkYXRlICslcykgLSBzICkpIHMiCiAgZWxzZSBlY2hvICJSVU4gJDIgUkVEIjsgdGFpbCAtMzAgb3V0LiQyOyBmaQp9CmV4cG9ydCAtZiBvbmU7IGV4cG9ydCBUCnNlcSAkMiB8IHhhcmdzIC1QIDIgLUl7fSBiYXNoIC1jICJvbmUgJyQxJyB7fSIgfCB0ZWUgcnVucy50eHQKZWNobyAiPT09IG9mICQyOiBvayAkKGdyZXAgLWMgJyBvayAnIHJ1bnMudHh0KSwgaHVuZyAkKGdyZXAgLWMgSFVORyBydW5zLnR4dCksIHNsb3cgJChncmVwIC1jIHNsb3cgcnVucy50eHQpLCByZWQgJChncmVwIC1jIFJFRCBydW5zLnR4dCkiCmZvciBmIGluICQobHMgc3RhY2suKi4xIDI+L2Rldi9udWxsIHwgaGVhZCAtMik7IGRvIGVjaG8gIiMjIyMjICRmIjsgZ3JlcCAtdiAnXlxbTmV3XHxed2FybmluZycgJGYgfCBjdXQgLWMxLTI2MDsgbj0ke2YlLjF9LjI7IGVjaG8gIiMjIyMjICRuICg0IHMgbGF0ZXIpIjsgZ3JlcCAtdiAnXlxbTmV3XHxed2FybmluZycgJG4gfCBjdXQgLWMxLTI2MDsgZG9uZQohIGdyZXAgLXEgJ0hVTkdcfFJFRCcgcnVucy50eHQK | base64 -d > hang.sh; bash hang.sh $(cat bin.txt) 60'
-  t1:
-    name: Times with the repair
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 5955dba5f2e4da7e60c10f593c72c1aedf0562b9
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: gdb
-        if: always()
-        run: 'command -v gdb || (sudo apt-get update -qq && sudo apt-get install -y -qq gdb)'
-      - name: Build
-        if: always()
-        run: 'B=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json 2>/dev/null | jq -r ''select(.executable != null and .target.kind[0] != "bin") | .executable'' | tail -1); echo BIN $B; echo $B > bin.txt; test -x $B'
-      - name: Times
-        if: always()
-        run: 'for i in 1 2 3; do $(cat bin.txt) --exact runtime::lock_order::changes_beside_writes::views_defined_twice_at_once --nocapture 2>&1 | grep ''TIME\|client\|result''; done'
-      - name: Stacks
-        if: always()
-        run: '$(cat bin.txt) --exact runtime::lock_order::changes_beside_writes::views_defined_twice_at_once --nocapture & sleep 2.5; P=$(pgrep -f views_defined_twice_at_once | tail -1); for i in 1 2 3; do sudo gdb -p $P -batch -ex ''thread apply all bt 40'' 2>/dev/null | grep -v ''^.New\|^warning'' | cut -c1-240; sleep 0.7; done; wait'
-  t2:
-    name: Times of v29
+        run: 'echo IyEvYmluL2Jhc2gKIyBzdGlsbC5zaCBCSU5BUlkgUlVOUyAgIHRoZSB2aWV3IHRlc3QgUlVOUyB0aW1lczsga2VlcHMgdGhlIHN0YWNrcyBvZiByb3VuZHMgaW4gd2hpY2ggYSBTRUxFQ1QgdG9vayBsb25nZXIgdGhhbiAyLjUgcwpUPXJ1bnRpbWU6OmxvY2tfb3JkZXI6OmNoYW5nZXNfYmVzaWRlX3dyaXRlczo6dmlld3NfZGVmaW5lZF90d2ljZV9hdF9vbmNlOyBuPTAKZm9yIGkgaW4gJChzZXEgJDIpOyBkbwogICIkMSIgLS1leGFjdCAkVCAtLW5vY2FwdHVyZSA+b3V0IDI+JjEgJiBwPSQhCiAgc2xlZXAgMjsgZm9yIGQgaW4gMSAyOyBkbyBzdWRvIGdkYiAtcCAkcCAtYmF0Y2ggLWV4ICd0aHJlYWQgYXBwbHkgYWxsIGJ0IDYwJyA+cy4kZCAyPi9kZXYvbnVsbDsgc2xlZXAgMTsgZG9uZQogIHdhaXQgJHAKICByZWFkPSQoZ3JlcCAnVElNRSBjbGllbnQgWzQ1XScgb3V0IHwgc2VkICdzLy4qbG9uZ2VzdCBcKFswLTldKlwpIG1zLiovXDEvJyB8IHNvcnQgLW4gfCB0YWlsIC0xKQogIGRkbD0kKGdyZXAgJ1RJTUUgY2xpZW50IFswMV0nIG91dCB8IHNlZCAncy8uKmxvbmdlc3QgXChbMC05XSpcKSBtcy4qL1wxLycgfCBzb3J0IC1uIHwgdGFpbCAtMSkKICBlY2hvICJST1VORCAkaTogbG9uZ2VzdCBTRUxFQ1QgJHJlYWQgbXMsIGxvbmdlc3QgQ1JFQVRFIG9yIERST1AgJGRkbCBtcywgJChncmVwICdjbGllbnQgWzAtNV06JyBvdXQgfCBzZWQgJ3MvY2xpZW50IC8vOyBzLyBzdGF0ZW1lbnRzLy8nIHwgdHIgJ1xuJyAnICcpIgogIGlmIFsgIiR7cmVhZDotMH0iIC1ndCAyNTAwIF07IHRoZW4gbj0kKChuKzEpKTsgaWYgWyAkbiAtbGUgMiBdOyB0aGVuCiAgICBncmVwIFRJTUUgb3V0OyBmb3IgZCBpbiAxIDI7IGRvIGVjaG8gIiMjIyMjIHJvdW5kICRpLCBzdGFja3MgJGQiOyBncmVwIC12ICdeXFtOZXdcfF53YXJuaW5nJyBzLiRkIHwgY3V0IC1jMS0yNDA7IGRvbmU7IGZpOyBmaQpkb25lCmVjaG8gIj09PSByb3VuZHMgd2l0aCBhIFNFTEVDVCBhYm92ZSAyLjUgczogJG4gb2YgJDIiCg== | base64 -d > still.sh; bash still.sh $(cat bin.txt) 40'
+  v29:
+    name: Still on v29
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -238,9 +79,6 @@ jobs:
       - name: Build
         if: always()
         run: 'B=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json 2>/dev/null | jq -r ''select(.executable != null and .target.kind[0] != "bin") | .executable'' | tail -1); echo BIN $B; echo $B > bin.txt; test -x $B'
-      - name: Times
+      - name: Forty times
         if: always()
-        run: 'for i in 1 2 3; do $(cat bin.txt) --exact runtime::lock_order::changes_beside_writes::views_defined_twice_at_once --nocapture 2>&1 | grep ''TIME\|client\|result''; done'
-      - name: Stacks
-        if: always()
-        run: '$(cat bin.txt) --exact runtime::lock_order::changes_beside_writes::views_defined_twice_at_once --nocapture & sleep 2.5; P=$(pgrep -f views_defined_twice_at_once | tail -1); for i in 1 2 3; do sudo gdb -p $P -batch -ex ''thread apply all bt 40'' 2>/dev/null | grep -v ''^.New\|^warning'' | cut -c1-240; sleep 0.7; done; wait'
+        run: 'echo IyEvYmluL2Jhc2gKIyBzdGlsbC5zaCBCSU5BUlkgUlVOUyAgIHRoZSB2aWV3IHRlc3QgUlVOUyB0aW1lczsga2VlcHMgdGhlIHN0YWNrcyBvZiByb3VuZHMgaW4gd2hpY2ggYSBTRUxFQ1QgdG9vayBsb25nZXIgdGhhbiAyLjUgcwpUPXJ1bnRpbWU6OmxvY2tfb3JkZXI6OmNoYW5nZXNfYmVzaWRlX3dyaXRlczo6dmlld3NfZGVmaW5lZF90d2ljZV9hdF9vbmNlOyBuPTAKZm9yIGkgaW4gJChzZXEgJDIpOyBkbwogICIkMSIgLS1leGFjdCAkVCAtLW5vY2FwdHVyZSA+b3V0IDI+JjEgJiBwPSQhCiAgc2xlZXAgMjsgZm9yIGQgaW4gMSAyOyBkbyBzdWRvIGdkYiAtcCAkcCAtYmF0Y2ggLWV4ICd0aHJlYWQgYXBwbHkgYWxsIGJ0IDYwJyA+cy4kZCAyPi9kZXYvbnVsbDsgc2xlZXAgMTsgZG9uZQogIHdhaXQgJHAKICByZWFkPSQoZ3JlcCAnVElNRSBjbGllbnQgWzQ1XScgb3V0IHwgc2VkICdzLy4qbG9uZ2VzdCBcKFswLTldKlwpIG1zLiovXDEvJyB8IHNvcnQgLW4gfCB0YWlsIC0xKQogIGRkbD0kKGdyZXAgJ1RJTUUgY2xpZW50IFswMV0nIG91dCB8IHNlZCAncy8uKmxvbmdlc3QgXChbMC05XSpcKSBtcy4qL1wxLycgfCBzb3J0IC1uIHwgdGFpbCAtMSkKICBlY2hvICJST1VORCAkaTogbG9uZ2VzdCBTRUxFQ1QgJHJlYWQgbXMsIGxvbmdlc3QgQ1JFQVRFIG9yIERST1AgJGRkbCBtcywgJChncmVwICdjbGllbnQgWzAtNV06JyBvdXQgfCBzZWQgJ3MvY2xpZW50IC8vOyBzLyBzdGF0ZW1lbnRzLy8nIHwgdHIgJ1xuJyAnICcpIgogIGlmIFsgIiR7cmVhZDotMH0iIC1ndCAyNTAwIF07IHRoZW4gbj0kKChuKzEpKTsgaWYgWyAkbiAtbGUgMiBdOyB0aGVuCiAgICBncmVwIFRJTUUgb3V0OyBmb3IgZCBpbiAxIDI7IGRvIGVjaG8gIiMjIyMjIHJvdW5kICRpLCBzdGFja3MgJGQiOyBncmVwIC12ICdeXFtOZXdcfF53YXJuaW5nJyBzLiRkIHwgY3V0IC1jMS0yNDA7IGRvbmU7IGZpOyBmaQpkb25lCmVjaG8gIj09PSByb3VuZHMgd2l0aCBhIFNFTEVDVCBhYm92ZSAyLjUgczogJG4gb2YgJDIiCg== | base64 -d > still.sh; bash still.sh $(cat bin.txt) 40'
