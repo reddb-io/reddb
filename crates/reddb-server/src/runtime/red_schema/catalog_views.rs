@@ -1922,13 +1922,13 @@ fn infer_document_columns(
     let Some(manager) = runtime.db().store().get_collection(collection) else {
         return Ok(Vec::new());
     };
-    let snapshot = crate::runtime::execution_context::capture_current_snapshot();
+    let view = runtime.read_view()?;
     let _row_policies = crate::runtime::rls_injection::admitted(
         runtime.prepare_row_policies(collection, &[reddb_rql::ast::PolicyAction::Select]),
     );
     let mut policies = HashMap::new();
     let mut visit = |entity: &UnifiedEntity| {
-        if !runtime.search_entity_allowed(collection, entity, snapshot.as_ref(), &mut policies) {
+        if !runtime.search_entity_allowed(collection, entity, &view.snapshot, &mut policies) {
             return true;
         }
         let EntityData::Row(row) = &entity.data else {
