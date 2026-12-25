@@ -4127,6 +4127,10 @@ impl RedDBRuntime {
                     .db
                     .snapshot()
                     .entity_visible_at_read(table_name, entity)
+            })
+            .map(|entity| {
+                super::record_search::StoredRows::of(&self.inner.db.snapshot(), table_name)
+                    .read_owned(entity)
             });
 
         let count = if entity.is_some() { 1u64 } else { 0 };

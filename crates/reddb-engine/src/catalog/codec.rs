@@ -178,7 +178,7 @@ pub fn collection_contract_from_persisted(
         ai_policy: contract.ai_policy.map(ai_policy_from_persisted),
     };
     if super::schema::has_contract_expressions(&decoded) {
-        super::schema::validate_contract_expressions(&decoded)
+        super::schema::validate_stored_expressions(&decoded)
             .map_err(|error| invalid_data(error.to_string()))?;
     }
     Ok(decoded)
@@ -721,6 +721,45 @@ pub fn serialize_collection_contracts(contracts: &[CollectionContract]) -> Vec<u
     array.to_string_compact().into_bytes()
 }
 
+/// The declaration of a sketch from v1.61 or older, when each sketch had a
+/// collection of its own. Its state now lives in `red.sketches.state`, so the
+/// declaration has no successor.
+fn is_old_sketch_declaration(value: &JsonValue) -> bool {
+    matches!(
+        value.get("declared_model").and_then(JsonValue::as_str),
+        Some("hll" | "sketch" | "filter")
+    )
+}
+
+/// Decode every stored declaration of a database. Old sketch declarations are
+/// left out: the runtime reads and moves the sketches themselves.
+pub fn collection_contracts_from_json(items: &[JsonValue]) -> io::Result<Vec<CollectionContract>> {
+    let mixed: Vec<&str> = items
+        .iter()
+        .filter(|item| item.get("declared_model").and_then(JsonValue::as_str) == Some("mixed"))
+        .map(|item| {
+            item.get("name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("(no name)")
+        })
+        .collect();
+    if !mixed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            CollectionContractDecodeError(format!(
+                "these collections use the retired model 'mixed' (ADR 0087): {}; copy their rows \
+                 into tables or document collections with the version that wrote them",
+                mixed.join(", ")
+            )),
+        ));
+    }
+    items
+        .iter()
+        .filter(|item| !is_old_sketch_declaration(item))
+        .map(collection_contract_from_json)
+        .collect()
+}
+
 /// Inverse of [`serialize_collection_contracts`].
 pub fn deserialize_collection_contracts(bytes: &[u8]) -> io::Result<Vec<CollectionContract>> {
     let text = std::str::from_utf8(bytes)
@@ -729,10 +768,7 @@ pub fn deserialize_collection_contracts(bytes: &[u8]) -> io::Result<Vec<Collecti
         .map_err(|err| invalid_data(format!("invalid collection contract blob: {err}")))?;
     match value {
         JsonValue::Array(items) => {
-            let mut contracts: Vec<_> = items
-                .iter()
-                .map(collection_contract_from_json)
-                .collect::<io::Result<_>>()?;
+            let mut contracts = collection_contracts_from_json(&items)?;
             crate::storage::system_collection_names::migration_plan(
                 contracts.iter().map(|contract| contract.name.as_str()),
             )
@@ -752,6 +788,20 @@ pub fn deserialize_collection_contracts(bytes: &[u8]) -> io::Result<Vec<Collecti
     }
 }
 
+/// The stored entries behind [`deserialize_collection_contracts`], one for each
+/// contract it returns and in the same order.
+pub fn decoded_contract_entries(bytes: &[u8]) -> io::Result<Vec<JsonValue>> {
+    match crate::json::from_slice::<JsonValue>(bytes)
+        .map_err(|err| invalid_data(format!("invalid snapshot catalog: {err}")))?
+    {
+        JsonValue::Array(mut entries) => {
+            entries.retain(|entry| !is_old_sketch_declaration(entry));
+            Ok(entries)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// The optional hypertable snapshot is derived data, not part of a contract
 /// or its WAL representation. Keep it alongside the canonicalized declaration.
 pub(crate) fn canonicalize_snapshot_contracts(bytes: &[u8]) -> io::Result<Vec<u8>> {
@@ -760,10 +810,9 @@ pub(crate) fn canonicalize_snapshot_contracts(bytes: &[u8]) -> io::Result<Vec<u8
         return canonicalize_collection_contract_blob(bytes);
     }
     let contracts = deserialize_collection_contracts(bytes)?;
-    let source = crate::json::from_slice::<JsonValue>(bytes)
-        .map_err(|err| invalid_data(format!("invalid snapshot catalog: {err}")))?;
+    let source = decoded_contract_entries(bytes)?;
     let mut entries = Vec::with_capacity(contracts.len());
-    for (contract, original) in contracts.iter().zip(source.as_array().unwrap_or_default()) {
+    for (contract, original) in contracts.iter().zip(&source) {
         let mut entry = collection_contract_to_json(contract);
         if let Some(snapshot) = original.get("rdcc_snapshot") {
             entry["rdcc_snapshot"] = snapshot.clone();

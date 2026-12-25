@@ -393,18 +393,11 @@ impl<S: QueueStore> QueueLifecycle<S> {
                 // The message keeps its place until the delay is over. For
                 // FANOUT the end of a lease counts the delivery, so counting
                 // it here too would count it twice.
-                self.store.mark_pending(
-                    txn,
-                    &pending.queue,
-                    pending.message_id,
-                    &pending.group,
-                    &pending.consumer,
-                    deadline,
-                )?;
+                self.store
+                    .refresh_pending_deadline(txn, delivery_id, deadline)?;
+            } else if self.config.mode == QueueMode::Fanout {
+                self.store.release_failed(txn, delivery_id)?;
             } else {
-                if self.config.mode == QueueMode::Fanout {
-                    self.store.bump_attempt(txn, delivery_id)?;
-                }
                 self.store.release_pending(txn, delivery_id)?;
             }
             outcome = RetirementOutcome::Requeued;

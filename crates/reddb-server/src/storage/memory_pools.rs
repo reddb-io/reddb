@@ -528,10 +528,37 @@ impl BudgetShares {
     /// `PageCache` up to `65%` and `QueryBuffers` up to `15%`, while keeping
     /// `< 4 GiB` and Serverless strictly bounded).
     pub fn resolve_adaptive(budget: MemoryBudget, profile: DeployProfile) -> Self {
-        Self::resolve_with_policy(
-            budget,
-            BudgetSharePolicy::for_profile_and_budget(profile, budget.resolved_bytes),
-        )
+        let policy = BudgetSharePolicy::for_profile_and_budget(profile, budget.resolved_bytes);
+        let mut shares = Self::resolve_with_policy(budget, policy);
+        if policy == BIG_RAM_MID_POLICY {
+            shares.keep_new_rows_of(&DEFAULT_POLICY, BIG_RAM_MID_THRESHOLD_BYTES);
+        } else if policy == BIG_RAM_LARGE_POLICY {
+            shares.keep_new_rows_of(&BIG_RAM_MID_POLICY, BIG_RAM_LARGE_THRESHOLD_BYTES);
+        }
+        shares
+    }
+
+    /// Carry the previous arena ceiling across a policy change. Only move the
+    /// increase in query buffers and then page cache above their old ceilings.
+    /// Pressure and admission still apply to the resulting shares.
+    fn keep_new_rows_of(&mut self, below: &BudgetSharePolicy, limit: u64) {
+        let at_limit = |pool: MemoryPool| {
+            limit / u64::from(BASIS_POINTS_PER_WHOLE) * u64::from(below.basis_points(pool))
+        };
+        let arena = MemoryPool::SegmentArena;
+        let floor = at_limit(arena);
+        for donor in [MemoryPool::QueryBuffers, MemoryPool::PageCache] {
+            let missing = floor.saturating_sub(self.share_bytes(arena));
+            if missing == 0 {
+                break;
+            }
+            let spare = self.share_bytes(donor).saturating_sub(at_limit(donor));
+            // Both operations are bounded, even if the policies change.
+            let transfer = missing.min(spare);
+            self.share_bytes[donor.index()] -= transfer;
+            self.share_bytes[arena.index()] += transfer;
+        }
+        debug_assert!(self.share_bytes(arena) >= floor);
     }
 
     fn resolve_with_policy(budget: MemoryBudget, policy: BudgetSharePolicy) -> Self {
@@ -588,7 +615,8 @@ impl BudgetShares {
         self.budget_bytes
     }
 
-    /// The policy that produced these shares.
+    /// The policy that produced these shares, before new rows got their minimum
+    /// ([`Self::resolve_adaptive`]).
     pub fn policy(&self) -> BudgetSharePolicy {
         self.policy
     }
@@ -631,7 +659,7 @@ impl BudgetShares {
                 tracing::info!(
                     pool = pool.as_str(),
                     share_bytes = self.share_bytes(pool),
-                    basis_points = self.policy.basis_points(pool),
+                    basis_points = self.share_bytes(pool) / (self.budget_bytes / 10_000).max(1),
                     budget_bytes = self.budget_bytes,
                     "memory budget share assigned"
                 );
@@ -2154,6 +2182,99 @@ mod tests {
             assert_eq!(shares.policy().total_basis_points(), 9_500);
             assert!(shares.total_share_bytes() <= big);
         }
+    }
+
+    /// New rows had 1.6 GiB just below 4 GiB and 0.8 from there on, 3.2 GiB just
+    /// below 16 GiB and 1.3 from there on.
+    #[test]
+    fn more_memory_never_leaves_less_for_new_rows_pages_or_queries() {
+        let pools = [
+            MemoryPool::PageCache,
+            MemoryPool::SegmentArena,
+            MemoryPool::QueryBuffers,
+        ];
+        let resolve = |bytes, profile| BudgetShares::resolve_adaptive(budget(bytes), profile);
+        for profile in PROFILES {
+            let mut before = resolve(256 * MIB, profile);
+            for mib in 257..=(130 * 1024) {
+                let now = resolve(mib * MIB, profile);
+                let policy = now.policy();
+                assert_eq!(
+                    now.total_share_bytes(),
+                    now.budget_bytes() / 10_000 * u64::from(policy.total_basis_points())
+                );
+                for pool in pools {
+                    let (before, now) = (before.share_bytes(pool), now.share_bytes(pool));
+                    assert!(now >= before, "{pool:?} at {mib} MiB: {before}, then {now}");
+                }
+                before = now;
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_transfers_preserve_the_reserve_at_byte_boundaries() {
+        // First byte of each tier, last donor change and return to the
+        // original arena fraction. Shares round down in 10,000-byte steps.
+        for boundary in [
+            4 * GIB,
+            6_442_440_000,
+            8_589_920_000,
+            16 * GIB,
+            22_408_520_000,
+            32 * GIB,
+            42_949_650_000,
+            64 * GIB,
+            u64::MAX - 1,
+        ] {
+            for profile in PROFILES {
+                let resolve = |bytes| BudgetShares::resolve_adaptive(budget(bytes), profile);
+                let mut previous = resolve(boundary - 1);
+                for bytes in [boundary, boundary + 1] {
+                    let now = resolve(bytes);
+                    let raw = BudgetShares::resolve_with_policy(budget(bytes), now.policy());
+                    assert_eq!(now.total_share_bytes(), raw.total_share_bytes());
+                    assert!(now.total_share_bytes() <= (bytes / 10_000) * 9_500);
+                    if profile == DeployProfile::Serverless {
+                        assert_eq!(now, BudgetShares::resolve(budget(bytes), profile));
+                    }
+                    for pool in MEMORY_POOLS {
+                        let share = now.share_bytes(pool);
+                        match pool {
+                            MemoryPool::SegmentArena
+                            | MemoryPool::PageCache
+                            | MemoryPool::QueryBuffers => {
+                                assert!(share >= previous.share_bytes(pool), "{pool:?} at {bytes}");
+                            }
+                            _ => assert_eq!(share, raw.share_bytes(pool)),
+                        }
+                    }
+                    previous = now;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_budgets_just_above_a_limit_move_memory_to_new_rows() {
+        let shares = |mib: u64| {
+            let shares = BudgetShares::resolve_adaptive(budget(mib * MIB), DeployProfile::Cluster);
+            let policy = shares.policy();
+            let moved = |pool| {
+                let planned = mib * MIB / 10_000 * u64::from(policy.basis_points(pool));
+                (shares.share_bytes(pool) as i64 - planned as i64) / MIB as i64
+            };
+            MEMORY_POOLS.map(moved)
+        };
+        // page_cache, blob_cache_l1, segment_arena, index_memory, wal_buffers,
+        // query_buffers, in MiB.
+        assert_eq!(shares(4 * 1024 - 1), [0; MEMORY_POOL_COUNT]);
+        assert_eq!(shares(4 * 1024), [-614, 0, 819, 0, 0, -204]);
+        assert_eq!(shares(6 * 1024), [0, 0, 409, 0, 0, -409]);
+        assert_eq!(shares(8 * 1024), [0; MEMORY_POOL_COUNT]);
+        assert_eq!(shares(16 * 1024), [-1146, 0, 1966, 0, 0, -819]);
+        assert_eq!(shares(32 * 1024), [0, 0, 655, 0, 0, -655]);
+        assert_eq!(shares(64 * 1024), [0; MEMORY_POOL_COUNT]);
     }
 
     proptest::proptest! {

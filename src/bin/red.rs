@@ -3236,7 +3236,8 @@ fn run_cli() {
             let backend = std::sync::Arc::new(reddb::storage::backend::local::LocalBackend)
                 as std::sync::Arc<dyn reddb::storage::backend::RemoteBackend>;
             let pitr =
-                reddb::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix);
+                reddb::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
+                    .allow_incomplete(flag_bool(&result.flags, "allow-incomplete"));
 
             match pitr.restore_to(target_time, std::path::Path::new(&dest)) {
                 Ok(res) => {
@@ -3244,12 +3245,15 @@ fn run_cli() {
                         json_ok(
                             "pitr-restore",
                             &format!(
-                                "{{\"snapshot_used\":{},\"wal_segments_replayed\":{},\"records_applied\":{},\"recovered_to_lsn\":{},\"recovered_to_time\":{}}}",
+                                "{{\"snapshot_used\":{},\"wal_segments_replayed\":{},\"records_applied\":{},\"recovered_to_lsn\":{},\"recovered_to_time\":{}{}}}",
                                 res.snapshot_used,
                                 res.wal_segments_replayed,
                                 res.records_applied,
                                 res.recovered_to_lsn,
-                                res.recovered_to_time
+                                res.recovered_to_time,
+                                res.warning.as_deref().map_or_else(String::new, |warning| {
+                                    format!(",\"warning\":\"{}\"", json_escape(warning))
+                                })
                             ),
                         );
                     } else {
@@ -3261,6 +3265,9 @@ fn run_cli() {
                             res.wal_segments_replayed,
                             res.records_applied,
                         );
+                        if let Some(warning) = &res.warning {
+                            eprintln!("warning: {warning}");
+                        }
                     }
                 }
                 Err(err) => {

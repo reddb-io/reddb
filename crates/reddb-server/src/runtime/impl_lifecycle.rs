@@ -1102,6 +1102,7 @@ impl RedDBRuntime {
         runtime.publish_all_table_rules()?;
         if options.mode.is_persistent() {
             runtime.heal_legacy_uuid_unique()?;
+            runtime.move_old_sketches()?;
         }
         if matches!(
             options.replication.role,
@@ -1280,8 +1281,7 @@ impl RedDBRuntime {
                         &crate::json!({
                             "archive": crate::json!({
                                 "enabled": false,
-                                "retention_hours": 168,
-                                "prefix": reddb_file::backup_wal_prefix("")
+                                "retention_hours": 168
                             })
                         }),
                     );

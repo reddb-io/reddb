@@ -5113,6 +5113,61 @@ mod tests {
         );
     }
 
+    /// A document reports the same events whether its body is kept as JSON text
+    /// or in the binary form, also with a condition on one of its fields.
+    #[test]
+    fn b512_text_and_binary_documents_send_the_same_events() {
+        for (condition, updated) in [
+            ("", 3),
+            ("WHERE org = 'x'", 1),
+            ("WHERE org <> 'x'", 1),
+            ("WHERE org IS NULL", 1),
+            ("WHERE n > 6", 3),
+        ] {
+            let mut answers = Vec::new();
+            for binary in [false, true] {
+                let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+                for sql in [
+                    "CREATE DOCUMENT docs".to_string(),
+                    format!("SET CONFIG storage.binary_document_body = {binary}"),
+                    format!("ALTER TABLE docs ENABLE EVENTS {condition} TO docs_events"),
+                    r#"INSERT INTO docs DOCUMENT VALUES ({"code":1,"org":"x","n":5}), ({"code":2,"org":"y","n":7}), ({"code":3,"n":6})"#.to_string(),
+                    "UPDATE docs SET n = n + 10".to_string(),
+                    "DELETE FROM docs WHERE code = 1".to_string(),
+                ] {
+                    rt.execute_query(&sql)
+                        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+                }
+                let events: Vec<_> = queue_payloads(&rt, "docs_events")
+                    .into_iter()
+                    .map(|event| {
+                        // The default form repeats the fields that an UPDATE
+                        // changed next to the body, the text form does not.
+                        let part = |name: &str| {
+                            let row = event.get(name)?;
+                            row.get("body").or(Some(row)).cloned()
+                        };
+                        (
+                            part("op").and_then(|op| op.as_str().map(String::from)),
+                            part("before"),
+                            part("after"),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| event.0.as_deref() == Some("update"))
+                        .count(),
+                    updated,
+                    "binary {binary}, {condition:?}: {events:?}"
+                );
+                answers.push(events);
+            }
+            assert_eq!(answers[0], answers[1], "{condition:?}");
+        }
+    }
+
     // ── #301: schema evolution OperatorEvent on ALTER ───────────────────────
 
     /// ADD COLUMN on event-enabled table must succeed (OperatorEvent is best-effort).

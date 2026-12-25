@@ -299,7 +299,7 @@ impl RedDB {
             return Ok(());
         }
         let contracts = crate::physical::deserialize_collection_contracts(&bytes)?;
-        if let Ok(crate::json::Value::Array(entries)) = crate::json::from_slice(&bytes) {
+        if let Ok(entries) = crate::physical::decoded_contract_entries(&bytes) {
             for (contract, entry) in contracts.iter().zip(&entries) {
                 let Some(snapshot) = entry.get("rdcc_snapshot") else {
                     continue;

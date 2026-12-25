@@ -141,6 +141,14 @@ pub(crate) fn try_evaluate_scalar_function_with_db(
                 &resolved,
             )
         }
+        _ if args.len() > 1 && matches!(function, "ROUND" | "FLOOR" | "CEIL") => {
+            let resolved: Vec<Value> = (0..args.len())
+                .map(|i| resolve_scalar_arg(args, i, source).unwrap_or(Value::Null))
+                .collect();
+            reddb_types::rounding::evaluate(function, &resolved)
+                .transpose()
+                .map_err(|message| crate::RedDBError::Query(message.into()))
+        }
         _ => Ok(dispatch_scalar_function(db, name, args, source)),
     }
 }

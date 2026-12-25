@@ -1,0 +1,59 @@
+name: Release behaviour
+
+# Checks a published program, also a release candidate. Nothing is built.
+# Compare the summary with the one of the version before it.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, such as v1.2.3
+        default: ''
+      run:
+        description: Or the number of a Release run that built a candidate
+        default: ''
+      only:
+        description: Run only the checks with this text in their title
+        default: ''
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: release-behaviour-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Get the published program
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN: ${{ inputs.run }}
+        run: |
+          if [ -n "$RUN" ]; then
+            gh run download "$RUN" -n linux-x86_64 -D program
+          else
+            gh release download "$TAG" -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D program
+          fi
+          cd program
+          test "$(cut -d' ' -f1 red-linux-x86_64.sha256)" = "$(sha256sum red-linux-x86_64 | cut -d' ' -f1)"
+          chmod +x red-linux-x86_64
+          cd ..
+          gh release download v1.52.0 -p red-linux-x86_64 -D old
+          chmod +x old/red-linux-x86_64
+      - run: python3 -m pip install --user --break-system-packages grpcio grpcio-tools
+      - name: Run the checks
+        env:
+          ONLY: ${{ inputs.only }}
+        run: python3 scripts/check-release-behaviour.py --binary program/red-linux-x86_64 --old old/red-linux-x86_64 --only "$ONLY" --json results.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: results
+          path: results.json
+          if-no-files-found: ignore

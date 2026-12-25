@@ -50,6 +50,8 @@ pub struct CachedPlan {
     /// The values of the statement stored here, or `None` when its form can't
     /// take other values. Found out when another statement first needs it.
     reusable: OnceLock<Option<Vec<Value>>>,
+    /// Unbound positions only. Values are private to each execution.
+    pub(crate) vector_bindings: reddb_rql::parser::VectorBindings,
     /// When true, the next cache lookup forces a fresh replan.
     pub replan_pending: bool,
     /// Monotonic recency stamp assigned by the owning [`PlanCache`] on every
@@ -75,6 +77,7 @@ impl CachedPlan {
             last_observed_rows_scanned: None,
             parameter_count: 0,
             reusable: OnceLock::new(),
+            vector_bindings: Default::default(),
             replan_pending: false,
             lru_seq: 0,
         }

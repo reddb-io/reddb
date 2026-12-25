@@ -427,7 +427,7 @@ pub use primary_replica::{
     cleanup_rebootstrap_artifacts, decode_rebootstrap_ready_marker_json,
     discard_ready_rebootstrap_marker, encode_rebootstrap_ready_marker_json,
     promote_rebootstrap_pending_database, read_rebootstrap_ready_marker,
-    write_rebootstrap_ready_marker, BaseBackupChunkRef, BaseBackupPlan,
+    undo_rebootstrap_promotion, write_rebootstrap_ready_marker, BaseBackupChunkRef, BaseBackupPlan,
     PrimaryReplicaBaseBackupManifest, PrimaryReplicaFilePlan, PrimaryReplicaWalRecord,
     PrimaryReplicaWalSegment, PrimaryWalAppendCache, PromotionCandidate, RejoinDecision,
     RelayLogSegmentRef, ReplicaAck, ReplicaCatchupMode, ReplicaRebootstrapReadyMarker,

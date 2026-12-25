@@ -414,12 +414,13 @@ impl DeletePredicate<'_> {
         table: &str,
         entity: &crate::storage::UnifiedEntity,
     ) -> RedDBResult<bool> {
+        let row = super::record_search::StoredRows::of(&runtime.db(), table).read(entity);
         let entity = self.side_values.complete(
             runtime,
             table,
             self.filter,
             self.exists.map(|plan| &plan.outer_columns),
-            entity,
+            row.as_ref(),
         )?;
         let entity = entity.as_ref();
         let Some(plan) = self.exists else {

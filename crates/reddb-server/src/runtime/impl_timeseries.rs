@@ -1625,13 +1625,6 @@ fn set_row_field(row: &mut crate::storage::RowData, name: &str, value: Value) {
     }
 }
 
-pub(crate) fn hydrate_timeseries_entity(
-    store: &crate::storage::unified::UnifiedStore,
-    entity: &UnifiedEntity,
-) -> UnifiedEntity {
-    hydrate_timeseries_entity_ref(store, entity).into_owned()
-}
-
 /// Ordinary rows and already hydrated points require no owned entity copy.
 pub(crate) fn hydrate_timeseries_entity_ref<'a>(
     store: &crate::storage::unified::UnifiedStore,

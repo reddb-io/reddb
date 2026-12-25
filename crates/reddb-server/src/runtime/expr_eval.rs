@@ -147,6 +147,7 @@ pub(super) fn try_evaluate_projection_function(
         {
             return try_evaluate_runtime_expr_with_db(db, &expression, source, None, None);
         }
+        refuse_numeric_overflow(db, &expression, source)?;
     }
     super::join_filter::try_evaluate_scalar_function_with_db(db, name, arguments, source)
 }
@@ -158,6 +159,25 @@ pub(super) fn is_embed(name: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("EMBED"))
 }
 
+/// The scalar functions give `NULL` for a result that doesn't fit. Calculate it
+/// here first, where it is an error.
+fn refuse_numeric_overflow(
+    db: Option<&RedDB>,
+    expression: &Expr,
+    source: &UnifiedRecord,
+) -> crate::RedDBResult<()> {
+    match expression {
+        Expr::Literal { .. } | Expr::Column { .. } => Ok(()),
+        _ if reddb_engine::query::runtime::expression::only_calculates(expression) => {
+            try_evaluate_runtime_expr_with_db(db, expression, source, None, None).map(|_| ())
+        }
+        Expr::FunctionCall { args, .. } => args
+            .iter()
+            .try_for_each(|argument| refuse_numeric_overflow(db, argument, source)),
+        _ => Ok(()),
+    }
+}
+
 fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
     let mut pending = vec![expression];
     while let Some(expression) = pending.pop() {
@@ -166,7 +186,8 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
                     "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART" | "EMBED"
-                ) || ConditionalFunction::from_name(name).is_some()
+                ) || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
+                    || ConditionalFunction::from_name(name).is_some()
                     || reddb_types::sql_array::is_array_function(name)
                 {
                     return true;
@@ -291,6 +312,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             })?;
             return embed_text(text, args.get(1)).map(Some);
         }
+        if let Some(result) = reddb_types::rounding::evaluate(name, args) {
+            return result
+                .map(Some)
+                .map_err(|message| crate::RedDBError::Query(message.into()));
+        }
         if matches!(name, "CHR" | "SPLIT_PART") {
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
                 .map_err(|message| crate::RedDBError::Query(message.into()));
@@ -311,6 +337,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 self, name, args,
             ),
         )
+    }
+    fn numeric_overflow(&self, operation: &str) -> crate::RedDBResult<Option<Value>> {
+        Err(crate::RedDBError::Query(format!(
+            "numeric overflow in {operation}"
+        )))
     }
 }
 
