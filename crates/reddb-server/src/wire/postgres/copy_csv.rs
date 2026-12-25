@@ -14,6 +14,7 @@ use super::server::{
     PgAuthContext,
 };
 use super::types::value_to_pg_wire_bytes;
+use crate::application::ports::RuntimeEntityPort as _;
 use crate::runtime::RedDBRuntime;
 use reddb_rql::ast::{InsertEntityType, InsertQuery, QueryExpr};
 use reddb_rql::{Lexer, Token};
@@ -1285,14 +1286,7 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
             execute_with_pg_auth_context(auth, || {
                 runtime
                     .write_under_commit_policy(
-                        || {
-                            runtime.create_rows_batch_columnar_count(
-                                table,
-                                column_names,
-                                rows,
-                                false,
-                            )
-                        },
+                        || runtime.create_rows_batch_columnar(table, column_names, rows),
                         Result::is_ok,
                     )
                     .and_then(|inserted| inserted)

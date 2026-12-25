@@ -1898,6 +1898,20 @@ impl RedDBRuntime {
             | QueueCommand::Extend { queue, .. }
             | QueueCommand::Nack { queue, .. } => vec![queue.as_str()],
         };
+        // A READ asks for no checkpoint: it is followed by an ACK, which does.
+        // TRUNCATE holds locks when it purges a queue.
+        let changed = match cmd {
+            QueueCommand::PushBatch { values, .. } => values.len(),
+            QueueCommand::Push { .. }
+            | QueueCommand::Pop { .. }
+            | QueueCommand::Claim { .. }
+            | QueueCommand::Ack { .. }
+            | QueueCommand::AckBatch { .. }
+            | QueueCommand::Nack { .. }
+            | QueueCommand::Move { .. } => 1,
+            _ => 0,
+        };
+        let _write = self.begin_rows_outside_insert(queues[queues.len() - 1], changed)?;
         if self.current_xid().is_some()
             && !matches!(
                 cmd,

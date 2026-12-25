@@ -2453,6 +2453,12 @@ impl UnifiedStore {
         )
     }
 
+    /// Whether a checkpoint has saved rows of this collection already.
+    pub(crate) fn has_saved_copy(&self, collection: &str) -> bool {
+        self.get_collection(Self::canonical_collection(collection))
+            .is_some_and(|manager| manager.backing_root_page().unwrap_or(0) != 0)
+    }
+
     /// Changed rows the next checkpoint of a collection has to write, or more
     /// than those. `None` if it copies the collection in any case.
     fn rows_of_next_delta(&self, collection: &str, manager: &Arc<SegmentManager>) -> Option<usize> {

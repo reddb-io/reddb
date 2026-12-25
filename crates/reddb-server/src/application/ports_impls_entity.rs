@@ -2405,6 +2405,7 @@ impl RuntimeEntityPort for RedDBRuntime {
 
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.begin_rows_outside_insert(&input.collection, 1)?;
         self.check_insert_columns(
             &input.collection,
             input.fields.iter().map(|(name, _)| name.as_str()),
@@ -2482,9 +2483,8 @@ impl RuntimeEntityPort for RedDBRuntime {
         &self,
         input: CreateRowsBatchInput,
     ) -> RedDBResult<Vec<CreateEntityOutput>> {
-        let (_, outputs, pending) = self.create_rows_batch_internal(input, true, false)?;
-        debug_assert!(pending.is_none());
-        Ok(outputs)
+        let _write = self.begin_rows_outside_insert(&input.collection, input.rows.len())?;
+        self.create_rows_batch_in_statement(input)
     }
 
     fn create_rows_batch_prevalidated_columnar(
@@ -2493,6 +2493,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         column_names: std::sync::Arc<Vec<String>>,
         rows: Vec<Vec<reddb_types::Value>>,
     ) -> RedDBResult<usize> {
+        let _write = self.begin_rows_outside_insert(&collection, rows.len())?;
         create_rows_batch_prevalidated_columnar_with_outputs(self, collection, column_names, rows)
             .map(|outputs| outputs.len())
     }
@@ -2503,6 +2504,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         column_names: std::sync::Arc<Vec<String>>,
         rows: Vec<Vec<reddb_types::Value>>,
     ) -> RedDBResult<usize> {
+        let _write = self.begin_rows_outside_insert(&collection, rows.len())?;
         self.create_rows_batch_columnar_count(collection, column_names, rows, false)
     }
 
@@ -2515,6 +2517,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
+        let _write = self.begin_rows_outside_insert(&collection, rows.len())?;
         self.check_batch_size(rows.len())?;
         self.check_db_size()?;
 
@@ -2575,7 +2578,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                 }
             })
             .collect();
-        self.create_rows_batch(CreateRowsBatchInput {
+        self.create_rows_batch_in_statement(CreateRowsBatchInput {
             collection,
             rows: tuple_rows,
             suppress_events: false,
@@ -2583,6 +2586,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_rows_batch_prevalidated(&self, input: CreateRowsBatchInput) -> RedDBResult<usize> {
+        let _write = self.begin_rows_outside_insert(&input.collection, input.rows.len())?;
         self.create_rows_batch_prevalidated_with_outputs(input)
             .map(|outputs| outputs.len())
     }
@@ -2595,7 +2599,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             return Ok(Vec::new());
         }
         if self.insert_needs_typed_secrets(&input.collection) {
-            return self.create_rows_batch(input);
+            return self.create_rows_batch_in_statement(input);
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(&input.collection, batch_columns(&input))?;
@@ -4287,6 +4291,17 @@ impl RedDBRuntime {
             vec![row],
             plan.suppress_events,
         )
+    }
+
+    /// `create_rows_batch` for a caller that already took its checkpoint, and
+    /// may hold locks of the write.
+    pub(crate) fn create_rows_batch_in_statement(
+        &self,
+        input: CreateRowsBatchInput,
+    ) -> RedDBResult<Vec<CreateEntityOutput>> {
+        let (_, outputs, pending) = self.create_rows_batch_internal(input, true, false)?;
+        debug_assert!(pending.is_none());
+        Ok(outputs)
     }
 
     /// Insert a batch of table rows with full contract normalization and

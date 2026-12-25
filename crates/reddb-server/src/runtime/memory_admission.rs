@@ -616,7 +616,7 @@ struct ActiveWrite {
     rows: usize,
 }
 
-pub(super) struct ActiveWriteCollectionGuard {
+pub(crate) struct ActiveWriteCollectionGuard {
     previous: Option<ActiveWrite>,
     _announced: crate::storage::unified::store::AnnouncedRowsScope,
 }
@@ -687,6 +687,46 @@ impl crate::RedDBRuntime {
             previous: ACTIVE_WRITE_COLLECTION.with(|cell| cell.borrow_mut().replace(write)),
             _announced: announced,
         }
+    }
+
+    /// For rows that don't come from an `INSERT`, such as a bulk load over HTTP,
+    /// gRPC or RedWire, a `COPY`, or the messages of a queue: take a checkpoint
+    /// if one is due, as an `INSERT` does, and announce the rows until the guard
+    /// is dropped. Without it such a load had checkpoints by memory only, and
+    /// each of them copied the whole table while every writer waited. A load
+    /// that fits into memory does without: see `load_needs_checkpoints`.
+    ///
+    /// Call it before any lock of the write. Inside a statement it does nothing,
+    /// because the statement did it already. In a cluster a background task
+    /// takes these checkpoints.
+    pub(crate) fn begin_rows_outside_insert(
+        &self,
+        collection: &str,
+        rows: usize,
+    ) -> RedDBResult<Option<ActiveWriteCollectionGuard>> {
+        let in_statement = ACTIVE_WRITE_COLLECTION.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|write| write.runtime == std::sync::Arc::as_ptr(&self.inner) as usize)
+        });
+        #[cfg(not(target_family = "wasm"))]
+        let in_cluster = self.cluster_coordinator().is_some();
+        #[cfg(target_family = "wasm")]
+        let in_cluster = false;
+        if rows == 0
+            || in_statement
+            || in_cluster
+            // The write itself says why it is refused.
+            || self
+                .check_write(crate::runtime::write_gate::WriteKind::Dml)
+                .is_err()
+            || !self.load_needs_checkpoints(collection)
+        {
+            return Ok(None);
+        }
+        let write = self.begin_active_write(collection, rows);
+        self.checkpoint_before_statement_for(WritePaceScope::Collection(collection))?;
+        Ok(Some(write))
     }
 
     /// The rows to announce for the statement of this thread, if they are
@@ -829,6 +869,32 @@ impl crate::RedDBRuntime {
         Ok(())
     }
 
+    /// Bytes of rows in memory from which a checkpoint is due for memory.
+    fn memory_checkpoint_threshold(&self, store: &crate::storage::UnifiedStore) -> Option<u64> {
+        store
+            .config()
+            .resident_memory_bytes_max
+            .map(|limit| self.memory_accounting().working_set_target(limit))
+            .map(|limit| limit.saturating_sub(limit / 4))
+    }
+
+    /// Whether rows that don't come from an `INSERT` take checkpoints as they
+    /// go. Each one holds the writers, so a load that fits into memory is
+    /// quicker without them: it is copied once, beside the writers. A
+    /// collection that is saved already would be copied whole again, and one
+    /// that fills the memory while every writer waits.
+    fn load_needs_checkpoints(&self, collection: &str) -> bool {
+        let store = self.inner.db.snapshot().store();
+        store.has_saved_copy(collection)
+            // Before a third of it, where a checkpoint no longer runs beside
+            // the writers.
+            || self
+                .memory_checkpoint_threshold(&store)
+                .is_some_and(|threshold| {
+                    self.memory_accounting().used_bytes(MemoryPool::SegmentArena) >= threshold / 4
+                })
+    }
+
     /// `without_room` is a collection that has no room for the rows a
     /// statement is about to insert.
     fn take_checkpoint_when_due(
@@ -861,11 +927,7 @@ impl crate::RedDBRuntime {
             // Check every statement, including those between volume samples.
             store.pace_in_flight_volume_deltas(touches, left());
         }
-        let threshold = store
-            .config()
-            .resident_memory_bytes_max
-            .map(|limit| self.memory_accounting().working_set_target(limit))
-            .map(|limit| limit.saturating_sub(limit / 4));
+        let threshold = self.memory_checkpoint_threshold(store);
         let segment_used = if boundary == CheckpointBoundary::PostCommit {
             // Explicit transactions skip per-statement checkpoints while
             // `current_xid().is_some()`, so cached `SegmentArena` accounting
@@ -4917,6 +4979,159 @@ mod tests {
         assert!(store.volume_delta_telemetry().completed > 0);
         drop(store);
         verify_pacing_reopen(rt, &path, &[("loaded", 160_200)], false);
+    }
+
+    /// Rows that come without SQL need the same checkpoints as an `INSERT`.
+    /// These loads had none before the memory was nearly full, and that one
+    /// copied the whole table while every writer waited (B-991).
+    #[test]
+    fn a_load_without_sql_takes_checkpoints_by_volume() {
+        use crate::application::ports::RuntimeEntityPort;
+        use crate::application::{CreateRowInput, CreateRowsBatchInput};
+        use std::sync::Arc;
+        type Load = fn(&RedDBRuntime, Arc<Vec<String>>, Vec<Vec<Value>>) -> usize;
+        fn named(names: &[String], rows: Vec<Vec<Value>>) -> CreateRowsBatchInput {
+            let rows = rows.into_iter().map(|values| CreateRowInput {
+                collection: "loaded".to_string(),
+                fields: names.iter().cloned().zip(values).collect(),
+                metadata: Vec::new(),
+                node_links: Vec::new(),
+                vector_links: Vec::new(),
+            });
+            CreateRowsBatchInput {
+                collection: "loaded".to_string(),
+                rows: rows.collect(),
+                suppress_events: false,
+            }
+        }
+        let loads: [(&str, Load); 5] = [
+            ("create_rows_batch", |rt, names, rows| {
+                let rows = rt.create_rows_batch(named(&names, rows));
+                rows.expect("rows").len()
+            }),
+            ("create_rows_batch_prevalidated", |rt, names, rows| {
+                let rows = rt.create_rows_batch_prevalidated(named(&names, rows));
+                rows.expect("rows")
+            }),
+            ("create_rows_batch_columnar", |rt, names, rows| {
+                let rows = rt.create_rows_batch_columnar("loaded".into(), names, rows);
+                rows.expect("rows")
+            }),
+            (
+                "create_rows_batch_columnar_with_outputs",
+                |rt, names, rows| {
+                    let rows =
+                        rt.create_rows_batch_columnar_with_outputs("loaded".into(), names, rows);
+                    rows.expect("rows").len()
+                },
+            ),
+            (
+                "create_rows_batch_prevalidated_columnar",
+                |rt, names, rows| {
+                    let rows =
+                        rt.create_rows_batch_prevalidated_columnar("loaded".into(), names, rows);
+                    rows.expect("rows")
+                },
+            ),
+        ];
+        let names = Arc::new(vec!["id".to_string(), "v".to_string()]);
+        for (name, load) in loads {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("load.rdb");
+            let rt = pacing_runtime(&path);
+            rt.execute_query("CREATE TABLE loaded (id INTEGER PRIMARY KEY, v INTEGER)")
+                .expect("create table");
+            let store = rt.db().store();
+            let load_rows = |first: i64, count: i64| {
+                for first in (first..first + count).step_by(1_000) {
+                    let rows = (first..first + 1_000)
+                        .map(|id| vec![Value::Integer(id), Value::Integer(id % 97)])
+                        .collect();
+                    assert_eq!(load(&rt, Arc::clone(&names), rows), 1_000, "{name}");
+                }
+            };
+            load_rows(1, 40_000);
+            // Plenty of memory, and nothing saved that could be copied again.
+            let asked = store.first_publication_telemetry().asked;
+            assert_eq!(asked, 0, "{name}: a checkpoint too early");
+            rt.checkpoint().expect("checkpoint");
+            let before = store.volume_delta_telemetry().completed;
+            load_rows(40_001, 40_000);
+            let manager = store.get_collection("loaded").expect("table");
+            assert!(manager.has_backing(), "{name}");
+            let took = store.volume_delta_telemetry().completed - before;
+            assert!(took > 0, "{name}: no checkpoint by volume");
+            assert_eq!(store.announced_rows_for_test("loaded"), 0, "{name}");
+            drop((manager, store));
+            verify_pacing_reopen(rt, &path, &[("loaded", 80_000)], false);
+        }
+    }
+
+    /// The first checkpoint of a load that fills the memory runs beside its
+    /// writers, before memory pressure takes one that holds them.
+    #[test]
+    fn a_load_that_fills_the_memory_asks_for_its_first_checkpoint() {
+        use crate::application::ports::RuntimeEntityPort;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("large.rdb");
+        let rt = pacing_runtime(&path);
+        rt.execute_query("CREATE TABLE loaded (id INTEGER PRIMARY KEY, v INTEGER)")
+            .expect("create table");
+        let store = rt.db().store();
+        let names = std::sync::Arc::new(vec!["id".to_string(), "v".to_string()]);
+        let load = |first: i64| {
+            let rows = (first..first + 1_000)
+                .map(|id| vec![Value::Integer(id), Value::Integer(id % 97)])
+                .collect();
+            rt.create_rows_batch_columnar("loaded".into(), std::sync::Arc::clone(&names), rows)
+                .expect("rows");
+        };
+        (0..40).for_each(|batch| load(batch * 1_000 + 1));
+        assert_eq!(store.first_publication_telemetry().asked, 0);
+        let threshold = rt.memory_checkpoint_threshold(&store).expect("threshold");
+        let accounting = rt.memory_accounting();
+        for batch in 40..60 {
+            // The pool is measured again now and then, so once is not enough.
+            accounting.report(MemoryPool::SegmentArena, threshold / 4);
+            load(batch * 1_000 + 1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(store.first_publication_telemetry().asked > 0);
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("loaded", 60_000)], false);
+    }
+
+    /// Pushed over RedWire, a message takes the same way as `QUEUE PUSH`.
+    #[test]
+    fn a_queue_takes_checkpoints_by_volume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("queue.rdb");
+        let rt = pacing_runtime(&path);
+        rt.execute_query("CREATE QUEUE jobs").expect("queue");
+        let store = rt.db().store();
+        let push = |batches: usize| {
+            let values = vec!["'message'"; 250].join(", ");
+            for _ in 0..batches {
+                rt.execute_query(&format!("QUEUE PUSH jobs BATCH ({values})"))
+                    .expect("push");
+            }
+        };
+        push(160);
+        let asked = store.first_publication_telemetry().asked;
+        assert_eq!(asked, 0, "a checkpoint too early");
+        rt.checkpoint().expect("checkpoint");
+        let before = store.volume_delta_telemetry().completed;
+        push(160);
+        let took = store.volume_delta_telemetry().completed - before;
+        assert!(took > 0, "no checkpoint by volume");
+        assert_eq!(store.announced_rows_for_test("jobs"), 0);
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[], false);
+        let len = pacing_runtime(&path).execute_query("QUEUE LEN jobs");
+        assert_eq!(
+            len.expect("length").result.records[0].get("len"),
+            Some(&Value::UnsignedInteger(80_000))
+        );
     }
 
     /// No checkpoint can ever make room for such a statement.
