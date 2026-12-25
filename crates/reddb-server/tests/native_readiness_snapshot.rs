@@ -98,3 +98,77 @@ fn internal_metadata_keeps_large_registries_queryable() {
             .query
     );
 }
+
+/// A start with a copy of the folder of a running server is a start after a kill.
+#[cfg(not(windows))]
+fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("create folder");
+    for entry in std::fs::read_dir(from).expect("read folder") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_folder(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy file");
+        }
+    }
+}
+
+// Windows doesn't let a server copy its own locked database file.
+#[cfg(not(windows))]
+#[test]
+fn an_export_leaves_the_server_healthy() {
+    for preset in [
+        StorageDeployPreset::Embedded,
+        StorageDeployPreset::Serverless,
+        StorageDeployPreset::PrimaryReplicaDev,
+    ] {
+        let root = tempfile::tempdir().expect("temporary folder");
+        let folder = root.path().join("data");
+        std::fs::create_dir_all(&folder).expect("data folder");
+        let options = |path: std::path::PathBuf| {
+            RedDBOptions::persistent(path)
+                .with_storage_profile(preset.selection())
+                .expect("storage profile")
+                .with_export_retention(2)
+        };
+        let check = |runtime: &RedDBRuntime, rows: usize, when: &str| {
+            let health = NativeUseCases::new(runtime).health();
+            assert!(
+                health.is_healthy() && health.issues.is_empty(),
+                "{preset:?}, {when}: {:?}",
+                health.issues
+            );
+            let found = runtime.execute_query("SELECT id FROM items").expect("read");
+            assert_eq!(found.result.records.len(), rows, "{preset:?}, {when}");
+        };
+        let runtime = RedDBRuntime::with_options(options(folder.join("data.rdb"))).expect("start");
+        for sql in [
+            "CREATE TABLE items (id INT, name TEXT)",
+            "CREATE INDEX items_name ON items (name)",
+            "INSERT INTO items (id, name) VALUES (1, 'one'), (2, 'two')",
+            "INSERT INTO places VECTOR (dense, content) VALUES ([0.1, 0.2, 0.3], 'here')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+
+        // The third one replaces the first.
+        for number in 1..=3 {
+            let export = runtime
+                .create_export(format!("copy{number}"))
+                .expect("export");
+            assert!(std::path::Path::new(&export.data_path).exists());
+            check(&runtime, 2, &format!("after export {number}"));
+        }
+        runtime
+            .execute_query("INSERT INTO items (id, name) VALUES (3, 'three')")
+            .expect("insert after the export");
+        check(&runtime, 3, "after a write");
+
+        let killed = root.path().join("killed");
+        copy_folder(&folder, &killed);
+        let restarted =
+            RedDBRuntime::with_options(options(killed.join("data.rdb"))).expect("start again");
+        check(&restarted, 3, "after a kill");
+    }
+}
