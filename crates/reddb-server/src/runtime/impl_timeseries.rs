@@ -746,7 +746,8 @@ impl RedDBRuntime {
             // With a difference, a checkpoint ran in between, or it saved a row
             // with a lower ID. The first case ends with the next try.
             let complete = proof.rows + added.rows == rows;
-            proof = proof.with_added_rows(if complete { revision } else { u64::MAX }, added);
+            let revision = if complete { revision } else { u64::MAX };
+            proof = proof.with_added_rows(revision, added, &HashSet::new());
         }
         false
     }
