@@ -1773,6 +1773,19 @@ pub fn capture_current_snapshot() -> Option<SnapshotContext> {
     CURRENT_SNAPSHOT.with(|cell| cell.borrow().clone())
 }
 
+/// The snapshot of this statement with everything that is committed by now,
+/// for an autocommit write that waited for others.
+pub(crate) fn fresh_current_snapshot() -> Option<SnapshotContext> {
+    let mut context = capture_current_snapshot()?;
+    context.snapshot = context.manager.fresh_read_snapshot();
+    if let Some(view) = context.branch.as_mut() {
+        let view = std::sync::Arc::make_mut(view);
+        view.epochs
+            .insert(view.writer_epoch, context.snapshot.clone());
+    }
+    Some(context)
+}
+
 /// Whether the active read snapshot may need historical tuple versions
 /// that the current secondary indexes cannot prove. Index paths can still
 /// recheck visible candidates, but only a heap scan can discover versions
