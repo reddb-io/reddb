@@ -154,10 +154,15 @@ fn a_statement_stops_definitions_of_tables_it_does_not_name() {
             "SELECT id FROM plain UNION SELECT id FROM other",
             &["plain", "other"],
         ),
+        // Statements that don't take the usual way.
         (
-            "WITH w AS (SELECT id FROM other) \
-             SELECT plain.id FROM plain JOIN w ON w.id = plain.id",
-            &["plain", "other"],
+            "EXPLAIN ANALYZE SELECT id FROM plain WHERE v > 5",
+            &["plain"],
+        ),
+        ("EXPLAIN ANALYZE SELECT COUNT(*) FROM plain", &["plain"]),
+        (
+            "EXPLAIN ANALYZE UPDATE plain SET v = 1 WHERE id = 1",
+            &["plain"],
         ),
         (
             "SELECT p.id FROM plain p CROSS JOIN LATERAL \

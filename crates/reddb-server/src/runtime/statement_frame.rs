@@ -1088,17 +1088,26 @@ impl StatementExecutionFrame {
         runtime: &RedDBRuntime,
         expr: &QueryExpr,
     ) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
-        use crate::runtime::lock_manager::LockMode;
-        use crate::runtime::locking::{LockerGuard, Resource};
-
-        if !runtime.config_bool("concurrency.locking.enabled", true) {
-            return Ok(None);
-        }
         // Frame-level short-circuit: if the statement carries no lock
         // intent (transaction control, SET, SHOW), skip the lock
         // manager entirely instead of letting `intent_lock_modes_for`
         // walk the parsed expression to reach the same conclusion.
         if matches!(<Self as ReadFrame>::lock_intent(self), LockIntent::None) {
+            return Ok(None);
+        }
+        self.lock_statement(runtime, expr)
+    }
+
+    /// The locks of `expr`, whatever the text of the frame says.
+    pub(super) fn lock_statement(
+        &self,
+        runtime: &RedDBRuntime,
+        expr: &QueryExpr,
+    ) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
+        use crate::runtime::lock_manager::LockMode;
+        use crate::runtime::locking::{LockerGuard, Resource};
+
+        if !runtime.config_bool("concurrency.locking.enabled", true) {
             return Ok(None);
         }
         let Some((global_mode, coll_mode)) = intent_lock_modes_for(expr) else {

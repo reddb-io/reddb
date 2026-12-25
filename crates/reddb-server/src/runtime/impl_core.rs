@@ -3299,6 +3299,16 @@ impl RedDBRuntime {
     ///
     /// Keeps secret SELECT results masked, identical to `execute_query`.
     pub fn execute_query_expr(&self, expr: QueryExpr) -> RedDBResult<RuntimeQueryResult> {
+        self.execute_expr(expr, false)
+    }
+
+    /// The same for an expression that is the whole statement of a client:
+    /// nothing around it holds a lock, so it takes its own.
+    fn execute_whole_statement(&self, expr: QueryExpr) -> RedDBResult<RuntimeQueryResult> {
+        self.execute_expr(expr, true)
+    }
+
+    fn execute_expr(&self, expr: QueryExpr, takes_lock: bool) -> RedDBResult<RuntimeQueryResult> {
         let frame = super::statement_frame::StatementExecutionFrame::build(
             self,
             super::statement_frame::StatementIdentity::Expr(&expr),
@@ -3318,6 +3328,11 @@ impl RedDBRuntime {
         }
 
         frame.release_snapshot_for_maintenance(&expr);
+        let _lock_guard = if takes_lock {
+            frame.lock_statement(self, &expr)?
+        } else {
+            None
+        };
         let statement = query_expr_name(&expr);
         let mode = detect_mode(statement);
         let query_str = statement;
@@ -4724,7 +4739,7 @@ impl RedDBRuntime {
         let source = query.collection.clone();
         // The typed entry installs the full statement frame and privilege gate,
         // and cannot serve an earlier result-cache measurement as a fresh run.
-        let execution = self.execute_query_expr(expr)?;
+        let execution = self.execute_whole_statement(expr)?;
         let stats = execution.result.stats;
         let vector = stats.vector.as_ref().ok_or_else(|| {
             RedDBError::Internal("vector executor did not provide measurements".to_string())
@@ -4819,7 +4834,7 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         let ((execution, metrics), projection) = super::query_exec::table_scan::observe(|| {
             reddb_engine::storage::scan_metrics::capture(|| {
-                self.execute_query_expr(QueryExpr::Table(table))
+                self.execute_whole_statement(QueryExpr::Table(table))
             })
         });
         let mut execution = execution?;
@@ -4934,7 +4949,7 @@ impl RedDBRuntime {
             && current_auth_identity().is_none_or(|(_, role)| role == crate::auth::Role::Admin);
         let started = std::time::Instant::now();
         let (execution, metrics) =
-            reddb_engine::storage::scan_metrics::capture(|| self.execute_query_expr(expr));
+            reddb_engine::storage::scan_metrics::capture(|| self.execute_whole_statement(expr));
         let execution = execution?;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let actual_rows = execution.result.records.len() as u64;

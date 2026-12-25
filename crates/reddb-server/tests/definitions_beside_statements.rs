@@ -244,6 +244,65 @@ fn definitions_reads_and_writes_of_a_hundred_tables() {
     assert!(faults.is_empty(), "{faults:#?}");
 }
 
+/// `TRUNCATE` waits for a read that runs, however the read is written: it sees
+/// all rows or none.
+#[test]
+fn a_read_beside_truncate_sees_all_rows_or_none() {
+    const ROWS: usize = 4_000;
+    let folder = tempfile::tempdir().expect("folder");
+    let runtime = open(&folder.path().join("data"));
+    let run = |sql: &str| runtime.execute_query(sql).map(|_| ()).expect("statement");
+    let rows: Vec<String> = (0..ROWS).map(|id| format!("({id}, {id})")).collect();
+    let fill = format!("INSERT INTO t (id, v) VALUES {}", rows.join(", "));
+    run("CREATE TABLE t (id INT, v INT)");
+    run(&fill);
+    for (from, column) in [
+        ("SELECT COUNT(*) AS n FROM t", "n"),
+        ("EXPLAIN ANALYZE SELECT id FROM t", "actual_rows"),
+    ] {
+        let stop = AtomicBool::new(false);
+        let (all, none) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let faults = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for client in 0..4_usize {
+                let (runtime, stop, faults) = (&runtime, &stop, &faults);
+                let (all, none) = (&all, &none);
+                scope.spawn(move || {
+                    set_current_connection_id(79_000 + client as u64);
+                    let mut turn = client;
+                    while !stop.load(Ordering::Relaxed) {
+                        turn += 4;
+                        // Another text each time, so that no kept answer is used.
+                        let sql = format!("{from} WHERE v > -{turn}");
+                        match number(runtime, &sql, column) {
+                            Ok(0) => none.fetch_add(1, Ordering::Relaxed),
+                            Ok(n) if n == ROWS as i64 => all.fetch_add(1, Ordering::Relaxed),
+                            other => {
+                                let fault = format!("{sql}: {other:?}");
+                                faults.lock().expect("faults").push(fault);
+                                return;
+                            }
+                        };
+                    }
+                });
+            }
+            let turns = || {
+                for _ in 0..60 {
+                    run("TRUNCATE TABLE t");
+                    run(&fill);
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(turns));
+            stop.store(true, Ordering::Relaxed);
+            result.expect("turns");
+        });
+        let faults = faults.into_inner().expect("faults");
+        println!("{from}: {all:?} times all, {none:?} times none, {faults:?}");
+        assert!(faults.is_empty(), "{faults:#?}");
+        assert!(all.into_inner() > 0, "{from}");
+    }
+}
+
 /// What the lock of a statement costs. Compare two builds on one machine:
 /// `cargo test --release --test definitions_beside_statements -- --ignored --nocapture`.
 #[test]
