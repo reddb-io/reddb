@@ -532,42 +532,19 @@ impl RedDBRuntime {
     pub(crate) fn capture_serverless_snapshot(
         &self,
     ) -> RedDBResult<reddb_file::ServerlessWriterLeaseTempFile> {
-        use reddb_file::VfsFile;
-        use std::io::Write;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.checkpoint_local()?;
-        let snapshot = reddb_file::ServerlessWriterLeaseTempFile::new("snapshot-payload");
-        if let Some(pager) = store.pager() {
-            // Use the pager's own handle: Windows excludes reads through any
-            // second handle while the native writer owns the file lock.
-            pager
-                .with_file(|source| -> std::io::Result<()> {
-                    let mut output = std::fs::File::create(snapshot.path())?;
-                    source.seek(std::io::SeekFrom::Start(0))?;
-                    let mut buffer = [0u8; 65536];
-                    loop {
-                        let count = source.read(&mut buffer)?;
-                        if count == 0 {
-                            break;
-                        }
-                        output.write_all(&buffer[..count])?;
-                    }
-                    output.sync_all()
-                })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        } else {
-            let db = self.db();
-            let path = db.path().ok_or_else(|| {
-                RedDBError::InvalidOperation(
-                    "serverless snapshots require persistent local storage".into(),
-                )
-            })?;
-            std::fs::copy(path, snapshot.path())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if !store.is_paged() && self.db().path().is_none() {
+            return Err(RedDBError::InvalidOperation(
+                "serverless snapshots require persistent local storage".into(),
+            ));
         }
-        Ok(snapshot)
+        self.inner
+            .db
+            .snapshot()
+            .copy_data_file()
+            .map_err(|err| RedDBError::Internal(err.to_string()))
     }
 
     pub fn run_maintenance(&self) -> RedDBResult<()> {

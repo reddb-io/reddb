@@ -1223,12 +1223,50 @@ impl RedDB {
         if self.options.read_only {
             return Ok(());
         }
-        // The upload reads the file without its WAL: no checkpoint may change
-        // a page in place before it ends.
-        let _publication = self.store.lock_publication_for_pages();
-        self.flush_local_only()?;
-        self.upload_to_remote_backend()?;
-        Ok(())
+        if self.remote_backend.is_none() || self.remote_key.is_none() || self.path.is_none() {
+            return self.flush_local_only();
+        }
+        // The upload has no WAL: no checkpoint may change a page of the file in
+        // place while it is read. Writers wait for a copy, not for the backend.
+        let copy = {
+            let _publication = self.store.lock_publication_for_pages();
+            self.flush_local_only()?;
+            self.copy_data_file()?
+        };
+        self.upload_checkpoint_to_remote_backend(copy.path())
+    }
+
+    /// A copy of the data file. The caller holds the publication fence since a
+    /// checkpoint, or the copy needs the WAL to be read.
+    pub(crate) fn copy_data_file(
+        &self,
+    ) -> Result<reddb_file::ServerlessWriterLeaseTempFile, Box<dyn std::error::Error>> {
+        use reddb_file::VfsFile;
+        use std::io::Write;
+        let copy = reddb_file::ServerlessWriterLeaseTempFile::new("snapshot-payload");
+        if let Some(pager) = self.store.pager() {
+            // Use the pager's own handle: Windows excludes reads through any
+            // second handle while the native writer owns the file lock.
+            pager.with_file(|source| -> std::io::Result<()> {
+                let mut output = std::fs::File::create(copy.path())?;
+                source.seek(std::io::SeekFrom::Start(0))?;
+                let mut buffer = [0u8; 65536];
+                loop {
+                    let count = source.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    output.write_all(&buffer[..count])?;
+                }
+                output.sync_all()
+            })??;
+        } else {
+            let path = self
+                .path()
+                .ok_or("a copy of the data file requires persistent local storage")?;
+            std::fs::copy(path, copy.path())?;
+        }
+        Ok(copy)
     }
 
     /// Local fsync without touching the remote backend. Used by
