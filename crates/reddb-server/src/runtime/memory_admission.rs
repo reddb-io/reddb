@@ -749,6 +749,27 @@ impl crate::RedDBRuntime {
         self.checkpoint_when_due_for(0, CheckpointBoundary::PostCommit, Some(scope))
     }
 
+    /// After an autocommit UPDATE, with none of its locks held: a very large
+    /// one asks for a save. Until the next save the log has all of its rows,
+    /// and a start after a crash reads every one of them from there. No
+    /// statement asks for it by volume, because the list of changed rows has
+    /// overflowed: it would come by memory pressure or by time.
+    pub(super) fn save_after_large_update(&self, collection: &str, rows: u64) {
+        let store = self.inner.db.snapshot().store();
+        if self.current_xid().is_some()
+            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+        {
+            return;
+        }
+        let Some(tasks) = self.background_tasks.as_ref().filter(|t| !t.is_stopped()) else {
+            return;
+        };
+        if let Some(handoff) = store.claim_save_after(collection, rows) {
+            // Refused only while the server stops, and a stop saves anyway.
+            drop(tasks.enqueue_volume_delta(&self.inner, handoff));
+        }
+    }
+
     /// Before `BEGIN READ ONLY`: enforce memory-pressure eviction only (never
     /// triggering a write-volume checkpoint on a read-only transaction).
     pub(super) fn checkpoint_memory_pressure_only(&self) -> RedDBResult<()> {
