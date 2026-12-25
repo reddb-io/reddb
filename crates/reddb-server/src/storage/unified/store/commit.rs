@@ -445,8 +445,7 @@ const PING_PONG_MAX_RETAINED_CAPACITY: usize = 4 * 1024 * 1024;
 /// Queued bytes from which a checkpoint writes its queued page images out. The
 /// queue is one buffer that copies itself as it doubles. This leaves room for
 /// one more image, so the buffer stays at the size that is kept and used again.
-const QUEUED_IMAGE_BYTES_MAX: u64 =
-    (PING_PONG_MAX_RETAINED_CAPACITY - PING_PONG_INITIAL_CAPACITY) as u64;
+const QUEUED_IMAGE_BYTES_MAX: usize = PING_PONG_MAX_RETAINED_CAPACITY - PING_PONG_INITIAL_CAPACITY;
 
 /// Ping-pong (even/odd) double-buffered contiguous append queue sitting in
 /// front of each `WalLane`'s `WalWriter`.
@@ -2291,7 +2290,9 @@ impl StoreCommitCoordinator {
     /// Write the queue out once it is long. The images are in log order and are
     /// durable earlier than they have to be.
     fn flush_long_ownership_queue(&self) -> io::Result<()> {
-        if self.primary().queue.queued_bytes() < QUEUED_IMAGE_BYTES_MAX {
+        // The length itself: the counter can stay too high after a drain that
+        // ran beside an append, and would then ask for a flush per image.
+        if self.primary().queue.pending.lock().staging_buf.len() < QUEUED_IMAGE_BYTES_MAX {
             return Ok(());
         }
         self.flush_deferred_page_ownership()
@@ -7478,6 +7479,12 @@ mod tests {
             let recorder =
                 StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
             let syncs = coordinator.fsync_count();
+            // As a drain beside an append leaves it.
+            coordinator
+                .primary()
+                .queue
+                .queued_bytes
+                .fetch_add(2 * QUEUED_IMAGE_BYTES_MAX as u64, Ordering::Relaxed);
             let first = reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE;
             let pages: Vec<u32> = (first..first + PAGES as u32).collect();
             for &page_id in &pages {
@@ -7486,10 +7493,13 @@ mod tests {
                     page_id,
                 );
                 recorder.capture_page_image(&page).expect("capture");
-                let queue = &coordinator.primary().queue;
-                assert!(queue.queued_bytes() < QUEUED_IMAGE_BYTES_MAX, "{mode:?}");
+                let queued = coordinator.primary().queue.pending.lock();
                 assert!(
-                    queue.pending.lock().staging_buf.capacity() <= PING_PONG_MAX_RETAINED_CAPACITY,
+                    queued.staging_buf.len() < QUEUED_IMAGE_BYTES_MAX,
+                    "{mode:?}"
+                );
+                assert!(
+                    queued.staging_buf.capacity() <= PING_PONG_MAX_RETAINED_CAPACITY,
                     "{mode:?}: the queue outgrew the buffer that is kept"
                 );
             }
