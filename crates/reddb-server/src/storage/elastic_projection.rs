@@ -31,8 +31,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use reddb_engine::storage::collection_read::BorrowedRecordPayload;
 use reddb_engine::storage::entity::{EntityId, UnifiedEntity};
-use reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS;
+use reddb_engine::storage::entity_codec::{
+    GroupAggProjectionSpec, LeafVocabCache, ProjectedRowOutcome, MAX_PROJECTED_AGG_SLOTS,
+};
 use reddb_engine::storage::error::StoreError;
 use reddb_engine::storage::manager::{PinnedBackingView, SegmentManager};
 use reddb_engine::transaction::read::SnapshotContext;
@@ -75,6 +78,9 @@ const REPAIR_MAX_DIRTY_ROWS: usize = 16_384;
 /// writes advance `checkpoint_revisions` / `backing_removed_rows` mid-scan.
 const MAX_BUILD_CATCHUP_PASSES: usize = 3;
 
+/// Locks shared by all projections for repairing one after another.
+const REPAIR_TURNS: usize = 16;
+
 /// Dirty-row percentage threshold (`>= 35%`) at which full refill beats sparse
 /// tile-by-tile repair.
 const REPAIR_DENSE_THRESHOLD_PCT: usize = 35;
@@ -102,6 +108,8 @@ const GROUP_KIND_TEXT: u64 = 5;
 
 const AGG_VALID_SHIFT: u32 = 4; // bits 4, 5, 6
 const AGG_IS_INT_SHIFT: u32 = 7; // bits 7, 8, 9
+const AGG_IS_BIGINT_SHIFT: u32 = 10; // bits 10, 11, 12
+const AGG_IS_UINT_SHIFT: u32 = 13; // bits 13, 14, 15
 
 /// Fixed-width `64 B` cache-line-aligned projected row packed inside `64 KiB`
 /// [`ElasticTile`] slabs (`1,024` rows/tile).
@@ -121,6 +129,8 @@ pub struct CompactProjRow {
     /// Bits 1..4: `GROUP_KIND_*`.
     /// Bits 4..7: `agg_valid` mask for slots `0..3`.
     /// Bits 7..10: `agg_is_int` mask for slots `0..3`.
+    /// Bits 10..13 and 13..16: which of those integers are stored as `BIGINT`
+    /// and as unsigned, for answers that return a stored value.
     pub flags: u64,
 }
 
@@ -174,7 +184,12 @@ impl CompactProjRow {
         if !self.agg_is_valid(slot) {
             return Value::Null;
         }
-        if self.agg_is_int(slot) {
+        let has = |shift: u32| (self.flags >> (shift + slot as u32)) & 1 != 0;
+        if has(AGG_IS_BIGINT_SHIFT) {
+            Value::BigInt(self.val_bits[slot] as i64)
+        } else if has(AGG_IS_UINT_SHIFT) {
+            Value::UnsignedInteger(self.val_bits[slot])
+        } else if self.agg_is_int(slot) {
             Value::Integer(self.val_bits[slot] as i64)
         } else {
             Value::Float(f64::from_bits(self.val_bits[slot]))
@@ -210,6 +225,59 @@ impl CompactProjRow {
             flags: u64::from_ne_bytes(src[56..64].try_into().unwrap()),
         }
     }
+}
+
+/// One integer condition on a projected slot: `low <= value <= high`.
+///
+/// `low` and `high` are below 2^53, or the end of `i64` for an open side, so
+/// comparing an integer that was read as `f64` gives the exact answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectedRange {
+    pub slot: usize,
+    pub low: i64,
+    pub high: i64,
+}
+
+impl ProjectedRange {
+    /// NULL never matches.
+    #[inline]
+    pub fn admits_projected(&self, value: Option<f64>) -> bool {
+        value.is_some_and(|value| value >= self.low as f64 && value <= self.high as f64)
+    }
+
+    /// `None` when the value is no integer: only the full reader compares those.
+    #[inline]
+    pub fn admits_value(&self, value: Option<&Value>) -> Option<bool> {
+        match value {
+            None | Some(Value::Null) => Some(false),
+            Some(Value::Integer(n) | Value::BigInt(n)) => Some(self.low <= *n && *n <= self.high),
+            Some(_) => None,
+        }
+    }
+
+    /// `None` when the stored value is no exact integer.
+    #[inline]
+    pub fn admits_row(&self, row: &CompactProjRow) -> Option<bool> {
+        if !row.agg_is_valid(self.slot) {
+            return Some(false);
+        }
+        if !row.agg_is_int(self.slot) {
+            return None;
+        }
+        let value = row.val_bits[self.slot] as i64;
+        Some(self.low <= value && value <= self.high)
+    }
+}
+
+/// Whether a row meets every condition. `None` asks for the full reader.
+#[inline]
+pub fn row_in_ranges(row: &CompactProjRow, ranges: &[ProjectedRange]) -> Option<bool> {
+    for range in ranges {
+        if !range.admits_row(row)? {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 #[inline]
@@ -313,8 +381,52 @@ impl TextGroupDict {
 /// Immutable published projection generation pinned by readers via `Arc`.
 struct SqlProjectionGeneration {
     cut: CertifiedBaseCut,
+    /// Position on [`ElasticSqlProjectionCache::clock`] from before
+    /// `overlay_revisions` was read. A reader that took its snapshot earlier
+    /// finds every row version it may see in this generation, and a repair for
+    /// a reader with a snapshot may keep rows that changed while it ran.
+    ///
+    /// Two facts make this right.
+    ///
+    /// **A change is in the change list before a new snapshot shows it.** Each
+    /// change of a row in memory enters the list of its segment in the same hold
+    /// of the segment's write lock (`mark_checkpoint_entity_dirty`, or
+    /// `mark_checkpoint_mutations_overflow`, which makes the next query build
+    /// again), and `SegmentManager::checkpoint_revisions` reads the list under
+    /// that lock. Only later does `SnapshotManager` show the change:
+    /// - `UPDATE` outside a transaction: `AutocommitUpdate`, together or alone, or the
+    ///   commit of the fast path, after `install_versioned_table_row_update…`;
+    /// - `DELETE` outside a transaction: `delete_entities_batch` and
+    ///   `DeletePublication::commit`, after the last row is marked;
+    /// - `COMMIT`, for all tables of the transaction, here or replayed from a
+    ///   primary: `TransactionState::commit` and `LogicalChangeApplier`. The
+    ///   statements before it made the changes;
+    /// - `INSERT`, `COPY` and batches: `allocate_committed_xid` gives an id that
+    ///   counts as committed before the rows exist. A snapshot that shows the id
+    ///   but misses the rows is from before the end of the statement, so an
+    ///   answer without them is right. An insert has no second half;
+    /// - a change that a replica replays on its own also has such an id, and an
+    ///   update has two halves. `SnapshotManager::replays_changes` tells, and
+    ///   then a change during a repair discards it, as for a reader without a
+    ///   snapshot.
+    ///
+    /// Rows that a checkpoint moves to disk change `cut`, not the list.
+    ///
+    /// **A version that a running reader may see stays, with its values.** An
+    /// `UPDATE` adds a version and only sets `xmax` in the old one. A patch by
+    /// id changes one row in place, at once for every reader. Reclamation and
+    /// `VACUUM` remove versions with `xmax` below
+    /// `RedDBRuntime::mvcc_vacuum_cutoff_xid_for`, which is never above
+    /// `SnapshotManager::oldest_live_required_xid`. A `SELECT` outside a
+    /// transaction is in there too: `SnapshotManager::fresh_retained_snapshot`
+    /// takes and registers its snapshot under one lock, and the statement frame
+    /// holds the registration to the end, also while the statement waits for its
+    /// turn to repair. A changed version stays in its segment
+    /// (`SegmentManager::update`), so a repair finds it at any moment.
+    captured_at: u64,
     /// Segment journal cut `(segment_id, checkpoint_revision)` proven applied
-    /// to `base_tiles` + `overlay_tiles`.
+    /// to `base_tiles` + `overlay_tiles`. Rows may be newer than this cut, never
+    /// older.
     overlay_revisions: Vec<(u64, u64)>,
     /// Exact sorted set of `backing.removed` IDs proven applied at this cut.
     removed_ids: Vec<EntityId>,
@@ -404,12 +516,42 @@ struct CachedProjectionEntry {
 struct PendingObservation {
     cut: CertifiedBaseCut,
     count: u32,
+    /// Builds that failed in a row. A table that changes too fast to build a
+    /// projection, or holds a value that none can store, must not pay for a
+    /// new attempt on every query.
+    failures: u32,
+}
+
+impl PendingObservation {
+    /// The first retry comes with the next query. Later ones wait for 2, 4, …
+    /// and at most 64 more queries.
+    fn is_due(&self, min_observations: u32) -> bool {
+        let extra = match self.failures {
+            0 | 1 => 0,
+            n => 1u32 << (n - 1).min(6),
+        };
+        self.count >= min_observations.saturating_add(extra)
+    }
 }
 
 struct CacheState {
     entries: HashMap<SqlProjectionKey, CachedProjectionEntry>,
     observations: HashMap<SqlProjectionKey, PendingObservation>,
+    /// Projections that a query is building now. Other queries read the table
+    /// meanwhile instead of building the same projection again.
+    building: HashSet<SqlProjectionKey>,
     access_clock: u64,
+}
+
+struct BuildTurn<'a> {
+    cache: &'a ElasticSqlProjectionCache,
+    key: SqlProjectionKey,
+}
+
+impl Drop for BuildTurn<'_> {
+    fn drop(&mut self) {
+        self.cache.state.lock().building.remove(&self.key);
+    }
 }
 
 /// Exact reason an accelerated SQL projection request fell back to the exact
@@ -440,6 +582,11 @@ pub struct ElasticSqlProjectionStats {
     pub parallel_hits: u64,
     pub serial_hits: u64,
     pub covered_snapshot_scans: u64,
+    /// Scans that had to check the transactions of each row version.
+    pub checked_snapshot_scans: u64,
+    /// Those of them where only a rolled back transaction was in the way. It
+    /// stays there until a checkpoint makes the next query build again.
+    pub aborted_range_scans: u64,
     pub repairs: u64,
     pub repaired_base_slots: u64,
     pub repaired_overlay_rows: u64,
@@ -547,11 +694,42 @@ pub enum ElasticFoldGroupKey {
     Text(Arc<str>),
 }
 
+#[cfg(test)]
+type TestChange = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestHooks {
+    /// Runs once, after the next repair read the change list and before it
+    /// reads the rows.
+    change_after_cut: Mutex<Option<TestChange>>,
+    /// Leaves out the wait for the change list, to show that a test sees it.
+    pub(crate) ignore_changes: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    pub(crate) fn set_change_after_cut(&self, change: impl FnOnce() + Send + 'static) {
+        *self.change_after_cut.lock() = Some(Box::new(change));
+    }
+
+    fn take_change_after_cut(&self) -> Option<TestChange> {
+        self.change_after_cut.lock().take()
+    }
+}
+
 /// Unified disposable SQL projection cache owned by [`MemoryAccounting`] and
 /// backed by [`ElasticSlabPool`].
 pub struct ElasticSqlProjectionCache {
     pool: Arc<ElasticSlabPool>,
     state: Mutex<CacheState>,
+    /// Orders the snapshots of readers and the cuts of generations.
+    clock: AtomicU64,
+    /// Queries that find the same outdated projection repair it one after
+    /// another, so that each changed row is applied once and not once per query.
+    repair_turns: [Mutex<()>; REPAIR_TURNS],
+    #[cfg(test)]
+    pub(crate) test_hooks: TestHooks,
     min_observations_to_build: AtomicU64,
     min_backed_rows: AtomicU64,
     builds: AtomicU64,
@@ -559,6 +737,8 @@ pub struct ElasticSqlProjectionCache {
     parallel_hits: AtomicU64,
     serial_hits: AtomicU64,
     covered_snapshot_scans: AtomicU64,
+    checked_snapshot_scans: AtomicU64,
+    aborted_range_scans: AtomicU64,
     repairs: AtomicU64,
     repaired_base_slots: AtomicU64,
     repaired_overlay_rows: AtomicU64,
@@ -600,8 +780,13 @@ impl ElasticSqlProjectionCache {
             state: Mutex::new(CacheState {
                 entries: HashMap::new(),
                 observations: HashMap::new(),
+                building: HashSet::new(),
                 access_clock: 0,
             }),
+            clock: AtomicU64::new(0),
+            repair_turns: std::array::from_fn(|_| Mutex::new(())),
+            #[cfg(test)]
+            test_hooks: TestHooks::default(),
             min_observations_to_build: AtomicU64::new(DEFAULT_MIN_OBSERVATIONS_TO_BUILD as u64),
             min_backed_rows: AtomicU64::new(DEFAULT_MIN_BACKED_ROWS),
             builds: AtomicU64::new(0),
@@ -609,6 +794,8 @@ impl ElasticSqlProjectionCache {
             parallel_hits: AtomicU64::new(0),
             serial_hits: AtomicU64::new(0),
             covered_snapshot_scans: AtomicU64::new(0),
+            checked_snapshot_scans: AtomicU64::new(0),
+            aborted_range_scans: AtomicU64::new(0),
             repairs: AtomicU64::new(0),
             repaired_base_slots: AtomicU64::new(0),
             repaired_overlay_rows: AtomicU64::new(0),
@@ -665,6 +852,8 @@ impl ElasticSqlProjectionCache {
             parallel_hits: self.parallel_hits.load(Ordering::Relaxed),
             serial_hits: self.serial_hits.load(Ordering::Relaxed),
             covered_snapshot_scans: self.covered_snapshot_scans.load(Ordering::Relaxed),
+            checked_snapshot_scans: self.checked_snapshot_scans.load(Ordering::Relaxed),
+            aborted_range_scans: self.aborted_range_scans.load(Ordering::Relaxed),
             repairs: self.repairs.load(Ordering::Relaxed),
             repaired_base_slots: self.repaired_base_slots.load(Ordering::Relaxed),
             repaired_overlay_rows: self.repaired_overlay_rows.load(Ordering::Relaxed),
@@ -793,6 +982,8 @@ impl ElasticSqlProjectionCache {
             self.record_fallback(FallbackReason::UnsupportedShape);
             return Ok(None);
         }
+        // The reader took its snapshot before this call.
+        let entered_at = self.clock.fetch_add(1, Ordering::SeqCst);
         // Strict bypass for branches, transaction-local writes, or SSI readers.
         if let Some(ctx) = snapshot {
             if ctx.branch.is_some() || !ctx.own_xids.is_empty() || ctx.serializable_reader.is_some()
@@ -801,6 +992,8 @@ impl ElasticSqlProjectionCache {
                 return Ok(None);
             }
         }
+        // See `captured_at`.
+        let hides_later_changes = snapshot.is_some_and(|ctx| !ctx.manager.replays_changes());
         if !self.pool.is_enabled() {
             self.record_fallback(FallbackReason::PoolDisabled);
             return Ok(None);
@@ -828,6 +1021,7 @@ impl ElasticSqlProjectionCache {
             Repair {
                 prev: Arc<SqlProjectionGeneration>,
                 changed_ids: Vec<EntityId>,
+                captured_at: u64,
                 current_revisions: Vec<(u64, u64)>,
                 current_removed: Vec<EntityId>,
             },
@@ -839,145 +1033,174 @@ impl ElasticSqlProjectionCache {
             Bypass(FallbackReason),
         }
 
-        let outcome = manager.try_with_pinned_backing(|view| {
-            let Some(sealed_image) = view.source().sealed_primary_image() else {
-                return Ok(Action::Bypass(FallbackReason::NoSealedImage));
-            };
-            if view.total_entities() < min_rows {
-                return Ok(Action::Bypass(FallbackReason::BelowMinRows));
-            }
-            let current_cut = CertifiedBaseCut {
-                sealed_image,
-                root_page: view.root_page(),
-                backing_revision: view.backing_revision(),
-                format_version: view.format_version(),
-                total_base_entities: view.total_entities(),
-            };
-            let current_revisions = manager.checkpoint_revisions();
-            let current_removed = sorted_dedup_removed(manager);
-
-            let existing = {
-                let mut state = self.state.lock();
-                if state.entries.contains_key(&key) {
-                    state.access_clock = state.access_clock.wrapping_add(1);
-                    let tick = state.access_clock;
-                    let entry = state.entries.get_mut(&key).expect("checked present");
-                    entry.last_access_tick = tick;
-                    Some(Arc::clone(&entry.generation))
-                } else {
-                    None
-                }
-            };
-
-            if let Some(prev) = existing {
-                if prev.cut == current_cut {
-                    if prev.overlay_revisions == current_revisions
-                        && prev.removed_ids == current_removed
-                    {
-                        self.hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok(Action::Serve(prev));
-                    }
-                    // Base cut matches, overlay or base removals advanced: try
-                    // bounded single-pass journal bitmap repair!
-                    if self.pool.is_accepting_admissions() {
-                        if let Some(mut changed_ids) =
-                            manager.checkpoint_mutations_since(&prev.overlay_revisions)
-                        {
-                            // Include any base physical removal differences.
-                            extend_symmetric_diff(
-                                &prev.removed_ids,
-                                &current_removed,
-                                &mut changed_ids,
-                            );
-                            changed_ids.sort_unstable();
-                            changed_ids.dedup();
-                            let total_rows = prev.total_rows().max(1);
-                            let dense = changed_ids.len().saturating_mul(100)
-                                >= total_rows.saturating_mul(REPAIR_DENSE_THRESHOLD_PCT);
-                            if !changed_ids.is_empty()
-                                && changed_ids.len() <= REPAIR_MAX_DIRTY_ROWS
-                                && !dense
-                            {
-                                return Ok(Action::Repair {
-                                    prev,
-                                    changed_ids,
-                                    current_revisions,
-                                    current_removed,
-                                });
-                            }
-                        }
-                        let removed_prev = {
-                            let mut state = self.state.lock();
-                            state.entries.remove(&key).map(|e| e.generation)
-                        };
-                        drop(prev);
-                        return Ok(Action::Build {
-                            is_refill: true,
-                            target_cut: current_cut,
-                            retired_prev: removed_prev,
-                        });
-                    }
-                    // Tight headroom or frozen: bypass repair and fall back cleanly.
-                    return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
-                }
-
-                // Base publication changed: default to invalidation on publication.
-                self.invalidations.fetch_add(1, Ordering::Relaxed);
-                let removed_prev = {
-                    let mut state = self.state.lock();
-                    state.entries.remove(&key).map(|e| e.generation)
+        let mut repair_turn = None;
+        let action = loop {
+            let outcome = manager.try_with_pinned_backing(|view| {
+                let Some(sealed_image) = view.source().sealed_primary_image() else {
+                    return Ok(Action::Bypass(FallbackReason::NoSealedImage));
                 };
-                drop(prev);
-                if !self.pool.is_accepting_admissions() {
-                    if let Some(old) = removed_prev {
-                        self.retire_generation(old);
+                if view.total_entities() < min_rows {
+                    return Ok(Action::Bypass(FallbackReason::BelowMinRows));
+                }
+                let current_cut = CertifiedBaseCut {
+                    sealed_image,
+                    root_page: view.root_page(),
+                    backing_revision: view.backing_revision(),
+                    format_version: view.format_version(),
+                    total_base_entities: view.total_entities(),
+                };
+                let captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
+                let current_revisions = manager.checkpoint_revisions();
+                let current_removed = sorted_dedup_removed(manager);
+
+                let existing = {
+                    let mut state = self.state.lock();
+                    if state.entries.contains_key(&key) {
+                        state.access_clock = state.access_clock.wrapping_add(1);
+                        let tick = state.access_clock;
+                        let entry = state.entries.get_mut(&key).expect("checked present");
+                        entry.last_access_tick = tick;
+                        Some(Arc::clone(&entry.generation))
+                    } else {
+                        None
                     }
+                };
+
+                if let Some(prev) = existing {
+                    if prev.cut == current_cut {
+                        // A cut from after this reader took its snapshot holds
+                        // every version it may see. Later changes are invisible to
+                        // it, and its scan checks each version.
+                        let holds_all_versions =
+                            hides_later_changes && prev.captured_at > entered_at;
+                        #[cfg(test)]
+                        let holds_all_versions = holds_all_versions
+                            || self.test_hooks.ignore_changes.load(Ordering::SeqCst);
+                        if holds_all_versions
+                            || (prev.overlay_revisions == current_revisions
+                                && prev.removed_ids == current_removed)
+                        {
+                            self.hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(Action::Serve(prev));
+                        }
+                        // Base cut matches, overlay or base removals advanced: try
+                        // bounded single-pass journal bitmap repair!
+                        if self.pool.is_accepting_admissions() {
+                            if let Some(mut changed_ids) =
+                                manager.checkpoint_mutations_since(&prev.overlay_revisions)
+                            {
+                                // Include any base physical removal differences.
+                                extend_symmetric_diff(
+                                    &prev.removed_ids,
+                                    &current_removed,
+                                    &mut changed_ids,
+                                );
+                                changed_ids.sort_unstable();
+                                changed_ids.dedup();
+                                let total_rows = prev.total_rows().max(1);
+                                let dense = changed_ids.len().saturating_mul(100)
+                                    >= total_rows.saturating_mul(REPAIR_DENSE_THRESHOLD_PCT);
+                                if !changed_ids.is_empty()
+                                    && changed_ids.len() <= REPAIR_MAX_DIRTY_ROWS
+                                    && !dense
+                                {
+                                    return Ok(Action::Repair {
+                                        prev,
+                                        changed_ids,
+                                        captured_at,
+                                        current_revisions,
+                                        current_removed,
+                                    });
+                                }
+                            }
+                            let removed_prev = {
+                                let mut state = self.state.lock();
+                                state.entries.remove(&key).map(|e| e.generation)
+                            };
+                            drop(prev);
+                            return Ok(Action::Build {
+                                is_refill: true,
+                                target_cut: current_cut,
+                                retired_prev: removed_prev,
+                            });
+                        }
+                        // Tight headroom or frozen: bypass repair and fall back cleanly.
+                        return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
+                    }
+
+                    // Base publication changed: default to invalidation on publication.
+                    self.invalidations.fetch_add(1, Ordering::Relaxed);
+                    let removed_prev = {
+                        let mut state = self.state.lock();
+                        state.entries.remove(&key).map(|e| e.generation)
+                    };
+                    drop(prev);
+                    if !self.pool.is_accepting_admissions() {
+                        if let Some(old) = removed_prev {
+                            self.retire_generation(old);
+                        }
+                        return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
+                    }
+                    return Ok(Action::Build {
+                        is_refill: true,
+                        target_cut: current_cut,
+                        retired_prev: removed_prev,
+                    });
+                }
+
+                // No cached projection yet: enforce passive repeat admission gate
+                // so one-off ad-hoc GROUP BY queries pay zero build overhead.
+                if !self.pool.is_accepting_admissions() {
                     return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
                 }
-                return Ok(Action::Build {
-                    is_refill: true,
-                    target_cut: current_cut,
-                    retired_prev: removed_prev,
-                });
-            }
-
-            // No cached projection yet: enforce passive repeat admission gate
-            // so one-off ad-hoc GROUP BY queries pay zero build overhead.
-            if !self.pool.is_accepting_admissions() {
-                return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
-            }
-            let should_build = {
-                let mut state = self.state.lock();
-                let obs = state
-                    .observations
-                    .entry(key.clone())
-                    .or_insert(PendingObservation {
-                        cut: current_cut.clone(),
-                        count: 0,
-                    });
-                if obs.cut != current_cut {
-                    obs.cut = current_cut.clone();
-                    obs.count = 1;
+                let should_build = {
+                    let mut state = self.state.lock();
+                    let obs = state
+                        .observations
+                        .entry(key.clone())
+                        .or_insert(PendingObservation {
+                            cut: current_cut.clone(),
+                            count: 0,
+                            failures: 0,
+                        });
+                    if obs.cut != current_cut {
+                        obs.cut = current_cut.clone();
+                        // After failures the wait goes on across checkpoints.
+                        obs.count = if obs.failures > 1 {
+                            obs.count.saturating_add(1)
+                        } else {
+                            1
+                        };
+                    } else {
+                        obs.count = obs.count.saturating_add(1);
+                    }
+                    obs.is_due(min_obs)
+                };
+                if should_build {
+                    Ok(Action::Build {
+                        is_refill: false,
+                        target_cut: current_cut,
+                        retired_prev: None,
+                    })
                 } else {
-                    obs.count = obs.count.saturating_add(1);
+                    Ok(Action::Bypass(FallbackReason::WarmingObservations))
                 }
-                obs.count >= min_obs
-            };
-            if should_build {
-                Ok(Action::Build {
-                    is_refill: false,
-                    target_cut: current_cut,
-                    retired_prev: None,
-                })
-            } else {
-                Ok(Action::Bypass(FallbackReason::WarmingObservations))
-            }
-        })?;
+            })?;
 
-        let Some(action) = outcome else {
-            self.record_fallback(FallbackReason::BackingUnpinned);
-            return Ok(None);
+            let Some(action) = outcome else {
+                self.record_fallback(FallbackReason::BackingUnpinned);
+                return Ok(None);
+            };
+            if repair_turn.is_none() && matches!(action, Action::Repair { .. }) {
+                // Look again after the wait: another query may have repaired it.
+                repair_turn = Some(self.repair_turn(&key).lock());
+                continue;
+            }
+            break action;
         };
+        if !matches!(action, Action::Repair { .. }) {
+            repair_turn = None;
+        }
 
         match action {
             Action::Serve(gen) => Ok(Some(gen)),
@@ -988,9 +1211,14 @@ impl ElasticSqlProjectionCache {
             Action::Repair {
                 prev,
                 changed_ids,
+                captured_at,
                 current_revisions,
                 current_removed,
             } => {
+                #[cfg(test)]
+                if let Some(change) = self.test_hooks.take_change_after_cut() {
+                    change();
+                }
                 let repaired = manager.try_with_pinned_backing(|view| {
                     self.repair_generation_pinned(
                         manager,
@@ -999,13 +1227,16 @@ impl ElasticSqlProjectionCache {
                         request,
                         &prev,
                         &changed_ids,
+                        captured_at,
                         &current_revisions,
                         &current_removed,
+                        hides_later_changes,
                     )
                 })?;
                 match repaired {
                     Some(Ok(new_gen)) => {
                         let replaced = self.install_generation(key, Arc::clone(&new_gen));
+                        drop(repair_turn.take());
                         if let Some(old) = replaced {
                             self.retire_replaced_generation(old, Some(new_gen.as_ref()));
                         }
@@ -1031,9 +1262,13 @@ impl ElasticSqlProjectionCache {
                 if let Some(old) = retired_prev {
                     self.retire_generation(old);
                 }
+                let Some(_turn) = self.take_build_turn(&key) else {
+                    self.record_fallback(FallbackReason::WarmingObservations);
+                    return Ok(None);
+                };
                 let build_started = Instant::now();
                 let built = manager.try_with_pinned_backing(|view| {
-                    self.build_generation_pinned(manager, view, &key, request)
+                    self.build_generation_pinned(manager, view, &key, request, hides_later_changes)
                 })?;
                 self.last_build_us.store(
                     build_started.elapsed().as_micros() as u64,
@@ -1054,17 +1289,23 @@ impl ElasticSqlProjectionCache {
                         Ok(Some(new_gen))
                     }
                     Some(Err(reason)) => {
-                        if is_refill && self.pool.is_accepting_admissions() {
-                            // Keep an already-hot query warm across a transient
-                            // post-checkpoint refill abort so the very next query
-                            // retries building immediately instead of wasting an
-                            // extra `WarmingObservations` cold pass.
+                        // Keep an already-hot query warm across a transient
+                        // abort: the very next query retries building instead of
+                        // wasting an extra `WarmingObservations` cold pass. Only
+                        // repeated failures make it wait.
+                        if self.pool.is_accepting_admissions() {
                             let mut state = self.state.lock();
+                            let failures = state
+                                .observations
+                                .get(&key)
+                                .map_or(0, |obs| obs.failures)
+                                .saturating_add(1);
                             state.observations.insert(
                                 key,
                                 PendingObservation {
                                     cut: target_cut,
                                     count: min_obs.saturating_sub(1),
+                                    failures,
                                 },
                             );
                         }
@@ -1080,14 +1321,41 @@ impl ElasticSqlProjectionCache {
         }
     }
 
+    fn repair_turn(&self, key: &SqlProjectionKey) -> &Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        &self.repair_turns[(hasher.finish() % REPAIR_TURNS as u64) as usize]
+    }
+
+    /// `None` when another query builds this projection or has just built it.
+    fn take_build_turn(&self, key: &SqlProjectionKey) -> Option<BuildTurn<'_>> {
+        let mut state = self.state.lock();
+        if state.entries.contains_key(key) || !state.building.insert(key.clone()) {
+            return None;
+        }
+        Some(BuildTurn {
+            cache: self,
+            key: key.clone(),
+        })
+    }
+
     fn install_generation(
         &self,
         key: SqlProjectionKey,
         generation: Arc<SqlProjectionGeneration>,
     ) -> Option<Arc<SqlProjectionGeneration>> {
-        let mut evicted_overflow = None;
+        let mut evicted = Vec::new();
         let replaced = {
             let mut state = self.state.lock();
+            // No query asks for an older schema of this table any more.
+            state.entries.retain(|old, entry| {
+                let stale = old.manager_addr == key.manager_addr && old.ddl_epoch < key.ddl_epoch;
+                if stale {
+                    evicted.push(Arc::clone(&entry.generation));
+                }
+                !stale
+            });
             state.observations.remove(&key);
             state.access_clock = state.access_clock.wrapping_add(1);
             let tick = state.access_clock;
@@ -1098,7 +1366,7 @@ impl ElasticSqlProjectionCache {
                     .min_by_key(|(_, entry)| entry.last_access_tick)
                     .map(|(k, _)| k.clone())
                 {
-                    evicted_overflow = state.entries.remove(&coldest_key).map(|e| e.generation);
+                    evicted.extend(state.entries.remove(&coldest_key).map(|e| e.generation));
                 }
             }
             state
@@ -1112,8 +1380,8 @@ impl ElasticSqlProjectionCache {
                 )
                 .map(|old| old.generation)
         };
-        if let Some(evicted) = evicted_overflow {
-            self.retire_generation(evicted);
+        for generation in evicted {
+            self.retire_generation(generation);
         }
         replaced
     }
@@ -1133,6 +1401,7 @@ impl ElasticSqlProjectionCache {
         view: &PinnedBackingView<'_>,
         key: &SqlProjectionKey,
         request: &ElasticProjectionRequest<'_>,
+        hides_later_changes: bool,
     ) -> Result<Result<Arc<SqlProjectionGeneration>, FallbackReason>, StoreError> {
         let Some(sealed_image) = view.source().sealed_primary_image() else {
             return Ok(Err(FallbackReason::NoSealedImage));
@@ -1150,6 +1419,7 @@ impl ElasticSqlProjectionCache {
         // Capture overlay journal & physical-removal watermarks BEFORE scanning
         // so any concurrent mutation or MVCC GC deletion during build is caught
         // and reconciled deterministically.
+        let mut captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
         let mut revisions_cur = manager.checkpoint_revisions();
         let mut removed_cur = sorted_dedup_removed(manager);
 
@@ -1173,7 +1443,9 @@ impl ElasticSqlProjectionCache {
         // Walk authoritative immutable base rows in strict ascending `EntityId`
         // order using only public `PinnedBackingView` methods (zero `Arc`/`Weak`
         // reference to `backing.source`, exact 64-bit integer precision, exact
-        // non-numeric bailout).
+        // non-numeric bailout). Each row decodes only the projected columns,
+        // unless one of them holds a value that needs the full row.
+        let mut base_rows = BaseRowReader::new(request);
         let mut cursor = view.source().cursor()?;
         while let Some(rec_id) = cursor.peek_id()? {
             let raw_id = rec_id.raw();
@@ -1204,16 +1476,19 @@ impl ElasticSqlProjectionCache {
                 cursor.skip_record()?;
                 CompactProjRow::absent(raw_id)
             } else {
-                let record = cursor
-                    .next_record(limit_bytes)?
-                    .expect("invariant: peeked base physical row exists");
-                let entity = view.decode_base_record(&record, limit_bytes)?;
-                let Some(row) = compact_row_from_entity(
-                    &entity,
-                    request,
-                    &mut text_dict,
-                    &mut all_agg_values_int,
-                ) else {
+                let mut packed = None;
+                cursor.visit_next_record_payload(limit_bytes, &mut |id, payload| {
+                    packed = base_rows.pack(
+                        view,
+                        id,
+                        &payload,
+                        limit_bytes,
+                        &mut text_dict,
+                        &mut all_agg_values_int,
+                    )?;
+                    Ok(())
+                })?;
+                let Some(row) = packed else {
                     for tile in base_tiles_mut {
                         self.pool.retire_mut(tile);
                     }
@@ -1289,6 +1564,12 @@ impl ElasticSqlProjectionCache {
         let mut catchup_rows_total = 0u64;
         while revisions_after != revisions_cur || removed_after != removed_cur {
             if catchup_pass >= MAX_BUILD_CATCHUP_PASSES {
+                // A reader with a snapshot can use the last cut: it holds every
+                // version that the snapshot shows. The next query applies the
+                // changes since then.
+                if hides_later_changes {
+                    break;
+                }
                 for tile in base_tiles_mut {
                     self.pool.retire_mut(tile);
                 }
@@ -1297,6 +1578,7 @@ impl ElasticSqlProjectionCache {
             catchup_pass += 1;
             // Capture target watermark BEFORE collecting `checkpoint_mutations_since`
             // so `delta_ids` is guaranteed to be a superset of `(revisions_cur, target_revisions]`.
+            let target_captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
             let target_revisions = manager.checkpoint_revisions();
             let target_removed = sorted_dedup_removed(manager);
             let Some(mut delta_ids) = manager.checkpoint_mutations_since(&revisions_cur) else {
@@ -1366,6 +1648,7 @@ impl ElasticSqlProjectionCache {
                 }
                 catchup_rows_total += 1;
             }
+            captured_at = target_captured_at;
             revisions_cur = target_revisions;
             removed_cur = target_removed;
             revisions_after = manager.checkpoint_revisions();
@@ -1399,8 +1682,8 @@ impl ElasticSqlProjectionCache {
         // Charge auxiliary metadata (tile_max_ids + removed_ids + overlay_revisions + text_dict).
         let aux_bytes = estimate_generation_aux_bytes(
             base_tile_max_ids.len(),
-            removed_after.len(),
-            revisions_after.len(),
+            removed_cur.len(),
+            revisions_cur.len(),
             text_dict.bytes_estimated,
         );
         let Some(aux_guard) = self.pool.try_reserve_aux_bytes(aux_bytes) else {
@@ -1430,8 +1713,9 @@ impl ElasticSqlProjectionCache {
 
         Ok(Ok(Arc::new(SqlProjectionGeneration {
             cut,
-            overlay_revisions: revisions_after,
-            removed_ids: removed_after,
+            captured_at,
+            overlay_revisions: revisions_cur,
+            removed_ids: removed_cur,
             base_tiles,
             base_row_count,
             base_tile_max_ids,
@@ -1462,8 +1746,10 @@ impl ElasticSqlProjectionCache {
         request: &ElasticProjectionRequest<'_>,
         prev: &Arc<SqlProjectionGeneration>,
         changed_ids: &[EntityId],
+        captured_at: u64,
         expected_revisions: &[(u64, u64)],
         expected_removed: &[EntityId],
+        hides_later_changes: bool,
     ) -> Result<Result<Arc<SqlProjectionGeneration>, FallbackReason>, StoreError> {
         // Re-verify base cut identity before copying any tiles.
         let Some(sealed_image) = view.source().sealed_primary_image() else {
@@ -1508,6 +1794,7 @@ impl ElasticSqlProjectionCache {
 
         let mut text_dict = prev.text_dict.clone();
         let mut all_agg_values_int = prev.all_agg_values_int;
+        let mut xid_bounds = (prev.min_xid, prev.max_xid);
         let mut new_base_tiles = prev.base_tiles.clone();
         let mut repaired_slots_count = 0u64;
 
@@ -1554,6 +1841,7 @@ impl ElasticSqlProjectionCache {
                         );
                         return Ok(Err(FallbackReason::UnsupportedValue));
                     };
+                    widen_xid_bounds(&mut xid_bounds, &patched_row);
                     write_tile_row_at(&mut tile_mut, slot, &patched_row);
                     repaired_slots_count += 1;
                 }
@@ -1602,6 +1890,7 @@ impl ElasticSqlProjectionCache {
                     return Ok(Err(FallbackReason::UnsupportedValue));
                 }
                 if let Some(row) = row_opt {
+                    widen_xid_bounds(&mut xid_bounds, &row);
                     merged_overlay.push(row);
                 }
                 repaired_overlay_count += 1;
@@ -1629,9 +1918,12 @@ impl ElasticSqlProjectionCache {
             )
         };
 
-        // Phase 4: Verify no concurrent overlay mutation or physical removal raced our repair.
-        if manager.checkpoint_revisions() != expected_revisions
-            || sorted_dedup_removed(manager).as_slice() != expected_removed
+        // Phase 4: Without a snapshot, a change during the repair could show one
+        // half of an `UPDATE`. A snapshot hides such a change, and because the
+        // new generation keeps the cut from before it, the next query applies it.
+        if !hides_later_changes
+            && (manager.checkpoint_revisions() != expected_revisions
+                || sorted_dedup_removed(manager).as_slice() != expected_removed)
         {
             retire_newly_allocated_base_tiles(&self.pool, &prev.base_tiles, new_base_tiles);
             if !Arc::ptr_eq_tile_slices(&prev.overlay_tiles, &new_overlay_tiles) {
@@ -1654,12 +1946,7 @@ impl ElasticSqlProjectionCache {
             return Ok(Err(FallbackReason::BudgetDenied));
         };
 
-        let (min_xid, max_xid) = compute_generation_xid_bounds(
-            &new_base_tiles,
-            prev.base_row_count,
-            &new_overlay_tiles,
-            new_overlay_row_count,
-        );
+        let (min_xid, max_xid) = xid_bounds;
 
         self.repaired_base_slots
             .fetch_add(repaired_slots_count, Ordering::Relaxed);
@@ -1668,6 +1955,7 @@ impl ElasticSqlProjectionCache {
 
         Ok(Ok(Arc::new(SqlProjectionGeneration {
             cut: prev.cut.clone(),
+            captured_at,
             overlay_revisions: expected_revisions.to_vec(),
             removed_ids: expected_removed.to_vec(),
             base_tiles: new_base_tiles,
@@ -1701,10 +1989,7 @@ impl ElasticSqlProjectionCache {
         else {
             return Ok(ElasticProjectionScanOutcome::Fallback);
         };
-        let covered = generation_covered_by_snapshot(&gen, snapshot);
-        if covered {
-            self.covered_snapshot_scans.fetch_add(1, Ordering::Relaxed);
-        }
+        let covered = self.note_coverage(&gen, snapshot);
         let scan_started = Instant::now();
         let outcome = Self::scan_generation_serial(
             &gen,
@@ -1743,6 +2028,8 @@ impl ElasticSqlProjectionCache {
         manager: &SegmentManager,
         snapshot: Option<&SnapshotContext>,
         request: &ElasticProjectionRequest<'_>,
+        sum_slots: usize,
+        ranges: &[ProjectedRange],
         workers: usize,
         allow_parallel: bool,
         max_groups: usize,
@@ -1761,13 +2048,9 @@ impl ElasticSqlProjectionCache {
             return Ok(ElasticProjectionScanOutcome::Fallback);
         };
 
-        let covered = generation_covered_by_snapshot(&gen, snapshot);
-        if covered {
-            self.covered_snapshot_scans.fetch_add(1, Ordering::Relaxed);
-        }
+        let covered = self.note_coverage(&gen, snapshot);
 
         let scan_started = Instant::now();
-        let agg_slots = request.agg_col_names.len();
         let can_parallel = !cfg!(target_family = "wasm")
             && allow_parallel
             && workers > 1
@@ -1781,7 +2064,8 @@ impl ElasticSqlProjectionCache {
                     &gen,
                     snapshot,
                     covered,
-                    agg_slots,
+                    sum_slots,
+                    ranges,
                     effective_workers,
                     max_groups,
                     cancel,
@@ -1796,7 +2080,13 @@ impl ElasticSqlProjectionCache {
             }
         }
 
-        let outcome = Self::scan_generation_serial(&gen, snapshot, covered, agg_slots, visit)?;
+        let outcome = Self::scan_generation_serial(
+            &gen,
+            snapshot,
+            covered,
+            request.agg_col_names.len(),
+            visit,
+        )?;
         self.last_scan_us
             .store(scan_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.last_effective_workers.store(1, Ordering::Relaxed);
@@ -1810,6 +2100,31 @@ impl ElasticSqlProjectionCache {
                 Ok(ElasticProjectionScanOutcome::Fallback)
             }
         }
+    }
+
+    /// Whether the scan can skip the check of each version, counted.
+    fn note_coverage(
+        &self,
+        gen: &SqlProjectionGeneration,
+        snapshot: Option<&SnapshotContext>,
+    ) -> bool {
+        let covered = generation_covered_by_snapshot(gen, snapshot);
+        if covered {
+            self.covered_snapshot_scans.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.checked_snapshot_scans.fetch_add(1, Ordering::Relaxed);
+        if snapshot.is_some_and(|ctx| {
+            gen.max_xid <= ctx.snapshot.xid
+                && !ctx
+                    .snapshot
+                    .in_progress
+                    .iter()
+                    .any(|xid| (gen.min_xid..=gen.max_xid).contains(xid))
+        }) {
+            self.aborted_range_scans.fetch_add(1, Ordering::Relaxed);
+        }
+        false
     }
 
     fn scan_generation_serial(
@@ -1864,11 +2179,15 @@ impl ElasticSqlProjectionCache {
         Ok(ElasticProjectionScanOutcome::Handled(()))
     }
 
+    /// Every value in `gen` is an exact integer or NULL, so each condition has
+    /// an answer here.
+    #[allow(clippy::too_many_arguments)]
     fn fold_generation_parallel_exact_int(
         gen: &SqlProjectionGeneration,
         snapshot: Option<&SnapshotContext>,
         covered_by_snapshot: bool,
         agg_slots: usize,
+        ranges: &[ProjectedRange],
         effective_workers: usize,
         max_groups: usize,
         cancel: &crate::runtime::query_budget::QueryCancellationHandle,
@@ -1911,7 +2230,7 @@ impl ElasticSqlProjectionCache {
                             } else {
                                 row_visible_at_snapshot(snapshot, &row)
                             };
-                            if !visible {
+                            if !visible || row_in_ranges(&row, ranges) != Some(true) {
                                 continue;
                             }
                             let Some(gkey) = decode_fold_group_key(&row, &gen.text_dict) else {
@@ -1980,7 +2299,7 @@ impl ElasticSqlProjectionCache {
                 } else {
                     row_visible_at_snapshot(snapshot, &row)
                 };
-                if !visible {
+                if !visible || row_in_ranges(&row, ranges) != Some(true) {
                     continue;
                 }
                 let Some(gkey) = decode_fold_group_key(&row, &gen.text_dict) else {
@@ -2047,6 +2366,25 @@ fn compute_generation_xid_bounds(
         (0, 0)
     } else {
         (min_xid, max_xid)
+    }
+}
+
+/// Bounds that also cover `row`. They only grow, so that a repair doesn't read
+/// every row again. Wider bounds make a scan check versions one by one, which
+/// gives the same answer.
+fn widen_xid_bounds((min_xid, max_xid): &mut (u64, u64), row: &CompactProjRow) {
+    if !row.is_present() {
+        return;
+    }
+    for xid in [row.xmin, row.xmax] {
+        if xid != 0 {
+            *min_xid = if *max_xid == 0 {
+                xid
+            } else {
+                xid.min(*min_xid)
+            };
+            *max_xid = xid.max(*max_xid);
+        }
     }
 }
 
@@ -2124,7 +2462,72 @@ fn decode_fold_group_key(
     }
 }
 
-#[cfg(test)]
+/// Packs saved rows into projected rows for one build.
+struct BaseRowReader<'a> {
+    request: &'a ElasticProjectionRequest<'a>,
+    spec: GroupAggProjectionSpec<'a>,
+    vocab: LeafVocabCache,
+}
+
+impl<'a> BaseRowReader<'a> {
+    fn new(request: &'a ElasticProjectionRequest<'a>) -> Self {
+        let slots = request.agg_col_names.len();
+        let mut agg_col_names = [""; MAX_PROJECTED_AGG_SLOTS];
+        agg_col_names[..slots].copy_from_slice(request.agg_col_names);
+        let mut agg_col_indices = [None; MAX_PROJECTED_AGG_SLOTS];
+        agg_col_indices[..slots].copy_from_slice(request.agg_col_indices);
+        Self {
+            request,
+            spec: GroupAggProjectionSpec {
+                group_col_name: request.group_col_name,
+                group_col_idx: request.group_col_idx,
+                agg_col_names,
+                agg_col_indices,
+                agg_slot_count: slots,
+                compared_slots: 0,
+                exact_slots: (1u8 << slots) - 1,
+            },
+            vocab: LeafVocabCache::default(),
+        }
+    }
+
+    /// `None` when a projection cannot store one of the values.
+    fn pack(
+        &mut self,
+        view: &PinnedBackingView<'_>,
+        id: EntityId,
+        payload: &BorrowedRecordPayload<'_>,
+        limit_bytes: usize,
+        text_dict: &mut TextGroupDict,
+        all_agg_values_int: &mut bool,
+    ) -> Result<Option<CompactProjRow>, StoreError> {
+        match view.project_base_record(id, payload, limit_bytes, &self.spec, &mut self.vocab)? {
+            ProjectedRowOutcome::ModerationHidden => Ok(Some(CompactProjRow::absent(id.raw()))),
+            ProjectedRowOutcome::Projected(row) => Ok(compact_row_from_projected(
+                id.raw(),
+                row.xmin,
+                row.xmax,
+                row.group_value,
+                &row.agg_values,
+                row.float_slots,
+                row.bigint_slots,
+                self.spec.agg_slot_count,
+                text_dict,
+                all_agg_values_int,
+            )),
+            ProjectedRowOutcome::NeedFullDecode => {
+                let entity = view.decode_base_record(&payload.to_owned_record(id), limit_bytes)?;
+                Ok(compact_row_from_entity(
+                    &entity,
+                    self.request,
+                    text_dict,
+                    all_agg_values_int,
+                ))
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compact_row_from_projected(
     entity_id: u64,
@@ -2132,6 +2535,8 @@ fn compact_row_from_projected(
     xmax: u64,
     group_value: BorrowedGroupValue<'_>,
     agg_values: &[Option<f64>; MAX_PROJECTED_AGG_SLOTS],
+    float_slots: u8,
+    bigint_slots: u8,
     agg_slot_count: usize,
     text_dict: &mut TextGroupDict,
     all_agg_values_int: &mut bool,
@@ -2152,12 +2557,17 @@ fn compact_row_from_projected(
         if let Some(f) = agg_values[slot] {
             flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
             // Exact integer representation when lossless in `f64` (<= 2^53).
-            if f.is_finite()
+            // A stored float stays a float, also when it has no fraction.
+            if float_slots & (1u8 << slot) == 0
+                && f.is_finite()
                 && f.fract() == 0.0
                 && f >= -9_007_199_254_740_992.0
                 && f <= 9_007_199_254_740_992.0
             {
                 flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
+                if bigint_slots & (1u8 << slot) != 0 {
+                    flags |= 1u64 << (AGG_IS_BIGINT_SHIFT + slot as u32);
+                }
                 val_bits[slot] = (f as i64) as u64;
             } else {
                 *all_agg_values_int = false;
@@ -2214,18 +2624,18 @@ fn compact_row_from_entity(
                 Value::Integer(n) | Value::BigInt(n) => {
                     flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
                     flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
+                    if matches!(val, Value::BigInt(_)) {
+                        flags |= 1u64 << (AGG_IS_BIGINT_SHIFT + slot as u32);
+                    }
                     val_bits[slot] = *n as u64;
                 }
                 Value::UnsignedInteger(u) => {
-                    if let Ok(n) = i64::try_from(*u) {
-                        flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
-                        flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
-                        val_bits[slot] = n as u64;
-                    } else {
-                        flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
-                        *all_agg_values_int = false;
-                        val_bits[slot] = (*u as f64).to_bits();
-                    }
+                    // A larger one has no exact form here.
+                    let n = i64::try_from(*u).ok()?;
+                    flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
+                    flags |= 1u64 << (AGG_IS_INT_SHIFT + slot as u32);
+                    flags |= 1u64 << (AGG_IS_UINT_SHIFT + slot as u32);
+                    val_bits[slot] = n as u64;
                 }
                 Value::Float(f) => {
                     flags |= 1u64 << (AGG_VALID_SHIFT + slot as u32);
@@ -2486,6 +2896,8 @@ mod tests {
             0,
             BorrowedGroupValue::Text("tenant-7"),
             &[Some(1234.0), Some(-55.5), None, None],
+            0,
+            0,
             3,
             &mut dict,
             &mut all_int,
