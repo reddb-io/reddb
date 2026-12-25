@@ -19,11 +19,16 @@ jobs:
         with:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: git worktree add ../new ae1a5ddb4 && git worktree add ../old c2660dad7dc4086c895b5a6c08da967bf9ca32cb
+      - run: git worktree add ../new ae1a5ddb4 && git worktree add ../first 15858cc3b && git worktree add ../old c2660dad7dc4086c895b5a6c08da967bf9ca32cb
       - name: Before
         run: |
           cp check/b904_check.rs ../old/crates/reddb-file/tests/ && cd ../old
           cargo test --locked --release -p reddb-io-file --test b904_check -- --nocapture --test-threads=1 2>&1 | tee ../old.txt
+      - name: Only the first commit
+        if: ${{ !cancelled() }}
+        run: |
+          cp check/b904_check.rs ../first/crates/reddb-file/tests/ && cd ../first
+          CARGO_TARGET_DIR=../old/target cargo test --locked --release -p reddb-io-file --test b904_check -- --nocapture --test-threads=1 2>&1 | tee ../first.txt
       - name: After
         if: ${{ !cancelled() }}
         run: |
@@ -40,9 +45,9 @@ jobs:
                   if line.startswith("== ") and ": {" in line: key = line[3:].rsplit(": {", 1)[0]
                   elif key and key not in out: out[key] = line.strip()
               return out
-          old, new = read("../old.txt"), read("../new.txt")
-          print("BEFORE -> AFTER, number of logs; k all, d unconfirmed dropped, R refuses, L CONFIRMED LOST")
+          old, first, new = read("../old.txt"), read("../first.txt"), read("../new.txt")
+          print("MAIN -> 15858cc3b -> ae1a5ddb4, number of logs; k all, d unconfirmed dropped, R refuses, L CONFIRMED LOST")
           for key in old:
-              pairs = collections.Counter(zip(old[key], new[key]))
-              print(f"{key}: " + ", ".join(f"{a}->{b} {n}" for (a, b), n in sorted(pairs.items())))
+              pairs = collections.Counter(zip(old[key], first[key], new[key]))
+              print(f"{key}: " + ", ".join(f"{a}->{b}->{c} {n}" for (a, b, c), n in sorted(pairs.items())))
           P
