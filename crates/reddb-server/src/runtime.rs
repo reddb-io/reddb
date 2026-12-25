@@ -2425,6 +2425,8 @@ pub(crate) mod queue_hot_index;
 pub(crate) mod queue_lifecycle;
 mod queue_policies;
 #[cfg(test)]
+mod queue_pop_tests;
+#[cfg(test)]
 mod queue_progress_tests;
 mod queue_records;
 mod queue_storage_index;

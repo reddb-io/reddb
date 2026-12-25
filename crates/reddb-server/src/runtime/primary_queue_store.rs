@@ -32,6 +32,8 @@ use super::queue_records::QueueRecords;
 use super::RedDBRuntime;
 
 const QUEUE_META_COLLECTION: &str = super::queue_storage_index::META_COLLECTION;
+/// Most messages that a READ takes from the list in memory in one step.
+const READ_PAGE_MAX: usize = 1024;
 const KIND_PENDING_LC: &str = "queue_pending_lc";
 const KIND_ACKED_LC: &str = "queue_acked_lc";
 const KIND_ATTEMPTS_LC: &str = "queue_attempts_lc";
@@ -97,6 +99,69 @@ fn recorded<T>(result: crate::api::RedDBResult<T>) -> Result<()> {
             tracing::error!(error = %error, "the record of a stored queue change could not be stored, replicas do not get it");
             Err(QueueStoreError::NotRecorded)
         }
+    }
+}
+
+/// An error after some messages were taken: the caller must still get them.
+fn popped_before(
+    popped: Vec<(MessageId, Value)>,
+    error: QueueStoreError,
+) -> Result<(Vec<(MessageId, Value)>, bool)> {
+    if popped.is_empty() {
+        return Err(error);
+    }
+    tracing::warn!(error = %error, "a queue pop returns only a part of the messages");
+    Ok((popped, true))
+}
+
+/// The messages that earlier commands of the same write remove or deliver, for
+/// the group of a FANOUT queue only the deliveries to that group.
+fn taken_in_this_write(
+    previous: &[crate::storage::unified::store::RowPublication],
+    queue: &str,
+    fanout_group: Option<&str>,
+) -> std::collections::HashSet<MessageId> {
+    let mut taken = std::collections::HashSet::new();
+    for plan in previous {
+        for (collection, id) in &plan.deletes {
+            if collection == queue {
+                taken.insert(id.raw());
+            }
+        }
+        for (collection, entity, _) in &plan.inserts {
+            if collection != QUEUE_META_COLLECTION {
+                continue;
+            }
+            let Some(row) = entity.data.as_row() else {
+                continue;
+            };
+            if row_text(row, "kind").as_deref() == Some(KIND_PENDING_LC)
+                && row_text(row, "queue").as_deref() == Some(queue)
+                && fanout_group.is_none_or(|group| row_text(row, "group").as_deref() == Some(group))
+            {
+                if let Some(id) = row_u64(row, "message_id") {
+                    taken.insert(id);
+                }
+            }
+        }
+    }
+    taken
+}
+
+#[cfg(test)]
+thread_local! {
+    /// POP reads the whole queue, as it does inside a transaction.
+    pub(super) static POP_READS_THE_QUEUE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Runs once when a POP has chosen its messages and has not taken them yet.
+    pub(super) static BEFORE_TAKE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_take() {
+    if let Some(action) = BEFORE_TAKE.with(|action| action.borrow_mut().take()) {
+        action();
     }
 }
 
@@ -1990,127 +2055,140 @@ impl PrimaryQueueStore {
         }
         let lock_deadline_ns =
             wall_now_ns.saturating_add(config.lock_deadline_ms.saturating_mul(1_000_000));
-        let mut batch = match volatile.claim_batch(
-            queue,
-            group,
-            consumer,
-            count,
-            wall_now_ns,
-            lock_deadline_ns,
-        ) {
-            Some(batch) => batch,
-            None => return Ok(None),
-        };
-        if batch.claims.is_empty() && batch.truncated {
-            volatile.invalidate_queue(queue);
-            self.ensure_volatile_seeded(queue);
-            batch = match volatile.claim_batch(
-                queue,
-                group,
-                consumer,
-                count,
-                wall_now_ns,
-                lock_deadline_ns,
-            ) {
-                Some(batch) => batch,
-                None => return Ok(None),
-            };
-        }
-
         let snap = super::execution_context::capture_current_snapshot();
-        let mut delivered = Vec::with_capacity(batch.claims.len());
-        let mut delayed_requeue = Vec::new();
-
-        for (idx, claim) in batch.claims.iter().enumerate() {
-            let entity_id = EntityId::new(claim.message_id);
-            let entity = match store.try_get(queue, entity_id, usize::MAX) {
-                Ok(Some(entity)) => entity,
-                Ok(None) => {
-                    volatile.release_unconsumed_claim(queue, claim, false);
-                    continue;
-                }
-                Err(error) => {
-                    super::vcs_queue::record_error(error);
-                    for remaining in &batch.claims[idx..] {
-                        volatile.release_unconsumed_claim(queue, remaining, true);
-                    }
-                    for d in &delayed_requeue {
-                        volatile.release_unconsumed_claim(queue, d, true);
-                    }
-                    return Ok(None);
-                }
-            };
-            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
-                || self.runtime.queue_message_is_leaving(entity.xmax)
-            {
+        let mut delivered = Vec::with_capacity(count);
+        let mut delivered_claims = Vec::with_capacity(count);
+        // Messages that can't be delivered yet. They stay claimed until the end,
+        // so that the next step gets the messages behind them.
+        let mut put_back = Vec::new();
+        let release = |claims: &[super::queue_striped_volatile::VolatileLeaseSnapshot]| {
+            for claim in claims {
                 volatile.release_unconsumed_claim(queue, claim, true);
-                continue;
             }
-            let (payload, max_attempts) = match entity.data {
-                EntityData::QueueMessage(data) if !data.acked => (data.payload, data.max_attempts),
-                _ => {
-                    volatile.release_unconsumed_claim(queue, claim, false);
-                    continue;
-                }
-            };
-            if batch.has_delayed || batch.has_ordering_keys {
-                if let Some(md) = store.get_metadata(queue, entity_id) {
-                    if batch.has_delayed {
-                        let available_at = match md.get("_available_at_ns") {
-                            Some(crate::storage::unified::MetadataValue::Timestamp(t)) => Some(*t),
-                            Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
-                                Some(*i as u64)
-                            }
-                            _ => None,
-                        };
-                        if available_at.is_some_and(|at| at > wall_now_ns) {
-                            delayed_requeue.push(claim.clone());
-                            continue;
-                        }
-                    }
-                    if batch.has_ordering_keys && md.get("_ordering_key").is_some() {
-                        for remaining in &batch.claims[idx..] {
-                            volatile.release_unconsumed_claim(queue, remaining, true);
-                        }
-                        for d in &delayed_requeue {
-                            volatile.release_unconsumed_claim(queue, d, true);
-                        }
-                        if delivered.is_empty() {
-                            return Ok(None);
-                        }
-                        break;
-                    }
-                }
-            }
-            if claim.attempts > max_attempts {
-                if let Err(error) = self.retire_exhausted(
+        };
+
+        'search: while delivered.len() < count {
+            let wanted = (count - delivered.len()).max(put_back.len().min(READ_PAGE_MAX));
+            let claim_batch = || {
+                volatile.claim_batch(
                     queue,
                     group,
-                    claim.message_id,
-                    &claim.delivery_id,
-                    true,
-                    false,
-                    config.dlq.as_deref(),
-                ) {
-                    for remaining in batch.claims.iter().chain(&delayed_requeue) {
-                        volatile.release_unconsumed_claim(queue, remaining, true);
-                    }
-                    return Err(error);
-                }
-                continue;
+                    consumer,
+                    wanted,
+                    wall_now_ns,
+                    lock_deadline_ns,
+                )
+            };
+            let mut batch = claim_batch();
+            if delivered.is_empty()
+                && put_back.is_empty()
+                && batch
+                    .as_ref()
+                    .is_some_and(|batch| batch.claims.is_empty() && batch.truncated)
+            {
+                volatile.invalidate_queue(queue);
+                self.ensure_volatile_seeded(queue);
+                batch = claim_batch();
             }
-            delivered.push(super::queue_lifecycle::DeliveredMessage {
-                delivery_id: claim.delivery_id.clone(),
-                message_id: claim.message_id,
-                payload,
-                consumer: consumer.to_string(),
-                delivery_count: claim.attempts,
-            });
-        }
+            let Some(batch) = batch else {
+                if delivered.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            };
 
-        for d in &delayed_requeue {
-            volatile.release_unconsumed_claim(queue, d, true);
+            for (idx, claim) in batch.claims.iter().enumerate() {
+                if delivered.len() >= count {
+                    put_back.extend_from_slice(&batch.claims[idx..]);
+                    break;
+                }
+                let entity_id = EntityId::new(claim.message_id);
+                let entity = match store.try_get(queue, entity_id, usize::MAX) {
+                    Ok(Some(entity)) => entity,
+                    Ok(None) => {
+                        volatile.release_unconsumed_claim(queue, claim, false);
+                        continue;
+                    }
+                    Err(error) => {
+                        super::vcs_queue::record_error(error);
+                        release(&batch.claims[idx..]);
+                        release(&put_back);
+                        return Ok(None);
+                    }
+                };
+                if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
+                    || self.runtime.queue_message_is_leaving(entity.xmax)
+                {
+                    put_back.push(claim.clone());
+                    continue;
+                }
+                let (payload, max_attempts) = match entity.data {
+                    EntityData::QueueMessage(data) if !data.acked => {
+                        (data.payload, data.max_attempts)
+                    }
+                    _ => {
+                        volatile.release_unconsumed_claim(queue, claim, false);
+                        continue;
+                    }
+                };
+                if batch.has_delayed || batch.has_ordering_keys {
+                    if let Some(md) = store.get_metadata(queue, entity_id) {
+                        if batch.has_delayed {
+                            let available_at = match md.get("_available_at_ns") {
+                                Some(crate::storage::unified::MetadataValue::Timestamp(t)) => {
+                                    Some(*t)
+                                }
+                                Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
+                                    Some(*i as u64)
+                                }
+                                _ => None,
+                            };
+                            if available_at.is_some_and(|at| at > wall_now_ns) {
+                                put_back.push(claim.clone());
+                                continue;
+                            }
+                        }
+                        if batch.has_ordering_keys && md.get("_ordering_key").is_some() {
+                            release(&batch.claims[idx..]);
+                            if delivered.is_empty() {
+                                release(&put_back);
+                                return Ok(None);
+                            }
+                            break 'search;
+                        }
+                    }
+                }
+                if claim.attempts > max_attempts {
+                    if let Err(error) = self.retire_exhausted(
+                        queue,
+                        group,
+                        claim.message_id,
+                        &claim.delivery_id,
+                        true,
+                        false,
+                        config.dlq.as_deref(),
+                    ) {
+                        release(&batch.claims);
+                        release(&put_back);
+                        release(&delivered_claims);
+                        return Err(error);
+                    }
+                    continue;
+                }
+                delivered.push(super::queue_lifecycle::DeliveredMessage {
+                    delivery_id: claim.delivery_id.clone(),
+                    message_id: claim.message_id,
+                    payload,
+                    consumer: consumer.to_string(),
+                    delivery_count: claim.attempts,
+                });
+                delivered_claims.push(claim.clone());
+            }
+            if batch.claims.len() < wanted {
+                break;
+            }
         }
+        release(&put_back);
 
         if !delivered.is_empty() {
             self.runtime.queue_telemetry().record_delivered(
@@ -2155,130 +2233,149 @@ impl PrimaryQueueStore {
 
         let lock_deadline_ns =
             wall_now_ns.saturating_add(config.lock_deadline_ms.saturating_mul(1_000_000));
-        let fetch_limit = count.saturating_mul(2).max(count);
-        let Some((claims, (has_delayed, has_ordering_keys, needs_refill))) =
-            hot.volatile().fanout_claim_with(
-                queue,
-                group,
-                consumer,
-                wall_now_ns,
-                lock_deadline_ns,
-                |active_volatile| {
-                    let (items, delayed, keyed, refill) = hot
-                        .select_fanout_candidates_with_positions(
-                            queue,
-                            group,
-                            active_volatile,
-                            fetch_limit,
-                        )?;
-                    Some((items, (delayed, keyed, refill)))
-                },
-            )
-        else {
-            return Ok(None);
-        };
-
         let snap = super::execution_context::capture_current_snapshot();
-        let mut delivered = Vec::with_capacity(count.min(claims.len()));
-
-        for (idx, claim) in claims.iter().enumerate() {
-            if delivered.len() >= count {
-                for extra in &claims[idx..] {
-                    hot.volatile()
-                        .fanout_release_unconsumed(queue, group, extra);
-                }
-                break;
-            }
-            let entity_id = EntityId::new(claim.message_id);
-            let entity = match store.try_get(queue, entity_id, usize::MAX) {
-                Ok(Some(entity)) => entity,
-                Ok(None) => {
-                    hot.volatile()
-                        .fanout_release_unconsumed(queue, group, claim);
-                    hot.remove_ready_id(queue, claim.message_id);
-                    continue;
-                }
-                Err(error) => {
-                    super::vcs_queue::record_error(error);
-                    for remaining in &claims[idx..] {
-                        hot.volatile()
-                            .fanout_release_unconsumed(queue, group, remaining);
-                    }
-                    return Ok(None);
-                }
-            };
-            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
-                || self.runtime.queue_message_is_leaving(entity.xmax)
-            {
+        let mut delivered = Vec::with_capacity(count);
+        let mut delivered_claims = Vec::with_capacity(count);
+        // As in a WORK queue: claimed until the end.
+        let mut put_back = Vec::new();
+        let release = |claims: &[super::queue_striped_volatile::VolatileLeaseSnapshot]| {
+            for claim in claims {
                 hot.volatile()
                     .fanout_release_unconsumed(queue, group, claim);
-                continue;
             }
-            let (payload, max_attempts) = match entity.data {
-                EntityData::QueueMessage(data) if !data.acked => (data.payload, data.max_attempts),
-                _ => {
-                    hot.volatile()
-                        .fanout_release_unconsumed(queue, group, claim);
-                    hot.remove_ready_id(queue, claim.message_id);
-                    continue;
-                }
-            };
-            if has_delayed || has_ordering_keys {
-                if let Some(md) = store.get_metadata(queue, entity_id) {
-                    if has_delayed {
-                        let available_at = match md.get("_available_at_ns") {
-                            Some(crate::storage::unified::MetadataValue::Timestamp(t)) => Some(*t),
-                            Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
-                                Some(*i as u64)
-                            }
-                            _ => None,
-                        };
-                        if available_at.is_some_and(|at| at > wall_now_ns) {
-                            hot.volatile()
-                                .fanout_release_unconsumed(queue, group, claim);
-                            continue;
-                        }
-                    }
-                    if has_ordering_keys && md.get("_ordering_key").is_some() {
-                        for remaining in &claims[idx..] {
-                            hot.volatile()
-                                .fanout_release_unconsumed(queue, group, remaining);
-                        }
-                        if delivered.is_empty() {
-                            return Ok(None);
-                        }
-                        break;
-                    }
-                }
-            }
-            if claim.attempts > max_attempts {
-                if let Err(error) = self.retire_exhausted(
+        };
+        let mut fetch_limit = count.saturating_mul(2).max(count);
+        let mut at_the_end_of_the_list = false;
+
+        'search: while delivered.len() < count {
+            let Some((claims, (has_delayed, has_ordering_keys, needs_refill))) =
+                hot.volatile().fanout_claim_with(
                     queue,
                     group,
-                    claim.message_id,
-                    &claim.delivery_id,
-                    true,
-                    true,
-                    config.dlq.as_deref(),
-                ) {
-                    for remaining in &claims {
-                        hot.volatile()
-                            .fanout_release_unconsumed(queue, group, remaining);
-                    }
-                    return Err(error);
+                    consumer,
+                    wall_now_ns,
+                    lock_deadline_ns,
+                    |active_volatile| {
+                        let (items, delayed, keyed, refill) = hot
+                            .select_fanout_candidates_with_positions(
+                                queue,
+                                group,
+                                active_volatile,
+                                fetch_limit,
+                            )?;
+                        Some((items, (delayed, keyed, refill)))
+                    },
+                )
+            else {
+                if delivered.is_empty() {
+                    release(&put_back);
+                    return Ok(None);
                 }
-                continue;
-            }
-            delivered.push(super::queue_lifecycle::DeliveredMessage {
-                delivery_id: claim.delivery_id.clone(),
-                message_id: claim.message_id,
-                payload,
-                consumer: consumer.to_string(),
-                delivery_count: claim.attempts,
-            });
-        }
+                break;
+            };
+            at_the_end_of_the_list = needs_refill;
 
-        if delivered.is_empty() && needs_refill {
+            for (idx, claim) in claims.iter().enumerate() {
+                if delivered.len() >= count {
+                    put_back.extend_from_slice(&claims[idx..]);
+                    break;
+                }
+                let entity_id = EntityId::new(claim.message_id);
+                let entity = match store.try_get(queue, entity_id, usize::MAX) {
+                    Ok(Some(entity)) => entity,
+                    Ok(None) => {
+                        hot.volatile()
+                            .fanout_release_unconsumed(queue, group, claim);
+                        hot.remove_ready_id(queue, claim.message_id);
+                        continue;
+                    }
+                    Err(error) => {
+                        super::vcs_queue::record_error(error);
+                        release(&claims[idx..]);
+                        release(&put_back);
+                        return Ok(None);
+                    }
+                };
+                if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
+                    || self.runtime.queue_message_is_leaving(entity.xmax)
+                {
+                    put_back.push(claim.clone());
+                    continue;
+                }
+                let (payload, max_attempts) = match entity.data {
+                    EntityData::QueueMessage(data) if !data.acked => {
+                        (data.payload, data.max_attempts)
+                    }
+                    _ => {
+                        hot.volatile()
+                            .fanout_release_unconsumed(queue, group, claim);
+                        hot.remove_ready_id(queue, claim.message_id);
+                        continue;
+                    }
+                };
+                if has_delayed || has_ordering_keys {
+                    if let Some(md) = store.get_metadata(queue, entity_id) {
+                        if has_delayed {
+                            let available_at = match md.get("_available_at_ns") {
+                                Some(crate::storage::unified::MetadataValue::Timestamp(t)) => {
+                                    Some(*t)
+                                }
+                                Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
+                                    Some(*i as u64)
+                                }
+                                _ => None,
+                            };
+                            if available_at.is_some_and(|at| at > wall_now_ns) {
+                                put_back.push(claim.clone());
+                                continue;
+                            }
+                        }
+                        if has_ordering_keys && md.get("_ordering_key").is_some() {
+                            release(&claims[idx..]);
+                            if delivered.is_empty() {
+                                release(&put_back);
+                                return Ok(None);
+                            }
+                            break 'search;
+                        }
+                    }
+                }
+                if claim.attempts > max_attempts {
+                    if let Err(error) = self.retire_exhausted(
+                        queue,
+                        group,
+                        claim.message_id,
+                        &claim.delivery_id,
+                        true,
+                        true,
+                        config.dlq.as_deref(),
+                    ) {
+                        release(&claims);
+                        release(&put_back);
+                        release(&delivered_claims);
+                        return Err(error);
+                    }
+                    continue;
+                }
+                delivered.push(super::queue_lifecycle::DeliveredMessage {
+                    delivery_id: claim.delivery_id.clone(),
+                    message_id: claim.message_id,
+                    payload,
+                    consumer: consumer.to_string(),
+                    delivery_count: claim.attempts,
+                });
+                delivered_claims.push(claim.clone());
+            }
+            if claims.len() < fetch_limit {
+                break;
+            }
+            fetch_limit = fetch_limit
+                .saturating_mul(2)
+                .min(READ_PAGE_MAX.max(fetch_limit));
+        }
+        release(&put_back);
+
+        if delivered.is_empty() && at_the_end_of_the_list {
             return Ok(None);
         }
         if !delivered.is_empty() {
@@ -2327,130 +2424,114 @@ impl PrimaryQueueStore {
         let config = self.lifecycle_config(queue);
         let fanout_group = matches!(config.mode, QueueMode::Fanout).then_some(group);
 
-        let mut reserved = std::collections::HashSet::new();
-        for plan in previous {
-            for (collection, id) in &plan.deletes {
-                if collection == queue {
-                    reserved.insert(id.raw());
-                }
-            }
-            for (collection, entity, _) in &plan.inserts {
-                if collection != QUEUE_META_COLLECTION {
-                    continue;
-                }
-                let Some(row) = entity.data.as_row() else {
-                    continue;
-                };
-                if row_text(row, "kind").as_deref() == Some(KIND_PENDING_LC)
-                    && row_text(row, "queue").as_deref() == Some(queue)
-                    && (config.mode == QueueMode::Work
-                        || row_text(row, "group").as_deref() == Some(group))
-                {
-                    if let Some(id) = row_u64(row, "message_id") {
-                        reserved.insert(id);
-                    }
-                }
-            }
-        }
-
-        let mut selection = match hot.select_available_candidates(
-            queue,
-            QueueSide::Left,
-            fanout_group,
-            &reserved,
-            count.saturating_mul(2).max(count),
-        ) {
-            Some(sel) => sel,
-            None => return Ok((RowPublication::default(), None)),
-        };
-        if selection.needs_refill {
-            hot.invalidate_messages(queue);
-            self.ensure_ready_seeded(queue);
-            selection = match hot.select_available_candidates(
+        let reserved = taken_in_this_write(previous, queue, fanout_group);
+        let snap = super::execution_context::capture_current_snapshot();
+        let wall_now_ns = now_unix_ns();
+        let mut selected: Vec<(MessageId, Value, u32, Vec<EntityId>)> = Vec::with_capacity(count);
+        // Messages that can't be delivered yet, delayed ones for example, must
+        // not hide the others: the search goes on up to the end of the queue.
+        let mut page = count.saturating_mul(2);
+        let mut after = None;
+        let mut refilled = false;
+        'search: loop {
+            let Some(selection) = hot.select_available_candidates(
                 queue,
                 QueueSide::Left,
                 fanout_group,
                 &reserved,
-                count.saturating_mul(2).max(count),
-            ) {
-                Some(sel) => sel,
-                None => return Ok((RowPublication::default(), None)),
+                after,
+                page,
+            ) else {
+                return Ok((RowPublication::default(), None));
             };
-        }
-
-        let snap = super::execution_context::capture_current_snapshot();
-        let wall_now_ns = now_unix_ns();
-        let mut selected: Vec<(MessageId, Value, u32, Vec<EntityId>)> =
-            Vec::with_capacity(count.min(selection.ids.len()));
-
-        for message_id in selection.ids {
+            for &(position, message_id) in &selection.entries {
+                if selected.len() >= count {
+                    break 'search;
+                }
+                after = Some((position, message_id));
+                let entity_id = EntityId::new(message_id);
+                let entity = match store.try_get(queue, entity_id, usize::MAX) {
+                    Ok(Some(entity)) => entity,
+                    Ok(None) => {
+                        hot.remove_ready_id(queue, message_id);
+                        continue;
+                    }
+                    Err(error) => {
+                        super::vcs_queue::record_error(error);
+                        return Ok((RowPublication::default(), None));
+                    }
+                };
+                if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
+                    || self.runtime.queue_message_is_leaving(entity.xmax)
+                {
+                    continue;
+                }
+                let (payload, max_attempts) = match entity.data {
+                    EntityData::QueueMessage(data) if !data.acked => {
+                        (data.payload, data.max_attempts)
+                    }
+                    _ => {
+                        hot.remove_ready_id(queue, message_id);
+                        continue;
+                    }
+                };
+                if selection.has_delayed || selection.has_ordering_keys {
+                    if let Some(md) = store.get_metadata(queue, entity_id) {
+                        if selection.has_delayed {
+                            let available_at = match md.get("_available_at_ns") {
+                                Some(crate::storage::unified::MetadataValue::Timestamp(t)) => {
+                                    Some(*t)
+                                }
+                                Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
+                                    Some(*i as u64)
+                                }
+                                _ => None,
+                            };
+                            if available_at.is_some_and(|at| at > wall_now_ns) {
+                                continue;
+                            }
+                        }
+                        if selection.has_ordering_keys && md.get("_ordering_key").is_some() {
+                            return Ok((RowPublication::default(), None));
+                        }
+                    }
+                }
+                let (attempts, existing_attempts_ids) = if config.mode == QueueMode::Work {
+                    let (prior, ids) =
+                        hot.attempts_info(queue, group, message_id)
+                            .unwrap_or_else(|| {
+                                (self.read_attempts(queue, message_id, group), Vec::new())
+                            });
+                    (prior.saturating_add(1), ids)
+                } else {
+                    (1, Vec::new())
+                };
+                if attempts > max_attempts {
+                    return Ok((RowPublication::default(), None));
+                }
+                selected.push((message_id, payload, attempts, existing_attempts_ids));
+            }
             if selected.len() >= count {
                 break;
             }
-            let entity_id = EntityId::new(message_id);
-            let entity = match store.try_get(queue, entity_id, usize::MAX) {
-                Ok(Some(entity)) => entity,
-                Ok(None) => {
-                    hot.remove_ready_id(queue, message_id);
-                    continue;
-                }
-                Err(error) => {
-                    super::vcs_queue::record_error(error);
-                    return Ok((RowPublication::default(), None));
-                }
-            };
-            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
-                || self.runtime.queue_message_is_leaving(entity.xmax)
-            {
+            if selection.entries.len() == page {
+                page = page.saturating_mul(2).min(READ_PAGE_MAX);
                 continue;
             }
-            let (payload, max_attempts) = match entity.data {
-                EntityData::QueueMessage(data) if !data.acked => (data.payload, data.max_attempts),
-                _ => {
-                    hot.remove_ready_id(queue, message_id);
-                    continue;
-                }
-            };
-            if selection.has_delayed || selection.has_ordering_keys {
-                if let Some(md) = store.get_metadata(queue, entity_id) {
-                    if selection.has_delayed {
-                        let available_at = match md.get("_available_at_ns") {
-                            Some(crate::storage::unified::MetadataValue::Timestamp(t)) => Some(*t),
-                            Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
-                                Some(*i as u64)
-                            }
-                            _ => None,
-                        };
-                        if available_at.is_some_and(|at| at > wall_now_ns) {
-                            continue;
-                        }
-                    }
-                    if selection.has_ordering_keys && md.get("_ordering_key").is_some() {
-                        return Ok((RowPublication::default(), None));
-                    }
-                }
+            if !selection.needs_refill {
+                break;
             }
-            let (attempts, existing_attempts_ids) = if config.mode == QueueMode::Work {
-                let (prior, ids) = hot
-                    .attempts_info(queue, group, message_id)
-                    .unwrap_or_else(|| (self.read_attempts(queue, message_id, group), Vec::new()));
-                (prior.saturating_add(1), ids)
-            } else {
-                (1, Vec::new())
-            };
-            if attempts > max_attempts {
+            // The list in memory has only the first messages of the queue, and
+            // too few of them can be delivered: read the whole queue.
+            if refilled {
                 return Ok((RowPublication::default(), None));
             }
-            selected.push((message_id, payload, attempts, existing_attempts_ids));
+            hot.reload_ready(queue);
+            self.ensure_ready_seeded(queue);
+            refilled = true;
         }
 
         if selected.is_empty() {
-            // If delayed messages at the head skipped all candidates from our
-            // bounded window, fall back to the authoritative path so we never
-            // miss ready messages behind a run of delayed items.
-            if selection.has_delayed && selection.needs_refill {
-                return Ok((RowPublication::default(), None));
-            }
             return Ok((RowPublication::default(), Some((config.mode, Vec::new()))));
         }
 
@@ -2530,6 +2611,229 @@ impl PrimaryQueueStore {
 
         hot.record_pending_deliveries(queue, &hot_entries, &updated_attempts);
         Ok((rows, Some((config.mode, messages))))
+    }
+
+    /// POP from the list in memory that READ uses, so its cost doesn't depend on
+    /// how many messages wait. The second value is false if the list couldn't
+    /// give everything: the caller then looks for the rest in the whole queue.
+    fn pop_listed(
+        &self,
+        queue: &str,
+        side: QueueSide,
+        count: usize,
+    ) -> Result<(Vec<(MessageId, Value)>, bool)> {
+        // Also false with row policies, so nothing has to be checked for them.
+        if !self.hot_index_eligible(queue) {
+            return Ok((Vec::new(), false));
+        }
+        #[cfg(test)]
+        if POP_READS_THE_QUEUE.get() {
+            return Ok((Vec::new(), false));
+        }
+        let store = self.store();
+        let hot = self.runtime.queue_hot_index();
+        let config = hot.get_or_load_config(queue, || {
+            super::impl_queue::load_queue_config(store.as_ref(), queue)
+        });
+        if config.mode == crate::storage::queue::QueueMode::Fanout
+            || config.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
+        {
+            return Ok((Vec::new(), false));
+        }
+        self.ensure_pending_seeded(queue);
+        self.ensure_ready_seeded(queue);
+        if hot.has_legacy_pending(queue) {
+            return Ok((Vec::new(), false));
+        }
+
+        let snapshot = super::execution_context::capture_current_snapshot();
+        let now_ns = now_unix_ns();
+        let nothing_reserved = std::collections::HashSet::new();
+        let mut popped: Vec<(MessageId, Value)> = Vec::new();
+        let mut page = count.min(READ_PAGE_MAX);
+        let mut after = None;
+        let mut refilled = false;
+        while popped.len() < count {
+            let selection = hot
+                .select_available_candidates(queue, side, None, &nothing_reserved, after, page)
+                // A long list has only the first messages of the queue.
+                .filter(|selection| selection.complete || side == QueueSide::Left);
+            let Some(selection) = selection else {
+                break;
+            };
+            let mut found = Vec::new();
+            let mut looked_at = 0;
+            for &(position, message_id) in &selection.entries {
+                if popped.len() + found.len() >= count {
+                    break;
+                }
+                looked_at += 1;
+                after = Some((position, message_id));
+                let id = EntityId::new(message_id);
+                let message = match store.try_get(queue, id, usize::MAX) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => {
+                        hot.remove_ready_id(queue, message_id);
+                        continue;
+                    }
+                    Err(error) => return popped_before(popped, queue_error(error)),
+                };
+                if !super::execution_context::entity_visible_with_context(
+                    snapshot.as_ref(),
+                    &message,
+                ) || self.runtime.queue_message_is_leaving(message.xmax)
+                    || (selection.has_delayed
+                        && super::impl_queue::read_message_available_at_ns(&store, queue, id)
+                            .is_some_and(|at| at > now_ns))
+                {
+                    continue;
+                }
+                match message.data {
+                    EntityData::QueueMessage(data) if !data.acked => {
+                        found.push((message_id, data.payload));
+                    }
+                    _ => {}
+                }
+            }
+            // QUEUE MOVE keeps these locks until its messages are stored.
+            let locks: Vec<_> = found
+                .iter()
+                .map(|&(id, _)| {
+                    super::impl_queue::queue_message_lock_handle(
+                        &self.runtime,
+                        queue,
+                        EntityId::new(id),
+                    )
+                })
+                .collect();
+            let (ids, guards): (Vec<_>, Vec<_>) = found
+                .iter()
+                .zip(&locks)
+                .filter_map(|(&(id, _), lock)| Some((id, lock.try_lock()?)))
+                .unzip();
+            if !ids.is_empty() {
+                match self.take_messages(queue, ids) {
+                    Ok(taken) => {
+                        popped.extend(found.into_iter().filter(|(id, _)| taken.contains(id)));
+                    }
+                    Err(error) => return popped_before(popped, error),
+                }
+            }
+            drop(guards);
+            if looked_at < selection.entries.len() {
+                continue;
+            }
+            if selection.entries.len() == page {
+                page = page.saturating_mul(2).min(READ_PAGE_MAX);
+                continue;
+            }
+            if selection.complete {
+                return Ok((popped, true));
+            }
+            if refilled {
+                break;
+            }
+            hot.reload_ready(queue);
+            self.ensure_ready_seeded(queue);
+            refilled = true;
+        }
+        let enough = popped.len() >= count;
+        Ok((popped, enough))
+    }
+
+    /// Deletes those of `ids` that nobody else has taken, in one write, and
+    /// returns them.
+    fn take_messages(
+        &self,
+        queue: &str,
+        ids: Vec<MessageId>,
+    ) -> Result<std::collections::HashSet<MessageId>> {
+        #[cfg(test)]
+        before_take();
+        let adapter = Self::new(self.runtime.clone());
+        let queue_owned = queue.to_string();
+        let records = self.runtime.queue_records(false);
+        let log_with_rows = QueueRecords::log_with_rows(&records);
+        let published = self
+            .store()
+            .prepare_and_publish_rows(move |store, previous| {
+                let (mut rows, taken) = adapter.prepare_take(store, &queue_owned, ids, previous)?;
+                rows.records = log_with_rows;
+                let meta_cdc = adapter.capture_meta_cdc(&rows);
+                Ok((rows, (taken, meta_cdc)))
+            });
+        let (taken, meta_cdc) = match published {
+            Ok(result) => result,
+            Err(error) => {
+                self.runtime.queue_hot_index().invalidate_queue(queue);
+                return Err(queue_error(error));
+            }
+        };
+        // The messages are taken, so their consumer gets them in any case.
+        let _ = self.send_rows(&records, &meta_cdc);
+        for &id in &taken {
+            if records.is_none() {
+                let _ = recorded(self.runtime.cdc_emit(
+                    crate::replication::cdc::ChangeOperation::Delete,
+                    queue,
+                    id,
+                    "queue_message",
+                ));
+            }
+            super::impl_queue::forget_queue_message_lock(&self.runtime, queue, EntityId::new(id));
+        }
+        Ok(taken.into_iter().collect())
+    }
+
+    /// Runs while nobody else can store anything, possibly on the thread of
+    /// another command: a READ can have delivered a message since it was listed.
+    fn prepare_take(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        ids: Vec<MessageId>,
+        previous: &[crate::storage::unified::store::RowPublication],
+    ) -> std::result::Result<
+        (
+            crate::storage::unified::store::RowPublication,
+            Vec<MessageId>,
+        ),
+        crate::storage::StoreError,
+    > {
+        self.ensure_pending_seeded(queue);
+        let hot = self.runtime.queue_hot_index();
+        let reserved = taken_in_this_write(previous, queue, None);
+        let now_ns = now_unix_ns();
+        let mut rows = crate::storage::unified::store::RowPublication::default();
+        let mut taken = Vec::with_capacity(ids.len());
+        for id in ids {
+            let is_free = !reserved.contains(&id)
+                && !hot.volatile().is_leased(queue, id, now_ns)
+                && store
+                    .try_get(queue, EntityId::new(id), usize::MAX)?
+                    .is_some_and(|message| !self.runtime.queue_message_is_leaving(message.xmax));
+            let Some(meta) = is_free
+                .then(|| hot.rows_of_free_message(queue, id))
+                .flatten()
+            else {
+                continue;
+            };
+            // The message first: a replica that takes over in between must not
+            // deliver it again.
+            rows.deletes.push((queue.to_string(), EntityId::new(id)));
+            for row in meta {
+                if !super::queue_records::taken_before(previous, QUEUE_META_COLLECTION, row)
+                    && store
+                        .try_get(QUEUE_META_COLLECTION, row, usize::MAX)?
+                        .is_some()
+                {
+                    rows.deletes.push((QUEUE_META_COLLECTION.to_string(), row));
+                }
+            }
+            taken.push(id);
+        }
+        hot.record_popped(queue, &taken);
+        Ok((rows, taken))
     }
 
     /// Read only this queue's indexed configuration, including its cold base.
@@ -4116,7 +4420,12 @@ impl QueueStore for PrimaryQueueStore {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let mut popped = Vec::new();
+        let (mut popped, done) = self.pop_listed(queue, side, count)?;
+        if done {
+            return Ok(popped);
+        }
+        let on_a_branch = super::impl_core::capture_current_snapshot()
+            .is_some_and(|snapshot| snapshot.branch.is_some());
         for message_id in self.available_messages(queue, side) {
             if popped.len() >= count {
                 break;
@@ -4167,6 +4476,16 @@ impl QueueStore for PrimaryQueueStore {
                 continue;
             };
 
+            if self.runtime.queue_autocommit(&store) && !on_a_branch {
+                match self.take_messages(queue, vec![message_id]) {
+                    Ok(taken) if taken.contains(&message_id) => {
+                        popped.push((message_id, payload));
+                    }
+                    Ok(_) => {}
+                    Err(error) => return popped_before(popped, error).map(|(popped, _)| popped),
+                }
+                continue;
+            }
             popped.push((message_id, payload));
             self.retire_message_mvcc(txn, queue, message_id)?;
         }
