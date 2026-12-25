@@ -234,7 +234,6 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
                 decoded.collection,
                 decoded.columns,
                 decoded.rows,
-                false,
                 None,
                 0,
             ) {
@@ -279,11 +278,9 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
     }
 }
 
-/// `MSG_BULK_INSERT_PREVALIDATED` handler — same wire format as
-/// `MSG_BULK_INSERT_BINARY`, but routes through the port's
-/// pre-validated path which skips per-row contract + uniqueness
-/// checks. Used by typed-bench-style workloads where the client
-/// already validated types before sending.
+/// `MSG_BULK_INSERT_PREVALIDATED` handler: the same wire format and the same
+/// checks as `MSG_BULK_INSERT_BINARY`. It skipped the rules of the table until
+/// B-1075. Only the errors name another call.
 pub(crate) fn handle_bulk_insert_binary_prevalidated(
     runtime: &RedDBRuntime,
     payload: &[u8],
@@ -304,7 +301,6 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
                 decoded.collection,
                 decoded.columns,
                 decoded.rows,
-                true,
                 None,
                 0,
             ) {
@@ -333,9 +329,8 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
         rows.push(values);
     }
 
-    let (result, post_lsn) = runtime.with_commit_lsn(|| {
-        runtime.create_rows_batch_prevalidated_columnar(collection, schema, rows)
-    });
+    let (result, post_lsn) =
+        runtime.with_commit_lsn(|| runtime.create_rows_batch_columnar(collection, schema, rows));
     match result {
         Ok(count) => {
             if count > 0 {
@@ -413,9 +408,8 @@ fn value_bytes_estimate(v: &reddb_types::Value) -> usize {
 
 /// Drain `session.pending` into the runtime's columnar insert path.
 /// Called from ROWS when a threshold trips and from COMMIT for any
-/// residual rows. Same entry MSG_BULK_INSERT_PREVALIDATED uses —
-/// contract / uniqueness checks are skipped because the stream's
-/// semantics are "caller pre-validated".
+/// residual rows. Same entry MSG_BULK_INSERT_BINARY uses, with every rule of
+/// the table.
 ///
 /// On error, the session is left untouched so the caller can emit
 /// MSG_ERROR and the connection can discard or re-open a new stream.
@@ -436,7 +430,7 @@ fn flush_pending_rows(
     let rows = std::mem::take(&mut session.pending);
     let count = rows.len() as u64;
     let (result, lsn) = runtime.with_commit_lsn(|| {
-        runtime.create_rows_batch_prevalidated_columnar(
+        runtime.create_rows_batch_columnar(
             session.collection.clone(),
             std::sync::Arc::clone(&session.schema),
             rows,
@@ -533,9 +527,8 @@ pub(crate) fn handle_stream_rows(
 }
 
 /// `MSG_BULK_STREAM_COMMIT` payload: empty. Finalises the streaming
-/// session: flushes the accumulated rows via
-/// `create_rows_batch_prevalidated_columnar` (the same fast path the
-/// one-shot MSG_BULK_INSERT_PREVALIDATED uses) and responds with
+/// session: flushes the accumulated rows via `create_rows_batch_columnar`
+/// (the same path the one-shot MSG_BULK_INSERT_BINARY uses) and responds with
 /// `MSG_BULK_OK { count u64 }`. Session state is cleared whether
 /// the flush succeeds or fails.
 pub(crate) fn handle_stream_commit(
@@ -1914,6 +1907,60 @@ mod tests {
             crate::wire::protocol::encode_value(&mut p, &Value::text(name.to_string()));
         }
         p
+    }
+
+    /// B-1075: these calls stored what a table without a key refuses, and left
+    /// the columns with a default empty.
+    #[test]
+    fn every_binary_insert_keeps_the_rules_of_a_table_without_a_key() {
+        let runtime = create_runtime();
+        runtime
+            .execute_query(
+                "CREATE TABLE target (id INT CHECK (id > 0), name TEXT NOT NULL,                  state TEXT DEFAULT 'new')",
+            )
+            .expect("table");
+        let rows = |id: Value, name: Value| {
+            let mut payload = 1u32.to_le_bytes().to_vec();
+            for value in [&id, &name] {
+                crate::wire::protocol::encode_value(&mut payload, value);
+            }
+            payload
+        };
+        let bulk = |rows: &[u8]| {
+            let mut payload = stream_start_payload("target", &["id", "name"]);
+            payload.extend_from_slice(rows);
+            payload
+        };
+        let send = |call: &str, rows: &[u8]| match call {
+            "binary" => handle_bulk_insert_binary(&runtime, &bulk(rows)),
+            "prevalidated" => handle_bulk_insert_binary_prevalidated(&runtime, &bulk(rows)),
+            _ => {
+                let mut session = with_test_session(0, 0);
+                let answer = handle_stream_rows(&runtime, rows, &mut session);
+                assert!(answer.is_empty(), "the rows wait for the commit");
+                handle_stream_commit(&runtime, &mut session)
+            }
+        };
+        for (index, call) in ["binary", "prevalidated", "stream"].into_iter().enumerate() {
+            for (id, name) in [
+                (Value::Integer(5), Value::Null),
+                (Value::Integer(-5), Value::text("a")),
+                (Value::text("five"), Value::text("a")),
+            ] {
+                let answer = send(call, &rows(id, name));
+                assert_eq!(answer.get(4), Some(&MSG_ERROR), "{call}");
+            }
+            let answer = send(call, &rows(Value::Integer(1), Value::text("a")));
+            assert_eq!(answer.get(4), Some(&MSG_BULK_OK), "{call}");
+            let stored = runtime
+                .execute_query("SELECT id FROM target WHERE state = 'new'")
+                .expect("rows");
+            assert_eq!(stored.result.records.len(), index + 1, "{call}");
+            let all = runtime
+                .execute_query("SELECT id FROM target")
+                .expect("rows");
+            assert_eq!(all.result.records.len(), index + 1, "{call}");
+        }
     }
 
     fn with_test_session(flush_rows: usize, flush_bytes: usize) -> Option<BulkStreamSession> {
