@@ -331,6 +331,8 @@ fn a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit() {
             &format!("killed at {kill}, then a checkpoint"),
         );
         store.graceful_shutdown(false).expect("shutdown");
+        // The scrub takes the file for itself.
+        drop(store);
         assert_file_is_clean(&path);
     }
 }

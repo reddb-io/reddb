@@ -1006,6 +1006,16 @@ impl VolumeDeltaCoordinator {
         }
     }
 
+    /// TRIAL: validate, data and postings since the last call above.
+    pub(super) fn sparse_phases_now(&self) -> (u64, u64, u64) {
+        let state = self.state.lock();
+        (
+            state.cur_sparse_validate_ms,
+            state.cur_sparse_data_ms,
+            state.cur_sparse_postings_ms,
+        )
+    }
+
     pub(super) fn begin_checkpoint_phase_accum(&self) {
         let mut state = self.state.lock();
         state.cur_sparse_validate_ms = 0;
@@ -1929,7 +1939,7 @@ impl UnifiedStore {
                 mutations.saturating_mul(4) >= count || wal_bytes >= wal_deferral_half;
             let pending_rows = self
                 .pending_rows_once_due(&name, &manager, due, room.writers_wait)
-                .unwrap_or_else(|| if unknown_is_due { due } else { 0 });
+                .unwrap_or(if unknown_is_due { due } else { 0 });
             if pending_rows < due {
                 return None;
             }

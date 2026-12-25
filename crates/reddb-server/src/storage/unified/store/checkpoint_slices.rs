@@ -157,6 +157,7 @@ impl UnifiedStore {
         commit.sync_pending().map_err(StoreError::Io)?;
         commit.force_sync().map_err(StoreError::Io)?;
 
+        tracing::info!(collection = %name, rows = delta.rows.len(), "TRIAL a pass begins");
         let started = Instant::now();
         let mut changed = ChangedSince {
             rows: HashSet::new(),
@@ -287,14 +288,18 @@ impl UnifiedStore {
         }
 
         // The locks in the checkpoint's order.
+        let asked = Instant::now();
         let _publication = self.lock_publication_for_pages();
         let started = Instant::now();
+        let dirty_before = pager.dirty_page_count();
         let pending_vault = self.pending_vault_versions.read();
         if !self.count_builds.read().is_empty() {
             return Ok(SliceOutcome::Stopped("a projection is being built"));
         }
         let ready = self.volume_deltas.take_ready_prewrite_waiting()?;
+        let ready_at = Instant::now();
         let _ownership = pager.lock_ownership_mutations();
+        let owned_at = Instant::now();
         let mut interrupted = InterruptedOwnership {
             pager,
             active: ready.is_some(),
@@ -321,13 +326,38 @@ impl UnifiedStore {
             }
             None => return Ok(SliceOutcome::Stopped("another ownership epoch is active")),
         };
+        let epoch_at = Instant::now();
+        self.volume_deltas.begin_checkpoint_phase_accum();
         let outcome =
             self.write_delta_slice(name, manager, delta, rows, changed, &pending_vault)?;
+        let written_at = Instant::now();
         let resumed = self.volume_deltas.begin_prewrite_streaming(epoch);
         debug_assert!(resumed, "the publication lock keeps other epochs out");
         self.volume_deltas.finish_prewrite_streaming(epoch, pages);
         interrupted.active = false;
         *held = started.elapsed();
+        // TRIAL: where a long slice spends its time.
+        let ms = |from: Instant, to: Instant| to.duration_since(from).as_secs_f64() * 1e3;
+        if asked.elapsed() >= Duration::from_millis(20) {
+            let (validate_ms, data_ms, postings_ms) = self.volume_deltas.sparse_phases_now();
+            tracing::info!(
+                collection = %name,
+                rows = rows.len(),
+                first_row = rows.first().map_or(0, |id| id.raw()),
+                left_out = changed.rows.len(),
+                lock_ms = ms(asked, started),
+                prewrite_ms = ms(started, ready_at),
+                ownership_ms = ms(ready_at, owned_at),
+                epoch_ms = ms(owned_at, epoch_at),
+                write_ms = ms(epoch_at, written_at),
+                validate_ms,
+                data_ms,
+                postings_ms,
+                dirty_before,
+                dirty_after = pager.dirty_page_count(),
+                "TRIAL a long slice"
+            );
+        }
         Ok(outcome)
     }
 
