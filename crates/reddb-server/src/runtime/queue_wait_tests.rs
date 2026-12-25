@@ -44,7 +44,10 @@ fn ask(rt: &RedDBRuntime, connection: u64, sql: &str) -> Receiver<Answer> {
     let (send, receive) = channel();
     let (rt, sql) = (rt.clone(), sql.to_string());
     std::thread::spawn(move || {
-        let _ = send.send(run(&rt, connection, &sql));
+        let answer = run(&rt, connection, &sql);
+        // After the last answer, a test may open the same file again.
+        drop(rt);
+        let _ = send.send(answer);
     });
     receive
 }
