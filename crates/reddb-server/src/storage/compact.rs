@@ -36,12 +36,10 @@ use source::Source;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Kinds of pages that say nothing when no owner names them, once all trees
-/// with rows are verified: then they are no part of any row.
+/// with rows are verified: then they are no part of any row. Metadata that the
+/// header names is claimed and verified before, so the rest is a replaced copy.
 fn verified_without(kind: PageType) -> bool {
-    !matches!(
-        kind,
-        PageType::Header | PageType::NativeMeta | PageType::Vault
-    )
+    !matches!(kind, PageType::Header | PageType::Vault)
 }
 
 #[derive(Debug)]
