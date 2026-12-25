@@ -119,6 +119,7 @@ impl RedDBRuntime {
             .store()
             .ensure_pager_writeback_available()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.check_room_on_disk(kind)?;
         self.validated_request_commit_policy(None).map(|_| ())
     }
 

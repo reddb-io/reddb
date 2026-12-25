@@ -1877,6 +1877,7 @@ impl UnifiedStore {
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
+            disk_room: Default::default(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -2156,6 +2157,7 @@ impl UnifiedStore {
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
+            disk_room: Default::default(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -3648,6 +3650,8 @@ impl UnifiedStore {
             self.full_compact_clean.store(false, Ordering::Release);
         }
         self.ensure_pager_writeback_available()?;
+        // A save that fails in the middle ends all writes until a restart.
+        self.check_disk_room_for_save()?;
         // When invoked directly without a caller-supplied `PreparedPrimary`
         // (for example `store.persist()`) and the caller does not already hold
         // `vault_publication_lock`, run the off-lock staging phase before

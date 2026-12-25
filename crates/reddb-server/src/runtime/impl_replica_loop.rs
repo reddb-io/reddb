@@ -4097,6 +4097,29 @@ impl RedDBRuntime {
                 if stopped.load(AtomicOrdering::Acquire) {
                     break 'replay;
                 }
+                if self.lacks_room_for_copy() {
+                    let runtime = self.clone();
+                    let room = tokio::task::spawn_blocking(move || runtime.check_room_for_copy());
+                    if !matches!(room.await, Ok(Ok(()))) {
+                        // Without the numbers, so it is written once.
+                        persist_health(
+                            "disk_full",
+                            "the disk is almost full; this replica goes on by itself when there is room",
+                            None,
+                            None,
+                        );
+                        if !cancellable_sleep(
+                            std::time::Duration::from_millis(poll_ms.max(250)),
+                            &stopped,
+                            &shutdown_notify,
+                        )
+                        .await
+                        {
+                            break 'replay;
+                        }
+                        continue 'replay;
+                    }
+                }
                 if needs_reconnect {
                     active_stream = None;
                     prefetched = None;

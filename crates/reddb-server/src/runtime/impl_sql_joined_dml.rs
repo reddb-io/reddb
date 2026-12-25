@@ -442,7 +442,7 @@ impl RedDBRuntime {
         query: &DeleteQuery,
         source: &SqlDmlSource,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(super::write_gate::WriteKind::Dml)?;
+        self.check_write(super::write_gate::WriteKind::Delete)?;
         let mut relations = JoinedRelations::load(self, &query.table, source)?;
         let returning = relations.target.returning(query.returning.as_deref())?;
         relations.read_returning(&returning)?;

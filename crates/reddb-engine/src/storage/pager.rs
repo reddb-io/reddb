@@ -2476,6 +2476,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(self.freelist_write()?.total_free())
     }
 
+    /// The same without waiting: `None` while another thread has the list.
+    pub fn free_page_count_now(&self) -> Option<u32> {
+        Some(self.freelist.try_read().ok()?.total_free())
+    }
+
     /// True if any free pages exist in memory or on persisted freelist trunks
     /// (accurate even immediately after reopen before trunks are loaded).
     pub fn has_free_pages(&self) -> Result<bool, PagerError> {
