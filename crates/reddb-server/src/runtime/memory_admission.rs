@@ -3523,6 +3523,7 @@ mod tests {
                 .expect("create tenant index");
 
             let pad = "x".repeat(payload_len);
+            runtime.db().store().save_by_deltas_only_for_test();
             let initial_rows = 56_000i64;
             for chunk_start in (0..initial_rows).step_by(1000) {
                 let values = (chunk_start..chunk_start + 1000)
@@ -3693,6 +3694,7 @@ mod tests {
                 "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, note TEXT)",
             )
             .expect("create items");
+        runtime.db().store().save_by_deltas_only_for_test();
         runtime
             .execute_query("CREATE INDEX idx_items_grp ON items (grp)")
             .expect("create grp index");
@@ -4128,6 +4130,7 @@ mod tests {
                 "CREATE TABLE m14_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, payload TEXT)",
             )
             .expect("create m14_orders");
+        runtime.db().store().save_by_deltas_only_for_test();
 
         let pad = "x".repeat(256);
         let mut expected_sum: i64 = 0;
@@ -4685,12 +4688,14 @@ mod tests {
     }
 
     fn pacing_runtime(path: &std::path::Path) -> RedDBRuntime {
-        RedDBRuntime::with_options(
+        let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_memory_budget(2 * 1024 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("open pacing database")
+        .expect("open pacing database");
+        rt.db().store().save_by_deltas_only_for_test();
+        rt
     }
 
     fn verify_pacing_reopen(
