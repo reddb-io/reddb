@@ -2475,6 +2475,8 @@ pub mod turbo_crash_inject;
 #[cfg(test)]
 mod undone_writers_tests;
 mod unique_index_admission;
+#[cfg(test)]
+pub(crate) use unique_index_admission::{KEY_IS_FREE, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;
