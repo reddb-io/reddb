@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: never
@@ -13,52 +14,45 @@ defaults:
   run:
     shell: bash
 jobs:
-  build:
-    name: Build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - run: |
-          cargo test --locked -p reddb-io-server --lib --no-run --message-format=json > build.json
-          bin=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test and (.target.kind|index("lib")) and .executable!=null)|.executable' build.json | tail -1)
-          mkdir out; cp "$bin" out/tests
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: tests, path: out, retention-days: 1 }
-  runs:
-    name: ${{ matrix.kind }}
-    needs: build
+  short:
+    name: Shorter ${{ matrix.i }}
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
-        kind: [time, without the list, list before the index]
+        i: [time, no-list, list-first]
     env:
-      NAME: runtime::transaction_writers_tests::eight_writers_read_what_their_snapshot_holds
-      KIND: ${{ matrix.kind }}
+      ORIGINAL: runtime::transaction_writers_tests::eight_writers_read_what_their_snapshot_holds
+      COMMON: runtime::writers_timing_tests::time_of_eight_writers
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with: { name: tests, path: bin }
-      - run: |
-          chmod +x bin/*; nproc
-          command -v gdb || sudo apt-get install -y -q gdb > /dev/null
-          four() { for c in a b c d; do bash timing/one.sh bin/tests "$NAME" "$1 $c" > "out$c.txt" 2>&1 & done; wait; cat out?.txt; }
-          case "$KIND" in
+      - name: Wait for the programs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { sudo apt-get update -q && sudo apt-get install -y -q gdb; } > /dev/null 2>&1 || echo "no gdb"
+          for n in $(seq 1 160); do
+            have=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/51807529695/artifacts" --jq '.artifacts|length' || echo 0)
+            if [ "$have" -ge 1 ]; then break; fi
+            sleep 15
+          done
+          gh run download 51807529695 -R "$GITHUB_REPOSITORY" -n tests -D bin
+          chmod +x bin/*; nproc; ls -la bin; command -v gdb || true
+      - name: Runs
+        run: |
+          four() { for c in a b c d; do bash timing/one.sh "$1" "$2" "$3 $c" > "out$c.txt" 2>&1 & done; wait; cat out?.txt; }
+          case "${{ matrix.i }}" in
             time)
               for i in 1 2 3; do for n in 8 5; do
-                TX=$n bash timing/one.sh bin/tests "$NAME" "tx $n alone $i"
-                export TX=$n; four "tx $n four at once $i"; unset TX
+                export TX=$n
+                bash timing/one.sh bin/tests "$ORIGINAL" "tx $n alone $i"
+                four bin/tests "$ORIGINAL" "tx $n four at once $i"
               done; done;;
-            "without the list") export FAULT=list
-              for i in 1 2 3 4 5; do for n in 8 5; do TX=$n bash timing/one.sh bin/tests "$NAME" "tx $n $i"; done; done;;
-            *) export FAULT=order
-              for i in 1 2 3 4 5 6 7 8; do for n in 25 8 5; do TX=$n bash timing/one.sh bin/tests "$NAME" "tx $n $i"; done; done;;
+            no-list)
+              export FAULT=list
+              for i in 1 2 3 4 5; do for n in 8 5; do TX=$n bash timing/one.sh bin/tests "$ORIGINAL" "no list, tx $n, $i"; done; done;;
+            list-first)
+              export FAULT=order
+              for i in 1 2 3 4 5 6 7 8; do for n in 25 8 5; do TX=$n bash timing/one.sh bin/tests "$ORIGINAL" "list first, tx $n, $i"; done; done;;
           esac
