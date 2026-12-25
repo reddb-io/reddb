@@ -392,6 +392,38 @@ pub(super) struct StatementFrameGuards {
     _snapshot_guard: CurrentSnapshotGuard,
 }
 
+/// What one read sees. Every read outside of SQL starts with
+/// [`RedDBRuntime::read_view`], and keeps the view until its last row.
+pub(super) struct ReadView {
+    pub(super) snapshot: SnapshotContext,
+    _frame: Option<StatementFrameGuards>,
+}
+
+impl RedDBRuntime {
+    /// The view of the running statement. A call over HTTP or gRPC has none and
+    /// gets a new one, in the transaction and tenant of its connection. Without a
+    /// view, a read returns rows that nobody has committed.
+    pub(super) fn read_view(&self) -> RedDBResult<ReadView> {
+        if let Some(snapshot) = capture_current_snapshot() {
+            return Ok(ReadView {
+                snapshot,
+                _frame: None,
+            });
+        }
+        // The text only classifies the statement: a read that is never cached.
+        let frame = StatementExecutionFrame::build(
+            self,
+            StatementIdentity::UncachedText("SEARCH CONTEXT"),
+        )?
+        .install(self);
+        let snapshot = capture_current_snapshot().expect("the frame installs its snapshot");
+        Ok(ReadView {
+            snapshot,
+            _frame: Some(frame),
+        })
+    }
+}
+
 pub(super) struct PreparedStatement {
     pub(super) expr: QueryExpr,
     pub(super) mode: QueryMode,

@@ -14,6 +14,9 @@ thread_local! {
     pub(crate) static ROW_VERSION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Rows deleted before the memory of their segments is given back.
+const DELETE_AND_FREE_ROWS: usize = if cfg!(test) { 100 } else { 50_000 };
+
 impl UnifiedStore {
     pub(crate) fn canonical_collection(name: &str) -> &str {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
@@ -1099,8 +1102,14 @@ impl UnifiedStore {
                 .ok_or_else(|| StoreError::CollectionNotFound(name.to_string()))?
         };
 
-        let entities = manager.query_all(|_| true);
-        let entity_ids: Vec<EntityId> = entities.iter().map(|entity| entity.id).collect();
+        // No copy of the rows: DROP helps a server at its memory limit.
+        let mut entity_ids: Vec<EntityId> = Vec::new();
+        manager.for_each_entity(|entity| {
+            entity_ids.push(entity.id);
+            true
+        });
+        entity_ids.sort_unstable_by_key(|id| id.raw());
+        let dropped = |id: u64| entity_ids.binary_search_by_key(&id, |id| id.raw()).is_ok();
 
         for entity_id in &entity_ids {
             self.resident.context_index.remove_entity(*entity_id);
@@ -1119,15 +1128,13 @@ impl UnifiedStore {
 
         self.resident
             .entity_cache
-            .retain(|entity_id, (collection, _)| {
-                collection != name && !entity_ids.iter().any(|id| id.raw() == entity_id)
-            });
+            .retain(|entity_id, (collection, _)| collection != name && !dropped(entity_id));
 
         self.resident.cross_refs.write().retain(|source_id, refs| {
             refs.retain(|(target_id, _, target_collection)| {
-                target_collection != name && !entity_ids.iter().any(|id| id == target_id)
+                target_collection != name && !dropped(target_id.raw())
             });
-            !entity_ids.iter().any(|id| id == source_id)
+            !dropped(source_id.raw())
         });
 
         self.resident
@@ -1135,9 +1142,9 @@ impl UnifiedStore {
             .write()
             .retain(|target_id, refs| {
                 refs.retain(|(source_id, _, source_collection)| {
-                    source_collection != name && !entity_ids.iter().any(|id| id == source_id)
+                    source_collection != name && !dropped(source_id.raw())
                 });
-                !entity_ids.iter().any(|id| id == target_id)
+                !dropped(target_id.raw())
             });
 
         self.mark_paged_registry_dirty();
@@ -1359,6 +1366,7 @@ impl UnifiedStore {
         // bulk insertion assigns sequence identities used by checkpoint proofs.
         let t0 = trace.then(std::time::Instant::now);
         let ids = manager.bulk_insert(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let t_manager = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.register_entity_ids(&ids);
 
@@ -1605,6 +1613,7 @@ impl UnifiedStore {
             super::secret_guard::ensure_protected(collection, entity)?;
         }
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
@@ -1663,6 +1672,7 @@ impl UnifiedStore {
         }
         let publication = self.lock_publication_for_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        self.announced_rows_arrived(collection, ids.len());
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
@@ -2223,6 +2233,17 @@ impl UnifiedStore {
         &self,
         collection: &str,
         logical_id: EntityId,
+        visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_version_of_rows(collection, |row| row == logical_id, visit)
+    }
+
+    /// Reads the collection once for the versions of all rows that `wanted`
+    /// accepts.
+    pub(crate) fn try_for_each_version_of_rows(
+        &self,
+        collection: &str,
+        wanted: impl Fn(EntityId) -> bool,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let Some(manager) = self.get_collection(collection) else {
@@ -2242,7 +2263,7 @@ impl UnifiedStore {
             let row = entity.logical_id();
             let live_elsewhere =
                 entity.id != row && entity.xmax == 0 && entity.branch_version().is_none();
-            if row != logical_id {
+            if !wanted(row) {
                 if live_elsewhere && walked.len() < SegmentManager::WALKED_LIVE_ROW_VERSIONS_MAX {
                     walked.push((row, entity.id));
                 }
@@ -2250,7 +2271,7 @@ impl UnifiedStore {
             }
             // The walk just paid for this; spare the next reader.
             if live_elsewhere {
-                manager.remember_live_row_version(logical_id, entity.id);
+                manager.remember_live_row_version(row, entity.id);
             }
             visit(entity)
         });
@@ -2367,6 +2388,28 @@ impl UnifiedStore {
         manager.try_hinted_live_row_version(logical_id, usize::MAX)
     }
 
+    /// [`Self::try_live_table_row_head`] for a caller that already knows a
+    /// physical version of the row, usually from an index or a scan. `None`
+    /// when that version was replaced since; it needs no hint otherwise.
+    pub(crate) fn try_live_table_row_at(
+        &self,
+        collection: &str,
+        physical_id: EntityId,
+        logical_id: EntityId,
+    ) -> Result<Option<UnifiedEntity>, StoreError> {
+        if !self.vcs_never_used() {
+            return Ok(None);
+        }
+        Ok(self
+            .try_get(collection, physical_id, usize::MAX)?
+            .filter(|entity| {
+                matches!(entity.kind, EntityKind::TableRow { .. })
+                    && entity.logical_id() == logical_id
+                    && entity.xmax == 0
+                    && entity.branch_version().is_none()
+            }))
+    }
+
     pub(crate) fn try_get_table_row_by_logical_id(
         &self,
         collection: &str,
@@ -2428,30 +2471,48 @@ impl UnifiedStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-        let mut logical = HashMap::<EntityId, (bool, u64)>::new();
+        // Only rows with a dead version: VACUUM must also work on a server at
+        // its memory limit.
+        let mut logical: Vec<u64> = Vec::new();
+        manager.for_each_entity(|entity| {
+            if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
+                logical.push(entity.logical_id().raw());
+            }
+            true
+        });
+        if logical.is_empty() {
+            return Ok(MvccVacuumStats::default());
+        }
+        // The DELETE before this can have left a lot of unused memory behind.
+        let trims = !manager.has_backing() && logical.len() >= DELETE_AND_FREE_ROWS / 5;
+        if trims {
+            crate::runtime::release_unused_pages_now(0, 0);
+        }
+        logical.sort_unstable();
+        logical.dedup();
+        let mut has_live = vec![false; logical.len()];
+        let mut max_xmin = vec![0u64; logical.len()];
         manager.for_each_entity(|entity| {
             if !matches!(entity.kind, EntityKind::TableRow { .. }) {
                 return true;
             }
-            let entry = logical.entry(entity.logical_id()).or_insert((false, 0));
-            if entity.xmax == 0 {
-                entry.0 = true;
+            if let Ok(at) = logical.binary_search(&entity.logical_id().raw()) {
+                has_live[at] |= entity.xmax == 0;
+                max_xmin[at] = max_xmin[at].max(entity.xmin);
             }
-            entry.1 = entry.1.max(entity.xmin);
             true
         });
 
         let mut stats = MvccVacuumStats::default();
-        let mut reclaim_ids = Vec::new();
+        let mut reclaim_ids = Vec::with_capacity(logical.len());
         manager.for_each_entity(|entity| {
             if !matches!(entity.kind, EntityKind::TableRow { .. }) || entity.xmax == 0 {
                 return true;
             }
             stats.scanned_versions += 1;
             let (has_live_version, max_xmin) = logical
-                .get(&entity.logical_id())
-                .copied()
-                .unwrap_or((false, entity.xmin));
+                .binary_search(&entity.logical_id().raw())
+                .map_or((false, entity.xmin), |at| (has_live[at], max_xmin[at]));
             let is_delete_tombstone = !has_live_version && entity.xmin == max_xmin;
             if entity.xmax < cutoff_xid {
                 stats.reclaimed_versions += 1;
@@ -2472,7 +2533,20 @@ impl UnifiedStore {
             true
         });
 
-        if !reclaim_ids.is_empty() {
+        drop((logical, has_live, max_xmin));
+        if trims {
+            crate::runtime::release_unused_pages_now(0, 0);
+        }
+        if !manager.has_backing() && !defer_paged_btree_rebuild {
+            for ids in reclaim_ids.chunks(DELETE_AND_FREE_ROWS) {
+                self.delete_batch(collection, ids)?;
+                manager.free_deleted_rows(false, || {
+                    if trims {
+                        crate::runtime::release_unused_pages_now(0, 0);
+                    }
+                });
+            }
+        } else if !reclaim_ids.is_empty() {
             if defer_paged_btree_rebuild {
                 self.delete_batch_deferring_paged_btree(collection, &reclaim_ids)?;
             } else {
@@ -2744,6 +2818,32 @@ impl UnifiedStore {
         self.delete_batch_waiting(collection, ids, None)
     }
 
+    /// Delete every row of a collection, a part at a time. A deleted row in
+    /// memory keeps its place until the rows around it are moved, and its
+    /// deletion needs memory too: TRUNCATE must free some before it goes on.
+    /// The caller captures the log records, so it stays one commit.
+    pub(crate) fn delete_all_rows(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+    ) -> Result<Vec<EntityId>, StoreError> {
+        let manager = self
+            .get_collection(collection)
+            .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
+        if manager.has_backing() {
+            return self.delete_batch(collection, ids);
+        }
+        let mut deleted = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(DELETE_AND_FREE_ROWS) {
+            deleted.extend(self.delete_batch(collection, ids)?);
+            manager.free_deleted_rows(true, || {});
+            if ids.len() == DELETE_AND_FREE_ROWS {
+                crate::runtime::release_unused_pages_now(0, 0);
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Log the removal of a row that stays in memory until its transaction ends.
     pub(crate) fn log_row_removal(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
         self.finish_paged_write([StoreWalAction::DeleteEntityRecord {
@@ -2762,17 +2862,22 @@ impl UnifiedStore {
         if let Some(capture) = capture {
             let _ = capture.finish();
         }
-        let removed = removed?;
-        // Otherwise the next checkpoint writes the whole collection again.
+        self.confirm_removals_logged_elsewhere(collection, &removed?);
+        Ok(())
+    }
+
+    /// `removed` left memory while a caller captured the log records, and that
+    /// caller has written them. Otherwise the next checkpoint writes the whole
+    /// collection again.
+    pub(crate) fn confirm_removals_logged_elsewhere(&self, collection: &str, removed: &[EntityId]) {
         if self.config.resident_memory_bytes_max.is_some()
             && self.commit.is_some()
             && self.config.embedded_wal_path.is_none()
         {
             if let Some(manager) = self.get_collection(collection) {
-                manager.confirm_logged_removals(&removed);
+                manager.confirm_logged_removals(removed);
             }
         }
-        Ok(())
     }
 
     /// [`delete_batch`](Self::delete_batch) for maintenance: rows of a

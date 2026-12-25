@@ -2575,8 +2575,17 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
         && !crate::runtime::impl_core::current_snapshot_requires_index_fallback()
     {
         if let Some(ref rt) = runtime {
-            if let Some(candidate_ids) =
-                rt.existing_h3_filter_candidate_ids(table_name, table_alias, filter)
+            // A writer that began since the snapshot was taken can have removed
+            // entries that the snapshot still needs. Ask after the lookup: it
+            // reports itself before it changes the index.
+            if let Some(candidate_ids) = rt
+                .existing_h3_filter_candidate_ids(table_name, table_alias, filter)
+                .filter(|_| {
+                    snapshot.is_none_or(|ctx| {
+                        !ctx.manager
+                            .real_writer_of_began_after(&ctx.snapshot, table_name)
+                    })
+                })
             {
                 let mut used_h3 = false;
                 let _ = manager.try_with_pinned_backing(|view| {

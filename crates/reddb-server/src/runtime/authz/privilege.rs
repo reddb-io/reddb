@@ -104,6 +104,10 @@ pub(crate) fn denied_under_other_name(
     )
 }
 
+/// The part of a refused change that says who can make it.
+pub(crate) const ASK_ADMINISTRATOR: &str =
+    "; an administrator without a tenant can change it, or allow you to";
+
 /// Whether a principal may read entry `key` of `collection` through the
 /// `KV(collection, key)` function: the same rule as `KV GET` and, for a
 /// CONFIG collection, `GET CONFIG`.
@@ -114,7 +118,7 @@ pub(in crate::runtime) fn keyed_read_permitted(
     key: &str,
     is_config: bool,
 ) -> bool {
-    use crate::auth::privileges::{Action, AuthzContext, Resource};
+    use crate::auth::privileges::AuthzContext;
 
     if crate::runtime::execution_context::VisitorInsert::active() {
         return false;
@@ -131,9 +135,7 @@ pub(in crate::runtime) fn keyed_read_permitted(
             effective_role: *role,
             tenant: tenant.as_deref(),
         };
-        auth_store
-            .check_grant(&ctx, Action::Select, &Resource::table_from_name(collection))
-            .is_ok()
+        auth_store.role_opens_table(&ctx, collection)
     }
 }
 
@@ -157,7 +159,10 @@ pub(in crate::runtime) fn collect_nested_reads(
     expr: &reddb_rql::ast::QueryExpr,
     out: &mut Vec<String>,
 ) {
-    use reddb_rql::ast::{QueryExpr, TableSource, VectorSource};
+    use reddb_rql::ast::{
+        DeleteQuery, Expr, HybridQuery, InsertQuery, JoinQuery, OnConflictAction, QueryExpr,
+        SelectItem, TableQuery, TableSource, UpdateQuery, VectorQuery, VectorSource,
+    };
 
     fn push_table(name: &str, out: &mut Vec<String>) {
         if name.is_empty() || name.starts_with("__subq_") {
@@ -186,9 +191,70 @@ pub(in crate::runtime) fn collect_nested_reads(
         collect_nested_reads(expr, out);
     }
 
+    fn collect_vector_subquery(query: &VectorQuery, out: &mut Vec<String>) {
+        let VectorQuery {
+            query_vector,
+            // The collection is the caller's business.
+            collection: _,
+            mode: _,
+            alias: _,
+            k: _,
+            filter: _,
+            metric: _,
+            include_vectors: _,
+            include_metadata: _,
+            threshold: _,
+        } = query;
+        if let VectorSource::Subquery(inner) = query_vector {
+            walk_nested(inner, out);
+        }
+    }
+
+    fn collect_all<'e>(exprs: impl IntoIterator<Item = &'e Expr>, out: &mut Vec<String>) {
+        for expr in exprs {
+            collect_expr_subqueries(expr, out);
+        }
+    }
+
+    fn selected(item: &SelectItem) -> Option<&Expr> {
+        match item {
+            SelectItem::Expr { expr, alias: _ } => Some(expr),
+            SelectItem::Wildcard => None,
+        }
+    }
+
+    // Every part of a statement has its name here, without `..`. One that is
+    // added later doesn't compile until somebody decides about it: a subquery
+    // in a part that is left out runs without a check of its table.
     match expr {
-        QueryExpr::Table(t) => {
-            match &t.source {
+        QueryExpr::Table(TableQuery {
+            source,
+            select_items,
+            where_expr,
+            filter,
+            group_by_exprs,
+            having_expr,
+            having,
+            order_by,
+            distinct_on,
+            grouping_sets,
+            // The caller's business.
+            table: _,
+            // Names, numbers and constants.
+            alias: _,
+            group_by: _,
+            limit: _,
+            limit_param: _,
+            offset: _,
+            offset_param: _,
+            expand: _,
+            as_of: _,
+            sessionize: _,
+            distinct: _,
+            // An older form of `select_items`. No subquery of it runs.
+            columns: _,
+        }) => {
+            match source {
                 Some(TableSource::Subquery(inner)) => walk_nested(inner, out),
                 Some(TableSource::SetOperation { left, right, .. }) => {
                     walk_nested(left, out);
@@ -219,79 +285,144 @@ pub(in crate::runtime) fn collect_nested_reads(
                     }
                 }
                 Some(TableSource::Unnest { array, .. }) => collect_expr_subqueries(array, out),
-                Some(TableSource::Function { .. } | TableSource::Values { .. }) | None => {}
+                Some(TableSource::Values { columns: _, rows }) => {
+                    collect_all(rows.iter().flatten(), out)
+                }
+                Some(TableSource::Function { .. }) | None => {}
             }
-            for item in &t.select_items {
-                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
-                    collect_expr_subqueries(expr, out);
+            collect_all(select_items.iter().filter_map(selected), out);
+            for (condition, older_form) in [(where_expr, filter), (having_expr, having)] {
+                match (condition, older_form) {
+                    (Some(condition), _) => collect_expr_subqueries(condition, out),
+                    (None, Some(older)) => collect_expr_subqueries(
+                        &reddb_rql::sql_lowering::filter_to_expr(older),
+                        out,
+                    ),
+                    (None, None) => {}
                 }
             }
-            if let Some(e) = &t.where_expr {
-                collect_expr_subqueries(e, out);
-            }
-            if let Some(e) = &t.having_expr {
-                collect_expr_subqueries(e, out);
-            }
-            for e in &t.group_by_exprs {
-                collect_expr_subqueries(e, out);
-            }
-            for order in &t.order_by {
-                if let Some(e) = &order.expr {
-                    collect_expr_subqueries(e, out);
-                }
-            }
+            collect_all(group_by_exprs, out);
+            collect_all(distinct_on, out);
+            collect_all(grouping_sets.iter().flatten(), out);
+            collect_all(order_by.iter().filter_map(|key| key.expr.as_ref()), out);
         }
-        QueryExpr::Join(j) => {
-            walk_nested(&j.left, out);
-            walk_nested(&j.right, out);
-            for item in &j.return_items {
-                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
-                    collect_expr_subqueries(expr, out);
-                }
-            }
-            if let Some(filter) = &j.filter {
+        QueryExpr::Join(JoinQuery {
+            left,
+            right,
+            filter,
+            having,
+            order_by,
+            return_items,
+            // Names, numbers and constants.
+            join_type: _,
+            lateral: _,
+            using_columns: _,
+            on: _,
+            group_by: _,
+            limit: _,
+            limit_param: _,
+            offset: _,
+            offset_param: _,
+            // An older form of `return_items`. No subquery of it runs.
+            return_: _,
+        }) => {
+            walk_nested(left, out);
+            walk_nested(right, out);
+            collect_all(return_items.iter().filter_map(selected), out);
+            if let Some(filter) = filter {
                 collect_expr_subqueries(&reddb_rql::sql_lowering::filter_to_expr(filter), out);
             }
-            if let Some(e) = &j.having {
-                collect_expr_subqueries(e, out);
-            }
-            for order in &j.order_by {
-                if let Some(e) = &order.expr {
-                    collect_expr_subqueries(e, out);
-                }
-            }
+            collect_all(having, out);
+            collect_all(order_by.iter().filter_map(|key| key.expr.as_ref()), out);
         }
-        QueryExpr::Hybrid(h) => {
-            walk_nested(&h.structured, out);
-            if let VectorSource::Subquery(inner) = &h.vector.query_vector {
-                walk_nested(inner, out);
-            }
+        QueryExpr::Hybrid(HybridQuery {
+            structured,
+            vector,
+            alias: _,
+            fusion: _,
+            limit: _,
+        }) => {
+            walk_nested(structured, out);
+            collect_vector_subquery(vector, out);
         }
-        QueryExpr::Vector(v) => {
-            if let VectorSource::Subquery(inner) = &v.query_vector {
-                walk_nested(inner, out);
-            }
-        }
-        QueryExpr::Insert(i) => {
-            if let Some(source) = &i.source {
+        QueryExpr::Vector(vector) => collect_vector_subquery(vector, out),
+        QueryExpr::Insert(InsertQuery {
+            source,
+            on_conflict,
+            // The table is the caller's business.
+            table: _,
+            // `VALUES` refuses a subquery, and a batch can have very many.
+            value_exprs: _,
+            values: _,
+            entity_type: _,
+            columns: _,
+            returning: _,
+            ttl_ms: _,
+            expires_at_ms: _,
+            with_metadata: _,
+            auto_embed: _,
+            suppress_events: _,
+            keyword_names: _,
+        }) => {
+            if let Some(source) = source {
                 walk_nested(source, out);
             }
+            if let Some(OnConflictAction::DoUpdate {
+                assignments,
+                predicate,
+            }) = on_conflict.as_ref().map(|clause| &clause.action)
+            {
+                collect_all(assignments.iter().map(|(_, value)| value), out);
+                collect_all(predicate, out);
+            }
         }
-        QueryExpr::Update(u) => {
-            if let Some(source) = &u.source {
+        QueryExpr::Update(UpdateQuery {
+            source,
+            assignment_exprs,
+            where_expr,
+            order_by,
+            // The table is the caller's business.
+            table: _,
+            // Other forms of the parts above.
+            assignments: _,
+            filter: _,
+            target: _,
+            compound_assignment_ops: _,
+            ttl_ms: _,
+            expires_at_ms: _,
+            with_metadata: _,
+            returning: _,
+            claim_limit: _,
+            claim_exact: _,
+            limit: _,
+            suppress_events: _,
+            keyword_names: _,
+        }) => {
+            if let Some(source) = source {
+                push_table(&source.table, out);
+                if let Some(insert) = &source.merge_insert {
+                    collect_all(&insert.values, out);
+                }
+            }
+            collect_all(assignment_exprs.iter().map(|(_, value)| value), out);
+            collect_all(where_expr, out);
+            collect_all(order_by.iter().filter_map(|key| key.expr.as_ref()), out);
+        }
+        QueryExpr::Delete(DeleteQuery {
+            source,
+            where_expr,
+            // The table is the caller's business.
+            table: _,
+            // Another form of `where_expr`.
+            filter: _,
+            returning: _,
+            suppress_events: _,
+            keyword_names: _,
+        }) => {
+            if let Some(source) = source {
                 push_table(&source.table, out);
             }
-            if let Some(e) = &u.where_expr {
-                collect_expr_subqueries(e, out);
-            }
-        }
-        QueryExpr::Delete(d) => {
-            if let Some(source) = &d.source {
-                push_table(&source.table, out);
-            }
-            if let Some(e) = &d.where_expr {
-                collect_expr_subqueries(e, out);
-            }
+            collect_all(where_expr, out);
         }
         QueryExpr::Explain(e) => collect_nested_reads(&e.inner, out),
         _ => {}
@@ -562,6 +693,22 @@ fn credential_tenant() -> Option<String> {
     current_auth_principal().map_or_else(current_tenant, |user| user.tenant)
 }
 
+/// Whether the caller belongs to a tenant.
+pub(in crate::runtime) fn caller_has_tenant() -> bool {
+    credential_tenant().is_some()
+}
+
+/// Whether the caller belongs to a tenant and `collection` has no certain
+/// record that this tenant created it.
+pub(in crate::runtime) fn not_created_by_own_tenant(
+    db: &crate::storage::RedDB,
+    collection: &str,
+) -> bool {
+    credential_tenant().is_some_and(|tenant| {
+        crate::runtime::red_schema::collection_creator(db, collection).flatten() != Some(tenant)
+    })
+}
+
 /// Whose answers `SEMANTIC_CACHE_GET` and `SEMANTIC_CACHE_PUT` work with: one
 /// user's, in one tenant and one namespace.
 pub(in crate::runtime) fn semantic_cache_scope(namespace: &reddb_types::Value) -> String {
@@ -777,7 +924,8 @@ pub(in crate::runtime) enum Change {
     Extends,
     /// Drops, empties or alters the collection.
     Alters,
-    /// Turns row security or tenancy on or off.
+    /// Turns row security or tenancy on or off. That can be stored for a name
+    /// before its collection exists.
     Restricts,
     /// Adds or drops a row policy.
     RowPolicy,
@@ -921,6 +1069,29 @@ fn require_role_tier(
     }
 }
 
+/// Statements whose rights are checked, in part or in whole, only while they
+/// run: [`RedDBRuntime::check_query_privilege`] lets some of them pass that are
+/// refused later. Their plans say nothing about how they run.
+fn checked_while_it_runs(expr: &reddb_rql::ast::QueryExpr) -> bool {
+    use reddb_rql::ast::QueryExpr;
+    match expr {
+        QueryExpr::Explain(explain) => checked_while_it_runs(&explain.inner),
+        QueryExpr::SetConfig { .. }
+        | QueryExpr::ShowConfig { .. }
+        | QueryExpr::SetSecret { .. }
+        | QueryExpr::DeleteSecret { .. }
+        | QueryExpr::ShowSecrets { .. }
+        | QueryExpr::SetKv { .. }
+        | QueryExpr::DeleteKv { .. }
+        | QueryExpr::SetTenant { .. }
+        | QueryExpr::CopyFrom { .. }
+        | QueryExpr::VcsCommand { .. }
+        | QueryExpr::KvCommand { .. }
+        | QueryExpr::ConfigCommand { .. } => true,
+        _ => false,
+    }
+}
+
 /// Human label for the statement families the tier gate names in its
 /// denial message.
 fn statement_family(expr: &reddb_rql::ast::QueryExpr) -> &'static str {
@@ -963,10 +1134,12 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Refuse a row that sets a column which a policy denies the caller for
-    /// INSERT. SQL checks the columns that the statement names; this is for rows
-    /// that arrive another way. Call it with the columns the caller sent, before
-    /// defaults and the tenant column are filled in.
+    /// Refuse a caller who may not insert into `collection`, or whose row sets a
+    /// column which a policy denies them for INSERT. SQL checks both before it
+    /// runs; this is for rows that arrive another way. Call it with the columns
+    /// the caller sent, before defaults and the tenant column are filled in, and
+    /// before looking for double keys: the refusal must not tell whether a key
+    /// exists.
     pub(crate) fn check_insert_columns<'a>(
         &self,
         collection: &str,
@@ -974,6 +1147,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         if crate::runtime::execution_context::SqlInsertScope::covers(collection) {
             return Ok(());
+        }
+        if current_auth_identity().is_some() {
+            self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         }
         let Some((username, outcome)) = self.insert_column_outcome(collection, || {
             let columns: std::collections::BTreeSet<&str> = columns.collect();
@@ -1599,6 +1775,21 @@ impl RedDBRuntime {
         self.check_masked_columns(expr)
     }
 
+    /// Check that the current caller may see the plan of `expr`: whoever may
+    /// not run a statement may not see its plan either.
+    pub(crate) fn check_plan_privilege(
+        &self,
+        expr: &reddb_rql::ast::QueryExpr,
+    ) -> Result<(), String> {
+        self.check_query_privilege(expr)?;
+        if checked_while_it_runs(expr) && !caller_is_platform_admin() {
+            return Err(
+                "only an administrator without a tenant can see the plan of this statement".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Refuse what the role of the caller does not decide: administrator work
     /// without a login or beyond the caller's tenant, and a change to a
     /// collection with row policies or tenancy. The policies are all that
@@ -1658,9 +1849,11 @@ impl RedDBRuntime {
 
     /// Refuse `action` on a collection with row policies or tenancy to everyone
     /// but an administrator without a tenant and a user whose access policy
-    /// allows it. The same holds for a user of a tenant and a collection that
-    /// another tenant created, or whose record isn't certain. A collection that
-    /// isn't the tenant's own needs a policy that counts for every tenant.
+    /// allows it. The same holds for a user of a tenant and every collection
+    /// without a certain record that this tenant created it: one of another
+    /// tenant or of the server, or one from before RedDB stored such a record.
+    /// It needs a policy that counts for every tenant. The refusal is the same
+    /// for all of them, so that it doesn't tell which of these it is.
     pub(in crate::runtime) fn check_guarded_change(
         &self,
         auth_store: &crate::auth::store::AuthStore,
@@ -1673,18 +1866,34 @@ impl RedDBRuntime {
         }
         let identity = current_auth_identity();
         let own_tenant = credential_tenant();
+        let db = self.db();
         for &name in collections {
-            let owner = own_tenant
-                .as_ref()
-                .and_then(|_| crate::runtime::red_schema::collection_creator(&self.db(), name));
+            // Up to v1.62.26 only the definition of a materialized view named
+            // the tenant that made it.
+            let owner_of_view = || {
+                let store = db.store();
+                let views = crate::runtime::continuous_materialized_view::view_ownership(
+                    store.as_ref(),
+                    Some(&[name]),
+                );
+                views.ok()?.into_iter().find_map(|view| view.tenant)
+            };
+            let owner = own_tenant.as_ref().and_then(|_| {
+                crate::runtime::red_schema::collection_creator(&db, name)
+                    .or_else(|| owner_of_view().map(Some))
+            });
             let recorded = owner.is_some();
             let shared = own_tenant.is_some() && owner.flatten() != own_tenant;
             let restricted = self.is_rls_enabled(name);
-            let guarded = restricted || shared && recorded;
+            // `CREATE VIEW` and `DROP TABLE IF EXISTS` can name what isn't there.
+            let exists = || {
+                db.store().get_collection(name).is_some()
+                    || db.collection_contract_arc(name).is_some()
+            };
             let checked = match change {
-                Change::Extends => guarded && shared,
-                Change::Alters => guarded,
-                Change::Restricts => guarded || shared,
+                Change::Extends => shared && (restricted || recorded),
+                Change::Alters => restricted || shared && exists(),
+                Change::Restricts => restricted || shared,
                 // Also before row security is on: a policy that is there
                 // already counts from the moment an administrator turns it on.
                 Change::RowPolicy => true,
@@ -1723,7 +1932,7 @@ impl RedDBRuntime {
                 };
                 let reach = if shared { " for every tenant" } else { "" };
                 return Err(format!(
-                    "{reason}; only an administrator without a tenant, or a user whose access policy allows `{action}` on `collection:{name}`{reach}, can change it"
+                    "{reason}{ASK_ADMINISTRATOR} with an access policy for `{action}` on `collection:{name}`{reach}"
                 ));
             }
         }
@@ -3038,6 +3247,24 @@ impl RedDBRuntime {
                     KvCommand::Delete { collection, .. }
                     | KvCommand::InvalidateTags { collection, .. } => (Action::Delete, collection),
                 };
+                // A put replaces a value that is there. Asked for new keys
+                // too: the answer must not tell whether the key exists.
+                if matches!(
+                    cmd,
+                    KvCommand::Put {
+                        if_not_exists: false,
+                        ..
+                    }
+                ) {
+                    self.check_keyed_privilege(
+                        &auth_store,
+                        &ctx,
+                        Action::Update,
+                        collection,
+                        None,
+                        false,
+                    )?;
+                }
                 // The mutation path asks for the grant itself; a denial is
                 // final here.
                 return self.check_keyed_privilege(
@@ -3074,6 +3301,17 @@ impl RedDBRuntime {
                 // red.config is gated per key by the executor.
                 if crate::runtime::impl_kv::is_red_config_name(collection) {
                     return Ok(());
+                }
+                // As for `KV PUT`: a put replaces a value that is there.
+                if matches!(cmd, ConfigCommand::Put { .. }) {
+                    self.check_keyed_privilege(
+                        &auth_store,
+                        &ctx,
+                        Action::Update,
+                        collection,
+                        None,
+                        false,
+                    )?;
                 }
                 return self.check_keyed_privilege(
                     &auth_store,
@@ -3872,10 +4110,9 @@ impl RedDBRuntime {
     /// `queue:peek`, `queue:ack`, `queue:nack`, `queue:retry`,
     /// `queue:dlq:move`, `queue:purge`, `queue:presence:read`). The
     /// resource is `queue:<name>` scoped to the current tenant. In
-    /// legacy mode (no IAM authorization configured) the check is a
-    /// no-op — the role gates in `execute_queue_command` still apply
-    /// and the legacy `select` / `write` grant table continues to
-    /// govern queue access. In IAM-enabled mode a missing granular
+    /// legacy mode (no IAM authorization configured) the role decides:
+    /// `read` may look into a queue, everything else needs `write`.
+    /// In IAM-enabled mode a missing granular
     /// grant yields a structured, UI-safe error of the form
     /// `principal=… action=queue:… resource=queue:… denied by IAM
     /// policy` so Red UI can surface the failing toolbar action.
@@ -3889,7 +4126,12 @@ impl RedDBRuntime {
         queue: &str,
     ) -> Result<(), String> {
         if !auth_store.iam_authorization_enabled() {
-            return Ok(());
+            if auth_store.role_permits(role, action) {
+                return Ok(());
+            }
+            return Err(format!(
+                "principal=`{principal}` role=`{role:?}` cannot use `{action}` on queue `{queue}`"
+            ));
         }
         let mut resource =
             crate::auth::policies::ResourceRef::new("queue".to_string(), queue.to_string());
@@ -4497,6 +4739,326 @@ mod b155_tests {
             run(&runtime, None, "writer", statement)
                 .unwrap_or_else(|error| panic!("writer: {statement}: {error}"));
         }
+    }
+
+    #[test]
+    fn b808_a_subquery_in_any_part_needs_the_rights_on_its_table() {
+        use crate::auth::privileges::{Action, GrantPrincipal, Resource};
+
+        let subquery = "(SELECT max(pin) FROM b808_secret)";
+        // It answers a question about the hidden value with the number of rows.
+        let asks = format!("CASE WHEN {subquery} > 5 THEN id ELSE 0 END");
+        let reads = [
+            format!("SELECT DISTINCT ON (id + {subquery}) id FROM b808_open"),
+            format!("SELECT DISTINCT ON ({asks}) id FROM b808_open"),
+            format!("SELECT count(*) FROM b808_open GROUP BY GROUPING SETS ((id + {subquery}))"),
+            format!("SELECT count(*) FROM b808_open GROUP BY GROUPING SETS (({asks}), ())"),
+            format!("SELECT * FROM (SELECT DISTINCT ON ({asks}) id FROM b808_open) s"),
+            format!("SELECT id FROM b808_open WHERE id IN (SELECT DISTINCT ON ({asks}) id FROM b808_open)"),
+            format!("SELECT id + {subquery} FROM b808_open"),
+            format!("SELECT id FROM b808_open WHERE id < {subquery}"),
+            format!("SELECT count(*) FROM b808_open GROUP BY id + {subquery}"),
+            format!("SELECT id FROM b808_open ORDER BY id + {subquery}"),
+        ];
+        for policies in [false, true] {
+            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            for sql in [
+                "CREATE TABLE b808_open (id INT)",
+                "INSERT INTO b808_open (id) VALUES (1), (2), (3)",
+                "CREATE TABLE b808_secret (pin INT)",
+                "INSERT INTO b808_secret (pin) VALUES (7)",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+            let auth = Arc::new(AuthStore::new(AuthConfig {
+                enabled: true,
+                require_auth: true,
+                ..AuthConfig::default()
+            }));
+            for (user, tables) in [
+                ("writer", &["b808_open", "b808_secret"][..]),
+                ("reader", &["b808_open"][..]),
+            ] {
+                auth.create_user(user, "pw", Role::Write).expect("user");
+                if policies {
+                    let resources = tables
+                        .iter()
+                        .map(|table| format!(r#""table:{table}""#))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let policy = format!(
+                        r#"{{"id":"{user}","version":1,"statements":[{{"effect":"allow","actions":["select","insert"],"resources":[{resources}]}}]}}"#
+                    );
+                    auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                        .expect("install policy");
+                    auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                        .expect("attach policy");
+                    continue;
+                }
+                for table in tables {
+                    auth.grant(
+                        &UserId::platform("root"),
+                        Role::Admin,
+                        GrantPrincipal::User(UserId::platform(user)),
+                        Resource::table_from_name(table),
+                        vec![Action::Select, Action::Insert],
+                        false,
+                        None,
+                    )
+                    .expect("grant");
+                }
+            }
+            if policies {
+                auth.set_enforcement_mode(
+                    crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
+                );
+            }
+            runtime.set_auth_store(auth);
+
+            let own = "SELECT DISTINCT ON (id) id FROM b808_open";
+            run(&runtime, None, "reader", own).expect(own);
+            for sql in &reads {
+                // The authorized caller goes first, so a cached answer would show.
+                run(&runtime, None, "writer", sql)
+                    .unwrap_or_else(|error| panic!("writer: {sql}: {error}"));
+                match run(&runtime, None, "reader", sql) {
+                    Ok(seen) => panic!("policies {policies}: {sql} was allowed: {seen}"),
+                    Err(error) => assert!(
+                        error.contains("denied") || error.contains("lacks"),
+                        "policies {policies}: {sql} failed for another reason: {error}"
+                    ),
+                }
+            }
+            // `VALUES` runs no subquery, whoever asks.
+            let write = format!("INSERT INTO b808_open (id) VALUES ({subquery})");
+            assert!(run(&runtime, None, "writer", &write).is_err(), "{write}");
+        }
+    }
+
+    /// A server where the policies alone decide, and each user has one policy.
+    fn with_policies(users: &[(&str, &str)]) -> RedDBRuntime {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        for &(user, statements) in users {
+            auth.create_user(user, "pw", Role::Write).expect("user");
+            let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                .expect("attach policy");
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(auth);
+        runtime
+    }
+
+    #[test]
+    fn b312_rankings_and_analytics_sources_follow_the_rights_on_their_table() {
+        let runtime = with_policies(&[
+            (
+                "owner",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
+            ),
+            (
+                "limited",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["*"],"resources":["collection:b312_hidden","table:b312_hidden"]}"#,
+            ),
+        ]);
+        for table in ["b312_hidden", "b312_open"] {
+            runtime
+                .execute_query(&format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, at INTEGER, score INTEGER)"
+                ))
+                .expect("table");
+        }
+        let ranking =
+            |name: &str, table: &str| format!("CREATE RANKING {name} ON {table} (score) TOP 5");
+        let source = |name: &str, table: &str| {
+            format!(
+                "CREATE ANALYTICS SOURCE {name} ON {table} \
+                 TIME FIELD at EVENT FIELD score ACTOR FIELD id"
+            )
+        };
+
+        for statement in [
+            ranking("r_first", "b312_hidden"),
+            source("s_first", "b312_hidden"),
+        ] {
+            let error = run(&runtime, None, "limited", &statement).expect_err(&statement);
+            assert!(error.contains("denied"), "{statement}: {error}");
+            run(&runtime, None, "owner", &statement).expect(&statement);
+        }
+        for statement in [
+            ranking("r_open", "b312_open"),
+            source("s_open", "b312_open"),
+        ] {
+            run(&runtime, None, "limited", &statement).expect(&statement);
+        }
+
+        let listed = |user: &str| run(&runtime, None, user, "SHOW RANKINGS").expect("listing");
+        let all = listed("owner");
+        assert!(all.contains("r_first") && all.contains("r_open"), "{all}");
+        let own = listed("limited");
+        assert!(own.contains("r_open"), "{own}");
+        assert!(
+            !own.contains("r_first") && !own.contains("b312_hidden"),
+            "{own}"
+        );
+    }
+
+    #[test]
+    fn b339_a_put_needs_the_right_to_change_what_is_there() {
+        use crate::application::entity::CreateKvInput;
+        use crate::application::ports::RuntimeEntityPort;
+        use crate::runtime::impl_kv::KvAtomicOps;
+        use reddb_types::Value;
+
+        let allow = |actions: &str| {
+            format!(
+                r#"{{"effect":"allow","actions":[{actions}],"resources":["collection:b339_kv","table:b339_kv"]}}"#
+            )
+        };
+        let runtime = with_policies(&[
+            ("adder", &allow(r#""select","insert""#)),
+            ("changer", &allow(r#""select","insert","update""#)),
+            ("reader", &allow(r#""select""#)),
+            (
+                "nobody",
+                r#"{"effect":"allow","actions":["select"],"resources":["collection:b339_other"]}"#,
+            ),
+            (
+                "keeper",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["update","delete"],"resources":["table:b339_kv","table:b339_cfg"]}"#,
+            ),
+            (
+                "owner",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
+            ),
+        ]);
+        for statement in [
+            "CREATE KV b339_kv",
+            "KV PUT b339_kv.old = 'first'",
+            "KV PUT b339_kv.hits = 700001",
+            "CREATE CONFIG b339_cfg",
+            "PUT CONFIG b339_cfg mode = 'first'",
+        ] {
+            run(&runtime, None, "owner", statement).expect(statement);
+        }
+        let calls = |user: &str, key: &str| -> Vec<Result<(), String>> {
+            let bundle = SnapshotBundle {
+                anonymous: false,
+                peer: Default::default(),
+                snapshot: None,
+                auth: Some((user.to_string(), Role::Write)),
+                auth_principal: Some(UserId::platform(user)),
+                tenant: None,
+            };
+            let value = || Value::text("second".to_string());
+            with_snapshot_bundle(&bundle, || {
+                vec![
+                    runtime
+                        .execute_query(&format!("KV PUT b339_kv.{key} = 'second'"))
+                        .map(drop),
+                    runtime
+                        .execute_query(&format!(
+                            "INSERT INTO b339_kv KV (key, value) VALUES ('{key}', 'second')"
+                        ))
+                        .map(drop),
+                    KvAtomicOps::new(&runtime)
+                        .set_with_tags("b339_kv", key, value(), None, &[], false)
+                        .map(drop),
+                    runtime
+                        .create_kv(CreateKvInput {
+                            collection: "b339_kv".to_string(),
+                            key: key.to_string(),
+                            value: value(),
+                            metadata: Vec::new(),
+                        })
+                        .map(drop),
+                ]
+            })
+            .into_iter()
+            .map(|result| result.map_err(|error| error.to_string()))
+            .collect()
+        };
+        let stored = |key: &str| {
+            run(&runtime, None, "changer", &format!("KV GET b339_kv.{key}")).expect("read")
+        };
+
+        // The refusal is the same for a key that is there and one that isn't.
+        let refused = calls("adder", "old");
+        for result in &refused {
+            let error = result.as_ref().expect_err("adder");
+            assert!(error.contains("action=`update`"), "{error}");
+        }
+        assert_eq!(refused, calls("adder", "new"));
+        assert!(stored("old").contains("first"));
+        assert!(!stored("new").contains("second"));
+
+        for statement in [
+            "KV INCR b339_kv.hits",
+            "KV INCR b339_kv.fresh",
+            "KV CAS b339_kv.old EXPECT 'first' SET 'second'",
+            "KV CAS b339_kv.old EXPECT 'other' SET 'second'",
+        ] {
+            let error = run(&runtime, None, "adder", statement).expect_err(statement);
+            assert!(error.contains("action=`update`"), "{statement}: {error}");
+        }
+        assert!(stored("hits").contains("700001") && stored("old").contains("first"));
+
+        // A config put replaces a value too, and without a statement the tags
+        // of a collection ask for the same rights as with one.
+        let error = run(
+            &runtime,
+            None,
+            "keeper",
+            "PUT CONFIG b339_cfg mode = 'second'",
+        )
+        .expect_err("keeper: config");
+        assert!(error.contains("action=`update`"), "{error}");
+        let keeper = SnapshotBundle {
+            anonymous: false,
+            peer: Default::default(),
+            snapshot: None,
+            auth: Some(("keeper".to_string(), Role::Write)),
+            auth_principal: Some(UserId::platform("keeper")),
+            tenant: None,
+        };
+        let error = with_snapshot_bundle(&keeper, || {
+            KvAtomicOps::new(&runtime).invalidate_tags("b339_kv", &["t".to_string()])
+        })
+        .expect_err("keeper: tags")
+        .to_string();
+        assert!(error.contains("action=`delete`"), "{error}");
+
+        // Nor does a user who may not write learn it from `IF NOT EXISTS`.
+        for user in ["reader", "nobody"] {
+            let put = |key: &str| {
+                let statement = format!("KV PUT b339_kv.{key} = 'second' IF NOT EXISTS");
+                run(&runtime, None, user, &statement).expect_err(&statement)
+            };
+            assert!(put("old").contains("action=`insert`"), "{}", put("old"));
+            assert_eq!(put("old"), put("new"), "{user}");
+        }
+
+        // Without the right to change a value, a user can still add one.
+        for key in ["old", "new"] {
+            let statement = format!("KV PUT b339_kv.{key} = 'added' IF NOT EXISTS");
+            run(&runtime, None, "adder", &statement).expect(&statement);
+        }
+        assert!(stored("old").contains("first"));
+        assert!(stored("new").contains("added"));
+
+        for (index, result) in calls("changer", "old").into_iter().enumerate() {
+            result.unwrap_or_else(|error| panic!("changer: call {index}: {error}"));
+        }
+        assert!(stored("old").contains("second"));
+        run(&runtime, None, "changer", "KV INCR b339_kv.hits").expect("increment");
+        assert!(stored("hits").contains("700002"));
     }
 
     #[test]
@@ -6199,11 +6761,18 @@ mod b196_tests {
             }
         }
         let seen = ok(&runtime, VIC, "SHOW STATS b196_src");
+        // The counts are about all rows, and this user reads only a part.
         assert!(
-            seen.contains("row_count") && seen.contains("distinct_count"),
+            seen.contains("current_lsn")
+                && !seen.contains("row_count")
+                && !seen.contains("distinct_count"),
             "{seen}"
         );
-        assert!(ok(&runtime, ROOT, "SHOW STATS b196_src").contains("MARKACME"));
+        let all = ok(&runtime, ROOT, "SHOW STATS b196_src");
+        assert!(
+            all.contains("MARKACME") && all.contains("row_count") && all.contains("distinct_count"),
+            "{all}"
+        );
     }
 
     #[test]

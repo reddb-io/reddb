@@ -651,7 +651,7 @@ impl PreparedCollection {
         let mut upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut deletes: Vec<EntityId> = Vec::new();
         let mut entity_count_delta: i128 = 0;
-        let mut postings = PostingPlan::default();
+        let mut postings = PostingPlan::new(store.posting_limits());
         let mut probe = self.tree.sorted_probe();
         let decode_limit = 1024 * 1024;
 
@@ -1078,7 +1078,7 @@ impl PreparedCollection {
             let mut next_deferred_rows: Vec<EntityId> = Vec::new();
             let mut entity_count_delta: i128 = 0;
             let mut pass_encoded_bytes = 0usize;
-            let mut postings = PostingPlan::default();
+            let mut postings = PostingPlan::new(store.posting_limits());
             let mut probe = self.tree.sorted_probe();
             let format_version = self.version;
 

@@ -1410,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_trunk_fence_is_completed_before_retrying_allocation() {
+    fn failed_trunk_fence_is_completed_by_the_next_pager() {
         let path = temp_db_path("retry-trunk-fence");
         let pager = Pager::open_default(&path).expect("pager");
         // An empty trunk is itself reusable, so consuming its last page must
@@ -1429,9 +1429,21 @@ mod tests {
         pager.update_physical_header(staged).unwrap();
 
         // A real write error after the trunk has been read must not turn a
-        // subsequent allocation into an unfenced fast-path reuse.
+        // subsequent allocation into an unfenced fast-path reuse. This pager
+        // no longer knows what is on the disk, so it writes nothing more.
         fail_trunk_write(&pager);
-        pager.allocate_page(PageType::BTreeLeaf).unwrap();
+        let error = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect_err("a failed fence stops this pager");
+        assert!(error.to_string().contains("reopen"), "{error}");
+        drop(pager);
+
+        let pager = Pager::open_default(&path).expect("reopen");
+        assert_eq!(pager.physical_header().unwrap(), published);
+        assert_eq!(pager.header().unwrap().freelist_head, trunk);
+        pager.update_physical_header(staged).unwrap();
+        let reused = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+        assert_eq!(reused.page_id(), trunk);
 
         let zone = read_owned_zone(&pager);
         for copy in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {

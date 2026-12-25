@@ -195,6 +195,13 @@ impl<'a> DmlTargetScan<'a> {
             && self.filter.is_some_and(|filter| {
                 super::side_values::SideValues::tags_read_by(self.runtime, self.table, filter)
             });
+        // What an index can answer when a row policy asks who the caller is.
+        // Every candidate is still tested with the complete filter.
+        let session_lookup = self
+            .filter
+            .and_then(query_exec::before_session_tests)
+            .filter(|_| self.delete_exists.is_none());
+        let lookup = session_lookup.as_ref().or(self.filter);
 
         if let Some(ids) = super::retention_sweeper::take_delete_candidates() {
             return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
@@ -255,8 +262,12 @@ impl<'a> DmlTargetScan<'a> {
         // autocommit statement. Current index entries cannot recover old values.
         // Only retry a pure filter outside stored-function work limits if
         // publication raced the lookup. Query deadlines still cover both scans.
-        let can_retry = self.filter.is_some_and(dml_filter_can_retry)
-            && (compiled_filter.is_some() || matches!(self.target, Some(UpdateTarget::Documents)))
+        let can_retry = lookup.is_some_and(dml_filter_can_retry)
+            && (compiled_filter.is_some()
+                || session_lookup
+                    .as_ref()
+                    .is_some_and(|lookup| self.compile(lookup).is_some())
+                || matches!(self.target, Some(UpdateTarget::Documents)))
             && !super::function_budget::stored_function_active();
         let scan_required = reads_tags
             || self.target.is_none() && self.limit.is_some()
@@ -283,7 +294,7 @@ impl<'a> DmlTargetScan<'a> {
                 }
             }
         } else {
-            if let Some(filter) = self.filter {
+            if let Some(filter) = lookup {
                 #[cfg(test)]
                 index_store.mutation_test_hook(
                     self.table,
@@ -308,6 +319,17 @@ impl<'a> DmlTargetScan<'a> {
                     }
                     candidates => candidates,
                 };
+                // A miss does not rule out rows that equal a value of another
+                // type.
+                let candidates = candidates.filter(|ids| {
+                    session_lookup.is_none()
+                        || !ids.is_empty()
+                        || query_exec::hash_miss_answers_filter(
+                            &self.runtime.db(),
+                            self.table,
+                            filter,
+                        )
+                });
                 if let Some(ids) = candidates {
                     let result = self.recheck_index_candidates(&ids, compiled_filter.as_ref());
                     if !index_store.indexed_mutation_active_for(self.table)
@@ -802,7 +824,11 @@ impl<'a> DmlTargetScan<'a> {
     }
 
     fn compiled_filter(&self) -> Option<query_exec::CompiledEntityFilter> {
-        let filter = self.filter?;
+        self.compile(self.filter?)
+    }
+
+    /// `None` when a part of `filter` needs the general evaluator.
+    fn compile(&self, filter: &Filter) -> Option<query_exec::CompiledEntityFilter> {
         let db = self.runtime.db();
         let store = db.store();
         let manager = store.get_collection(self.table)?;

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::storage::unified::bitmap_index::BitmapIndexManager;
 use crate::storage::unified::entity::EntityId;
 use crate::storage::unified::hash_index::{CompactPostings, HashIndexConfig, HashIndexManager};
+use crate::storage::unified::store::publication_fence;
 use reddb_types::{value_to_canonical_key, CanonicalKey, CanonicalKeyFamily, Value};
 
 pub(crate) mod candidates;
@@ -2641,6 +2642,7 @@ pub(crate) enum MutationTestPhase {
     DmlTargetsSelected,
     DmlIndexLookupStarted,
     DirectWireQueryStarted,
+    IndexedReadChecked,
     DmlPostImageCandidate,
     StoragePublished,
     BeforeResultCacheInvalidation,
@@ -2695,6 +2697,14 @@ pub struct IndexStore {
     // selection on one table must not lose its indexes to writes on another.
     collection_mutations: RwLock<HashMap<String, std::sync::Arc<CollectionMutationState>>>,
     checkpoint_gate: std::sync::Arc<CheckpointGate>,
+    /// Versions that an open UPDATE gave another unique key, with their fields.
+    /// Their old key stays in the unique indexes until the UPDATE has
+    /// committed: a ROLLBACK brings it back, so nobody else may take it.
+    moved_keys: Mutex<HashMap<EntityId, (String, Vec<(String, Value)>)>>,
+    /// Lock-free count of `moved_keys`: most transactions move no unique key.
+    moved_key_count: AtomicUsize,
+    /// Indexes with a wrong column name that the start could not repair.
+    pub(super) unrepaired: parking_lot::RwLock<Vec<RegisteredIndex>>,
     #[cfg(test)]
     pub(super) before_build: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -2742,6 +2752,10 @@ thread_local! {
 /// checkpoint first lets the statements already inside finish. Both waits are
 /// bounded, and when either runs out its side goes ahead as it did without the
 /// gate: the mark alone decides what a reader may trust.
+///
+/// The gate comes before the publication fence. Whoever holds the fence
+/// already does not wait here, on either side: the other side may need the
+/// fence to go on, and both would wait until their time runs out.
 #[derive(Default)]
 struct CheckpointGate {
     state: parking_lot::Mutex<CheckpointGateState>,
@@ -2756,10 +2770,12 @@ struct CheckpointGateState {
 
 impl CheckpointGate {
     fn admit_mutation(self: &std::sync::Arc<Self>, wait: std::time::Duration) -> MutationAdmission {
-        // A statement already inside, and the checkpoint itself, never wait:
-        // the checkpoint would be waiting for them.
+        // A statement already inside and the checkpoint itself never wait: the
+        // checkpoint would be waiting for them. Writes of a table with a
+        // foreign key or with versions hold the fence when they come here.
         let waits = MUTATION_ADMISSIONS.with(|held| held.get() == 0)
-            && !HOLDS_CHECKPOINT_GATE.with(std::cell::Cell::get);
+            && !HOLDS_CHECKPOINT_GATE.with(std::cell::Cell::get)
+            && !publication_fence::any_held_by_this_thread();
         let mut state = self.state.lock();
         if waits && state.checkpoint {
             let deadline = std::time::Instant::now() + wait;
@@ -2785,6 +2801,12 @@ impl CheckpointGate {
         if MUTATION_ADMISSIONS.with(|held| held.get() != 0) {
             return None;
         }
+        // The checkpoint of a statement may hold the fence when it comes here.
+        let wait = if publication_fence::any_held_by_this_thread() {
+            std::time::Duration::ZERO
+        } else {
+            wait
+        };
         let mut state = self.state.lock();
         if state.checkpoint {
             return None;
@@ -2923,6 +2945,9 @@ impl IndexStore {
             indexed_mutation_generation: AtomicU64::new(0),
             collection_mutations: RwLock::new(HashMap::new()),
             checkpoint_gate: std::sync::Arc::default(),
+            moved_keys: Mutex::new(HashMap::new()),
+            moved_key_count: AtomicUsize::new(0),
+            unrepaired: parking_lot::RwLock::default(),
             #[cfg(test)]
             before_build: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -3034,6 +3059,11 @@ impl IndexStore {
     pub(crate) fn admit_checkpoint(&self) -> Option<CheckpointAdmission> {
         self.checkpoint_gate
             .admit_checkpoint(CHECKPOINT_ADMISSION_WAIT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint_closed_the_gate(&self) -> bool {
+        self.checkpoint_gate.state.lock().checkpoint
     }
 
     pub(crate) fn begin_indexed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
@@ -4043,7 +4073,9 @@ impl IndexStore {
                         name: name.to_string(),
                         collection: collection.to_string(),
                         columns: columns.to_vec(),
-                        unique,
+                        // Admission enforces UNIQUE. The index can have one key
+                        // for two versions, of which only one can stay.
+                        unique: false,
                     })
                     .map_err(|e| e.to_string())?;
 
@@ -5704,6 +5736,9 @@ impl IndexStore {
     /// swaps `old_id → new_id` in place under a single per-index write lock,
     /// eliminating the missing-key gap between `delete` and `insert` and
     /// preserving the compact `Fixed8Unique` layout.
+    ///
+    /// While the UPDATE is `open`, a unique key that it changes stays taken by
+    /// `old_id` too: see [`Self::forget_moved_keys`].
     pub fn index_entity_replace_version(
         &self,
         collection: &str,
@@ -5711,11 +5746,21 @@ impl IndexStore {
         new_id: EntityId,
         old_fields: &[(String, Value)],
         new_fields: &[(String, Value)],
+        open: impl FnOnce() -> bool,
     ) -> Result<(), String> {
         let old_fields = self.bound_fields(collection, old_fields);
         let old_fields = old_fields.as_ref();
         let new_fields = self.bound_fields(collection, new_fields);
         let new_fields = new_fields.as_ref();
+
+        let moved = self.moved_unique_columns(collection, old_fields, new_fields);
+        let keep_moved = !moved.is_empty() && open();
+        if keep_moved {
+            let mut held = self.moved_keys.lock();
+            held.entry(old_id)
+                .or_insert_with(|| (collection.to_string(), old_fields.to_vec()));
+            self.moved_key_count.store(held.len(), Ordering::Release);
+        }
 
         // The new version first: an INSERT that checks a primary key beside
         // this update must never find the key without any version.
@@ -5726,8 +5771,17 @@ impl IndexStore {
         }
         if !old_fields.is_empty() {
             self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
-            self.hash
-                .paged_overlay_delete(collection, old_id, old_fields);
+            if keep_moved {
+                let (kept, removed): (Vec<_>, Vec<_>) = old_fields
+                    .iter()
+                    .cloned()
+                    .partition(|(name, _)| moved.contains(name));
+                self.hash.paged_overlay_insert(collection, old_id, &kept);
+                self.hash.paged_overlay_delete(collection, old_id, &removed);
+            } else {
+                self.hash
+                    .paged_overlay_delete(collection, old_id, old_fields);
+            }
             self.hash.note_paged_retired(collection, old_id);
         }
 
@@ -5737,6 +5791,7 @@ impl IndexStore {
             if idx.collection != collection || self.index_is_paged(idx) {
                 continue;
             }
+            let keep_old = keep_moved && is_enforced_unique(collection, idx);
 
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
@@ -5776,7 +5831,7 @@ impl IndexStore {
                         }
                     }
                     (old_k, new_k) => {
-                        if let Some(ok) = old_k {
+                        if let Some(ok) = old_k.filter(|_| !keep_old) {
                             let _ = self.hash.remove(collection, &pocket, &ok, old_id);
                         }
                         if let Some(nk) = new_k {
@@ -5828,7 +5883,7 @@ impl IndexStore {
                             }
                         }
                         (ok, nk) => {
-                            if let Some(ok) = ok {
+                            if let Some(ok) = ok.filter(|_| !keep_old) {
                                 let _ = self.hash.remove(collection, &idx.name, &ok, old_id);
                             }
                             if let Some(nk) = nk {
@@ -5883,7 +5938,7 @@ impl IndexStore {
                             }
                         }
                         (ok, nk) => {
-                            if let Some(ok) = ok {
+                            if let Some(ok) = ok.filter(|_| !keep_old) {
                                 let _ = self.hash.remove(collection, &pocket, &ok, old_id);
                             }
                             if let Some(nk) = nk {
@@ -5914,6 +5969,66 @@ impl IndexStore {
             }
         }
         Ok(())
+    }
+
+    /// The columns of the unique indexes in which the two versions of a row
+    /// have different keys, and the old one has a key.
+    fn moved_unique_columns(
+        &self,
+        collection: &str,
+        old_fields: &[(String, Value)],
+        new_fields: &[(String, Value)],
+    ) -> Vec<String> {
+        let value = |fields: &[(String, Value)], column: &String| {
+            fields.iter().rposition(|(name, _)| name == column)
+        };
+        let mut moved = Vec::new();
+        for index in self.registry.read().values() {
+            if !is_enforced_unique(collection, index)
+                || index.columns.iter().all(|column| {
+                    match (value(old_fields, column), value(new_fields, column)) {
+                        (Some(old), Some(new)) => old_fields[old].1 == new_fields[new].1,
+                        _ => false,
+                    }
+                })
+            {
+                continue;
+            }
+            let old_key = unique_index_key(&index.columns, old_fields);
+            if old_key.is_some() && old_key != unique_index_key(&index.columns, new_fields) {
+                moved.extend(index.columns.iter().cloned());
+            }
+        }
+        moved
+    }
+
+    /// The UPDATEs that replaced these versions have committed: their old
+    /// unique keys are free.
+    pub(crate) fn forget_moved_keys(&self, old_ids: impl IntoIterator<Item = EntityId>) {
+        for old_id in old_ids {
+            let Some((collection, fields)) = self.take_moved_keys(old_id) else {
+                continue;
+            };
+            self.hash.paged_overlay_delete(&collection, old_id, &fields);
+            for index in self.unique_indexes(&collection) {
+                if let Some(key) = unique_index_key(&index.columns, &fields) {
+                    // An index dropped meanwhile has no entry to remove.
+                    let _ = self
+                        .hash
+                        .remove(&collection, &index.hash_lookup_name(), &key, old_id);
+                }
+            }
+        }
+    }
+
+    fn take_moved_keys(&self, old_id: EntityId) -> Option<(String, Vec<(String, Value)>)> {
+        if self.moved_key_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut held = self.moved_keys.lock();
+        let taken = held.remove(&old_id);
+        self.moved_key_count.store(held.len(), Ordering::Release);
+        taken
     }
 
     /// Insert `new_id` into all non-PK single-column `Hash`/`BTree` secondary
@@ -5970,6 +6085,56 @@ impl IndexStore {
             }
         }
         Ok(())
+    }
+
+    /// Undoes [`Self::index_entity_replace_version`]: the entries of `old` are
+    /// put back and those of `new` removed. Without `old` another version has
+    /// replaced both. A unique key that both versions have passes from one to
+    /// the other in one step.
+    pub(crate) fn index_entity_undo_version(
+        &self,
+        collection: &str,
+        new: Option<(EntityId, &[(String, Value)])>,
+        old: Option<(EntityId, &[(String, Value)])>,
+    ) -> Result<(), String> {
+        if let Some((old_id, old_fields)) = old {
+            self.take_moved_keys(old_id);
+            let old_fields = self.bound_fields(collection, old_fields);
+            self.paged_btree_overlay_insert(collection, old_id, &old_fields)?;
+            self.hash
+                .paged_overlay_insert(collection, old_id, &old_fields);
+            if let Some((new_id, new_fields)) = new {
+                let new_fields = self.bound_fields(collection, new_fields);
+                for index in self.unique_indexes(collection) {
+                    let key = unique_index_key(&index.columns, &old_fields);
+                    let Some(key) = key.filter(|key| {
+                        unique_index_key(&index.columns, &new_fields).as_ref() == Some(key)
+                    }) else {
+                        continue;
+                    };
+                    let pocket = index.hash_lookup_name();
+                    if self.hash.is_paged(collection, &pocket)
+                        || !self
+                            .hash_lookup(collection, &pocket, &key)?
+                            .contains(&new_id)
+                    {
+                        continue;
+                    }
+                    // An undo of another writer may have put it back already.
+                    let _ = self.hash.remove(collection, &pocket, &key, old_id);
+                    let _ = self
+                        .hash
+                        .replace_entity_id(collection, &pocket, &key, new_id, old_id);
+                }
+            }
+        }
+        let removed = new.map_or(Ok(()), |(new_id, fields)| {
+            self.index_entity_delete(collection, new_id, fields)
+        });
+        let restored = old.map_or(Ok(()), |(old_id, fields)| {
+            self.index_entity_insert(collection, old_id, fields)
+        });
+        removed.and(restored)
     }
 
     /// Retire `old_id` from all non-PK single-column `Hash`/`BTree` secondary
@@ -7879,6 +8044,25 @@ mod checkpoint_gate_tests {
         thread::sleep(Duration::from_millis(30));
         drop(inside);
         assert!(checkpoint.join().unwrap(), "the statement finished in time");
+    }
+
+    /// A statement inside may need the fence to leave.
+    #[test]
+    fn a_checkpoint_that_holds_the_fence_does_not_wait_for_the_statements_inside() {
+        let gate = Arc::new(CheckpointGate::default());
+        let inside = gate.admit_mutation(LONG);
+        let other = Arc::clone(&gate);
+        let (admitted, waited) = thread::spawn(move || {
+            let fence = publication_fence::PublicationFence::new();
+            let _held = fence.lock();
+            let began = Instant::now();
+            (other.admit_checkpoint(LONG).is_some(), began.elapsed())
+        })
+        .join()
+        .unwrap();
+        assert!(!admitted, "a statement was still inside");
+        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        drop(inside);
     }
 
     #[test]

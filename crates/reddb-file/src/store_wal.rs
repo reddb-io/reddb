@@ -627,6 +627,58 @@ pub fn visit_store_wal_entity_records(
     Ok(())
 }
 
+/// Where the action that begins in `bytes` ends according to its own content,
+/// which gives the length of every field. Beyond `bytes` if they are cut off.
+/// `None` if they are no action, or not one that tells its length.
+pub(crate) fn store_wal_action_end(bytes: &[u8]) -> Option<usize> {
+    const NUMBER: usize = size_of::<u32>();
+    let number = |at: usize| {
+        let field = bytes.get(at..at + NUMBER)?;
+        Some(u32::from_le_bytes(field.try_into().ok()?) as usize)
+    };
+    let cut_off = Some(bytes.len() + 1);
+    let kind = match bytes {
+        [] | [STORE_WAL_ACTION_VERSION] => return cut_off,
+        [STORE_WAL_ACTION_VERSION, kind @ 1..=9, ..] => *kind,
+        _ => return None,
+    };
+    let Some(length) = number(2) else {
+        return cut_off;
+    };
+    let mut end = 2 + NUMBER + length;
+    // Every kind but 7 begins with the name of its collection.
+    let name = &bytes[2 + NUMBER..end.min(bytes.len())];
+    let no_text = |error: std::str::Utf8Error| error.error_len().is_some() || end <= bytes.len();
+    if kind != 7 && std::str::from_utf8(name).is_err_and(no_text) {
+        return None;
+    }
+    let ids = |at: usize| Some(at + NUMBER + number(at).map_or(0, |count| count * 8));
+    let records = match kind {
+        1 | 2 | 7 => return Some(end),
+        3 => 1,
+        4 => return Some(end + 8),
+        8 => {
+            let branch = if bytes.get(end + 8) == Some(&1) { 8 } else { 0 };
+            return ids(end + 8 + 1 + branch);
+        }
+        9 => return ids(end),
+        _ => {
+            let count = number(end);
+            end += NUMBER;
+            count.unwrap_or(0)
+        }
+    };
+    for _ in 0..records {
+        match number(end) {
+            // No record is empty: these are bytes that were never written.
+            Some(0) => return None,
+            Some(length) => end += NUMBER + length,
+            None => return Some(end + NUMBER),
+        }
+    }
+    Some(end)
+}
+
 pub fn decode_store_wal_action_frame(bytes: &[u8]) -> io::Result<StoreWalActionFrame> {
     if bytes.len() < 2 {
         return Err(io::Error::new(

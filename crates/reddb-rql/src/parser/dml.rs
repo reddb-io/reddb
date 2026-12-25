@@ -134,6 +134,7 @@ impl<'a> Parser<'a> {
         // and reject the legacy `(body)` / `_ttl` column lists with a
         // didactic error. Every other entity type keeps its mandatory
         // column list.
+        let mut keyword_names = Vec::new();
         let columns = if matches!(entity_type, InsertEntityType::Document) {
             self.parse_document_insert_columns()?
         } else if matches!(entity_type, InsertEntityType::Row)
@@ -150,7 +151,7 @@ impl<'a> Parser<'a> {
         } else {
             self.require(&Token::LParen)?;
             self.advance_to_name(columns.first_mut())?;
-            let columns = self.parse_ident_list_into(columns)?;
+            let columns = self.parse_ident_list_into(columns, &mut keyword_names)?;
             self.expect(Token::RParen)?;
             columns
         };
@@ -216,8 +217,13 @@ impl<'a> Parser<'a> {
         // Parse optional WITH clauses
         let (ttl_ms, expires_at_ms, with_metadata, auto_embed) = self.parse_with_clauses()?;
 
-        let on_conflict = self.parse_on_conflict_clause()?;
-        let returning = self.parse_returning_clause()?;
+        let mut later_names = Vec::new();
+        let on_conflict = self.parse_on_conflict_clause(&mut later_names)?;
+        let returning = self.parse_returning_clause_for(None, &mut later_names)?;
+        // `(id, "LEVEL") … RETURNING level` means the field that it has just
+        // written, so a name in quotes in the column list stays as it is.
+        later_names.retain(|name| !columns.contains(name));
+        keyword_names.append(&mut later_names);
         if matches!(
             on_conflict.as_ref().map(|clause| &clause.action),
             Some(OnConflictAction::DoSelect)
@@ -252,6 +258,7 @@ impl<'a> Parser<'a> {
             source,
             on_conflict,
             returning,
+            keyword_names,
             ttl_ms,
             expires_at_ms,
             with_metadata,
@@ -260,13 +267,16 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_on_conflict_clause(&mut self) -> Result<Option<OnConflictClause>, ParseError> {
+    fn parse_on_conflict_clause(
+        &mut self,
+        keyword_names: &mut Vec<String>,
+    ) -> Result<Option<OnConflictClause>, ParseError> {
         if !self.consume(&Token::On)? {
             return Ok(None);
         }
         self.expect_ident_ci("CONFLICT")?;
         let target = if self.consume(&Token::LParen)? {
-            let columns = self.parse_ident_list()?;
+            let columns = self.parse_ident_list_into(Vec::new(), keyword_names)?;
             self.expect(Token::RParen)?;
             Some(columns)
         } else {
@@ -640,10 +650,12 @@ impl<'a> Parser<'a> {
             });
         }
 
+        let mut keyword_names = Vec::new();
         let returning = self.parse_returning_clause_for(
             source
                 .as_ref()
                 .map(|source| source.target_alias.as_deref().unwrap_or(&table)),
+            &mut keyword_names,
         )?;
 
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
@@ -666,6 +678,7 @@ impl<'a> Parser<'a> {
             expires_at_ms,
             with_metadata,
             returning,
+            keyword_names,
             claim_limit,
             claim_exact,
             order_by,
@@ -746,10 +759,12 @@ impl<'a> Parser<'a> {
 
         let where_expr = filter.as_ref().map(filter_to_expr);
 
+        let mut keyword_names = Vec::new();
         let returning = self.parse_returning_clause_for(
             source
                 .as_ref()
                 .map(|source| source.target_alias.as_deref().unwrap_or(&table)),
+            &mut keyword_names,
         )?;
 
         let suppress_events = if self.consume_ident_ci("SUPPRESS")? {
@@ -765,6 +780,7 @@ impl<'a> Parser<'a> {
             where_expr,
             filter,
             returning,
+            keyword_names,
             suppress_events,
         }))
     }
@@ -834,7 +850,8 @@ impl<'a> Parser<'a> {
         self.expect_ident_ci("THEN")?;
         self.expect(Token::Insert)?;
         self.expect(Token::LParen)?;
-        let columns = self.parse_ident_list()?;
+        let mut keyword_names = Vec::new();
+        let columns = self.parse_ident_list_into(Vec::new(), &mut keyword_names)?;
         self.expect(Token::RParen)?;
         self.expect(Token::Values)?;
         self.expect(Token::LParen)?;
@@ -865,6 +882,7 @@ impl<'a> Parser<'a> {
             expires_at_ms: None,
             with_metadata: Vec::new(),
             returning: None,
+            keyword_names,
             claim_limit: None,
             claim_exact: false,
             order_by: Vec::new(),
@@ -876,13 +894,10 @@ impl<'a> Parser<'a> {
     /// Parse optional `RETURNING (* | col [, col ...])` clause.
     /// Returns `None` if no RETURNING token, errors if RETURNING is present
     /// but not followed by `*` or a non-empty column list.
-    fn parse_returning_clause(&mut self) -> Result<Option<Vec<ReturningItem>>, ParseError> {
-        self.parse_returning_clause_for(None)
-    }
-
     fn parse_returning_clause_for(
         &mut self,
         qualifier: Option<&str>,
+        keyword_names: &mut Vec<String>,
     ) -> Result<Option<Vec<ReturningItem>>, ParseError> {
         if !self.consume(&Token::Returning)? {
             return Ok(None);
@@ -895,7 +910,7 @@ impl<'a> Parser<'a> {
             if returning_expr_start(self.peek()) {
                 return Err(returning_expr_not_supported(self.position()));
             }
-            let mut col = self.expect_update_returning_column()?;
+            let mut col = self.expect_update_returning_column(keyword_names)?;
             if qualifier.is_some() && self.consume(&Token::Dot)? {
                 if qualifier != Some(col.as_str()) {
                     return Err(ParseError::new(
@@ -907,7 +922,7 @@ impl<'a> Parser<'a> {
                     items.push(ReturningItem::All);
                     break;
                 }
-                col = self.expect_update_returning_column()?;
+                col = self.expect_update_returning_column(keyword_names)?;
             }
             items.push(ReturningItem::Column(col));
             if returning_expr_tail(self.peek()) {
@@ -927,11 +942,28 @@ impl<'a> Parser<'a> {
         Ok(Some(items))
     }
 
-    fn expect_update_returning_column(&mut self) -> Result<String, ParseError> {
+    fn expect_update_returning_column(
+        &mut self,
+        keyword_names: &mut Vec<String>,
+    ) -> Result<String, ParseError> {
         if self.consume(&Token::Weight)? {
+            keyword_names.push("weight".to_string());
             return Ok("weight".to_string());
         }
-        self.expect_ident_or_keyword()
+        self.expect_name_noting_keyword(keyword_names)
+    }
+
+    /// A name, noted in `keyword_names` when it is a keyword without quotes.
+    fn expect_name_noting_keyword(
+        &mut self,
+        keyword_names: &mut Vec<String>,
+    ) -> Result<String, ParseError> {
+        let keyword = !matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_));
+        let name = self.expect_ident_or_keyword()?;
+        if keyword {
+            keyword_names.push(name.clone());
+        }
+        Ok(name)
     }
 
     /// Parse: ASK 'question' [USING provider] [MODEL 'model'] [DEPTH n]
@@ -1194,16 +1226,17 @@ impl<'a> Parser<'a> {
 
     /// Parse comma-separated identifiers (accepts keywords as column names in DML context)
     pub(super) fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
-        self.parse_ident_list_into(Vec::new())
+        self.parse_ident_list_into(Vec::new(), &mut Vec::new())
     }
 
     fn parse_ident_list_into(
         &mut self,
         mut idents: Vec<String>,
+        keyword_names: &mut Vec<String>,
     ) -> Result<Vec<String>, ParseError> {
         let mut count = 0;
         loop {
-            let name = self.expect_ident_or_keyword()?;
+            let name = self.expect_name_noting_keyword(keyword_names)?;
             if let Some(slot) = idents.get_mut(count) {
                 *slot = name;
             } else {
@@ -2130,6 +2163,26 @@ mod tests {
             .parse_update_query()
             .expect_err("ORDER BY expression should fail");
         assert!(err.to_string().contains("top-level fields"));
+    }
+
+    #[test]
+    fn keyword_names_without_quotes_are_noted() {
+        let query = insert(
+            r#"INSERT INTO t (id, level, "mode") VALUES (1, 'a', 'b')
+               ON CONFLICT (level) DO NOTHING RETURNING path, "text""#,
+        );
+        assert_eq!(query.columns, ["id", "LEVEL", "mode"]);
+        assert_eq!(query.keyword_names, ["LEVEL", "PATH"]);
+        let quoted = insert(r#"INSERT INTO t (id, "LEVEL") VALUES (1, 'a') RETURNING level"#);
+        assert!(quoted.keyword_names.is_empty());
+        assert_eq!(
+            update("UPDATE t SET id = 1 RETURNING id, level").keyword_names,
+            ["LEVEL"]
+        );
+        assert_eq!(
+            delete("DELETE FROM t RETURNING level").keyword_names,
+            ["LEVEL"]
+        );
     }
 
     #[test]

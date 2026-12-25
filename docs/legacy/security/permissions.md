@@ -89,7 +89,7 @@ only checks policies on the surfaces that have been wired.
 | SQL vector search | `VECTOR SEARCH` result `content` checks `table:<collection>` and `column:<collection>.content`; vector-specific resource verbs are not yet direct IAM hooks | RLS on vector entities where the search path applies it | Role gate | Use RLS on `VECTORS OF <collection>` for tenant/metadata filtering. |
 | Timeseries `SELECT` | Yes, `select` on `table:<name>` plus projected fields such as `column:metrics.tags` | Yes | Legacy GRANT/RBAC until first policy | Column denies apply to timeseries result fields. |
 | SQL queue commands | Not yet as queue-specific IAM resources | RLS on messages where the command path applies it | Role gate | Use dedicated worker accounts. |
-| Direct HTTP collection endpoints | Not yet policy-aware | Not consistently | HTTP bearer role gate | GET/HEAD/OPTIONS require read; mutating methods require write. |
+| Direct HTTP collection endpoints | Yes, the action on `collection:<name>`; for `select`, `insert`, `update` and `delete` a right on `table:<name>`, such as a `GRANT`, counts too | Not consistently | HTTP bearer role gate | GET/HEAD/OPTIONS, `/query`, `/query/explain` and searches need the role `read`; other methods need `write`. |
 | `/admin/*` and `/metrics` | Admin token first, then policy handlers where applicable | No | `RED_ADMIN_TOKEN` | If `RED_ADMIN_TOKEN` is set, it bypasses user auth for operator continuity. |
 
 When this table says "not yet", still use the canonical resource names below
@@ -290,15 +290,15 @@ that the value exists.
 ### The first GRANT on a server
 
 Until a server has its first grant or access policy, most rights come from the
-role of each user. The first grant or policy ends that: from then on, users can
-only do what a grant or a policy allows. `UNMASK` is the exception, because it
-opens no object. It never changes the rights of others.
+role of each user, and the roles `read`, `write` and `admin` can read every column.
+The first grant or policy ends that: from then on, also after you delete the last
+policy, users can only do what a grant or a policy allows. `UNMASK` is the
+exception, because it opens no object. It never changes the rights of others.
 
 The administrator can lose rights too. An administrator has no policy if you
 created it with `POST /auth/bootstrap`, or with `REDDB_USERNAME` and
 `REDDB_PASSWORD` but without the preset `production`. In v1.62.23:
 
-- It can't `SELECT` from tables, even before the first grant or policy.
 - A first access policy locks it out, for example with
   `CREATE POLICY '<id>' AS '...'` or `PUT /admin/policies/<id>`. It can't even attach
   that policy. A row policy (`CREATE POLICY ... ON ... USING ...`) doesn't do this.
@@ -455,8 +455,9 @@ Action mapping:
 | KV operation | Policy action |
 |---|---|
 | get/list | `select` |
-| put new key | `insert` |
-| overwrite existing key | `update` |
+| put | `insert` and `update`, also for a new key: the answer does not tell whether the key exists |
+| put with `IF NOT EXISTS` | `insert` |
+| `KV INCR`, `KV CAS` | `insert` and `update` |
 | delete key | `delete` |
 
 See the [recipe for one prefix](../guides/permissions-cookbook.md#5-key-value-writer-for-one-prefix)
@@ -671,8 +672,8 @@ resource kinds to express model detail, not custom actions like `kv:get` or
 
 KV action review (#252): normal KV verbs intentionally stay on the generic
 action vocabulary. `KV GET` is `select` on `table:<collection>`, `KV PUT` is
-`insert`/`update`, `KV DELETE` is `delete`, and counter/CAS mutations use
-`update`. The only KV-specific action in the live policy contract is
+`insert` and `update` (only `insert` with `IF NOT EXISTS`), `KV DELETE` is
+`delete`, and counter/CAS mutations use `insert` and `update`. The only KV-specific action in the live policy contract is
 `kv:invalidate`, because tag invalidation is a model-specific bulk operation
 that is neither a normal row delete nor a table-wide truncate.
 

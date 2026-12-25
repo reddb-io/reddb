@@ -48,6 +48,13 @@ fn ensure_collection_model_contract(
     if let Some(contract) = db.collection_contract_arc(collection) {
         return Ok(CollectionContractEnforcer::new(&contract).ensure_model(requested_model)?);
     }
+    let store = db.store();
+    // Two first rows at once: the later one uses the contract of the other. A
+    // second one would have another time than the record of the creator.
+    let _publication = store.vault_publication_lock.lock();
+    if let Some(contract) = db.collection_contract_arc(collection) {
+        return Ok(CollectionContractEnforcer::new(&contract).ensure_model(requested_model)?);
+    }
 
     let now = implicit_contract_unix_ms();
     db.save_collection_contract(crate::physical::CollectionContract {

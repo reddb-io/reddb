@@ -386,6 +386,8 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
             .store()
             .ensure_entity_replicable(&applied.entity)?;
         let growth = self.runtime.estimate_entity_mutation_growth(applied);
+        self.runtime
+            .check_memory_line(&applied.collection, growth)?;
         self.admit_growth(growth, "update")
     }
 
@@ -429,6 +431,8 @@ pub(super) enum CheckpointBoundary {
     Growth,
 }
 
+/// How long a statement waits for checkpoints by volume before it goes on.
+const VOLUME_CHECKPOINT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_PRESSURE_TICKS: usize = 64;
 const FIELD_BASE_BYTES: u64 = 64;
 const INDEX_ENTRY_BYTES: u64 = 96;
@@ -493,11 +497,9 @@ impl crate::RedDBRuntime {
         self.db()
             .store()
             .ensure_entity_replicable(&applied.entity)?;
-        self.admit_non_evictable_growth(
-            MemoryPool::SegmentArena,
-            "update",
-            self.estimate_entity_mutation_growth(applied),
-        )
+        let growth = self.estimate_entity_mutation_growth(applied);
+        self.check_memory_line(&applied.collection, growth)?;
+        self.admit_non_evictable_growth(MemoryPool::SegmentArena, "update", growth)
     }
 
     fn estimate_entity_mutation_growth(
@@ -602,12 +604,21 @@ thread_local! {
     /// Active target collection for the current SQL DML statement so indirect
     /// `checkpoint_before_statement()` calls inside `mvcc_lifecycle.rs` pace
     /// strictly against the collection being written (`B-114c`).
-    static ACTIVE_WRITE_COLLECTION: std::cell::RefCell<Option<(usize, String)>> =
+    static ACTIVE_WRITE_COLLECTION: std::cell::RefCell<Option<ActiveWrite>> =
         const { std::cell::RefCell::new(None) };
 }
 
-struct ActiveWriteCollectionGuard {
-    previous: Option<(usize, String)>,
+struct ActiveWrite {
+    runtime: usize,
+    collection: String,
+    /// Rows the statement is about to insert, 0 if it does not know them or
+    /// has asked for room already.
+    rows: usize,
+}
+
+pub(super) struct ActiveWriteCollectionGuard {
+    previous: Option<ActiveWrite>,
+    _announced: crate::storage::unified::store::AnnouncedRowsScope,
 }
 
 impl Drop for ActiveWriteCollectionGuard {
@@ -650,12 +661,47 @@ impl crate::RedDBRuntime {
         collection: &str,
         f: impl FnOnce() -> T,
     ) -> T {
-        let _guard = ACTIVE_WRITE_COLLECTION.with(|cell| {
-            let runtime = std::sync::Arc::as_ptr(&self.inner) as usize;
-            let previous = cell.borrow_mut().replace((runtime, collection.to_owned()));
-            ActiveWriteCollectionGuard { previous }
-        });
+        let _guard = self.begin_active_write(collection, 0);
         f()
+    }
+
+    /// Names the collection the statement of this thread writes to, and the
+    /// rows it is about to insert, until the guard is dropped.
+    pub(super) fn begin_active_write(
+        &self,
+        collection: &str,
+        rows: usize,
+    ) -> ActiveWriteCollectionGuard {
+        let announced = crate::storage::unified::store::AnnouncedRowsScope::enter();
+        let write = ActiveWrite {
+            runtime: std::sync::Arc::as_ptr(&self.inner) as usize,
+            collection: collection.to_owned(),
+            // It must not wait for the statement around it.
+            rows: if announced.inside_one_with_rows() {
+                0
+            } else {
+                rows
+            },
+        };
+        ActiveWriteCollectionGuard {
+            previous: ACTIVE_WRITE_COLLECTION.with(|cell| cell.borrow_mut().replace(write)),
+            _announced: announced,
+        }
+    }
+
+    /// The rows to announce for the statement of this thread, if they are
+    /// enough to count. Only once: a batch of keys asks again for each of its
+    /// pairs, and holds the locks of all of them by then.
+    fn take_rows_to_announce(&self) -> Option<(String, usize)> {
+        ACTIVE_WRITE_COLLECTION.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .filter(|write| {
+                    write.rows > crate::storage::unified::store::ROWS_NOT_ANNOUNCED
+                        && write.runtime == std::sync::Arc::as_ptr(&self.inner) as usize
+                })
+                .map(|write| (write.collection.clone(), std::mem::take(&mut write.rows)))
+        })
     }
 
     /// Drain before admitting a new mutation, never after acknowledging it or
@@ -730,6 +776,71 @@ impl crate::RedDBRuntime {
         {
             return Ok(());
         }
+        let deadline = std::time::Instant::now() + VOLUME_CHECKPOINT_WAIT_MAX;
+        self.take_checkpoint_when_due(
+            &store,
+            growth_bytes,
+            boundary,
+            explicit_scope,
+            deadline,
+            None,
+        )?;
+        if boundary != CheckpointBoundary::Statement {
+            return Ok(());
+        }
+        let Some((collection, rows)) = self.take_rows_to_announce() else {
+            return Ok(());
+        };
+        let left = || deadline.saturating_duration_since(std::time::Instant::now());
+        loop {
+            // Before the changed rows are counted: a checkpoint that ends after
+            // that has made room, and is not one to go on without.
+            let saved = store.saved_point(&collection);
+            if store.admit_rows(&collection, rows, left()) {
+                break;
+            }
+            // No room, and no checkpoint on its way that makes some.
+            let without_room = Some((collection.as_str(), rows, &saved));
+            if !left().is_zero() {
+                self.take_checkpoint_when_due(
+                    &store,
+                    growth_bytes,
+                    boundary,
+                    explicit_scope,
+                    deadline,
+                    without_room,
+                )?;
+            }
+            // One that another statement takes itself is seen only by this
+            // lock, which this statement needs next in any case.
+            drop(store.vault_publication_lock.try_lock_for(left()));
+            // Others may have used the room a checkpoint made, so it asks
+            // again after each. If none can be taken the statement goes on, as
+            // one without a checkpoint to wait for always did.
+            if left().is_zero() || !store.checkpoint_makes_room(&collection, &saved) {
+                if !store.admit_rows(&collection, rows, std::time::Duration::ZERO) {
+                    store.announce_rows_without_room(&collection, rows);
+                    #[cfg(test)]
+                    store.note_room_event(&collection, "goes on without room");
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// `without_room` is a collection that has no room for the rows a
+    /// statement is about to insert.
+    fn take_checkpoint_when_due(
+        &self,
+        store: &std::sync::Arc<crate::storage::UnifiedStore>,
+        growth_bytes: u64,
+        boundary: CheckpointBoundary,
+        explicit_scope: Option<WritePaceScope<'_>>,
+        deadline: std::time::Instant,
+        without_room: Option<(&str, usize, &crate::storage::unified::store::SavedPoint)>,
+    ) -> RedDBResult<()> {
+        let left = || deadline.saturating_duration_since(std::time::Instant::now());
         // Resolve the implicit SQL target only if a worker actually needs pacing.
         // A nested call on a different runtime must not inherit this target.
         let touches = |name: &str| {
@@ -737,8 +848,9 @@ impl crate::RedDBRuntime {
                 return scope.matches(name);
             }
             ACTIVE_WRITE_COLLECTION.with(|cell| {
-                cell.borrow().as_ref().is_none_or(|(owner, table)| {
-                    *owner != std::sync::Arc::as_ptr(&self.inner) as usize || table == name
+                cell.borrow().as_ref().is_none_or(|write| {
+                    write.runtime != std::sync::Arc::as_ptr(&self.inner) as usize
+                        || write.collection == name
                 })
             })
         };
@@ -747,7 +859,7 @@ impl crate::RedDBRuntime {
             CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
         ) {
             // Check every statement, including those between volume samples.
-            store.pace_in_flight_volume_deltas(touches, std::time::Duration::from_secs(10));
+            store.pace_in_flight_volume_deltas(touches, left());
         }
         let threshold = store
             .config()
@@ -779,6 +891,8 @@ impl crate::RedDBRuntime {
         // By volume too: see `collection_outgrowing_its_delta`.
         let mut outgrowing = if memory || boundary == CheckpointBoundary::Growth {
             None
+        } else if let Some((collection, ..)) = without_room {
+            store.collection_without_room(collection)
         } else {
             store.collection_outgrowing_its_delta()
         };
@@ -808,7 +922,7 @@ impl crate::RedDBRuntime {
         if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
             if let Some(bg) = self.background_tasks.as_ref().filter(|bg| !bg.is_stopped()) {
                 if let Some(trigger) = outgrowing.take() {
-                    if let Some(handoff) = trigger.into_handoff(std::sync::Arc::clone(&store)) {
+                    if let Some(handoff) = trigger.into_handoff(std::sync::Arc::clone(store)) {
                         match bg.enqueue_first_publication(&self.inner, handoff) {
                             Ok(()) => {
                                 store.note_first_publication_handoff_enqueued();
@@ -841,17 +955,14 @@ impl crate::RedDBRuntime {
                         let collection = trigger.collection.clone();
                         drop(trigger);
                         if touches(&collection) {
-                            store.wait_for_in_flight_volume_delta(
-                                &collection,
-                                std::time::Duration::from_secs(10),
-                            );
+                            store.wait_for_in_flight_volume_delta(&collection, left());
                         } else {
                             store.note_volume_delta_pace_skipped_unrelated();
                         }
                         return Ok(());
                     }
                     if !trigger.headroom_critical {
-                        match trigger.try_into_volume_delta_handoff(std::sync::Arc::clone(&store)) {
+                        match trigger.try_into_volume_delta_handoff(std::sync::Arc::clone(store)) {
                             Ok(handoff) => match bg.enqueue_volume_delta(&self.inner, handoff) {
                                 Ok(()) => return Ok(()),
                                 Err(returned_handoff) => {
@@ -877,6 +988,18 @@ impl crate::RedDBRuntime {
                 store.note_volume_delta_inline_fallback();
             }
         }
+        // The gate before the fence, as in every other checkpoint. With the
+        // fence first, the statements inside the gate wait for this checkpoint
+        // to give the fence back, and it waits for them to leave. A caller at
+        // one of these boundaries holds no lock a statement could wait for.
+        let _admission = if matches!(
+            boundary,
+            CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+        ) {
+            self.index_store_ref().admit_checkpoint()
+        } else {
+            None
+        };
         let lock_wait_started = std::time::Instant::now();
         let _publication = if memory
             && matches!(
@@ -893,6 +1016,18 @@ impl crate::RedDBRuntime {
             else {
                 return Ok(());
             };
+            guard
+        } else if let Some((collection, rows, saved)) = without_room {
+            // No row or index lock is held here either. Another statement may
+            // have taken the checkpoint in the meantime.
+            let Some(guard) = store.vault_publication_lock.try_lock_for(left()) else {
+                return Ok(());
+            };
+            if store.admit_rows(collection, rows, std::time::Duration::ZERO)
+                || store.checkpoint_makes_room(collection, saved)
+            {
+                return Ok(());
+            }
             guard
         } else {
             // Never wait while a caller may hold row/index locks or on volume-only
@@ -920,7 +1055,7 @@ impl crate::RedDBRuntime {
             }
         }
         let _outer_timing = OuterLockTimingGuard {
-            store: &store,
+            store,
             wait_us: lock_wait_us,
             hold_started: lock_hold_started,
         };
@@ -950,6 +1085,10 @@ impl crate::RedDBRuntime {
         // every other writer for the whole table. One by memory pressure may
         // not: it is taken to make resident rows evictable, and a deferred
         // table keeps every changed row resident and its WAL uncut.
+        #[cfg(test)]
+        if let Some((collection, ..)) = without_room {
+            store.note_room_event(collection, "takes the checkpoint itself");
+        }
         let by_volume = outgrowing.is_some();
         let is_volume_delta = outgrowing.as_ref().is_some_and(|t| !t.first_publication);
         let result = if is_volume_delta {
@@ -958,6 +1097,7 @@ impl crate::RedDBRuntime {
             self.checkpoint_for_pressure(by_volume)
         };
         drop(_publication);
+        drop(_admission);
         drop(_outer_timing);
         if result.is_ok() && (!by_volume || tight_memory_headroom) {
             // Memory-pressure or tight-headroom checkpoint evicted resident
@@ -2934,6 +3074,79 @@ mod tests {
         );
     }
 
+    /// A statement that has marked its table needs the publication fence. The
+    /// checkpoint of another statement lets it finish first. It does not take
+    /// the fence and then wait for that statement to leave.
+    #[test]
+    fn a_checkpoint_at_the_memory_limit_lets_the_statements_inside_finish_first() {
+        const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("limit.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0),
+        )
+        .expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+            .expect("table");
+        let store = runtime.db().store();
+        let manager = store.get_collection("notes").expect("notes");
+        let schema = manager.column_schema();
+        let body = "x".repeat(8 * 1024);
+        let rows = (1..=4_000u64).map(|id| {
+            let mut entity = UnifiedEntity::new(
+                crate::storage::EntityId::new(1_000 + id),
+                crate::storage::EntityKind::TableRow {
+                    table: std::sync::Arc::from("notes"),
+                    row_id: id,
+                },
+                crate::storage::EntityData::Row(crate::storage::RowData {
+                    columns: vec![Value::Integer(id as i64), Value::text(body.clone())],
+                    named: None,
+                    schema: schema.clone(),
+                }),
+            );
+            entity.xmin = 1;
+            entity.set_logical_id(entity.id);
+            entity
+        });
+        manager.bulk_insert(rows.collect()).expect("rows");
+        assert!(!manager.has_backing(), "no checkpoint yet");
+
+        let index_store = runtime.index_store_ref();
+        let (marked, is_marked) = std::sync::mpsc::channel();
+        let saved_first = std::thread::scope(|scope| {
+            let statement = scope.spawn(|| {
+                let _inside = index_store.begin_indexed_mutation("notes");
+                marked.send(()).expect("test waits");
+                let started = std::time::Instant::now();
+                while !index_store.checkpoint_closed_the_gate() && !manager.has_backing() {
+                    assert!(started.elapsed() < LONG, "no checkpoint began");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let _fence = store.vault_publication_lock.lock();
+                manager.has_backing()
+            });
+            is_marked.recv_timeout(LONG).expect("the statement marks");
+            runtime
+                .checkpoint_after_commit_for(WritePaceScope::None)
+                .expect("checkpoint");
+            statement.join().expect("statement")
+        });
+        assert!(
+            manager.has_backing(),
+            "the memory limit asks for a checkpoint"
+        );
+        assert!(
+            !saved_first,
+            "the statement waited for a checkpoint that waited for it"
+        );
+    }
+
     #[test]
     fn m14_stage1_off_lock_first_publication_handoff_and_tail_latency_showdown() {
         fn run_workload(
@@ -4449,6 +4662,336 @@ mod tests {
         });
         drop(store);
         verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_401), ("side_tbl", 2_002)], true);
+    }
+
+    /// A table with a saved copy, and a claim that stands for a checkpoint that
+    /// has not begun to read the changed rows.
+    fn table_with_changes(
+        rt: &RedDBRuntime,
+        changed: usize,
+    ) -> crate::storage::unified::store::VolumeDeltaHandoff {
+        rt.execute_query("CREATE TABLE loaded (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+        insert_pacing_rows(rt, "loaded", 1, 40_000);
+        rt.checkpoint().expect("first save");
+        let claim = rt
+            .db()
+            .store()
+            .claim_volume_delta_handoff_for_test("loaded")
+            .expect("claim");
+        insert_pacing_rows(rt, "loaded", 40_001, changed);
+        claim
+    }
+
+    fn insert_at_once(rt: &RedDBRuntime, first: usize, rows: usize) -> RedDBResult<()> {
+        let values: Vec<_> = (first..first + rows)
+            .map(|id| format!("({id}, 1)"))
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO loaded (id, v) VALUES {}",
+            values.join(",")
+        ))
+        .map(drop)
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Eight statements looked at the changed rows before any of them had
+    /// written, and all went on: the changes no longer fitted into a
+    /// checkpoint, which then copied the whole table.
+    #[test]
+    fn inserts_at_the_same_time_leave_room_for_a_checkpoint_of_their_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("announced.rdb");
+        let rt = pacing_runtime(&path);
+        let store = rt.db().store();
+        let claim = table_with_changes(&rt, 14_000);
+        std::thread::scope(|scope| {
+            // A checkpoint that publishes holds this lock. Statements that have
+            // looked at the changed rows wait for it before they write.
+            let publication = store.vault_publication_lock.lock();
+            let waits = store.volume_delta_telemetry().handoff_headroom_waits;
+            let writers: Vec<_> = (0..8)
+                .map(|n| {
+                    let rt = &rt;
+                    scope.spawn(move || insert_at_once(rt, 54_001 + n * 500, 500))
+                })
+                .collect();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            assert_eq!(store.announced_rows_for_test("loaded"), 1_000);
+            assert_eq!(
+                store.volume_delta_telemetry().handoff_headroom_waits - waits,
+                6
+            );
+            drop(publication);
+            wait_until("two statements have room", || {
+                writers.iter().filter(|writer| writer.is_finished()).count() == 2
+            });
+            assert!(store.next_checkpoint_is_a_delta_for_test("loaded"));
+            drop(claim);
+            for writer in writers {
+                writer.join().expect("writer").expect("insert");
+            }
+        });
+        assert!(store.next_checkpoint_is_a_delta_for_test("loaded"));
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("loaded", 58_000)], false);
+    }
+
+    /// Few rows have changed, and the statements that run together have more
+    /// than there is room for. None of them asked for a checkpoint, and none
+    /// was counted: together they went past the end.
+    #[test]
+    fn statements_wait_for_the_rows_others_have_announced() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for (clients, rows) in [(16, 1_000), (8, 5_000), (48, 500)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("announced-only.rdb");
+            let rt = pacing_runtime(&path);
+            let store = rt.db().store();
+            drop(table_with_changes(&rt, 200));
+            let (lost, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
+            let first_loss = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                let publication = store.vault_publication_lock.lock();
+                let writers: Vec<_> = (0..clients)
+                    .map(|n| {
+                        let rt = &rt;
+                        scope.spawn(move || insert_at_once(rt, 40_201 + n * rows, rows))
+                    })
+                    .collect();
+                wait_until("announced rows", || {
+                    store.announced_rows_for_test("loaded") == 15_000
+                });
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert_eq!(store.announced_rows_for_test("loaded"), 15_000);
+                let watch = scope.spawn(|| {
+                    while !ended.load(Ordering::Acquire) {
+                        if !store.next_checkpoint_is_a_delta_for_test("loaded") {
+                            store.note_room_event("loaded", "the changes do not fit");
+                            if lost.fetch_add(1, Ordering::AcqRel) == 0 {
+                                *first_loss.lock().expect("events") = store.room_events_for_test();
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                });
+                drop(publication);
+                let done: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+                ended.store(true, Ordering::Release);
+                for insert in done {
+                    insert.expect("writer").expect("insert");
+                }
+                watch.join().expect("watch");
+            });
+            assert_eq!(
+                lost.load(Ordering::Acquire),
+                0,
+                "{clients} clients with {rows} rows: times the changes did not fit; until the first:\n{}",
+                first_loss.lock().expect("events").join("\n")
+            );
+            assert_eq!(store.announced_rows_for_test("loaded"), 0);
+            drop(store);
+            let total = 40_200 + clients * rows;
+            verify_pacing_reopen(rt, &path, &[("loaded", total as i64)], false);
+        }
+    }
+
+    /// Two of them never have room together. Each goes on as soon as the one
+    /// before it ends, and none waits for one that waits itself.
+    #[test]
+    fn statements_larger_than_half_of_the_room_do_not_wait_for_each_other() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("large-together.rdb");
+        let rt = pacing_runtime(&path);
+        let store = rt.db().store();
+        drop(table_with_changes(&rt, 200));
+        let start = std::sync::Barrier::new(8);
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..20 {
+                        let _write = rt.begin_active_write("loaded", 10_000);
+                        rt.checkpoint_before_statement().expect("room");
+                        assert_eq!(store.announced_rows_for_test("loaded"), 7_680);
+                    }
+                });
+            }
+        });
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        // A statement inside another one doesn't wait for the rows of the
+        // outer one, which cannot end before it.
+        let outer = rt.begin_active_write("loaded", 10_000);
+        rt.checkpoint_before_statement().expect("room");
+        let started = std::time::Instant::now();
+        let inner = rt.begin_active_write("loaded", 10_000);
+        rt.checkpoint_before_statement().expect("no wait");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(store.announced_rows_for_test("loaded"), 7_680);
+        drop(inner);
+        drop(outer);
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("loaded", 40_200)], false);
+    }
+
+    /// The checkpoint it waits for does not end in time. The statement goes on,
+    /// and the others still see its rows.
+    #[test]
+    fn a_statement_that_goes_on_without_room_is_counted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("without-room.rdb");
+        let rt = pacing_runtime(&path);
+        let store = rt.db().store();
+        let claim = table_with_changes(&rt, 14_200);
+        insert_pacing_rows(&rt, "loaded", 54_201, 100);
+        {
+            let _write = rt.begin_active_write("loaded", 2_000);
+            let started = std::time::Instant::now();
+            rt.checkpoint_before_statement().expect("goes on");
+            assert!(started.elapsed() >= std::time::Duration::from_secs(9));
+            assert_eq!(store.announced_rows_for_test("loaded"), 2_000);
+        }
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        drop(claim);
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("loaded", 54_300)], false);
+    }
+
+    /// The load that copied its table again and again.
+    #[test]
+    fn a_load_by_eight_clients_copies_its_table_only_for_the_first_save() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("load.rdb");
+        let rt = pacing_runtime(&path);
+        let store = rt.db().store();
+        drop(table_with_changes(&rt, 200));
+        let (next, lost, ended) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicBool::new(false),
+        );
+        std::thread::scope(|scope| {
+            let watch = scope.spawn(|| {
+                while !ended.load(Ordering::Acquire) {
+                    if !store.next_checkpoint_is_a_delta_for_test("loaded") {
+                        lost.fetch_add(1, Ordering::AcqRel);
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            });
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| loop {
+                        let n = next.fetch_add(1, Ordering::AcqRel);
+                        if n >= 240 {
+                            break;
+                        }
+                        insert_at_once(&rt, 40_201 + n * 500, 500).expect("insert");
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("writer");
+            }
+            ended.store(true, Ordering::Release);
+            watch.join().expect("watch");
+        });
+        assert_eq!(
+            lost.load(Ordering::Acquire),
+            0,
+            "times the changes did not fit"
+        );
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        assert!(store.volume_delta_telemetry().completed > 0);
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("loaded", 160_200)], false);
+    }
+
+    /// No checkpoint can ever make room for such a statement.
+    #[test]
+    fn an_insert_larger_than_the_list_of_changes_does_not_wait_for_itself() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("large.rdb");
+        let rt = pacing_runtime(&path);
+        let store = rt.db().store();
+        drop(table_with_changes(&rt, 200));
+        let waits = store.volume_delta_telemetry().handoff_headroom_waits;
+        insert_at_once(&rt, 40_201, 20_000).expect("large insert");
+        assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, waits);
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        insert_at_once(&rt, 60_201, 500).expect("next insert");
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("loaded", 60_700)], false);
+    }
+
+    /// Rows that stay announced would keep room nobody uses, until the table
+    /// had none.
+    #[test]
+    fn a_statement_that_fails_or_panics_takes_back_the_rows_it_announced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("failed.rdb");
+        let rt = pacing_runtime(&path);
+        let store = rt.db().store();
+        let claim = table_with_changes(&rt, 200);
+        insert_at_once(&rt, 39_900, 500).expect_err("keys that exist");
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _write = rt.begin_active_write("loaded", 500);
+            rt.checkpoint_before_statement().expect("room");
+            assert_eq!(store.announced_rows_for_test("loaded"), 500);
+            panic!("a fault in the statement");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        // The statement around another one keeps what it announced.
+        {
+            let _outer = rt.begin_active_write("loaded", 500);
+            rt.checkpoint_before_statement().expect("room");
+            drop(rt.begin_active_write("other", 100));
+            assert_eq!(store.announced_rows_for_test("loaded"), 500);
+        }
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        drop(claim);
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("loaded", 40_200)], false);
+    }
+
+    /// Its locks last until the end of the transaction, and the checkpoint may
+    /// need one of them. Small statements announce nothing either.
+    #[test]
+    fn an_insert_in_a_transaction_or_of_one_row_announces_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("transaction.rdb");
+        let rt = pacing_runtime(&path);
+        let store = rt.db().store();
+        let claim = table_with_changes(&rt, 14_200);
+        let waits = store.volume_delta_telemetry().handoff_headroom_waits;
+        rt.execute_query("BEGIN").expect("begin");
+        // More than there is room for.
+        insert_at_once(&rt, 54_201, 2_000).expect("insert in a transaction");
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, waits);
+        rt.execute_query("ROLLBACK").expect("rollback");
+        drop(claim);
+        rt.checkpoint().expect("checkpoint");
+        let write = rt.begin_active_write("loaded", 1);
+        rt.checkpoint_before_statement().expect("room");
+        assert_eq!(store.announced_rows_for_test("loaded"), 0);
+        drop(write);
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("loaded", 54_200)], false);
     }
 
     #[test]

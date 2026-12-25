@@ -1494,6 +1494,7 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
     const CHILD_BYTES: &str = "REDDB_DISK_FULL_BYTES";
     const CHILD_BATCH: &str = "REDDB_DISK_FULL_BATCH";
     const CHILD_BOUNDED: &str = "REDDB_DISK_FULL_BOUNDED";
+    const CHILD_KILLED: &str = "REDDB_DISK_FULL_KILLED";
     let open = |path: std::path::PathBuf, mode, bounded| {
         let create = || {
             RedDBRuntime::with_options(
@@ -1598,6 +1599,10 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
         assert!(runtime.execute_query(sql).is_err());
         assert!(runtime.checkpoint().is_err());
         assert_rows(&runtime, false);
+        if std::env::var(CHILD_KILLED).expect("end") == "true" {
+            // As a kill does: no destructor runs.
+            std::process::abort();
+        }
         // Exercise Drop as well: it must not flush the rejected batch. Exiting
         // then ensures the parent validates a genuinely cold recovery.
         drop(runtime);
@@ -1608,9 +1613,17 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
         ("strict", DurabilityMode::Strict),
         ("grouped", DurabilityMode::WalDurableGrouped),
     ] {
-        for (bytes, batch, bounded) in [false, true].into_iter().flat_map(|bounded| {
-            [(0, false), (17, false), (0, true), (17, true)]
-                .map(|(bytes, batch)| (bytes, batch, bounded))
+        // The write stops before, inside of and behind the mark at its beginning.
+        for (bytes, batch, killed, bounded) in [false, true].into_iter().flat_map(|bounded| {
+            [
+                (0, false, false),
+                (17, false, false),
+                (0, true, false),
+                (17, true, false),
+                (17, false, true),
+                (50, true, true),
+            ]
+            .map(|(bytes, batch, killed)| (bytes, batch, killed, bounded))
         }) {
             let directory = tempfile::tempdir().expect("disk full fixture");
             let path = directory.path().join("disk-full.rdb");
@@ -1634,11 +1647,17 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
                 .env(CHILD_BYTES, bytes.to_string())
                 .env(CHILD_BATCH, batch.to_string())
                 .env(CHILD_BOUNDED, bounded.to_string())
+                .env(CHILD_KILLED, killed.to_string())
                 .output().expect("disk full child");
-            assert_eq!(
-                output.status.code(),
-                Some(197),
-                "{mode_name}/{bytes}/batch={batch}/bounded={bounded}: {}\n{}",
+            // 101 is a failed assertion in the child, 0 a child that ran no test.
+            let ended = match output.status.code() {
+                Some(197) => !killed,
+                Some(0 | 101) => false,
+                _ => killed,
+            };
+            assert!(
+                ended,
+                "{mode_name}/{bytes}/batch={batch}/killed={killed}/bounded={bounded}: {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );

@@ -1115,12 +1115,17 @@ impl RedDb for GrpcRuntime {
     }
 
     async fn stats(&self, _request: Request<Empty>) -> Result<Response<StatsReply>, Status> {
-        let stats = self.runtime.stats();
+        let stats = self.runtime.stats_for_caller();
+        // The message has no value for "left out", so such a count is 0.
+        let count = |count: usize| match count {
+            crate::catalog::COUNT_LEFT_OUT => 0,
+            count => count as u64,
+        };
         Ok(Response::new(StatsReply {
             collection_count: stats.store.collection_count as u64,
-            total_entities: stats.store.total_entities as u64,
+            total_entities: count(stats.store.total_entities),
             total_memory_bytes: stats.store.total_memory_bytes as u64,
-            cross_ref_count: stats.store.cross_ref_count as u64,
+            cross_ref_count: count(stats.store.cross_ref_count),
             active_connections: stats.active_connections as u64,
             idle_connections: stats.idle_connections as u64,
             total_checkouts: stats.total_checkouts,
@@ -1937,6 +1942,7 @@ impl RedDb for GrpcRuntime {
             None => self.runtime.indexes(),
         };
         self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
+        self.runtime.leave_out_index_counts(&mut indexes);
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -1953,6 +1959,7 @@ impl RedDb for GrpcRuntime {
             None => self.runtime.declared_indexes(),
         };
         self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
+        self.runtime.leave_out_index_counts(&mut indexes);
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -1969,6 +1976,7 @@ impl RedDb for GrpcRuntime {
             None => self.runtime.indexes(),
         };
         self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
+        self.runtime.leave_out_index_counts(&mut indexes);
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -2124,10 +2132,11 @@ impl RedDb for GrpcRuntime {
         self.runtime
             .authorize_index_maintenance(none_if_empty(&request.collection))
             .map_err(collection_access_status)?;
-        let indexes = self
+        let mut indexes = self
             .admin_use_cases()
             .rebuild_indexes(none_if_empty(&request.collection))
             .map_err(to_status)?;
+        self.runtime.leave_out_index_counts(&mut indexes);
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -2571,11 +2580,13 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<PrepareQueryRequest>,
     ) -> Result<Response<PrepareQueryReply>, Status> {
+        // The users of this listener share one registry.
+        let owner = grpc_request_identity(&request).map(|(user, _)| user);
         let sql = request.into_inner().query;
         let runtime = self.runtime.clone();
         let prepared_registry = Arc::clone(&self.prepared_registry);
         let prepared = grpc_spawn_blocking(&self.runtime, move || {
-            prepared_registry.prepare_auto_parameterized(&runtime, &sql)
+            prepared_registry.prepare_for(&runtime, &sql, owner)
         })
         .await?
         .map_err(grpc_query_request_error)?;
@@ -2597,8 +2608,11 @@ impl RedDb for GrpcRuntime {
             .iter()
             .map(|value| grpc_json_bind_to_param_value(value))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut request =
-            RuntimeQueryRequest::prepared(PreparedId::from_raw(inner.prepared_id), params);
+        let id = PreparedId::from_raw(inner.prepared_id);
+        self.prepared_registry
+            .check_owner(id, identity.as_ref().map(|(user, _)| user))
+            .map_err(grpc_query_request_error)?;
+        let mut request = RuntimeQueryRequest::prepared(id, params);
         if let Some(commit_policy) = commit_policy {
             request = request.with_commit_policy(commit_policy);
         }

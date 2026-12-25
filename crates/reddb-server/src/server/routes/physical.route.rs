@@ -567,6 +567,7 @@ fn physical_indexes(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Htt
     server
         .runtime
         .retain_listable(&mut indexes, |index| index.collection.as_deref());
+    server.runtime.leave_out_index_counts(&mut indexes);
     Some(json_response(
         200,
         crate::presentation::admin_json::indexes_json(&indexes),
@@ -576,7 +577,9 @@ fn physical_indexes(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Htt
 fn physical_stats(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(json_response(
         200,
-        crate::presentation::query_result_json::runtime_stats_json(&server.runtime.stats()),
+        crate::presentation::query_result_json::runtime_stats_json(
+            &server.runtime.stats_for_caller(),
+        ),
     ))
 }
 
@@ -815,11 +818,11 @@ fn physical_collections_indexes(
     ) {
         return Some(deny);
     }
+    let mut indexes = server.runtime.indexes_for_collection(collection);
+    server.runtime.leave_out_index_counts(&mut indexes);
     Some(json_response(
         200,
-        crate::presentation::admin_json::indexes_json(
-            &server.runtime.indexes_for_collection(collection),
-        ),
+        crate::presentation::admin_json::indexes_json(&indexes),
     ))
 }
 

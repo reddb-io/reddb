@@ -423,7 +423,8 @@ impl RedDBRuntime {
         ids: &[EntityId],
     ) -> RedDBResult<Vec<EntityId>> {
         let emptied = self.access_record(EMPTIED, name, None, None);
-        self.delete_and_publish(name, ids, vec![Self::catalog_envelope(&emptied)?])
+        let records = vec![Self::catalog_envelope(&emptied)?];
+        self.delete_and_publish(records, |store| store.delete_all_rows(name, ids))
     }
 
     /// Delete old versions of a vault value. The caller holds the publication
@@ -439,21 +440,18 @@ impl RedDBRuntime {
             record.entity_id = id.raw();
             record
         });
-        self.delete_and_publish(vault, ids, deleted.collect())
+        self.delete_and_publish(deleted.collect(), |store| store.delete_batch(vault, ids))
     }
 
     fn delete_and_publish(
         &self,
-        name: &str,
-        ids: &[EntityId],
         records: Vec<ChangeRecord>,
+        delete: impl FnOnce(
+            &crate::storage::UnifiedStore,
+        ) -> Result<Vec<EntityId>, crate::storage::StoreError>,
     ) -> RedDBResult<Vec<EntityId>> {
         let store = self.db().store();
-        let delete = || {
-            store
-                .delete_batch(name, ids)
-                .map_err(|error| RedDBError::Internal(error.to_string()))
-        };
+        let delete = || delete(&store).map_err(|error| RedDBError::Internal(error.to_string()));
         if self.primary_replication().is_none() {
             return delete();
         }
@@ -1914,6 +1912,62 @@ mod tests {
         let expected = vec![("zoe".to_string(), "zoe@example.com".to_string())];
         assert_eq!(rows_of(&replica, "alice"), expected);
         assert_eq!(stored_rows(&replica, "notes"), Some(1));
+    }
+
+    /// A replica can become the primary, and then it decides who may change a
+    /// collection.
+    #[test]
+    fn the_tenant_that_made_a_collection_follows_the_primary() {
+        use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
+        let directory = tempfile::tempdir().expect("directory");
+        let replica_path = directory.path().join("replica.rdb");
+        let (primary, _users) = open(
+            &directory.path().join("primary.rdb"),
+            ReplicationConfig::primary(),
+        );
+        let (replica, copied) = open(&replica_path, ReplicationConfig::standalone());
+        let applier = LogicalChangeApplier::new(0);
+        let ways = [
+            ("a_table", "CREATE TABLE a_table (id INT)"),
+            (
+                "shared_table",
+                "CREATE TABLE shared_table (id INT, org TEXT) TENANT BY (org)",
+            ),
+            ("a_kv", "CREATE KV a_kv"),
+            ("a_document", "CREATE DOCUMENT a_document"),
+            ("a_graph", "CREATE GRAPH a_graph"),
+            ("a_vector", "CREATE VECTOR a_vector DIM 2"),
+            ("a_series", "CREATE TIMESERIES a_series"),
+            ("a_queue", "CREATE QUEUE a_queue WITH DLQ dead_letters"),
+            ("dead_letters", "QUEUE PUSH a_queue 'a'"),
+            ("heard", "CREATE TABLE source (id INT) WITH EVENTS TO heard"),
+            ("by_row", "INSERT INTO by_row (id) VALUES (1)"),
+            ("by_key", "KV PUT by_key.a = 1"),
+        ];
+        for (name, sql) in ways {
+            set_current_tenant("acme".into());
+            let made = primary.execute_query(sql);
+            clear_current_tenant();
+            made.expect(sql);
+            follow(&primary, &replica, &applier);
+            for runtime in [&primary, &replica] {
+                let creator = red_schema::collection_creator(&runtime.db(), name);
+                assert_eq!(creator, Some(Some("acme".to_string())), "{sql}");
+            }
+        }
+
+        // Still true after a restart, also when every record arrives again.
+        drop((copied, replica));
+        let (replica, _copied) = open(&replica_path, ReplicationConfig::standalone());
+        for again in [false, true] {
+            if again {
+                follow(&primary, &replica, &LogicalChangeApplier::new(0));
+            }
+            for (name, _) in ways {
+                let creator = red_schema::collection_creator(&replica.db(), name);
+                assert_eq!(creator, Some(Some("acme".to_string())), "{name} {again}");
+            }
+        }
     }
 
     #[test]

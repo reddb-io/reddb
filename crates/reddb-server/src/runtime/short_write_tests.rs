@@ -1,8 +1,7 @@
 //! A one-row write by key takes a short way past the parser and the statement
 //! frame. It must answer and store exactly what the full executor does: for
-//! every caller, beside open transactions and on a primary. Every statement
-//! here runs in two runtimes with the same history, one of them without the
-//! short way.
+//! every caller and beside open transactions. Every statement here runs in two
+//! runtimes with the same history, one of them without the short way.
 
 use std::sync::Arc;
 
@@ -570,8 +569,9 @@ fn a_primary_records_the_same_change() {
         (records, events)
     };
     let (before, _) = changes(&pair.0[0]);
+    // Only the full executor logs the new version and its record together.
     for _ in 0..3 {
-        assert!(pair.takes_short_way(ANN, ADD, &[Value::Integer(1)]));
+        assert!(!pair.takes_short_way(ANN, ADD, &[Value::Integer(1)]));
     }
     let [short, long] = [&pair.0[0], &pair.0[1]].map(changes);
     assert_eq!(short, long);

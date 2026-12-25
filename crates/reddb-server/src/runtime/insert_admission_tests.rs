@@ -584,6 +584,60 @@ fn a_denied_column_is_denied_on_every_road() {
     assert_eq!(contents(&runtime, "defaulted"), (1, 5));
 }
 
+/// The refusal of a caller who may not insert is the same for a key that is
+/// there and one that isn't.
+#[test]
+fn a_refused_insert_does_not_tell_whether_the_key_exists() {
+    use crate::application::{CreateRowInput, CreateRowsBatchInput};
+
+    let (_dir, runtime) = runtime_with_tables();
+    runtime
+        .execute_query("INSERT INTO keyed (id, n) VALUES (700, 1)")
+        .expect("row");
+    install_users(&runtime);
+    let user = caller("no_grant", Role::Write);
+    let row = |id: i64| CreateRowInput {
+        collection: "keyed".to_string(),
+        fields: vec![
+            ("id".to_string(), Value::Integer(id)),
+            ("n".to_string(), Value::Integer(2)),
+        ],
+        metadata: Vec::new(),
+        node_links: Vec::new(),
+        vector_links: Vec::new(),
+    };
+    let answers = |id: i64| {
+        with_snapshot_bundle(&user, || {
+            [
+                runtime.create_row(row(id)).map(drop),
+                runtime
+                    .create_rows_batch(CreateRowsBatchInput {
+                        collection: "keyed".to_string(),
+                        rows: vec![row(id), row(id + 1)],
+                        suppress_events: false,
+                    })
+                    .map(drop),
+                runtime
+                    .create_rows_batch_columnar(
+                        "keyed".to_string(),
+                        Arc::new(COLUMNS.map(str::to_string).to_vec()),
+                        vec![vec![Value::Integer(id), Value::Integer(2)]],
+                    )
+                    .map(drop),
+            ]
+        })
+        .map(|answer| answer.expect_err("no grant").to_string())
+    };
+    let before = contents(&runtime, "keyed");
+    let there = answers(700);
+    assert!(
+        there.iter().all(|error| error.contains("action=`insert`")),
+        "{there:?}"
+    );
+    assert_eq!(there, answers(800));
+    assert_eq!(contents(&runtime, "keyed"), before);
+}
+
 /// Only SQL `INSERT` seals ledger rows and verifies signatures. A row that
 /// arrives another way would break the chain or be stored without a signature.
 #[test]

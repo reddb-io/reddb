@@ -2250,6 +2250,7 @@ mod tests {
             source: None,
             on_conflict: None,
             returning: None,
+            keyword_names: Vec::new(),
             ttl_ms: None,
             expires_at_ms: None,
             with_metadata: Vec::new(),
@@ -2276,6 +2277,7 @@ mod tests {
             expires_at_ms: None,
             with_metadata: Vec::new(),
             returning: None,
+            keyword_names: Vec::new(),
             order_by: vec![OrderByClause::asc(field("id"))],
             limit: Some(1),
             claim_limit: None,
@@ -2301,6 +2303,7 @@ mod tests {
             }),
             filter: None,
             returning: None,
+            keyword_names: Vec::new(),
             suppress_events: false,
         };
         assert!(matches!(
@@ -2596,6 +2599,7 @@ mod tests {
             source: None,
             on_conflict: None,
             returning: None,
+            keyword_names: Vec::new(),
             ttl_ms: None,
             expires_at_ms: None,
             with_metadata: Vec::new(),

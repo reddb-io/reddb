@@ -2103,11 +2103,14 @@ impl RedDBRuntime {
 
     #[inline]
     fn fast_param_update_context_eligible(&self) -> bool {
-        // An UPDATE in a transaction needs its snapshot and its undo record.
+        // An UPDATE in a transaction needs its snapshot and its undo record. On
+        // a primary the full executor logs the new version and the record for
+        // the replicas as one write, so a crash keeps both or neither (B-452).
         !self
             .inner
             .transaction_state
             .in_transaction(current_connection_id())
+            && self.primary_replication().is_none()
             && self.fast_param_insert_context_eligible()
     }
 
@@ -4291,8 +4294,8 @@ impl RedDBRuntime {
     /// Compiled zero-parse fast path for single-PK autocommit relational
     /// `UPDATE <table> SET <non_indexed_cols> = <expr> WHERE <pk> = $p` (`M-14`).
     ///
-    /// Also for a caller with a login (`caller_may_write`), beside open
-    /// transactions of other connections and on a primary (`B-888`).
+    /// Also for a caller with a login (`caller_may_write`) and beside open
+    /// transactions of other connections (`B-888`).
     ///
     /// Skips per-statement RQL lexing/parsing, `compile_update_plan`, `Snapshot`
     /// allocation, `DmlTargetScan`, and `RowPublicationQueue`, releasing
@@ -5058,14 +5061,6 @@ impl RedDBRuntime {
         new_version.set_xmax(0);
         new_version.set_logical_id(logical_id);
 
-        // What the change record for the replicas holds.
-        let replicated = self.primary_replication().is_some().then(|| {
-            (
-                new_version.clone(),
-                crate::application::ports::entity_row_fields_snapshot(&old_version),
-            )
-        });
-
         // Extract only the unmodified secondary-index column values (if any)
         // before moving `new_version` into the segment/WAL installer.
         let secondary_fields: Vec<(String, Value)> = if plan.unmodified_secondary_cols.is_empty() {
@@ -5174,32 +5169,14 @@ impl RedDBRuntime {
         }
         drop(topology_guard);
 
-        // The same event and the same record as the full executor.
-        match &replicated {
-            Some((entity, previous_fields)) => {
-                if let Err(err) = self.cdc_emit_prebuilt_with_columns(
-                    crate::replication::cdc::ChangeOperation::Update,
-                    &plan.table,
-                    entity,
-                    "row",
-                    None,
-                    false,
-                    None,
-                    previous_fields,
-                ) {
-                    return Some(Err(err));
-                }
-            }
-            None => {
-                self.inner.cdc.emit_with_columns(
-                    crate::replication::cdc::ChangeOperation::Update,
-                    &plan.table,
-                    logical_id.raw(),
-                    "row",
-                    None,
-                );
-            }
-        }
+        // The same event as the full executor.
+        self.inner.cdc.emit_with_columns(
+            crate::replication::cdc::ChangeOperation::Update,
+            &plan.table,
+            logical_id.raw(),
+            "row",
+            None,
+        );
         self.invalidate_result_cache_for_table(&plan.table);
         self.note_table_write_with_ranges(&plan.table, true);
         #[cfg(test)]
@@ -5330,6 +5307,9 @@ impl RedDBRuntime {
             .inner
             .transaction_state
             .in_transaction(current_connection_id());
+        let _write = (!in_tx
+            && plan.row_count > crate::storage::unified::store::ROWS_NOT_ANNOUNCED)
+            .then(|| self.begin_active_write(&plan.table, plan.row_count));
         if !in_tx {
             if let Err(err) = self.checkpoint_before_statement_for(
                 super::memory_admission::WritePaceScope::Collection(&plan.table),
@@ -5540,6 +5520,8 @@ impl RedDBRuntime {
             return Some(Err(err));
         }
 
+        let _write = (rows.len() > crate::storage::unified::store::ROWS_NOT_ANNOUNCED)
+            .then(|| self.begin_active_write(&table, rows.len()));
         if let Err(err) = self.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(&table),
         ) {
@@ -5636,7 +5618,9 @@ impl RedDBRuntime {
         sql: &str,
         ddl_epoch: u64,
     ) -> Option<Result<Arc<FastParamInsertPlan>, ()>> {
-        let mut statement = reddb_rql::modes::parse_multi(sql).ok()?;
+        // The rights are asked for the columns under their declared names, as
+        // the full executor does.
+        let mut statement = self.resolve_keyword_columns(reddb_rql::modes::parse_multi(sql).ok()?);
         let QueryExpr::Insert(insert) = statement.clone() else {
             return None;
         };
@@ -6152,6 +6136,51 @@ mod tests {
         }
         assert_eq!(by_plan.get("pro"), Some(&2));
         assert_eq!(by_plan.get("enterprise"), Some(&1));
+    }
+
+    /// Writes of a table with a foreign key hold the publication fence before
+    /// they come to the checkpoint gate. The checkpoint holds the gate and
+    /// waits for the fence, so the write must not wait for the checkpoint.
+    #[test]
+    fn a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE TABLE owners (id BIGINT PRIMARY KEY)")
+            .expect("create owners");
+        rt.execute_query(
+            "CREATE TABLE pets (id BIGINT PRIMARY KEY, owner BIGINT, FOREIGN KEY (owner) REFERENCES owners (id))",
+        )
+        .expect("create pets");
+        rt.execute_query("INSERT INTO owners (id) VALUES (1)")
+            .expect("owner");
+        assert!(rt.needs_constraint_publication("pets"));
+        let index_store = rt.index_store_ref();
+        let store = rt.db().store();
+
+        let (took, inserted) = std::thread::scope(|scope| {
+            // The INSERT takes the fence again below; this is its first part.
+            let fence = store.vault_publication_lock.lock();
+            let checkpoint = scope.spawn(|| {
+                let _gate = index_store.admit_checkpoint().expect("nobody is inside");
+                let _fence = store.vault_publication_lock.lock();
+            });
+            let started = std::time::Instant::now();
+            while !index_store.checkpoint_closed_the_gate() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let started = std::time::Instant::now();
+            let inserted = rt.execute_query("INSERT INTO pets (id, owner) VALUES (7, 1)");
+            let took = started.elapsed();
+            drop(fence);
+            checkpoint.join().expect("checkpoint");
+            (took, inserted)
+        });
+        assert_eq!(inserted.expect("insert").affected_rows, 1);
+        // Without the exception the INSERT waits five seconds at the gate.
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "the INSERT waited {took:?} for a checkpoint that waited for it"
+        );
     }
 
     #[test]

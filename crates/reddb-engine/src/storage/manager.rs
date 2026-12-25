@@ -58,6 +58,11 @@ pub const CONSOLIDATION_FRAGMENTATION_RATIO: f64 = 0.30;
 /// tick. No consolidation ever runs to completion in one unbounded pass.
 pub const CONSOLIDATION_ENTITIES_PER_TICK: usize = 4_096;
 
+/// How long VACUUM waits in total for queries that read a segment in batches.
+const SCAN_END_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 20 } else { 1_000 });
+const SCAN_END_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// Configuration for the segment manager
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
@@ -78,6 +83,11 @@ pub struct ManagerConfig {
     /// Track per-entity dirty revision logs for incremental paged checkpoints.
     /// Disabled automatically by non-paged (embedded/in-memory) stores.
     pub track_checkpoint_mutations: bool,
+    /// Seal a full growing segment also between batches, not only between
+    /// single rows. For stores whose rows never leave the memory: one segment
+    /// with all rows needs a second copy of its tables to grow or to be cleaned
+    /// (B-880).
+    pub seal_between_batches: bool,
 }
 
 impl Default for ManagerConfig {
@@ -91,6 +101,7 @@ impl Default for ManagerConfig {
             enable_archival: true,
             archive_age_secs: 86400 * 7, // 7 days
             track_checkpoint_mutations: true,
+            seal_between_batches: false,
         }
     }
 }
@@ -422,6 +433,44 @@ impl PhysicalScanCursor {
 
 /// Roughly 64 MiB of hint entries per collection at the cap.
 const LIVE_ROW_VERSION_HINTS_MAX: usize = 2_000_000;
+
+/// Where the live versions of replaced rows are: logical id to physical id.
+/// Two halves bound it. When the newer half is full it takes the place of the
+/// older one, so the rows written last keep their hints. One map that was
+/// emptied when full sent the next readers of every row to a scan.
+#[derive(Default)]
+struct LiveRowVersionHints {
+    newer: HashMap<EntityId, EntityId>,
+    older: HashMap<EntityId, EntityId>,
+}
+
+impl LiveRowVersionHints {
+    fn get(&self, logical_id: EntityId) -> Option<EntityId> {
+        self.newer
+            .get(&logical_id)
+            .or_else(|| self.older.get(&logical_id))
+            .copied()
+    }
+
+    fn remember(&mut self, logical_id: EntityId, physical_id: EntityId, max: usize) {
+        if self.newer.len() >= max / 2 {
+            self.older = std::mem::take(&mut self.newer);
+        }
+        self.newer.insert(logical_id, physical_id);
+    }
+
+    /// A hint that is already present was written with a newer version. Hints
+    /// from a walk only use free room of the older half.
+    fn remember_walked(&mut self, logical_id: EntityId, physical_id: EntityId, max: usize) -> bool {
+        if self.older.len() >= max / 2 {
+            return false;
+        }
+        if !self.newer.contains_key(&logical_id) {
+            self.older.entry(logical_id).or_insert(physical_id);
+        }
+        true
+    }
+}
 
 struct UuidCheck {
     signature: [u8; 32],
@@ -787,7 +836,7 @@ pub struct SegmentManager {
     /// Hint only: logical row id -> physical id of the live version last
     /// inserted for it. Readers validate the hinted entity against storage, so
     /// a stale or missing entry costs the version scan, never a wrong row.
-    live_row_version_hints: RwLock<HashMap<EntityId, EntityId>>,
+    live_row_version_hints: RwLock<LiveRowVersionHints>,
     /// Absolute deadlines derived from per-entity TTL metadata. Current paged
     /// files persist this projection in their resume trailer; older files
     /// rebuild it in bounded maintenance ticks. Sweeps are O(log N + batch).
@@ -883,7 +932,7 @@ impl SegmentManager {
             memory_sample: (AtomicU64::new(0), AtomicU64::new(0)),
             archived: RwLock::new(Vec::new()),
             entity_segment: RwLock::new(HashMap::new()),
-            live_row_version_hints: RwLock::new(HashMap::new()),
+            live_row_version_hints: RwLock::new(LiveRowVersionHints::default()),
             metadata_expiry: TrackedMetadataExpiry::default(),
             metadata_expiry_projection_ready: AtomicBool::new(true),
             column_schema: RwLock::new(None),
@@ -1550,12 +1599,11 @@ impl SegmentManager {
 
     /// Record where the live version of `logical_id` was last seen.
     pub fn remember_live_row_version(&self, logical_id: EntityId, physical_id: EntityId) {
-        let mut hints = self.live_row_version_hints.write();
-        // Bounded: dropping every hint only sends readers back to the scan.
-        if hints.len() >= LIVE_ROW_VERSION_HINTS_MAX {
-            hints.clear();
-        }
-        hints.insert(logical_id, physical_id);
+        self.live_row_version_hints.write().remember(
+            logical_id,
+            physical_id,
+            LIVE_ROW_VERSION_HINTS_MAX,
+        );
     }
 
     /// Record the live versions a walk of the collection passed. A hint that
@@ -1568,21 +1616,26 @@ impl SegmentManager {
         }
         let mut hints = self.live_row_version_hints.write();
         for (logical_id, physical_id) in walked {
-            if hints.len() >= LIVE_ROW_VERSION_HINTS_MAX {
+            if !hints.remember_walked(logical_id, physical_id, LIVE_ROW_VERSION_HINTS_MAX) {
                 break;
             }
-            hints.entry(logical_id).or_insert(physical_id);
         }
     }
 
     /// How many live versions one walk may hand to
     /// [`remember_walked_live_row_versions`](Self::remember_walked_live_row_versions).
-    pub const WALKED_LIVE_ROW_VERSIONS_MAX: usize = LIVE_ROW_VERSION_HINTS_MAX;
+    pub const WALKED_LIVE_ROW_VERSIONS_MAX: usize = LIVE_ROW_VERSION_HINTS_MAX / 2;
+
+    /// Forget where the live versions are, as a restart does.
+    #[doc(hidden)]
+    pub fn forget_live_row_versions(&self) {
+        *self.live_row_version_hints.write() = LiveRowVersionHints::default();
+    }
 
     /// The live version of `logical_id`, if the hint still names one. Rows
     /// that never changed are found by their own id and need no hint.
     pub fn hinted_live_row_version(&self, logical_id: EntityId) -> Option<UnifiedEntity> {
-        let physical_id = *self.live_row_version_hints.read().get(&logical_id)?;
+        let physical_id = self.live_row_version_hints.read().get(logical_id)?;
         let entity = self.get(physical_id)?;
         (entity.id == physical_id && Self::live_row_version_key(&entity) == Some(logical_id))
             .then_some(entity)
@@ -1595,7 +1648,7 @@ impl SegmentManager {
         logical_id: EntityId,
         limit_bytes: usize,
     ) -> Result<Option<UnifiedEntity>, crate::storage::error::StoreError> {
-        let Some(physical_id) = self.live_row_version_hints.read().get(&logical_id).copied() else {
+        let Some(physical_id) = self.live_row_version_hints.read().get(logical_id) else {
             return Ok(None);
         };
         Ok(self.try_get(physical_id, limit_bytes)?.filter(|entity| {
@@ -1629,19 +1682,22 @@ impl SegmentManager {
         self.maybe_seal_growing()?;
 
         self.snapshot_rows_aligned.store(false, Ordering::Release);
-        let segment_arc = self.get_or_create_growing();
-        let mut segment = segment_arc.write();
-
         let entity_id = entity.id;
-        let segment_id = segment.id();
-
         self.record_observed_row_fields(&entity);
         let version_hint = Self::live_row_version_key(&entity);
-        segment.insert(entity)?;
-        let mapped = map(segment
-            .get(entity_id)
-            .ok_or(SegmentError::NotFound(entity_id))?);
-        drop(segment);
+        let (segment_id, mapped) = loop {
+            let segment_arc = self.get_or_create_growing();
+            let mut segment = segment_arc.write();
+            // Another writer can have sealed it just now.
+            if !segment.state().is_writable() {
+                continue;
+            }
+            segment.insert(entity)?;
+            let mapped = map(segment
+                .get(entity_id)
+                .ok_or(SegmentError::NotFound(entity_id))?);
+            break (segment.id(), mapped);
+        };
         if let Some(logical_id) = version_hint {
             self.remember_live_row_version(logical_id, entity_id);
         }
@@ -1968,7 +2024,9 @@ impl SegmentManager {
         self.snapshot_rows_aligned.store(false, Ordering::Release);
         self.record_observed_row_fields(&entity);
         self.restore_snapshot_row_layout(&mut entity);
-        self.maybe_seal_growing()?;
+        if self.maybe_seal_growing()? && !self.has_backing() {
+            self.compact_restored_segment();
+        }
         if check_duplicate && self.get_with(entity.id, |_| ()).is_some() {
             return Err(SegmentError::AlreadyExists(entity.id));
         }
@@ -2143,13 +2201,27 @@ impl SegmentManager {
         }
 
         self.snapshot_rows_aligned.store(false, Ordering::Release);
-        let segment_arc = self.get_or_create_growing();
-        let mut segment = segment_arc.write();
-        // Single call to GrowingSegment.bulk_insert (one lock, no bloom/cross-refs)
-        let ids = if preserve_sequence {
-            segment.bulk_insert_preserving_sequence(entities)?
-        } else {
-            segment.bulk_insert(entities)?
+        let is_full = |segment: &GrowingSegment| {
+            segment.live_entity_count() >= self.config.segment_config.max_entities
+        };
+        let ids = loop {
+            let segment_arc = self.get_or_create_growing();
+            let mut segment = segment_arc.write();
+            // Another writer can have sealed it just now.
+            if !segment.state().is_writable() {
+                continue;
+            }
+            if self.config.seal_between_batches && is_full(&segment) {
+                drop(segment);
+                self.seal_current_if(is_full)?;
+                continue;
+            }
+            // Single call to GrowingSegment.bulk_insert (one lock, no bloom/cross-refs)
+            break if preserve_sequence {
+                segment.bulk_insert_preserving_sequence(entities)?
+            } else {
+                segment.bulk_insert(entities)?
+            };
         };
 
         // Skip entity-segment mapping for bulk inserts (saves ~56 bytes/entity).
@@ -2213,10 +2285,10 @@ impl SegmentManager {
         &self,
         id: EntityId,
         mut before_segment: impl FnMut() -> bool,
-    ) -> Result<Option<(EntityId, u64)>, crate::storage::error::StoreError> {
+    ) -> Result<Option<(EntityId, u64, u64)>, crate::storage::error::StoreError> {
         let identity = |entity: &UnifiedEntity| {
             matches!(entity.kind, EntityKind::GraphNode(_))
-                .then(|| (entity.logical_id(), entity.xmin))
+                .then(|| (entity.logical_id(), entity.xmin, entity.xmax))
         };
         if let Some(growing_arc) = self.growing.read().as_ref() {
             if !before_segment() {
@@ -3199,24 +3271,46 @@ impl SegmentManager {
         }
     }
 
-    /// Check if growing segment should be sealed
-    fn maybe_seal_growing(&self) -> Result<(), SegmentError> {
-        let should_seal = {
-            let growing_opt = self.growing.read();
-            if let Some(growing_arc) = growing_opt.as_ref() {
-                let growing = growing_arc.read();
-                growing.should_seal(&self.config.segment_config)
-                    || growing.idle_secs() >= self.config.idle_seal_secs
-            } else {
-                false
-            }
+    /// Check if growing segment should be sealed. `true`: it was.
+    fn maybe_seal_growing(&self) -> Result<bool, SegmentError> {
+        let should_seal = |growing: &GrowingSegment| {
+            growing.should_seal(&self.config.segment_config)
+                || growing.idle_secs() >= self.config.idle_seal_secs
         };
+        let seal = {
+            let growing = self.growing.read();
+            growing
+                .as_ref()
+                .is_some_and(|growing| should_seal(&growing.read()))
+        };
+        // Ask again: another writer can have sealed it.
+        Ok(seal && self.seal_current_if(should_seal)?.is_some())
+    }
 
-        if should_seal {
-            self.seal_current()?;
+    /// Store the rows of the segment that was sealed last as a server that was
+    /// never stopped stores them: in less memory.
+    fn compact_restored_segment(&self) {
+        let sealed = self.sealed.write();
+        let Some(segment) = sealed.last() else {
+            return;
+        };
+        if Arc::strong_count(segment) == 1 {
+            let segment = Arc::clone(segment);
+            let mut segment = segment.write();
+            drop(sealed);
+            segment.move_rows_to_flat();
         }
+    }
 
-        Ok(())
+    /// Give back the memory of rows that the log of changes deletes again. A
+    /// segment that a query reads keeps them until the next VACUUM.
+    pub(super) fn free_replayed_deletes(&self) {
+        let sealed = self.sealed.write();
+        for segment in sealed.iter() {
+            if Arc::strong_count(segment) == 1 && segment.read().many_rows_deleted() {
+                segment.write().compact_dead_tombstones(false);
+            }
+        }
     }
 
     /// Seal the current growing segment
@@ -3590,19 +3684,7 @@ impl SegmentManager {
         &self,
         mut visit: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
     ) {
-        let segments: Vec<_> = {
-            let growing = self.growing.read();
-            let sealed = self.sealed.read();
-            growing.iter().chain(sealed.iter()).cloned().collect()
-        };
-        let mut order = Vec::new();
-        for (source, segment) in segments.iter().enumerate() {
-            segment.read().for_each_fast(|entity| {
-                order.push((entity.id, source));
-                true
-            });
-        }
-        order.sort_by_key(|(id, _)| id.raw());
+        let (segments, order) = self.rows_in_id_order();
         for (id, source) in order {
             let segment = segments[source].read();
             if let Some(entity) = segment.get(id) {
@@ -3611,6 +3693,31 @@ impl SegmentManager {
                 }
             }
         }
+    }
+
+    /// Every row in memory by ID, with the position of its segment. An ID that
+    /// is in several segments keeps their order.
+    #[allow(clippy::type_complexity)]
+    fn rows_in_id_order(
+        &self,
+    ) -> (
+        Vec<Arc<ShardedRwLock<GrowingSegment>>>,
+        Vec<(EntityId, usize)>,
+    ) {
+        let (growing, sealed) = self.segments_at_once();
+        let segments: Vec<_> = growing.into_iter().chain(sealed).collect();
+        let mut order = Vec::new();
+        for (source, segment) in segments.iter().enumerate() {
+            let segment = segment.read();
+            // Growing by doubling would need up to three times the memory.
+            order.reserve_exact(segment.stats().entity_count);
+            segment.for_each_fast(|entity| {
+                order.push((entity.id, source));
+                true
+            });
+        }
+        order.sort_by_key(|(id, _)| id.raw());
+        (segments, order)
     }
 
     /// Visit borrowed rows with metadata under the same segment read guard.
@@ -4310,7 +4417,8 @@ impl SegmentManager {
     /// Visit every resident entity of the segments that may hold a graph
     /// record, whatever its visibility. A collection without any costs one
     /// check per segment.
-    pub(super) fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
+    #[doc(hidden)]
+    pub fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
         self.for_each_entity_in_segments(
             |segment| {
                 segment.may_contain_graph_kind(GraphEntityKind::Node)
@@ -4729,18 +4837,106 @@ impl SegmentManager {
 
     /// Physically compact tombstoned slots and shrink container excess
     /// capacities across all resident segments (invoked by `VACUUM FULL`).
-    pub fn compact_resident_tombstones(&self, clear_checkpoint_mutations: bool) {
-        if let Some(growing_arc) = self.growing.read().as_ref() {
-            growing_arc
-                .write()
-                .compact_dead_tombstones(clear_checkpoint_mutations);
+    /// Returns how many segments keep deleted rows because a query reads them.
+    pub fn compact_resident_tombstones(&self, clear_checkpoint_mutations: bool) -> usize {
+        self.compact_resident_tombstones_within(SCAN_END_WAIT, clear_checkpoint_mutations)
+    }
+
+    fn compact_resident_tombstones_within(
+        &self,
+        wait: std::time::Duration,
+        clear_checkpoint_mutations: bool,
+    ) -> usize {
+        let compact = |segment: &mut GrowingSegment, may_move_rows| {
+            if may_move_rows || !segment.has_deleted_rows() {
+                segment.compact_dead_tombstones(clear_checkpoint_mutations);
+            } else if clear_checkpoint_mutations {
+                segment.forget_checkpoint_mutations();
+            }
+            false
+        };
+        self.for_each_segment_to_compact(wait, compact, || {})
+    }
+
+    /// Give back the memory of deleted rows, one segment after the other, and
+    /// leave segments without any alone. Segments with other rows are left too
+    /// if `only_empty`: their rows would have to move. `freed` runs after each
+    /// segment without a lock, so that the next one can use its memory. A
+    /// segment that a query reads keeps its rows; the caller doesn't wait.
+    pub fn free_deleted_rows(&self, only_empty: bool, freed: impl Fn()) {
+        let free = |segment: &mut GrowingSegment, may_move_rows| {
+            let frees = may_move_rows
+                && segment.has_deleted_rows()
+                && (!only_empty || segment.live_entity_count() == 0);
+            if frees {
+                segment.compact_dead_tombstones(false);
+            }
+            frees
+        };
+        self.for_each_segment_to_compact(std::time::Duration::ZERO, free, freed);
+    }
+
+    /// Whether a segment still holds rows that are deleted.
+    pub fn has_deleted_rows(&self) -> bool {
+        let (growing, sealed) = self.segments_at_once();
+        let mut segments = growing.iter().chain(sealed.iter());
+        segments.any(|segment| segment.read().has_deleted_rows())
+    }
+
+    /// Visit each segment. The removal of deleted rows moves the others, and a
+    /// query that reads in batches holds its segments and continues at a
+    /// position. Wait up to `wait` in total for the end of such queries, without
+    /// a lock; then the segment is visited with `false` and must keep its rows
+    /// in place until the next VACUUM. Returns how many still have deleted rows.
+    /// After a visit that returns `true`, `freed` runs without a lock.
+    fn for_each_segment_to_compact(
+        &self,
+        wait: std::time::Duration,
+        mut visit: impl FnMut(&mut GrowingSegment, bool) -> bool,
+        freed: impl Fn(),
+    ) -> usize {
+        let give_up = std::time::Instant::now() + wait;
+        let segments: Vec<Weak<ShardedRwLock<GrowingSegment>>> = {
+            let growing = self.growing.read();
+            let sealed = self.sealed.read();
+            let segments = growing.iter().chain(sealed.iter());
+            segments.map(Arc::downgrade).collect()
+        };
+        let mut left = 0;
+        for wanted in segments {
+            loop {
+                // Nobody can start to use a segment while the lists are locked.
+                let growing = self.growing.write();
+                let sealed = self.sealed.write();
+                let mut listed = growing.iter().chain(sealed.iter());
+                let Some(segment) = listed.find(|segment| Arc::as_ptr(segment) == wanted.as_ptr())
+                else {
+                    break;
+                };
+                let unused = Arc::strong_count(segment) == 1;
+                let held = Arc::clone(segment);
+                if unused {
+                    let mut segment = held.write();
+                    drop((growing, sealed));
+                    let frees = visit(&mut segment, true);
+                    drop(segment);
+                    if frees {
+                        freed();
+                    }
+                    break;
+                }
+                drop((growing, sealed));
+                if !held.read().has_deleted_rows() || std::time::Instant::now() >= give_up {
+                    let mut segment = held.write();
+                    visit(&mut segment, false);
+                    left += usize::from(segment.has_deleted_rows());
+                    break;
+                }
+                drop(held);
+                std::thread::sleep(SCAN_END_POLL);
+            }
         }
-        let sealed = self.sealed.read();
-        for segment_arc in sealed.iter() {
-            segment_arc
-                .write()
-                .compact_dead_tombstones(clear_checkpoint_mutations);
-        }
+        left
     }
 
     /// Count entities
@@ -5217,6 +5413,44 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(manager.cached_physical_root(2, || 30), 30);
+    }
+
+    #[test]
+    fn full_row_hints_drop_the_oldest_ones_only() {
+        let id = EntityId::new;
+        let mut hints = LiveRowVersionHints::default();
+        for row in 1..=25 {
+            hints.remember(id(row), id(row + 100), 10);
+            // The rows written last are always known, also right after a half
+            // was dropped.
+            for recent in row.saturating_sub(4).max(1)..=row {
+                assert_eq!(
+                    hints.get(id(recent)),
+                    Some(id(recent + 100)),
+                    "row {recent}"
+                );
+            }
+            assert!(hints.newer.len() + hints.older.len() <= 10);
+        }
+        assert_eq!(hints.get(id(1)), None);
+
+        // A newer version wins, also over one in the older half.
+        hints.remember(id(20), id(500), 10);
+        assert_eq!(hints.get(id(20)), Some(id(500)));
+
+        // A walk neither replaces a hint nor drops one.
+        let mut hints = LiveRowVersionHints::default();
+        for row in 1..=3 {
+            hints.remember(id(row), id(row + 100), 10);
+        }
+        assert!(hints.remember_walked(id(2), id(9), 10));
+        for row in 11..=15 {
+            assert!(hints.remember_walked(id(row), id(row + 100), 10));
+        }
+        assert!(!hints.remember_walked(id(16), id(116), 10));
+        assert_eq!(hints.get(id(2)), Some(id(102)));
+        assert_eq!(hints.get(id(15)), Some(id(115)));
+        assert_eq!(hints.get(id(16)), None);
     }
 
     #[test]
@@ -7430,6 +7664,275 @@ mod tests {
                 "mode={mode}"
             );
         }
+    }
+
+    /// VACUUM moves the rows of a segment. A query that reads it in batches
+    /// must still see every row once.
+    #[test]
+    fn a_scan_keeps_its_rows_while_vacuum_compacts() {
+        for sealed in [false, true] {
+            let manager = SegmentManager::new("users");
+            let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+            manager
+                .bulk_insert((1..=2_000).map(row).collect())
+                .expect("rows");
+            if sealed {
+                manager.seal_current().expect("seal");
+            }
+            let mut maintenance = manager.physical_scan_cursor();
+            let mut found = Vec::new();
+            let (mut batches, mut left) = (0, 0);
+            let complete = manager.scan_batches_where(
+                |_| true,
+                || true,
+                |batch| {
+                    found.extend(batch.iter().map(|row| row.id.raw()));
+                    batches += 1;
+                    if batches == 1 {
+                        for id in 1..=100 {
+                            manager.delete(EntityId::new(id)).expect("delete");
+                        }
+                        left = manager.compact_resident_tombstones(false);
+                    }
+                    true
+                },
+            );
+            assert!(complete && batches > 1, "sealed={sealed}");
+            assert_eq!(found, (1..=2_000).collect::<Vec<_>>(), "sealed={sealed}");
+            assert_eq!(left, 1, "sealed={sealed}");
+
+            // Without the query its memory comes back. A maintenance cursor
+            // doesn't keep it and still finds every row.
+            let before = manager.resident_bytes();
+            assert!(manager.has_deleted_rows());
+            assert_eq!(manager.compact_resident_tombstones(false), 0);
+            assert!(!manager.has_deleted_rows());
+            assert!(manager.resident_bytes() < before, "sealed={sealed}");
+            let mut left = HashSet::new();
+            while !maintenance.finished() {
+                left.extend(manager.physical_scan_batch(&mut maintenance, &mut 10_000));
+            }
+            assert_eq!(left.len(), 1_900, "sealed={sealed}");
+        }
+    }
+
+    /// While VACUUM waits for a long search, others write and read.
+    #[test]
+    fn a_waiting_vacuum_holds_nobody_up() {
+        let manager = SegmentManager::new("users");
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+        manager
+            .bulk_insert((1..=2_000).map(row).collect())
+            .expect("rows");
+        manager.seal_current().expect("seal");
+        manager
+            .bulk_insert((2_001..=4_000).map(row).collect())
+            .expect("rows");
+        manager
+            .delete_batch(&[1, 2_001].map(EntityId::new))
+            .expect("delete");
+        let mut batches = 0;
+        std::thread::scope(|scope| {
+            let mut vacuum = None;
+            manager.scan_batches_where(
+                |_| true,
+                || true,
+                |_| {
+                    batches += 1;
+                    if batches > 1 {
+                        return true;
+                    }
+                    let waiting = vacuum.insert(scope.spawn(|| {
+                        let wait = std::time::Duration::from_secs(600);
+                        manager.compact_resident_tombstones_within(wait, false)
+                    }));
+                    for id in 5_000..5_100 {
+                        manager.insert(row(id)).expect("insert");
+                        let old = EntityId::new(id - 2_990);
+                        assert!(manager.delete(old).expect("delete"));
+                        assert!(manager.get(EntityId::new(id)).is_some());
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    assert!(!waiting.is_finished(), "VACUUM waits for the search");
+                    true
+                },
+            );
+            let vacuum = vacuum.expect("one batch at least");
+            assert_eq!(vacuum.join().expect("VACUUM"), 0);
+        });
+        assert!(!manager.has_deleted_rows());
+        assert_eq!(manager.count(), 4_000 - 2);
+    }
+
+    /// The background cleanup keeps its position from one round to the next and
+    /// doesn't keep the segment. VACUUM may leave fewer rows than it passed.
+    #[test]
+    fn a_cleanup_goes_on_after_vacuum_removed_rows() {
+        for sealed in [false, true] {
+            let manager = SegmentManager::new("users");
+            let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+            manager
+                .bulk_insert((1..=4_000).map(row).collect())
+                .expect("rows");
+            if sealed {
+                manager.seal_current().expect("seal");
+            }
+            let mut cleanup = manager.physical_scan_cursor();
+            let mut passed = 0;
+            while passed < 3_000 {
+                passed += manager.physical_scan_batch(&mut cleanup, &mut 1_000).len();
+            }
+            let deleted: Vec<_> = (1..=3_500).map(EntityId::new).collect();
+            manager.delete_batch(&deleted).expect("delete");
+            manager.compact_resident_tombstones(false);
+
+            let mut left = HashSet::new();
+            while !cleanup.finished() {
+                left.extend(manager.physical_scan_batch(&mut cleanup, &mut 1_000));
+            }
+            let kept: HashSet<_> = (3_501..=4_000).map(EntityId::new).collect();
+            assert_eq!(left, kept, "sealed={sealed}");
+        }
+    }
+
+    /// A start restores rows one by one, a little out of order. They must not
+    /// need more memory than in the server that was stopped.
+    #[test]
+    fn restored_and_deleted_rows_give_back_memory() {
+        let mut config = ManagerConfig::default();
+        config.segment_config.max_entities = 4_000;
+        let manager = SegmentManager::with_config("users", config);
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+        let ids = || (2..=8_001).filter(|id| id % 1_000 != 0).map(|id| id ^ 1);
+        for id in ids() {
+            manager.restore_snapshot_entity(row(id)).expect("restore");
+        }
+        assert_eq!(manager.sealed.read().len(), 1);
+        assert!(manager.sealed.read()[0].read().all_rows_flat());
+        let mut seen = 0;
+        manager.for_each_entity(|_| {
+            seen += 1;
+            true
+        });
+        assert_eq!(seen, ids().count());
+        for id in ids() {
+            let found = manager.get_with(EntityId::new(id), |row| row.id.raw());
+            assert_eq!(found, Some(id));
+        }
+        assert!(manager.get(EntityId::new(2_001)).is_none());
+
+        let deleted: Vec<_> = ids().take(1_500).map(EntityId::new).collect();
+        manager.delete_batch(&deleted).expect("delete");
+        let before = manager.resident_bytes();
+        manager.free_replayed_deletes();
+        assert!(manager.resident_bytes() < before);
+        assert_eq!(manager.count(), ids().count() - deleted.len());
+        assert!(manager.get(deleted[0]).is_none());
+        let kept = EntityId::new(ids().nth(1_500).expect("row"));
+        assert!(manager.get(kept).is_some());
+    }
+
+    /// `VACUUM` at the memory limit has no room for a hash map next to the
+    /// rows it keeps, however the deleted rows are spread.
+    #[test]
+    fn vacuum_keeps_rows_flat_after_deletes_all_over_a_table() {
+        let mut config = ManagerConfig::default();
+        config.segment_config.max_entities = 4_000;
+        let manager = SegmentManager::with_config("users", config);
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+        for first in (1..=6_000).step_by(500) {
+            let rows = (first..first + 500).map(row).collect();
+            manager.bulk_insert(rows).expect("insert");
+        }
+        let deleted: Vec<_> = (1..=6_000)
+            .filter(|id| id % 2 == 0)
+            .map(EntityId::new)
+            .collect();
+        manager.delete_batch(&deleted).expect("delete");
+        assert_eq!(manager.compact_resident_tombstones(false), 0);
+
+        let (growing, sealed) = manager.segments_at_once();
+        for segment in growing.iter().chain(sealed.iter()) {
+            assert!(segment.read().all_rows_flat());
+        }
+        drop((growing, sealed));
+        for id in 1..=6_000 {
+            let found = manager.get_with(EntityId::new(id), |row| row.id.raw());
+            assert_eq!(found, (id % 2 == 1).then_some(id));
+        }
+
+        // The next rows find their place too.
+        for id in [6_001, 6_002, 6_010] {
+            manager.insert(row(id)).expect("insert");
+        }
+        manager
+            .bulk_insert((6_020..6_030).map(row).collect())
+            .expect("insert");
+        let mut seen = Vec::new();
+        manager.for_each_entity(|row| {
+            seen.push(row.id.raw());
+            true
+        });
+        seen.sort_unstable();
+        let kept = (1..=6_000).filter(|id| id % 2 == 1);
+        let wanted: Vec<u64> = kept
+            .chain([6_001, 6_002, 6_010])
+            .chain(6_020..6_030)
+            .collect();
+        assert_eq!(seen, wanted);
+        assert!(manager.get(EntityId::new(6_010)).is_some());
+        assert!(manager.get(EntityId::new(6_025)).is_some());
+    }
+
+    /// Eight writers with batches: no segment gets much larger than its limit,
+    /// and no write fails because another writer sealed the segment.
+    #[test]
+    fn batches_seal_a_full_segment_if_rows_stay_in_memory() {
+        let row = |id: u64| {
+            let columns = vec![Value::Integer(id as i64)];
+            UnifiedEntity::table_row(EntityId::new(id), "users", id, columns)
+        };
+        let new = |seal_between_batches| {
+            let mut config = ManagerConfig {
+                seal_between_batches,
+                ..ManagerConfig::default()
+            };
+            config.segment_config.max_entities = 500;
+            SegmentManager::with_config("users", config)
+        };
+
+        let manager = new(true);
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let manager = &manager;
+                scope.spawn(move || {
+                    for batch in 0..100 {
+                        let first = writer * 100_000 + batch * 21 + 1;
+                        let rows = (first..first + 20).map(row).collect();
+                        manager.bulk_insert(rows).expect("batch");
+                        manager.insert(row(first + 20)).expect("row");
+                    }
+                });
+            }
+        });
+        assert_eq!(manager.count(), 8 * 2_100);
+        assert_eq!(live_ids(&manager).len(), 8 * 2_100);
+        let (growing, sealed) = manager.segments_at_once();
+        assert!(sealed.len() >= 30, "{} segments", sealed.len());
+        for segment in growing.iter().chain(sealed.iter()) {
+            assert!(segment.read().live_entity_count() < 500 + 20);
+        }
+
+        let manager = new(false);
+        for first in [1, 1_001, 2_001] {
+            let rows = (first..first + 600).map(row).collect();
+            manager.bulk_insert(rows).expect("batch");
+        }
+        assert_eq!(
+            manager.stats().sealed_count,
+            0,
+            "only where it is asked for"
+        );
     }
 
     fn growing_tombstones_fixture() -> SegmentManager {
