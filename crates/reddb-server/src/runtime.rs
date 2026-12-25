@@ -2411,6 +2411,8 @@ pub(crate) mod owned_query_result;
 mod page_integrity_faults;
 #[cfg(test)]
 mod recovery_io_faults;
+#[cfg(test)]
+mod saved_views_tests;
 pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
 #[cfg(test)]
@@ -2457,6 +2459,7 @@ pub(crate) mod retention_sweeper;
 mod rls_catalog;
 pub(crate) mod rls_injection;
 mod rule_columns;
+mod saved_views;
 pub mod schema_diff;
 pub mod schema_vocabulary;
 pub(crate) mod score_sketch;

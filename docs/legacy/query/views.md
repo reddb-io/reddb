@@ -34,9 +34,8 @@ LEFT JOIN order_totals t ON t.user_id = u.id
 ORDER BY u.id;
 ```
 
-**The server forgets regular views when it stops.** Keep their `CREATE VIEW` statements and
-run them again after each start. Until then, a statement that reads the view fails with
-`404 not found`. Materialized views stay.
+Views stay after a restart, and the replicas get them too. Change them on the primary: a
+replica and a read-only server refuse `CREATE VIEW` and `DROP VIEW`.
 
 `CREATE OR REPLACE VIEW` changes the definition. The next query uses the new one:
 
@@ -193,7 +192,6 @@ that.
 
 ## Limitations
 
-- Regular views are gone after a restart. Create them again.
 - A view can't have an index. Create it on the table that the view reads.
 - `CREATE VIEW v WITH (security_barrier = true)` is a syntax error.
 
