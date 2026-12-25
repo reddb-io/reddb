@@ -5,6 +5,8 @@ rows, turns = int(sys.argv[1]), int(sys.argv[2]); shapes = [tuple(map(int, s.spl
 sys.argv = ["load", "0", str(WIRE), str(HTTP), "none"]
 from load import Wire, frame
 NOTE = "made up text that is as long as a short note, about eighty characters in a row ..."
+# NOTE_BYTES: a longer text in each row. KILL: the server is killed at the end of the load and starts again.
+NOTE = (NOTE * (int(os.environ.get("NOTE_BYTES", "0")) // len(NOTE) + 1))[:int(os.environ.get("NOTE_BYTES", "0")) or None]; KILL = bool(os.environ.get("KILL"))
 def cpu(p): f = open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split(); return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
 def io(p): return {k: int(v) for k, v in (l.split(": ") for l in open(f"/proc/{p}/io"))}["write_bytes"]
 def peak(p): return next(int(l.split()[1]) >> 10 for l in open(f"/proc/{p}/status") if l.startswith("VmHWM"))
@@ -30,7 +32,8 @@ def keep(log, name):
     if os.path.exists(log): os.makedirs("logs", exist_ok=True); gzip.open(f"logs/{name}.gz", "wb").write(open(log, "rb").read())
 def one(turn, clients, per, kind, name, red):
     D = tempfile.mkdtemp(prefix="shape-", dir="/tmp"); log = open(D + "/log", "ab"); env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=os.environ["BUDGET"], RUST_LOG="info"); ps = []
-    p = subprocess.Popen(["taskset", "-c", os.environ.get("SERVER_CPUS", "0,1"), red, "server", "--no-auth", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+    start = lambda: subprocess.Popen(["taskset", "-c", os.environ.get("SERVER_CPUS", "0,1"), red, "server", "--no-auth", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+    p = start()
     try:
         for _ in range(240):
             try: w = Wire(); break
@@ -47,7 +50,14 @@ def one(turn, clients, per, kind, name, red):
         for _ in ps: done += q.get(timeout=1500)
         done.sort(); end = done[-1][0]; lat = sorted(x for _, x in done); seconds = [0] * (int(end - t0) + 1)
         for t, _ in done: seconds[int(t - t0)] += per // 1000 or per / 1000
-        used, m = cpu(p.pid) - c, metrics(); saved = save(); wrote = io(p.pid) - d; top = peak(p.pid)
+        used, m = cpu(p.pid) - c, metrics(); saved = end if KILL else save(); wrote = io(p.pid) - d; top = peak(p.pid); again = wal = -1
+        if KILL:
+            p.kill(); p.wait(); wal = sum(os.path.getsize(os.path.join(a, f)) for a, _, fs in os.walk(D) for f in fs if "wal" in (a[len(D):] + f).lower()) >> 20; again = time.time(); p = start()
+            while True:
+                if p.poll() is not None or time.time() - again > 600: raise RuntimeError("no start after the kill")
+                try: w = Wire(); break
+                except (OSError, EOFError): time.sleep(.02)
+            w.s.settimeout(300); w.query(frame(f"SELECT code FROM t WHERE code = {rows - 1}")); again = round((time.time() - again) * 1e3)
         total = re.search(rb'"n":\s*(\d+)', w.query(frame("SELECT COUNT(*) AS n FROM t"))); right = bool(total) and int(total[1]) == rows
         files = sum(os.path.getsize(os.path.join(a, f)) for a, _, fs in os.walk(D) for f in fs if f != "log") >> 20
         text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read()); reasons = {}
@@ -56,7 +66,7 @@ def one(turn, clients, per, kind, name, red):
             if how: r = re.search(r'reason="?([^"]*?)"?(?: \w+=|$)', l); r = f"{how}: {r[1] if r else '?'}"; reasons[r] = reasons.get(r, 0) + 1
         took = [(int(m[2]), int(m[3])) for m in re.finditer(r'source="?([^" ]*)"? elapsed_ms=(\d+).*? rows=(\d+).*background checkpoint completed|background checkpoint completed.*?source="?([^" ]*)"? elapsed_ms=(\d+).*? rows=(\d+)', text) if m[2]] or [(int(m[1]), int(m[2])) for m in re.finditer(r'background checkpoint completed.*? elapsed_ms=(\d+).*? rows=(\d+)', text)]
         ten = lambda v: round(statistics.median(x for x, _ in v)) if v else -1
-        r = dict(first_ten_ms=ten(took[:10]), last_ten_ms=ten(took[-10:]), background=len(took), rows_each=round(statistics.median(x for _, x in took)) if took else -1, shape=f"{clients}x{per}", kind=kind, program=name, turn=turn, rows_per_s=round(rows / (end - t0)), until_saved=round(rows / (saved - t0)), wait_p50_ms=round(lat[len(lat) // 2] * 1e3), wait_p99_ms=round(lat[len(lat) * 99 // 100] * 1e3), longest_ms=round(lat[-1] * 1e3), bytes_per_row=round(wrote / rows), files_mib=files, peak_mib=top, cpus=round(used / (end - t0), 2), cpu_us_per_row=round(used * 1e6 / rows, 2), checkpoints=int(m.get("volume_delta_completed_total", -1)), room_waits=int(m.get("volume_delta_headroom_waits_total", -1)), room_wait_max_ms=int(m.get("volume_delta_headroom_wait_ms_max", -1)), hold_max_ms=int(m.get("lock_hold_ms_max", -1)), hold_total_ms=int(m.get("lock_hold_ms_total", -1)), aborted=int(m.get("volume_delta_off_lock_aborted_total", -1)), right=right)
+        r = dict(first_ten_ms=ten(took[:10]), last_ten_ms=ten(took[-10:]), background=len(took), rows_each=round(statistics.median(x for _, x in took)) if took else -1, shape=f"{clients}x{per}", kind=kind, program=name, turn=turn, rows_per_s=round(rows / (end - t0)), until_saved=round(rows / (saved - t0)), wait_p50_ms=round(lat[len(lat) // 2] * 1e3), wait_p99_ms=round(lat[len(lat) * 99 // 100] * 1e3), longest_ms=round(lat[-1] * 1e3), bytes_per_row=round(wrote / rows), files_mib=files, peak_mib=top, cpus=round(used / (end - t0), 2), cpu_us_per_row=round(used * 1e6 / rows, 2), checkpoints=int(m.get("volume_delta_completed_total", -1)), room_waits=int(m.get("volume_delta_headroom_waits_total", -1)), room_wait_max_ms=int(m.get("volume_delta_headroom_wait_ms_max", -1)), hold_max_ms=int(m.get("lock_hold_ms_max", -1)), hold_total_ms=int(m.get("lock_hold_ms_total", -1)), aborted=int(m.get("volume_delta_off_lock_aborted_total", -1)), right=right, restart_ms=again, wal_mib=wal)
         print("SHAPE", json.dumps(dict(r, each_checkpoint_ms=[x for x, _ in took], whole_copies=reasons, thousand_rows_each_second=seconds)), flush=True); return r
     except Exception as e:
         print("SHAPEFAIL", name, clients, per, kind, turn, repr(e)[:300], open(D + "/log", errors="replace").read()[-800:], flush=True)
@@ -70,7 +80,9 @@ for turn in range(turns):
             for name, red in order if turn % 2 == 0 else order[::-1]:
                 r = one(turn, clients, per, kind, name, os.path.abspath(red)); fails += not (r and r["right"])
                 if r: got.setdefault((r["shape"], kind, name), []).append(r)
-cols = ("rows_per_s", "until_saved", "longest_ms", "wait_p99_ms", "bytes_per_row", "files_mib", "peak_mib", "cpus", "cpu_us_per_row", "checkpoints", "room_wait_max_ms", "hold_max_ms", "hold_total_ms", "background", "rows_each", "first_ten_ms", "last_ten_ms")
+cols = ("rows_per_s", "until_saved", "longest_ms", "wait_p99_ms", "bytes_per_row", "files_mib", "peak_mib", "cpus", "cpu_us_per_row", "checkpoints", "room_wait_max_ms", "hold_max_ms", "hold_total_ms", "restart_ms", "wal_mib", "background", "rows_each", "first_ten_ms", "last_ten_ms")
 print("\n| shape | kind | program | " + " | ".join(cols) + " |\n|" + "---|" * (3 + len(cols)))
-for (s, k, n), v in got.items(): print(f"| {s} | {k} | {n} | " + " | ".join(f"{statistics.median(r[c] for r in v):g}" for c in cols) + " |")
+for (s, k, n), v in got.items():
+    if KILL: print("RESTART", s, k, n, "ms", sorted(r["restart_ms"] for r in v), "log MiB", [r["wal_mib"] for r in v])
+    print(f"| {s} | {k} | {n} | " + " | ".join(f"{statistics.median(r[c] for r in v):g}" for c in cols) + " |")
 print("END fails", fails); sys.exit(bool(fails))

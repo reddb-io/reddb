@@ -40,7 +40,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "red-${{ matrix.name }}", path: target/release-fast/red, retention-days: 14 }
   large:
-    name: Large INSERTs ${{ matrix.gib }} GiB, ${{ matrix.millions }} million rows
+    name: Large INSERTs ${{ matrix.gib }} GiB, ${{ matrix.millions }} million rows, ${{ matrix.what }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -49,6 +49,15 @@ jobs:
       matrix:
         gib: [1, 2, 8]
         millions: [1, 3]
+        what: [short rows]
+        include:
+          - { gib: 1, millions: 1, what: rows of 1 KB }
+          - { gib: 2, millions: 1, what: rows of 1 KB }
+          - { gib: 8, millions: 1, what: rows of 1 KB }
+          - { gib: 2, millions: 1, what: killed }
+          - { gib: 8, millions: 1, what: killed }
+          - { gib: 2, millions: 1, what: killed with rows of 1 KB }
+          - { gib: 8, millions: 1, what: killed with rows of 1 KB }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Measure
@@ -61,7 +70,10 @@ jobs:
           for n in base slices mid wide; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
           chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 5 ]
           lscpu | grep "Model name"; free -m | head -2
-          BUDGET=$((${{ matrix.gib }} << 30)) SERVER_CPUS=0-3 CLIENT_CPUS="{0, 1, 2, 3}" python3 -u shapes.py ${{ matrix.millions }}000000 4 4x10000,16x1000 key,index v26=./red-v26 base=./red-base slices=./red-slices mid=./red-mid wide=./red-wide
+          what='${{ matrix.what }}'; shapes=4x10000,16x1000 kinds=key,index
+          case "$what" in *1\ KB) export NOTE_BYTES=1000; shapes=4x2000,16x1000;; esac
+          case "$what" in killed*) export KILL=1;; esac
+          BUDGET=$((${{ matrix.gib }} << 30)) SERVER_CPUS=0-3 CLIENT_CPUS="{0, 1, 2, 3}" python3 -u shapes.py ${{ matrix.millions }}000000 4 $shapes $kinds v26=./red-v26 base=./red-base slices=./red-slices mid=./red-mid wide=./red-wide
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "logs-large-${{ matrix.gib }}-${{ matrix.millions }}", path: logs, retention-days: 30, if-no-files-found: ignore }
+        with: { name: "logs-large-${{ matrix.gib }}-${{ matrix.millions }}-${{ matrix.what }}", path: logs, retention-days: 30, if-no-files-found: ignore }
