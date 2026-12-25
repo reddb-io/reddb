@@ -294,6 +294,14 @@ class Main:
                                 "-iex", "set auto-load safe-path /", "-p", str(server.process.pid), "-batch", "-ex", "set pagination off",
                                 "-ex", "thread apply all bt 60", "-ex", "thread apply all info registers rip rax rdi rsi rdx r10"],
                                stdout=file, stderr=subprocess.STDOUT, timeout=300)
+                # Threads that wait for a lock can't be unwound. The return addresses in their stack name the callers.
+                words = subprocess.run(["sudo", "gdb", "-iex", "set debug-file-directory /nowhere", "-iex", "set debuginfod enabled off",
+                                        "-iex", "set auto-load safe-path /", "-p", str(server.process.pid), "-batch", "-ex", "set pagination off",
+                                        "-ex", "set print asm-demangle on", "-ex", "set max-value-size unlimited",
+                                        *(part for thread in range(1, 41) for part in ("-ex", f"thread apply {thread} -s x/3000ga $rsp"))],
+                                       capture_output=True, text=True, errors="replace", timeout=600).stdout
+                kept = [line for line in words.splitlines() if line.startswith("Thread ") or "reddb" in line or "parking_lot" in line]
+                print("RETURN ADDRESSES", *kept, sep=chr(10), file=file)
             time.sleep(3)
 
     def follow(self, line, replica, states):
