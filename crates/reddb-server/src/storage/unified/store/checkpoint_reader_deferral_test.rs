@@ -2780,3 +2780,278 @@ fn unbounded_deferral() {
     let reopened = open_profile(&path, Profile::Unbounded);
     expect(&reopened, "unbounded, reopened");
 }
+
+/// A read of all of `ratings` as of the moment it starts. It stops on its first
+/// base row until released, then goes on slowly.
+#[cfg(target_os = "linux")]
+struct LongRead {
+    release: mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<Vec<(i64, i64)>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LongRead {
+    fn start(runtime: &RedDBRuntime) -> Self {
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection("ratings")
+            .expect("ratings");
+        assert!(manager.has_backing(), "the table must be read from disk");
+        // Not on a row in memory: see `HeldScan::start_on`.
+        let mut resident = std::collections::HashSet::new();
+        manager.for_each_entity(|entity| {
+            resident.insert(entity.id);
+            true
+        });
+        let (snapshot, retention) = runtime.snapshot_manager().fresh_retained_snapshot();
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // The cleanup keeps every version this read may still need.
+            let _retention = retention;
+            let schema = manager.column_schema();
+            let position = |name: &str| {
+                schema
+                    .as_deref()
+                    .and_then(|columns| columns.iter().position(|column| column == name))
+                    .expect("column")
+            };
+            let (id_at, score_at) = (position("id"), position("score"));
+            let mut rows = Vec::new();
+            let mut stopped = false;
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    if !resident.contains(&entity.id) {
+                        if !stopped {
+                            stopped = true;
+                            entered.send(()).expect("the test waits for the read");
+                            // A cleanup or a save that waits for the read
+                            // would otherwise wait for good.
+                            assert_ne!(
+                                release_rx.recv_timeout(Duration::from_secs(120)),
+                                Err(mpsc::RecvTimeoutError::Timeout),
+                                "something waited for the read"
+                            );
+                        } else if rows.len() % 256 == 0 {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    if snapshot.sees(entity.xmin, entity.xmax) {
+                        let row = entity.data.as_row().expect("table row");
+                        let value = |name: &str, at: usize| {
+                            integer(row.get_field(name).or_else(|| row.columns.get(at)))
+                        };
+                        rows.push((value("id", id_at), value("score", score_at)));
+                    }
+                    true
+                })
+                .expect("long read");
+            rows.sort_unstable();
+            rows
+        });
+        entered_rx.recv().expect("the read began");
+        Self { release, thread }
+    }
+
+    fn release(&self) {
+        self.release.send(()).expect("the read is stopped");
+    }
+
+    fn finish(self) -> Vec<(i64, i64)> {
+        self.thread.join().expect("long read")
+    }
+}
+
+/// The rows of `ratings` as `LongRead` returns them.
+#[cfg(target_os = "linux")]
+fn ratings_of(model: &Model) -> Vec<(i64, i64)> {
+    model["ratings"]
+        .iter()
+        .map(|(id, (score, _))| (*id, *score))
+        .collect()
+}
+
+/// A long read, the cleanup of old row versions and saves, all at once. The
+/// read must return the table as it was when the read began. Then the process
+/// is killed: after the read, or inside a save that runs beside another read.
+#[cfg(target_os = "linux")]
+fn long_read_beside_cleanup_and_saves(directory: &Path, stage: &str, deadline: &Deadline) {
+    const READ_ROWS: i64 = 20_000;
+    let runtime = open(&directory.join("store.rdb"));
+    let mut scenario = Scenario {
+        runtime: &runtime,
+        model: Model::new(),
+    };
+    scenario.create("ratings");
+    scenario.create("side");
+    scenario.sql("CREATE INDEX ratings_score ON ratings (score)");
+    scenario.insert("ratings", 0..READ_ROWS, |id| id % 7);
+    scenario.insert("side", 0..500, |id| id % 5);
+    // Old versions that a save has put into the base ...
+    scenario.add_score("ratings", 8_000..8_200, 100);
+    runtime.checkpoint().expect("baseline checkpoint");
+    // ... and some that are only in memory, all ahead of where the read stops.
+    // Their copies in the base still look like current rows.
+    scenario.add_score("ratings", 12_000..12_400, 100);
+    scenario.delete("ratings", 19_000..19_300);
+
+    let manager = runtime
+        .db()
+        .store()
+        .get_collection("ratings")
+        .expect("ratings");
+    // Runs the cleanup until only `rows` rows are left of the table.
+    let clean_up_to = |rows: usize, what: &str| {
+        let started = Instant::now();
+        while manager.count() > rows && started.elapsed() < Duration::from_secs(60) {
+            runtime.try_reclaim_history_burst_for_test();
+        }
+        assert_eq!(manager.count(), rows, "{what}");
+    };
+
+    deadline.step("the read begins");
+    let at_the_start = ratings_of(&scenario.model);
+    let live = at_the_start.len();
+    assert!(
+        manager.count() > live,
+        "there must be something to clean up"
+    );
+    let read = LongRead::start(&runtime);
+    deadline.step("cleanup beside the stopped read");
+    clean_up_to(live, "versions from before the read");
+    // Changes the read must not see. Their old versions must stay for it.
+    scenario.add_score("ratings", 10_000..10_300, 1_000);
+    scenario.delete("ratings", 5_000..5_200);
+    scenario.insert("ratings", READ_ROWS..READ_ROWS + 100, |_| 3);
+    let with_old_versions = live + 300 + 100;
+    assert_eq!(manager.count(), with_old_versions);
+    for _ in 0..4 {
+        runtime.try_reclaim_history_burst_for_test();
+    }
+    assert_eq!(
+        manager.count(),
+        with_old_versions,
+        "the cleanup took versions the read still needs"
+    );
+    deadline.step("saves beside the stopped read");
+    for round in 0..2 {
+        scenario.add_score("ratings", 15_000..15_050, 1_000);
+        scenario.add_score("side", 0..100, 10 + round);
+        runtime.checkpoint().expect("save beside the read");
+    }
+
+    deadline.step("cleanup and saves beside the running read");
+    read.release();
+    let mut rounds = 0;
+    while rounds == 0 || !read.thread.is_finished() {
+        scenario.add_score("ratings", 17_000..17_020, 1);
+        runtime.try_reclaim_history_burst_for_test();
+        runtime.checkpoint().expect("save beside the running read");
+        rounds += 1;
+    }
+    let answer = read.finish();
+    if answer != at_the_start {
+        let first = answer
+            .iter()
+            .zip(&at_the_start)
+            .position(|(found, expected)| found != expected);
+        panic!(
+            "the read returned {} rows, there were {} when it began; first difference at {first:?}: {:?} vs {:?}",
+            answer.len(),
+            at_the_start.len(),
+            first.map(|index| answer[index]),
+            first.map(|index| at_the_start[index]),
+        );
+    }
+    verify(&runtime, &scenario.model, "after the read");
+
+    deadline.step("the last changes and the kill");
+    let point = match stage {
+        "after" => {
+            // The read is over: nothing keeps the old versions any more.
+            clean_up_to(scenario.model["ratings"].len(), "all old versions");
+            scenario.save(directory);
+            kill_now();
+        }
+        "published" => "published",
+        "cut" => "cut",
+        other => panic!("unknown stage {other}"),
+    };
+    scenario.add_score("ratings", 1_000..1_100, 500);
+    let _second_read = LongRead::start(&runtime);
+    // Everything replaced before the second read goes beside it.
+    clean_up_to(
+        scenario.model["ratings"].len(),
+        "versions from before the second read",
+    );
+    scenario.add_score("ratings", 1_050..1_150, 500);
+    scenario.save(directory);
+    arm_checkpoint_kill(Some(point));
+    runtime.checkpoint().expect("save");
+    panic!("the kill at {point} was not reached");
+}
+
+#[cfg(target_os = "linux")]
+fn long_read_stage(test: &'static str, stage: &str) {
+    const CHILD: &str = "REDDB_TEST_LONG_READ_DIR";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let deadline = Deadline::new("long read child", Duration::from_secs(400));
+        long_read_beside_cleanup_and_saves(Path::new(&directory), stage, &deadline);
+        return;
+    }
+    let deadline = Deadline::new(test, Duration::from_secs(600));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            &format!("storage::unified::store::checkpoint_delta::reader_deferral_tests::{test}"),
+            "--nocapture",
+        ])
+        .env(CHILD, directory.path())
+        .output()
+        .expect("long read child");
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "{stage}: {:?}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let model = load_model(directory.path());
+    let path = directory.path().join("store.rdb");
+    let tables: Vec<String> = model.keys().cloned().collect();
+    for start in ["recovered", "reopened"] {
+        deadline.step(start);
+        let context = format!("killed {stage}, {start}");
+        let runtime = open(&path);
+        let health = runtime.db().health();
+        assert!(health.is_healthy(), "{context}: {:?}", health.issues);
+        verify(&runtime, &model, &context);
+        check_invariants(&runtime, &tables, &context);
+        runtime.checkpoint().expect("checkpoint");
+        verify(&runtime, &model, &format!("{context}, saved"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_read_beside_cleanup_and_saves_then_a_kill() {
+    long_read_stage("a_long_read_beside_cleanup_and_saves_then_a_kill", "after");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kill_once_a_save_beside_a_long_read_is_published() {
+    long_read_stage(
+        "a_kill_once_a_save_beside_a_long_read_is_published",
+        "published",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kill_once_a_save_beside_a_long_read_cut_the_wal() {
+    long_read_stage("a_kill_once_a_save_beside_a_long_read_cut_the_wal", "cut");
+}
