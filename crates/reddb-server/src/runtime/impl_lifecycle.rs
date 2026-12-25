@@ -1102,6 +1102,7 @@ impl RedDBRuntime {
         if options.mode.is_persistent() {
             runtime.heal_legacy_uuid_unique()?;
             runtime.move_old_sketches()?;
+            runtime.repair_keyword_indexes();
         }
         if matches!(
             options.replication.role,
