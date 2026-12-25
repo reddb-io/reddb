@@ -2371,6 +2371,7 @@ impl RuntimeBtreeIndex {
             .map_err(|error| StoreError::Serialization(error.to_string()))?;
         // Admission precedes publication/source locks; the returned owner keeps
         // candidate memory charged through result assembly and error paths.
+        let waiting = super::trial_times::time(0);
         let _publication = match store.vault_publication_lock.try_lock() {
             Some(guard) => guard,
             // A walk of groups reads a few rows per group, never the range.
@@ -2389,6 +2390,8 @@ impl RuntimeBtreeIndex {
                 store.vault_publication_lock.lock()
             }
         };
+        drop(waiting);
+        let _held = super::trial_times::time(1);
         let Some(index) = self.postings(&store, &manager, true) else {
             return Ok(None);
         };

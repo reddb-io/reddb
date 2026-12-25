@@ -88,17 +88,22 @@ pub(super) fn candidates(
     if !usable(context) {
         return None;
     }
+    let _all = super::trial_times::time(5);
     let generation = indexes.unlisted_mutation_generation(table)?;
+    let publications = super::trial_times::time(2);
     if !indexes.await_insert_publications(table, Some(&context.snapshot))
         || !indexes.await_update_publications(table, &context.snapshot)
     {
         return None;
     }
+    drop(publications);
     let found = {
+        let _lookup = super::trial_times::time(3);
         let _reads_list = ReadsList::enter(&context.manager);
         // The read of the table reports an error, if there is one.
         lookup().ok().flatten()?
     };
+    let listed = super::trial_times::time(4);
     // Each of these costs a separate read of its row.
     let closed = context.manager.closed_since(
         &context.snapshot,
@@ -111,6 +116,9 @@ pub(super) fn candidates(
     {
         return None;
     }
+    drop(listed);
+    super::trial_times::add(6, found.len());
+    super::trial_times::add(7, closed.len());
     let mut ids = Vec::with_capacity(found.len() + closed.len());
     ids.extend_from_slice(&found);
     ids.extend(closed);
