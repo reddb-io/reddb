@@ -538,51 +538,59 @@ fn a_joined_view_or_cte_runs_its_own_subqueries() {
     }
 }
 
-/// The scan of a nested SELECT has no EXISTS and would keep no row. NOT IN then
-/// accepted every row of a JOIN (B-425).
+/// A nested SELECT with EXISTS kept no row, so NOT IN accepted every row of a
+/// JOIN (B-425).
 #[test]
-fn exists_in_a_nested_select_is_an_error() {
-    let runtime = runtime();
+fn exists_in_a_nested_select_picks_its_rows() {
     let nested = "SELECT pid FROM pick WHERE EXISTS (SELECT 1 FROM dep)";
     let own_row = "SELECT pid FROM pick WHERE EXISTS (SELECT 1 FROM ev WHERE ev.eid = pick.pid)";
-    rows(&runtime, &format!("CREATE VIEW v_exists AS {own_row}"));
+    let no_match = "SELECT pid FROM pick WHERE NOT EXISTS (SELECT 1 FROM nothing)";
     let joined = format!("SELECT e.id FROM {JOINED} WHERE e.id NOT IN");
-    let mut refused = vec![
-        format!("DELETE FROM emp WHERE id NOT IN ({nested})"),
+    let runtime_with_view = || {
+        let runtime = runtime();
+        rows(&runtime, &format!("CREATE VIEW v_exists AS {own_row}"));
+        runtime
+    };
+    let runtime = runtime_with_view();
+    for sql in [
         format!("SELECT pid FROM ({own_row}) q"),
         format!("WITH q AS ({own_row}) SELECT pid FROM q"),
+        "SELECT * FROM v_exists".to_string(),
         "SELECT e.id FROM emp e JOIN v_exists y ON e.id = y.pid".to_string(),
         "SELECT e.id FROM v_exists y JOIN emp e ON y.pid = e.id".to_string(),
-    ];
-    let no_match = "SELECT pid FROM pick WHERE NOT EXISTS (SELECT 1 FROM nothing)";
-    for keep in [nested, no_match, "SELECT pid FROM v_exists"] {
-        refused.push(format!("{joined} ({keep})"));
-        refused.push(format!("DELETE FROM emp WHERE id IN ({joined} ({keep}))"));
-        refused.push(format!(
-            "UPDATE emp SET dept = 0 WHERE id IN ({joined} ({keep}))"
-        ));
-        refused.push(format!("INSERT INTO nothing (pid) {joined} ({keep})"));
+    ] {
+        assert_eq!(sorted(rows(&runtime, &sql)), ["1", "3"], "{sql}");
     }
-    let all = "SELECT id, dept FROM emp";
-    let before = sorted(rows(&runtime, all));
-    for sql in refused {
-        let error = answer(&runtime, &sql, &[]).expect_err(&sql);
-        // An UPDATE refuses the view before it looks inside.
-        let reason = if sql.starts_with("UPDATE") && sql.contains("v_exists") {
-            "the view 'v_exists'"
-        } else {
-            "EXISTS in the WHERE"
-        };
-        assert!(error.contains(reason), "{sql}: {error}");
-        assert_eq!(sorted(rows(&runtime, all)), before, "{sql}");
-        assert!(
-            rows(&runtime, "SELECT pid FROM nothing").is_empty(),
-            "{sql}"
-        );
+    for keep in [nested, own_row, no_match, "SELECT pid FROM v_exists"] {
+        let sql = format!("{joined} ({keep})");
+        assert_eq!(rows(&runtime, &sql), ["2"], "{sql}");
+        for (write, read, left) in [
+            (
+                format!("DELETE FROM emp WHERE id NOT IN ({keep})"),
+                "SELECT id FROM emp",
+                &["1", "3"][..],
+            ),
+            (
+                format!("DELETE FROM emp WHERE id IN ({joined} ({keep}))"),
+                "SELECT id FROM emp",
+                &["1", "3", "4"],
+            ),
+            (
+                format!("UPDATE emp SET dept = 0 WHERE id IN ({joined} ({keep}))"),
+                "SELECT id FROM emp WHERE dept = 0",
+                &["2"],
+            ),
+            (
+                format!("INSERT INTO nothing (pid) {joined} ({keep})"),
+                "SELECT pid FROM nothing",
+                &["2"],
+            ),
+        ] {
+            let runtime = runtime_with_view();
+            rows(&runtime, &write);
+            assert_eq!(sorted(rows(&runtime, read)), left, "{write}");
+        }
     }
-    // Outside a nested SELECT it works.
-    let view = rows(&runtime, "SELECT * FROM v_exists");
-    assert_eq!(sorted(view), ["1", "3"]);
     let outer = "SELECT id FROM emp WHERE EXISTS (SELECT 1 FROM ev WHERE ev.eid = emp.id)";
     assert_eq!(sorted(rows(&runtime, outer)), ["1", "2", "3"]);
     let unused = "DELETE FROM emp WHERE NOT EXISTS (SELECT 1 FROM ev WHERE ev.eid = emp.id)";

@@ -50,7 +50,7 @@ pub(crate) use super::impl_config_secret::{
     seed_storage_deploy_config, show_config_json_result,
 };
 pub(super) use super::impl_core_outer_scope::{
-    first_column_values, query_references_outer_scope, OuterScope,
+    derived_row, first_column_values, names_outer_scope, table_scopes, OuterScope,
 };
 pub(crate) use super::impl_core_result_cache_scopes::collect_table_refs;
 pub(super) use super::impl_core_result_cache_scopes::query_expr_result_cache_scopes;
@@ -3401,11 +3401,58 @@ impl RedDBRuntime {
         // Under the same lock as the rewrite: a view replaced in between could
         // make it endless.
         nesting::check_views(&expr, &views).map_err(RedDBError::Query)?;
-        Ok(Self::rewrite_view_refs_inner(&views, expr))
+        Ok(self.rewrite_view_refs_inner(&views, expr))
     }
 
-    fn rewrite_view_refs_inner(views: &nesting::Views, expr: QueryExpr) -> QueryExpr {
-        use reddb_rql::ast::{Filter, TableSource};
+    /// `join` is `statement` or a join inside it.
+    fn replace_views_in_join(
+        &self,
+        views: &nesting::Views,
+        join: &mut reddb_rql::ast::JoinQuery,
+        statement: &QueryExpr,
+    ) {
+        for side in [&mut join.left, &mut join.right] {
+            let body = match side.as_mut() {
+                QueryExpr::Join(inner) => {
+                    self.replace_views_in_join(views, inner, statement);
+                    continue;
+                }
+                QueryExpr::Table(table)
+                    if matches!(table.source, None | Some(TableSource::Name(_))) =>
+                {
+                    self.view_body(views, &table.table)
+                }
+                _ => None,
+            };
+            **side = match ((**side).clone(), body) {
+                (QueryExpr::Table(table), Some(body)) => super::view_select::join_view(
+                    table,
+                    body,
+                    statement,
+                    &|nested| self.names_from_around(nested),
+                    &|table, name| self.may_have_column(table, name),
+                ),
+                (other, _) => self.rewrite_view_refs_inner(views, other),
+            };
+        }
+    }
+
+    /// The SELECT of the view `name`, with the views it reads replaced too.
+    fn view_body(&self, views: &nesting::Views, name: &str) -> Option<QueryExpr> {
+        let view = views.get(name)?;
+        // Issue #594 slice 9b — materialized views are read
+        // from their backing collection, not by substituting
+        // the body: the normal table-read path resolves
+        // `SELECT FROM v` against the collection provisioned at
+        // CREATE time.
+        if view.materialized {
+            return None;
+        }
+        Some(self.rewrite_view_refs_inner(views, (*view.query).clone()))
+    }
+
+    fn rewrite_view_refs_inner(&self, views: &nesting::Views, expr: QueryExpr) -> QueryExpr {
+        use reddb_rql::ast::TableSource;
         match expr {
             QueryExpr::Table(mut tq) => {
                 // 1. If the TableSource is a subquery, recurse into it so
@@ -3414,12 +3461,12 @@ impl RedDBRuntime {
                 //    "__subq_NNNN" sentinel) stays as-is so callers that
                 //    read it keep compiling.
                 if let Some(TableSource::Subquery(body)) = &mut tq.source {
-                    **body = Self::rewrite_view_refs_inner(views, (**body).clone());
+                    **body = self.rewrite_view_refs_inner(views, (**body).clone());
                     return QueryExpr::Table(tq);
                 }
                 if let Some(TableSource::SetOperation { left, right, .. }) = &mut tq.source {
-                    **left = Self::rewrite_view_refs_inner(views, (**left).clone());
-                    **right = Self::rewrite_view_refs_inner(views, (**right).clone());
+                    **left = self.rewrite_view_refs_inner(views, (**left).clone());
+                    **right = self.rewrite_view_refs_inner(views, (**right).clone());
                     return QueryExpr::Table(tq);
                 }
                 if matches!(
@@ -3436,76 +3483,16 @@ impl RedDBRuntime {
                 // 2. Restore the source field (took it above for match).
                 // When the source was `None` or `TableSource::Name(_)`, the
                 // real lookup key is `tq.table` — check the view registry.
-                let Some(view) = views.get(&tq.table) else {
-                    return QueryExpr::Table(tq);
-                };
-
-                // Issue #594 slice 9b — materialized views are read
-                // from their backing collection, not by substituting
-                // the body. Returning the TableQuery as-is lets the
-                // normal table-read path resolve `SELECT FROM v`
-                // against the collection provisioned at CREATE time.
-                if view.materialized {
-                    return QueryExpr::Table(tq);
-                }
-
-                // Recurse into the view body — views may reference other
-                // views. The recursion yields the final QueryExpr we need
-                // to merge the outer's filter / limit / offset into.
-                let inner_expr = Self::rewrite_view_refs_inner(views, (*view.query).clone());
-                if !tq.distinct_on.is_empty() || !tq.grouping_sets.is_empty() {
-                    tq.source = Some(TableSource::Subquery(Box::new(inner_expr)));
-                    return QueryExpr::Table(tq);
-                }
-
-                // Phase 5: when the body is a Table we merge the outer
-                // TableQuery's WHERE / LIMIT / OFFSET into it so stacked
-                // views filter recursively. Non-table bodies (Search,
-                // Ask, Vector, Graph, Hybrid) can't meaningfully combine
-                // with an outer Table query today — return the body
-                // verbatim; outer predicates are lost. Full projection
-                // merge lands in Phase 5.2.
-                match inner_expr {
-                    QueryExpr::Table(mut inner_tq) => {
-                        if let Some(outer_filter) = tq.filter.take() {
-                            inner_tq.filter = Some(match inner_tq.filter.take() {
-                                Some(existing) => {
-                                    Filter::And(Box::new(existing), Box::new(outer_filter))
-                                }
-                                None => outer_filter,
-                            });
-                            // Keep the `Expr` form in lock-step with the
-                            // merged `Filter`. The executor prefers
-                            // `where_expr` and nulls `filter` when it is
-                            // present (see `execute_query_inner`), so a
-                            // stacked view whose outer predicate was only
-                            // merged into `filter` would silently drop that
-                            // predicate at eval time (#635).
-                            inner_tq.where_expr = inner_tq
-                                .filter
-                                .as_ref()
-                                .map(reddb_rql::sql_lowering::filter_to_expr);
-                        }
-                        if let Some(outer_limit) = tq.limit {
-                            inner_tq.limit = Some(match inner_tq.limit {
-                                Some(existing) => existing.min(outer_limit),
-                                None => outer_limit,
-                            });
-                        }
-                        if let Some(outer_offset) = tq.offset {
-                            inner_tq.offset = Some(match inner_tq.offset {
-                                Some(existing) => existing + outer_offset,
-                                None => outer_offset,
-                            });
-                        }
-                        QueryExpr::Table(inner_tq)
-                    }
-                    other => other,
+                match self.view_body(views, &tq.table) {
+                    Some(body) => super::view_select::select_from_view(tq, body, &|nested| {
+                        self.names_from_around(nested)
+                    }),
+                    None => QueryExpr::Table(tq),
                 }
             }
             QueryExpr::Join(mut jq) => {
-                jq.left = Box::new(Self::rewrite_view_refs_inner(views, *jq.left));
-                jq.right = Box::new(Self::rewrite_view_refs_inner(views, *jq.right));
+                let statement = QueryExpr::Join(jq.clone());
+                self.replace_views_in_join(views, &mut jq, &statement);
                 QueryExpr::Join(jq)
             }
             // Other variants don't carry nested QueryExpr that can reference
@@ -3525,7 +3512,13 @@ impl RedDBRuntime {
         // which silently broke `SELECT * FROM components(g)` — the TVF
         // dispatch downstream keys off `TableSource::Function` and never
         // fired. Restore any non-subquery source unchanged (issue #795).
+        super::view_select::name_columns(&mut table, false);
         match table.source.take() {
+            Some(TableSource::Subquery(inner))
+                if self.runs_as_statement(&inner) || self.reads_row_in_subquery(&table) =>
+            {
+                table.source = Some(self.materialize_subquery(*inner)?);
+            }
             Some(TableSource::Subquery(inner)) => {
                 let inner = self.resolve_select_expr_subqueries(*inner, frame)?;
                 table.source = Some(TableSource::Subquery(Box::new(inner)));
@@ -3575,9 +3568,12 @@ impl RedDBRuntime {
             other => table.source = other,
         }
 
-        if matches!(table.source, Some(TableSource::Values { .. })) {
-            if let Some(resolved) = self.resolve_values_subqueries(&table, frame)? {
-                return Ok(resolved);
+        if matches!(table.source, Some(TableSource::Values { .. }))
+            && self.reads_row_in_subquery(&table)
+        {
+            self.filter_values_by_row(&mut table, frame)?;
+            if self.reads_row_in_subquery(&table) {
+                return self.project_values_by_row(&table, frame);
             }
         }
         let outer = QueryExpr::Table(table.clone());
@@ -3614,6 +3610,41 @@ impl RedDBRuntime {
             }
         }
         Ok(table)
+    }
+
+    /// A SELECT in FROM runs on the table scan, which has no joins, `EXISTS`,
+    /// correlated subqueries, virtual columns or `red.*` tables.
+    fn runs_as_statement(&self, query: &QueryExpr) -> bool {
+        let QueryExpr::Table(table) = query else {
+            return true;
+        };
+        let mut nested = false;
+        super::having_exists::visit_table_exists(table, |_| nested = true);
+        for item in &table.select_items {
+            if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+                    nested |= matches!(part, reddb_rql::ast::Expr::Subquery { .. });
+                });
+            }
+        }
+        nested
+            || super::red_schema::is_virtual_table(&table.table)
+            || self
+                .db()
+                .collection_contract_arc(&table.table)
+                .is_some_and(|contract| {
+                    super::virtual_columns::contract_has_virtual_generated_columns(&contract)
+                })
+    }
+
+    /// Runs a SELECT in FROM on its own, with its rights and row policies.
+    fn materialize_subquery(&self, query: QueryExpr) -> RedDBResult<TableSource> {
+        let result = self.execute_query_expr(query)?.result;
+        super::materialization_limit::guard(&self.db(), "subquery", result.records.len())?;
+        super::query_budget::charge(u64::try_from(result.records.len()).unwrap_or(u64::MAX))?;
+        let columns = result.columns.clone();
+        let rows = recursive_cte_values(result, columns.len())?;
+        Ok(TableSource::Values { columns, rows })
     }
 
     fn materialize_unnest(
@@ -3731,33 +3762,81 @@ impl RedDBRuntime {
         }
     }
 
-    fn resolve_values_subqueries(
+    /// Whether a nested SELECT in WHERE or in the select list depends on the row.
+    fn reads_row_in_subquery(&self, table: &TableQuery) -> bool {
+        let scopes = table_scopes(table);
+        table
+            .where_expr
+            .iter()
+            .chain(table.select_items.iter().filter_map(|item| match item {
+                reddb_rql::ast::SelectItem::Expr { expr, .. } => Some(expr),
+                reddb_rql::ast::SelectItem::Wildcard => None,
+            }))
+            .any(|expr| self.reads_outer_row(expr, &scopes))
+    }
+
+    /// Applies a WHERE with nested SELECTs that depend on the row.
+    fn filter_values_by_row(
+        &self,
+        table: &mut TableQuery,
+        frame: &dyn super::statement_frame::ReadFrame,
+    ) -> RedDBResult<()> {
+        let relation = table.alias.clone().unwrap_or_else(|| table.table.clone());
+        let mut one_row = TableQuery::new(&table.table);
+        one_row.alias = table.alias.clone();
+        let Some(TableSource::Values { columns, rows }) = &mut table.source else {
+            return Ok(());
+        };
+        let Some(predicate) = &table.where_expr else {
+            return Ok(());
+        };
+        let outer = derived_row(&relation, columns);
+        let outer = OuterScope::of([&outer]);
+        let mut kept = Vec::new();
+        for row in std::mem::take(rows) {
+            let mut predicate = predicate.clone();
+            self.bind_outer_row(&mut predicate, &relation, columns, &row, frame)?;
+            one_row.where_expr = Some(self.resolve_where_subqueries(predicate, &outer, frame)?);
+            one_row.source = Some(TableSource::Values {
+                columns: columns.clone(),
+                rows: vec![row.clone()],
+            });
+            let result = execute_runtime_table_query(
+                &self.inner.db.snapshot(),
+                &one_row,
+                Some(&self.inner.index_store),
+            )?;
+            if !result.records.is_empty() {
+                kept.push(row);
+            }
+        }
+        *rows = kept;
+        table.where_expr = None;
+        table.filter = None;
+        Ok(())
+    }
+
+    /// Runs a select list with nested SELECTs that depend on the row.
+    fn project_values_by_row(
         &self,
         table: &TableQuery,
         frame: &dyn super::statement_frame::ReadFrame,
-    ) -> RedDBResult<Option<TableQuery>> {
+    ) -> RedDBResult<TableQuery> {
         use reddb_rql::ast::{Expr, SelectItem};
         let Some(TableSource::Values { columns, rows }) = &table.source else {
-            return Ok(None);
+            return Ok(table.clone());
         };
-        let mut has_subquery = false;
-        reddb_engine::query::parameters::visit_query_expr(
-            &QueryExpr::Table(table.clone()),
-            &mut |expr| {
-                has_subquery |= matches!(expr, Expr::Subquery { .. });
-            },
-        );
-        if !has_subquery {
-            return Ok(None);
-        }
         if !table.group_by.is_empty()
             || !table.grouping_sets.is_empty()
             || !table.distinct_on.is_empty()
             || table.having.is_some()
             || !table.order_by.is_empty()
+            || reddb_engine::query::runtime::aggregation::has_aggregate_projections(
+                &reddb_rql::sql_lowering::effective_table_projections(table),
+            )
         {
             return Err(RedDBError::Query(
-                "GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"
+                "aggregates, GROUP BY, HAVING and ORDER BY are unsupported with correlated VALUES projections"
                     .into(),
             ));
         }
@@ -3782,6 +3861,9 @@ impl RedDBRuntime {
         template.limit = None;
         template.offset = None;
         template.distinct = false;
+        let relation = table.alias.clone().unwrap_or_else(|| table.table.clone());
+        let outer = derived_row(&relation, columns);
+        let outer = OuterScope::of([&outer]);
         let mut output_rows = Vec::new();
         for row in rows {
             let mut current = template.clone();
@@ -3789,17 +3871,10 @@ impl RedDBRuntime {
                 columns: columns.clone(),
                 rows: vec![row.clone()],
             });
-            let outer = table.alias.as_deref().unwrap_or(&table.table);
-            let bind = |expr: &mut Expr| {
-                self.resolve_values_subquery_expr(expr, outer, columns, row, frame)
-            };
-            if let Some(predicate) = &mut current.where_expr {
-                bind(predicate)?;
-                current.filter = None;
-            }
             for (item, name) in current.select_items.iter_mut().zip(&output_columns) {
                 if let SelectItem::Expr { expr, alias } = item {
-                    bind(expr)?;
+                    self.bind_outer_row(expr, &relation, columns, row, frame)?;
+                    *expr = self.resolve_expr_subqueries(expr.clone(), &outer, frame)?;
                     *alias = Some(name.clone());
                 }
             }
@@ -3809,7 +3884,12 @@ impl RedDBRuntime {
                 &current,
                 Some(&self.inner.index_store),
             )?;
-            output_rows.extend(recursive_cte_values(result, output_columns.len())?);
+            output_rows.extend(result.records.iter().map(|record| {
+                output_columns
+                    .iter()
+                    .map(|name| Expr::lit(record.get(name).cloned().unwrap_or(Value::Null)))
+                    .collect()
+            }));
         }
         let mut output = TableQuery::new(&table.table);
         output.alias = table.alias.clone();
@@ -3820,85 +3900,7 @@ impl RedDBRuntime {
         output.limit = table.limit;
         output.offset = table.offset;
         output.distinct = table.distinct;
-        Ok(Some(output))
-    }
-
-    fn resolve_values_subquery_expr(
-        &self,
-        expr: &mut reddb_rql::ast::Expr,
-        relation: &str,
-        columns: &[String],
-        row: &[reddb_rql::ast::Expr],
-        frame: &dyn super::statement_frame::ReadFrame,
-    ) -> RedDBResult<()> {
-        use reddb_rql::ast::{Expr, EXISTS_EXPR};
-        let mut outer = TableQuery::new(relation);
-        outer.source = Some(TableSource::Values {
-            columns: columns.to_vec(),
-            rows: Vec::new(),
-        });
-        let outer = QueryExpr::Table(outer);
-        let outer = OuterScope::of([&outer]);
-        super::having_exists::rewrite_expr(expr, &mut |part| {
-            let exists = matches!(part, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR);
-            let subquery = match part {
-                Expr::FunctionCall { args, .. } if exists => match args.as_slice() {
-                    [Expr::Subquery { query, .. }] => query,
-                    _ => return Err(RedDBError::Query("EXISTS requires a SELECT".into())),
-                },
-                Expr::Subquery { query, .. } => query,
-                _ => return Ok(false),
-            };
-            let mut subquery = subquery.clone();
-            let QueryExpr::Table(inner) = subquery.query.as_mut() else {
-                return Err(RedDBError::Query(
-                    "correlated VALUES subqueries require a single inner table".into(),
-                ));
-            };
-            if inner.alias.as_deref().unwrap_or(&inner.table) != relation {
-                if let Some(predicate) = &mut inner.where_expr {
-                    super::having_exists::rewrite_expr(predicate, &mut |part| {
-                        if let Expr::Column {
-                            field: FieldRef::TableColumn { table, column },
-                            ..
-                        } = part
-                        {
-                            if table == relation {
-                                let index = columns
-                                    .iter()
-                                    .position(|name| name == column)
-                                    .ok_or_else(|| {
-                                        RedDBError::Query(format!(
-                                            "unknown column {relation}.{column}"
-                                        ))
-                                    })?;
-                                *part = row[index].clone();
-                                return Ok(true);
-                            }
-                        }
-                        Ok(false)
-                    })?;
-                    inner.filter = None;
-                }
-            }
-            if exists {
-                inner.limit = Some(inner.limit.unwrap_or(1).min(1));
-            }
-            self.check_query_privilege(&subquery.query)
-                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
-            let mut values = self.execute_expr_subquery_values(subquery, &outer, frame)?;
-            if !exists && values.len() > 1 {
-                return Err(RedDBError::Query(
-                    "scalar subquery returned more than one row".into(),
-                ));
-            }
-            *part = Expr::lit(if exists {
-                Value::Boolean(!values.is_empty())
-            } else {
-                values.pop().unwrap_or(Value::Null)
-            });
-            Ok(true)
-        })
+        Ok(output)
     }
 
     pub(super) fn resolve_select_expr_subqueries(
@@ -4082,20 +4084,24 @@ impl RedDBRuntime {
         }
     }
 
-    fn execute_expr_subquery_values(
+    pub(super) fn execute_expr_subquery_values(
         &self,
         subquery: reddb_rql::ast::ExprSubquery,
         outer_scopes: &OuterScope<'_>,
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<Vec<Value>> {
         let query = *subquery.query;
-        if query_references_outer_scope(&query, &outer_scopes.names) {
+        // A SELECT inside this one that depends on its rows runs with them.
+        if names_outer_scope(&query, &outer_scopes.names) {
             return Err(RedDBError::Query(
                 "NOT_YET_SUPPORTED: correlated subqueries are not supported yet; track follow-up issue #470-correlated-subqueries".to_string(),
             ));
         }
         let query = self.rewrite_view_refs(query)?;
         self.refuse_unqualified_outer_columns(&query, outer_scopes, &[])?;
+        if matches!(query, QueryExpr::Table(_)) && self.runs_as_statement(&query) {
+            return first_column_values(self.execute_query_expr(query)?.result);
+        }
         let query = self.resolve_select_expr_subqueries(query, frame)?;
         let query = self.authorize_relational_select_expr(query, frame)?;
         let result = match query {
