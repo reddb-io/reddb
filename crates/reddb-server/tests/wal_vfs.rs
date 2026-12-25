@@ -294,6 +294,51 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
     }
 }
 
+/// The next write is judged by the mark in front of it, so an opened log gets
+/// one behind its last record. A log without records needs none.
+#[test]
+fn an_opened_log_ends_with_a_mark() {
+    let vfs = RecordingVfs::default();
+    let open = || WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+    let start = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+    let mark = reddb_file::WAL_WAVE_MARK_BYTES as u64;
+    let mut writer = open();
+    assert_eq!(writer.current_lsn(), start);
+    let record = WalRecord::Commit { tx_id: 1 };
+    writer.append(&record).unwrap();
+    writer.sync().unwrap();
+    let end = writer.current_lsn();
+    drop(writer);
+    for opened in 1..=3 {
+        let writer = open();
+        assert_eq!(writer.current_lsn(), end + opened * mark);
+        assert_eq!(writer.durable_lsn(), writer.current_lsn());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal");
+    std::fs::write(&path, &vfs.state.lock().unwrap().on_disk).unwrap();
+    let records: Vec<_> = WalReader::open(&path)
+        .unwrap()
+        .iter()
+        .collect::<io::Result<_>>()
+        .expect("marks are no records");
+    assert_eq!(records, [(start, record)]);
+
+    // Marks alone hold nothing: the log is empty again.
+    {
+        let mut state = vfs.state.lock().unwrap();
+        let (from, to) = (start as usize, (start + mark) as usize);
+        state.bytes[from..].fill(0);
+        reddb_file::complete_wal_wave_mark(&mut state.bytes[from..to], start).unwrap();
+        state.on_disk = state.bytes.clone();
+    }
+    for _ in 0..2 {
+        assert_eq!(open().current_lsn(), start);
+    }
+    let on_disk = &vfs.state.lock().unwrap().on_disk;
+    assert!(on_disk[start as usize..].iter().all(|byte| *byte == 0));
+}
+
 #[test]
 fn a_log_that_cannot_be_flushed_at_a_start_is_not_opened() {
     let vfs = RecordingVfs::default();
