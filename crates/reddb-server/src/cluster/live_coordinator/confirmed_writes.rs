@@ -441,6 +441,59 @@ async fn heartbeats_that_were_held_back_give_no_lease() {
     cluster.stop().await;
 }
 
+/// The owner confirms its last writes with `n2` and dies. The leader has not
+/// heard of `n2` since then, but recently enough to count it. The new owner
+/// must still have every confirmed write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_reports_late_keeps_its_confirmed_writes() {
+    let silence = Duration::from_millis(Times::from_env().failover_ms);
+    let mut lost = 0;
+    for round in 1..=rounds() {
+        let cluster = Cluster::start_quiet().await;
+        let mut confirmed = BTreeSet::new();
+        for id in 1..=20 {
+            cluster.insert(id).await.unwrap();
+            confirmed.insert(id);
+        }
+        assert!(cluster.settle().await, "the first rows did not arrive");
+        for _ in 0..2 {
+            cluster.sups[0].broadcast_heartbeat_once().await;
+        }
+        // The last report of `n2` is a little younger than that of the owner.
+        cluster.heartbeats.hold();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        cluster.sups[0].broadcast_heartbeat_once().await;
+
+        cluster.writes.hold();
+        for id in 21..=25 {
+            if cluster.insert(id).await.is_ok() {
+                confirmed.insert(id);
+            }
+        }
+        assert!(confirmed.len() > 20, "the owner had no lease any more");
+        cluster.sups[2].stop();
+        cluster.servers[2].abort();
+
+        while cluster.sups[0].recently_seen_peers(silence).contains("n3") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(cluster.sups[0].recently_seen_peers(silence).contains("n2"));
+        let changed = cluster.coords[0].failover_unreachable_member("n3").await;
+        let (owner, epoch) = cluster.owner();
+        let node = NODES.iter().position(|name| *name == owner).unwrap();
+        let missing = cluster.missing(&confirmed);
+        println!(
+            "ROUND {round} late_report changed={changed} owner={owner} epoch={epoch}              confirmed={} missing={missing:?}",
+            confirmed.len(),
+        );
+        assert_eq!((changed, epoch), (1, 2), "nobody took over");
+        lost += usize::from(!missing[node].is_empty());
+        cluster.stop().await;
+    }
+    println!("SUM late_report: {lost} rounds lost confirmed rows");
+    assert_eq!(lost, 0);
+}
+
 /// Eight clients that write to one node all the time.
 struct Load {
     stop: Arc<AtomicBool>,
