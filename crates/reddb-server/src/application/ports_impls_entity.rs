@@ -1193,7 +1193,7 @@ impl RedDBRuntime {
         // prior version's xmax at the same xid. `install_versioned_*`
         // in persist installs the new row and tombstones the old one;
         // `record_pending_versioned_update` arms first-committer-wins.
-        let current_xid = self.current_xid();
+        let current_xid = self.write_xid(&collection);
         let autocommit_update = (patch_versions && current_xid.is_none()).then(|| {
             crate::application::entity::AutocommitUpdate::new(self.snapshot_manager(), &collection)
         });
@@ -1246,7 +1246,7 @@ impl RedDBRuntime {
         let id = entity.id;
         let epoch = self.vcs_writer_epoch(&collection)?;
         let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
-        let current_xid = self.current_xid();
+        let current_xid = self.write_xid(&collection);
         if current_xid.is_none() {
             self.check_autocommit_predecessor(&collection, entity.logical_id(), previous_xmax)?;
         }
@@ -2090,7 +2090,8 @@ impl RedDBRuntime {
         }
 
         let id = builder.save_with_mvcc(
-            self.current_xid().or_else(|| self.graph_insert_xid()),
+            self.write_xid(&input.collection)
+                .or_else(|| self.graph_insert_xid()),
             self.vcs_writer_epoch(&input.collection)?,
         )?;
         refresh_context_index(&db, &input.collection, id)?;
@@ -2162,7 +2163,8 @@ impl RedDBRuntime {
         }
 
         let id = builder.save_with_mvcc(
-            self.current_xid().or_else(|| self.graph_insert_xid()),
+            self.write_xid(&input.collection)
+                .or_else(|| self.graph_insert_xid()),
             self.vcs_writer_epoch(&input.collection)?,
         )?;
         refresh_context_index(&db, &input.collection, id)?;
@@ -2676,7 +2678,8 @@ impl RuntimeEntityPort for RedDBRuntime {
             // The transaction stamp must be present on the first published version.
             // Stamping after save exposed an xmin=0 vector to concurrent snapshots.
             let id = builder.save_with_mvcc(
-                self.current_xid().or_else(|| self.graph_insert_xid()),
+                self.write_xid(&input.collection)
+                    .or_else(|| self.graph_insert_xid()),
                 self.vcs_writer_epoch(&input.collection)?,
             )?;
             let dense_for_turbo = match db.store().get(&input.collection, id).map(|e| e.data) {
@@ -2964,7 +2967,7 @@ impl RedDBRuntime {
 
                 let create = || -> RedDBResult<crate::storage::EntityId> {
                     let xmin = self
-                        .current_xid()
+                        .write_xid(&input.collection)
                         .or_else(|| self.graph_insert_xid())
                         .unwrap_or_else(|| self.snapshot_manager().allocate_committed_xid());
                     Ok(builder

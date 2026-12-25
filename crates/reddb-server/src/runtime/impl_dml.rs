@@ -1995,7 +1995,10 @@ impl RedDBRuntime {
                     }
                 }
                 let batch_result = batch
-                    .with_graph_xmin(self.current_xid().or_else(|| self.graph_insert_xid()))
+                    .with_graph_xmin(
+                        self.write_xid(&query.table)
+                            .or_else(|| self.graph_insert_xid()),
+                    )
                     .with_graph_branch(self.vcs_writer_epoch(&query.table)?)
                     .execute()
                     .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
@@ -2906,7 +2909,10 @@ impl RedDBRuntime {
         // MVCC #30: stamp xmin with the active tx xid (inside a tx)
         // or an autocommit xid (allocated and committed up-front so
         // future snapshots see the row as soon as it lands).
-        let writer_xid = match self.current_xid().or_else(|| self.graph_insert_xid()) {
+        let writer_xid = match self
+            .write_xid(collection)
+            .or_else(|| self.graph_insert_xid())
+        {
             Some(xid) => xid,
             None => {
                 let mgr = self.snapshot_manager();

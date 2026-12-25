@@ -374,6 +374,20 @@ impl Drop for DmlWalCapture {
     }
 }
 
+/// An open transaction. Its number is not public as it is: whoever stamps rows
+/// with it has to name their collection, see [`RedDBRuntime::write_xid`].
+/// Readers of a collection rely on that to use its indexes while a transaction
+/// that changes other collections, or none, stays open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenXid(crate::storage::transaction::snapshot::Xid);
+
+impl OpenXid {
+    /// The number, for a record about the transaction and never for a row.
+    pub(crate) fn for_bookkeeping(self) -> crate::storage::transaction::snapshot::Xid {
+        self.0
+    }
+}
+
 impl RedDBRuntime {
     /// Refresh an autocommit state mutation after acquiring its publication
     /// fence. Explicit transactions retain their original read snapshot.
@@ -406,7 +420,7 @@ impl RedDBRuntime {
             RedDBError::InvalidOperation("state version requires a versioned collection".into())
         })?;
         let xid = self
-            .current_xid()
+            .write_xid(collection)
             .or_else(|| self.graph_insert_xid())
             .ok_or_else(|| {
                 RedDBError::InvalidOperation("state version requires a WAL writer".into())
@@ -933,11 +947,29 @@ impl RedDBRuntime {
         if actions.is_empty() {
             return;
         }
+        let xid = self.current_xid().map(OpenXid::for_bookkeeping);
+        // The check covers every collection that has or can have an index. A
+        // system collection can't get one from `CREATE INDEX`, and some of
+        // its rows change at once, whatever the transaction does.
+        let unindexed = |name: &str| {
+            super::impl_ddl::is_system_schema_name(name)
+                && self.index_store_ref().list_indices(name).is_empty()
+        };
+        debug_assert_eq!(
+            xid.and_then(|xid| {
+                let manager = self.snapshot_manager();
+                actions.changed_collection(|name| {
+                    !unindexed(name) && !manager.counts_as_writer_of(xid, name)
+                })
+            }),
+            None,
+            "a transaction changed rows without `write_xid`"
+        );
         let mut guard = self.inner.pending_store_wal_actions.write();
         guard
             .entry(conn_id)
             .or_default()
-            .push((self.current_xid().unwrap_or(0), actions));
+            .push((xid.unwrap_or(0), actions));
     }
 
     pub(crate) fn flush_pending_store_wal_actions(&self, conn_id: u64) -> RedDBResult<()> {
@@ -1219,7 +1251,7 @@ impl RedDBRuntime {
         collection: &str,
         keys: impl Iterator<Item = &'k str>,
     ) {
-        let Some(xid) = self.current_xid() else {
+        let Some(xid) = self.current_xid().map(OpenXid::for_bookkeeping) else {
             return;
         };
         self.inner
@@ -1681,7 +1713,7 @@ impl RedDBRuntime {
         collection: &str,
         id: crate::storage::unified::entity::EntityId,
     ) {
-        let Some(xid) = self.current_xid() else {
+        let Some(xid) = self.write_xid(collection) else {
             return;
         };
         let store = self.inner.db.snapshot().store();
@@ -1758,19 +1790,38 @@ impl RedDBRuntime {
             .current_snapshot(current_connection_id())
     }
 
-    /// Xid of the current connection's active transaction, or `None` when
-    /// running outside a BEGIN/COMMIT block. Write paths call this to
-    /// decide whether to stamp `xmin`/`xmax` on tuples.
+    /// The active transaction of the current connection, or `None` when
+    /// running outside a BEGIN/COMMIT block. A write path that stamps
+    /// `xmin`/`xmax` on tuples gets the number from
+    /// [`write_xid`](Self::write_xid) instead.
     /// Phase 2.3.2e: when a savepoint is open, `writer_xid` returns the
     /// sub-xid so new writes can be selectively rolled back. Otherwise
     /// the parent txn's xid is returned, matching pre-savepoint
     /// behaviour. Callers that need the enclosing *transaction* xid
     /// (e.g. VACUUM min-active calculations) should read `ctx.xid`
     /// directly.
-    pub fn current_xid(&self) -> Option<crate::storage::transaction::snapshot::Xid> {
+    pub fn current_xid(&self) -> Option<OpenXid> {
         self.inner
             .transaction_state
             .writer_xid(current_connection_id())
+            .map(OpenXid)
+    }
+
+    /// The number with which the current connection's transaction changes rows
+    /// of `collection`, or `None` outside of one. From here on the
+    /// transaction counts as a writer of `collection`, so take the number
+    /// before the first row or index entry changes; see
+    /// [`SnapshotManager::will_change`](crate::storage::transaction::snapshot::SnapshotManager::will_change).
+    pub(crate) fn write_xid(
+        &self,
+        collection: &str,
+    ) -> Option<crate::storage::transaction::snapshot::Xid> {
+        let xid = self
+            .inner
+            .transaction_state
+            .writer_xid(current_connection_id())?;
+        self.snapshot_manager().will_change(xid, collection);
+        Some(xid)
     }
 
     pub(crate) fn own_transaction_xids(&self) -> std::collections::HashSet<u64> {
