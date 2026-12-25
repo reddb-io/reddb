@@ -1321,6 +1321,8 @@ impl ScrubRuntimeState {
 }
 
 struct RuntimeInner {
+    #[cfg(test)]
+    short_ways: impl_fast_path::ShortWays,
     legacy_uuid_conflicts: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
     functions: parking_lot::RwLock<function_catalog::FunctionCatalog>,
     db: crate::replication::swap_db::SwapDb<RedDB>,
@@ -2301,6 +2303,8 @@ mod insert_admission_tests;
 mod repair_secrets_tests;
 #[cfg(test)]
 mod secret_storage_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod short_way_tests;
 mod side_values;
 pub(crate) use index_store::value_to_bytes_cow;
 mod paged_btree_index;

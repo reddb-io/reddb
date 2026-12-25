@@ -340,6 +340,15 @@ thread_local! {
     static FAST_POINT_LOOKUP_DOC_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// How many statements of one runtime took each short way, on any thread.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ShortWays {
+    pub(super) updates: std::sync::atomic::AtomicU64,
+    pub(super) inserts: std::sync::atomic::AtomicU64,
+    pub(super) reads: std::sync::atomic::AtomicU64,
+}
+
 #[cfg(test)]
 pub(crate) fn reset_fast_param_insert_test_counters() {
     FAST_PARAM_INSERT_HITS.with(|c| c.set(0));
@@ -3027,6 +3036,8 @@ impl RedDBRuntime {
         #[cfg(test)]
         {
             FAST_POINT_LOOKUP_HITS.with(|c| c.set(c.get() + 1));
+            let reads = &self.inner.short_ways.reads;
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if plan.is_document() {
                 FAST_POINT_LOOKUP_DOC_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -5110,6 +5121,11 @@ impl RedDBRuntime {
         }
         self.note_table_write_with_ranges(&plan.table, true);
 
+        #[cfg(test)]
+        self.inner
+            .short_ways
+            .updates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Ok(RuntimeQueryResult::dml_result(
             query.to_string(),
             1,
@@ -5355,6 +5371,8 @@ impl RedDBRuntime {
         #[cfg(test)]
         {
             FAST_PARAM_INSERT_HITS.with(|c| c.set(c.get() + 1));
+            let inserts = &self.inner.short_ways.inserts;
+            inserts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if in_tx {
                 FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -5516,6 +5534,11 @@ impl RedDBRuntime {
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&table);
         match self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false) {
             Ok(inserted) => {
+                #[cfg(test)]
+                self.inner
+                    .short_ways
+                    .inserts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if inserted > 0 {
                     self.note_table_write(&table);
                 }
