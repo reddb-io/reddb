@@ -40,6 +40,10 @@ fn oldest(primary: &RedDBRuntime) -> u64 {
 /// Every record after `since` is in the log file, in order.
 fn assert_kept(primary: &RedDBRuntime, since: u64, head: u64) {
     let replication = primary.primary_replication().expect("primary");
+    // The background worker writes this file after the statement has answered.
+    replication
+        .sync_durable_projections()
+        .expect("write the log file");
     let log = replication.logical_wal_spool.as_ref().expect("log file");
     let kept: Vec<_> = log
         .read_since(since, usize::MAX)
@@ -48,7 +52,14 @@ fn assert_kept(primary: &RedDBRuntime, since: u64, head: u64) {
         .map(|(lsn, _)| lsn)
         .take_while(|lsn| *lsn <= head)
         .collect();
-    assert_eq!(kept, (since + 1..=head).collect::<Vec<_>>());
+    let differs = (since + 1..=head)
+        .zip(kept.iter().map(Some).chain(std::iter::repeat(None)))
+        .find(|(expected, lsn)| Some(expected) != *lsn);
+    assert!(
+        differs.is_none() && kept.len() as u64 == head - since,
+        "{} records after {since}, up to {head}, and the first difference is {differs:?}",
+        kept.len()
+    );
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
