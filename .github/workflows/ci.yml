@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  plan:
-    name: Planning without rows
+  engine:
+    name: Engine tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: a5d5f200138f60bd5538f8a7a5dd3c4fe926704a
+          ref: 28e3b5a52958ba281b328eee3fc7977c91dc79ad
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -39,7 +39,37 @@ jobs:
       - run: rm -rf target/nextest
       - name: Tests
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(index_view) | test(planner) | test(catalog) | test(stats) | test(explain) | test(analyze) | test(queryab) | test(index_registry) | test(config) | test(polymorphic) | test(drop_) | test(truncate) | test(impl_metadata) | test(contract_cache) | test(no_malloc) | test(cold_keyed) | test(ann_) | test(statuses)'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-engine
+  plan:
+    name: Planning without rows
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 28e3b5a52958ba281b328eee3fc7977c91dc79ad
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Tests
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(index_view) | test(planner) | test(catalog) | test(stats) | test(explain) | test(analyze) | test(queryab) | test(index_registry) | test(config) | test(polymorphic) | test(drop_) | test(truncate) | test(impl_metadata) | test(contract_cache) | test(no_malloc) | test(cold_keyed) | test(ann_) | test(statuses) | test(checkpoint_)'
   planred:
     name: Planning on the old code
     runs-on: ubuntu-latest
@@ -79,7 +109,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: a5d5f200138f60bd5538f8a7a5dd3c4fe926704a
+          ref: 28e3b5a52958ba281b328eee3fc7977c91dc79ad
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
