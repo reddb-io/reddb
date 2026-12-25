@@ -1877,8 +1877,9 @@ impl RedDBRuntime {
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         let answer = self.run_queue_command(raw_query, cmd);
-        if answer.is_err() {
-            // "This message is gone" must stay true after a crash.
+        if answer.is_err() || matches!(cmd, QueueCommand::Purge { .. }) {
+            // "This message is gone" and "nothing to purge" must stay true
+            // after a crash.
             self.wait_for_queued_log()?;
         }
         answer

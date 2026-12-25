@@ -143,6 +143,79 @@ fn an_answer_about_a_removed_message_waits_for_the_removal() {
     assert!(second.is_err(), "{second:?}");
 }
 
+/// "0 messages purged" as well.
+#[test]
+fn a_purge_that_finds_nothing_waits_for_the_removal() {
+    let directory = tempfile::tempdir().expect("directory");
+    let rt = open(directory.path());
+    run(&rt, 1, "CREATE QUEUE q").expect("queue");
+    run(&rt, 1, "QUEUE PUSH q 'a'").expect("push");
+    let store = rt.db().store();
+    let disk = store.test_hold_wal();
+    let pop = ask(&rt, 2, "QUEUE POP q");
+    wait_for_rows(&rt, "q", 0);
+    let purge = ask(&rt, 3, "QUEUE PURGE q");
+    silent(&purge);
+    silent(&pop);
+    drop(disk);
+    for answer in [pop, purge] {
+        answer.recv_timeout(LONG).expect("answer").expect("done");
+    }
+}
+
+/// Clients whose rows wait for the disk have nothing more to store. They must
+/// not start groups of their own until the flush ends.
+#[test]
+fn clients_that_wait_for_the_disk_do_not_start_new_groups() {
+    let directory = tempfile::tempdir().expect("directory");
+    let rt = open(directory.path());
+    run(&rt, 1, "CREATE QUEUE q").expect("queue");
+    let store = rt.db().store();
+    let disk = store.test_hold_wal();
+    let pushes: Vec<_> = (0..16)
+        .map(|client| ask(&rt, client + 2, &format!("QUEUE PUSH q '{client}'")))
+        .collect();
+    wait_for_rows(&rt, "q", 16);
+    std::thread::sleep(Duration::from_millis(100));
+    let groups = store.test_row_groups();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(store.test_row_groups(), groups);
+    drop(disk);
+    for push in pushes {
+        push.recv_timeout(LONG).expect("answer").expect("stored");
+    }
+}
+
+/// The list in memory can be loaded while a PUSH waits, and a POP can take the
+/// message before the PUSH adds it to that list.
+#[test]
+fn a_message_taken_while_its_push_waits_does_not_come_back() {
+    let directory = tempfile::tempdir().expect("directory");
+    let rt = open(directory.path());
+    run(&rt, 1, "CREATE QUEUE q").expect("queue");
+    run(&rt, 1, "QUEUE GROUP CREATE q g").expect("group");
+    let store = rt.db().store();
+    let disk = store.test_hold_wal();
+    let push = ask(&rt, 2, "QUEUE PUSH q 'a'");
+    wait_for_rows(&rt, "q", 1);
+    let pop = ask(&rt, 3, "QUEUE POP q");
+    wait_for_rows(&rt, "q", 0);
+    drop(disk);
+    for answer in [push, pop] {
+        answer.recv_timeout(LONG).expect("answer").expect("done");
+    }
+    let count = |sql: &str| {
+        let answer = rt.execute_query(sql);
+        answer.expect(sql).result.records.len()
+    };
+    run(&rt, 1, "QUEUE PUSH q 'b'").expect("push");
+    assert_eq!(count("QUEUE POP q"), 1);
+    assert_eq!(count("QUEUE POP q"), 0);
+    run(&rt, 1, "QUEUE PUSH q 'c'").expect("push");
+    assert_eq!(count("QUEUE READ q GROUP g CONSUMER c COUNT 5"), 1);
+    assert_eq!(count("QUEUE READ q GROUP g CONSUMER c COUNT 5"), 0);
+}
+
 /// The message stays in memory after a failed flush, so nothing that could
 /// rest on it may be stored before a restart.
 #[test]

@@ -1291,7 +1291,7 @@ impl PrimaryQueueStore {
         }
         let records = self.runtime.queue_records(false);
         store
-            .publish_rows(crate::storage::unified::store::RowPublication {
+            .publish_queue_rows(crate::storage::unified::store::RowPublication {
                 deletes,
                 records: QueueRecords::log_with_rows(&records),
                 ..Default::default()
@@ -1331,7 +1331,7 @@ impl PrimaryQueueStore {
         }
         let records = self.runtime.queue_records(false);
         store
-            .publish_rows(crate::storage::unified::store::RowPublication {
+            .publish_queue_rows(crate::storage::unified::store::RowPublication {
                 deletes: vec![(queue.to_string(), EntityId::new(lease.message_id))],
                 records: QueueRecords::log_with_rows(&records),
                 ..Default::default()
