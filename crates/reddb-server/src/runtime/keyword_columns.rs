@@ -15,7 +15,10 @@ impl RedDBRuntime {
     ///
     /// A name in quotes, a name that the table declares as it stands and a name
     /// that it doesn't declare at all stay as they are.
+    ///
+    /// Also gives the fields of documents their names without `body.`.
     pub(crate) fn resolve_keyword_columns(&self, mut expr: QueryExpr) -> QueryExpr {
+        self.resolve_body_fields(&mut expr);
         let (table, names) = match &expr {
             QueryExpr::Insert(q) => (&q.table, &q.keyword_names),
             QueryExpr::Update(q) => (&q.table, &q.keyword_names),
