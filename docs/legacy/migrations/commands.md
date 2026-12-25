@@ -255,8 +255,21 @@ table.
 ### Permissions
 
 `APPLY MIGRATION` requires the `Admin` role and a user without a tenant, also
-for `FOR TENANT`. A migration runs with the rights of the user who applies it,
-and any user with a write role can create one. Read it before you apply it.
+for `FOR TENANT`. Any user with a write role can create a migration.
+
+A migration runs with the rights of the user who created it, not with those of
+the administrator who applies it:
+
+- If the user's role changed since then, the lower of the two roles counts.
+- If the user is disabled or deleted, the migration doesn't run. To run it with
+  your own rights, read it and create it again under a new name.
+- With `FOR TENANT`, the user who created the migration must be allowed to use
+  that tenant. A user of a tenant can use only their own.
+
+Migrations from v1.62.26 or older don't name their user, and neither does one
+that was created without a login. `APPLY MIGRATION *` leaves them out and lists
+them. Read each one with `EXPLAIN MIGRATION`, then apply it by its name. It runs
+with your rights.
 
 ### What happens on success
 

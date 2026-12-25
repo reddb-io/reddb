@@ -4979,6 +4979,228 @@ fn a_list_of_parameters_keeps_the_rows_that_it_names() {
     }
 }
 
+/// For these types `=` with text found no row and `<>` selected all of them, so
+/// a `DELETE` emptied the table (B-804). `value_compare.rs` has the list of all
+/// types, and a new type does not compile without a rule.
+#[test]
+fn the_other_types_compare_with_the_text_of_their_values() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str, values: &[Value]| {
+        rt.execute_query_with_params(sql, values)
+            .unwrap_or_else(|error| panic!("{sql} with {values:?}: {error}"))
+    };
+    let ids = |sql: &str, values: &[Value]| -> Vec<i64> {
+        let result = run(sql, values);
+        (0..result.result.records.len())
+            .map(|row| int_at(&result, row, "id"))
+            .collect()
+    };
+    let refused = |sql: &str, values: &[Value]| {
+        let result = rt.execute_query_with_params(sql, values);
+        let error = result.expect_err(sql).to_string();
+        assert!(error.contains("cannot be compared"), "{sql}: {error}");
+    };
+    // The type, three values as an INSERT takes them, the text of the first two,
+    // text that is no value of the type, and whether a column can have an index.
+    type Case = (
+        &'static str,
+        [&'static str; 3],
+        [&'static str; 2],
+        Option<&'static str>,
+        bool,
+    );
+    let cases: &[Case] = &[
+        (
+            "CRON",
+            ["'0 6 * * 1'", "'0 6 * * 2'", "'0 7 * * 1'"],
+            ["0 6 * * 1", "0 6 * * 2"],
+            Some("every Monday"),
+            true,
+        ),
+        (
+            "CRON('America/New_York')",
+            ["'0 6 * * 1'", "'0 6 * * 2'", "'0 6 * * 1 [UTC]'"],
+            ["0 6 * * 1", "0  6 * * 2 [America/New_York]"],
+            Some("every Monday"),
+            true,
+        ),
+        (
+            "PAGEREF",
+            ["9", "10", "90"],
+            ["9", "page:10"],
+            Some("first"),
+            true,
+        ),
+        (
+            "VECTOR",
+            ["[1, 2]", "[1, 3]", "[1, 4]"],
+            ["[1, 2]", "[1.0,3]"],
+            Some("near"),
+            false,
+        ),
+        (
+            "JSON",
+            ["{\"a\": 1}", "{\"a\": 2}", "{\"a\": 3}"],
+            ["{\"a\": 1}", "{\"a\":2}"],
+            Some("a"),
+            false,
+        ),
+        (
+            "JSON",
+            ["[1, 2]", "[1, 3]", "[1, 4]"],
+            ["[1, 2]", "[1,3]"],
+            Some("a"),
+            false,
+        ),
+        (
+            "ROWREF",
+            ["'t:9'", "'t:10'", "'u:9'"],
+            ["t:9", "row:t:10"],
+            None,
+            true,
+        ),
+        (
+            "VECTORREF",
+            ["'t:9'", "'t:10'", "'u:9'"],
+            ["t:9", "vector:t:10"],
+            None,
+            true,
+        ),
+        (
+            "DOCREF",
+            ["'t#9'", "'t#10'", "'u#9'"],
+            ["t#9", "t#10"],
+            None,
+            true,
+        ),
+        ("NODEREF", ["'a'", "'b'", "'c'"], ["a", "b"], None, true),
+        ("EDGEREF", ["'a'", "'b'", "'c'"], ["a", "b"], None, true),
+        ("TABLEREF", ["'a'", "'b'", "'c'"], ["a", "b"], None, true),
+        (
+            "KEYREF",
+            ["'k:a'", "'k:b'", "'l:a'"],
+            ["k:a", "k:b"],
+            None,
+            true,
+        ),
+    ];
+    for (position, (kind, values, texts, other, has_index)) in cases.iter().enumerate() {
+        for index in ["", "BTREE", "HASH"] {
+            if !index.is_empty() && !has_index {
+                continue;
+            }
+            let t = format!("other{position}{index}");
+            run(
+                &format!("CREATE TABLE {t} (id INT, v {kind}, hit INT)"),
+                &[],
+            );
+            run(&format!("CREATE TABLE {t}_names (id INT, w TEXT)"), &[]);
+            if !index.is_empty() {
+                run(&format!("CREATE INDEX i_{t} ON {t} (v) USING {index}"), &[]);
+            }
+            let rows = [0, 1, 2].map(|id: usize| format!("({id}, {}, 0)", values[id]));
+            let fill = format!("INSERT INTO {t} (id, v, hit) VALUES {}", rows.join(", "));
+            run(&fill, &[]);
+            for (id, text) in texts.iter().enumerate() {
+                let sql = format!("INSERT INTO {t}_names (id, w) VALUES ({id}, $1)");
+                run(&sql, &[Value::text(*text)]);
+            }
+            let sent = texts.map(Value::text);
+            let (first, second) = (texts[0], texts[1]);
+            let mut conditions: Vec<(String, &[Value], &[i64])> = vec![
+                (format!("v = '{first}'"), &[], &[0]),
+                (format!("v = '{second}'"), &[], &[1]),
+                (format!("v <> '{first}'"), &[], &[1, 2]),
+                (format!("'{first}' <> v"), &[], &[1, 2]),
+                (format!("NOT (v = '{second}')"), &[], &[0, 2]),
+                (format!("v NOT IN ('{first}', '{second}')"), &[], &[2]),
+                ("v <> $1".into(), &sent[..1], &[1, 2]),
+                ("v NOT IN ($1, $2)".into(), &sent, &[2]),
+                (format!("v NOT IN (SELECT w FROM {t}_names)"), &[], &[2]),
+            ];
+            // A list, as a statement or a driver without lists writes it.
+            let json = Value::Json(first.as_bytes().to_vec());
+            if values[0].starts_with('[') {
+                conditions.push((format!("v = {first}"), &[], &[0]));
+                conditions.push((format!("v <> {first}"), &[], &[1, 2]));
+            }
+            if *kind == "VECTOR" {
+                conditions.push(("v <> $1".into(), std::slice::from_ref(&json), &[1, 2]));
+            }
+            if matches!(*kind, "PAGEREF" | "ROWREF" | "VECTORREF" | "DOCREF") {
+                // By number: 9 comes before 10, as in the index.
+                conditions.push((format!("v < '{second}'"), &[], &[0]));
+                conditions.push((format!("v > '{first}'"), &[], &[1, 2]));
+                conditions.push((format!("v BETWEEN '{first}' AND '{second}'"), &[], &[0, 1]));
+            }
+            for (condition, sent, expected) in &conditions {
+                let what = format!("{kind} {index}: {condition}");
+                let select = format!("SELECT id FROM {t} WHERE {condition} ORDER BY id");
+                assert_eq!(ids(&select, sent), *expected, "SELECT, {what}");
+                run(&format!("UPDATE {t} SET hit = 1 WHERE {condition}"), sent);
+                let hit = format!("SELECT id FROM {t} WHERE hit = 1 ORDER BY id");
+                assert_eq!(ids(&hit, &[]), *expected, "UPDATE, {what}");
+                run(&format!("DELETE FROM {t} WHERE {condition}"), sent);
+                let left: Vec<i64> = (0..3).filter(|id| !expected.contains(id)).collect();
+                let all = format!("SELECT id FROM {t} ORDER BY id");
+                assert_eq!(ids(&all, &[]), left, "DELETE, {what}");
+                run(&format!("DELETE FROM {t}"), &[]);
+                run(&fill, &[]);
+            }
+            if let Some(other) = other {
+                for condition in [format!("v <> '{other}'"), format!("NOT (v = '{other}')")] {
+                    refused(&format!("DELETE FROM {t} WHERE {condition}"), &[]);
+                    refused(&format!("UPDATE {t} SET hit = 1 WHERE {condition}"), &[]);
+                }
+                let equal = format!("SELECT id FROM {t} WHERE v = '{other}'");
+                assert_eq!(ids(&equal, &[]), Vec::<i64>::new(), "{kind} {index}");
+            }
+
+            // A join finds the partner of each row that has one.
+            if matches!(*kind, "PAGEREF" | "JSON") || kind.starts_with("CRON") {
+                let alone = format!(
+                    "SELECT o.id AS id FROM {t} o LEFT JOIN {t}_names n ON o.v = n.w \
+                     WHERE n.id IS NULL"
+                );
+                // Text without a time zone is the partner of a rule in any zone.
+                let expected: &[i64] = if kind.starts_with("CRON(") { &[] } else { &[2] };
+                assert_eq!(ids(&alone, &[]), expected, "{kind} {index}, LEFT JOIN");
+            }
+
+            // The condition of a row policy follows the same rules.
+            run(
+                &format!("CREATE POLICY p_{t} ON {t} USING (v <> '{first}')"),
+                &[],
+            );
+            run(&format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY"), &[]);
+            let all = format!("SELECT id FROM {t} ORDER BY id");
+            assert_eq!(ids(&all, &[]), [1, 2], "{kind} {index}, row policy");
+        }
+    }
+}
+
+/// An `ARRAY` and a `PASSWORD` take no text, so none of their values equals it.
+#[test]
+fn a_write_refuses_text_next_to_a_type_that_takes_none() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    rt.execute_query("CREATE TABLE sealed (id INT, tags ARRAY, pw PASSWORD, v VECTOR)")
+        .expect("create");
+    for condition in [
+        "tags <> 'a'",
+        "tags NOT IN ('a', 'b')",
+        "pw <> '***'",
+        "NOT (pw = 'a')",
+        "v <> 7",
+        "v <> ['a']",
+    ] {
+        for write in ["DELETE FROM sealed", "UPDATE sealed SET id = 1"] {
+            let sql = format!("{write} WHERE {condition}");
+            let error = rt.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("cannot be compared"), "{sql}: {error}");
+        }
+    }
+}
+
 /// An `ENUM` row holds the place of its value in the list of the type. Compared
 /// with the text of the statement, no row was equal and `<>` found all (B-402).
 #[test]
@@ -5400,6 +5622,18 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
         "opens <> 'soon'",
         "opens < 'soon'",
         "opens NOT IN ('soon', '11:00:00')",
+        // A computed value has a type too (B-958).
+        "COALESCE(n, 0) <> 'many'",
+        "NOT (COALESCE(n, 0) = 'many')",
+        "COALESCE(n, 0) NOT IN ('many')",
+        "COALESCE(n, 0) NOT IN (5, 'many')",
+        "'many' <> COALESCE(NULL, n)",
+        "NOT (COALESCE(NULL, n) > 'many')",
+        "COALESCE(created, '2025-01-01 00:00:00') <> 'soon'",
+        "n + 0 <> 'many'",
+        "ABS(n) <> 'many'",
+        "CAST(n AS INT) <> 'many'",
+        "CASE WHEN n > 5 THEN 1 ELSE 0 END <> 'many'",
     ] {
         for sql in [
             format!("DELETE FROM orders WHERE {condition}"),
@@ -5436,6 +5670,159 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
     // Nothing equals the text, and a read may say so.
     let result = run("SELECT id FROM orders WHERE created = 'yesterday'");
     assert!(result.result.records.is_empty());
+}
+
+/// With a second table, `NOT IN` changed every row (B-958).
+#[test]
+fn a_joined_write_refuses_text_that_is_no_value_of_the_type() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE orders (id INT, n INT)");
+    run("CREATE TABLE picked (ref INT, day DATE)");
+    run("INSERT INTO orders (id, n) VALUES (1, 5), (2, 6)");
+    run("INSERT INTO picked (ref, day) VALUES (1, '2025-01-01'), (2, '2025-01-01')");
+    let left = || {
+        uint_at(
+            &run("SELECT COUNT(*) AS c FROM orders WHERE n < 100"),
+            0,
+            "c",
+        )
+    };
+    for condition in [
+        "o.n NOT IN ('many')",
+        "n NOT IN (5, 'many')",
+        "NOT (o.n IN ('many'))",
+        "COALESCE(o.n, 0) NOT IN ('many')",
+        "p.day NOT IN ('soon')",
+        "day NOT IN ('soon')",
+    ] {
+        for sql in [
+            format!("DELETE FROM orders o USING picked p WHERE p.ref = o.id AND {condition}"),
+            format!("UPDATE orders o SET n = 100 FROM picked p WHERE p.ref = o.id AND {condition}"),
+            format!(
+                "MERGE INTO orders o USING picked p ON p.ref = o.id AND {condition} \
+                 WHEN MATCHED THEN UPDATE SET n = 100 \
+                 WHEN NOT MATCHED THEN INSERT (id, n) VALUES (p.ref, 1)"
+            ),
+        ] {
+            let error = rt.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("cannot be compared with"), "{sql}: {error}");
+            assert_eq!(left(), 2, "{sql}");
+        }
+    }
+    run("DELETE FROM orders o USING picked p WHERE p.ref = o.id AND o.n NOT IN ('5') AND p.day IN ('2025-01-01')");
+    assert_eq!(left(), 1);
+}
+
+/// `COALESCE` can give text of its own, and text can say a value of the type.
+#[test]
+fn a_write_can_compare_a_computed_value_with_text_that_fits() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    for (condition, deleted) in [
+        ("COALESCE(n, 'none') = 'none'", vec![2]),
+        ("COALESCE(n, 'none') <> 'none'", vec![1]),
+        ("COALESCE(n, 0) = '5'", vec![1]),
+        ("COALESCE(n, 0) <> '5'", vec![2]),
+        ("n + 0 <> 5 AND id = 1", vec![]),
+        ("n + 0 <> 6 AND id = 1", vec![1]),
+        ("n + 0 <> '6' AND id = 1", vec![1]),
+        ("COALESCE(n, note) = 'x'", vec![]),
+        ("COALESCE(note, 'none') <> 'many'", vec![1, 2]),
+        ("CAST(n AS TEXT) <> 'many' AND id = 1", vec![1]),
+        ("LOWER(note) <> 'many' AND id = 1", vec![1]),
+        ("COALESCE(day, '2025-01-01') = '2025-01-01'", vec![1, 2]),
+        ("COALESCE(day, '2025-01-01') <> '2025-01-01'", vec![]),
+        ("CASE WHEN n = 5 THEN 'five' ELSE 0 END = 'five'", vec![1]),
+    ] {
+        let _ = rt.execute_query("DROP TABLE t");
+        run("CREATE TABLE t (id INT, n INT, note TEXT, day DATE)");
+        run("INSERT INTO t (id, n, note, day) VALUES (1, 5, 'x', '2025-01-01'), (2, NULL, NULL, NULL)");
+        run(&format!("DELETE FROM t WHERE {condition}"));
+        let left = run("SELECT id FROM t ORDER BY id");
+        let left: Vec<i64> = (0..left.result.records.len())
+            .map(|row| int_at(&left, row, "id"))
+            .collect();
+        let expected: Vec<i64> = [1, 2]
+            .into_iter()
+            .filter(|id| !deleted.contains(id))
+            .collect();
+        assert_eq!(left, expected, "{condition}");
+    }
+    // A read still says that nothing equals the text.
+    let read = run("SELECT id FROM t WHERE COALESCE(n, 0) = 'many'");
+    assert!(read.result.records.is_empty());
+}
+
+/// Some drivers send every parameter as text.
+#[test]
+fn a_write_can_compare_a_computed_value_with_a_text_parameter() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let count = |condition: &str| {
+        let sql = format!("SELECT COUNT(*) AS c FROM t WHERE {condition}");
+        uint_at(&run(&sql), 0, "c")
+    };
+    for condition in ["n + 0 <> $1", "COALESCE(n, 0) <> $1", "ABS(n) NOT IN ($1)"] {
+        let _ = rt.execute_query("DROP TABLE t");
+        run("CREATE TABLE t (id INT, n INT)");
+        run("INSERT INTO t (id, n) VALUES (1, 5), (2, 6)");
+        let delete = format!("DELETE FROM t WHERE {condition}");
+        let update = format!("UPDATE t SET n = 7 WHERE {condition}");
+        for sql in [&delete, &update] {
+            let error = rt
+                .execute_query_with_params(sql, &[Value::text("many")])
+                .expect_err(sql)
+                .to_string();
+            assert!(error.contains("cannot be compared with"), "{sql}: {error}");
+            assert_eq!(count("n IN (5, 6)"), 2, "{sql}");
+        }
+        rt.execute_query_with_params(&update, &[Value::text("5")])
+            .unwrap_or_else(|error| panic!("{update}: {error}"));
+        assert_eq!((count("n = 5"), count("n = 7")), (1, 1), "{update}");
+        rt.execute_query_with_params(&delete, &[Value::text("5")])
+            .unwrap_or_else(|error| panic!("{delete}: {error}"));
+        assert_eq!((count("n = 5"), count("id > 0")), (1, 1), "{delete}");
+    }
+}
+
+#[test]
+fn a_refused_write_in_a_transaction_changes_no_row() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE t (id INT, n INT)");
+    run("INSERT INTO t (id, n) VALUES (1, 5), (2, 6)");
+    let rows = || {
+        let rows = run("SELECT id, n FROM t ORDER BY id");
+        (0..rows.result.records.len())
+            .map(|row| (int_at(&rows, row, "id"), int_at(&rows, row, "n")))
+            .collect::<Vec<_>>()
+    };
+    for sql in [
+        "DELETE FROM t WHERE n + 0 <> 'many'",
+        "DELETE FROM t WHERE COALESCE(n, 0) NOT IN ('many')",
+        "UPDATE t SET n = 7 WHERE n + 0 <> 'many'",
+        "UPDATE t SET n = 7 WHERE COALESCE(n, 0) <> 'many'",
+    ] {
+        run("BEGIN");
+        let error = rt.execute_query(sql).expect_err(sql).to_string();
+        assert!(error.contains("cannot be compared with"), "{sql}: {error}");
+        assert_eq!(rows(), [(1, 5), (2, 6)], "{sql}");
+        run("COMMIT");
+        assert_eq!(rows(), [(1, 5), (2, 6)], "{sql}");
+    }
 }
 
 /// `LIKE` read the backslash as text and `ILIKE` as an escape (B-421).
@@ -5875,4 +6262,141 @@ fn an_update_reports_an_invalid_regular_expression() {
     assert!(error.contains("invalid regular expression"), "{error}");
     let result = rt.execute_query("SELECT id FROM people").expect("rows");
     assert_eq!(int_at(&result, 0, "id"), 1);
+}
+
+#[test]
+fn joined_writes_read_the_fields_of_documents() {
+    let fresh = |events: bool| {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE DOCUMENT t",
+            r#"INSERT INTO t DOCUMENT VALUES ({"id":1,"name":"a","rare":1})"#,
+            r#"INSERT INTO t DOCUMENT VALUES ({"id":2,"name":"b"})"#,
+            r#"INSERT INTO t DOCUMENT VALUES ({"id":3,"name":"c"})"#,
+            "CREATE TABLE other (id INT, tag TEXT)",
+            "INSERT INTO other (id, tag) VALUES (1, 'x'), (5, 'y')",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        // From here on the documents have a table definition, without columns.
+        if events {
+            let sql = "ALTER TABLE t ENABLE EVENTS TO sent";
+            rt.execute_query(sql).expect(sql);
+        }
+        rt
+    };
+    let shown = |rt: &RedDBRuntime, table: &str, column: &str| -> Vec<String> {
+        let sql = format!("SELECT id, {column} FROM {table} ORDER BY id");
+        let result = rt.execute_query(&sql).expect(&sql);
+        (0..result.result.records.len())
+            .map(|row| {
+                let id = display_at(&result, row, "id");
+                let Some(Value::Text(text)) = result.result.records[row].get(column) else {
+                    panic!("no text in {column} at row {row}");
+                };
+                format!("{id}{text}")
+            })
+            .collect()
+    };
+    let documents = ["1a", "2b", "3c"];
+    let rows = ["1x", "5y"];
+
+    for (sql, documents, rows) in [
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id",
+            &documents[1..],
+            &rows[..],
+        ),
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id AND t.missing = 1",
+            &documents,
+            &rows,
+        ),
+        (
+            "DELETE FROM t USING other o WHERE t.rare = o.id",
+            &documents[1..],
+            &rows,
+        ),
+        // `other` has no column `name`, so it is a field of the documents.
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id AND name = 'b'",
+            &documents,
+            &rows,
+        ),
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id AND name = 'a'",
+            &documents[1..],
+            &rows,
+        ),
+        (
+            "DELETE FROM other USING t WHERE other.id = t.id",
+            &documents,
+            &rows[1..],
+        ),
+        (
+            "UPDATE t SET name = o.tag FROM other o WHERE t.id = o.id",
+            &["1x", "2b", "3c"],
+            &rows,
+        ),
+        (
+            "MERGE INTO other o USING t ON o.id = t.id \
+             WHEN MATCHED THEN UPDATE SET tag = t.name \
+             WHEN NOT MATCHED THEN INSERT (id, tag) VALUES (t.id, t.name)",
+            &documents,
+            &["1a", "2b", "3c", "5y"],
+        ),
+    ] {
+        for events in [false, true] {
+            let rt = fresh(events);
+            rt.execute_query(sql).expect(sql);
+            assert_eq!(shown(&rt, "t", "name"), documents, "{sql}");
+            assert_eq!(shown(&rt, "other", "tag"), rows, "{sql}");
+        }
+    }
+
+    let rt = fresh(true);
+    for (sql, reason) in [
+        // `id` can be a field of the documents. Read as `o.id`, the condition
+        // is true for every document.
+        ("DELETE FROM t USING other o WHERE id = o.id", "ambiguous"),
+        (
+            "UPDATE t SET name = 'z' FROM other o WHERE id = o.id",
+            "ambiguous",
+        ),
+        ("DELETE FROM t USING other o WHERE t.id = 1 AND tag = 'x'", "ambiguous"),
+        (
+            "MERGE INTO other o USING t ON id = t.id              WHEN MATCHED THEN UPDATE SET tag = 'z'              WHEN NOT MATCHED THEN INSERT (id, tag) VALUES (t.id, 'z')",
+            "ambiguous",
+        ),
+        (
+            "DELETE FROM t USING other o WHERE t.id = o.id RETURNING *",
+            "name the fields",
+        ),
+        (
+            "MERGE INTO t USING other o ON t.id = o.id \
+             WHEN MATCHED THEN UPDATE SET name = o.tag \
+             WHEN NOT MATCHED THEN INSERT (id, name) VALUES (o.id, o.tag)",
+            "MERGE into documents",
+        ),
+    ] {
+        let error = rt.execute_query(sql).expect_err(sql).to_string();
+        assert!(error.contains(reason), "{sql}: {error}");
+        assert_eq!(shown(&rt, "t", "name"), documents, "{sql}");
+        assert_eq!(shown(&rt, "other", "tag"), rows, "{sql}");
+    }
+    let sql = "DELETE FROM t USING other o WHERE t.id = o.id RETURNING id, name";
+    let deleted = rt.execute_query(sql).expect(sql);
+    assert_eq!(deleted.affected_rows, 1);
+    assert_eq!(int_at(&deleted, 0, "id"), 1);
+    assert_eq!(display_at(&deleted, 0, "name"), "'a'");
+
+    // Two tables have lists of columns: a name that one of them has is clear.
+    for sql in [
+        "CREATE TABLE plain (n INT)",
+        "INSERT INTO plain (n) VALUES (5)",
+        "DELETE FROM other USING plain WHERE id = n",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+    assert_eq!(shown(&rt, "other", "tag"), ["1x"]);
 }

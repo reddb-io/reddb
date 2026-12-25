@@ -79,8 +79,7 @@ type from [section 1](#1-inventory).
 
 ### Change a password
 
-For a platform user with the `write` or `admin` role, [log in](../security/tokens.md#login)
-as that user. Prepare `session.headers` as described there and put the
+[Log in](../security/tokens.md#login) as the user. Prepare `session.headers` as described there and put the
 following fields in a private `change.json`. Replace the sample values
 with the account name and its current and new passwords.
 
@@ -93,8 +92,7 @@ curl --fail-with-body -sS -H @session.headers --json @change.json \
   http://127.0.0.1:5000/auth/change-password
 ```
 
-A `read` user cannot change their own password over HTTP. An administrator
-can reset a user's password without the old password. Send this statement
+An administrator can reset a user's password without the old password. Send this statement
 through an authenticated SQL connection, replacing the placeholder.
 When using `POST /query`, omit the trailing semicolon. Keep the statement
 and response out of query history and logs.

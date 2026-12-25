@@ -64,6 +64,7 @@ pub(super) fn indices_snapshot(
             if !seen.insert(key) {
                 continue;
             }
+            let is_right = !runtime.is_unrepaired_index(&index);
             rows.push(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
@@ -73,10 +74,10 @@ pub(super) fn indices_snapshot(
                     Value::Boolean(true),
                     Value::Boolean(true),
                     Value::Boolean(true),
-                    Value::text("ready"),
-                    Value::Boolean(true),
-                    Value::Boolean(true),
-                    Value::Boolean(false),
+                    Value::text(if is_right { "ready" } else { "stale" }),
+                    Value::Boolean(is_right),
+                    Value::Boolean(is_right),
+                    Value::Boolean(!is_right),
                 ],
             ));
         }
@@ -751,6 +752,10 @@ pub(super) fn stats_snapshot(
             "last_checkpoint_duration_ms",
             Value::UnsignedInteger(checkpoint_stats.last_checkpoint_duration_ms),
         ));
+        // The rest counts rows and names fields, labels and metrics of all rows.
+        if crate::runtime::rls_injection::caller_reads_a_part(runtime, &collection.name) {
+            continue;
+        }
         append_consolidation_stats(&mut rows, &schema, store.as_ref(), &collection.name);
 
         match collection.model {
@@ -1917,13 +1922,13 @@ fn infer_document_columns(
     let Some(manager) = runtime.db().store().get_collection(collection) else {
         return Ok(Vec::new());
     };
-    let snapshot = crate::runtime::execution_context::capture_current_snapshot();
+    let view = runtime.read_view()?;
     let _row_policies = crate::runtime::rls_injection::admitted(
         runtime.prepare_row_policies(collection, &[reddb_rql::ast::PolicyAction::Select]),
     );
     let mut policies = HashMap::new();
     let mut visit = |entity: &UnifiedEntity| {
-        if !runtime.search_entity_allowed(collection, entity, snapshot.as_ref(), &mut policies) {
+        if !runtime.search_entity_allowed(collection, entity, &view.snapshot, &mut policies) {
             return true;
         }
         let EntityData::Row(row) = &entity.data else {

@@ -15,6 +15,7 @@ use reddb_rql::ast::{
     BinOp, CompareOp, Expr, FieldRef, Filter, JoinQuery, QueryExpr, SelectItem, Span, TableQuery,
     TableSource, UnaryOp, EXISTS_EXPR,
 };
+use reddb_rql::parser::joined_select::JOINED_SELECT;
 use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 use reddb_types::Value;
 use std::collections::BTreeSet;
@@ -75,10 +76,38 @@ pub(crate) fn expr_needs_statement(expr: &Expr) -> bool {
     })
 }
 
+/// The tables and SELECTs that `join` combines, at any depth.
+fn join_inputs<'a>(join: &'a JoinQuery, inputs: &mut Vec<&'a QueryExpr>) {
+    for side in [join.left.as_ref(), join.right.as_ref()] {
+        match side {
+            QueryExpr::Join(inner) => join_inputs(inner, inputs),
+            _ => inputs.push(side),
+        }
+    }
+}
+
 /// Whether a SELECT, or one in its FROM, has a subquery in an expression.
 fn has_subquery(query: &QueryExpr) -> bool {
     !SelectReads::of(query).subqueries.is_empty()
         || selects_in_from(query).into_iter().any(has_subquery)
+}
+
+/// Whether a SELECT, or one in its FROM, is a UNION, INTERSECT or EXCEPT.
+fn has_set_operation(query: &QueryExpr) -> bool {
+    matches!(query, QueryExpr::Table(table)
+        if matches!(table.source, Some(TableSource::SetOperation { .. })))
+        || selects_in_from(query).into_iter().any(has_set_operation)
+}
+
+/// Gives the columns of a joined view or SELECT their short names before it
+/// runs: a join in it would call them `b.n`, and the join around it reads `n`.
+pub(super) fn name_join_sides(join: &mut JoinQuery) {
+    let right = (!join.lateral).then_some(&mut join.right);
+    for side in std::iter::once(&mut join.left).chain(right) {
+        if let QueryExpr::Table(table) = side.as_mut() {
+            super::view_select::name_columns(table, true);
+        }
+    }
 }
 
 fn sort_keys(query: &QueryExpr) -> impl Iterator<Item = &Expr> {
@@ -262,6 +291,19 @@ fn only_true(part: Expr) -> Expr {
     }
 }
 
+/// Apply `only_true` to each condition of a WHERE.
+fn only_true_where(predicate: Expr) -> Expr {
+    match predicate {
+        Expr::BinaryOp {
+            op: op @ (BinOp::And | BinOp::Or),
+            lhs,
+            rhs,
+            ..
+        } => both(op, only_true_where(*lhs), only_true_where(*rhs)),
+        part => only_true(part),
+    }
+}
+
 /// Names every stored row answers to without declaring them.
 fn is_row_field(name: &str) -> bool {
     returning_public_envelope_column(name)
@@ -405,11 +447,13 @@ impl RedDBRuntime {
         join: &mut JoinQuery,
         frame: &dyn ReadFrame,
     ) -> RedDBResult<()> {
+        self.refuse_outer_names_in_joined_selects(join)?;
+        name_join_sides(join);
         let lateral = join.lateral;
         for (side, per_row) in [(&mut join.left, false), (&mut join.right, lateral)] {
             if let QueryExpr::Join(inner) = side.as_mut() {
                 self.resolve_join_subqueries(inner, frame)?;
-            } else if !per_row && has_subquery(side) {
+            } else if !per_row && (has_subquery(side) || has_set_operation(side)) {
                 **side = self.resolve_select_expr_subqueries((**side).clone(), frame)?;
             }
         }
@@ -428,6 +472,31 @@ impl RedDBRuntime {
         for expr in selected.chain(sorted) {
             if contains_subquery(expr) {
                 *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The SELECT in `JOIN (SELECT ...) AS w` can't read the other inputs of the
+    /// join, which takes LATERAL. The parser refuses their names; this refuses a
+    /// name without a table that only they can have.
+    pub(super) fn refuse_outer_names_in_joined_selects(&self, join: &JoinQuery) -> RedDBResult<()> {
+        let mut inputs = Vec::new();
+        join_inputs(join, &mut inputs);
+        for (index, input) in inputs.iter().enumerate() {
+            let QueryExpr::Table(table) = input else {
+                continue;
+            };
+            let Some(TableSource::Subquery(select)) = &table.source else {
+                continue;
+            };
+            if table.table.starts_with(JOINED_SELECT) {
+                let others = inputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index);
+                let others = OuterScope::of(others.map(|(_, input)| *input));
+                self.refuse_unqualified_outer_columns(select, &others, &[])?;
             }
         }
         Ok(())
@@ -554,8 +623,8 @@ impl RedDBRuntime {
             };
             let from_outside = self.names_from_outside(inner);
             let is_own_name = inner.alias.as_deref().unwrap_or(&inner.table) == relation;
-            if let Some(predicate) = &mut inner.where_expr {
-                rewrite_expr(predicate, &mut |part| {
+            if let Some(mut predicate) = inner.where_expr.take() {
+                rewrite_expr(&mut predicate, &mut |part| {
                     let Expr::Column {
                         field: FieldRef::TableColumn { table, column },
                         ..
@@ -577,6 +646,12 @@ impl RedDBRuntime {
                     }
                     Ok(index.is_some())
                 })?;
+                // As in `having_exists`: a NULL equals nothing, not even NULL.
+                inner.where_expr = Some(if exists {
+                    only_true_where(predicate)
+                } else {
+                    predicate
+                });
                 inner.filter = None;
             }
             if let Some(name) = self
@@ -591,7 +666,8 @@ impl RedDBRuntime {
             if exists {
                 inner.limit = Some(inner.limit.unwrap_or(1).min(1));
             }
-            self.check_query_privilege(&subquery.query)
+            let select = self.rewrite_view_refs((*subquery.query).clone())?;
+            self.check_query_privilege(&select)
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
             if exists {
                 let outer = derived_row(relation, columns);

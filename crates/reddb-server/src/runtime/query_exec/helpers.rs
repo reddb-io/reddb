@@ -1124,6 +1124,40 @@ fn with_series_tags<'a>(
     Some(Cow::Owned(entity))
 }
 
+/// The text in `column` of a stored row, also when it is kept beside the row.
+pub(crate) fn stored_text(
+    db: &RedDB,
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    table_name: &str,
+    column: &str,
+) -> Option<std::sync::Arc<str>> {
+    let field = FieldRef::column("", column);
+    let value = if matches!(entity.data, EntityData::Vector(_)) {
+        let mut record = crate::runtime::record_search::runtime_any_record_from_entity_ref(entity)?;
+        let metadata = db
+            .store()
+            .try_get_metadata(entity.kind.collection(), entity.id, usize::MAX)
+            .ok()?
+            .unwrap_or_default();
+        let metadata = crate::application::entity::metadata_to_json(&metadata);
+        record.set("metadata", Value::Json(metadata.to_string().into_bytes()));
+        crate::runtime::join_filter::resolve_runtime_field(&record, &field, Some(table_name), None)
+    } else {
+        let entity = with_series_tags(db, entity)?;
+        resolve_entity_field(&entity, &field, table_name, table_name)
+            .map(std::borrow::Cow::into_owned)
+    };
+    match value? {
+        Value::Text(text) => Some(text),
+        // A field inside a JSON value.
+        Value::Json(bytes) => match crate::json::from_slice(&bytes).ok()? {
+            crate::json::Value::String(text) => Some(text.into()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// `filter` on a vector and its `metadata`, which is kept beside the vector.
 pub(crate) fn evaluate_vector_filter(
     db: Option<&RedDB>,
@@ -1149,7 +1183,28 @@ pub(crate) fn evaluate_vector_filter(
     )
 }
 
+/// Tests a row as it is stored. Row policies come here from many places, so a
+/// document kept as JSON text gets its fields here: a field that nobody finds
+/// would satisfy `IS NULL` and `NOT`. A document that can't be read satisfies
+/// no condition. Only tests have no `db`.
 pub(crate) fn evaluate_entity_filter_result_with_db(
+    db: Option<&RedDB>,
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    filter: &Filter,
+    table_name: &str,
+    table_alias: &str,
+) -> RedDBResult<bool> {
+    let document = db.map(|db| crate::runtime::record_search::document_from_text(db, entity));
+    let entity = match &document {
+        Some(Ok(Some(document))) => document,
+        Some(Err(_)) => return Ok(false),
+        _ => entity,
+    };
+    evaluate_readable_entity(db, entity, filter, table_name, table_alias)
+}
+
+/// [`evaluate_entity_filter_result_with_db`] for a row whose fields can be found.
+fn evaluate_readable_entity(
     db: Option<&RedDB>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
     filter: &Filter,
@@ -1207,7 +1262,7 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
         Filter::Not(inner)
             if db.is_none() || !super::table::runtime_filter_contains_compare_expr(inner) =>
         {
-            !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
+            !evaluate_readable_entity(db, entity, inner, table_name, table_alias)?
         }
         Filter::CompareExpr { .. } | Filter::Not(_) => {
             let exact = crate::runtime::rule_columns::with_exact_names(filter, |field| {
@@ -1248,24 +1303,12 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
             );
         }
         Filter::And(left, right) => {
-            evaluate_entity_filter_result_with_db(db, entity, left, table_name, table_alias)?
-                && evaluate_entity_filter_result_with_db(
-                    db,
-                    entity,
-                    right,
-                    table_name,
-                    table_alias,
-                )?
+            evaluate_readable_entity(db, entity, left, table_name, table_alias)?
+                && evaluate_readable_entity(db, entity, right, table_name, table_alias)?
         }
         Filter::Or(left, right) => {
-            evaluate_entity_filter_result_with_db(db, entity, left, table_name, table_alias)?
-                || evaluate_entity_filter_result_with_db(
-                    db,
-                    entity,
-                    right,
-                    table_name,
-                    table_alias,
-                )?
+            evaluate_readable_entity(db, entity, left, table_name, table_alias)?
+                || evaluate_readable_entity(db, entity, right, table_name, table_alias)?
         }
         Filter::IsNull(field) => {
             try_resolve_entity_filter_field(entity, field, table_name, table_alias)?

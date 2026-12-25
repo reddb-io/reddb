@@ -154,6 +154,7 @@ fn arb_insert_query() -> impl Strategy<Value = QueryExpr> {
                 source: None,
                 on_conflict: None,
                 returning: None,
+                keyword_names: Vec::new(),
                 ttl_ms: None,
                 expires_at_ms: None,
                 with_metadata: Vec::new(),

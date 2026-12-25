@@ -17598,6 +17598,9 @@ where
         }
     };
 
+    // Before a batch is split: the parts carry every column name in quotes.
+    let bound_expr = runtime.resolve_keyword_columns(bound_expr);
+
     // Exhaustive classification across EVERY `QueryExpr` variant (NO wildcard
     // `_ => LocalOnly` fallthrough!) so mutating DML/DDL can never silently
     // execute on a single cluster node without replication (`B-82`, `B-81a`).

@@ -1146,7 +1146,7 @@ impl McpServer {
 
     fn tool_health(&self) -> Result<String, String> {
         let uc = &self.runtime;
-        let stats = uc.stats();
+        let stats = uc.stats_for_caller();
         let json = runtime_stats_json(&stats);
         json_to_string(&json).map_err(|e| format!("serialization error: {}", e))
     }
@@ -2064,7 +2064,8 @@ impl McpServer {
     }
 
     fn tool_auth_list_users(&self) -> Result<String, String> {
-        let users = list_users_for(&self.auth_store, &self.caller, None);
+        let users =
+            list_users_for(&self.auth_store, &self.caller, None).map_err(|(_, message)| message)?;
         let arr: Vec<JsonValue> = users
             .into_iter()
             .map(|u| {

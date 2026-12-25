@@ -496,6 +496,85 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
     }
 }
 
+/// The server that splits a batch writes new SQL for the others. A declared
+/// column whose name is a keyword must get its values there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn split_inserts_write_to_a_declared_keyword_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            r#"CREATE TABLE logs (id INT PRIMARY KEY, "level" TEXT, note TEXT)"#,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|n| {
+        n.coordinator.catalog_snapshot().range_count() == 3
+            && n.runtime.db().collection_contract("logs").is_some()
+    }) {
+        assert!(Instant::now() < deadline, "missing ranges or definition");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Keys of the other two servers only, so this one owns none of the rows.
+    let mut keys = keys_owned_by(&nodes[0].coordinator, "logs", &nodes[1].node_id, 1, 2);
+    keys.extend(keys_owned_by(
+        &nodes[0].coordinator,
+        "logs",
+        &nodes[2].node_id,
+        1,
+        2,
+    ));
+    let single = keys_owned_by(&nodes[0].coordinator, "logs", &nodes[1].node_id, 1_000, 1);
+    let rows: Vec<String> = keys.iter().map(|k| format!("('warn', {k})")).collect();
+    keys.extend(&single);
+    let statements = [
+        format!("INSERT INTO logs (level, id) VALUES {}", rows.join(", ")),
+        format!(
+            "INSERT INTO logs (level, id) VALUES ('warn', {})",
+            single[0]
+        ),
+    ];
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for sql in &statements {
+            exec_sql(&rt, sql).expect(sql);
+        }
+    })
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for node in &nodes {
+        let store = node.runtime.db().store();
+        let logs = store.get_collection("logs").unwrap();
+        while logs.count() != keys.len() {
+            assert!(Instant::now() < deadline, "{} misses rows", node.node_id);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let rt = node.runtime.clone();
+        let expected = keys.len();
+        tokio::task::spawn_blocking(move || {
+            let result = exec_sql(&rt, r#"SELECT id, "level", "LEVEL" FROM logs"#).unwrap();
+            assert_eq!(result.result.records.len(), expected);
+            for record in &result.result.records {
+                assert_eq!(record.get("level"), Some(&Value::text("warn")));
+                assert!(matches!(record.get("LEVEL"), None | Some(Value::Null)));
+            }
+        })
+        .await
+        .unwrap();
+    }
+    for node in nodes {
+        node.kill();
+    }
+}
+
 fn val_as_i64(val: Option<&Value>) -> Option<i64> {
     match val? {
         Value::Integer(n) | Value::BigInt(n) => Some(*n),
@@ -5916,6 +5995,44 @@ impl PlainPg {
     fn run(&mut self, sql: &str) -> Result<String, String> {
         self.copy(sql, "")
     }
+
+    /// The first column of every row, for a statement with integer parameters
+    /// that is prepared as drivers do it.
+    fn prepared(&mut self, sql: &str, values: &[i64]) -> Result<Vec<String>, String> {
+        let count = (values.len() as u16).to_be_bytes();
+        let mut parse = format!(" {sql} ").into_bytes();
+        parse.extend_from_slice(&count);
+        let mut bind = vec![0, 0, 0, 0];
+        bind.extend_from_slice(&count);
+        for value in values {
+            parse.extend_from_slice(&20u32.to_be_bytes());
+            let text = value.to_string();
+            bind.extend_from_slice(&(text.len() as u32).to_be_bytes());
+            bind.extend_from_slice(text.as_bytes());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        self.send(b'P', &parse);
+        self.send(b'B', &bind);
+        self.send(b'E', &[0; 5]);
+        self.send(b'S', b"");
+        let mut answer = Ok(Vec::new());
+        loop {
+            match self.read() {
+                (b'D', body) => {
+                    let length = u32::from_be_bytes([body[2], body[3], body[4], body[5]]);
+                    let value = &body[6..6 + length as usize];
+                    if let Ok(rows) = &mut answer {
+                        rows.push(String::from_utf8_lossy(value).to_string());
+                    }
+                }
+                (b'E', body) => {
+                    answer = Err(String::from_utf8_lossy(&body).replace(' ', " "));
+                }
+                (b'Z', _) => return answer,
+                _ => {}
+            }
+        }
+    }
 }
 
 async fn serve_postgres(runtime: &RedDBRuntime) -> (u16, tokio::task::JoinHandle<()>) {
@@ -6260,6 +6377,69 @@ async fn every_write_reaches_all_rows_or_is_refused() {
         }
         pg_task.abort();
         wire_task.abort();
+    }
+    for node in nodes {
+        node.kill();
+    }
+}
+
+/// B-919: a prepared read by key over PostgreSQL looked only at the rows of the
+/// server that got it, and answered with no row if another one had it. Only as
+/// long as the server replayed no change of the others since its start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn reads_by_key_find_the_rows_of_other_servers() {
+    const ROWS: i64 = 60;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    let (port, runtime) = (nodes[0].http_port, nodes[0].runtime.clone());
+    tokio::task::spawn_blocking(move || {
+        let one_copy = r#"{"collection":"part","replication_factor":1}"#;
+        let path = "/cluster/tiering/policy";
+        let (status, _, body) = http_request(port, "POST", path, Some(one_copy));
+        assert_eq!(status, 200, "{body}");
+        for sql in [
+            "CREATE TABLE part (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, n BIGINT NOT NULL)",
+            "CREATE INDEX part_grp ON part (grp, n)",
+        ] {
+            exec_sql(&runtime, sql).expect(sql);
+        }
+        for id in 1..=ROWS {
+            let sql = format!("INSERT INTO part (id, grp, n) VALUES ({id}, 7, {id})");
+            exec_sql(&runtime, &sql).expect("row");
+        }
+    })
+    .await
+    .expect("table");
+    let hold_a_part = nodes.iter().filter(|node| {
+        let table = node.runtime.db().store().get_collection("part");
+        table.expect("table").count() < ROWS as usize
+    });
+    assert!(hold_a_part.count() >= 2, "every server has every row");
+    for node in &nodes {
+        let (pg_port, pg_task) = serve_postgres(&node.runtime).await;
+        let (name, http_port) = (node.node_id.clone(), node.http_port);
+        tokio::task::spawn_blocking(move || {
+            let mut pg = PlainPg::connect(pg_port, "reddb", None);
+            for id in 1..=ROWS {
+                let row = Ok(vec![id.to_string()]);
+                let sql = "SELECT n FROM part WHERE id = $1";
+                assert_eq!(pg.prepared(sql, &[id]), row, "{name}, prepared");
+                let sql = format!("SELECT n FROM part WHERE id = {id}");
+                assert_eq!(pg.run(&sql), Ok("SELECT 1".into()), "{name}, plain, {id}");
+                let body = format!(
+                    r#"{{"query":"SELECT n AS found FROM part WHERE id = $1","params":[{id}]}}"#
+                );
+                let (status, _, body) = http_request(http_port, "POST", "/query", Some(&body));
+                assert_eq!(status, 200, "{body}");
+                assert!(body.contains(&format!(r#""found":{id}"#)), "{name}: {body}");
+            }
+            let sql = "SELECT n FROM part WHERE grp = $1 AND n BETWEEN $2 AND $3                        ORDER BY n ASC LIMIT 100";
+            let wanted: Vec<String> = (11..=50).map(|n| n.to_string()).collect();
+            assert_eq!(pg.prepared(sql, &[7, 11, 50]), Ok(wanted), "{name}, range");
+        })
+        .await
+        .expect("reads");
+        pg_task.abort();
     }
     for node in nodes {
         node.kill();

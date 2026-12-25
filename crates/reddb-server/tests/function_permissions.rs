@@ -16,7 +16,8 @@ const WINDOW: &str = "TS_ADAPTIVE_WINDOW('pay', 'ts', '', 0, 'amount', 0, 1500)"
 const SECRET: &str = "777001";
 
 /// `clerk` reads every table, `outsider` does not read `pay`, `viewer` has the
-/// read role, and `owner` may also alter and drop everything.
+/// read role, and `owner` may also alter and drop everything and change the
+/// settings under `runtime`.
 fn runtime(policies: &[&str]) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     // The server removes a chunk by itself once its TTL is over.
@@ -61,7 +62,11 @@ fn runtime(policies: &[&str]) -> RedDBRuntime {
         (
             "owner",
             Role::Write,
-            format!("{all},{}", allow(r#""alter","drop""#, r#""collection:*""#)),
+            format!(
+                "{all},{},{}",
+                allow(r#""alter","drop""#, r#""collection:*""#),
+                allow(r#""config:write""#, r#""config:runtime.*""#)
+            ),
         ),
     ] {
         store.create_user(user, "p", role).expect("user");
@@ -329,6 +334,8 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
         "SELECT MODEL_DROP('m') AS v",
         "SELECT CA_REGISTER('total', 'plain', '1s', 'total', 'sum', 'amount') AS v",
         "SELECT CA_DROP('total') AS v",
+        "SELECT TS_ADAPTIVE_RESET() AS v",
+        "SELECT ts_adaptive_reset() AS v FROM plain",
     ];
     for user in ["viewer", "clerk"] {
         for sql in changes {
@@ -364,4 +371,48 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
         run(&runtime, "owner", sql).expect(sql);
     }
     assert_eq!(scalar(&runtime, "CA_STATE('total')"), Value::Null);
+}
+
+/// The parts and names of a hypertable go to those who may read its rows.
+#[test]
+fn a_function_describes_only_what_the_user_may_select() {
+    let runtime = runtime(&[]);
+    let describes = [
+        "SELECT HYPERTABLE_SHOW_CHUNKS('readings') AS v",
+        "SELECT HYPERTABLE_GET_TTL('readings') AS v",
+        "SELECT HYPERTABLE_CHUNKS_EXPIRING_WITHIN('readings', 0, 9000000000000000000) AS v",
+        "SELECT HYPERTABLE_PRUNE_CHUNKS('readings', 0, 9000000000000000000) AS v",
+        "SELECT hypertable_show_chunks('readings') AS v FROM plain",
+    ];
+    for sql in describes {
+        let error = run(&runtime, "outsider", sql).expect_err(sql);
+        assert!(error.contains("permission denied"), "{sql}: {error}");
+        run(&runtime, "clerk", sql).expect(sql);
+        run(&runtime, "viewer", sql).expect(sql);
+        runtime.execute_query(sql).expect(sql);
+    }
+    let seen = run(&runtime, "clerk", describes[0]).expect("chunks");
+    assert!(seen.contains("readings:"), "{seen}");
+
+    // `total` reads `pay`, which the outsider may not.
+    root(
+        &runtime,
+        &["SELECT CA_REGISTER('visible_sum', 'plain', '1s', 'total', 'sum', 'amount')"],
+    );
+    for (sql, hidden) in [
+        ("SELECT LIST_HYPERTABLES() AS v", "\"readings\""),
+        ("SELECT SHOW_HYPERTABLES() AS v", "\"readings\""),
+        ("SELECT CA_LIST() AS v", "\"total\""),
+        ("SELECT CA_LIST() AS v FROM plain", "\"total\""),
+    ] {
+        let seen = run(&runtime, "outsider", sql).expect(sql);
+        assert!(!seen.contains(hidden), "{sql}: {seen}");
+        assert_eq!(
+            seen.contains("visible_sum"),
+            sql.contains("CA_LIST"),
+            "{sql}: {seen}"
+        );
+        let seen = run(&runtime, "clerk", sql).expect(sql);
+        assert!(seen.contains(hidden), "{sql}: {seen}");
+    }
 }

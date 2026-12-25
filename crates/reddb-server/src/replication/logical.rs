@@ -11,6 +11,7 @@ use crate::replication::cdc::{
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
 use crate::runtime::continuous_materialized_view as materialized_view;
+use crate::runtime::keyword_columns;
 use crate::storage::timeseries::hypertable::RowTime;
 use crate::storage::unified::store::RangeCursor;
 use crate::storage::unified::DeferredStoreWalActions;
@@ -216,7 +217,10 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
                 )?;
             }
             if let Some(runtime) = &runtime {
-                runtime.install_tenant_policy(name, column);
+                // The definition of the table comes after this.
+                let declared = keyword_columns::column_names(&contract);
+                let column = keyword_columns::declared_tenant_column(declared, column);
+                runtime.install_tenant_policy(name, &column);
             }
         }
         if !exists {

@@ -321,7 +321,7 @@ fn external_ask_on_two_replicas_forwards_audit_and_cost_to_primary() {
 
 #[test]
 #[ignore = "requires a fresh full profile and intentionally stops the primary container"]
-fn external_ask_on_replica_primary_down_returns_503() {
+fn external_ask_on_replica_answers_while_the_primary_is_down() {
     if test_profile() != "full" {
         eprintln!("skipping primary-down ASK check: REDDB_TEST_PROFILE must be full");
         return;
@@ -378,9 +378,9 @@ fn external_ask_on_replica_primary_down_returns_503() {
     );
     let (status, response) = http_call("POST", &format!("{replica_http}/query"), Some(&body))
         .expect("replica HTTP ASK should respond");
-    assert_eq!(status, 503, "unexpected primary-down ASK body: {response}");
+    assert_eq!(status, 200, "unexpected primary-down ASK body: {response}");
     assert!(
-        response.contains("ask_primary_sync_unavailable"),
+        response.contains("mock response"),
         "unexpected primary-down ASK body: {response}"
     );
 }
