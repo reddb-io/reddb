@@ -2385,6 +2385,8 @@ mod cold_keyed_models;
 #[cfg(test)]
 mod concurrent_end_tests;
 mod definition_list;
+#[cfg(test)]
+mod document_transaction_tests;
 mod hash_candidate_memory;
 #[cfg(test)]
 mod index_columns_tests;
