@@ -3091,7 +3091,8 @@ impl RedDBRuntime {
     }
 
     /// The refusal of a statement that removes stored values at once, inside a
-    /// transaction. No `ROLLBACK` could bring them back.
+    /// transaction. No `ROLLBACK` could bring them back. `DROP TREE` is none:
+    /// it deletes the nodes like other rows.
     pub(super) fn removal_in_transaction(&self, expr: &QueryExpr) -> Option<RedDBError> {
         self.current_xid()?;
         let model = polymorphic_resolver::model_name;
@@ -3114,7 +3115,6 @@ impl RedDBRuntime {
             QueryExpr::DropQueue(drop) => ("queue", &drop.name),
             QueryExpr::DropKv(drop) => (model(drop.model), &drop.name),
             QueryExpr::DropCollection(drop) => (drop.model.map_or("collection", model), &drop.name),
-            QueryExpr::DropTree(drop) => ("tree", &drop.collection),
             QueryExpr::AlterTable(alter)
                 if alter
                     .operations
