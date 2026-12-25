@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)] // Relocated native host entrypoints.
 
 mod backing;
+pub(in crate::storage) use backing::SavedRow;
 pub use backing::{
     BackingRefusal, BackingReservation, BorrowedDocumentScanItem, BorrowedDocumentScanMetrics,
     CleanBackingCut, PagedEntityCursor, PinnedBackingView, ProjectedGroupScanItem,
@@ -1810,6 +1811,12 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn restore_snapshot_row_layout(&self, entity: &mut UnifiedEntity) {
         self.restore_recovery_row_layout(entity, self.column_schema());
+    }
+
+    /// What restoring a row of the log needs of it, and can do before its turn.
+    pub(super) fn prepare_logged_row(&self, entity: &mut UnifiedEntity) {
+        self.record_observed_row_fields(entity);
+        self.restore_snapshot_row_layout(entity);
     }
 
     fn restore_recovery_row_layout(
