@@ -241,11 +241,38 @@ red pitr-restore --snapshot-prefix /mnt/backups/reddb/clusters/dev/snapshots \
 can also fetch the newest backup itself when it starts with
 `RED_AUTO_RESTORE=true` and the same store settings.
 
-### You can only go back to the moment of a backup
+### Which moments you can go back to
 
-Everything written after the newest backup is lost with the server's disk. If
-you ask for a time between two backups, you get the earlier one, or an error on
-a primary. Restoring to any moment is planned, but it doesn't work yet.
+Everything written after the newest backup is lost with the server's disk.
+
+A single server can only go back to the moment of a backup. If you ask for a time
+between two backups, you get the earlier one.
+
+A primary also stores its replication log with every backup. From v1.62.27 on, it can go
+back to any moment between its first and its newest backup, with `--target-time` in
+milliseconds since 1970. It has to be a primary that can make an online backup, so one with
+the `embedded` preset and without a vault.
+
+Backups of older versions can't do this. They stored the log in another place: a `wal`
+folder where the server was started, or `wal/` at the top of the bucket.
+
+### If a part of the backup is missing
+
+From v1.62.27 on, a restore stops with an error if the newest backup or the end of the
+replication log is missing. Before, it restored older data and reported success.
+
+1. Look for the missing files first. The error names what is missing.
+2. To restore what is left, add `--allow-incomplete` to `red pitr-restore`. A server that
+   restores itself at the start needs `RED_RESTORE_INCOMPLETE=true` instead. The answer or the
+   log then has a warning. Remove the setting after the start.
+
+A restore can also succeed with the warning `nobody can say whether this restore is complete`.
+That happens when the description of the newest backup, `manifests/head.json`, isn't there, or
+when a single server has no backup of the chosen time. Compare the newest rows with what you
+expect.
+
+A server that restores itself at the start now also stops if a backup is there but can't be
+restored. Before, it could start with less data, or with an empty database.
 
 The [archive for serverless databases](../deployment/serverless.md) is separate.
 It brings a database back to its latest state, not to a chosen time.

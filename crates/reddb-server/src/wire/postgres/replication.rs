@@ -3,7 +3,6 @@ pub(super) mod output;
 mod subscription_catalog;
 use super::protocol::{write_frame, BackendMessage, ColumnDescriptor, PgWireError, StartupParams};
 use super::server::{send_error, PgAuthContext};
-use crate::auth::policies::{Decision, ResourceRef};
 use crate::auth::UserId;
 use crate::runtime::RedDBRuntime;
 use tokio::io::AsyncWrite;
@@ -13,16 +12,7 @@ fn may_stream(runtime: &RedDBRuntime, auth: Option<&PgAuthContext>) -> bool {
         return false;
     };
     let principal = UserId::from_parts(auth.tenant.as_deref(), &auth.username);
-    let outcome = store.simulate(
-        &principal,
-        "cluster:replication:stream",
-        &ResourceRef::new("cluster", "replication"),
-        Default::default(),
-    );
-    matches!(
-        outcome.decision,
-        Decision::Allow { .. } | Decision::AdminBypass
-    )
+    store.may_replicate(&principal, "cluster:replication:stream")
 }
 
 fn publication_identifier(token: &reddb_rql::lexer::Token) -> Option<String> {

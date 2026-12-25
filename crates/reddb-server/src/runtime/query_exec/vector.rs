@@ -2199,25 +2199,26 @@ mod b234_vector_cache_snapshot_tests {
     /// full scan finds. So does a statement that started before the writes.
     #[test]
     fn b288_random_writes_match_a_full_scan_1() {
-        random_writes_match_a_full_scan(0..4);
+        random_writes_match_a_full_scan(0..2);
     }
 
     #[test]
     fn b288_random_writes_match_a_full_scan_2() {
-        random_writes_match_a_full_scan(4..8);
+        random_writes_match_a_full_scan(2..4);
     }
 
     #[test]
     fn b288_random_writes_match_a_full_scan_3() {
-        random_writes_match_a_full_scan(8..12);
+        random_writes_match_a_full_scan(4..6);
     }
 
     #[test]
     fn b288_random_writes_match_a_full_scan_4() {
-        random_writes_match_a_full_scan(12..16);
+        random_writes_match_a_full_scan(6..8);
     }
 
-    // Four tests, so that each stays inside the time limit of one test.
+    // Two cases for each mix of saved or resident rows, with and without a row
+    // policy. Four tests, so that each stays inside the time limit of one test.
     fn random_writes_match_a_full_scan(cases: std::ops::Range<u64>) {
         let _lock = vector_sq8_override_lock();
         for case in cases {

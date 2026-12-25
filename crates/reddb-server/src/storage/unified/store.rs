@@ -515,6 +515,10 @@ pub struct UnifiedStore {
     /// Reentrant because embedded checkpoint calls the snapshot encoder while
     /// holding the barrier, and storage maintenance may nest those calls.
     pub(crate) vault_publication_lock: publication_fence::PublicationFence,
+    /// The open connections with a branch position of their own. A stored
+    /// position counts only while its connection is in here: numbers are given
+    /// out again, and the row can outlive its connection.
+    pub(crate) open_positions: parking_lot::Mutex<std::collections::HashSet<u64>>,
     /// Latched `true` once persistent L2 result-cache epoch tracking has been
     /// activated (`epoch != 0`), keeping epoch-marker WAL writes globally
     /// ordered under the exclusive barrier.
@@ -554,6 +558,9 @@ struct RetiredBTree {
     tree: Arc<BTree>,
     published: bool,
 }
+
+/// Key of the record with every collection declaration.
+pub(crate) const PHYSICAL_METADATA_KEY: &str = "physical";
 
 mod builder;
 mod checkpoint_cold_append;

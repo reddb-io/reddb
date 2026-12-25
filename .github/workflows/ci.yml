@@ -309,7 +309,7 @@ jobs:
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
@@ -326,6 +326,8 @@ jobs:
         run: cargo build --locked --bin red
       - name: Verify native cluster reads and reopen all three replicas
         run: python3 scripts/test-cluster-native.py --binary target/debug/red
+      - name: Open folders of old releases with every kind of collection
+        run: python3 scripts/test-old-folder.py target/debug/red "$RUNNER_TEMP/old-folders"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'

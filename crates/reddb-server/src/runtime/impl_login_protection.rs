@@ -369,6 +369,21 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_that_would_not_require_a_login_is_refused() {
+        let (runtime, _auth) = runtime_with_auth();
+        for key in ["auth.enabled", "auth.require_auth"] {
+            let set = |value: &str| runtime.execute_query(&format!("SET CONFIG {key} = {value}"));
+            for value in ["true", "'on'", "1"] {
+                let error = set(value).expect_err(key).to_string();
+                assert!(error.contains("--require-auth"), "{key} = {value}: {error}");
+                let write = (key.to_string(), Some(Value::text(value)));
+                assert!(runtime.check_red_config_writes(&[write]).is_err(), "{key}");
+            }
+            set("false").expect(key);
+        }
+    }
+
+    #[test]
     fn invalid_values_are_refused_at_set_time() {
         let (runtime, auth) = runtime_with_auth();
         for statement in [

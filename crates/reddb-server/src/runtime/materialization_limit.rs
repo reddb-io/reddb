@@ -170,6 +170,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_join_stops_at_the_limit() {
+        let rt = mk_runtime();
+        let run = |sql: &str| rt.execute_query(sql).map(|_| ());
+        run("CREATE TABLE many (id INT, grp INT)").expect("table");
+        let rows: Vec<_> = (0..300).map(|id| format!("({id}, 1)")).collect();
+        run(&format!(
+            "INSERT INTO many (id, grp) VALUES {}",
+            rows.join(", ")
+        ))
+        .expect("rows");
+        run("SET CONFIG stream.executor.max_materialized_rows = 5000").expect("limit");
+
+        let join = "SELECT a.id, b.id FROM many a JOIN many b ON a.grp = b.grp";
+        match run(join) {
+            Err(RedDBError::MaterializationLimitExceeded { current, .. }) => {
+                assert!(current < 10_000, "{current} rows before it stopped")
+            }
+            other => panic!("expected MaterializationLimitExceeded, got {other:?}"),
+        }
+        run("SET CONFIG stream.executor.max_materialized_rows = 90000").expect("limit");
+        let answer = rt.execute_query(join).expect("as many rows as allowed");
+        assert_eq!(answer.result.records.len(), 90_000);
+    }
+
+    #[test]
+    fn the_join_limit_counts_result_rows_only() {
+        let rt = mk_runtime();
+        let rows = |sql: &str| {
+            let answer = rt
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            answer.result.records.clone()
+        };
+        rows("CREATE TABLE many (id INT, grp INT)");
+        rows("CREATE TABLE few (id INT)");
+        rows("INSERT INTO few (id) VALUES (7)");
+        let values: Vec<_> = (0..100).map(|id| format!("({id}, 1)")).collect();
+        rows(&format!(
+            "INSERT INTO many (id, grp) VALUES {}",
+            values.join(", ")
+        ));
+        let join = "FROM many a JOIN many b ON a.grp = b.grp";
+        let limit = |rows: usize| {
+            rt.execute_query(&format!(
+                "SET CONFIG stream.executor.max_materialized_rows = {rows}"
+            ))
+            .expect("limit");
+        };
+
+        limit(10_000);
+        assert_eq!(rows(&format!("SELECT a.id, b.id {join}")).len(), 10_000);
+        limit(9_999);
+        assert!(rt
+            .execute_query(&format!("SELECT a.id, b.id {join}"))
+            .is_err());
+
+        limit(500);
+        let count = rows(&format!("SELECT COUNT(*) AS n {join}"));
+        assert_eq!(count.len(), 1);
+        assert!(format!("{count:?}").contains("10000"), "{count:?}");
+        assert_eq!(rows(&format!("SELECT a.id, b.id {join} LIMIT 5")).len(), 5);
+        assert_eq!(
+            rows(&format!(
+                "SELECT a.id, b.id {join} JOIN few f ON f.id = a.id"
+            ))
+            .len(),
+            100
+        );
+    }
+
     fn cold_limit_fixture() -> (tempfile::TempDir, crate::RedDBOptions, RedDBRuntime) {
         let directory = tempfile::tempdir().expect("cold limit fixture");
         let options = RedDBOptions::persistent(directory.path().join("limits.rdb"))

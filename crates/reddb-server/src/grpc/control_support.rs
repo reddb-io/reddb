@@ -265,6 +265,34 @@ pub(crate) fn internal_status(detail: impl std::fmt::Display) -> Status {
     Status::internal("internal error; see the server log")
 }
 
+/// The status of a refused account call. HTTP and gRPC share the rules, and
+/// these name an HTTP status.
+pub(crate) fn account_refusal_status(
+    (status, message): crate::server::handlers_auth::AccountRefusal,
+) -> Status {
+    let code = match status {
+        400 => tonic::Code::InvalidArgument,
+        401 => tonic::Code::Unauthenticated,
+        403 => tonic::Code::PermissionDenied,
+        404 => tonic::Code::NotFound,
+        409 => tonic::Code::AlreadyExists,
+        503 => tonic::Code::Unavailable,
+        _ => tonic::Code::Internal,
+    };
+    Status::new(code, message)
+}
+
+/// The tenant that an account call names. These calls once ignored the field, so
+/// an empty name is refused here instead of being taken for a tenant.
+pub(crate) fn grpc_account_tenant(payload: &JsonValue) -> Result<Option<String>, Status> {
+    let tenant =
+        crate::server::handlers_auth::account_tenant(payload).map_err(account_refusal_status)?;
+    if tenant.as_deref() == Some("") {
+        return Err(Status::invalid_argument("'tenant_id' must not be empty"));
+    }
+    Ok(tenant)
+}
+
 pub(crate) fn grpc_token(metadata: &MetadataMap) -> Option<&str> {
     if let Some(value) = metadata.get("authorization") {
         let value = value.to_str().ok()?;

@@ -36,6 +36,13 @@ Use `<blockquote cite="..." data-source="...">` for a sourced quotation. For a s
 
 For a runnable type example, put a fenced block with the info string `sql run Read a departure in UTC` under the type's level-two heading. Put one read-only scalar query in the block and wrap the expected result in `<mark>` in the preceding paragraph. The reader test runs each query, checks the result against that text and watches for unexpected sample downloads. Use ordinary SQL fences and explicit setup instructions for examples that write data or require a server.
 
+## Types and functions
+
+The docs name every column type and SQL function in the engine. [A quick check](../scripts/docs-coverage.test.mjs) reads the names from the parser and fails when one is missing.
+
+- **New type:** add a level-two heading to its page in [legacy/types/](legacy/types/). Add other accepted names to [type-names.mjs](../packages/docs-site/type-names.mjs).
+- **New function:** add a call, a short description and its result to [functions.mjs](../packages/docs-site/functions.mjs). The reader test runs the call and compares the result.
+
 ## Flight directory
 
 The documentation sample opens a browser-owned RedDB file with the full flight network. The itinerary and graph guides read directed edges from the local `flight_network` graph. It covers municipalities recorded for small, medium and large airports and seaplane bases in the EU, NA and SA continent groups. The city key combines the municipality and subdivision. The five original city keys remain valid in saved queries. Airport codes come from OurAirports and the capital flag matches nearby capital names in Natural Earth. Both sources are public domain. [OurAirports data dictionary](https://ourairports.com/help/data-dictionary.html) · [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/)

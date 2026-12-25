@@ -2124,19 +2124,7 @@ impl<'a> Parser<'a> {
 
         let collection = self.parse_collection_name()?;
         let where_filter = if self.consume(&Token::Where)? {
-            let mut parts = Vec::new();
-            while !self.check(&Token::Eof) && !self.check(&Token::To) {
-                parts.push(self.peek().to_string());
-                self.advance()?;
-            }
-            if parts.is_empty() {
-                return Err(ParseError::expected(
-                    vec!["predicate"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
-            Some(parts.join(" "))
+            Some(self.parse_filter_text()?)
         } else {
             None
         };

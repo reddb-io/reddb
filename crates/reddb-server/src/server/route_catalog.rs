@@ -86,7 +86,7 @@ pub(crate) enum CommandAudience {
 }
 
 impl CommandAudience {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Client => "client",
             Self::Operator => "operator",
@@ -643,6 +643,26 @@ fn render_column_sources() -> String {
 }
 
 pub(crate) type RouteCatalog = CommandCatalog;
+
+/// Changes the graph projections and analytics jobs of the server. HTTP and
+/// gRPC ask the same right for these.
+pub(crate) fn changes_graph_work(command: &CommandSpec) -> bool {
+    command.method != RouteMethod::Get
+        && (command.id.starts_with("graph.jobs.") || command.id.starts_with("graph.projections."))
+}
+
+/// Whether the command `id`, which changes something, works on the whole
+/// server: its files, its graph projections or its analytics jobs. No access
+/// policy gives that to a user with a tenant, over HTTP or gRPC.
+pub(crate) fn reaches_beyond_a_tenant(id: &str) -> bool {
+    ["physical.", "graph.jobs.", "graph.projections."]
+        .iter()
+        .any(|group| id.starts_with(group))
+        || matches!(
+            id,
+            "ops.backup.trigger" | "serverless.reclaim" | "serverless.tick" | "serverless.warmup"
+        )
+}
 
 /// Boundary to the ADR 0021 policy engine. Dispatchers supply a context and
 /// command id to [`CommandAuthorizer`]; this is the only seam that receives

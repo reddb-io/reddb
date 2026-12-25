@@ -229,6 +229,7 @@ impl RedDBRuntime {
         } else {
             timeseries_collection_contract(query)
         };
+        let created_at = contract.created_at_unix_ms;
         self.inner
             .db
             .snapshot()
@@ -238,12 +239,12 @@ impl RedDBRuntime {
         // active tenant context exists, so typed surfaces like
         // `red.timeseries` can scope rows to the creating tenant just
         // like `red.tables` does for `CREATE TABLE`.
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
-        }
+        crate::runtime::set_collection_tenant(
+            &store,
+            &query.name,
+            crate::runtime::impl_core::current_tenant(),
+            created_at,
+        )?;
         save_timeseries_metadata(store.as_ref(), query)?;
 
         let spec = match &query.hypertable {
@@ -252,7 +253,8 @@ impl RedDBRuntime {
                     query.name.clone(),
                     ht.time_column.clone(),
                     ht.chunk_interval_ns,
-                );
+                )
+                .with_complete_chunks();
                 if let Some(ttl) = ht.default_ttl_ns {
                     spec = spec.with_ttl_ns(ttl);
                 }
@@ -263,7 +265,8 @@ impl RedDBRuntime {
                     query.name.clone(),
                     "timestamp",
                     DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS,
-                );
+                )
+                .with_complete_chunks();
                 if let Some(ttl_ms) = query.retention_ms {
                     spec = spec.with_ttl_ns(ttl_ms.saturating_mul(1_000_000));
                 }
@@ -813,6 +816,73 @@ impl RedDBRuntime {
                     .then(|| now.with_added_rows(revision, added))
             });
         }
+    }
+
+    /// The seal of an older version has no value types, so a SUM over whole
+    /// numbers reads the rows. The first one asks for this: read them once in
+    /// the background, with no lock held, and save the types with the seal.
+    pub(super) fn find_wanted_value_types(&self, stopped: &std::sync::atomic::AtomicBool) {
+        let db = self.db();
+        let registry = db.hypertables();
+        let mut found = false;
+        for name in registry.take_wanted_value_types() {
+            let Some(projection) = registry.sql_projection(&name) else {
+                continue;
+            };
+            if projection.value_types.is_some() {
+                continue;
+            }
+            if let Some(types) = self.sealed_value_types(&name, &projection, stopped) {
+                if registry.remember_value_types(&name, &projection, types) {
+                    found = true;
+                    self.invalidate_result_cache_for_table(&name);
+                }
+            }
+        }
+        // A server that may not write finds them again after a restart.
+        if found
+            && self
+                .check_write(super::write_gate::WriteKind::Maintenance)
+                .is_ok()
+        {
+            if let Err(error) = db.persist_metadata() {
+                tracing::warn!(%error, "saving the value types of a hypertable failed");
+            }
+        }
+    }
+
+    /// The value types of exactly the rows that `projection` describes. They
+    /// are read from its immutable base, so a change of the table meanwhile
+    /// can't make the answer wrong: it needs another projection anyway.
+    fn sealed_value_types(
+        &self,
+        name: &str,
+        projection: &SqlProjection,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) -> Option<SealedValueTypes> {
+        let store = self.db().store();
+        let manager = store.get_collection(name)?;
+        let rows = {
+            let _publication = store.vault_publication_lock.lock();
+            if !projection.source.ptr_eq(&Arc::downgrade(&manager))
+                || projection.backing_revision != Some(manager.backing_revision())
+                || manager.clean_backing_cut().is_none()
+            {
+                return None;
+            }
+            manager.try_paged_physical_cursor().ok()??
+        };
+        let mut sum = ExactSumBound::new();
+        let mut read = 0u64;
+        for row in rows {
+            if read.is_multiple_of(1024) && stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let (entity, _) = row.ok()?;
+            sum.include_type(entity.data.as_row()?.get_field("value")?);
+            read += 1;
+        }
+        (read == projection.rows).then(|| sum.types())
     }
 
     /// The seal of an older version has no value types, so a SUM over whole
@@ -1789,13 +1859,6 @@ fn set_row_field(row: &mut crate::storage::RowData, name: &str, value: Value) {
     }
 }
 
-pub(crate) fn hydrate_timeseries_entity(
-    store: &crate::storage::unified::UnifiedStore,
-    entity: &UnifiedEntity,
-) -> UnifiedEntity {
-    hydrate_timeseries_entity_ref(store, entity).into_owned()
-}
-
 /// Ordinary rows and already hydrated points require no owned entity copy.
 pub(crate) fn hydrate_timeseries_entity_ref<'a>(
     store: &crate::storage::unified::UnifiedStore,
@@ -1819,6 +1882,60 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
         point.tags = tags;
     }
     std::borrow::Cow::Owned(hydrated)
+}
+
+/// The most series whose tags a thread keeps.
+const KEPT_SERIES_MAX: usize = 4096;
+
+/// The tags of a stored point, which keeps only the number of its series.
+/// `None` when that series is not known. A condition is tested row by row, so
+/// the answers are kept until the list of series changes.
+pub(crate) fn kept_series_tags(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+    series_id: u64,
+) -> Option<HashMap<String, String>> {
+    struct Kept {
+        manager: std::sync::Weak<crate::storage::SegmentManager>,
+        revisions: (Vec<(u64, u64)>, u64),
+        collection: String,
+        tags: HashMap<u64, HashMap<String, String>>,
+    }
+    thread_local! {
+        static KEPT: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
+    }
+
+    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
+    // In this order: a checkpoint empties the list first and then raises the
+    // number, both under one lock.
+    let in_memory = manager.checkpoint_revisions();
+    let revisions = (in_memory, manager.backing_revision());
+    let known = KEPT.with_borrow_mut(|kept| {
+        if !kept.as_ref().is_some_and(|kept| {
+            kept.manager.as_ptr() == Arc::as_ptr(&manager)
+                && kept.revisions == revisions
+                && kept.collection == collection
+                && kept.tags.len() < KEPT_SERIES_MAX
+        }) {
+            *kept = Some(Kept {
+                manager: Arc::downgrade(&manager),
+                revisions: revisions.clone(),
+                collection: collection.to_string(),
+                tags: HashMap::new(),
+            });
+        }
+        kept.as_ref()?.tags.get(&series_id).cloned()
+    });
+    if known.is_some() {
+        return known;
+    }
+    let tags = resolve_timeseries_series_tags(store, collection, series_id)?;
+    KEPT.with_borrow_mut(|kept| {
+        if let Some(kept) = kept {
+            kept.tags.insert(series_id, tags.clone());
+        }
+    });
+    Some(tags)
 }
 
 /// Load `series_id -> tags` for a single time-series collection in one pass
@@ -2776,8 +2893,14 @@ fn verified_projection(
     proof.unpacked = all.blocks;
     proof.runs = all.runs;
     let same_base = proof.backing_revision == base.map(|(revision, _, _)| revision);
+    // A seal doesn't list these rows. It knows only the blocks without a pack,
+    // so a row of a block that was removed from the list would get lost.
+    let rows_have_blocks = proof.unpacked.keys().all(|start| {
+        let mut open = proof.unsealed_windows.iter();
+        open.any(|(first, end)| (first..end).contains(&start))
+    });
     let seal = image
-        .filter(|_| all_blocks && same_base)
+        .filter(|_| all_blocks && same_base && rows_have_blocks)
         .and_then(|id| projection_seal(id, spec, &sealed_chunks, contract, &proof));
     Some((proof, seal, last_id))
 }

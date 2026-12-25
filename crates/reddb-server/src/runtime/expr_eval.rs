@@ -127,6 +127,9 @@ pub(super) fn try_evaluate_projection_function(
     arguments: &[reddb_rql::ast::Projection],
     source: &UnifiedRecord,
 ) -> crate::RedDBResult<Option<Value>> {
+    if is_embed(name) {
+        return super::join_filter::try_evaluate_embed(arguments, source);
+    }
     let projection = reddb_rql::ast::Projection::Function(
         name.split(':').next().unwrap_or(name).to_string(),
         arguments.to_vec(),
@@ -144,8 +147,35 @@ pub(super) fn try_evaluate_projection_function(
         {
             return try_evaluate_runtime_expr_with_db(db, &expression, source, None, None);
         }
+        refuse_numeric_overflow(db, &expression, source)?;
     }
     super::join_filter::try_evaluate_scalar_function_with_db(db, name, arguments, source)
+}
+
+/// Whether a select-list function, which may carry its label, is `EMBED`.
+pub(super) fn is_embed(name: &str) -> bool {
+    name.split(':')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("EMBED"))
+}
+
+/// The scalar functions give `NULL` for a result that doesn't fit. Calculate it
+/// here first, where it is an error.
+fn refuse_numeric_overflow(
+    db: Option<&RedDB>,
+    expression: &Expr,
+    source: &UnifiedRecord,
+) -> crate::RedDBResult<()> {
+    match expression {
+        Expr::Literal { .. } | Expr::Column { .. } => Ok(()),
+        _ if reddb_engine::query::runtime::expression::only_calculates(expression) => {
+            try_evaluate_runtime_expr_with_db(db, expression, source, None, None).map(|_| ())
+        }
+        Expr::FunctionCall { args, .. } => args
+            .iter()
+            .try_for_each(|argument| refuse_numeric_overflow(db, argument, source)),
+        _ => Ok(()),
+    }
 }
 
 fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
@@ -155,8 +185,9 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
             Expr::FunctionCall { name, args, .. } => {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART"
-                ) || ConditionalFunction::from_name(name).is_some()
+                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART" | "EMBED"
+                ) || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
+                    || ConditionalFunction::from_name(name).is_some()
                     || reddb_types::sql_array::is_array_function(name)
                 {
                     return true;
@@ -275,6 +306,17 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             }
             .map_err(|error| crate::RedDBError::Query(error.to_string()));
         }
+        if name == "EMBED" {
+            let text = args.first().ok_or_else(|| {
+                crate::RedDBError::Query("EMBED needs a text as its first argument".into())
+            })?;
+            return embed_text(text, args.get(1)).map(Some);
+        }
+        if let Some(result) = reddb_types::rounding::evaluate(name, args) {
+            return result
+                .map(Some)
+                .map_err(|message| crate::RedDBError::Query(message.into()));
+        }
         if matches!(name, "CHR" | "SPLIT_PART") {
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
                 .map_err(|message| crate::RedDBError::Query(message.into()));
@@ -295,6 +337,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 self, name, args,
             ),
         )
+    }
+    fn numeric_overflow(&self, operation: &str) -> crate::RedDBResult<Option<Value>> {
+        Err(crate::RedDBError::Query(format!(
+            "numeric overflow in {operation}"
+        )))
     }
 }
 
@@ -772,85 +819,66 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 .insert(scope, prompt, response, embedding, None);
             Some(Value::Boolean(true))
         }
-        "EMBED" => {
-            let text = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                other => other.display_string(),
-            };
-            let provider_hint = args.get(1).and_then(|v| match v {
-                Value::Text(s) => Some(s.to_string()),
-                _ => None,
-            });
-            embed_text(db, &text, provider_hint.as_deref())
-        }
+        // Only `ORDER BY` and the conditions of a `JOIN` get here. They can't
+        // return an error yet, so a failure counts as `NULL` there.
+        "EMBED" => embed_text(args.first()?, args.get(1)).ok(),
         _ => None,
     }
 }
 
-pub(super) fn embed_text_public(
-    db: &RedDB,
-    text: &str,
-    provider_hint: Option<&str>,
-) -> Option<Value> {
-    embed_text(db, text, provider_hint)
-}
-
-fn embed_text(db: &RedDB, text: &str, provider_hint: Option<&str>) -> Option<Value> {
-    // Resolve provider from explicit hint, then fall back to the
-    // runtime-wide default captured in `red.config`. Ollama and other
-    // OpenAI-compatible endpoints share the same embeddings wire shape;
-    // only the api_base and model differ.
-    let kv_getter = |k: &str| -> Result<Option<String>, crate::RedDBError> {
-        Ok(
-            lookup_latest_kv_value(db, "red.config", k).and_then(|v| match v {
-                Value::Text(s) => Some(s.to_string()),
-                _ => None,
-            }),
-        )
+/// `EMBED(text [, provider])`. It uses the same provider, key and permission
+/// lookup as `ASK` and `AUTO EMBED`, and reports every failure: a stored `NULL`
+/// would look like a row without text. Empty text has no embedding.
+pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDBResult<Value> {
+    let text = match text {
+        Value::Null => return Ok(Value::Null),
+        Value::Text(text) => text.to_string(),
+        other => other.display_string(),
     };
-    // Embeddings follow the embeddings task pointer (ADR-0068 §5), not the
-    // inference/ASK provider, when no explicit hint is supplied.
-    let provider = match provider_hint {
-        Some(name) => crate::ai::parse_provider(name).ok()?,
-        None => crate::ai::resolve_embeddings_provider(&kv_getter).ok()?,
-    };
-    if !provider.is_openai_compatible() {
-        // Anthropic / providers without embedding parity fall out —
-        // caller will see Null. A later sprint widens this.
-        return None;
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
     }
-
+    let provider = match provider {
+        None | Some(Value::Null) => "",
+        Some(Value::Text(name)) => name.as_ref(),
+        Some(_) => {
+            return Err(crate::RedDBError::Query(
+                "EMBED: the provider must be a text".into(),
+            ))
+        }
+    };
+    let runtime = super::execution_context::statement_runtime()
+        .ok_or_else(|| crate::RedDBError::Query("EMBED requires an active statement".into()))?;
+    let provider = crate::ai::resolve_embeddings_provider_from_runtime(&runtime, provider)?;
+    super::ai::provider_gate::enforce(&runtime, &provider)?;
+    if !provider.is_openai_compatible() {
+        return Err(crate::RedDBError::Query(format!(
+            "EMBED doesn't support the provider '{}'; use WITH AUTO EMBED",
+            provider.token()
+        )));
+    }
     let crate::ai::AiConnection { api_key, api_base } =
-        crate::ai::resolve_connection(&provider, None, &|kv_key| {
-            Ok(
-                lookup_latest_kv_value(db, "red.config", kv_key).and_then(|v| match v {
-                    Value::Text(s) => Some(s.to_string()),
-                    _ => None,
-                }),
-            )
-        })
-        .ok()?;
-
-    let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
-
-    let transport = crate::runtime::ai::transport::AiTransport::new(
-        crate::runtime::ai::transport::AiTransportConfig::default(),
-    );
+        crate::ai::resolve_connection_from_runtime(&provider, None, &runtime)?;
     let request = crate::ai::OpenAiEmbeddingRequest {
         api_key,
-        model,
-        inputs: vec![text.to_string()],
+        model: crate::ai::resolve_embeddings_model_from_runtime(&runtime, &provider, None),
+        inputs: vec![text],
         dimensions: None,
         api_base,
     };
-    match crate::runtime::ai::block_on_ai(async move {
+    let transport = crate::runtime::ai::transport::AiTransport::new(
+        crate::runtime::ai::transport::AiTransportConfig::default(),
+    );
+    let response = crate::runtime::ai::block_on_ai(async move {
         crate::ai::openai_embeddings_async(&transport, request).await
     })
-    .and_then(|result| result)
-    {
-        Ok(resp) => resp.embeddings.into_iter().next().map(Value::Vector),
-        Err(_) => None,
-    }
+    .and_then(|result| result)?;
+    response
+        .embeddings
+        .into_iter()
+        .next()
+        .map(Value::Vector)
+        .ok_or_else(|| crate::RedDBError::Query("EMBED: the provider sent no embedding".into()))
 }
 
 pub(super) fn dispatch_model_function_public(

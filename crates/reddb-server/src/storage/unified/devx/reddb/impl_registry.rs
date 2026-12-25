@@ -288,7 +288,7 @@ impl RedDB {
             return Ok(());
         }
         let contracts = crate::physical::deserialize_collection_contracts(&bytes)?;
-        if let Ok(crate::json::Value::Array(entries)) = crate::json::from_slice(&bytes) {
+        if let Ok(entries) = crate::physical::decoded_contract_entries(&bytes) {
             for (contract, entry) in contracts.iter().zip(&entries) {
                 let Some(snapshot) = entry.get("rdcc_snapshot") else {
                     continue;
@@ -742,6 +742,8 @@ impl RedDB {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
         let _publication = self.store.vault_publication_lock.lock();
+        // The next collection with this name belongs to whoever creates it.
+        crate::runtime::set_collection_tenant(&self.store, collection, None, 0)?;
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             defaults.remove(collection);
         }
@@ -899,6 +901,7 @@ impl RedDB {
                 time_column: spec.time_column,
                 chunk_interval_ns: spec.chunk_interval_ns,
                 default_ttl_ns: spec.default_ttl_ns,
+                chunks_complete: spec.chunks_complete,
             })
             .collect()
     }
@@ -932,6 +935,7 @@ impl RedDB {
         if let Some(ttl) = hypertable.default_ttl_ns {
             spec = spec.with_ttl_ns(ttl);
         }
+        spec.chunks_complete = hypertable.chunks_complete;
         registry.register(spec);
         if let Some(seal) = hypertable.projection_seal {
             registry.remember_projection_seal(&hypertable.name, seal);

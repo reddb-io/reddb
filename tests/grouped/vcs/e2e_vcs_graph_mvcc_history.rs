@@ -1348,11 +1348,20 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
 
 #[test]
 fn pending_graph_merge_status_survives_reopen() {
+    // The shared workset survives a restart, including its unresolved merge.
+    check_pending_graph_merge_after_reopen(0);
+}
+
+#[test]
+fn reused_connection_does_not_inherit_a_pending_graph_merge_after_reopen() {
+    check_pending_graph_merge_after_reopen(70017);
+}
+
+fn check_pending_graph_merge_after_reopen(conn: u64) {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("graph-merge.rdb");
     let merge_state_id;
     let main_head;
-    let conn = 70017;
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
         set_current_connection_id(conn);
@@ -1396,6 +1405,16 @@ fn pending_graph_merge_status_survives_reopen() {
             .expect("merge");
         assert_eq!(outcome.conflicts.len(), 1);
         merge_state_id = outcome.merge_state_id.expect("merge state");
+        let active = vcs(&rt)
+            .status(StatusInput {
+                connection_id: conn,
+            })
+            .unwrap();
+        assert_eq!(
+            active.merge_state_id.as_deref(),
+            Some(merge_state_id.as_str())
+        );
+        assert_eq!(active.unresolved_conflicts, 1);
         clear_current_connection_id();
     }
 
@@ -1407,6 +1426,13 @@ fn pending_graph_merge_status_survives_reopen() {
         })
         .unwrap();
     assert_eq!(status.head_commit.as_deref(), Some(main_head.as_str()));
+    if conn != 0 {
+        // A new connection can have the old number but has its own workset.
+        assert!(status.merge_state_id.is_none());
+        assert_eq!(status.unresolved_conflicts, 0);
+        clear_current_connection_id();
+        return;
+    }
     assert_eq!(
         status.merge_state_id.as_deref(),
         Some(merge_state_id.as_str())

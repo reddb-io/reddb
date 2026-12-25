@@ -958,7 +958,7 @@ pub struct DropIndexQuery {
 
 /// ASK 'question' [USING provider] [MODEL 'model'] [DEPTH n] [LIMIT n] [MIN_SCORE x]
 ///                [COLLECTION col] [TEMPERATURE x] [SEED n] [STRICT ON|OFF] [STREAM]
-///                [CACHE TTL '5m' | NOCACHE] [AS RQL]
+///                [CACHE TTL '5m' | NOCACHE] [PLAN] [STEPS n | EFFORT level]
 ///
 /// `temperature` and `seed` are per-query overrides resolved by the
 /// `DeterminismDecider` (issue #400). The parser merely surfaces the
@@ -998,10 +998,26 @@ pub struct AskQuery {
     /// removed in the same clean break: read-only candidates auto-execute
     /// by default, and `PLAN` is the inspection-only surface.
     pub plan_only: bool,
-    /// Per-query plan-step budget request (`ASK '...' STEPS N`). Clamped to
-    /// `ai.ask.max_plan_steps` in `red.config` at planning time and never exceeds
-    /// it; `None` falls back to the configured cap.
+    /// Requested plan steps from `STEPS n` or its named form `EFFORT level`.
+    /// The runtime supplies the default and enforces `ai.ask.max_plan_steps`.
     pub steps: Option<usize>,
+    /// Per-turn estimated USD limit in millionths of a dollar. Independent of steps.
+    pub budget_microusd: Option<u64>,
+}
+
+impl AskQuery {
+    /// Shared by the EFFORT clause and the server's ai.ask.effort default.
+    pub fn effort_steps(level: &str) -> Option<usize> {
+        [
+            ("low", 1),
+            ("medium", 2),
+            ("high", 3),
+            ("xhigh", 5),
+            ("xxhigh", 7),
+        ]
+        .into_iter()
+        .find_map(|(name, steps)| name.eq_ignore_ascii_case(level).then_some(steps))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

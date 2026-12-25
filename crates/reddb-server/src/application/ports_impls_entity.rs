@@ -52,6 +52,28 @@ pub(crate) fn ensure_insert_entity_rls(
     }
 }
 
+/// [`ensure_insert_entity_rls`] for a vector and its metadata.
+fn ensure_insert_vector_rls(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    vector: &crate::storage::UnifiedEntity,
+    metadata: &[(String, crate::storage::unified::MetadataValue)],
+) -> RedDBResult<()> {
+    let metadata = crate::storage::Metadata::with_fields(metadata.iter().cloned().collect());
+    if crate::runtime::rls_injection::vector_passes_rls(
+        runtime,
+        collection,
+        reddb_rql::ast::PolicyAction::Insert,
+        vector,
+        &metadata,
+    )? {
+        return Ok(());
+    }
+    Err(crate::RedDBError::Query(format!(
+        "insert into collection '{collection}' denied by row-level security"
+    )))
+}
+
 /// [`ensure_insert_entity_rls`] for a node, before it is stored.
 pub(crate) fn ensure_insert_node_rls(
     runtime: &RedDBRuntime,
@@ -1477,7 +1499,13 @@ impl RedDBRuntime {
             return Ok(());
         }
 
-        let store = self.db().store();
+        let db = self.db();
+        crate::runtime::chunk_list::list_chunks_of_new_rows(
+            &db,
+            &applied[0].collection,
+            applied.iter().map(|item| &item.entity),
+        );
+        let store = db.store();
         // Fence the in-memory change and its WAL append together. Otherwise a
         // checkpoint can copy a new transaction's rows or truncate a concurrent
         // autocommit's WAL before those rows belong to its frozen generation.
@@ -1881,11 +1909,15 @@ impl RedDBRuntime {
     ) -> RedDBResult<CreateEntityOutput> {
         let applied =
             self.apply_loaded_patch_entity_core(collection, entity, payload, operations)?;
-        if !crate::runtime::rls_injection::entity_passes_rls_action(
+        if !crate::runtime::rls_injection::changed_entity_passes_rls(
             self,
             &applied.collection,
-            reddb_rql::ast::PolicyAction::Update,
             &applied.entity,
+            applied
+                .replaced_entity
+                .as_ref()
+                .map_or(applied.id, |entity| entity.id),
+            applied.metadata.as_ref(),
         )? {
             return Err(crate::RedDBError::NotFound("entity not found".to_string()));
         }
@@ -2076,30 +2108,37 @@ impl RedDBRuntime {
 
     pub(crate) fn create_edge_unchecked(
         &self,
-        input: CreateEdgeInput,
+        mut input: CreateEdgeInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
-        if self.vcs_is_versioned(&input.collection)?
-            || self.needs_constraint_publication(&input.collection)
-        {
-            self.with_versioned_graph_insert(|| self.create_edge_unchecked_inner(input))
-        } else {
-            self.create_edge_unchecked_inner(input)
-        }
+        self.check_edge_insert(&mut input)?;
+        self.save_edge(input)
     }
 
-    fn create_edge_unchecked_inner(
-        &self,
-        mut input: CreateEdgeInput,
-    ) -> RedDBResult<CreateEntityOutput> {
+    /// Whether the caller may insert this edge. Fills in the caller's tenant.
+    pub(crate) fn check_edge_insert(&self, input: &mut CreateEdgeInput) -> RedDBResult<()> {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
         crate::runtime::mutation::enforce_tenant_fields(
             self,
             &input.collection,
             &mut input.properties,
         )?;
-        ensure_insert_edge_rls(self, &input)?;
+        ensure_insert_edge_rls(self, input)
+    }
+
+    /// Store an edge as it is. The caller has checked it.
+    pub(crate) fn save_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
+        if self.vcs_is_versioned(&input.collection)?
+            || self.needs_constraint_publication(&input.collection)
+        {
+            self.with_versioned_graph_insert(|| self.save_edge_inner(input))
+        } else {
+            self.save_edge_inner(input)
+        }
+    }
+
+    fn save_edge_inner(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
         contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
@@ -2276,6 +2315,9 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
         })
         .collect();
 
+    if hypertable_ts_col_idx.is_some() {
+        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, &collection, &entities);
+    }
     let ids = store
         .bulk_insert(&collection, entities)
         .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
@@ -2606,7 +2648,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                 },
                 crate::storage::EntityData::Vector(Box::new(vector_data)),
             );
-            ensure_insert_entity_rls(self, &input.collection, &candidate)?;
+            ensure_insert_vector_rls(self, &input.collection, &candidate, &input.metadata)?;
             let db = self.db();
             let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
             contract.ensure_model(crate::catalog::CollectionModel::Vector)?;
@@ -2701,7 +2743,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_document(&self, input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput> {
-        self.create_document_inner(input, false)
+        self.create_document_inner(input, false, false)
     }
 
     fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
@@ -2814,6 +2856,7 @@ impl RedDBRuntime {
         &self,
         input: CreateDocumentInput,
         parsed_body: bool,
+        suppress_events: bool,
     ) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
@@ -2821,7 +2864,7 @@ impl RedDBRuntime {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let store = self.db().store();
-        loop {
+        let (output, lsn) = loop {
             // The publication lock comes before the constraint lock, as in SQL
             // INSERT. In the opposite order the two can wait for each other, and
             // every write of the store then waits for them. A checkpoint holds its
@@ -2849,7 +2892,7 @@ impl RedDBRuntime {
                 drop(_indexed_mutation);
                 continue;
             }
-            return (|| -> RedDBResult<CreateEntityOutput> {
+            break (|| -> RedDBResult<(CreateEntityOutput, u64)> {
                 let db = self.db();
                 let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
                 contract.ensure_model(crate::catalog::CollectionModel::Document)?;
@@ -2938,18 +2981,24 @@ impl RedDBRuntime {
                     .index_entity_insert(&input.collection, id, &fields)
                     .map_err(crate::RedDBError::Internal)?;
                 refresh_context_index(&db, &input.collection, id)?;
-                self.cdc_emit(
+                let lsn = self.cdc_emit(
                     crate::replication::cdc::ChangeOperation::Insert,
                     &input.collection,
                     id.raw(),
                     "document",
                 )?;
-                Ok(CreateEntityOutput {
+                let output = CreateEntityOutput {
                     id,
                     entity: db.store().get(&input.collection, id),
-                })
-            })();
+                };
+                Ok((output, lsn))
+            })()?;
+        };
+        // An event is a write to its queue, so only after the locks of this one.
+        if !suppress_events {
+            self.emit_insert_events_for_collection(&input.collection, &[output.id], &[lsn])?;
         }
+        Ok(output)
     }
 
     /// Only the review worker can resolve a pending row. Public mutations
@@ -3777,6 +3826,10 @@ impl RedDBRuntime {
         // `row_constraint_lock` (`B-35a`) so post-checkpoint batches never hold
         // table locks across B-tree seeks or pin index trees during checkpoints.
         let pk_published_precheck = pk_hash_index.precheck_published_packed(&pk_buf, &pk_ranges);
+
+        if hypertable_ts_col_idx.is_some() {
+            crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, &entities);
+        }
 
         // ── PHASE 2: MICRO-CRITICAL SECTION (~20 µs) ────────────────────────
         let constraint_lock =

@@ -66,6 +66,13 @@ fn bounds(f: &Filter) -> Option<(&FieldRef, i64, i64)> {
             };
             Some((field, lo, hi))
         }
+        // `x >= a AND x < b` is one range of one column. When the two sides
+        // exclude each other, `lo > hi` and no value matches.
+        Filter::And(left, right) => {
+            let (field, lo, hi) = bounds(left)?;
+            let (other, lo2, hi2) = bounds(right)?;
+            (field == other).then_some((field, lo.max(lo2), hi.min(hi2)))
+        }
         _ => None,
     }
 }

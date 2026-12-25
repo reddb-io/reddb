@@ -20,6 +20,7 @@ use super::indexed_scan::{
     lookup_stopped_too_early, try_sorted_index_filtered_by_set, try_sorted_index_lookup,
 };
 use super::*;
+use crate::runtime::record_search::StoredRows;
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::manager::SegmentScanStats;
 use reddb_rql::ast::geo_predicate::{geo_within_truth_test, GeoWithinPredicate};
@@ -133,16 +134,14 @@ fn scan_cluster_scatter_owned_records(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let schema = manager.column_schema();
     let mut remaining_offset = offset;
+    let stored = StoredRows::of(db, table);
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
         |entity| {
             if !db.entity_visible_at_read(table, entity) {
                 return Ok(true);
             }
-            let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                store.as_ref(),
-                entity,
-            );
+            let hydrated = stored.read(entity);
             if !cluster_scatter_read_accepts(
                 table,
                 hydrated.as_ref(),
@@ -323,13 +322,10 @@ fn try_scan_hypertable_filtered_top_k_records(
     crate::runtime::materialization_limit::guard(db, "sort", top_k)?;
     let window_opt = residual_filter
         .and_then(|f| ht_cache::necessary_i64_time_window(f, &spec.time_column, table_alias));
-    let hydrate_store = db.store();
+    let stored = StoredRows::of(db, table_name);
 
     let materialize = |entity: &crate::storage::UnifiedEntity| -> Option<UnifiedRecord> {
-        let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-            hydrate_store.as_ref(),
-            entity,
-        );
+        let hydrated = stored.read(entity);
         if !select_cols.is_empty() {
             if let Some(idx_map) = schema_col_indices {
                 super::super::record_search::runtime_table_record_with_col_indices(
@@ -449,10 +445,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                 {
                     return true;
                 }
-                let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                    hydrate_store.as_ref(),
-                    entity,
-                );
+                let hydrated = stored.read(entity);
                 let matched = match optional_compiled_entity_filter_matches(
                     db,
                     compiled,
@@ -560,10 +553,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                             }
                         }
                     }
-                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                        hydrate_store.as_ref(),
-                        &entity,
-                    );
+                    let hydrated = stored.read(&entity);
                     let matched = match optional_compiled_entity_filter_matches(
                         db,
                         compiled,
@@ -703,7 +693,7 @@ fn try_scan_unfiltered_top_k_records(
         return Ok(None);
     }
 
-    let store = db.store();
+    let stored = StoredRows::of(db, table_name);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let ascending = clause.ascending;
     let nulls_first = clause.nulls_first;
@@ -730,10 +720,7 @@ fn try_scan_unfiltered_top_k_records(
                 if !db.entity_visible_at_read(table_name, entity) {
                     return Ok(true);
                 }
-                let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                    store.as_ref(),
-                    entity,
-                );
+                let hydrated = stored.read(entity);
                 if !cluster_scatter_read_accepts(
                     table_name,
                     hydrated.as_ref(),
@@ -919,11 +906,14 @@ fn compiled_entity_filter_matches(
     table_name: &str,
     table_alias: &str,
 ) -> RedDBResult<bool> {
+    let evaluate =
+        || evaluate_entity_filter_result_with_db(Some(db), entity, filter, table_name, table_alias);
+    if super::helpers::needs_vector_metadata(entity, filter, table_name) {
+        return evaluate();
+    }
     compiled
         .try_evaluate(entity)?
-        .try_resolve_with_fallback(|| {
-            evaluate_entity_filter_result_with_db(Some(db), entity, filter, table_name, table_alias)
-        })
+        .try_resolve_with_fallback(evaluate)
 }
 
 fn optional_compiled_entity_filter_matches(
@@ -1007,6 +997,7 @@ fn indexed_table_records_from_rows(
         return Ok(Some(Vec::new()));
     };
     let schema = manager.column_schema();
+    let stored = StoredRows::of(db, table);
     let sorted_doc_cols: Option<Vec<String>> = if !columns.is_empty()
         && !columns
             .iter()
@@ -1029,8 +1020,7 @@ fn indexed_table_records_from_rows(
         if !db.entity_visible_at_read(table, entity) {
             return Ok(true);
         }
-        let hydrated =
-            super::super::impl_timeseries::hydrate_timeseries_entity_ref(store.as_ref(), entity);
+        let hydrated = stored.read(entity);
         if !cluster_scatter_read_accepts(
             table,
             hydrated.as_ref(),
@@ -1421,7 +1411,7 @@ fn execute_geo_candidate_scan(
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let hydrate_store = db.store();
+    let stored = StoredRows::of(db, table_name);
     let schema = manager.column_schema();
     let mut records = Vec::new();
     crate::runtime::function_budget::try_scan(
@@ -1433,10 +1423,7 @@ fn execute_geo_candidate_scan(
             if !db.entity_visible_at_read(&query.table, entity) {
                 return true;
             }
-            let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                hydrate_store.as_ref(),
-                entity,
-            );
+            let hydrated = stored.read(entity);
             if !cluster_scatter_read_accepts(
                 table_name,
                 hydrated.as_ref(),
@@ -1452,9 +1439,13 @@ fn execute_geo_candidate_scan(
             let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
                 return true;
             };
+            let Ok(Some(complete)) = super::helpers::with_vector_metadata(db, &record, table_name)
+            else {
+                return true;
+            };
             if super::super::join_filter::evaluate_runtime_filter_with_db(
                 Some(db),
-                &record,
+                &complete,
                 filter,
                 Some(table_name),
                 Some(table_alias),
@@ -2195,7 +2186,8 @@ fn execute_runtime_canonical_table_query_inner(
     // non-hypertable collections fall through untouched: the pruner keeps
     // every chunk conservatively, so `kept` is non-empty and the scan
     // proceeds as before.
-    if let Some(spec) = db.hypertables().get(&query.table) {
+    let spec = db.hypertables().get(&query.table);
+    if let Some(spec) = spec.filter(|spec| spec.chunks_complete) {
         let chunks = db.hypertables().show_chunks(&query.table);
         if !chunks.is_empty() {
             let kept = crate::storage::query::planner::hypertable_pruning::prune_hypertable_chunks(
@@ -3396,7 +3388,6 @@ fn execute_runtime_canonical_table_query_inner(
             .store()
             .get_collection(query.table.as_str())
             .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
-        let store = db.store();
 
         let filter = effective_filter.as_ref().ok_or_else(|| {
             RedDBError::Internal("filtered runtime scan selected without a WHERE clause".into())
@@ -3542,11 +3533,9 @@ fn execute_runtime_canonical_table_query_inner(
                 Some(table_alias),
             )
         });
-        let is_document_collection = db
-            .collection_contract(table_name)
-            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+        let stored = StoredRows::of(db, table_name);
         let use_parallel = !manager.has_backing()
-            && !is_document_collection
+            && !stored.are_documents()
             && !scatter_scoped
             && !crate::runtime::function_budget::stored_function_active()
             && !crate::runtime::masking::active_table_has_masking(table_name)
@@ -3560,7 +3549,6 @@ fn execute_runtime_canonical_table_query_inner(
         let lean_select_star = select_cols.is_empty();
 
         let mut records: Vec<UnifiedRecord> = Vec::new();
-        let hydrate_store = store;
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
         let hypertable = manager
             .has_backing()
@@ -3627,10 +3615,7 @@ fn execute_runtime_canonical_table_query_inner(
                     if !db.entity_visible_at_read(&query.table, entity) {
                         return Ok(None);
                     }
-                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                        hydrate_store.as_ref(),
-                        entity,
-                    );
+                    let hydrated = stored.read(entity);
                     if !optional_compiled_entity_filter_matches(
                         db, compiled.as_ref(), &hydrated, residual_filter.as_ref(), table_name, table_alias,
                     )? {
@@ -3701,7 +3686,10 @@ fn execute_runtime_canonical_table_query_inner(
                                 snapshot.as_ref(),
                                 usize::MAX,
                                 explicit_limit.is_none(),
-                                !scatter_scoped && super::document_scan::borrowed_doc_scan_enabled(),
+                                !scatter_scoped
+                                    && super::document_scan::can_use_borrowed_document_scan(
+                                        db, &manager, query, table_name,
+                                    ),
                                 None,
                                 visit,
                             )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
@@ -3717,11 +3705,7 @@ fn execute_runtime_canonical_table_query_inner(
                             if !db.entity_visible_at_read(&query.table, entity) {
                                 return Ok(true);
                             }
-                            let hydrated =
-                                super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                                    hydrate_store.as_ref(),
-                                    entity,
-                                );
+                            let hydrated = stored.read(entity);
                             if !cluster_scatter_read_accepts(
                                 table_name,
                                 hydrated.as_ref(),
@@ -3841,10 +3825,7 @@ fn execute_runtime_canonical_table_query_inner(
                             }
                             crate::runtime::observe_timeseries_tag_index_point();
                         }
-                        let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                            hydrate_store.as_ref(),
-                            entity,
-                        );
+                        let hydrated = stored.read(entity);
                         if !cluster_scatter_read_accepts(
                             table_name,
                             hydrated.as_ref(),
@@ -4537,7 +4518,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 };
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
-                let hydrate_store = db.store();
+                let stored = StoredRows::of(db, table_name);
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
                 let hypertable = manager.has_backing()
                     .then(|| db.hypertables().get(table_name))
@@ -4584,10 +4565,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     if !db.entity_visible_at_read(&context.query.table, entity) {
                         return Ok(true);
                     }
-                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                        hydrate_store.as_ref(),
-                        entity,
-                    );
+                    let hydrated = stored.read(entity);
                     if !cluster_scatter_read_accepts(
                         table_name,
                         hydrated.as_ref(),
@@ -4733,9 +4711,20 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         let Some(filter) = super::bound_table_filter(db, context.query) else {
             return Ok(records);
         };
+        let reads_metadata = super::helpers::filters_metadata(&filter, context.table_name);
         filter_records_result(records, |record| {
+            let complete = match reads_metadata {
+                true => super::helpers::with_vector_metadata(db, record, context.table_name)?,
+                false => Some(std::borrow::Cow::Borrowed(record)),
+            };
+            let Some(record) = complete.as_deref() else {
+                return Ok(false);
+            };
             // Preserve the document capability/root gate for JSON-column tenant paths.
+            // A vector whose metadata was looked up has what the filter reads.
+            let vector = matches!(complete, Some(std::borrow::Cow::Owned(_)));
             if document_gate
+                && !vector
                 && !(runtime_record_has_document_capability(record)
                     || runtime_record_carries_filter_document_roots(record, &filter, context.query))
             {
@@ -6393,7 +6382,7 @@ mod tests {
             .execute_query("SELECT id FROM where_errors WHERE 9223372036854775807 + 1 > 0")
             .expect_err("WHERE integer overflow must propagate");
         assert!(
-            overflow.to_string().contains("arithmetic overflow"),
+            overflow.to_string().contains("numeric overflow"),
             "unexpected overflow error: {overflow}"
         );
 

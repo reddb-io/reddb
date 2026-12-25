@@ -126,6 +126,7 @@ pub enum LimitKind {
     SourcesBytes,
     Timeout,
     DailyCostCap,
+    QueryBudget,
 }
 
 impl LimitKind {
@@ -138,6 +139,7 @@ impl LimitKind {
             LimitKind::SourcesBytes => "max_sources_bytes",
             LimitKind::Timeout => "timeout_ms",
             LimitKind::DailyCostCap => "daily_cost_cap_usd",
+            LimitKind::QueryBudget => "budget_usd",
         }
     }
 

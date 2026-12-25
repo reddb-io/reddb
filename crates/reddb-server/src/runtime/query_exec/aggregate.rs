@@ -1068,6 +1068,10 @@ fn aggregate_rows(
             cancel.check()?;
         }
     }
+    // Only the general test looks up the metadata of a vector.
+    let metadata_filter = effective_filter
+        .as_ref()
+        .filter(|filter| super::helpers::filters_metadata(filter, table_name));
     // The storage visitor is synchronous. A proof applies only to the row passed to visit.
     let filter_proven = std::cell::Cell::new(false);
     let mut observed =
@@ -1091,6 +1095,7 @@ fn aggregate_rows(
     // Rows from old files can lack their own names. Without the table's names
     // a row policy would test an empty column and admit the row.
     let record_schema = manager.column_schema();
+    let stored = super::super::record_search::StoredRows::of(db, table_name);
     let initial_sensitive_query = sensitive_query;
     let mut doc_agg_result = None;
     let mut matched_count = 0u64;
@@ -1098,9 +1103,9 @@ fn aggregate_rows(
         // Apply WHERE to the same logical tags as a non-aggregate table scan.
         let hydrated;
         let entity = if compiled_filter.is_some()
-            && matches!(&entity.data, crate::storage::EntityData::TimeSeries(_))
+            || !matches!(&entity.data, crate::storage::EntityData::TimeSeries(_))
         {
-            hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(&store, entity);
+            hydrated = stored.read(entity);
             hydrated.as_ref()
         } else {
             entity
@@ -1151,7 +1156,19 @@ fn aggregate_rows(
             }
         }
 
-        if let Some(c) = compiled_filter.as_ref().filter(|_| !filter_proven.get()) {
+        if let Some(filter) =
+            metadata_filter.filter(|_| matches!(entity.data, crate::storage::EntityData::Vector(_)))
+        {
+            if !super::evaluate_entity_filter_result_with_db(
+                Some(db),
+                entity,
+                filter,
+                table_name,
+                table_alias,
+            )? {
+                return Ok(true);
+            }
+        } else if let Some(c) = compiled_filter.as_ref().filter(|_| !filter_proven.get()) {
             let matches = c.try_evaluate(entity)?.try_resolve_with_fallback(|| {
                 let Some(record) = get_or_make_record!() else {
                     return Ok(false);
@@ -1406,7 +1423,14 @@ fn aggregate_rows(
                                     snapshot.as_ref(),
                                     usize::MAX,
                                     true,
-                                    !initial_sensitive_query && !table_masked && super::document_scan::borrowed_doc_scan_enabled(),
+                                    // With GROUP BY the borrowed scan has declined already.
+                                    !initial_sensitive_query
+                                        && !table_masked
+                                        && !has_group_by
+                                        && aggregate_filters.iter().all(Option::is_none)
+                                        && super::document_scan::can_use_borrowed_document_scan(
+                                            db, &manager, query, table_name,
+                                        ),
                                     observed.as_mut(),
                                     visit,
                                 )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled

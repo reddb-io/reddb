@@ -2763,6 +2763,7 @@ fn run_cli() {
             let mut errors = 0usize;
             let mut expired = 0usize;
             let mut restored_secret_keys = 0usize;
+            let mut owners = reddb::runtime::RestoredOwners::default();
             let mut auth_store: Option<std::sync::Arc<reddb::auth::AuthStore>> = None;
             for (line_no, line) in restore_input_lines(input).enumerate() {
                 let line = match line {
@@ -2980,6 +2981,11 @@ fn run_cli() {
                         continue;
                     }
                 }
+                if collection == "red.config" {
+                    if let Some(key) = obj.get("key").and_then(|key| key.as_str()) {
+                        owners.note(key);
+                    }
+                }
                 let empty = match secrets.find(&rt, &collection, entity_type, &mut obj) {
                     dump::FoundSecrets::Empty(fields) => fields,
                     dump::FoundSecrets::LeaveOut(key) => {
@@ -3081,6 +3087,10 @@ fn run_cli() {
             if let Err(err) = rt.check_imported_references() {
                 errors += 1;
                 eprintln!("check of the foreign keys: {err}");
+            }
+            if let Err(err) = owners.store(&rt) {
+                errors += 1;
+                eprintln!("restore of the owners failed: {err}");
             }
             if let Err(err) = rt.checkpoint() {
                 errors += 1;
@@ -3226,7 +3236,8 @@ fn run_cli() {
             let backend = std::sync::Arc::new(reddb::storage::backend::local::LocalBackend)
                 as std::sync::Arc<dyn reddb::storage::backend::RemoteBackend>;
             let pitr =
-                reddb::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix);
+                reddb::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
+                    .allow_incomplete(flag_bool(&result.flags, "allow-incomplete"));
 
             match pitr.restore_to(target_time, std::path::Path::new(&dest)) {
                 Ok(res) => {
@@ -3234,12 +3245,15 @@ fn run_cli() {
                         json_ok(
                             "pitr-restore",
                             &format!(
-                                "{{\"snapshot_used\":{},\"wal_segments_replayed\":{},\"records_applied\":{},\"recovered_to_lsn\":{},\"recovered_to_time\":{}}}",
+                                "{{\"snapshot_used\":{},\"wal_segments_replayed\":{},\"records_applied\":{},\"recovered_to_lsn\":{},\"recovered_to_time\":{}{}}}",
                                 res.snapshot_used,
                                 res.wal_segments_replayed,
                                 res.records_applied,
                                 res.recovered_to_lsn,
-                                res.recovered_to_time
+                                res.recovered_to_time,
+                                res.warning.as_deref().map_or_else(String::new, |warning| {
+                                    format!(",\"warning\":\"{}\"", json_escape(warning))
+                                })
                             ),
                         );
                     } else {
@@ -3251,6 +3265,9 @@ fn run_cli() {
                             res.wal_segments_replayed,
                             res.records_applied,
                         );
+                        if let Some(warning) = &res.warning {
+                            eprintln!("warning: {warning}");
+                        }
                     }
                 }
                 Err(err) => {

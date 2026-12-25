@@ -298,6 +298,7 @@ fn ask_query_from_request(
         cache: reddb_rql::ast::AskCacheClause::Default,
         plan_only: false,
         steps: None,
+        budget_microusd: None,
     })
 }
 
@@ -4171,13 +4172,26 @@ impl RedDb for GrpcRuntime {
         let requested_snapshot_token =
             snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-token")?;
         let resumed_snapshot_transfer = requested_snapshot_token.is_some();
+        // A new replica needs only the image and its side files, not the base
+        // backup, which has the same rows again in another form (B-508).
+        let image_only = snapshot_max_bytes.is_some()
+            && snapshot_metadata_string(request.metadata(), "x-reddb-snapshot-image")?.is_some();
         let db = self.runtime.db();
         let repl = self.runtime.primary_replication().ok_or_else(|| {
             Status::failed_precondition("this instance is not a replication primary")
         })?;
         let runtime = self.runtime.clone();
         let admission = repl.wal_read_admission.clone();
-        let payload = grpc_spawn_blocking_admitted(&self.runtime, &admission, move || {
+        let too_many_copies = || {
+            Status::resource_exhausted(
+                "other replicas are fetching their first copy, try again later",
+            )
+        };
+        if image_only && !resumed_snapshot_transfer && !repl.has_room_for_snapshot() {
+            return Err(too_many_copies());
+        }
+        let copies = Arc::downgrade(&repl);
+        let reply = grpc_spawn_blocking_admitted(&self.runtime, &admission, move || {
             use std::io::{Read, Seek, SeekFrom};
 
             // Pin a replication slot for this replica at bootstrap start so the WAL
@@ -4207,9 +4221,16 @@ impl RedDb for GrpcRuntime {
                 _ => None,
             };
 
-            if let Some((chunk_bytes, total_bytes, snapshot_lsn)) = pinned_chunk {
+            if image_only && resumed_snapshot_transfer && pinned_chunk.is_none() {
+                // Another copy could have other bytes at the same place.
+                return Err(Status::failed_precondition(
+                    "the primary no longer has this copy, so the replica has to start again",
+                ));
+            }
+            if let Some(piece) = pinned_chunk {
+                let (chunk_bytes, total_bytes) = (piece.bytes, piece.total_bytes);
                 let basebackup_manifest = match (resumed_basebackup_lsn, &file_plan) {
-                    (Some(checkpoint_lsn), Some(plan)) => {
+                    (Some(checkpoint_lsn), Some(plan)) if !image_only => {
                         let backup =
                             reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
                         Some(
@@ -4229,7 +4250,8 @@ impl RedDb for GrpcRuntime {
                     replica_id.clone(),
                     slot_restart_lsn,
                 );
-                chunk.snapshot_lsn = Some(snapshot_lsn);
+                chunk.snapshot_lsn = Some(piece.snapshot_lsn);
+                chunk.snapshot_checksum = piece.checksum.map(u64::from);
                 if let (Some(manifest), Some(plan)) = (&basebackup_manifest, &file_plan) {
                     attach_basebackup_snapshot_fields(
                         &mut chunk,
@@ -4260,8 +4282,15 @@ impl RedDb for GrpcRuntime {
                     chunk.snapshot_chunk = Some(chunk_bytes);
                     chunk.next_snapshot_offset = Some(next_offset);
                     chunk.snapshot_complete = next_offset == total_bytes;
+                    if let (true, true, Some(token)) = (
+                        image_only,
+                        chunk.snapshot_complete,
+                        chunk.snapshot_token.as_deref(),
+                    ) {
+                        repl.unpin_replication_snapshot(token);
+                    }
                 }
-                return Ok::<Vec<u8>, Status>(chunk.encode_json());
+                return Ok::<(Vec<u8>, bool), Status>((chunk.encode_json(), false));
             }
 
             // Keep the native image and its logical cursor on one publication
@@ -4292,6 +4321,9 @@ impl RedDb for GrpcRuntime {
                 } else {
                     None
                 }
+            } else if image_only {
+                // It would hold all rows in memory, and nothing reads it.
+                None
             } else {
                 runtime
                     .create_primary_replica_basebackup(basebackup_chunk_bytes)
@@ -4377,7 +4409,8 @@ impl RedDb for GrpcRuntime {
                     chunk.snapshot_offset = 0;
                     chunk.next_snapshot_offset = chunk.snapshot_total_bytes;
                     chunk.snapshot_complete = true;
-
+                }
+                if image_only || snapshot_max_bytes.is_none() {
                     chunk.metadata_binary = read_snapshot_sidecar(
                         &crate::physical::PhysicalMetadataFile::metadata_binary_path_for(path),
                     )?;
@@ -4387,18 +4420,44 @@ impl RedDb for GrpcRuntime {
                 }
             }
             drop(publication);
+            let checksum = image_only
+                .then(|| crate::replication::primary::file_checksum(snapshot.path()))
+                .transpose()
+                .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
+            chunk.snapshot_checksum = checksum.map(u64::from);
+            let mut pinned = false;
             if let Some((token, total_bytes)) = pin_after_release {
-                repl.pin_replication_snapshot(
+                pinned = repl.pin_replication_snapshot(
                     token,
                     replica_id,
                     snapshot_lsn,
                     total_bytes,
+                    checksum,
                     snapshot,
                 );
+                if image_only && !pinned {
+                    return Err(too_many_copies());
+                }
             }
-            Ok(chunk.encode_json())
+            Ok((chunk.encode_json(), pinned))
         })
         .await??;
+        let (payload, pinned) = reply;
+        if pinned {
+            // Without this, the copy of a replica that never comes back stays
+            // on the disk until another one asks.
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    if !copies
+                        .upgrade()
+                        .is_some_and(|repl| repl.drop_unused_snapshots())
+                    {
+                        return;
+                    }
+                }
+            });
+        }
         Ok(Response::new(PayloadReply {
             ok: true,
             payload: String::from_utf8(payload).unwrap_or_else(|_| "{}".to_string()),
@@ -4496,9 +4555,12 @@ impl RedDb for GrpcRuntime {
         let password = json_string_field(&payload, "password")
             .ok_or_else(|| Status::invalid_argument("missing field: password"))?;
 
+        let tenant = grpc_account_tenant(&payload)?;
+        let tenant = tenant.as_deref();
+
         let store = &self.auth_store;
-        let session = match store.guarded_password_login(None, &username, source, || {
-            store.authenticate_active(None, &username, &password)
+        let session = match store.guarded_password_login(tenant, &username, source, || {
+            store.authenticate_active(tenant, &username, &password)
         }) {
             Ok(session) => session,
             Err(crate::auth::AuthError::RateLimited(limited)) => {
@@ -4515,6 +4577,9 @@ impl RedDb for GrpcRuntime {
         let mut map = Map::new();
         map.insert("token".into(), JsonValue::String(session.token));
         map.insert("username".into(), JsonValue::String(session.username));
+        if let Some(tenant) = session.tenant_id {
+            map.insert("tenant_id".into(), JsonValue::String(tenant));
+        }
         map.insert(
             "role".into(),
             JsonValue::String(session.role.as_str().to_string()),
@@ -4547,23 +4612,26 @@ impl RedDb for GrpcRuntime {
         let role = crate::auth::Role::from_str(&role_str)
             .ok_or_else(|| Status::invalid_argument(format!("invalid role: {role_str}")))?;
 
-        let target = crate::auth::UserId::from_parts(actor.tenant.as_deref(), &username);
-        if !self
-            .auth_store
-            .check_user_lifecycle_authz(&actor, actor_role, "user:create", &target)
-        {
-            return Err(Status::permission_denied(format!(
-                "policy denied user:create on user:{target}"
-            )));
-        }
-
-        let user = self
-            .auth_store
-            .create_user_in_tenant(actor.tenant.as_deref(), &username, &password, role)
-            .map_err(|e| Status::already_exists(e.to_string()))?;
+        let tenant = grpc_account_tenant(&payload)?;
+        let caller = AccountCaller::Request(Some(AuthCaller {
+            id: actor,
+            role: actor_role,
+        }));
+        let user = create_user_for(
+            &self.auth_store,
+            &caller,
+            tenant,
+            &username,
+            &password,
+            role,
+        )
+        .map_err(account_refusal_status)?;
 
         let mut map = Map::new();
         map.insert("username".into(), JsonValue::String(user.username));
+        if let Some(tenant) = user.tenant_id {
+            map.insert("tenant_id".into(), JsonValue::String(tenant));
+        }
         map.insert(
             "role".into(),
             JsonValue::String(user.role.as_str().to_string()),
@@ -4593,25 +4661,22 @@ impl RedDb for GrpcRuntime {
         let username = json_string_field(&payload, "username")
             .ok_or_else(|| Status::invalid_argument("missing field: username"))?;
 
-        let target = crate::auth::UserId::from_parts(actor.tenant.as_deref(), &username);
-        if !self
-            .auth_store
-            .check_user_lifecycle_authz(&actor, actor_role, "user:delete", &target)
-        {
-            return Err(Status::permission_denied(format!(
-                "policy denied user:delete on user:{target}"
-            )));
-        }
-
-        self.auth_store
-            .delete_user_in_tenant(actor.tenant.as_deref(), &username)
-            .map_err(|e| Status::not_found(e.to_string()))?;
+        let tenant = grpc_account_tenant(&payload)?;
+        let caller = AccountCaller::Request(Some(AuthCaller {
+            id: actor,
+            role: actor_role,
+        }));
+        let deleted = delete_user_for(&self.auth_store, &caller, tenant, &username)
+            .map_err(account_refusal_status)?;
         // See `handle_auth_delete_user`.
         self.runtime.invalidate_result_cache();
 
         let mut map = Map::new();
         map.insert("deleted".into(), JsonValue::Bool(true));
-        map.insert("username".into(), JsonValue::String(username));
+        map.insert("username".into(), JsonValue::String(deleted.username));
+        if let Some(tenant) = deleted.tenant {
+            map.insert("tenant_id".into(), JsonValue::String(tenant));
+        }
         crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
@@ -4683,7 +4748,7 @@ impl RedDb for GrpcRuntime {
         if !self.auth_store.is_enabled() {
             return Err(Status::failed_precondition("authentication is disabled"));
         }
-        let (actor, _) = grpc_request_identity(&request)
+        let (actor, actor_role) = grpc_request_identity(&request)
             .ok_or_else(|| Status::unauthenticated("authentication required"))?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let username = json_string_field(&payload, "username")
@@ -4694,13 +4759,31 @@ impl RedDb for GrpcRuntime {
         let role = crate::auth::Role::from_str(&role_str)
             .ok_or_else(|| Status::invalid_argument(format!("invalid role: {role_str}")))?;
 
-        let api_key = self
-            .auth_store
-            .create_api_key_in_tenant(actor.tenant.as_deref(), &username, &name, role)
-            .map_err(|e| crate::grpc::control_support::internal_status(&e))?;
+        let expires_at = api_key_deadline(&payload).map_err(account_refusal_status)?;
+        let tenant = grpc_account_tenant(&payload)?;
+        let caller = AccountCaller::Request(Some(AuthCaller {
+            id: actor,
+            role: actor_role,
+        }));
+        let api_key = create_api_key_for(
+            &self.auth_store,
+            &caller,
+            tenant,
+            &username,
+            &name,
+            role,
+            expires_at,
+        )
+        .map_err(account_refusal_status)?;
 
         let mut map = Map::new();
         map.insert("key".into(), JsonValue::String(api_key.key));
+        map.insert(
+            "expires_at".into(),
+            api_key.expires_at.map_or(JsonValue::Null, |deadline| {
+                JsonValue::Number(deadline as f64)
+            }),
+        );
         map.insert("name".into(), JsonValue::String(api_key.name));
         map.insert(
             "role".into(),
@@ -4756,21 +4839,23 @@ impl RedDb for GrpcRuntime {
 
         let (actor, actor_role) = grpc_request_identity(&request)
             .ok_or_else(|| Status::unauthenticated("authentication required"))?;
-        let caller_username = actor.username.clone();
 
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
+        let named = grpc_account_tenant(&payload)?;
+        // Only a caller without a tenant can name one, as in the calls above.
+        let tenant = actor.tenant.clone().or(named);
         let target_username =
-            json_string_field(&payload, "username").unwrap_or_else(|| caller_username.clone());
+            json_string_field(&payload, "username").unwrap_or_else(|| actor.username.clone());
         let old_password = json_string_field(&payload, "old_password")
             .ok_or_else(|| Status::invalid_argument("missing field: old_password"))?;
         let new_password = json_string_field(&payload, "new_password")
             .ok_or_else(|| Status::invalid_argument("missing field: new_password"))?;
 
-        if target_username != caller_username {
+        let target = crate::auth::UserId::from_parts(tenant.as_deref(), &target_username);
+        if target != actor {
             if !actor_role.can_admin() {
                 return Err(Status::permission_denied("admin role required"));
             }
-            let target = crate::auth::UserId::from_parts(actor.tenant.as_deref(), &target_username);
             if !self.auth_store.check_user_lifecycle_authz(
                 &actor,
                 actor_role,
@@ -4785,7 +4870,7 @@ impl RedDb for GrpcRuntime {
 
         self.auth_store
             .change_password_in_tenant(
-                actor.tenant.as_deref(),
+                tenant.as_deref(),
                 &target_username,
                 &old_password,
                 &new_password,
@@ -4795,6 +4880,9 @@ impl RedDb for GrpcRuntime {
         let mut map = Map::new();
         map.insert("changed".into(), JsonValue::Bool(true));
         map.insert("username".into(), JsonValue::String(target_username));
+        if let Some(tenant) = tenant {
+            map.insert("tenant_id".into(), JsonValue::String(tenant));
+        }
         crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
@@ -5618,6 +5706,117 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_new_replica_can_fetch_the_image_in_pieces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("pieces.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary runtime");
+        runtime
+            .execute_query("CREATE TABLE items (id INT, body TEXT)")
+            .expect("create table");
+        for i in 1..=20 {
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO items (id, body) VALUES ({i}, '{}')",
+                    "x".repeat(400)
+                ))
+                .expect("insert");
+        }
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let fetch = |headers: Vec<(&'static str, String)>| {
+            let mut request = Request::new(Empty {});
+            for (name, value) in headers {
+                request.metadata_mut().insert(name, value.parse().unwrap());
+            }
+            let service = &service;
+            async move {
+                let answer = RedDb::replication_snapshot(service, request).await?;
+                Ok::<_, Status>(
+                    reddb_wire::replication::BaseBackupChunk::decode_json(
+                        answer.into_inner().payload.as_bytes(),
+                    )
+                    .expect("decode piece"),
+                )
+            }
+        };
+        let headers = |offset: usize, token: Option<&str>| {
+            let mut headers = vec![
+                ("x-reddb-replica-id", "new-replica".to_string()),
+                ("x-reddb-snapshot-image", "1".to_string()),
+                ("x-reddb-snapshot-max-bytes", "4096".to_string()),
+                ("x-reddb-snapshot-offset", offset.to_string()),
+            ];
+            headers.extend(token.map(|token| ("x-reddb-snapshot-token", token.to_string())));
+            headers
+        };
+
+        let first = fetch(headers(0, None)).await.expect("first piece");
+        assert!(
+            !first.snapshot_complete,
+            "the image must need several pieces"
+        );
+        assert!(first.basebackup_manifest.is_none() && first.snapshot_hex.is_none());
+        let token = first.snapshot_token.clone().expect("token");
+        let checksum = first.snapshot_checksum.expect("checksum");
+        let mut image = first.snapshot_chunk.expect("bytes");
+        assert_eq!(image.len(), 4096);
+        // Later writes must not reach the copy that is on its way.
+        runtime
+            .execute_query("DELETE FROM items WHERE id > 1")
+            .expect("delete rows");
+        runtime.checkpoint().expect("checkpoint");
+        loop {
+            let piece = fetch(headers(image.len(), Some(&token)))
+                .await
+                .expect("next piece");
+            assert_eq!(piece.snapshot_offset, image.len() as u64);
+            assert_eq!(piece.snapshot_token.as_deref(), Some(token.as_str()));
+            assert_eq!(piece.snapshot_checksum, Some(checksum));
+            assert_eq!(piece.snapshot_total_bytes, first.snapshot_total_bytes);
+            assert_eq!(piece.snapshot_lsn, first.snapshot_lsn);
+            image.extend(piece.snapshot_chunk.expect("bytes"));
+            if piece.snapshot_complete {
+                break;
+            }
+        }
+        assert_eq!(Some(image.len() as u64), first.snapshot_total_bytes);
+        // The last piece ends the copy.
+        let ended = fetch(headers(0, Some(&token))).await.expect_err("ended");
+        assert_eq!(ended.code(), tonic::Code::FailedPrecondition);
+
+        // Many requests can't make the primary keep many copies.
+        let mut codes = Vec::new();
+        for _ in 0..6 {
+            codes.push(
+                fetch(headers(0, None))
+                    .await
+                    .map_err(|error| error.code())
+                    .err(),
+            );
+        }
+        assert_eq!(codes[..4], [None; 4]);
+        assert_eq!(codes[4..], [Some(tonic::Code::ResourceExhausted); 2]);
+        assert_eq!(
+            u64::from(reddb_engine::storage::crc32::crc32(&image)),
+            checksum
+        );
+
+        // A copy the primary no longer has can't be continued from another one.
+        let lost = fetch(headers(4096, Some("snapshot:new-replica:1:4096:gone")))
+            .await
+            .expect_err("a lost copy");
+        assert_eq!(lost.code(), tonic::Code::FailedPrecondition);
+
+        // Replicas of earlier versions don't send the header.
+        let old = fetch(vec![("x-reddb-replica-id", "old-replica".to_string())])
+            .await
+            .expect("whole image");
+        assert!(old.snapshot_hex.is_some() && old.snapshot_checksum.is_none());
+    }
+
     fn ask_runtime_result(answer_tokens_json: Option<&str>) -> RuntimeQueryResult {
         let mut result = UnifiedResult::with_columns(vec![
             "answer".into(),
@@ -5760,6 +5959,303 @@ mod tests {
 
         assert!(auth_store.get_user(Some("acme"), "minted").is_some());
         assert!(auth_store.get_user(None, "minted").is_none());
+    }
+
+    fn accounts_grpc() -> GrpcRuntime {
+        let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        for (tenant, name, role) in [
+            (None, "root", Role::Admin),
+            (Some("acme"), "boss", Role::Admin),
+            (None, "twin", Role::Read),
+            (Some("acme"), "twin", Role::Read),
+            (Some("globex"), "twin", Role::Read),
+        ] {
+            auth_store
+                .create_user_in_tenant(tenant, name, "password", role)
+                .expect("user");
+        }
+        GrpcRuntime {
+            runtime: RedDBRuntime::in_memory().expect("runtime"),
+            auth_store,
+            prepared_registry: Arc::new(PreparedRegistry::new()),
+            oauth_validator: None,
+        }
+    }
+
+    fn account_request(
+        tenant: Option<&str>,
+        name: &str,
+        json: &str,
+    ) -> Request<JsonPayloadRequest> {
+        let mut request = Request::new(JsonPayloadRequest {
+            payload_json: json.to_string(),
+        });
+        request
+            .extensions_mut()
+            .insert(catalog_dispatch::GrpcDispatchContext {
+                identity: Some((crate::auth::UserId::from_parts(tenant, name), Role::Admin)),
+            });
+        request
+    }
+
+    fn account_reply(reply: Result<Response<PayloadReply>, Status>) -> JsonValue {
+        json_from_str(&reply.expect("accepted").into_inner().payload).expect("json")
+    }
+
+    #[tokio::test]
+    async fn create_and_delete_user_follow_the_tenant() {
+        let grpc = accounts_grpc();
+        let store = Arc::clone(&grpc.auth_store);
+
+        // A platform admin names the tenant, or leaves it out.
+        let reply = account_reply(
+            grpc.auth_create_user(account_request(
+                None,
+                "root",
+                r#"{"username":"new","password":"password","role":"admin","tenant_id":"acme"}"#,
+            ))
+            .await,
+        );
+        assert_eq!(
+            json_string_field(&reply, "tenant_id").as_deref(),
+            Some("acme")
+        );
+        assert!(store.get_user(Some("acme"), "new").is_some());
+        assert!(store.get_user(None, "new").is_none());
+        account_reply(
+            grpc.auth_create_user(account_request(
+                None,
+                "root",
+                r#"{"username":"plain","password":"password"}"#,
+            ))
+            .await,
+        );
+        assert!(store.get_user(None, "plain").is_some());
+
+        // Three users share a name: only the named one goes.
+        account_reply(
+            grpc.auth_delete_user(account_request(
+                None,
+                "root",
+                r#"{"username":"twin","tenant_id":"acme"}"#,
+            ))
+            .await,
+        );
+        assert!(store.get_user(Some("acme"), "twin").is_none());
+        assert!(store.get_user(None, "twin").is_some());
+        assert!(store.get_user(Some("globex"), "twin").is_some());
+        let missing = grpc
+            .auth_delete_user(account_request(
+                None,
+                "root",
+                r#"{"username":"twin","tenant_id":"nowhere"}"#,
+            ))
+            .await
+            .expect_err("no such tenant");
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+        account_reply(
+            grpc.auth_delete_user(account_request(None, "root", r#"{"username":"twin"}"#))
+                .await,
+        );
+        assert!(store.get_user(None, "twin").is_none());
+        assert!(store.get_user(Some("globex"), "twin").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_tenant_admin_stays_in_the_own_tenant() {
+        let grpc = accounts_grpc();
+        let store = Arc::clone(&grpc.auth_store);
+        for (name, tenant) in [("one", ""), ("two", r#","tenant_id":"globex""#)] {
+            let json = format!(r#"{{"username":"{name}","password":"password"{tenant}}}"#);
+            account_reply(
+                grpc.auth_create_user(account_request(Some("acme"), "boss", &json))
+                    .await,
+            );
+            assert!(store.get_user(Some("acme"), name).is_some());
+            assert!(store.get_user(Some("globex"), name).is_none());
+            assert!(store.get_user(None, name).is_none());
+        }
+        account_reply(
+            grpc.auth_delete_user(account_request(
+                Some("acme"),
+                "boss",
+                r#"{"username":"twin","tenant_id":"globex"}"#,
+            ))
+            .await,
+        );
+        assert!(store.get_user(Some("globex"), "twin").is_some());
+        assert!(store.get_user(None, "twin").is_some());
+    }
+
+    #[tokio::test]
+    async fn an_api_key_follows_the_tenant_and_ends() {
+        let grpc = accounts_grpc();
+        let store = Arc::clone(&grpc.auth_store);
+        let key = |reply: &JsonValue| json_string_field(reply, "key").expect("key");
+
+        let short = account_reply(
+            grpc.auth_create_api_key(account_request(
+                None,
+                "root",
+                r#"{"username":"twin","name":"short","tenant_id":"acme","expires_in_secs":2}"#,
+            ))
+            .await,
+        );
+        let lasting = account_reply(
+            grpc.auth_create_api_key(account_request(
+                None,
+                "root",
+                r#"{"username":"twin","name":"lasting"}"#,
+            ))
+            .await,
+        );
+        let (owner, _) = store.validate_token_full(&key(&short)).expect("valid now");
+        assert_eq!(owner, crate::auth::UserId::scoped("acme", "twin"));
+        let (owner, _) = store.validate_token_full(&key(&lasting)).expect("valid");
+        assert_eq!(owner, crate::auth::UserId::platform("twin".to_string()));
+        assert!(short
+            .get("expires_at")
+            .and_then(JsonValue::as_f64)
+            .is_some());
+        assert!(matches!(lasting.get("expires_at"), Some(JsonValue::Null)));
+
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+        assert!(store.validate_token_full(&key(&short)).is_none());
+        assert!(store.validate_token_full(&key(&lasting)).is_some());
+
+        for wrong in ["0", "-1", "1.5", r#""60""#] {
+            let json = format!(r#"{{"username":"twin","name":"k","expires_in_secs":{wrong}}}"#);
+            let refused = grpc
+                .auth_create_api_key(account_request(None, "root", &json))
+                .await
+                .expect_err(wrong);
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{wrong}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_that_is_no_name_is_refused() {
+        let grpc = accounts_grpc();
+        let store = Arc::clone(&grpc.auth_store);
+        let users = store.list_users().len();
+        for wrong in ["5", "true", r#"["acme"]"#, r#"{"a":1}"#, r#""""#] {
+            let ask = |rest: &str| {
+                let json = format!(r#"{{"username":"twin","tenant_id":{wrong}{rest}}}"#);
+                account_request(None, "root", &json)
+            };
+            for (call, refused) in [
+                (
+                    "create",
+                    grpc.auth_create_user(ask(r#","password":"password","role":"admin""#))
+                        .await,
+                ),
+                ("delete", grpc.auth_delete_user(ask("")).await),
+                ("key", grpc.auth_create_api_key(ask("")).await),
+                (
+                    "login",
+                    grpc.auth_login(ask(r#","password":"password""#)).await,
+                ),
+                (
+                    "password",
+                    grpc.auth_change_password(ask(
+                        r#","old_password":"password","new_password":"changed""#,
+                    ))
+                    .await,
+                ),
+            ] {
+                let refused = refused.expect_err(call);
+                assert_eq!(
+                    refused.code(),
+                    tonic::Code::InvalidArgument,
+                    "{call} {wrong}"
+                );
+            }
+        }
+        assert_eq!(store.list_users().len(), users);
+        assert!(store
+            .authenticate_in_tenant(None, "twin", "password")
+            .is_ok());
+
+        // `null` is no tenant, as without the field.
+        account_reply(
+            grpc.auth_delete_user(account_request(
+                None,
+                "root",
+                r#"{"username":"twin","tenant_id":null}"#,
+            ))
+            .await,
+        );
+        assert!(store.get_user(None, "twin").is_none());
+        assert!(store.get_user(Some("acme"), "twin").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_password_change_follows_the_tenant() {
+        let grpc = accounts_grpc();
+        let store = Arc::clone(&grpc.auth_store);
+        let known = |tenant: Option<&str>, password: &str| {
+            store
+                .authenticate_in_tenant(tenant, "twin", password)
+                .is_ok()
+        };
+        let change = r#"{"username":"twin","tenant_id":"acme","old_password":"password","new_password":"changed"}"#;
+        account_reply(
+            grpc.auth_change_password(account_request(None, "root", change))
+                .await,
+        );
+        assert!(known(Some("acme"), "changed"));
+        assert!(known(None, "password"));
+        assert!(known(Some("globex"), "password"));
+
+        // The same name in another tenant is another user.
+        let mut request = account_request(None, "twin", change);
+        request
+            .extensions_mut()
+            .insert(catalog_dispatch::GrpcDispatchContext {
+                identity: Some((
+                    crate::auth::UserId::platform("twin".to_string()),
+                    Role::Read,
+                )),
+            });
+        let refused = grpc
+            .auth_change_password(request)
+            .await
+            .expect_err("not the caller");
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn a_user_of_a_tenant_can_log_in() {
+        let grpc = accounts_grpc();
+        let login = |json: &str| {
+            grpc.auth_login(Request::new(JsonPayloadRequest {
+                payload_json: json.to_string(),
+            }))
+        };
+        let boss = account_reply(
+            login(r#"{"username":"boss","password":"password","tenant_id":"acme"}"#).await,
+        );
+        assert_eq!(
+            json_string_field(&boss, "tenant_id").as_deref(),
+            Some("acme")
+        );
+        let token = json_string_field(&boss, "token").expect("token");
+        let (id, _) = grpc
+            .auth_store
+            .validate_token_full(&token)
+            .expect("session");
+        assert_eq!(id, crate::auth::UserId::scoped("acme", "boss"));
+
+        let root = account_reply(login(r#"{"username":"root","password":"password"}"#).await);
+        assert!(root.get("tenant_id").is_none());
+        let refused = login(r#"{"username":"boss","password":"password"}"#)
+            .await
+            .expect_err("boss belongs to acme");
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
     }
 
     // Poll under the caller's identity, as the dispatch layer does.
