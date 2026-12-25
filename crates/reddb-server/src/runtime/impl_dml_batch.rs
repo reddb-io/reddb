@@ -282,7 +282,9 @@ impl RedDBRuntime {
                 };
                 entity = current;
             }
-            let versioned_graph = (versioned_collection || self.has_graph_contract(collection))
+            let versioned_graph = (versioned_collection
+                || active_xid.is_some()
+                || self.has_graph_contract(collection))
                 && matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_));
             let versioned_vector =
                 versioned_collection && matches!(entity.data, EntityData::Vector(_));

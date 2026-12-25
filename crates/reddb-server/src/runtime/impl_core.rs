@@ -1619,9 +1619,13 @@ impl RedDBRuntime {
             ))),
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query, cmd),
             QueryExpr::ConfigCommand(ref cmd) => self.execute_config_command(query, cmd),
-            QueryExpr::CreateTree(ref tree) => self.execute_create_tree(query, tree),
-            QueryExpr::DropTree(ref tree) => self.execute_drop_tree(query, tree),
-            QueryExpr::TreeCommand(ref cmd) => self.execute_tree_command(query, cmd),
+            QueryExpr::CreateTree(ref tree) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_create_tree(query, tree)),
+            QueryExpr::DropTree(ref tree) => {
+                self.with_deferred_store_wal_if_transaction(|| self.execute_drop_tree(query, tree))
+            }
+            QueryExpr::TreeCommand(ref cmd) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_tree_command(query, cmd)),
             // SET CONFIG key = value
             QueryExpr::SetConfig { ref key, ref value } => {
                 if key.starts_with("red.secret.") {
