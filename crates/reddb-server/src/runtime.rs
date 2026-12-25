@@ -2292,7 +2292,7 @@ pub(crate) use impl_timeseries::{
 };
 pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
 mod impl_tree;
-mod impl_vcs;
+pub(crate) mod impl_vcs;
 mod index_columns;
 mod index_store;
 #[cfg(test)]

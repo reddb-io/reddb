@@ -934,6 +934,16 @@ impl UnifiedEntity {
         });
     }
 
+    /// Take over the epoch and the deletions of `stored`, the same version.
+    pub fn copy_branch_version(&mut self, stored: &Self) {
+        match stored.branch_version() {
+            Some(branch) => {
+                self.aux.get_or_insert_with(Default::default).branch = Some(branch.clone());
+            }
+            None => self.clear_branch_version(),
+        }
+    }
+
     pub fn clear_branch_version(&mut self) {
         if let Some(aux) = self.aux.as_deref_mut() {
             aux.branch = None;

@@ -82,9 +82,8 @@ pub(super) fn record_change(
         else {
             return false;
         };
-        // A message that was pushed on another branch is still sent, because a
-        // later MERGE sends nothing. Leases and removals stay on their branch.
-        if scope.default_branch || (operation == ChangeOperation::Insert && collection != META) {
+        // Work on another branch stays here until a MERGE.
+        if scope.default_branch {
             scope.changes.push((operation, collection.to_owned(), id));
         }
         true

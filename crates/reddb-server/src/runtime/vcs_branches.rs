@@ -522,6 +522,36 @@ pub(super) fn load_view(store: &UnifiedStore, branch: &str) -> RedDBResult<Optio
     Ok(result)
 }
 
+/// The epoch of `main` on this server, `None` for a collection that is not
+/// versioned. A replica follows `main` only and stores every row and removal
+/// under its own epoch: the primary's changes with each MERGE and RESET (B-576).
+/// The caller holds the publication fence.
+pub(crate) fn main_epoch(store: &UnifiedStore, collection: &str) -> RedDBResult<Option<u64>> {
+    if !is_versioned(store, collection)? {
+        return Ok(None);
+    }
+    let view = load_view(store, vc::DEFAULT_BRANCH_REF)?;
+    Ok(Some(view.map_or(0, |view| view.writer_epoch)))
+}
+
+/// The versioned collections if this connection has another branch than `main`
+/// checked out, else none. Work on such a branch stays on the primary (B-576).
+/// CHECKOUT is refused in a transaction, so a transaction has one branch.
+pub(crate) fn versioned_on_another_branch(store: &UnifiedStore) -> RedDBResult<Arc<Vec<String>>> {
+    let collections = versioned_collections_shared(store)?;
+    if collections.is_empty() {
+        return Ok(collections);
+    }
+    let connection = super::super::request_connection::lasting_connection_id();
+    let elsewhere = load_workset(store, connection)?
+        .is_some_and(|(branch, _)| branch != vc::DEFAULT_BRANCH_REF);
+    Ok(if elsewhere {
+        collections
+    } else {
+        Arc::default()
+    })
+}
+
 pub(super) fn stage_new_view(
     store: &UnifiedStore,
     publication: &mut crate::storage::unified::store::RowPublication,

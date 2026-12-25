@@ -2971,12 +2971,16 @@ impl RedDBRuntime {
     }
 }
 
+/// What a connection writes on another branch than `main` is not sent: a
+/// replica has `main` only.
+///
 /// Rows can still wait to be sent when their collection is dropped, or when the
 /// view they belong to gets another definition, for example in an open
 /// transaction. Sent after that, they would bring back the collection or the
 /// old rows on the replicas. The caller holds the publication lock.
 fn forget_outdated_rows(store: &UnifiedStore, records: &mut Vec<ChangeRecord>) -> RedDBResult<()> {
     use super::continuous_materialized_view::{load, of_refresh};
+    let elsewhere = super::impl_vcs::versioned_on_another_branch(store)?;
     let is_current = |record: &ChangeRecord| -> RedDBResult<bool> {
         if !matches!(
             record.operation,
@@ -2987,7 +2991,9 @@ fn forget_outdated_rows(store: &UnifiedStore, records: &mut Vec<ChangeRecord>) -
         ) {
             return Ok(true);
         }
-        if store.get_collection(&record.collection).is_none() {
+        if store.get_collection(&record.collection).is_none()
+            || elsewhere.contains(&record.collection)
+        {
             return Ok(false);
         }
         if record.operation != ChangeOperation::Refresh {

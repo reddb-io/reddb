@@ -35,9 +35,13 @@ use reddb_types::Value;
 mod branches;
 #[path = "vcs_merge_data.rs"]
 mod merge_data;
+pub(crate) use branches::{main_epoch, versioned_on_another_branch};
 #[cfg(test)]
 #[path = "vcs_metadata_tests.rs"]
 mod metadata_tests;
+#[cfg(test)]
+#[path = "vcs_replication_tests.rs"]
+mod replication_tests;
 
 impl RedDBRuntime {
     pub(crate) fn vcs_live_graph_validation_contexts(
