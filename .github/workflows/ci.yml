@@ -9,56 +9,6 @@ env:
   RUST_MIN_STACK: 8388608
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 jobs:
-  c1:
-    name: After a load, 1 clients
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Build both
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          for side in base=c2660dad7dc4086c895b5a6c08da967bf9ca32cb repaired=af95e01285292369fe426d3ff593acfd52707c03; do
-            git fetch -q --depth 1 origin "${side#*=}"; git checkout -qf "${side#*=}" -- crates Cargo.toml Cargo.lock; git log -1 --format=%H FETCH_HEAD
-            cargo build --locked --profile release-fast --bin red 2>&1 | tail -2; cp target/release-fast/red "red-${side%%=*}"
-          done
-          sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 2 ]
-          lscpu | grep "Model name"; df -hT /tmp | tail -1
-      - name: Measure
-        shell: bash
-        run: python3 -u package_updates.py loaded 1 3 base=./red-base repaired=./red-repaired
-  c8:
-    name: After a load, 8 clients
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Build both
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          for side in base=c2660dad7dc4086c895b5a6c08da967bf9ca32cb repaired=af95e01285292369fe426d3ff593acfd52707c03; do
-            git fetch -q --depth 1 origin "${side#*=}"; git checkout -qf "${side#*=}" -- crates Cargo.toml Cargo.lock; git log -1 --format=%H FETCH_HEAD
-            cargo build --locked --profile release-fast --bin red 2>&1 | tail -2; cp target/release-fast/red "red-${side%%=*}"
-          done
-          sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 2 ]
-          lscpu | grep "Model name"; df -hT /tmp | tail -1
-      - name: Measure
-        shell: bash
-        run: python3 -u package_updates.py loaded 8 3 base=./red-base repaired=./red-repaired
   tests:
     name: After a load, tests
     runs-on: ubuntu-24.04
@@ -73,9 +23,12 @@ jobs:
       - name: The repair, and main without it
         shell: bash
         run: |
+          set +e
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           git fetch -q --depth 1 origin af95e01285292369fe426d3ff593acfd52707c03; git checkout -qf af95e01285292369fe426d3ff593acfd52707c03
-          cargo test --locked -p reddb-io-server --lib -- mvcc_maintenance checkpoint_delta memory_admission > new.txt 2>&1; grep -E "^test .*(FAILED|larger_than_the_list)|panicked at|test result|^error" new.txt | cut -c1-300
+          cargo test --locked -p reddb-io-server --lib -- mvcc_maintenance checkpoint_delta memory_admission > new.txt 2>&1; grep -E -A6 "^test .*(FAILED|larger_than_the_list)|panicked at|test result|^error" new.txt | cut -c1-300 | head -150
           git fetch -q --depth 1 origin c2660dad7dc4086c895b5a6c08da967bf9ca32cb; git checkout -qf FETCH_HEAD -- crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs
           cargo test --locked -p reddb-io-server --lib -- a_statement_larger_than_the_list > old.txt 2>&1; grep -E "^test |panicked|the log had|test result|^error" old.txt | cut -c1-300
+          git checkout -qf FETCH_HEAD -- crates
+          names=$(grep -E "^test .*FAILED" new.txt | awk '{print $2}'); [ -z "$names" ] || cargo test --locked -p reddb-io-server --lib -- $names 2>&1 | grep -E "^test |panicked|test result|^error" | sed 's/^/main: /' | cut -c1-300
           grep -q "test result: ok" new.txt && grep -q "1 failed" old.txt
