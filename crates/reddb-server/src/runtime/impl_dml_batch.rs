@@ -880,17 +880,15 @@ impl RedDBRuntime {
                 .filter(|(col, _)| indexed_cols.contains(col))
                 .cloned()
                 .collect();
-            if !old_index_fields.is_empty() || !new_index_fields.is_empty() {
-                self.index_store_ref()
-                    .index_entity_replace_version(
-                        &applied.collection,
-                        old_version.id,
-                        applied.entity.id,
-                        &old_index_fields,
-                        &new_index_fields,
-                    )
-                    .map_err(crate::RedDBError::Internal)?;
-            }
+            self.index_store_ref()
+                .index_entity_replace_version(
+                    &applied.collection,
+                    old_version.id,
+                    applied.entity.id,
+                    &old_index_fields,
+                    &new_index_fields,
+                )
+                .map_err(crate::RedDBError::Internal)?;
             return Ok(());
         }
 
