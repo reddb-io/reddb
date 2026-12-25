@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  pair:
-    name: The minute beside main
+  late:
+    name: Writes beside DROP
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 97614dbb9c9e7e6e28ced7765c19bedf8ec7b703
+          ref: 36297bd398342019e897123be03cf42822bb636b
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,9 +37,16 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: More time
+      - name: New tests
         if: always()
-        run: sed -i '/^\[profile.ci\]/,/^retries/ s/terminate-after = 2/terminate-after = 4/' .config/nextest.toml; git diff --stat | cat
-      - name: In turn
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(dropped_beside_writes)'
+      - name: Without the repair they must fail
         if: always()
-        run: echo IyBtaW51dGVfcGFpci5zaCBORVcgT0xEICAgdGhlIG1pbnV0ZSBvZiBkZWZpbml0aW9uc19iZXNpZGVfc3RhdGVtZW50cywgYm90aCBidWlsZHMgaW4gdHVybiwgZmlyc3QgYWxsIDE2IGNsaWVudHMgZGVmaW5lLCB0aGVuIDQKc2V0IC1lCm5ldz0kMTsgb2xkPSQyOyBGPWRlZmluaXRpb25zX2Jlc2lkZV9zdGF0ZW1lbnRzCmdpdCBmZXRjaCAtcSAtLWRlcHRoIDEgb3JpZ2luICRvbGQKY3AgY3JhdGVzL3JlZGRiLXNlcnZlci90ZXN0cy8kRi5ycyAuLi90ZXN0LnJzCmJ1aWxkKCkgeyBnaXQgY2hlY2tvdXQgLXEgLWYgJDE7IGNwIC4uL3Rlc3QucnMgY3JhdGVzL3JlZGRiLXNlcnZlci90ZXN0cy8kRi5yczsgc2xlZXAgMTsgdG91Y2ggY3JhdGVzL3JlZGRiLXNlcnZlci90ZXN0cy8kRi5ycwogIGV4ZT0kKGNhcmdvIHRlc3QgLS1sb2NrZWQgLS1uby1ydW4gLXAgcmVkZGItaW8tc2VydmVyIC0tdGVzdCAkRiAtLW1lc3NhZ2UtZm9ybWF0PWpzb24gfCBncmVwICciZXhlY3V0YWJsZSI6IicgfCBncmVwICIkRiIgfCBzZWQgJ3MvLioiZXhlY3V0YWJsZSI6Ii8vOyBzLyIuKi8vJyB8IHRhaWwgLTEpCiAgY3AgIiRleGUiIC4uLyQyOyBlY2hvICJCVUlMVCAkMiAkZXhlIjsgfQpidWlsZCAkb2xkIG9sZDsgYnVpbGQgJG5ldyBuZXcKY21wIC1zIC4uL29sZCAuLi9uZXcgJiYgeyBlY2hvICJ0aGUgc2FtZSBwcm9ncmFtIHR3aWNlIjsgZXhpdCAxOyB9CmZvciBkZWZpbmluZyBpbiAxNiA0OyBkbyBmb3Igcm91bmQgaW4gMSAyIDMgNCA1OyBkbwogIG9yZGVyPSJvbGQgbmV3IjsgWyAkKChyb3VuZCAlIDIpKSA9IDAgXSAmJiBvcmRlcj0ibmV3IG9sZCIKICBmb3IgdyBpbiAkb3JkZXI7IGRvCiAgICBSRUREQl9ERUZJTklUSU9OU19DTElFTlRTPSRkZWZpbmluZyBSRUREQl9ERUZJTklUSU9OU19TRUNPTkRTPTYwIC4uLyR3IC0tbm9jYXB0dXJlIC0tZXhhY3QgZGVmaW5pdGlvbnNfcmVhZHNfYW5kX3dyaXRlc19vZl9hX2h1bmRyZWRfdGFibGVzID4gLi4vb3V0LnR4dCAyPiYxICYmIG9rPXBhc3NlZCB8fCBvaz1GQUlMRUQKICAgIGVjaG8gIlBBSVIgZGVmaW5pbmcgJGRlZmluaW5nIHJvdW5kICRyb3VuZCAkdyAkb2siCiAgICBncmVwIC1hRSAnXmNsaWVudCAnIC4uL291dC50eHQgfCBzZWQgInMvXi9QQUlSICRkZWZpbmluZyAkcm91bmQgJHcgLyIgfCBjdXQgLWMxLTQwMAogIGRvbmUKZG9uZTsgZG9uZQo= | base64 -d > ../pair.sh; bash ../pair.sh 97614dbb9c9e7e6e28ced7765c19bedf8ec7b703 19d136de7167155aff03dc862a4e1d6f21e692f5
+        run: sed -i '/fn is_still/,/^    }/ s/^        store$/        if true { return true; }
+&/' crates/reddb-server/src/runtime/lock_order.rs; sed -i 's/_ => return Err(RedDBError::NotFound/None => 0, _ if true => 0, &/; s/if stored > 0 .. now != truncations/if false/' crates/reddb-server/src/runtime/copy_from.rs; git diff crates | cat; test $(git diff crates | grep -c '^+ ') = 3; cargo test --locked -p reddb-io-server --lib dropped_beside_writes 2>&1 | tee ../red.txt | tail -60; git checkout crates; grep -q '2 passed; 5 failed' ../red.txt
+      - name: Queues, COPY and locks
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(queue) | test(copy) | test(lock) | test(truncate) | test(drop) | binary(copy_from_file) | binary(administrator_work)'
+      - name: From outside
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io -E 'kind(test) & (test(queue) | test(copy) | test(truncate) | test(drop))'
