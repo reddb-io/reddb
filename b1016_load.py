@@ -21,6 +21,10 @@ def change(k, rows, end, q):
         else: first = k * PART + r.randrange(PART - rows); s = f"UPDATE t SET n = n + 1 WHERE id >= {first} AND id < {first + rows}"
         t = time.time(); w.query(frame(s)); out.append(time.time() - t)
     q.put((rows, out))
+def disk(D):
+    # One entry for each start: class of the disk, first write in microseconds, wait of a group of commits.
+    text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read())
+    return [tuple(m[1].strip('"') if (m := re.search(rf"\b{k}=(\S+)", l)) else None for k in ("storage_tier", "baseline_fsync_us", "group_commit_window_us")) for l in text.splitlines() if "baseline_fsync_us=" in l]
 def start(red, D):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=str(2 << 30), RUST_LOG="info"); log = open(D + "/log", "ab"); t = time.time()
     p = subprocess.Popen(["taskset", "-c", SERVER, red, "server", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
@@ -50,7 +54,7 @@ def case(name, red, large):
         num = lambda pattern: [int(x) for x in re.findall(pattern, text)]
         inside = [tuple(map(int, x)) for x in re.findall(r"B1016 rows=\d+ rows_locked_ms=(\d+) prepared_ms=(\d+) fence_ms=(\d+)", text)]; ended = [tuple(map(int, x)) for x in re.findall(r"B1016 written_ms=(\d+) indexed_ms=(\d+)", text)]
         gate = [(int(a), int(b)) for a, b in re.findall(r"B1016 gate waited_ms=(\d+) held_ms=(\d+)", text)]
-        print("CASE", json.dumps(dict(program=name, large_clients=large, statement_rows=MANY, right=total == changed, cpu_s=round(used, 1), one_row=few(waits[1]), large=few(waits[MANY]))), flush=True)
+        print("CASE", json.dumps(dict(program=name, large_clients=large, disk=disk(D), statement_rows=MANY, right=total == changed, cpu_s=round(used, 1), one_row=few(waits[1]), large=few(waits[MANY]))), flush=True)
         print("  WHERE", json.dumps(dict(one_waited_at_gate=few(num(r"B1016 one waited_ms=(\d+)")), large_waited_at_gate=few([a for a, _ in gate]), gate_held=few([b for _, b in gate]), find=few(num(r"B1016 find ms=(\d+)")),
             rows_locked=few([a for a, _, _ in inside]), prepared=few([b - a for a, b, _ in inside]), fence_waited=few([c - b for _, b, c in inside]), written=few([a - i[2] for (a, _), i in zip(ended, inside)]) if large == 1 else None, indexed=few([b - a for a, b in ended]),
             disk=few([x / 1e3 for x in num(r"B1016 disk us=(\d+)")]), checkpoint=few([x / 1e3 for x in num(r"B1016 checkpoint us=(\d+)")]),
