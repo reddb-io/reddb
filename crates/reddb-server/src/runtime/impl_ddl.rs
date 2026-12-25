@@ -3211,6 +3211,7 @@ impl RedDBRuntime {
         }
 
         let deleted_ids = self.delete_all_rows(name, &ids)?;
+        self.snapshot_manager().forget_closed(name);
         for id in &deleted_ids {
             store.context_index().remove_entity(*id);
         }
@@ -3253,6 +3254,8 @@ impl RedDBRuntime {
         for index_name in &orphaned_indices {
             self.inner.index_store.drop_index(index_name, name);
         }
+        self.inner.index_store.forget_incomplete_collection(name);
+        self.snapshot_manager().forget_closed(name);
 
         self.clear_dropped_rls_definitions(name)?;
         if store

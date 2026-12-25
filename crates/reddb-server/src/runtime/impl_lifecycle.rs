@@ -1835,6 +1835,7 @@ impl RedDBRuntime {
         }
         // At boot only the maximum advances the allocator and retires reserved slots.
         snapshot_manager.observe_committed_xid(high_water_mark);
+        snapshot_manager.opened();
         if base_high_water_mark.is_none() {
             store.remember_startup_xid_high_water_mark(
                 snapshot_manager.peek_next_xid().saturating_sub(1),
