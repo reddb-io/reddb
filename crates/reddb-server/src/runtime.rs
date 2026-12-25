@@ -1575,6 +1575,7 @@ struct RuntimeInner {
     >,
     pending_logical_records:
         parking_lot::Mutex<HashMap<u64, transactional_replication::PendingLogicalChanges>>,
+    pending_changes: parking_lot::Mutex<HashMap<u64, transaction_changes::PendingChanges>>,
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
     /// Gives out the positions of records and logs them in that order.
     logical_publication: parking_lot::ReentrantMutex<()>,
@@ -2212,6 +2213,8 @@ pub(crate) mod statement_tables;
 mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
+#[cfg(test)]
+mod entity_events_tests;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
@@ -2227,6 +2230,7 @@ mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
 mod impl_failover;
+mod insert_wait;
 pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 pub(crate) use impl_fast_path::{ClusterFastKey, FastParamInsertPlan};
@@ -2254,6 +2258,9 @@ mod impl_tenant_registry;
 mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod temporary_tables;
+mod transaction_changes;
+#[cfg(test)]
+mod transaction_events_tests;
 pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
@@ -2286,6 +2293,7 @@ pub(crate) use impl_timeseries::{
 pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
 mod impl_tree;
 mod impl_vcs;
+mod index_columns;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
@@ -2311,6 +2319,8 @@ mod cold_keyed_models;
 mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
+#[cfg(test)]
+mod index_columns_tests;
 #[cfg(test)]
 mod index_intersection_memory;
 #[cfg(test)]
@@ -2351,6 +2361,7 @@ pub(crate) mod mvcc_lifecycle;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
+mod nested_from;
 pub(crate) mod node_load_telemetry;
 mod null_comparison;
 pub(crate) mod occupancy_sampler;

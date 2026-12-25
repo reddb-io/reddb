@@ -215,7 +215,7 @@ fn a_row_policy_on_a_masked_field_of_a_document_tests_the_stored_value() {
         "admin",
         "CREATE POLICY own ON t USING (email <> 'boss@example.com')",
     );
-    // Refused, as a document does not declare `n`. It must not find Boss.
+    // A subquery finds the field `n` of a document. It must not find Boss.
     let exists = "SELECT tag FROM side WHERE EXISTS (SELECT 1 FROM t WHERE t.n = side.n)";
     let answer = run(&runtime, "writer", exists).unwrap_or_else(|error| error);
     assert!(!answer.contains("one"), "{answer}");

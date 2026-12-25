@@ -378,22 +378,24 @@ pub(crate) struct StatementRecords<'a> {
 }
 
 impl StatementRecords<'_> {
-    /// The end of a statement that updated only this one entity.
+    /// The end of a statement that updated only this one entity. Returns the
+    /// position of the change in the change log.
     pub(crate) fn announce_update(
         self,
         collection: &str,
         entity: &crate::storage::UnifiedEntity,
         changed_columns: Option<Vec<String>>,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<u64> {
         self.runtime.invalidate_result_cache();
-        self.runtime.inner.cdc.emit_with_columns(
+        let lsn = self.runtime.inner.cdc.emit_with_columns(
             crate::replication::cdc::ChangeOperation::Update,
             collection,
             entity.logical_id().raw(),
             "entity",
             changed_columns,
         );
-        self.send()
+        self.send()?;
+        Ok(lsn)
     }
 
     pub(super) fn send(mut self) -> RedDBResult<()> {
@@ -1112,6 +1114,7 @@ impl RedDBRuntime {
             .collect();
         let mut records: Vec<_> = retained.into_iter().map(|(_, record)| record).collect();
         if self.primary_replication().is_some() {
+            self.log_transaction_changes(connection_id);
             for (collection, id, xid, _, _) in self
                 .inner
                 .pending_tombstones

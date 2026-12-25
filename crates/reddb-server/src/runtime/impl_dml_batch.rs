@@ -25,6 +25,9 @@ thread_local! {
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
+    /// The deleted rows, each with its position in the change log. In a
+    /// transaction, the rows are only here for events, and the position is one
+    /// reserved for the event.
     pub(super) changes: Vec<(EntityId, u64)>,
     pub(super) pre_images: HashMap<u64, UnifiedEntity>,
     pub(super) returned: Vec<UnifiedRecord>,
@@ -292,7 +295,9 @@ impl RedDBRuntime {
                 };
                 entity = current;
             }
-            let versioned_graph = (versioned_collection || self.has_graph_contract(collection))
+            let versioned_graph = (versioned_collection
+                || active_xid.is_some()
+                || self.has_graph_contract(collection))
                 && matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_));
             let versioned_vector =
                 versioned_collection && matches!(entity.data, EntityData::Vector(_));
@@ -422,6 +427,12 @@ impl RedDBRuntime {
             let tombstoned_ids: Vec<_> = entities.into_iter().map(|entity| entity.id).collect();
             if active_xid.is_some() {
                 publication.finish_transaction(conn_id);
+                // The change log gets its entry with the COMMIT. An event is a
+                // message of this transaction, so it is queued now.
+                if capture_pre_images {
+                    let first = self.inner.cdc.reserve(tombstoned_ids.len());
+                    changes.extend(tombstoned_ids.iter().copied().zip(first..));
+                }
                 for id in tombstoned_ids {
                     if let Some(key) = old_keys.remove(&id) {
                         self.stage_published_delete(collection, id, key)?;

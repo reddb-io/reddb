@@ -129,10 +129,7 @@ impl RedDBRuntime {
         entity_id: u64,
         entity_kind: &str,
     ) -> RedDBResult<u64> {
-        let lsn = self
-            .inner
-            .cdc
-            .emit(operation, collection, entity_id, entity_kind);
+        let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
 
         // Append to logical WAL replication buffer (if primary mode)
         if self.primary_replication().is_some() {
@@ -195,7 +192,7 @@ impl RedDBRuntime {
         }
 
         // Reserve all CDC LSNs under one lock regardless of replication mode.
-        let lsns = self.inner.cdc.emit_batch_same_collection(
+        let lsns = self.log_changes(
             operation,
             collection,
             entity_kind,
@@ -286,10 +283,7 @@ impl RedDBRuntime {
         replaced_id: Option<EntityId>,
         old_key: Option<Vec<(String, String)>>,
     ) -> RedDBResult<u64> {
-        let lsn = self
-            .inner
-            .cdc
-            .emit(operation, collection, entity_id, entity_kind);
+        let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
         // Perf: prior to this we called `invalidate_result_cache()`
         // which wipes EVERY cached query, across every table, under
         // a write lock — turning each INSERT into a serialisation
@@ -469,11 +463,11 @@ impl RedDBRuntime {
         }
 
         let public_id = entity.logical_id().raw();
-        let lsn = self.inner.cdc.emit_with_columns(
+        let lsn = self.log_change(
             operation,
             collection,
-            public_id,
             entity_kind,
+            public_id,
             changed_columns,
         );
 
@@ -621,13 +615,7 @@ impl RedDBRuntime {
         let mut records = Vec::with_capacity(items.len());
         for (collection, entity, metadata) in items {
             let public_id = entity.logical_id().raw();
-            let lsn = self.inner.cdc.emit_with_columns(
-                operation,
-                collection,
-                public_id,
-                entity_kind,
-                None,
-            );
+            let lsn = self.log_change(operation, collection, entity_kind, public_id, None);
             records.push(ChangeRecord {
                 term,
                 lsn,

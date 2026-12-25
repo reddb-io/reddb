@@ -339,7 +339,7 @@ impl RedDBRuntime {
             if let Some(entity) = store.try_get(&index.collection, id, read_bytes_max)? {
                 if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids) {
                     if snapshots.is_active(entity.xmin) && !own_xids.contains(&entity.xmin) {
-                        return Err(RedDBError::Query(format!(
+                        return Err(crate::runtime::insert_wait::key_owned_by(entity.xmin, format!(
                             "serialization conflict: unique index '{}' is owned by active transaction {}; retry after it resolves",
                             index.name, entity.xmin
                         )));

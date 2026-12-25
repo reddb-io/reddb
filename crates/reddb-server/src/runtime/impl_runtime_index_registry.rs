@@ -348,6 +348,12 @@ impl RedDBRuntime {
             .insert_auto(RUNTIME_INDEX_REGISTRY_COLLECTION, entity)
             .map(|_| ())
             .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+        self.unregister_index_storage(collection, name);
+        Ok(())
+    }
+
+    pub(super) fn unregister_index_storage(&self, collection: &str, name: &str) {
+        let store = self.inner.db.snapshot().store();
         store.unregister_secondary_index(collection, name);
         store.unregister_secondary_index(
             collection,
@@ -357,7 +363,6 @@ impl RedDBRuntime {
             collection,
             &super::paged_btree_index::equality_storage_name(name),
         );
-        Ok(())
     }
 
     pub(super) fn reserve_index_scan(
