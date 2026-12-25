@@ -1292,6 +1292,7 @@ impl ConcurrentWriter {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 use std::io::Write;
+                LOG_LIMIT_IGNORED.with(|ignored| ignored.set(true));
                 let mut log = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -1349,6 +1350,10 @@ fn verify_concurrent(runtime: &RedDBRuntime, directory: &Path, context: &str) {
 /// `after-<checkpoint>` right after it.
 fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, deadline: &Deadline) {
     let scans_held = profile == Profile::Bounded;
+    // The checkpoints under test are those below, on tables in a known state.
+    // A statement that found the log long took one more, and saved `late`
+    // before a scan could hold it.
+    LOG_LIMIT_IGNORED.with(|ignored| ignored.set(true));
     let runtime = open_profile(&directory.join("store.rdb"), profile);
     let mut scenario = Scenario {
         runtime: &runtime,
@@ -1508,12 +1513,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         .get_collection("copied")
         .expect("copied")
         .forget_checkpoint_mutations();
-    // The large `UPDATE` began a checkpoint by write volume. One that is still
-    // running would publish the next table first.
-    let store = runtime.db().store();
-    for table in scenario.tables() {
-        store.wait_for_in_flight_volume_delta(&table, Duration::from_secs(120));
-    }
     // A table created and indexed between the deferrals, first published by
     // the second one while a scan holds it.
     scenario.create("late");
@@ -1581,6 +1580,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     verify(&runtime, &scenario.model, "after the explicit checkpoint");
     verify_concurrent(&runtime, directory, "after the explicit checkpoint");
     scenario.save(directory);
+    LOG_LIMIT_IGNORED.with(|ignored| ignored.set(false));
 }
 
 impl Scenario<'_> {
