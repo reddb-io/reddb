@@ -4,6 +4,28 @@ use crate::{RedDBOptions, RedDBRuntime};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+impl super::UnifiedStore {
+    /// Holds the index trees of `collection` as a lookup does, and reads all
+    /// of their keys at each call.
+    pub(crate) fn hold_index_trees_for_test(&self, collection: &str) -> impl Fn() -> Vec<Vec<u8>> {
+        let trees: Vec<_> = self.key_indices.read()[collection]
+            .secondary
+            .values()
+            .map(|index| Arc::clone(&index.tree))
+            .collect();
+        move || {
+            let mut keys = Vec::new();
+            for tree in &trees {
+                let mut cursor = tree.cursor_first().expect("cursor");
+                while let Some((key, _)) = cursor.next().expect("an entry") {
+                    keys.push(key.to_vec());
+                }
+            }
+            keys
+        }
+    }
+}
+
 #[test]
 fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
     let directory = tempfile::tempdir().expect("temporary directory");
