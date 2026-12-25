@@ -308,6 +308,12 @@ impl RedDBRuntime {
                 query.columns.push(Projection::Column("rid".into()));
             }
         }
+        if !relation.read_columns.is_empty() {
+            let names = relation.read_columns.iter().map(String::as_str);
+            let rid = mutation.map(|_| "rid");
+            let rid = rid.filter(|rid| !relation.read_columns.contains(*rid));
+            super::virtual_columns::expand_named_columns(self, &mut query, names.chain(rid))?;
+        }
         let result =
             execute_runtime_table_query(self.db().as_ref(), &query, Some(self.index_store_ref()))?;
         for row in &result.records {
