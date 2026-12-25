@@ -5078,6 +5078,14 @@ impl UnifiedStore {
             .map_or(0, |s| s.wal_flush_count())
     }
 
+    /// Nothing reaches the disk while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn test_hold_wal(&self) -> impl Sized + '_ {
+        let commit = self.commit.as_ref();
+        let commit = commit.expect("fixture requires an external WAL");
+        commit.primary().wal.lock()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_fail_wal_flush_after(&self, bytes: usize) {
         self.commit

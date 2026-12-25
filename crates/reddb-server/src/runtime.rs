@@ -2475,6 +2475,8 @@ pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
 mod queue_transactions;
 pub(crate) mod queue_wait_registry;
+#[cfg(all(test, unix))]
+mod queue_wait_tests;
 pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
