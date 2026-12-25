@@ -21,7 +21,7 @@ jobs:
         with:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; sudo apt-get install -y gdb > /dev/null
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; sudo apt-get update -q > /dev/null; sudo apt-get install -y gdb > /dev/null
       - shell: bash
         run: |
           set +e
