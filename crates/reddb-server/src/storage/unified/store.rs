@@ -458,7 +458,11 @@ pub struct UnifiedStore {
     volume_deltas: Arc<checkpoint_delta::VolumeDeltaCoordinator>,
     /// Stage 1 (`M-14`) off-lock staging and multi-pass catch-up telemetry.
     paced_primary_telemetry: parking_lot::Mutex<impl_pages::paced_primary::PacedPrimaryTelemetry>,
-    checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
+    checkpoint_durable_rows: reddb_engine::lock_counts::RwLock<
+        checkpoint_delta::DurableRows,
+        { reddb_engine::lock_counts::SAVE_LIST_WRITE },
+        { reddb_engine::lock_counts::SAVE_LIST_READ },
+    >,
     /// Collections checkpoints left unpublished because a reader held them,
     /// and the WAL kept for them: see `checkpoint_delta::ReaderDeferrals`.
     reader_deferrals: checkpoint_delta::ReaderDeferrals,

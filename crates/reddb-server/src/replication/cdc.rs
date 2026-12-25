@@ -358,7 +358,8 @@ impl CdcRingState {
 
 pub struct CdcBuffer {
     next_lsn: AtomicU64,
-    state: parking_lot::Mutex<CdcRingState>,
+    state:
+        reddb_engine::lock_counts::Mutex<CdcRingState, { reddb_engine::lock_counts::CHANGE_LIST }>,
     max_size: usize,
     max_payload_bytes: AtomicUsize,
     payload_budget_configured: AtomicBool,
@@ -375,7 +376,7 @@ impl CdcBuffer {
     pub fn with_max_payload_bytes(max_size: usize, max_payload_bytes: usize) -> Self {
         Self {
             next_lsn: AtomicU64::new(0),
-            state: parking_lot::Mutex::new(CdcRingState::new()),
+            state: reddb_engine::lock_counts::Mutex::new(CdcRingState::new()),
             max_size,
             max_payload_bytes: AtomicUsize::new(max_payload_bytes),
             payload_budget_configured: AtomicBool::new(false),

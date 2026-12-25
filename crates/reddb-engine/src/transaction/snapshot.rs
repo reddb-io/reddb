@@ -142,14 +142,21 @@ pub struct SnapshotManager {
     /// Reservation window for the autocommit pool. Isolated onto its own
     /// 64-byte cache line so single-row autocommit writers never invalidate
     /// the L1/L2 lines holding `state` or `last_real_xid` for concurrent readers.
-    autocommit_pool: CachePadded<parking_lot::Mutex<AutocommitPool>>,
+    autocommit_pool:
+        CachePadded<crate::lock_counts::Mutex<AutocommitPool, { crate::lock_counts::XID_POOL }>>,
     /// Bumped on every commit/rollback; isolated from reader-only MVCC metadata.
     visibility_revision: CachePadded<AtomicU64>,
     /// Reader-hot MVCC active/aborted snapshot state.
-    state: CachePadded<parking_lot::RwLock<ManagerState>>,
+    state: CachePadded<
+        crate::lock_counts::RwLock<
+            ManagerState,
+            { crate::lock_counts::XIDS_WRITE },
+            { crate::lock_counts::XIDS_READ },
+        >,
+    >,
     /// Active xids with all their changes in the log already, see
     /// [`note_logged`](Self::note_logged). Taken after `state`.
-    logged: parking_lot::Mutex<HashSet<Xid>>,
+    logged: crate::lock_counts::Mutex<HashSet<Xid>, { crate::lock_counts::XIDS_LOGGED }>,
     /// Active xids whose changes are being undone, see
     /// [`note_undoing`](Self::note_undoing).
     undoing: parking_lot::Mutex<HashSet<Xid>>,
@@ -485,10 +492,12 @@ impl SnapshotManager {
             // Start at 1 so xid=0 keeps its pre-MVCC "everyone sees it" meaning.
             next_xid: CachePadded::new(AtomicU64::new(1)),
             // Pool starts empty — first caller triggers a refill.
-            autocommit_pool: CachePadded::new(parking_lot::Mutex::new(AutocommitPool::default())),
+            autocommit_pool: CachePadded::new(crate::lock_counts::Mutex::new(
+                AutocommitPool::default(),
+            )),
             visibility_revision: CachePadded::new(AtomicU64::new(0)),
-            state: CachePadded::new(parking_lot::RwLock::new(ManagerState::default())),
-            logged: parking_lot::Mutex::new(HashSet::new()),
+            state: CachePadded::new(crate::lock_counts::RwLock::new(ManagerState::default())),
+            logged: crate::lock_counts::Mutex::new(HashSet::new()),
             undoing: parking_lot::Mutex::new(HashSet::new()),
             last_real_xid: AtomicU64::new(0),
             last_unscoped_xid: AtomicU64::new(0),

@@ -1858,7 +1858,9 @@ impl UnifiedStore {
             first_publications: Arc::new(parking_lot::Mutex::default()),
             volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
-            checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            checkpoint_durable_rows: reddb_engine::lock_counts::RwLock::new(
+                super::checkpoint_delta::DurableRows::default(),
+            ),
             reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             range_cursor_ids: parking_lot::RwLock::default(),
@@ -2137,7 +2139,9 @@ impl UnifiedStore {
             first_publications: Arc::new(parking_lot::Mutex::default()),
             volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
-            checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            checkpoint_durable_rows: reddb_engine::lock_counts::RwLock::new(
+                super::checkpoint_delta::DurableRows::default(),
+            ),
             reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             range_cursor_ids: parking_lot::RwLock::default(),

@@ -21,6 +21,7 @@ pub use backing::{
 };
 mod graph_index_merge;
 
+use crate::lock_counts;
 use parking_lot::RwLock;
 use std::cell::UnsafeCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -553,6 +554,7 @@ unsafe impl<T: Send> Send for ShardedRwLock<T> {}
 unsafe impl<T: Send + Sync> Sync for ShardedRwLock<T> {}
 
 struct ShardedRwLockReadGuard<'a, T> {
+    _held: lock_counts::Held,
     _guard: parking_lot::RwLockReadGuard<'a, ()>,
     data: &'a T,
 }
@@ -567,6 +569,7 @@ impl<T> std::ops::Deref for ShardedRwLockReadGuard<'_, T> {
 }
 
 struct ShardedRwLockWriteGuard<'a, T> {
+    _held: lock_counts::Held,
     _guards: [parking_lot::RwLockWriteGuard<'a, ()>; SHARDED_RWLOCK_SLOTS],
     data: &'a mut T,
 }
@@ -587,7 +590,28 @@ impl<T> std::ops::DerefMut for ShardedRwLockWriteGuard<'_, T> {
     }
 }
 
-impl<T> ShardedRwLock<T> {
+/// Which line of the counts the lock of such a value belongs to.
+trait Counted {
+    const WRITE: usize;
+    const READ: usize;
+}
+
+impl Counted for GrowingSegment {
+    const WRITE: usize = lock_counts::SEGMENT_WRITE;
+    const READ: usize = lock_counts::SEGMENT_READ;
+}
+
+impl<X> Counted for Option<X> {
+    const WRITE: usize = lock_counts::SEGMENTS_WRITE;
+    const READ: usize = lock_counts::SEGMENTS_READ;
+}
+
+impl<X> Counted for Vec<X> {
+    const WRITE: usize = lock_counts::SEGMENTS_WRITE;
+    const READ: usize = lock_counts::SEGMENTS_READ;
+}
+
+impl<T: Counted> ShardedRwLock<T> {
     fn new(value: T) -> Self {
         Self {
             slots: std::array::from_fn(|_| PaddedReadSlot(RwLock::new(()))),
@@ -597,9 +621,12 @@ impl<T> ShardedRwLock<T> {
 
     #[inline]
     fn read(&self) -> ShardedRwLockReadGuard<'_, T> {
-        let guard = self.slots[sharded_rwlock_thread_slot()].0.read_recursive();
+        let slot = &self.slots[sharded_rwlock_thread_slot()].0;
+        let (held, guard) =
+            lock_counts::take(T::READ, slot.try_read_recursive(), || slot.read_recursive());
         // SAFETY: Holding any slot's read guard excludes all writers.
         ShardedRwLockReadGuard {
+            _held: held,
             _guard: guard,
             data: unsafe { &*self.data.get() },
         }
@@ -617,11 +644,11 @@ impl<T> ShardedRwLock<T> {
 
     #[inline]
     fn try_read(&self) -> Option<ShardedRwLockReadGuard<'_, T>> {
-        let guard = self.slots[sharded_rwlock_thread_slot()]
-            .0
-            .try_read_recursive()?;
+        let slot = &self.slots[sharded_rwlock_thread_slot()].0;
+        let (held, guard) = lock_counts::try_take(T::READ, slot.try_read_recursive(), || None)?;
         // SAFETY: Holding any slot's read guard excludes all writers.
         Some(ShardedRwLockReadGuard {
+            _held: held,
             _guard: guard,
             data: unsafe { &*self.data.get() },
         })
@@ -634,10 +661,25 @@ impl<T> ShardedRwLock<T> {
 
     #[inline]
     fn write(&self) -> ShardedRwLockWriteGuard<'_, T> {
-        let guards = std::array::from_fn(|i| self.slots[i].0.write());
+        // One take for all slots. The clock starts at the first busy one.
+        let mut taken: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; SHARDED_RWLOCK_SLOTS] =
+            std::array::from_fn(|_| None);
+        let mut free = 0;
+        while let Some(guard) = self.slots.get(free).and_then(|slot| slot.0.try_write()) {
+            taken[free] = Some(guard);
+            free += 1;
+        }
+        let all_free = (free == SHARDED_RWLOCK_SLOTS).then_some(());
+        let (held, ()) = lock_counts::take(T::WRITE, all_free, || {
+            for (slot, taken) in self.slots.iter().zip(&mut taken).skip(free) {
+                *taken = Some(slot.0.write());
+            }
+        });
+        let guards = taken.map(|guard| guard.expect("all slots taken"));
         // SAFETY: Holding all 16 write guards in ascending order guarantees
         // exclusive access against all readers and all other writers.
         ShardedRwLockWriteGuard {
+            _held: held,
             _guards: guards,
             data: unsafe { &mut *self.data.get() },
         }
@@ -656,6 +698,7 @@ impl<T> ShardedRwLock<T> {
         let guards = acquired.map(|g| g.expect("all slots acquired"));
         // SAFETY: Holding all 16 write guards guarantees exclusive access.
         Some(ShardedRwLockWriteGuard {
+            _held: lock_counts::take(T::WRITE, Some(()), || ()).0,
             _guards: guards,
             data: unsafe { &mut *self.data.get() },
         })
@@ -693,6 +736,7 @@ impl<T> ShardedRwLock<T> {
         // SAFETY: Holding all 16 write guards in ascending order guarantees
         // exclusive access against all readers and all other writers.
         Some(ShardedRwLockWriteGuard {
+            _held: lock_counts::take(T::WRITE, Some(()), || ()).0,
             _guards: guards,
             data: unsafe { &mut *self.data.get() },
         })
@@ -832,11 +876,19 @@ pub struct SegmentManager {
     /// Entity to segment mapping (for fast lookups by individually-inserted entities).
     /// Bulk-inserted entities skip this map; their segment is found by sequential scan
     /// of growing + sealed segments in get()/update()/delete().
-    entity_segment: RwLock<HashMap<EntityId, SegmentId>>,
+    entity_segment: lock_counts::RwLock<
+        HashMap<EntityId, SegmentId>,
+        { lock_counts::PLACES_WRITE },
+        { lock_counts::PLACES_READ },
+    >,
     /// Hint only: logical row id -> physical id of the live version last
     /// inserted for it. Readers validate the hinted entity against storage, so
     /// a stale or missing entry costs the version scan, never a wrong row.
-    live_row_version_hints: RwLock<LiveRowVersionHints>,
+    live_row_version_hints: lock_counts::RwLock<
+        LiveRowVersionHints,
+        { lock_counts::HINTS_WRITE },
+        { lock_counts::HINTS_READ },
+    >,
     /// Absolute deadlines derived from per-entity TTL metadata. Current paged
     /// files persist this projection in their resume trailer; older files
     /// rebuild it in bounded maintenance ticks. Sweeps are O(log N + batch).
@@ -931,8 +983,8 @@ impl SegmentManager {
             retired: RwLock::new(Vec::new()),
             memory_sample: (AtomicU64::new(0), AtomicU64::new(0)),
             archived: RwLock::new(Vec::new()),
-            entity_segment: RwLock::new(HashMap::new()),
-            live_row_version_hints: RwLock::new(LiveRowVersionHints::default()),
+            entity_segment: lock_counts::RwLock::new(HashMap::new()),
+            live_row_version_hints: lock_counts::RwLock::new(LiveRowVersionHints::default()),
             metadata_expiry: TrackedMetadataExpiry::default(),
             metadata_expiry_projection_ready: AtomicBool::new(true),
             column_schema: RwLock::new(None),

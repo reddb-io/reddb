@@ -2772,8 +2772,11 @@ thread_local! {
 /// fence to go on, and both would wait until their time runs out.
 #[derive(Default)]
 struct CheckpointGate {
-    state: parking_lot::Mutex<CheckpointGateState>,
-    changed: parking_lot::Condvar,
+    state: reddb_engine::lock_counts::Mutex<
+        CheckpointGateState,
+        { reddb_engine::lock_counts::SAVE_GATE },
+    >,
+    changed: reddb_engine::lock_counts::Condvar<{ reddb_engine::lock_counts::SAVE_GATE }>,
 }
 
 #[derive(Default)]

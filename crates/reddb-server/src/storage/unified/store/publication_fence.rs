@@ -31,6 +31,7 @@
 //!    `None` on `try_lock()` / `try_lock_for()`), eliminating read->write
 //!    upgrade deadlocks by construction.
 
+use reddb_engine::lock_counts as counted;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -50,11 +51,13 @@ static NEXT_THREAD_BARRIER_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg_attr(target_pointer_width = "64", repr(align(128)))]
 #[cfg_attr(not(target_pointer_width = "64"), repr(align(64)))]
-struct PaddedBarrierSlot(parking_lot::RwLock<()>);
+struct PaddedBarrierSlot(
+    counted::RwLock<(), { counted::BARRIER_WRITE }, { counted::BARRIER_READ }>,
+);
 
 #[cfg_attr(target_pointer_width = "64", repr(align(128)))]
 #[cfg_attr(not(target_pointer_width = "64"), repr(align(64)))]
-struct PaddedCollectionStripe(parking_lot::ReentrantMutex<()>);
+struct PaddedCollectionStripe(counted::ReentrantMutex<(), { counted::TABLE_STRIPE }>);
 
 #[derive(Clone, Copy, Debug)]
 struct ThreadFenceState {
@@ -125,11 +128,11 @@ impl Default for PublicationFence {
 impl PublicationFence {
     pub(crate) fn new() -> Self {
         let barrier_slots = (0..BARRIER_SLOTS)
-            .map(|_| PaddedBarrierSlot(parking_lot::RwLock::new(())))
+            .map(|_| PaddedBarrierSlot(counted::RwLock::new(())))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let collection_stripes = (0..COLLECTION_STRIPES)
-            .map(|_| PaddedCollectionStripe(parking_lot::ReentrantMutex::new(())))
+            .map(|_| PaddedCollectionStripe(counted::ReentrantMutex::new(())))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -255,7 +258,7 @@ impl PublicationFence {
                 released: false,
             };
         }
-        let mut guards: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; BARRIER_SLOTS] =
+        let mut guards: [Option<counted::RwLockWriteGuard<'_, ()>>; BARRIER_SLOTS] =
             std::array::from_fn(|_| None);
         for (idx, slot) in self.barrier_slots.iter().enumerate() {
             guards[idx] = Some(slot.0.write());
@@ -285,7 +288,7 @@ impl PublicationFence {
                 released: false,
             });
         }
-        let mut guards: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; BARRIER_SLOTS] =
+        let mut guards: [Option<counted::RwLockWriteGuard<'_, ()>>; BARRIER_SLOTS] =
             std::array::from_fn(|_| None);
         for (idx, slot) in self.barrier_slots.iter().enumerate() {
             let Some(guard) = slot.0.try_write() else {
@@ -322,7 +325,7 @@ impl PublicationFence {
             });
         }
         let deadline = Instant::now() + timeout;
-        let mut guards: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; BARRIER_SLOTS] =
+        let mut guards: [Option<counted::RwLockWriteGuard<'_, ()>>; BARRIER_SLOTS] =
             std::array::from_fn(|_| None);
         for (idx, slot) in self.barrier_slots.iter().enumerate() {
             let Some(guard) = slot.0.try_write_until(deadline) else {
@@ -415,13 +418,13 @@ impl PublicationFence {
 }
 
 enum GuardKind<'a> {
-    ExclusiveOuter([Option<parking_lot::RwLockWriteGuard<'a, ()>>; BARRIER_SLOTS]),
+    ExclusiveOuter([Option<counted::RwLockWriteGuard<'a, ()>>; BARRIER_SLOTS]),
     ExclusiveReentrant,
     // Field order matters: `stripe_guard` drops BEFORE `barrier_guard`
     // (reverse of acquisition order `barrier_guard -> stripe_guard`).
     SharedOuter {
-        stripe_guard: Option<parking_lot::ReentrantMutexGuard<'a, ()>>,
-        barrier_guard: Option<parking_lot::RwLockReadGuard<'a, ()>>,
+        stripe_guard: Option<counted::ReentrantMutexGuard<'a, ()>>,
+        barrier_guard: Option<counted::RwLockReadGuard<'a, ()>>,
     },
     SharedReentrant,
 }
@@ -451,7 +454,7 @@ impl<'a> PublicationFenceGuard<'a> {
                 PublicationFence::pop_exclusive(self.fence_id);
                 for slot in guards.iter_mut().rev() {
                     if let Some(guard) = slot.take() {
-                        parking_lot::RwLockWriteGuard::unlock_fair(guard);
+                        parking_lot::RwLockWriteGuard::unlock_fair(guard.into_guard());
                     }
                 }
             }
@@ -464,10 +467,10 @@ impl<'a> PublicationFenceGuard<'a> {
             } => {
                 PublicationFence::pop_shared(self.fence_id);
                 if let Some(guard) = stripe_guard.take() {
-                    parking_lot::ReentrantMutexGuard::unlock_fair(guard);
+                    parking_lot::ReentrantMutexGuard::unlock_fair(guard.into_guard());
                 }
                 if let Some(guard) = barrier_guard.take() {
-                    parking_lot::RwLockReadGuard::unlock_fair(guard);
+                    parking_lot::RwLockReadGuard::unlock_fair(guard.into_guard());
                 }
             }
             GuardKind::SharedReentrant => {

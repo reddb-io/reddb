@@ -239,8 +239,10 @@ type WalMutex = parking_lot::Mutex<WalWriter>;
 /// threads `wait` on this condvar until the coordinator publishes a
 /// new `durable_lsn`, so the park cost shows up on every
 /// WalDurableGrouped transaction.
-type CommitStateMutex = parking_lot::Mutex<CommitState>;
-type CommitStateCondvar = parking_lot::Condvar;
+type CommitStateMutex =
+    reddb_engine::lock_counts::Mutex<CommitState, { reddb_engine::lock_counts::LOG_LANE }>;
+type CommitStateCondvar =
+    reddb_engine::lock_counts::Condvar<{ reddb_engine::lock_counts::LOG_LANE }>;
 use std::time::{Duration, Instant};
 
 /// 128-byte cache-line-pair padded `AtomicU64` (`#[repr(align(128))]`)
@@ -531,7 +533,8 @@ pub(crate) struct WalAppendQueue {
     /// Keep reserved offsets valid until their callers observe durability.
     /// Reset also excludes an old flusher publishing state into the new WAL.
     epoch: Arc<parking_lot::RwLock<()>>,
-    pending: parking_lot::Mutex<WalQueueState>,
+    pending:
+        reddb_engine::lock_counts::Mutex<WalQueueState, { reddb_engine::lock_counts::LOG_QUEUE }>,
     /// Pre-allocated partner buffer for O(1) ping-pong double buffering.
     ping_pong_spare: parking_lot::Mutex<Vec<u8>>,
     /// Bytes of encoded records sitting in `pending.staging_buf` (ADR 0073 §2,
@@ -598,7 +601,7 @@ impl WalAppendQueue {
         Self {
             marks,
             epoch: Arc::new(parking_lot::RwLock::new(())),
-            pending: parking_lot::Mutex::new(WalQueueState {
+            pending: reddb_engine::lock_counts::Mutex::new(WalQueueState {
                 next_lsn: initial_lsn,
                 mark_bytes: 0,
                 staging_buf: Vec::with_capacity(PING_PONG_INITIAL_CAPACITY),
@@ -4030,7 +4033,10 @@ impl StoreCommitCoordinator {
             let mut wal = wal_mutex.lock();
             #[cfg(test)]
             let started = probe.map(|_| Instant::now());
-            if let Err(error) = wal.append_bytes_and_sync(&bytes) {
+            let written = reddb_engine::lock_counts::spent(reddb_engine::lock_counts::DISK, || {
+                wal.append_bytes_and_sync(&bytes)
+            });
+            if let Err(error) = written {
                 wal.refuse_writes(&error);
                 return Err(error);
             }

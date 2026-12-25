@@ -29,7 +29,7 @@
 //! first change, or undoes them all ([`undone_on_error`]).
 use super::{EntityId, OpenXid, RedDBError, RedDBResult, RedDBRuntime};
 use crate::transport::execution_admission::LentSlot;
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use reddb_engine::lock_counts::{Condvar, Mutex, MutexGuard, ROWS};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,8 +203,8 @@ impl RowReservationState {
 
 #[derive(Default)]
 pub(super) struct RowReservations {
-    state: Mutex<RowReservationState>,
-    changed: Condvar,
+    state: Mutex<RowReservationState, ROWS>,
+    changed: Condvar<ROWS>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
