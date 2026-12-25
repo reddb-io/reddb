@@ -115,6 +115,51 @@ pub(super) struct TreePageStore<P: PageStore> {
     inner: Arc<P>,
     proof: Option<ProofRwLock<ProofState>>,
     failed: AtomicBool,
+    /// Successful writes, for [`TreeChange`].
+    writes: AtomicUsize,
+}
+
+thread_local! {
+    /// Reads of this thread that the disk did not answer, for [`TreeChange`].
+    static FAILED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One change of a tree, under its writer lock.
+///
+/// A read that the disk does not answer fails its caller and nothing else. But
+/// when a change has already written a page, the tree is left half changed: then
+/// nobody may read it before a reopen.
+pub(super) struct TreeChange<'a, P: PageStore> {
+    store: &'a TreePageStore<P>,
+    writes: usize,
+    failed_reads: usize,
+    // Dropped after `drop` below has run.
+    _writer: parking_lot::ReentrantMutexGuard<'a, ()>,
+}
+
+impl<'a, P: PageStore> TreeChange<'a, P> {
+    pub(super) fn begin(
+        store: &'a TreePageStore<P>,
+        writer: &'a parking_lot::ReentrantMutex<()>,
+    ) -> Self {
+        let _writer = writer.lock();
+        Self {
+            store,
+            writes: store.writes.load(AtomicOrdering::Relaxed),
+            failed_reads: FAILED_READS.with(std::cell::Cell::get),
+            _writer,
+        }
+    }
+}
+
+impl<P: PageStore> Drop for TreeChange<'_, P> {
+    fn drop(&mut self) {
+        if self.failed_reads != FAILED_READS.with(std::cell::Cell::get)
+            && self.writes != self.store.writes.load(AtomicOrdering::Relaxed)
+        {
+            self.store.failed.store(true, AtomicOrdering::Release);
+        }
+    }
 }
 
 struct KnownDigests {
@@ -703,6 +748,7 @@ impl<P: PageStore> TreePageStore<P> {
             inner,
             proof: None,
             failed: AtomicBool::new(false),
+            writes: AtomicUsize::new(0),
         }
     }
 
@@ -717,6 +763,7 @@ impl<P: PageStore> TreePageStore<P> {
             inner,
             proof: Some(ProofRwLock::new(ProofState::new(root))),
             failed: AtomicBool::new(false),
+            writes: AtomicUsize::new(0),
         })
     }
 
@@ -751,9 +798,26 @@ impl<P: PageStore> TreePageStore<P> {
         Ok(())
     }
 
+    /// The end of a write. One that fails may have written a part.
     fn finish<T>(&self, result: Result<T, PagerError>) -> Result<T, PagerError> {
-        if result.is_err() {
-            self.failed.store(true, AtomicOrdering::Release);
+        match &result {
+            Ok(_) => {
+                self.writes.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            Err(_) => self.failed.store(true, AtomicOrdering::Release),
+        }
+        result
+    }
+
+    /// The end of a read, which changes nothing. When the disk gives no bytes,
+    /// the next read may get them. Wrong bytes mark the tree.
+    fn finish_read<T>(&self, result: Result<T, PagerError>) -> Result<T, PagerError> {
+        match &result {
+            Ok(_) => {}
+            Err(PagerError::Io(_)) => FAILED_READS.with(|reads| {
+                reads.set(reads.get().wrapping_add(1));
+            }),
+            Err(_) => self.failed.store(true, AtomicOrdering::Release),
         }
         result
     }
@@ -979,7 +1043,7 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
                 };
                 let result = state.verified_page(&cached, page_id);
                 if !cached.would_wait.get() {
-                    return self.finish(result);
+                    return self.finish_read(result);
                 }
             }
             self.inner.wait_to_retry_read();
@@ -1005,7 +1069,7 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
                 };
                 let result = state.with_verified_page(&cached, page_id, &mut read);
                 if !cached.would_wait.get() {
-                    return self.finish(result);
+                    return self.finish_read(result);
                 }
             }
             self.inner.wait_to_retry_read();
@@ -1030,7 +1094,7 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
                 };
                 let result = state.verified_page_with_strategy(&cached, page_id, strategy);
                 if !cached.would_wait.get() {
-                    return self.finish(result);
+                    return self.finish_read(result);
                 }
             }
             self.inner.wait_to_retry_read();
@@ -1044,8 +1108,8 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         let _ownership = self.inner.ownership_guard();
         let mut state = proof.write();
         self.available()?;
+        self.finish_read(state.verify_page(self.inner.as_ref(), page_id))?;
         let result = (|| {
-            state.verify_page(self.inner.as_ref(), page_id)?;
             if page.page_id() != page_id {
                 return Err(invalid(page_id, "write address mismatch"));
             }
@@ -1069,8 +1133,8 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         let _ownership = self.inner.ownership_guard();
         let mut state = proof.write();
         self.available()?;
+        self.finish_read(state.verify_page(self.inner.as_ref(), page_id))?;
         let result = (|| {
-            state.verify_page(self.inner.as_ref(), page_id)?;
             if page.page_id() != page_id {
                 return Err(invalid(page_id, "write address mismatch"));
             }
@@ -1167,8 +1231,8 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         let _ownership = self.inner.ownership_guard();
         let mut state = proof.write();
         self.available()?;
+        self.finish_read(state.verify_page(self.inner.as_ref(), page_id))?;
         let result = (|| {
-            state.verify_page(self.inner.as_ref(), page_id)?;
             state.set(self.inner.as_ref(), page_id, [0; 32])?;
             self.inner.free_page(page_id)
         })();
@@ -1194,10 +1258,19 @@ mod tests {
         next: AtomicU32,
         pages: Mutex<HashMap<u32, Page>>,
         node_writes: AtomicUsize,
+        /// The read that fails, counted from now on. 0 = none.
+        fail_read: AtomicUsize,
     }
 
     impl PageStore for Pages {
         fn read_page(&self, id: u32) -> Result<Page, PagerError> {
+            let left = self.fail_read.load(AtomicOrdering::Relaxed);
+            if left > 0 {
+                self.fail_read.store(left - 1, AtomicOrdering::Relaxed);
+                if left == 1 {
+                    return Err(PagerError::Io(std::io::Error::other("no answer")));
+                }
+            }
             self.pages
                 .lock()
                 .expect("pages")
@@ -1247,6 +1320,126 @@ mod tests {
         let mut page = store.read_page(id).expect("proven page");
         page.content_mut()[..8].fill(byte);
         store.write_page(id, page).expect("rewrite");
+    }
+
+    fn key(id: u32) -> [u8; 4] {
+        id.to_be_bytes()
+    }
+
+    /// The even numbers below 4,000, in a sealed tree of several leaves.
+    fn sealed_tree() -> (Arc<Pages>, u32, PageProofRoot) {
+        let pages = Arc::new(Pages::default());
+        let tree = BTree::new_verified(Arc::clone(&pages)).expect("tree");
+        for id in (0..4_000).step_by(2) {
+            tree.insert(&key(id), &[7; 40]).expect("insert");
+        }
+        let (root, proof) = tree.seal_page_proofs().expect("seal").expect("proof");
+        (pages, root, proof)
+    }
+
+    fn keys(tree: &BTree<Pages>) -> BTreeResult<Vec<Vec<u8>>> {
+        let mut cursor = tree.cursor_first()?;
+        let mut keys = Vec::new();
+        while let Some((key, _)) = cursor.next()? {
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
+    #[test]
+    fn a_read_that_the_disk_does_not_answer_fails_alone() {
+        let (pages, root, proof) = sealed_tree();
+        let mut failed = 0;
+        for read in 1.. {
+            // This tree remembers nothing, so it reads its proof as well.
+            let tree = BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("tree");
+            pages.fail_read.store(read, AtomicOrdering::Relaxed);
+            let first = tree.get(&key(2_000));
+            let answered = pages.fail_read.swap(0, AtomicOrdering::Relaxed) > 0;
+            assert_eq!(first.is_ok(), answered, "read {read}: {first:?}");
+            let value = tree.get(&key(2_000)).expect("the next read");
+            assert_eq!(value.as_deref(), Some(&[7; 40][..]));
+            assert_eq!(tree.get(&key(2_001)).expect("a missing key"), None);
+            assert_eq!(keys(&tree).expect("a scan").len(), 2_000);
+            if answered {
+                break;
+            }
+            failed += 1;
+        }
+        assert!(failed > 4, "{failed} reads failed");
+    }
+
+    /// A change that fails before its first write leaves the tree as it was. One
+    /// that fails later leaves a tree that nobody can read.
+    #[test]
+    fn a_change_that_the_disk_interrupts_is_never_seen_half() {
+        type Change = fn(&BTree<Pages>) -> BTreeResult<()>;
+        let changes: [(&str, Change); 3] = [
+            ("one by one", |tree| {
+                // Enough for a split in the middle of the tree.
+                (1..400)
+                    .step_by(2)
+                    .try_for_each(|id| tree.upsert(&key(id), &[8; 40]))
+            }),
+            ("batch", |tree| {
+                let items: Vec<_> = (1..400)
+                    .step_by(2)
+                    .map(|id| (key(id).to_vec(), vec![8; 40]))
+                    .collect();
+                tree.upsert_batch_sorted(&items)
+            }),
+            ("delete", |tree| {
+                (0..800)
+                    .step_by(2)
+                    .try_for_each(|id| tree.delete(&key(id)).map(drop))
+            }),
+        ];
+        let (sealed, root, proof) = sealed_tree();
+        for (name, change) in changes {
+            let (mut whole, mut marked) = (0, 0);
+            for read in (1..40).chain((40..).step_by(37)) {
+                let pages = Arc::new(Pages {
+                    next: AtomicU32::new(sealed.next.load(AtomicOrdering::Relaxed)),
+                    pages: Mutex::new(sealed.pages.lock().expect("pages").clone()),
+                    ..Default::default()
+                });
+                let tree =
+                    BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("tree");
+                pages.fail_read.store(read, AtomicOrdering::Relaxed);
+                let result = change(&tree);
+                if pages.fail_read.swap(0, AtomicOrdering::Relaxed) > 0 {
+                    result.expect("no read failed");
+                    break;
+                }
+                result.expect_err("a read failed");
+                match keys(&tree) {
+                    Err(error) => {
+                        assert!(error.to_string().contains("reopen"), "{name}: {error}");
+                        marked += 1;
+                    }
+                    Ok(before) => {
+                        assert!(before.is_sorted(), "{name}, read {read}");
+                        if name == "batch" {
+                            assert_eq!(before.len(), 2_000, "a part of a batch");
+                        }
+                        change(&tree).expect("again");
+                        whole += 1;
+                    }
+                }
+                if let Ok(after) = keys(&tree) {
+                    let expected: Vec<Vec<u8>> = (0..4_000)
+                        .filter(|id| match name {
+                            "delete" => id % 2 == 0 && *id >= 800,
+                            _ => id % 2 == 0 || *id < 400,
+                        })
+                        .map(|id| key(id).to_vec())
+                        .collect();
+                    assert!(after == expected, "{name}, read {read}: {}", after.len());
+                }
+            }
+            println!("{name}: {whole} whole, {marked} marked");
+            assert!(whole > 0, "{name}: every failed read marked the tree");
+        }
     }
 
     #[test]
