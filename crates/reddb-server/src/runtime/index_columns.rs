@@ -8,6 +8,7 @@ use super::index_store::{
 };
 use super::{RedDBError, RedDBResult, RedDBRuntime};
 use crate::catalog::CollectionModel;
+use crate::physical::CollectionContract;
 use crate::storage::EntityId;
 use reddb_rql::ast::{CreateIndexQuery, IndexMethod};
 use reddb_types::Value;
@@ -30,23 +31,29 @@ impl RedDBRuntime {
         &self,
         query: &'a CreateIndexQuery,
     ) -> RedDBResult<Cow<'a, CreateIndexQuery>> {
-        if query.keyword_columns.is_empty() || self.is_document_collection(&query.table) {
+        if query.keyword_columns.is_empty() {
             return Ok(Cow::Borrowed(query));
         }
-        let mut query = query.clone();
-        for column in &mut query.columns {
+        let Some(contract) = self.db().collection_contract_arc(&query.table) else {
+            return Ok(Cow::Borrowed(query));
+        };
+        let exists = |index: &RegisteredIndex| index.name == query.name;
+        if query.if_not_exists
+            && self
+                .index_store_ref()
+                .list_indices(&query.table)
+                .iter()
+                .any(exists)
+        {
+            return Ok(Cow::Borrowed(query));
+        }
+        let mut named = query.clone();
+        for column in &mut named.columns {
             if query.keyword_columns.contains(column) {
-                let (root, path) = split_root(column);
-                *column = format!("{}{path}", root.to_ascii_uppercase());
+                *column = column_name(&contract, column)?;
             }
         }
-        Ok(Cow::Owned(query))
-    }
-
-    fn is_document_collection(&self, collection: &str) -> bool {
-        self.db()
-            .collection_contract_arc(collection)
-            .is_some_and(|contract| contract.declared_model == CollectionModel::Document)
+        Ok(Cow::Owned(named))
     }
 
     /// Build the indexes again that an older version stored under a keyword in
@@ -96,19 +103,34 @@ impl RedDBRuntime {
     fn repair_keyword_index(
         &self,
         index: &RegisteredIndex,
-        columns: Vec<String>,
+        mut columns: Vec<String>,
     ) -> RedDBResult<()> {
-        if !self.is_document_collection(&index.collection) {
-            return Ok(());
-        }
         let Some(manager) = self.db().store().get_collection(&index.collection) else {
             return Ok(());
         };
-        let renamed: Vec<(&String, &String)> = index
+        let Some(contract) = self.db().collection_contract_arc(&index.collection) else {
+            return Ok(());
+        };
+        let is_document = contract.declared_model == CollectionModel::Document;
+        let is_table = contract.declared_model.is_table();
+        for (column, stored) in columns.iter_mut().zip(&index.columns) {
+            if is_declared(&contract, split_root(stored).0) {
+                // `"LEVEL"` in quotes, in the table and in the index.
+                column.clone_from(stored);
+            } else if column != stored {
+                *column = column_name(&contract, column)?;
+            }
+        }
+        if columns == index.columns {
+            return Ok(());
+        }
+        // The declaration of a table says which column is right. Which field
+        // of a document is right, only the rows say.
+        let by_rows: Vec<(&String, &String)> = index
             .columns
             .iter()
             .zip(&columns)
-            .filter(|(stored, name)| stored != name)
+            .filter(|(stored, name)| stored != name && !is_table)
             .collect();
         say(&format!(
             "index '{}' on '{}' has a column name in capitals: checking {} rows, then building it \
@@ -133,18 +155,20 @@ impl RedDBRuntime {
                     return true;
                 }
                 let value = |column: &str| {
-                    index_field_value_from_entity(column, true, entity.logical_id(), |field| {
-                        row.get_field(field)
-                    })
+                    index_field_value_from_entity(
+                        column,
+                        is_document,
+                        entity.logical_id(),
+                        |field| row.get_field(field),
+                    )
                 };
-                if renamed.iter().any(|(stored, _)| value(stored).is_some()) {
+                if by_rows.iter().any(|(stored, _)| value(stored).is_some()) {
                     found = Found::Capitals;
                     return false;
                 }
-                if !renamed.iter().any(|(_, name)| value(name).is_some()) {
-                    return true;
+                if by_rows.iter().any(|(_, name)| value(name).is_some()) {
+                    found = Found::Name;
                 }
-                found = Found::Name;
                 if refuses {
                     let fields: Vec<(String, Value)> = columns
                         .iter()
@@ -165,7 +189,7 @@ impl RedDBRuntime {
         match found {
             // Somebody named the field `"LEVEL"` on purpose.
             Found::Capitals => return Ok(()),
-            Found::Nothing => {
+            Found::Nothing if !by_rows.is_empty() => {
                 return Err(RedDBError::Query(format!(
                     "no row has a field {} yet, so its right name isn't known",
                     columns.join(", ")
@@ -179,7 +203,7 @@ impl RedDBRuntime {
                     columns.join(", ")
                 )))
             }
-            Found::Name => {}
+            Found::Nothing | Found::Name => {}
         }
         let query = CreateIndexQuery {
             concurrently: false,
@@ -206,6 +230,28 @@ impl RedDBRuntime {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+fn is_declared(contract: &CollectionContract, name: &str) -> bool {
+    let columns = &contract.declared_columns;
+    columns.iter().any(|column| column.name == name)
+}
+
+/// The name under which `contract` stores `column`, which starts with a keyword
+/// without quotes and is in lower case.
+fn column_name(contract: &CollectionContract, column: &str) -> RedDBResult<String> {
+    let (root, path) = split_root(column);
+    // Two columns of a table can't differ only in case.
+    let mut columns = contract.declared_columns.iter();
+    match columns.find(|declared| declared.name.eq_ignore_ascii_case(root)) {
+        Some(declared) => Ok(format!("{}{path}", declared.name)),
+        None if contract.declared_model.is_table() => Err(RedDBError::Query(format!(
+            "table '{}' declares no column {root}, which is also a SQL keyword; write its name in \
+             double quotes, exactly as the rows have it",
+            contract.name
+        ))),
+        None => Ok(column.to_string()),
     }
 }
 

@@ -328,3 +328,152 @@ fn a_kill_during_the_repair_loses_no_index() {
         }
     }
 }
+
+fn row(no: i64, level: &str) -> String {
+    format!("INSERT INTO t (no, code, \"level\") VALUES ({no}, 'c', '{level}')")
+}
+
+const TABLE: &str = "CREATE TABLE t (no INTEGER, code TEXT, \"level\" TEXT)";
+
+#[test]
+fn a_unique_index_of_a_table_refuses_duplicates() {
+    for method in METHODS {
+        for column in ["level", "LEVEL", "\"level\"", "code, level", "level, code"] {
+            let what = format!("{method} ({column})");
+            let runtime = in_memory();
+            run(&runtime, TABLE);
+            run(&runtime, &row(1, "a"));
+            run(
+                &runtime,
+                &format!("CREATE UNIQUE INDEX i ON t ({column}) USING {method}"),
+            );
+            for insert in [
+                row(2, "a"),
+                "INSERT INTO t VALUES (2, 'c', 'a')".to_string(),
+            ] {
+                assert!(
+                    runtime.execute_query(&insert).is_err(),
+                    "{what}: a duplicate was stored"
+                );
+            }
+            if !column.contains(',') {
+                run(
+                    &runtime,
+                    &format!("{} ON CONFLICT ({column}) DO NOTHING", row(2, "a")),
+                );
+            }
+            run(&runtime, &row(3, "b"));
+            assert_eq!(found(&runtime, "level = 'b'"), [3], "{what}");
+            assert_eq!(found(&runtime, "no > 0"), [1, 3], "{what}");
+        }
+    }
+}
+
+#[test]
+fn an_index_gets_the_name_that_the_table_declares() {
+    for (declared, column) in [
+        ("\"Level\" TEXT", "level"),
+        ("\"LEVEL\" TEXT", "level"),
+        ("\"data\" JSON", "data.level"),
+    ] {
+        let runtime = in_memory();
+        run(
+            &runtime,
+            &format!("CREATE TABLE t (no INTEGER, {declared})"),
+        );
+        run(&runtime, &format!("CREATE INDEX i ON t ({column})"));
+        let name = declared.split('"').nth(1).expect("name");
+        let name = column.replacen(column.split('.').next().expect("root"), name, 1);
+        assert_eq!(columns(&runtime), [name], "{declared}");
+    }
+}
+
+#[test]
+fn a_table_without_the_column_asks_for_quotes() {
+    let runtime = in_memory();
+    run(&runtime, "CREATE TABLE t (no INTEGER)");
+    let error = runtime
+        .execute_query("CREATE UNIQUE INDEX i ON t (level) USING HASH")
+        .expect_err("no such column")
+        .to_string();
+    assert!(error.contains("no column level"), "{error}");
+    assert!(error.contains("double quotes"), "{error}");
+    run(
+        &runtime,
+        "CREATE UNIQUE INDEX i ON t (\"level\") USING HASH",
+    );
+    // A script that ran before must run again.
+    run(&runtime, "CREATE INDEX IF NOT EXISTS i ON t (level)");
+    assert_eq!(columns(&runtime), ["level"]);
+}
+
+#[test]
+fn a_declared_key_with_the_name_of_a_keyword_refuses_duplicates() {
+    for table in [
+        "CREATE TABLE t (no INTEGER, code TEXT, \"level\" TEXT PRIMARY KEY)",
+        "CREATE TABLE t (no INTEGER, code TEXT, \"level\" TEXT UNIQUE)",
+        "CREATE TABLE t (no INTEGER, code TEXT, \"level\" TEXT, PRIMARY KEY (\"level\"))",
+        "CREATE TABLE t (no INTEGER, code TEXT, \"level\" TEXT, UNIQUE (code, \"level\"))",
+    ] {
+        let runtime = in_memory();
+        run(&runtime, table);
+        run(&runtime, &row(1, "a"));
+        assert!(runtime.execute_query(&row(2, "a")).is_err(), "{table}");
+        run(&runtime, &row(3, "b"));
+        assert_eq!(found(&runtime, "no > 0"), [1, 3], "{table}");
+    }
+}
+
+#[test]
+fn an_old_index_of_a_table_is_repaired() {
+    for on_disk in [true, false] {
+        for method in METHODS {
+            let what = format!("{method}, on disk: {on_disk}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("data.rdb");
+            let runtime = open(&path, on_disk);
+            run(&runtime, TABLE);
+            run(
+                &runtime,
+                &format!("CREATE UNIQUE INDEX i ON t (\"LEVEL\") USING {method}"),
+            );
+            for (no, level) in [(1, "a"), (2, "b"), (3, "a")] {
+                run(&runtime, &row(no, level));
+            }
+            runtime.checkpoint().expect("checkpoint");
+            drop(runtime);
+
+            let runtime = open(&path, on_disk);
+            assert_eq!(columns(&runtime), ["LEVEL"], "{what}: duplicates");
+            assert_eq!(found(&runtime, "level = 'a'"), [1, 3], "{what}");
+            run(&runtime, "DELETE FROM t WHERE no = 3");
+            drop(runtime);
+
+            let runtime = open(&path, on_disk);
+            assert_eq!(columns(&runtime), ["level"], "{what}");
+            assert!(runtime.execute_query(&row(4, "a")).is_err(), "{what}");
+            assert!(uses_the_index(&runtime, "level = 'a'"), "{what}");
+            assert_eq!(found(&runtime, "level = 'a'"), [1], "{what}");
+            assert_eq!(found(&runtime, "no > 0"), [1, 2], "{what}");
+        }
+    }
+}
+
+#[test]
+fn an_index_that_the_table_does_not_explain_stays() {
+    for table in [
+        "CREATE TABLE t (no INTEGER)",
+        "CREATE TABLE t (no INTEGER, \"LEVEL\" TEXT)",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data.rdb");
+        let runtime = open(&path, true);
+        run(&runtime, table);
+        run(&runtime, "CREATE INDEX i ON t (\"LEVEL\")");
+        run(&runtime, "INSERT INTO t (no) VALUES (1)");
+        drop(runtime);
+        let runtime = open(&path, true);
+        assert_eq!(columns(&runtime), ["LEVEL"], "{table}");
+        assert_eq!(found(&runtime, "no > 0"), [1], "{table}");
+    }
+}
