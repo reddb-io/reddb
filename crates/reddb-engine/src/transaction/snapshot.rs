@@ -149,6 +149,9 @@ pub struct SnapshotManager {
     /// Active xids with all their changes in the log already, see
     /// [`note_logged`](Self::note_logged). Taken after `state`.
     logged: parking_lot::Mutex<HashSet<Xid>>,
+    /// Active xids whose changes are being undone, see
+    /// [`note_undoing`](Self::note_undoing).
+    undoing: parking_lot::Mutex<HashSet<Xid>>,
     /// Newest xid handed out by `begin`, never one from the autocommit pool.
     last_real_xid: AtomicU64,
     /// Newest of those that did not name the one collection it changes.
@@ -290,6 +293,7 @@ impl SnapshotManager {
             visibility_revision: CachePadded::new(AtomicU64::new(0)),
             state: CachePadded::new(parking_lot::RwLock::new(ManagerState::default())),
             logged: parking_lot::Mutex::new(HashSet::new()),
+            undoing: parking_lot::Mutex::new(HashSet::new()),
             last_real_xid: AtomicU64::new(0),
             last_unscoped_xid: AtomicU64::new(0),
             replays_changes: std::sync::atomic::AtomicBool::new(false),
@@ -591,6 +595,18 @@ impl SnapshotManager {
                     .is_none_or(|scope| &**scope == collection)
             })
         };
+        self.await_writers(wait, pending)
+    }
+
+    /// Waits, at most `wait`, until the transaction `xid` has committed or
+    /// rolled back. Returns whether that was reached.
+    pub fn await_finished(&self, xid: Xid, wait: std::time::Duration) -> bool {
+        self.await_writers(wait, || self.is_active(xid))
+    }
+
+    /// Waits, at most `wait`, until `pending` is false. It can only change
+    /// when an active transaction ends.
+    fn await_writers(&self, wait: std::time::Duration, pending: impl Fn() -> bool) -> bool {
         if !pending() {
             return true;
         }
@@ -795,6 +811,7 @@ impl SnapshotManager {
         let was_active = state.active.remove(&xid);
         state.cache_coherent_updates.remove(&xid);
         let newly_aborted = state.aborted.insert(xid);
+        self.undoing.lock().remove(&xid);
         if newly_aborted && !was_active {
             state.untracked_visibility_revision = state
                 .untracked_visibility_revision
@@ -955,6 +972,24 @@ impl SnapshotManager {
             return false;
         }
         self.state.read().aborted.contains(&xid)
+    }
+
+    /// `xid` undoes its changes now and rolls back after that. A row it marked
+    /// as replaced or deleted can bear the mark of a later writer: that writer's
+    /// own undo must not put the mark of `xid` back, which nobody would remove.
+    /// Only for a writer that rolls back as a whole.
+    ///
+    /// Call it in the hold of the publication lock in which rows are undone.
+    pub fn note_undoing(&self, xid: Xid) {
+        if self.is_active(xid) {
+            self.undoing.lock().insert(xid);
+        }
+    }
+
+    /// Whether `xid` has rolled back or is doing so.
+    pub fn is_undone(&self, xid: Xid) -> bool {
+        // `rollback` records the xid as aborted before it leaves this set.
+        self.undoing.lock().contains(&xid) || self.is_aborted(xid)
     }
 
     /// The commit record of `xid` is in the log, and the writer commits as soon
@@ -1315,6 +1350,20 @@ mod tests {
         m.rollback(writer);
         assert!(m.is_aborted(writer));
         // Future callers skip tuples with xmin == writer by also consulting is_aborted.
+    }
+
+    #[test]
+    fn a_writer_counts_as_undone_from_the_start_of_its_undo() {
+        let m = SnapshotManager::new();
+        let writer = m.begin();
+        assert!(!m.is_undone(writer));
+        m.note_undoing(writer);
+        assert!(m.is_undone(writer) && m.is_active(writer));
+        m.rollback(writer);
+        assert!(m.is_undone(writer) && m.undoing.lock().is_empty());
+        let other = m.begin();
+        m.commit(other);
+        assert!(!m.is_undone(other));
     }
 
     #[test]

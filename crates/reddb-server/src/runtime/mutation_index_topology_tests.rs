@@ -994,6 +994,7 @@ fn create_index(
                     name: name.to_string(),
                     table: collection.to_string(),
                     columns: vec!["record_key".to_string()],
+                    keyword_columns: Vec::new(),
                     method: reddb_rql::ast::IndexMethod::Hash,
                     unique: false,
                     if_not_exists: false,
