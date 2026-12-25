@@ -99,16 +99,40 @@ pub(crate) struct MutationEngine<'rt> {
     after_admission: Option<&'rt (dyn Fn() + Sync)>,
 }
 
-enum RowIndexTopologyGuard<'a> {
-    Read(parking_lot::RwLockReadGuard<'a, ()>),
-    Write(parking_lot::RwLockWriteGuard<'a, ()>),
+pub(super) enum RowIndexTopologyGuard<'a> {
+    Read(crate::runtime::lock_order::TopologyRead<'a>),
+    Write(crate::runtime::lock_order::TopologyWrite<'a>),
 }
 
 impl<'a> RowIndexTopologyGuard<'a> {
-    fn into_read(self) -> parking_lot::RwLockReadGuard<'a, ()> {
+    /// Exclusive if the insert has to create the index of the `id` column. A
+    /// caller that already holds the topology shared inserts without it, and
+    /// a later insert creates it.
+    pub(super) fn for_insert(
+        topology: &'a crate::runtime::lock_order::CollectionTopology,
+        needs_id_index: impl Fn() -> bool,
+    ) -> Self {
+        let shared = topology.read();
+        if !needs_id_index() {
+            return Self::Read(shared);
+        }
+        // Never upgrade while retaining a shared guard: another first
+        // writer or DDL may be waiting. Re-estimate under exclusivity.
+        drop(shared);
+        if topology.shared_by_this_thread() {
+            return Self::Read(topology.read());
+        }
+        Self::Write(topology.write())
+    }
+
+    fn is_exclusive(&self) -> bool {
+        matches!(self, Self::Write(_))
+    }
+
+    fn into_read(self) -> crate::runtime::lock_order::TopologyRead<'a> {
         match self {
             Self::Read(guard) => guard,
-            Self::Write(guard) => parking_lot::RwLockWriteGuard::downgrade(guard),
+            Self::Write(guard) => guard.downgrade(),
         }
     }
 }
@@ -218,21 +242,15 @@ impl<'rt> MutationEngine<'rt> {
                     &collection,
                 );
             let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-            let read_guard = topology_lock.read();
-            let topology_guard = if rows.first().is_some_and(|row| {
-                self.runtime.index_store_ref().needs_auto_id_index(
-                    &collection,
-                    &row.fields,
-                    self.store.config().auto_index_id,
-                )
-            }) {
-                // Never upgrade while retaining a shared guard: another first
-                // writer or DDL may be waiting. Re-estimate under exclusivity.
-                drop(read_guard);
-                RowIndexTopologyGuard::Write(topology_lock.write())
-            } else {
-                RowIndexTopologyGuard::Read(read_guard)
-            };
+            let topology_guard = RowIndexTopologyGuard::for_insert(&topology_lock, || {
+                rows.first().is_some_and(|row| {
+                    self.runtime.index_store_ref().needs_auto_id_index(
+                        &collection,
+                        &row.fields,
+                        self.store.config().auto_index_id,
+                    )
+                })
+            });
             if constraint_lock.is_none()
                 && self.runtime.index_store_ref().has_unique_index(&collection)
             {
@@ -351,20 +369,9 @@ impl<'rt> MutationEngine<'rt> {
             .collection_topology_lock(&collection);
         hints.defer_wal_wait &= !has_fk;
         if hints.constraint_lock_held {
-            let read_guard = topology_lock.read();
-            let topology_guard = if self
-                .runtime
-                .index_store_ref()
-                .needs_auto_id_index_for_schema(
-                    &collection,
-                    &schema,
-                    self.store.config().auto_index_id,
-                ) {
-                drop(read_guard);
-                RowIndexTopologyGuard::Write(topology_lock.write())
-            } else {
-                RowIndexTopologyGuard::Read(read_guard)
-            };
+            let topology_guard = RowIndexTopologyGuard::for_insert(&topology_lock, || {
+                self.needs_auto_id_index(&collection, &schema)
+            });
             return self.apply_columnar_with_topology(
                 collection,
                 schema,
@@ -381,20 +388,9 @@ impl<'rt> MutationEngine<'rt> {
                     &collection,
                 );
             let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-            let read_guard = topology_lock.read();
-            let topology_guard = if self
-                .runtime
-                .index_store_ref()
-                .needs_auto_id_index_for_schema(
-                    &collection,
-                    &schema,
-                    self.store.config().auto_index_id,
-                ) {
-                drop(read_guard);
-                RowIndexTopologyGuard::Write(topology_lock.write())
-            } else {
-                RowIndexTopologyGuard::Read(read_guard)
-            };
+            let topology_guard = RowIndexTopologyGuard::for_insert(&topology_lock, || {
+                self.needs_auto_id_index(&collection, &schema)
+            });
             if constraint_lock.is_none()
                 && self.runtime.index_store_ref().has_unique_index(&collection)
             {
@@ -451,7 +447,9 @@ impl<'rt> MutationEngine<'rt> {
             growth_bytes.saturating_add(index_growth_bytes),
         )?;
 
-        self.maybe_auto_index_id_for_schema(&collection, &schema);
+        if topology_guard.is_exclusive() && self.needs_auto_id_index(&collection, &schema) {
+            self.create_auto_id_index(&collection);
+        }
         let topology_guard = topology_guard.into_read();
 
         let owned_indexed: Option<(Vec<String>, Vec<usize>)> = if hints.indexed_columns.is_some() {
@@ -970,7 +968,7 @@ impl<'rt> MutationEngine<'rt> {
 
         // Only the exclusive branch can need an automatic index. Publish it
         // before either kernel writes, then allow ordinary writers to overlap.
-        if let Some(first) = rows.first() {
+        if let Some(first) = rows.first().filter(|_| topology_guard.is_exclusive()) {
             self.maybe_auto_index_id(&collection, &first.fields);
         }
         let topology_guard = topology_guard.into_read();
@@ -989,7 +987,7 @@ impl<'rt> MutationEngine<'rt> {
         &self,
         collection: String,
         row: MutationRow,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         defer_wal_wait: bool,
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         // Build entity directly in columnar layout when field names are unique
@@ -1355,7 +1353,7 @@ impl<'rt> MutationEngine<'rt> {
         &self,
         collection: String,
         rows: Vec<MutationRow>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<MutationResult> {
         let n = rows.len();
 
@@ -1713,16 +1711,10 @@ impl<'rt> MutationEngine<'rt> {
         self.create_auto_id_index(collection);
     }
 
-    fn maybe_auto_index_id_for_schema(&self, collection: &str, schema: &[String]) {
-        let index_store = self.runtime.index_store_ref();
-        if !index_store.needs_auto_id_index_for_schema(
-            collection,
-            schema,
-            self.store.config().auto_index_id,
-        ) {
-            return;
-        }
-        self.create_auto_id_index(collection);
+    fn needs_auto_id_index(&self, collection: &str, schema: &[String]) -> bool {
+        self.runtime
+            .index_store_ref()
+            .needs_auto_id_index_for_schema(collection, schema, self.store.config().auto_index_id)
     }
 
     fn create_auto_id_index(&self, collection: &str) {
