@@ -441,9 +441,12 @@ fn document_body_from_assignment(value: &Value) -> RedDBResult<JsonValue> {
 }
 
 fn document_body_set_operation(column: &str, value: Value) -> PatchEntityOperation {
+    // `body.x` is the field `x` of the document. `body` alone, which replaces
+    // the document, doesn't get here.
+    let field = column.strip_prefix("body.").unwrap_or(column);
     PatchEntityOperation {
         op: PatchEntityOperationType::Set,
-        path: column.split('.').map(str::to_string).collect(),
+        path: field.split('.').map(str::to_string).collect(),
         value: Some(value.to_json()),
     }
 }
@@ -677,6 +680,16 @@ impl RedDBRuntime {
                 let has_patch_operations = !operations.is_empty();
 
                 for mut op in operations {
+                    // `/fields/body` is the document, as `/body` is.
+                    if is_document_collection
+                        && matches!(
+                            op.path.first().map(String::as_str),
+                            Some("fields" | "named")
+                        )
+                        && op.path.get(1).is_some_and(|name| name == "body")
+                    {
+                        op.path.remove(0);
+                    }
                     let Some(root) = op.path.first().map(String::as_str) else {
                         return Err(crate::RedDBError::Query(
                             "patch path cannot be empty".to_string(),
@@ -833,8 +846,17 @@ impl RedDBRuntime {
                         // Mirror the `field_ops` path above: keep the canonical
                         // `body` JSON as the single stored representation.
                         let mut body = document_body_from_row(row)?;
+                        // `body` is the document, as in `{"body": {...}}`.
+                        if let Some(patch) = fields.get("body") {
+                            if !matches!(patch, JsonValue::Object(_)) {
+                                return Err(crate::RedDBError::Query(
+                                    "field 'body' of a document must be an object".to_string(),
+                                ));
+                            }
+                            apply_document_json_merge_patch(&mut body, patch)?;
+                        }
                         if let JsonValue::Object(map) = &mut body {
-                            for (key, value) in fields {
+                            for (key, value) in fields.iter().filter(|(key, _)| *key != "body") {
                                 map.insert(key.clone(), value.clone());
                             }
                         }
