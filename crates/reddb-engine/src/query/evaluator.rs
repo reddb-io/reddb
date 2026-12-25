@@ -69,6 +69,7 @@ use reddb_types::coerce::coerce_via_catalog;
 use reddb_types::coercion_spine;
 use reddb_types::function_catalog::FUNCTION_CATALOG;
 use reddb_types::operator_catalog::OperatorEntry;
+use reddb_types::rounding::OUT_OF_RANGE;
 use reddb_types::{DataType, Value};
 
 /// Pluggable row-binding lookup. The evaluator stays agnostic of
@@ -193,6 +194,26 @@ pub enum EvalError {
     /// "always false" semantic but recorded explicitly so the
     /// optimiser can fold it.
     EmptyInList,
+}
+
+impl EvalError {
+    /// Whether a value of another type could have worked.
+    pub fn is_wrong_type(&self) -> bool {
+        // An overflow is none.
+        if matches!(self, Self::InvalidRoundingArgument(message) if *message != OUT_OF_RANGE) {
+            return true;
+        }
+        matches!(
+            self,
+            Self::OperatorMismatch { .. }
+                | Self::UnaryMismatch { .. }
+                | Self::UnknownFunction { .. }
+                | Self::ImplicitCastFailed { .. }
+                | Self::CastFailed { .. }
+                | Self::InvalidArrayFunctionArgument(_)
+                | Self::RegexArgumentType
+        )
+    }
 }
 
 impl std::fmt::Display for EvalError {

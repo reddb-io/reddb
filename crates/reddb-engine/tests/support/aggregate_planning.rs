@@ -234,9 +234,9 @@ pub(super) fn signatures_and_unsupported_shapes() {
     );
     assert!(visible_aggregate_output_name(&Projection::All).is_none());
     let query = parse_query(
-        "SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING MISSING(SUM(total)) > 0",
+        "SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING PG_ADVISORY_LOCK(SUM(total)) > 0",
     );
-    let plan = prepare_aggregate_runtime_plan(&query).expect("unknown function remains host-owned");
+    let plan = prepare_aggregate_runtime_plan(&query).expect("the function remains host-owned");
     assert_eq!(
         plan.hidden_aggregates.len(),
         1,
@@ -247,9 +247,9 @@ pub(super) fn signatures_and_unsupported_shapes() {
         ..
     }) = plan.having
     else {
-        panic!("outer unknown function is preserved");
+        panic!("the outer function is preserved");
     };
-    assert_eq!(name, "MISSING");
+    assert_eq!(name, "PG_ADVISORY_LOCK");
 }
 
 pub(super) fn depth_before_lowering_and_clone() {

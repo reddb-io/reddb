@@ -1160,16 +1160,9 @@ mod tests {
                     }
                 }
                 // Elsewhere a value that cannot be computed counts as NULL.
-                let refused = ![
-                    "JOIN",
-                    "HAVING MIN",
-                    "SELECT CASE",
-                    "ORDER BY",
-                    "(2,",
-                    "(3,",
-                ]
-                .iter()
-                .any(|part| statement.contains(part));
+                let refused = !["HAVING MIN", "SELECT CASE", "ORDER BY", "(2,", "(3,"]
+                    .iter()
+                    .any(|part| statement.contains(part));
                 if answer("seen").is_err() != refused {
                     wrong.push(format!("{table}: {statement}: {:?}", answer("seen")));
                 }

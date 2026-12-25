@@ -419,6 +419,7 @@ fn parse_error_kind_label(kind: &ParseErrorKind) -> &'static str {
         ParseErrorKind::TokenLimit { .. } => "token_limit",
         ParseErrorKind::ValueOutOfRange { .. } => "value_out_of_range",
         ParseErrorKind::UnsupportedToken { .. } => "unsupported_token",
+        ParseErrorKind::FunctionCall => "function_call",
     }
 }
 
