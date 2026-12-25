@@ -324,16 +324,6 @@ pub(crate) fn extract_index_candidate(
     }
 }
 
-/// The equality of a filter that an index answers: its key and that index.
-pub(crate) fn find_equality_index(
-    filter: &reddb_rql::ast::Filter,
-    table: &str,
-    idx_store: &super::super::index_store::IndexStore,
-) -> Option<(Vec<u8>, super::super::index_store::RegisteredIndex)> {
-    let (column, key) = extract_index_candidate(filter)?;
-    Some((key, idx_store.find_hash_index_for_column(table, &column)?))
-}
-
 /// The literal [`extract_index_candidate`] picks, with its column.
 fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Value)> {
     use reddb_rql::ast::{CompareOp, FieldRef, Filter};
@@ -366,13 +356,19 @@ pub(crate) fn hash_miss_answers_filter(
     table: &str,
     filter: &reddb_rql::ast::Filter,
 ) -> bool {
-    use reddb_types::DataType;
     let Some((column, literal)) = index_candidate_literal(filter) else {
         return false;
     };
-    let Some(contract) = db.collection_contract_arc(table) else {
-        return false;
-    };
+    db.collection_contract_arc(table)
+        .is_some_and(|contract| literal_has_declared_type(&contract, column, literal))
+}
+
+pub(super) fn literal_has_declared_type(
+    contract: &crate::physical::CollectionContract,
+    column: &str,
+    literal: &Value,
+) -> bool {
+    use reddb_types::DataType;
     let Some(declared) = contract
         .declared_columns
         .iter()
@@ -889,18 +885,24 @@ pub(crate) fn hash_lookup_key(value: &Value) -> Option<HashLookupKey<'_>> {
 /// Resolve an equality via HASH. Absence permits a scan; read/admission failures
 /// are authoritative and must reach SELECT/UPDATE/DELETE unchanged.
 pub(crate) fn try_hash_eq_lookup(
+    db: &RedDB,
     filter: &reddb_rql::ast::Filter,
     table: &str,
     idx_store: &super::super::index_store::IndexStore,
 ) -> Result<Option<crate::storage::unified::hash_index::HashCandidates>, crate::RedDBError> {
-    hash_eq_lookup(filter, table, idx_store, false)
+    if matches!(filter, reddb_rql::ast::Filter::In { .. }) {
+        return try_resident_hash_eq_lookup(filter, table, idx_store);
+    }
+    super::equality_index::find_equality_index(db, filter, table, idx_store, false)
+        .map(|found| found.rows(table, idx_store))
+        .transpose()
 }
 
-fn hash_eq_lookup(
+/// Resident intersections retain candidate owners and propagate admission errors.
+pub(crate) fn try_resident_hash_eq_lookup(
     filter: &reddb_rql::ast::Filter,
     table: &str,
     idx_store: &super::super::index_store::IndexStore,
-    resident_only: bool,
 ) -> Result<Option<crate::storage::unified::hash_index::HashCandidates>, crate::RedDBError> {
     use reddb_rql::ast::{FieldRef, Filter};
     if let Filter::In { field, values } = filter {
@@ -928,20 +930,14 @@ fn hash_eq_lookup(
     let Some(index) = idx_store.find_hash_index_for_column(table, &column) else {
         return Ok(None);
     };
-    if resident_only {
-        return idx_store
-            .hash
-            .lookup_union_owned(
-                table,
-                &index.hash_lookup_name(),
-                std::iter::once(key.as_slice()),
-            )
-            .map_err(|error| crate::RedDBError::Internal(error.to_string()));
-    }
     idx_store
-        .hash_lookup(table, &index.hash_lookup_name(), &key)
-        .map(Some)
-        .map_err(crate::RedDBError::Internal)
+        .hash
+        .lookup_union_owned(
+            table,
+            &index.hash_lookup_name(),
+            std::iter::once(key.as_slice()),
+        )
+        .map_err(|error| crate::RedDBError::Internal(error.to_string()))
 }
 
 /// The rows of `IN (...)` from a HASH index on disk, one lookup per distinct key.
@@ -967,15 +963,6 @@ pub(crate) fn hash_in_lookup_by_key(
         combined.extend_from_slice(&part);
     }
     Ok(combined.into())
-}
-
-/// Resident intersections retain candidate owners and propagate admission errors.
-pub(crate) fn try_resident_hash_eq_lookup(
-    filter: &reddb_rql::ast::Filter,
-    table: &str,
-    idx_store: &super::super::index_store::IndexStore,
-) -> Result<Option<crate::storage::unified::hash_index::HashCandidates>, crate::RedDBError> {
-    hash_eq_lookup(filter, table, idx_store, true)
 }
 
 /// Evaluate a SQL Filter directly against a UnifiedEntity without creating a

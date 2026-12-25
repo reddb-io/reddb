@@ -584,13 +584,29 @@ impl<'a> DmlTargetScan<'a> {
         filter: &Filter,
     ) -> RedDBResult<Option<crate::storage::unified::hash_index::HashCandidates>> {
         let index_store = self.runtime.index_store_ref();
-        if matches!(self.target, Some(UpdateTarget::Documents)) {
-            if document_hash_key_is_exact(filter) {
-                if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)?
+        let db = self.runtime.db();
+        let documents = matches!(self.target, Some(UpdateTarget::Documents));
+        if !documents || document_hash_key_is_exact(filter) {
+            if let Some(found) =
+                query_exec::find_equality_index(&db, filter, self.table, index_store, documents)
+            {
+                // `(grp, day)` of a BTREE names a part of the rows of `grp`.
+                if index_store.paged_btree_narrows(self.table, filter, &found.index.columns) {
+                    if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+                        return Ok(Some(ids));
+                    }
+                }
+                return found.rows(self.table, index_store).map(Some);
+            }
+            if matches!(filter, Filter::In { .. }) {
+                if let Some(ids) =
+                    query_exec::try_hash_eq_lookup(&db, filter, self.table, index_store)?
                 {
                     return Ok(Some(ids));
                 }
             }
+        }
+        if documents {
             if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
                 return Ok(Some(ids));
             }
@@ -606,9 +622,6 @@ impl<'a> DmlTargetScan<'a> {
                 return Ok(Some(ids));
             }
             return Ok(None);
-        }
-        if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
-            return Ok(Some(ids));
         }
         if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
             return Ok(Some(ids));
@@ -1098,7 +1111,7 @@ fn row_value_is_documentish(value: &Value) -> bool {
     matches!(value, Value::Json(_) | Value::Blob(_))
 }
 
-fn text_parses_finite_number(s: &str) -> bool {
+pub(super) fn text_parses_finite_number(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
 }
