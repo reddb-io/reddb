@@ -44,8 +44,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          tests=$(cd crates/reddb-server/tests && ls *queue*.rs transactional_replication.rs row_policy_messages.rs row_policy_no_login.rs dotted_collection_names.rs | sed 's/\.rs$//; s/^/--test /' | sort -u | tr '
-' ' ')
+          tests=$(cd crates/reddb-server/tests && for f in *queue*.rs transactional_replication.rs row_policy_messages.rs row_policy_no_login.rs dotted_collection_names.rs; do echo "--test ${f%.rs}"; done | sort -u | xargs)
           echo "$tests"
           cargo nextest run --locked -p reddb-io-server $tests --profile ci --no-fail-fast --failure-output final
       - name: Clippy
