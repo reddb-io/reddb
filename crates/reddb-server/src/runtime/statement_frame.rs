@@ -1116,6 +1116,13 @@ impl StatementExecutionFrame {
                 LockMode::IntentShared | LockMode::IntentExclusive
             )
         {
+            // A read that is known to touch only the tables it names stops
+            // definitions of those tables and no others.
+            if self.branch.is_none() {
+                if let Some(guard) = runtime.try_fast_read_lock(expr) {
+                    return Ok(Some(guard));
+                }
+            }
             if let Some(guard) = LockerGuard::try_fast_intent(runtime.inner.lock_manager.clone(), 2)
             {
                 return Ok(Some(guard));
@@ -1131,6 +1138,9 @@ impl StatementExecutionFrame {
             })
         };
         let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
+        if let Some(tables) = super::named_tables::only_changed_tables(expr) {
+            guard.only_changes(tables);
+        }
         // DDL can be waiting for a write that waits for these rows, so this
         // transaction must be able to finish first.
         if coll_mode == LockMode::IntentExclusive && runtime.transaction_has_reserved_rows() {

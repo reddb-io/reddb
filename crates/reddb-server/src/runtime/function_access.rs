@@ -38,6 +38,11 @@ const CHECKED: &[&str] = &[
     "MODEL_DROP",
 ];
 
+#[cfg(test)]
+pub(super) fn names_of_checked() -> &'static [&'static str] {
+    CHECKED
+}
+
 /// Whether `name` runs only after `check_function_access`.
 pub(super) fn is_checked(name: &str) -> bool {
     CHECKED.iter().any(|known| name.eq_ignore_ascii_case(known))
