@@ -2,7 +2,6 @@ use super::*;
 use crate::auth::column_policy_gate::ColumnAccessRequest;
 use crate::auth::UserId;
 use crate::catalog::CollectionModel;
-use crate::replication::cdc::ChangeRecord;
 use crate::storage::query::nesting;
 use crate::storage::unified::store::publication_fence;
 use crate::utils::contains_ascii_ci;
@@ -2751,15 +2750,14 @@ impl RedDBRuntime {
                             .get(&q.name)
                             .is_some_and(|current| Arc::ptr_eq(current, &view))
                         {
-                            store
-                                .refresh_collection(&q.name, entities)
+                            self.replace_view_rows(&q.name, entities, definition)
                                 .map_err(|error| error.to_string())
                         } else {
                             Err("the view was replaced or dropped during the refresh".to_string())
                         };
                         drop(views);
-                        let serialized_records = match refreshed {
-                            Ok(records) => records,
+                        let new_rows = match refreshed {
+                            Ok(rows) => rows,
                             Err(msg) => {
                                 let duration_ms = started.elapsed().as_millis() as u64;
                                 self.inner
@@ -2778,36 +2776,8 @@ impl RedDBRuntime {
                             }
                         };
 
-                        // Issue #596 slice 9d — emit a Refresh
-                        // ChangeRecord into the logical-WAL spool so
-                        // replicas deterministically replay the same
-                        // backing-collection contents via
-                        // `LogicalChangeApplier::apply_record`.
-                        if self.primary_replication().is_some() {
-                            let lsn = self.inner.cdc.emit(
-                                crate::replication::cdc::ChangeOperation::Refresh,
-                                &q.name,
-                                0,
-                                "refresh",
-                            );
-                            self.invalidate_result_cache_for_table(&q.name);
-                            let timestamp = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-                            let mut record = ChangeRecord::for_refresh(
-                                lsn,
-                                timestamp,
-                                q.name.clone(),
-                                serialized_records,
-                            )
-                            .with_term(self.current_replication_term());
-                            // The replica has to know which definition these
-                            // rows came from, and whose they are.
-                            record.metadata =
-                                definition.map(|view| ::serde_json::json!({ "view": view }));
-                            self.stage_or_publish_logical_record(record)?;
-                        }
+                        // Replicas get the same rows (#596).
+                        self.announce_view_rows(&q.name, new_rows)?;
 
                         let duration_ms = started.elapsed().as_millis() as u64;
                         let serialized = format!("{:?}", inner_result.result);
