@@ -22,6 +22,10 @@ fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc
 fn every_logical_record(
     runtime: &RedDBRuntime,
 ) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
+    let primary = runtime.primary_replication().expect("primary");
+    primary
+        .sync_durable_projections()
+        .expect("the records reach the files");
     let plan = runtime.primary_replica_file_plan().expect("file plan");
     let path = plan.wal_segment_path(1);
     if !path.exists() {
@@ -892,21 +896,26 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (1)")
         .expect("insert");
-    let commit_error = primary
-        .execute_query("COMMIT")
-        .expect_err("publication fails");
+    // The records are safe in the log, so this doesn't wait for the files.
+    primary.execute_query("COMMIT").expect("stored");
     clear_current_connection_id();
+    // The error is counted without a later statement.
+    let replication = primary.primary_replication().expect("primary replication");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while replication.projection_failures_total() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no error is counted");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let insert_error = primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (2)")
-        .expect_err("publication still fails");
-    // B-571: the client learns that both writes are stored. The cause, which
-    // can name files, stays in the server's log.
-    for (error, lsn) in [(commit_error, schema + 1), (insert_error, schema + 2)] {
-        assert_eq!(
-            reddb_server::api::client_facing_message(&error),
-            format!("commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: the replication log could not be written; see the server log; do not simply repeat it"),
-        );
-    }
+        .expect_err("publication failed");
+    // B-571: the client learns that the write is stored. The cause, which can
+    // name files, stays in the server's log.
+    let lsn = schema + 2;
+    assert_eq!(
+        reddb_server::api::client_facing_message(&insert_error),
+        format!("commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: the replication log could not be written; see the server log; do not simply repeat it"),
+    );
     assert_eq!(
         primary
             .execute_query("SELECT * FROM durable_rows")

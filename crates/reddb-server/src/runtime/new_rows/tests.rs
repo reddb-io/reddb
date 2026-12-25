@@ -304,6 +304,8 @@ fn removed_rows_reach_the_replicas_once() {
         let runtime = primary(&directory);
         for sql in &setup {
             run(&runtime, sql);
+            // A new primary has no file for the definition of a tree yet.
+            runtime.checkpoint().expect("checkpoint");
         }
         let before = ids(&runtime);
         let from = runtime

@@ -1581,7 +1581,9 @@ impl PrimaryReplication {
         )
     }
 
-    pub(crate) fn projection_failures_total(&self) -> u64 {
+    /// How often the background worker could not write the files that replicas
+    /// read, since the server started.
+    pub fn projection_failures_total(&self) -> u64 {
         self.projection_failures_total
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1896,6 +1898,9 @@ impl PrimaryReplication {
                 // Seen at once, also when no later statement comes.
                 let failed = |error: &io::Error| {
                     warn!(%error, "background primary WAL projection failed");
+                    if let Ok(mut latched) = last_projection_error.lock() {
+                        *latched = Some(error.to_string());
+                    }
                     projection_failures_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 };
                 let mut coalesced: Vec<(u64, bytes::Bytes)> = Vec::new();
@@ -1946,9 +1951,6 @@ impl PrimaryReplication {
                             }
                             if let Err(error) = &res {
                                 failed(error);
-                                if let Ok(mut latched) = last_projection_error.lock() {
-                                    *latched = Some(error.to_string());
-                                }
                             }
                             // Reply to foreground `Flush` callers BEFORE running
                             // opportunistic background slot persistence (`B-55`) so
@@ -1961,9 +1963,6 @@ impl PrimaryReplication {
                                         let sync_res = sync_now();
                                         if let Err(error) = &sync_res {
                                             failed(error);
-                                            if let Ok(mut latched) = last_projection_error.lock() {
-                                                *latched = Some(error.to_string());
-                                            }
                                             boot_projection_reconcile_needed
                                                 .store(true, std::sync::atomic::Ordering::Release);
                                         }
@@ -1985,9 +1984,6 @@ impl PrimaryReplication {
                                 let sync_res = sync_now();
                                 if let Err(error) = &sync_res {
                                     failed(error);
-                                    if let Ok(mut latched) = last_projection_error.lock() {
-                                        *latched = Some(error.to_string());
-                                    }
                                     boot_projection_reconcile_needed
                                         .store(true, std::sync::atomic::Ordering::Release);
                                 }
@@ -3596,7 +3592,7 @@ mod b55_deadlock_tests {
     }
 
     #[test]
-    fn b62_active_stream_bytes_handoff_preserves_zero_stream_path_and_bounds_capacity() {
+    fn b62_shared_bytes_are_handed_over_once_and_bound_their_capacity() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("b62_primary.rdb");
         let rt = RedDBRuntime::with_options(
@@ -3607,13 +3603,13 @@ mod b55_deadlock_tests {
         // A primary sends the rules of its vault when it opens.
         let opened = primary.current_logical_lsn();
 
-        // 1. With 0 active streams, outbox-backed appends stay on the exact
-        //    no-stream `Arc<[u8]>` path without converting to `bytes::Bytes`.
+        // 1. The background worker shares the bytes with the ring, also when no
+        //    replica is connected.
         let mut no_stream_rec = [(opened + 1, vec![0x11u8; 256])];
         primary
             .try_append_logical_records_outbox_backed(&mut no_stream_rec)
             .expect("append without streams");
-        assert_eq!(primary.wal_buffer.back_is_bytes(), Some(false));
+        assert_eq!(primary.wal_buffer.back_is_bytes(), Some(true));
 
         // 2. With an active stream, tightly-sized Vec<u8> transfers into
         //    `bytes::Bytes` ONCE with zero reallocation and identical pointer

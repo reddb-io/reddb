@@ -369,6 +369,11 @@ fn primary_runtime_materializes_reddb_file_wal_segments_for_commits() {
 
     let head_lsn = runtime.primary_logical_head_lsn();
     assert!(head_lsn >= 2, "primary should advance logical WAL");
+    runtime
+        .primary_replication()
+        .expect("primary")
+        .sync_durable_projections()
+        .expect("the records reach the files");
     let plan = runtime
         .primary_replica_file_plan()
         .expect("primary-replica file plan");
