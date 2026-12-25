@@ -39,4 +39,4 @@ jobs:
       - run: rm -rf target/nextest
       - name: Three times
         if: always()
-        run: set -o pipefail; bad=0; for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_long_read_does_not_stop)' 2>&1 | grep -aE 'rows, a read|beside the read|the read took|PASS|FAIL|TIMEOUT|panicked|Summary|^error|: Query' | cut -c1-400 || bad=1; done; exit $bad
+        run: set -o pipefail; bad=0; for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_long_read_does_not_stop)' 2>&1 | grep -aE 'rows, a read|beside the read|the read took|PASS|FAIL|TIMEOUT|panicked|Summary|^error|refused' | cut -c1-400 || bad=1; done; exit $bad
