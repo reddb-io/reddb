@@ -90,9 +90,11 @@ fn keys_can_move_from_one_parent_to_the_next() {
         "INSERT INTO children (num, parent) VALUES (1, 1), (2, 2)",
     ]);
     tables.refused("UPDATE parents SET id = id + 10");
-    tables.run("UPDATE parents SET id = 3 - id");
-    tables.run("UPDATE children SET parent = 3 - parent");
+    tables.run("INSERT INTO parents (id, name) VALUES (3, 'c')");
+    tables.run("UPDATE children SET parent = parent + 1");
+    tables.run("UPDATE parents SET id = 10 WHERE id = 1");
     tables.refused("UPDATE children SET parent = parent + 1");
+    tables.refused("UPDATE parents SET id = 11 WHERE id = 3");
     tables.rows("children", 2);
 }
 
@@ -186,6 +188,47 @@ fn an_older_row_without_a_parent_stops_no_other_change() {
     assert!(error.to_string().contains("77"), "{error}");
     tables.run("INSERT INTO parents (id) VALUES (77)");
     tables.rows("children", 2);
+}
+
+/// The key of a `UNIQUE` gets its index with the first table that refers to it.
+#[test]
+fn a_referenced_unique_key_gets_an_index() {
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("unique.rdb"));
+    let indexes = |runtime: &RedDBRuntime| {
+        let indexes = runtime.index_store_ref().list_indices("parents");
+        let mut names: Vec<_> = indexes
+            .into_iter()
+            .map(|index| (index.columns.join(","), index.unique))
+            .collect();
+        names.retain(|(columns, _)| columns != "id");
+        names.sort();
+        names
+    };
+    {
+        let tables = Tables(RedDBRuntime::with_options(options.clone()).expect("runtime"));
+        tables.run("CREATE TABLE parents (id INT PRIMARY KEY, a INT, b INT, UNIQUE (a, b))");
+        tables.run("INSERT INTO parents (id, a, b) VALUES (1, 1, 1), (2, 1, 2)");
+        assert!(indexes(&tables.0).is_empty());
+        for child in ["one", "two"] {
+            tables.run(&format!("CREATE TABLE {child} (num INT, a INT, b INT, FOREIGN KEY (a, b) REFERENCES parents (a, b))"));
+            assert_eq!(indexes(&tables.0), [("a,b".to_string(), false)], "{child}");
+        }
+        tables.run("INSERT INTO one (num, a, b) VALUES (1, 1, 2)");
+        tables.refused("INSERT INTO one (num, a, b) VALUES (2, 2, 1)");
+        // The constraint still answers for duplicates, as without the index.
+        let error = tables
+            .0
+            .execute_query("INSERT INTO parents (id, a, b) VALUES (3, 1, 2)")
+            .unwrap_err();
+        assert!(!error.to_string().contains("__key_idx_"), "{error}");
+        tables.0.checkpoint().expect("checkpoint");
+    }
+    let tables = Tables(RedDBRuntime::with_options(options).expect("open again"));
+    assert_eq!(indexes(&tables.0), [("a,b".to_string(), false)]);
+    tables.run("INSERT INTO two (num, a, b) VALUES (1, 1, 1)");
+    tables.refused("INSERT INTO two (num, a, b) VALUES (2, 9, 9)");
+    tables.refused("DELETE FROM parents WHERE id = 1");
 }
 
 /// The bulk protocol writes rows of columns without an SQL statement.
