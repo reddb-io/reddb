@@ -2296,6 +2296,8 @@ pub(crate) mod claim_telemetry;
 #[cfg(test)]
 mod evaluator_differential;
 #[cfg(test)]
+mod failed_read_tests;
+#[cfg(test)]
 mod full_read_tests;
 mod function_budget;
 pub(crate) mod function_catalog;
