@@ -70,6 +70,13 @@ thread_local! {
     static THREAD_FENCES: RefCell<Vec<ThreadFenceState>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether this thread holds the publication fence of any store, whole or for
+/// one collection.
+#[inline]
+pub(crate) fn any_held_by_this_thread() -> bool {
+    THREAD_FENCES.with(|cell| !cell.borrow().is_empty())
+}
+
 /// Deterministic FNV-1a stripe selector for a canonical collection name.
 #[inline]
 pub(crate) fn collection_stripe_index(collection: &str) -> usize {

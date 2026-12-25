@@ -2756,10 +2756,13 @@ struct CheckpointGateState {
 
 impl CheckpointGate {
     fn admit_mutation(self: &std::sync::Arc<Self>, wait: std::time::Duration) -> MutationAdmission {
-        // A statement already inside, and the checkpoint itself, never wait:
-        // the checkpoint would be waiting for them.
+        // A statement already inside, one that holds the publication fence, and
+        // the checkpoint itself never wait: the checkpoint would be waiting for
+        // them. Writes of a table with a foreign key or with versions take the
+        // fence before they come here.
         let waits = MUTATION_ADMISSIONS.with(|held| held.get() == 0)
-            && !HOLDS_CHECKPOINT_GATE.with(std::cell::Cell::get);
+            && !HOLDS_CHECKPOINT_GATE.with(std::cell::Cell::get)
+            && !crate::storage::unified::store::publication_fence::any_held_by_this_thread();
         let mut state = self.state.lock();
         if waits && state.checkpoint {
             let deadline = std::time::Instant::now() + wait;
@@ -3033,6 +3036,19 @@ impl IndexStore {
     pub(crate) fn admit_checkpoint(&self) -> Option<CheckpointAdmission> {
         self.checkpoint_gate
             .admit_checkpoint(CHECKPOINT_ADMISSION_WAIT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_checkpoint_within(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<CheckpointAdmission> {
+        self.checkpoint_gate.admit_checkpoint(wait)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint_closed_the_gate(&self) -> bool {
+        self.checkpoint_gate.state.lock().checkpoint
     }
 
     pub(crate) fn begin_indexed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
