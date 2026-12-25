@@ -680,28 +680,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `POST /checkpoint`: it makes the log small again. In one measurement on a single server,
   one call took it from 227 MB to under 1 MB. It also works on a primary. There, a second
   log, `data.rdb.logical.wal`, stays as large as it was.
-- **A `UNIQUE` index on a field or column named like an SQL word accepts duplicates if
-  the name isn't in quotes** (measured in v1.62.23, not fixed in v1.62.24). There is no
-  error, and `ON CONFLICT` then stores a second row or document. This affects document
-  fields, and table columns that were created with quotes, such as `"key"`.
-
-  Affected names, as far as we tested: `k`, `key`, `mode`, `level`, `priority`, `text`,
-  `data`, `path`, `format` and `order`. These work: `type`, `name`, `email`, `status` and
-  `user`.
-
-  **Write the name in quotes when you create the index:**
-
-  ```sql
-  CREATE UNIQUE INDEX tokens_key ON tokens ("key") USING HASH;
-  ```
-
-  If you already have an index made without quotes:
-
-  1. Look for duplicates:
-     `SELECT key, COUNT(*) AS n FROM tokens GROUP BY key HAVING COUNT(*) > 1`.
-  2. Remove the rows or documents that you don't want to keep.
-  3. Drop the index with `DROP INDEX tokens_key ON tokens`, and create it again with
-     quotes. While there are duplicates, this gives an error that names two of the rows.
+- **Queries don't use an index on a nested name such as `meta.level` if an older version made
+  it.** The answers are right, and a `UNIQUE` index still refuses duplicates. To make the
+  queries fast, drop the index and create it again.
 - **`red restore` reports success when the tables don't exist, but the new tables have
   no constraints** (measured in v1.62.23, not fixed in v1.62.24). They
   have no primary key, no `UNIQUE`, no `NOT NULL`, no defaults, no indexes and no column
@@ -1132,7 +1113,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - **In a subquery on documents, write the table name in front of each column**, such as
   `docs.name` (measured in v1.62.23). A name without a table is read from the
   documents, even when only the outer table has that column. The subquery then finds
-  nothing, without an error.
+  nothing, without an error. Only `EXISTS` and `NOT EXISTS` refuse a name that can
+  belong to both.
 - **A repeated statement can use the wrong values** (at least v1.60.0 to v1.62.23).
   The first run is right. A later run with the same text, or with other values,
   can read, change or delete the wrong rows, and there is no error. Another
