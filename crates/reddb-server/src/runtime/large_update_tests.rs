@@ -516,7 +516,9 @@ fn keys_that_move_out_of_a_range_and_into_it() {
     let mut changed = 0;
     for _ in 0..LARGE_TURNS {
         let rows = affected(&runtime, large);
-        assert!((398..=400).contains(&rows), "{rows} rows");
+        // A row that moves may be out when the statement searches, and another
+        // one when it locks: only the 300 that stay are certain, see `once`.
+        assert!((300..=400).contains(&rows), "{rows} rows");
         changed += rows;
     }
     stop.store(true, Ordering::Relaxed);
@@ -568,7 +570,9 @@ fn values_that_move_out_of_an_indexed_range_and_into_it() {
     let mut changed = 0;
     for _ in 0..LARGE_TURNS {
         let rows = affected(&runtime, large);
-        assert!((398..=400).contains(&rows), "{rows} rows");
+        // A row that moves may be out when the statement searches, and another
+        // one when it locks: only the 300 that stay are certain, see `once`.
+        assert!((300..=400).contains(&rows), "{rows} rows");
         changed += rows;
     }
     // It changes the column that it searches by: each row moves once.
