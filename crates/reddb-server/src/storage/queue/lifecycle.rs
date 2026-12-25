@@ -294,6 +294,14 @@ pub(crate) trait QueueStore {
     /// attempts counter mutates.
     fn bump_attempt(&self, txn: &QueueTxn, delivery_id: &str) -> Result<BumpedAttempt>;
 
+    /// Count a delivery that ended without an ACK and give the message back.
+    /// Stores that survive a crash must do both or neither: a counted delivery
+    /// that is still pending would be counted again when its lease ends.
+    fn release_failed(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
+        self.bump_attempt(txn, delivery_id)?;
+        self.release_pending(txn, delivery_id)
+    }
+
     /// Read the current attempt count for `delivery_id` without
     /// mutating pending state.
     fn read_pending_attempt(&self, delivery_id: &str) -> Result<BumpedAttempt>;
