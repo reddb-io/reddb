@@ -1140,6 +1140,7 @@ impl<'a> KvAtomicOps<'a> {
         };
         let bytes = super::memory_admission::estimate_row_growth(&fields(last))
             .saturating_mul(deltas.len() as u64);
+        self.runtime.check_memory_line(collection, bytes)?;
         let Ok(_reservation) = self.runtime.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             collection,

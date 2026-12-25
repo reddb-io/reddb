@@ -2079,6 +2079,13 @@ impl RedDBRuntime {
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
         contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
+        let embeddings = input.embeddings.iter();
+        let vector_bytes: usize = embeddings.map(|e| size_of_val(e.vector.as_slice())).sum();
+        self.check_memory_line(
+            &input.collection,
+            crate::runtime::memory_admission::estimate_row_growth(&input.properties)
+                .saturating_add(vector_bytes as u64),
+        )?;
         let mut metadata = input.metadata;
         contract.apply_default_ttl(&mut metadata);
         let mut builder = db.node(&input.collection, &input.label);
@@ -2164,6 +2171,10 @@ impl RedDBRuntime {
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
         contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
+        self.check_memory_line(
+            &input.collection,
+            crate::runtime::memory_admission::estimate_row_growth(&input.properties),
+        )?;
         let mut metadata = input.metadata;
         contract.apply_default_ttl(&mut metadata);
         let mut builder = db
@@ -2264,6 +2275,10 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
     runtime.admit_row_insert(&collection)?;
     runtime.check_batch_size(rows.len())?;
     runtime.check_db_size()?;
+    runtime.check_memory_line(
+        &collection,
+        crate::runtime::memory_admission::estimate_columnar_rows_growth(&column_names, &rows),
+    )?;
     let _insert_publication = runtime
         .index_store_ref()
         .begin_insert_publication(&collection, 0);
@@ -2675,6 +2690,14 @@ impl RuntimeEntityPort for RedDBRuntime {
             let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
             contract.ensure_model(crate::catalog::CollectionModel::Vector)?;
             contract.ensure_vector_dimension(input.dense.len())?;
+            // The row and the search index each keep the vector.
+            let content = input.content.as_ref().map_or(0, String::len);
+            let bytes = 2 * size_of_val(input.dense.as_slice()) + content;
+            self.check_memory_line(
+                &input.collection,
+                crate::runtime::memory_admission::estimate_row_growth(&[])
+                    .saturating_add(bytes as u64),
+            )?;
             let mut metadata = input.metadata;
             contract.apply_default_ttl(&mut metadata);
             let mut builder = db.vector(&input.collection).dense(input.dense);
@@ -2951,6 +2974,10 @@ impl RedDBRuntime {
                     )?);
                     fields
                 };
+                self.check_memory_line(
+                    &input.collection,
+                    crate::runtime::memory_admission::estimate_row_growth(&fields),
+                )?;
                 let mut row = crate::storage::RowData::new(Vec::new());
                 row.named = Some(Box::new(fields.iter().cloned().collect()));
                 let candidate = crate::storage::UnifiedEntity::new(
@@ -3767,10 +3794,12 @@ impl RedDBRuntime {
             &rows,
             store.config().auto_index_id,
         );
+        let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
+        self.check_memory_line(collection, growth_bytes)?;
         let _reservation = self.admit_non_evictable_growth_lazy(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             || format!("insert into {collection}"),
-            growth_bytes.saturating_add(index_growth_bytes),
+            growth_bytes,
         )?;
 
         // Reserve IDs, row_ids, and sequences with 3 single atomic fetch_adds,
