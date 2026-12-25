@@ -109,7 +109,14 @@ impl RedDBServer {
                 Err(response) => return response,
             }
         );
-        if let Some(expire_ms) = json_u64_field_any(&payload, &["expire_ms", "ttl_ms"]) {
+        let lifetime = match crate::application::patch_payload::lifetime_of_a_key(
+            &payload,
+            &["value", "tags", "expire_ms"],
+        ) {
+            Ok(lifetime) => lifetime,
+            Err(err) => return json_error(400, err.to_string()),
+        };
+        if let Some(expire_ms) = json_u64_field_any(&payload, &["expire_ms"]).or(lifetime) {
             sql.push_str(&format!(" EXPIRE {expire_ms} ms"));
         }
         append_tags_clause(&mut sql, &tags);

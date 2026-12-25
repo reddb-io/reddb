@@ -2,6 +2,7 @@ use super::*;
 use std::sync::Arc;
 
 use crate::application::entity_payload::{json_string_array_field, parse_kv_value};
+use crate::application::patch_payload::{check_patch_of_a_key, lifetime_of_a_key, new_document};
 use crate::application::RuntimeEntityPortCtx;
 use crate::runtime::write_gate::WriteKind;
 
@@ -508,10 +509,16 @@ impl RedDBServer {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-        let body_value = payload
-            .get("body")
-            .cloned()
-            .unwrap_or_else(|| payload.clone());
+        let body_value = match new_document(&payload) {
+            Ok((body, _)) => body,
+            Err(err) => return json_error(400, err.to_string()),
+        };
+        // What stands beside `body`: the lifetime and the metadata.
+        let mut beside = Map::new();
+        if let (Some(object), true) = (payload.as_object(), payload.get("body").is_some()) {
+            beside.clone_from(object);
+            beside.remove("body");
+        }
         let operations = vec![PatchEntityOperation {
             op: PatchEntityOperationType::Replace,
             path: vec!["body".to_string()],
@@ -521,7 +528,7 @@ impl RedDBServer {
         match self.entity_use_cases().patch(PatchEntityInput {
             collection: collection.to_string(),
             id: EntityId::new(id),
-            payload: JsonValue::Object(Map::new()),
+            payload: JsonValue::Object(beside),
             operations,
         }) {
             Ok(output) => json_response(
@@ -555,6 +562,10 @@ impl RedDBServer {
             Ok(parsed) => parsed,
             Err(err) => return patch_error_response(400, &err),
         };
+
+        if let Err(err) = check_patch_of_a_key(&payload) {
+            return patch_apply_error_response(400, &[], err.to_string());
+        }
 
         let current = match self.entity_use_cases().get_kv(collection, key) {
             Ok(Some((value, _id))) => value,
@@ -663,12 +674,16 @@ impl RedDBServer {
             Ok(tags) => tags,
             Err(message) => return json_error(400, message),
         };
+        let ttl_ms = match lifetime_of_a_key(&payload, &["value", "tags"]) {
+            Ok(ttl_ms) => ttl_ms,
+            Err(err) => return json_error(400, err.to_string()),
+        };
 
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
         match self
             .runtime
             .check_direct_write()
-            .and_then(|()| ops.set_with_tags(collection, key, value, None, &tags, false))
+            .and_then(|()| ops.set_with_tags(collection, key, value, ttl_ms, &tags, false))
         {
             Ok((created, id)) => {
                 let mut object = Map::new();
@@ -812,15 +827,15 @@ impl RedDBServer {
             Err(response) => return response,
         };
 
-        // If payload has "body" field, use it; otherwise treat entire payload as the document body
-        let body_value = payload
-            .get("body")
-            .cloned()
-            .unwrap_or_else(|| payload.clone());
-        let metadata = match payload.get("metadata").map(parse_tree_metadata).transpose() {
+        let (body_value, lifetime) = match new_document(&payload) {
+            Ok(document) => document,
+            Err(err) => return json_error(400, err.to_string()),
+        };
+        let mut metadata = match payload.get("metadata").map(parse_tree_metadata).transpose() {
             Ok(metadata) => metadata.unwrap_or_default(),
             Err(err) => return json_error(400, err),
         };
+        metadata.extend(lifetime);
 
         match self
             .entity_use_cases()
@@ -2103,5 +2118,239 @@ mod tests {
             !scan_text.contains("\"url\":\"/a\""),
             "row 0 leaked despite row 1 schema rejection: {scan_text}"
         );
+    }
+
+    fn text(response: &HttpResponse) -> String {
+        String::from_utf8_lossy(&response.body).replace(['\\', ' '], "")
+    }
+
+    /// A server with the collection `t`, filled by `setup`, and the id of the
+    /// first entity in it.
+    fn server_with(setup: &[&str]) -> (RedDBServer, u64) {
+        let server = make_server();
+        for sql in setup {
+            server.runtime.execute_query(sql).expect(sql);
+        }
+        let page = server.runtime.scan_collection("t", None, 10).expect("scan");
+        let first = page.items.first().expect("an entity");
+        (server, first.logical_id().raw())
+    }
+
+    /// Everything in `t`, as a query answers it.
+    fn read_all(server: &RedDBServer) -> String {
+        let query = br#"{"query": "SELECT * FROM t"}"#;
+        text(&server.handle_query(query.to_vec()))
+    }
+
+    fn entity(server: &RedDBServer, id: u64) -> crate::storage::UnifiedEntity {
+        let read = server.runtime.get_collection_entity("t", EntityId::new(id));
+        read.expect("read").expect("the entity")
+    }
+
+    /// Whether the entity has a lifetime of its own.
+    fn has_lifetime(server: &RedDBServer, id: u64) -> bool {
+        let store = server.runtime.db().store();
+        let metadata = store
+            .get_metadata("t", entity(server, id).id)
+            .unwrap_or_default();
+        ["_ttl", "_ttl_ms", "_expires_at"]
+            .into_iter()
+            .filter_map(|name| metadata.get(name))
+            .any(|value| !matches!(value, crate::storage::unified::MetadataValue::Null))
+    }
+
+    const LIFETIME_FIELDS: &str = r#"{"id": 1, "ttl": 3, "ttl_ms": 4, "expires_at": 5,
+        "_ttl": 6, "_ttl_ms": 7, "_expires_at": 8, "note": "a"}"#;
+
+    /// The fields of a document can have the names that set a lifetime.
+    #[test]
+    fn a_document_comes_back_as_it_was_read() {
+        let insert = format!("INSERT INTO t DOCUMENT VALUES ({LIFETIME_FIELDS})");
+        for (change, expected) in [
+            (LIFETIME_FIELDS, r#""ttl":3"#),
+            (&LIFETIME_FIELDS.replace('3', "33"), r#""ttl":33"#),
+            (r#"{"note": "b", "ttl": "gold"}"#, r#""ttl":"gold""#),
+            (r#"{"body": {"ttl": "gold"}}"#, r#""ttl":"gold""#),
+            (r#"{"fields": {"ttl": "gold"}}"#, r#""ttl":"gold""#),
+        ] {
+            let (server, id) = server_with(&["CREATE DOCUMENT t", &insert]);
+            let answer = server.handle_patch_entity("t", id, change.as_bytes().to_vec());
+            assert_eq!(answer.status, 200, "{change}: {}", text(&answer));
+            assert!(!has_lifetime(&server, id), "{change}");
+            let read = read_all(&server);
+            for field in [expected, r#""expires_at":5"#, r#""_ttl_ms":7"#] {
+                assert!(read.contains(field), "{change}: no {field} in {read}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_sets_the_lifetime_of_a_document() {
+        let insert = format!("INSERT INTO t DOCUMENT VALUES ({LIFETIME_FIELDS})");
+        for (change, kept) in [
+            (r#"{"ttl": "30m"}"#, 3),
+            (r#"{"fields": {"ttl": 9}, "ttl": "30m"}"#, 9),
+            (r#"{"body": {"ttl": 9}, "ttl_ms": 60000}"#, 9),
+        ] {
+            let (server, id) = server_with(&["CREATE DOCUMENT t", &insert]);
+            // The second time, the document has a lifetime already.
+            for _ in 0..2 {
+                let answer = server.handle_patch_entity("t", id, change.as_bytes().to_vec());
+                assert_eq!(answer.status, 200, "{change}: {}", text(&answer));
+                assert!(has_lifetime(&server, id), "{change}");
+            }
+            let read = read_all(&server);
+            assert!(
+                read.contains(&format!(r#""ttl":{kept}"#)),
+                "{change}: {read}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_lifetime_is_refused_with_the_way_to_store_it() {
+        let insert = r#"INSERT INTO t DOCUMENT VALUES ({"id": 1, "note": "a"})"#;
+        let (server, id) = server_with(&["CREATE DOCUMENT t", insert]);
+        for (change, reason) in [
+            (r#"{"note": "b", "ttl": "gold"}"#, "inside'body'"),
+            // Beside `operations` there is no place for a field.
+            (
+                r#"{"operations": [{"op": "set", "path": "/body/note", "value": "c"}], "x": 1}"#,
+                "'x'",
+            ),
+        ] {
+            let refused = server.handle_patch_entity("t", id, change.as_bytes().to_vec());
+            assert_eq!(refused.status, 400, "{change}");
+            assert!(text(&refused).contains(reason), "{}", text(&refused));
+            let read = read_all(&server);
+            assert!(read.contains(r#""note":"a""#), "{change}: {read}");
+        }
+        let change = br#"{"body": {"ttl": "gold"}}"#;
+        let accepted = server.handle_patch_entity("t", id, change.to_vec());
+        assert_eq!(accepted.status, 200, "{}", text(&accepted));
+        assert!(read_all(&server).contains(r#""ttl":"gold""#));
+        assert!(!has_lifetime(&server, id));
+    }
+
+    /// A value that the server would drop is refused, and nothing changes.
+    #[test]
+    fn a_patch_with_unknown_names_is_refused() {
+        for setup in [
+            &[
+                "CREATE TABLE t (id INT, a INT)",
+                "INSERT INTO t (id, a) VALUES (1, 1)",
+            ][..],
+            &["CREATE KV t", r#"KV PUT t.a = {"a": 1}"#],
+            &[
+                "CREATE GRAPH t",
+                "INSERT INTO t NODE (label, node_type, a) VALUES ('x', 'N', 1)",
+            ],
+            &["INSERT INTO t VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')"],
+        ] {
+            let (server, id) = server_with(setup);
+            let before = entity(&server, id).data;
+            let patch = |change: &str| {
+                let answer = server.handle_patch_entity("t", id, change.as_bytes().to_vec());
+                (answer.status, text(&answer))
+            };
+            let (status, message) = patch(r#"{"a": 2, "b": 3}"#);
+            assert_eq!(status, 400, "{setup:?}: {message}");
+            assert!(message.contains("'a','b'"), "{setup:?}: {message}");
+            assert!(message.contains("'fields'"), "{setup:?}: {message}");
+            assert!(!message.contains("wholeanswer"), "{setup:?}: {message}");
+            let (status, message) = patch(r#"{"rid": 1, "a": 2, "ttl": "30m"}"#);
+            assert_eq!(status, 400, "{setup:?}: {message}");
+            assert!(message.contains("wholeanswer"), "{setup:?}: {message}");
+            assert!(entity(&server, id).data == before, "{setup:?}");
+            assert!(!has_lifetime(&server, id), "{setup:?}");
+
+            let (status, message) = patch(r#"{"ttl": "30m"}"#);
+            assert_eq!(status, 200, "{setup:?}: {message}");
+            assert!(has_lifetime(&server, id), "{setup:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_of_an_edge_with_unknown_names_is_refused() {
+        let (server, _) = server_with(&[
+            "CREATE GRAPH t",
+            "INSERT INTO t NODE (label, node_type) VALUES ('x', 'N')",
+            "INSERT INTO t NODE (label, node_type) VALUES ('y', 'N')",
+            "INSERT INTO t EDGE (from, to, label, a) VALUES ('x', 'y', 'E', 1)",
+        ]);
+        let page = server.runtime.scan_collection("t", None, 10).expect("scan");
+        let edge = page
+            .items
+            .iter()
+            .find(|item| matches!(item.data, crate::storage::EntityData::Edge(_)))
+            .expect("the edge");
+        let id = edge.logical_id().raw();
+        let refused = server.handle_patch_entity("t", id, br#"{"a": 2}"#.to_vec());
+        assert_eq!(refused.status, 400);
+        assert!(text(&refused).contains("'a'"), "{}", text(&refused));
+        let accepted = server.handle_patch_entity("t", id, br#"{"fields": {"a": 2}}"#.to_vec());
+        assert_eq!(accepted.status, 200, "{}", text(&accepted));
+    }
+
+    /// The names beside `body` set the lifetime of a document, or are refused.
+    #[test]
+    fn a_new_document_gets_the_lifetime_that_stands_beside_it() {
+        let server = make_server();
+        let create = "CREATE DOCUMENT t";
+        server.runtime.execute_query(create).expect(create);
+        let post = |body: &str| server.handle_create_document("t", body.as_bytes().to_vec());
+        for refused in [
+            r#"{"body": {"id": 1}, "title": "x"}"#,
+            r#"{"body": {"id": 1}, "ttl": "gold"}"#,
+        ] {
+            let answer = post(refused);
+            assert_eq!(answer.status, 400, "{refused}: {}", text(&answer));
+        }
+        assert_eq!(post(r#"{"body": {"id": 1}, "ttl": "30m"}"#).status, 200);
+        let page = server.runtime.scan_collection("t", None, 10).expect("scan");
+        assert_eq!(page.items.len(), 1, "a refused document is not there");
+        let first = page.items[0].logical_id().raw();
+        assert!(has_lifetime(&server, first));
+
+        // Without `body` every name is a field.
+        assert_eq!(post(r#"{"id": 2, "ttl": 3, "title": "x"}"#).status, 200);
+        let page = server.runtime.scan_collection("t", None, 10).expect("scan");
+        let mut ids = page.items.iter().map(|item| item.logical_id().raw());
+        let second = ids.find(|id| *id != first).expect("the second");
+        assert!(!has_lifetime(&server, second));
+        assert!(read_all(&server).contains(r#""ttl":3"#));
+
+        // A document that is replaced as a whole.
+        let put =
+            |body: &str| server.handle_replace_document("t", second, body.as_bytes().to_vec());
+        assert_eq!(put(r#"{"body": {"id": 3}, "title": "x"}"#).status, 400);
+        let answer = put(r#"{"body": {"id": 3}, "ttl": "30m"}"#);
+        assert_eq!(answer.status, 200, "{}", text(&answer));
+        assert!(has_lifetime(&server, second));
+    }
+
+    /// The names beside `value` set the lifetime of a key, or are refused.
+    #[test]
+    fn a_key_gets_the_lifetime_that_stands_beside_its_value() {
+        let server = make_server();
+        let put = |body: &str| server.handle_put_kv("keys", "a", body.as_bytes().to_vec());
+        assert_eq!(put(r#"{"value": 0}"#).status, 201);
+        assert_eq!(put(r#"{"value": 1, "note": 2}"#).status, 400);
+        assert_eq!(put(r#"{"value": 1, "ttl": "gold"}"#).status, 400);
+        let read = kv_response(&server, "keys", "a");
+        assert_eq!(read.get("value").and_then(JsonValue::as_f64), Some(0.0));
+
+        let answer = put(r#"{"value": {"f": 1}, "ttl": "30m"}"#);
+        assert_eq!(answer.status, 200, "{}", text(&answer));
+        assert_eq!(server.handle_get_kv("keys", "a").status, 200);
+        let patch = |body: &str| server.handle_patch_kv("keys", "a", body.as_bytes().to_vec());
+        for change in [r#"{"f": 2}"#, r#"{"ttl": "30m"}"#] {
+            let answer = patch(change);
+            assert_eq!(answer.status, 400, "{change}: {}", text(&answer));
+        }
+
+        assert_eq!(put(r#"{"value": 1, "ttl_ms": 1}"#).status, 200);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(server.handle_get_kv("keys", "a").status, 404, "it is over");
     }
 }
