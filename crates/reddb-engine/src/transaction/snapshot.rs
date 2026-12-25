@@ -334,7 +334,7 @@ const CLOSED_ROWS_MAX: usize = 8192;
 
 impl ClosedRows {
     fn drop_oldest(&mut self, count: usize) {
-        if let Some(newest) = self.entries.drain(..count).last() {
+        if let Some(newest) = self.entries.drain(..count).next_back() {
             self.dropped = newest.number;
         }
     }
