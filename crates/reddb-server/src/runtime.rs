@@ -2541,6 +2541,7 @@ mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
 pub(crate) mod where_subquery;
+mod whole_list;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;
