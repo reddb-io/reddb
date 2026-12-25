@@ -676,7 +676,7 @@ impl RedDBRuntime {
                 oauth_validator: parking_lot::RwLock::new(None),
                 #[cfg(not(target_family = "wasm"))]
                 browser_token_authority: parking_lot::RwLock::new(None),
-                views: parking_lot::RwLock::new(HashMap::new()),
+                views: Default::default(),
                 altered_views: parking_lot::Mutex::new(HashSet::new()),
                 materialized_views: parking_lot::RwLock::new(
                     crate::storage::cache::result::MaterializedViewCache::new(),

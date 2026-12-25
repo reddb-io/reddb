@@ -6561,10 +6561,11 @@ impl UnifiedStore {
 
         // Build a fresh manager. Done outside the collections lock so
         // the critical section is just the pointer swap below.
-        let new_manager = Arc::new(SegmentManager::with_config(
-            name,
-            self.config.manager_config.clone(),
-        ));
+        let previous = self.get_collection(name);
+        let new_manager = Arc::new(
+            SegmentManager::with_config(name, self.config.manager_config.clone())
+                .with_locks_of(previous.as_deref()),
+        );
 
         let mut prepared = entities;
         for entity in &mut prepared {

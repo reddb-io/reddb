@@ -1492,7 +1492,7 @@ struct RuntimeInner {
     ///
     /// This is in-memory only in Phase 2.1 — view definitions do not
     /// survive a restart. Persistence is a Phase 3 follow-up.
-    views: parking_lot::RwLock<HashMap<String, Arc<reddb_rql::ast::CreateViewQuery>>>,
+    views: lock_order::SharedViews,
     materialized_views: parking_lot::RwLock<crate::storage::cache::result::MaterializedViewCache>,
     /// Views whose collection may have the contract of a table by mistake, and
     /// whose rows nobody has looked at yet.

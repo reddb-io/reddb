@@ -33,6 +33,7 @@ use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::application::collection_contract_enforcer::{
     row_constraint_lock, row_constraint_lock_for_manager, RowConstraintGuard, RowConstraintLock,
 };
+use crate::storage::query::nesting::Views;
 use crate::storage::unified::store::publication_fence;
 use crate::storage::unified::UnifiedStore;
 use crate::RedDBRuntime;
@@ -199,6 +200,17 @@ impl CollectionLocks {
             _constraints: constraints,
         }
     }
+
+    /// Whether these are still the locks of `collection`. The caller holds
+    /// them, so the answer stays true.
+    fn are_those_of(&self, runtime: &RedDBRuntime, collection: &str) -> bool {
+        let now = runtime.locks_to_change(collection).constraints;
+        now.len() == self.constraints.len()
+            && now
+                .iter()
+                .zip(&self.constraints)
+                .all(|(now, held)| now.is_same(held))
+    }
 }
 
 /// The locks 1 and 2 for a write that locks rows or keys itself, before it
@@ -240,6 +252,62 @@ impl RedDBRuntime {
                 .collect(),
             store,
         }
+    }
+
+    /// Runs `change` with the locks 1, 2 and 4 of `collection`.
+    ///
+    /// Another statement can create or drop the collection while this one waits
+    /// for them, and `change` would then take the lock of the new rows after
+    /// the store lock. So this gives all of them back and asks again. Each
+    /// round needs another statement that has finished: a `REFRESH`, which can
+    /// run all the time, leaves the locks of the rows as they are.
+    pub(crate) fn with_locks_of<T>(&self, collection: &str, change: impl FnOnce() -> T) -> T {
+        loop {
+            let locks = self.locks_to_change(collection);
+            let _held = locks.lock();
+            if locks.are_those_of(self, collection) {
+                return change();
+            }
+        }
+    }
+}
+
+/// The definitions of all views. Whoever changes them holds the store lock and
+/// waits for this one, so nobody may wait for the store lock with this one in
+/// hand. Even a read of a contract can do that.
+#[derive(Default)]
+pub(crate) struct SharedViews(RwLock<Arc<Views>>);
+
+pub(crate) struct ViewsToChange<'a>(RwLockWriteGuard<'a, Arc<Views>>);
+
+impl SharedViews {
+    /// The views of this moment. It holds no lock.
+    pub(crate) fn read(&self) -> Arc<Views> {
+        Arc::clone(&self.0.read())
+    }
+
+    /// The views, and nobody changes one until the end of the guard. Only for a
+    /// look at saved rows, never with a call that can wait for the store lock.
+    pub(crate) fn hold(&self) -> RwLockReadGuard<'_, Arc<Views>> {
+        self.0.read()
+    }
+
+    pub(crate) fn write(&self) -> ViewsToChange<'_> {
+        ViewsToChange(self.0.write())
+    }
+}
+
+impl std::ops::Deref for ViewsToChange<'_> {
+    type Target = Views;
+
+    fn deref(&self) -> &Views {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ViewsToChange<'_> {
+    fn deref_mut(&mut self) -> &mut Views {
+        Arc::make_mut(&mut self.0)
     }
 }
 

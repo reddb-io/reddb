@@ -951,6 +951,19 @@ impl SegmentManager {
         }
     }
 
+    /// For new rows in the place of `previous`: whoever waits for a lock of the
+    /// old ones, or holds it, has the one of the new ones too.
+    #[doc(hidden)]
+    pub fn with_locks_of(mut self, previous: Option<&Self>) -> Self {
+        if let Some(previous) = previous {
+            self.row_constraint_lock = previous.row_constraint_lock();
+            self.row_constraint_stripe_gate = previous.row_constraint_stripe_gate();
+            self.row_constraint_stripes = previous.row_constraint_stripes();
+            self.row_update_gate = previous.row_update_gate();
+        }
+        self
+    }
+
     #[doc(hidden)]
     pub fn row_constraint_lock(&self) -> Arc<parking_lot::ReentrantMutex<()>> {
         Arc::clone(&self.row_constraint_lock)

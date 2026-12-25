@@ -1109,6 +1109,11 @@ pub(crate) fn pk_value_stripe(value: &Value) -> usize {
 }
 
 impl RowConstraintLock {
+    /// Whether both lock the same rows.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.serial, &other.serial)
+    }
+
     pub(crate) fn lock(&self) -> RowConstraintGuard<'_> {
         // The outer constraint holder already fences concurrent point
         // updates and PK-striped inserts. INSERT ... ON CONFLICT can enter

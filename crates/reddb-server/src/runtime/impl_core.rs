@@ -2545,60 +2545,63 @@ impl RedDBRuntime {
                 // Only one definition changes at a time, on disk and in memory.
                 // The view may replace one with rows: the locks of their
                 // table come before the store lock.
-                let locks = self.locks_to_change(&q.name);
-                let held = locks.lock();
-                let mut views = self.inner.views.write();
-                if views.contains_key(&q.name) && !q.or_replace {
-                    if q.if_not_exists {
-                        return Ok(RuntimeQueryResult::ok_message(
-                            query.to_string(),
-                            &format!("view {} already exists — skipped", q.name),
-                            "create_view",
-                        ));
+                let define = || -> RedDBResult<Option<Vec<String>>> {
+                    let mut views = self.inner.views.write();
+                    if views.contains_key(&q.name) && !q.or_replace {
+                        if q.if_not_exists {
+                            return Ok(None);
+                        }
+                        return Err(RedDBError::Query(format!("view {} already exists", q.name)));
                     }
-                    return Err(RedDBError::Query(format!("view {} already exists", q.name)));
-                }
-                if !q.materialized && !views.contains_key(&q.name) {
-                    self.refuse_taken_view_name(&q.name)?;
-                }
-                nesting::check_new_view(q, &views).map_err(RedDBError::Query)?;
-                let dependencies = if q.materialized {
-                    collect_table_refs(&q.query)
-                } else {
-                    Vec::new()
+                    if !q.materialized && !views.contains_key(&q.name) {
+                        self.refuse_taken_view_name(&q.name)?;
+                    }
+                    nesting::check_new_view(q, &views).map_err(RedDBError::Query)?;
+                    let dependencies = if q.materialized {
+                        collect_table_refs(&q.query)
+                    } else {
+                        Vec::new()
+                    };
+                    if q.materialized {
+                        self.prepare_materialized_view_backing(&q.name, query, owner.as_ref())?;
+                        // Issue #593 slice 9a — persist the descriptor to
+                        // the system catalog so the definition survives a
+                        // restart. Upsert semantics (delete-then-insert by
+                        // name) keep the catalog free of duplicate rows
+                        // across `CREATE OR REPLACE` churn.
+                        //
+                        // Under the lock, with the insertion below: a refresh
+                        // must not pair one definition with the owner of another.
+                        let descriptor =
+                            crate::runtime::continuous_materialized_view::MaterializedViewDescriptor {
+                                name: q.name.clone(),
+                                source_sql: query.to_string(),
+                                source_collections: dependencies.clone(),
+                                refresh_every_ms: q.refresh_every_ms,
+                                retention_duration_ms: q.retention_duration_ms,
+                                owner,
+                            };
+                        crate::runtime::continuous_materialized_view::persist_descriptor(
+                            store.as_ref(),
+                            &descriptor,
+                        )?;
+                        views.insert(q.name.clone(), Arc::new(q.clone()));
+                        drop(views);
+                        // It may have replaced a regular view.
+                        self.forget_saved_view(&q.name)?;
+                    } else {
+                        drop(views);
+                        self.define_view(q, query)?;
+                    }
+                    Ok(Some(dependencies))
                 };
-                if q.materialized {
-                    self.prepare_materialized_view_backing(&q.name, query, owner.as_ref())?;
-                    // Issue #593 slice 9a — persist the descriptor to
-                    // the system catalog so the definition survives a
-                    // restart. Upsert semantics (delete-then-insert by
-                    // name) keep the catalog free of duplicate rows
-                    // across `CREATE OR REPLACE` churn.
-                    //
-                    // Under the lock, with the insertion below: a refresh
-                    // must not pair one definition with the owner of another.
-                    let descriptor =
-                        crate::runtime::continuous_materialized_view::MaterializedViewDescriptor {
-                            name: q.name.clone(),
-                            source_sql: query.to_string(),
-                            source_collections: dependencies.clone(),
-                            refresh_every_ms: q.refresh_every_ms,
-                            retention_duration_ms: q.retention_duration_ms,
-                            owner,
-                        };
-                    crate::runtime::continuous_materialized_view::persist_descriptor(
-                        store.as_ref(),
-                        &descriptor,
-                    )?;
-                    views.insert(q.name.clone(), Arc::new(q.clone()));
-                    drop(views);
-                    // It may have replaced a regular view.
-                    self.forget_saved_view(&q.name)?;
-                } else {
-                    drop(views);
-                    self.define_view(q, query)?;
-                }
-                drop(held);
+                let Some(dependencies) = self.with_locks_of(&q.name, define)? else {
+                    return Ok(RuntimeQueryResult::ok_message(
+                        query.to_string(),
+                        &format!("view {} already exists — skipped", q.name),
+                        "create_view",
+                    ));
+                };
 
                 // Materialized view: register cache slot (data is empty until REFRESH).
                 if q.materialized {
@@ -2646,15 +2649,15 @@ impl RedDBRuntime {
                 self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
                 // Its rows go too: the locks of their table come before the
                 // store lock.
-                let locks = self.locks_to_change(&q.name);
-                let held = locks.lock();
-                let saved = self.forget_saved_view(&q.name)?;
-                let existed = self.inner.views.write().remove(&q.name).is_some() || saved;
-                if q.materialized || existed {
-                    // Nothing happens here for a view without rows.
-                    self.forget_materialized_view(&q.name)?;
-                }
-                drop(held);
+                let existed = self.with_locks_of(&q.name, || -> RedDBResult<bool> {
+                    let saved = self.forget_saved_view(&q.name)?;
+                    let existed = self.inner.views.write().remove(&q.name).is_some() || saved;
+                    if q.materialized || existed {
+                        // Nothing happens here for a view without rows.
+                        self.forget_materialized_view(&q.name)?;
+                    }
+                    Ok(existed)
+                })?;
                 // Drop any plan / result cache entries that baked the
                 // view body into their QueryExpr.
                 self.invalidate_plan_cache();

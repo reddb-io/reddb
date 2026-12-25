@@ -1392,7 +1392,7 @@ impl RedDBRuntime {
             return Ok(());
         }
         // `CREATE OR REPLACE` changes the definition under this lock.
-        let _views = self.inner.views.read();
+        let _views = self.inner.views.hold();
         refused_views(self.inner.db.snapshot().store().as_ref(), Some(names))
             .map_err(|error| error.to_string())?
             .into_iter()

@@ -954,16 +954,14 @@ impl RedDBRuntime {
         }
         // `DROP MATERIALIZED VIEW` removes the view first and the collection
         // after that. One made for a view that is gone would keep its name.
-        // `CREATE MATERIALIZED VIEW` writes with the lock of the views held, so
-        // that one comes before the locks of the store.
-        let views = self.inner.views.read();
-        if views
-            .get(name)
-            .is_some_and(|current| Arc::ptr_eq(current, view))
-        {
-            self.ensure_materialized_view_backing(name)?;
-        }
-        Ok(())
+        self.with_locks_of(name, || -> RedDBResult<()> {
+            let views = self.inner.views.read();
+            let current = views.get(name);
+            if current.is_some_and(|current| Arc::ptr_eq(current, view)) {
+                self.ensure_materialized_view_backing(name)?;
+            }
+            Ok(())
+        })
     }
 
     /// When a view is loaded: note whether [`Self::restore_contract_of_a_view`]
@@ -1085,7 +1083,7 @@ impl RedDBRuntime {
         Option<MaterializedViewOwner>,
     )> {
         // `CREATE MATERIALIZED VIEW` writes both under this lock.
-        let views = self.inner.views.read();
+        let views = self.inner.views.hold();
         let view = views.get(name).cloned();
         let owner = if view.as_ref().is_some_and(|view| view.materialized)
             && self.authentication_enabled().is_some()
