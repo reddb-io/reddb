@@ -30,6 +30,8 @@ pub mod turso;
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Error type for backend operations.
 #[derive(Debug)]
@@ -177,6 +179,13 @@ pub trait RemoteBackend: Send + Sync {
 /// caller that needs CAS will fail at compile time rather than at the
 /// first contended write.
 pub trait AtomicRemoteBackend: RemoteBackend {
+    /// The same store for small objects, with no request longer than `limit`.
+    /// `None` when the backend can't limit a request.
+    fn with_request_limit(&self, limit: Duration) -> Option<Arc<dyn AtomicRemoteBackend>> {
+        let _ = limit;
+        None
+    }
+
     /// Read a small control record. Backends may replace the destination
     /// during download, so open the finished path after a successful transfer.
     fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
