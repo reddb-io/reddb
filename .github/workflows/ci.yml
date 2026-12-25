@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  b886:
-    name: New rows
+  file:
+    name: Log marks, file crate
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: d134beac5e7b7744b92c4372260ec90bd0bf74e0
+          ref: 4becc7537870fe555e555fdc4a9075384ccfd676
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,14 +37,11 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: The slow one alone
+      - name: Tests
         if: always()
-        run: time cargo test --locked -p reddb-io-server --lib -- --exact --nocapture runtime::masking::subquery_rights_tests::a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller
-      - name: Rows and their records
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(new_rows) | binary(transactional_replication) | test(insert) | test(events) | test(config) | test(tree) | test(probabilistic) | test(cuckoo) | test(sketch) | test(retention) | test(delete) | test(replication) | test(primary) | test(slot) | test(backup) | binary(offline_compaction) | binary(cross_model_crash_recovery)'
-  b886c:
-    name: New rows Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-file -p reddb-io-engine -p unreliable-libc
+  log:
+    name: Log marks, reader and writer tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -52,11 +49,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: d134beac5e7b7744b92c4372260ec90bd0bf74e0
+          ref: 4becc7537870fe555e555fdc4a9075384ccfd676
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -68,6 +63,10 @@ jobs:
           workspaces: |
             . -> target
             . -> target/persistent-tests
-      - name: Clippy
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Tests
         if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(wal::reader) | test(wal::writer) | binary(wal_vfs)'
