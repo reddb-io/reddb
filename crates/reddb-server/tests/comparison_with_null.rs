@@ -563,6 +563,69 @@ fn a_condition_around_an_unknown_one_sees_that_it_is_unknown() {
     }
 }
 
+/// A subquery that finds fewer rows makes these conditions true for more rows.
+/// The deleted rows are those of PostgreSQL.
+#[test]
+fn a_delete_around_an_unknown_condition_removes_exactly_these_rows() {
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    run(&runtime, "CREATE TABLE other (id INT PRIMARY KEY, n INT)");
+    run(
+        &runtime,
+        "INSERT INTO other (id, n) VALUES (1, 5), (2, NULL)",
+    );
+    for (number, (condition, deleted, left)) in [
+        (
+            "NOT EXISTS (SELECT 1 FROM other o WHERE o.n <> T.n)",
+            3,
+            &[2][..],
+        ),
+        (
+            "(SELECT COUNT(*) FROM other o WHERE o.n <> T.n) = 0",
+            3,
+            &[2],
+        ),
+        ("n NOT IN (SELECT n FROM other WHERE n <> 5)", 4, &[]),
+        ("n NOT IN (SELECT n FROM other WHERE n <> 9)", 1, &[1, 3, 4]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for kind in ["plain", "indexed", "docs"] {
+            let name = format!("{kind}{number}");
+            if kind == "docs" {
+                run(&runtime, &format!("CREATE DOCUMENT {name}"));
+                run(
+                    &runtime,
+                    &format!(
+                        "INSERT INTO {name} DOCUMENT VALUES ({{id: 1, n: 5}}), ({{id: 2, n: 9}}), ({{id: 3, n: null}}), ({{id: 4}})"
+                    ),
+                );
+            } else {
+                run(
+                    &runtime,
+                    &format!("CREATE TABLE {name} (id INT PRIMARY KEY, n INT)"),
+                );
+                if kind == "indexed" {
+                    run(
+                        &runtime,
+                        &format!("CREATE INDEX {name}_n ON {name} (n) USING BTREE"),
+                    );
+                }
+                run(
+                    &runtime,
+                    &format!("INSERT INTO {name} (id, n) VALUES (1, 5), (2, 9), (3, NULL)"),
+                );
+                run(&runtime, &format!("INSERT INTO {name} (id) VALUES (4)"));
+            }
+            let condition = condition.replace("T.", &format!("{name}."));
+            let sql = format!("DELETE FROM {name} WHERE {condition}");
+            assert_eq!(run(&runtime, &sql), deleted, "{sql}");
+            let rest = numbers(&runtime, &format!("SELECT id FROM {name}"));
+            assert_eq!(rest, left, "{sql}");
+        }
+    }
+}
+
 /// Two empty keys are no pair.
 #[test]
 fn a_join_pairs_no_empty_keys() {
