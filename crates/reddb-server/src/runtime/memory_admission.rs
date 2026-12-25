@@ -504,11 +504,40 @@ impl crate::RedDBRuntime {
         &self,
         applied: &crate::application::entity::AppliedEntityMutation,
     ) -> u64 {
-        let entity_bytes = crate::storage::unified::memory_size::entity_bytes(&applied.entity)
-            .saturating_add(
-                crate::storage::unified::memory_size::entity_zone_growth_bytes(&applied.entity),
-            );
-        let key_growth = match &applied.entity.data {
+        self.estimate_new_version_growth(
+            &applied.collection,
+            &applied.pre_mutation_fields,
+            &applied.entity,
+            applied.replaced_entity.is_some(),
+        )
+    }
+
+    /// Reserves the memory of one new row version for the short way of an
+    /// `UPDATE`. `None`: it does not fit, so the caller takes the long way,
+    /// which frees memory first or refuses the statement.
+    pub(super) fn try_reserve_new_version(
+        &self,
+        collection: &str,
+        version: &crate::storage::UnifiedEntity,
+    ) -> Option<MemoryReservation<'_>> {
+        self.try_reserve_memory_growth(self.estimate_new_version_growth(
+            collection,
+            &[],
+            version,
+            true,
+        ))
+    }
+
+    fn estimate_new_version_growth(
+        &self,
+        collection: &str,
+        before: &[(String, Value)],
+        entity: &crate::storage::UnifiedEntity,
+        versioned: bool,
+    ) -> u64 {
+        let entity_bytes = crate::storage::unified::memory_size::entity_bytes(entity)
+            .saturating_add(crate::storage::unified::memory_size::entity_zone_growth_bytes(entity));
+        let key_growth = match &entity.data {
             crate::storage::EntityData::Row(row) => {
                 crate::storage::unified::memory_size::key_lookup_growth_bytes(row.get_field("key"))
                     .saturating_add(
@@ -524,12 +553,9 @@ impl crate::RedDBRuntime {
         // Reserve the full replacement, including in-place PATCH: the old
         // payload remains resident until publication and another writer may
         // replace it before we do. A stale pre-image must never grant credit.
-        let index_growth = self.index_store_ref().estimate_update_growth(
-            &applied.collection,
-            &applied.pre_mutation_fields,
-            &applied.entity,
-            applied.replaced_entity.is_some(),
-        );
+        let index_growth = self
+            .index_store_ref()
+            .estimate_update_growth(collection, before, entity, versioned);
         (entity_bytes as u64)
             .saturating_add(key_growth as u64)
             .saturating_add(index_growth)
