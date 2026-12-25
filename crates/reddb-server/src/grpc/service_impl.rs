@@ -3967,11 +3967,8 @@ impl RedDb for GrpcRuntime {
         let max_count = open.max_count;
         let await_data = open.await_data;
         let await_timeout_ms = open.await_timeout_ms.clamp(1, 30_000);
-        let mut current_lsn = repl
-            .logical_wal_spool
-            .as_ref()
-            .map(|spool| spool.current_lsn())
-            .unwrap_or_else(|| repl.wal_buffer.current_lsn());
+        // The records can be ahead of the log file, which is written later.
+        let mut current_lsn = repl.current_logical_lsn();
         let mut oldest_available_lsn = repl
             .logical_wal_spool
             .as_ref()
@@ -4037,11 +4034,7 @@ impl RedDb for GrpcRuntime {
         if await_data && current_lsn <= since_lsn {
             let timeout = std::time::Duration::from_millis(await_timeout_ms);
             repl.await_logical_lsn_after(since_lsn, timeout).await;
-            current_lsn = repl
-                .logical_wal_spool
-                .as_ref()
-                .map(|spool| spool.current_lsn())
-                .unwrap_or_else(|| repl.wal_buffer.current_lsn());
+            current_lsn = repl.current_logical_lsn();
             oldest_available_lsn = repl
                 .logical_wal_spool
                 .as_ref()
