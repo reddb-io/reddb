@@ -5134,19 +5134,19 @@ impl RedDBRuntime {
     ) -> RedDBResult<u64> {
         let store = self.inner.db.snapshot().store();
         let new_id = new_version.id;
-        let logged = {
-            // Until both are in the log: no checkpoint may see only the row.
-            let _publication = store.vault_publication_lock.lock();
-            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-            let installed = store.install_versioned_table_row_update_enqueued_with_cold_hint(
-                &plan.table,
-                old_version,
-                new_version,
-                None,
-                cold_old_hint,
-            );
-            let actions = capture.finish();
-            installed.map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let install = || {
+            store
+                .install_versioned_table_row_update_enqueued_with_cold_hint(
+                    &plan.table,
+                    old_version,
+                    new_version,
+                    None,
+                    cold_old_hint,
+                )
+                .map(drop)
+                .map_err(|error| RedDBError::Internal(error.to_string()))
+        };
+        let record = |_: &()| -> RedDBResult<Vec<crate::replication::cdc::ChangeRecord>> {
             let row = plan
                 .manager
                 .get(new_id)
@@ -5167,11 +5167,10 @@ impl RedDBRuntime {
                 &previous_key,
             )?;
             self.capture_publication(&mut record);
-            let logged = self.log_rows_and_records(actions, vec![record], 0)?;
-            self.snapshot_manager().note_logged(xid);
-            logged
+            Ok(vec![record])
         };
-        self.finish_logged_records(logged)
+        self.change_rows_with_records(xid, None, install, record)
+            .and_then(|((), last_lsn)| last_lsn)
     }
 
     /// Compiled zero-parse fast path for parameterized relational
