@@ -1,5 +1,6 @@
 //! B-611: a primary shortens its replication log while its replicas follow,
 //! and never removes a record that one of them still needs.
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -131,8 +132,8 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
     server.abort();
 }
 
-/// Runs until the crash point inside the cleanup. `late` still needs
-/// everything after `base + 4_000`.
+/// Runs until the crash point inside the cleanup, beside a writer. `late`
+/// still needs everything after `base + 9_000`.
 #[test]
 fn child_that_stops_inside_the_cleanup() {
     let Some(directory) = std::env::var_os(CHILD_ENV) else {
@@ -147,13 +148,29 @@ fn child_that_stops_inside_the_cleanup() {
     let log = primary.primary_replication().expect("primary");
     log.ensure_replica_registered("fast", base);
     log.ensure_replica_registered("late", base);
-    for first in 0..5 {
+    for first in 0..10 {
         insert_thousand(&primary, first * 1_000);
     }
     let head = primary.primary_logical_head_lsn();
-    assert_eq!(head, base + 5_000);
+    assert_eq!(head, base + 10_000);
     std::fs::write(directory.join("base"), base.to_string()).expect("note the position");
-    log.ack_replica_lsn("late", base + 4_000, base + 4_000);
+    log.ack_replica_lsn("late", base + 9_000, base + 9_000);
+
+    let mut inserted = std::fs::File::create(directory.join("inserted")).expect("list of rows");
+    let (started, first_row) = std::sync::mpsc::channel();
+    let writer = primary.clone();
+    std::thread::spawn(move || {
+        for id in 10_000..13_000 {
+            writer
+                .execute_query(&format!(
+                    "INSERT INTO items (id, note) VALUES ({id}, 'beside')"
+                ))
+                .expect("insert one row");
+            inserted.write_all(b".").expect("count the row");
+            let _ = started.send(());
+        }
+    });
+    first_row.recv().expect("a row beside the cleanup");
     let _ = primary.ack_primary_replica_lsn_and_prune("fast", head, head, 0, 0);
 }
 
@@ -175,9 +192,17 @@ fn a_kill_during_the_cleanup_keeps_what_a_replica_needs() {
             .expect("position")
             .parse()
             .expect("number");
-        let (needed, head) = (base + 4_000, base + 5_000);
+        let inserted = std::fs::metadata(directory.path().join("inserted"))
+            .expect("rows beside the cleanup")
+            .len();
+        let needed = base + 9_000;
 
         let primary = open_primary(directory.path());
+        let head = primary.primary_logical_head_lsn();
+        assert!(
+            head >= base + 10_000 + inserted,
+            "{point}: {inserted} rows were confirmed, the log ends at {head}"
+        );
         assert_eq!(oldest(&primary) > base + 2_048, shortened, "{point}");
         let replication = primary.primary_replication().expect("primary");
         let log = replication.logical_wal_spool.as_ref().expect("log file");
@@ -189,7 +214,7 @@ fn a_kill_during_the_cleanup_keeps_what_a_replica_needs() {
         assert_kept(&primary, needed, head);
 
         // The next cleanup works, and new records follow the kept ones.
-        insert_thousand(&primary, 5_000);
+        insert_thousand(&primary, 20_000);
         replication.ack_replica_lsn("late", needed + 500, needed + 500);
         let head = primary.primary_logical_head_lsn();
         primary
