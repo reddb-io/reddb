@@ -250,6 +250,19 @@ fn only_true(part: Expr) -> Expr {
     }
 }
 
+/// Apply `only_true` to each condition of a WHERE.
+fn only_true_where(predicate: Expr) -> Expr {
+    match predicate {
+        Expr::BinaryOp {
+            op: op @ (BinOp::And | BinOp::Or),
+            lhs,
+            rhs,
+            ..
+        } => both(op, only_true_where(*lhs), only_true_where(*rhs)),
+        part => only_true(part),
+    }
+}
+
 /// Names every stored row answers to without declaring them.
 fn is_row_field(name: &str) -> bool {
     returning_public_envelope_column(name)
@@ -542,8 +555,8 @@ impl RedDBRuntime {
             };
             let from_outside = self.names_from_outside(inner);
             let is_own_name = inner.alias.as_deref().unwrap_or(&inner.table) == relation;
-            if let Some(predicate) = &mut inner.where_expr {
-                rewrite_expr(predicate, &mut |part| {
+            if let Some(mut predicate) = inner.where_expr.take() {
+                rewrite_expr(&mut predicate, &mut |part| {
                     let Expr::Column {
                         field: FieldRef::TableColumn { table, column },
                         ..
@@ -565,6 +578,12 @@ impl RedDBRuntime {
                     }
                     Ok(index.is_some())
                 })?;
+                // As in `having_exists`: a NULL equals nothing, not even NULL.
+                inner.where_expr = Some(if exists {
+                    only_true_where(predicate)
+                } else {
+                    predicate
+                });
                 inner.filter = None;
             }
             if let Some(name) = self
@@ -579,7 +598,8 @@ impl RedDBRuntime {
             if exists {
                 inner.limit = Some(inner.limit.unwrap_or(1).min(1));
             }
-            self.check_query_privilege(&subquery.query)
+            let select = self.rewrite_view_refs((*subquery.query).clone())?;
+            self.check_query_privilege(&select)
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
             if exists {
                 let outer = derived_row(relation, columns);
