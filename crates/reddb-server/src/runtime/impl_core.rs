@@ -1535,11 +1535,6 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
-                if super::null_comparison::matches_through_null(&expr) =>
-            {
-                Err(super::null_comparison::refusal())
-            }
-            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
                 if super::text_comparison::refuse_write(&self.db(), &expr).is_some() =>
             {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
@@ -4424,11 +4419,6 @@ impl RedDBRuntime {
                 Err(RedDBError::Query(
                     super::red_schema::READ_ONLY_ERROR.to_string(),
                 ))
-            }
-            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
-                if super::null_comparison::matches_through_null(&expr) =>
-            {
-                Err(super::null_comparison::refusal())
             }
             QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
                 if super::text_comparison::refuse_write(&self.db(), &expr).is_some() =>

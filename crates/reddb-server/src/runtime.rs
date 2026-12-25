@@ -2344,7 +2344,6 @@ pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
 pub(crate) mod node_load_telemetry;
-mod null_comparison;
 pub(crate) mod occupancy_sampler;
 pub(crate) mod owned_query_result;
 #[cfg(test)]

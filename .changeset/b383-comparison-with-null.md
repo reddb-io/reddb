@@ -9,6 +9,6 @@ A comparison with `NULL` is now unknown everywhere, as in standard SQL and Postg
 - `n <> NULL` and `NOT (n = NULL)` match no row. Write `n IS NOT NULL`.
 - A `JOIN` no longer pairs two rows because both have no value in the compared column.
 
-`IS NULL`, `IS NOT NULL`, `IS DISTINCT FROM` and comparisons with a value that the row has are the same as before. (B-383)
+`IS NULL`, `IS NOT NULL`, `IS DISTINCT FROM` and comparisons with a value that the row has are the same as before. A write with `<> NULL` or `NOT (n = NULL)` is no longer refused: it changes nothing. (B-383)
 
 `n NOT BETWEEN 1 AND 5` works in `WHERE`. It was a syntax error. (B-938)

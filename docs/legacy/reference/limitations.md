@@ -1330,26 +1330,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
   | `CASE WHEN c < 10 THEN ...` | `DECIMAL` | `CASE WHEN CAST(c AS FLOAT) < 10 THEN ...` |
 
   Use these forms only when both columns have the same type.
-- **A comparison with `NULL` can match every row** (measured in v1.62.23). In
-  standard SQL, `n <> NULL` matches no row. In RedDB it matches every row that has
-  a value in `n`, so **`DELETE FROM t WHERE n <> $1` deletes all of them when `$1`
-  is `NULL`.** The same happens with `NOT (n = $1)` and `NOT (n > $1)`, and in
-  `SELECT`, `UPDATE` and `ON CONFLICT DO UPDATE`. `NOT (n IN (10, $1))` matches
-  every row except those with 10. `n NOT IN (10, NULL)` matches no row, as it
-  should. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` follow standard SQL.
-  Up to v1.62.23, check that a value isn't `NULL` before you use it with `<>` or
-  `NOT` in a `DELETE` or `UPDATE`. Later versions return an error for such a write
-  and change nothing. `SELECT` has not changed.
-- **`n = NULL` matches the rows whose own value is `NULL`**, as `n IS NULL` does
-  (measured in v1.62.23). In standard SQL it matches no row. So
-  `DELETE FROM t WHERE n = $1` deletes the rows without an `n` when `$1` is
-  `NULL`. Use `n IS NULL` when you want those rows.
-  A list does the same: `n IN (10, NULL)` matches the rows with 10 and the rows
-  without an `n`. Up to v1.62.23, some statements miss the rows without an `n`,
-  for example with a `BTREE` or `UNIQUE` index on `n`, or with a negative number
-  in the list. In later versions,
-  **`DELETE FROM t WHERE n IN (10, NULL)` always deletes them too.** Leave `NULL`
-  out of the list, and check each parameter before a `DELETE` or an `UPDATE`.
+- **A comparison with `NULL` can match every row** (up to v1.62.28). In standard
+  SQL, and in later versions, `n <> NULL` and `n = NULL` match no row. Before that,
+  `n <> NULL` matched every row with a value in `n`, so
+  **`DELETE FROM t WHERE n <> $1` deleted all of them when `$1` was `NULL`** (up to
+  v1.62.23; from v1.62.24 such a write is an error). `NOT (n = $1)` did the same.
+  `n = NULL` and `n IN (10, NULL)` matched the rows without an `n`. Use `n IS NULL`
+  or `n IS NOT NULL`, and check each parameter before a `DELETE` or an `UPDATE`.
 - **`SELECT *` can leave out a column that only some rows have** (measured in v1.52.0
   and v1.62.23, not fixed in v1.62.24). There is no error. RedDB takes the list of columns from a few rows of
   the answer. If none of them has a value for a column, the whole answer leaves it out.
@@ -1358,10 +1345,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `SELECT id, phone FROM users`. For documents, the complete document is still in the
   `body` field of the answer. Up to v1.62.23, restart the server first after
   `ADD COLUMN`, because of the problem near the top of this list.
-- **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
-  v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
-  `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
-  out. To leave them out, add `AND tag IS NOT NULL`. A row policy follows the same
+- **`<>` and `NOT` also match rows whose own value is `NULL`** (up to
+  v1.62.28). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
+  `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL and later
+  versions leave them out. To leave them out, add `AND tag IS NOT NULL`. A row policy follows the same
   rule, so [add the condition there too](../security/rls.md#hide-some-values).
   With `NOT enabled` and `NOT ILIKE`, up to v1.62.23 a `SELECT` leaves these rows
   out, but a `DELETE` or an `UPDATE` changes them. Later versions leave them out in

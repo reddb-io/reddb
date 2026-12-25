@@ -4239,27 +4239,13 @@ fn a_write_that_compares_with_null_changes_nothing() {
             .collect::<Vec<_>>()
     };
     let before = rows();
+    // These match no row, as in standard SQL.
     for sql in [
         "DELETE FROM stock WHERE n <> $1",
         "DELETE FROM stock WHERE NOT (n = $1)",
         "UPDATE stock SET n = 0 WHERE NOT (n > $1)",
-        "UPDATE stock SET n = 0 WHERE NOT (n IN (10, $1))",
+        "UPDATE stock SET n = 0 WHERE NOT (n IN (10, $1)) AND id = 1",
         "INSERT INTO stock (id, n) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET n = 5 WHERE stock.n <> $1",
-    ] {
-        let error = rt
-            .execute_query_with_params(sql, &[Value::Null])
-            .expect_err(sql)
-            .to_string();
-        assert!(error.contains("use IS NULL or IS NOT NULL"), "{sql}: {error}");
-        assert_eq!(rows(), before, "{sql}");
-    }
-    let error = rt
-        .execute_query("DELETE FROM stock WHERE n <> NULL")
-        .expect_err("NULL in the text");
-    assert!(error.to_string().contains("use IS NULL or IS NOT NULL"));
-
-    // These match no row, as in standard SQL, so they still run.
-    for sql in [
         "DELETE FROM stock WHERE n > $1",
         "DELETE FROM stock WHERE n NOT IN (10, $1)",
     ] {
@@ -4269,6 +4255,11 @@ fn a_write_that_compares_with_null_changes_nothing() {
         assert_eq!(result.affected_rows, 0, "{sql}");
         assert_eq!(rows(), before, "{sql}");
     }
+    let result = rt
+        .execute_query("DELETE FROM stock WHERE n <> NULL")
+        .expect("NULL in the text");
+    assert_eq!(result.affected_rows, 0);
+    assert_eq!(rows(), before);
 
     // With a value the same statements work as before.
     let result = rt
