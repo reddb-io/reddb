@@ -1,0 +1,29 @@
+From 33e2a793ff6b5e7810930b80f302b163f69d3181 Mon Sep 17 00:00:00 2001
+From: Filipe Forattini <filipe@forattini.com.br>
+Date: Fri, 25 Dec 2026 01:22:47 -0300
+Subject: [PATCH] test(checkpoint): no cleanup beside the checkpoints of the
+ hidden node test
+
+---
+ .../src/storage/unified/store/checkpoint_hidden_refs_test.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reddb-server/src/storage/unified/store/checkpoint_hidden_refs_test.rs b/crates/reddb-server/src/storage/unified/store/checkpoint_hidden_refs_test.rs
+index 39e6160ff..3ede15074 100644
+--- a/crates/reddb-server/src/storage/unified/store/checkpoint_hidden_refs_test.rs
++++ b/crates/reddb-server/src/storage/unified/store/checkpoint_hidden_refs_test.rs
+@@ -68,7 +68,10 @@ fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
+     for commits in [true, false] {
+         let directory = tempfile::tempdir().expect("temporary database");
+         let path = directory.path().join("hidden-refs.rdb");
+-        let db = open(&path);
++        let mut db = open(&path);
++        // Only the checkpoints below write. The cleanup of the rolled back node
++        // saves the references too, and keeps those to a node that is gone.
++        db.stop_background_tasks_for_test();
+         run(&db, WRITER, "CREATE TABLE quiet (v INTEGER)");
+         run(&db, WRITER, "CREATE TABLE links (v INTEGER)");
+         run(&db, WRITER, "CREATE GRAPH g");
+-- 
+2.55.0.windows.5
+

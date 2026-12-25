@@ -1,0 +1,12 @@
+diff --git a/crates/reddb-server/src/storage/unified/store/checkpoint_hidden_refs_test.rs b/crates/reddb-server/src/storage/unified/store/checkpoint_hidden_refs_test.rs
+index 3ede15074..f7713c344 100644
+--- a/crates/reddb-server/src/storage/unified/store/checkpoint_hidden_refs_test.rs
++++ b/crates/reddb-server/src/storage/unified/store/checkpoint_hidden_refs_test.rs
+@@ -106,6 +106,7 @@ fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
+         let visible = if commits { vec![node] } else { Vec::new() };
+         assert_eq!(published_targets(&store, row), visible);
+ 
++        db.try_reclaim_history_burst_for_test();
+         drop(store);
+         drop(db);
+         let db = open(&path);
