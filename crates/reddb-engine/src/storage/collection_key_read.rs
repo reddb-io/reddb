@@ -132,7 +132,7 @@ impl<P: PageStore> CollectionCursor for KeyCursor<P> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::storage::collection_read::{CollectionRead, PagedCollection};
     use crate::storage::page::{Page, PageType};
@@ -143,7 +143,7 @@ mod tests {
 
     /// Lends its pages like the page cache does, and counts the copies.
     #[derive(Default)]
-    struct Pages {
+    pub(crate) struct Pages {
         pages: Mutex<BTreeMap<u32, Arc<Page>>>,
         last: AtomicU32,
         copies: AtomicUsize,
