@@ -459,9 +459,12 @@ fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
             "sealed={sealed}: {before} -> {grown}"
         );
         patch_payload(&runtime, id, "small").expect("shrink");
+        // The first, small version may be gone by now.
+        let shrunk = manager.resident_bytes();
         assert!(
-            manager.resident_bytes() >= grown,
-            "sealed={sealed}: the large version stays until a VACUUM"
+            shrunk >= 64 * 1024,
+            "sealed={sealed}: the large version stays until a VACUUM: \
+             {before} -> {grown} -> {shrunk}"
         );
         runtime.execute_query("VACUUM growth").expect("vacuum");
         assert!(
