@@ -57,6 +57,9 @@ mod e2e_issue_762_redwire_output_stream;
 #[path = "redwire_protocol/e2e_issue_764_redwire_input_stream.rs"]
 mod e2e_issue_764_redwire_input_stream;
 
+#[path = "cli_transport/ignored_settings.rs"]
+mod ignored_settings;
+
 #[path = "cli_transport/online_backup_place.rs"]
 mod online_backup_place;
 

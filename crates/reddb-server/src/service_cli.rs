@@ -2171,6 +2171,13 @@ fn build_runtime_with_bootstrap(
         &runtime,
     );
     let telemetry_guard = crate::telemetry::init(merged);
+    crate::runtime::config_overlay::log_unused_settings(
+        &runtime.db().store(),
+        &crate::runtime::config_overlay::config_file_path(),
+    );
+    for warning in crate::utils::ignored_variable_warnings() {
+        tracing::warn!("{warning}");
+    }
     // The options are resolved before logging starts, so repeat it here.
     if let Some(problem) = db_options.metadata.get(REMOTE_BACKEND_PROBLEM_META) {
         tracing::warn!(target: "reddb::backup", "{problem}; no backup will be uploaded");
