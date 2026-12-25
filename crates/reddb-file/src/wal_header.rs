@@ -6,7 +6,8 @@
 //! ```text
 //! [magic    4 bytes = b"RDBW"]
 //! [version  1 byte  = current format version]
-//! [reserved 3 bytes = zero]
+//! [marked   1 byte  = 1 if every write to the log begins with a mark]
+//! [reserved 2 bytes = zero]
 //! ```
 
 use std::io;
@@ -20,6 +21,7 @@ pub const WAL_FILE_VERSION_V2: u8 = 2;
 /// `FILE_FLAG_WRITE_THROUGH` / `O_DSYNC` without extending EOF/VDL.
 pub const WAL_FILE_VERSION_V4: u8 = 4;
 pub const WAL_FILE_HEADER_BYTES: usize = 8;
+const MARKED_BYTE: usize = 5;
 /// Initial zero-filled size of a V4 preallocated main-engine WAL file.
 /// Small enough to keep empty/small databases compact (~256 KiB, < 0.2 ms init)
 /// while absorbing ~800+ OLTP commits before the first growth step.
@@ -35,6 +37,9 @@ pub const MAIN_WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalFileHeader {
     pub version: u8,
+    /// The first write to the empty log begins with a mark, see `wal_waves`.
+    /// Versions without marks keep this byte and ignore it.
+    pub marked: bool,
 }
 
 pub fn encode_wal_file_header() -> [u8; WAL_FILE_HEADER_BYTES] {
@@ -48,6 +53,13 @@ pub fn encode_wal_file_header_v4() -> [u8; WAL_FILE_HEADER_BYTES] {
     let mut header = [0u8; WAL_FILE_HEADER_BYTES];
     header[0..4].copy_from_slice(WAL_FILE_MAGIC);
     header[4] = WAL_FILE_VERSION_V4;
+    header
+}
+
+/// The header of a V4 log whose writer marks the beginning of every write.
+pub fn encode_marked_wal_file_header() -> [u8; WAL_FILE_HEADER_BYTES] {
+    let mut header = encode_wal_file_header_v4();
+    header[MARKED_BYTE] = 1;
     header
 }
 
@@ -70,7 +82,10 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
         ));
     }
 
-    Ok(WalFileHeader { version })
+    Ok(WalFileHeader {
+        version,
+        marked: version == WAL_FILE_VERSION_V4 && header[MARKED_BYTE] == 1,
+    })
 }
 
 /// Compute the next preallocated V4 WAL file size strictly `>= needed` using

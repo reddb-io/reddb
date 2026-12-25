@@ -1,12 +1,12 @@
-use super::record::WalRecord;
+use super::record::{WalRecord, WAL_DEFAULT_TERM};
+use reddb_file::WalFrames;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Reader for the Write-Ahead Log
 pub struct WalReader {
-    reader: BufReader<File>,
-    position: u64,
+    frames: WalFrames<BufReader<File>>,
     format_version: u8,
 }
 
@@ -22,8 +22,7 @@ impl WalReader {
         let decoded = reddb_file::decode_wal_file_header(&header)?;
 
         Ok(Self {
-            reader,
-            position: reddb_file::WAL_FILE_HEADER_BYTES as u64,
+            frames: WalFrames::new(reader, decoded, WAL_DEFAULT_TERM),
             format_version: decoded.version,
         })
     }
@@ -33,10 +32,7 @@ impl WalReader {
     /// first frame.
     pub(crate) fn open_at<P: AsRef<Path>>(path: P, offset: u64) -> io::Result<Self> {
         let mut wal = Self::open(path)?;
-        if offset > wal.position {
-            wal.reader.seek(SeekFrom::Start(offset))?;
-            wal.position = offset;
-        }
+        wal.frames.resume_at(offset)?;
         Ok(wal)
     }
 
@@ -44,10 +40,16 @@ impl WalReader {
     /// Returns iterator that yields (LSn, WalRecord)
     pub fn iter(self) -> WalIterator {
         WalIterator {
-            reader: self.reader,
-            position: self.position,
+            frames: self.frames,
             format_version: self.format_version,
         }
+    }
+
+    /// Iterate over the records before `end`, a frame boundary. The log can be
+    /// written behind it meanwhile.
+    pub(crate) fn iter_until(mut self, end: u64) -> WalIterator {
+        self.frames.stop_at(end);
+        self.iter()
     }
 
     /// Inject torn writes at the append position, before any V4 zero padding.
@@ -89,27 +91,32 @@ impl WalReader {
 }
 
 pub struct WalIterator {
-    reader: BufReader<File>,
-    position: u64,
+    frames: WalFrames<BufReader<File>>,
     format_version: u8,
 }
 
 impl WalIterator {
     /// Byte offset following the last complete record. V4 preallocated
-    /// zeroes are not part of the logical WAL.
+    /// zeroes and the marks of the waves are not part of the logical WAL.
     pub fn next_record_lsn(&self) -> u64 {
-        self.position
+        self.frames.records_end()
     }
 
     /// Inspect the frame that failed to decode at EOF, on this same WAL handle.
     /// Whether the frame the file ends inside is one that nothing acts on
     /// before it is durable: a commit batch, a checkpoint's page image, or an
-    /// ownership record. A file that ends before the frame's type is the same.
+    /// ownership record. A file that ends before the frame's type is the same,
+    /// and so is a write that never reached the disk as a whole.
     pub(crate) fn incomplete_frame_is_written_before_its_effects(&mut self) -> io::Result<bool> {
         use reddb_file::MainWalRecordType as Type;
-        self.reader.seek(SeekFrom::Start(self.position))?;
+        if self.frames.unfinished() {
+            return Ok(true);
+        }
+        let position = self.frames.position();
+        let reader = self.frames.reader_mut();
+        reader.seek(SeekFrom::Start(position))?;
         let mut tag = [0];
-        match self.reader.read_exact(&mut tag) {
+        match reader.read_exact(&mut tag) {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
             result => result?,
         }
@@ -121,115 +128,16 @@ impl WalIterator {
             Some(Type::TxCommitBatch | Type::FullPageImage | Type::PageOwnership)
         ))
     }
-
-    fn verify_zero_tail(&mut self, start_pos: u64) -> io::Result<()> {
-        self.reader.seek(SeekFrom::Start(start_pos))?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = self.reader.read(&mut buf)?;
-            if n == 0 {
-                return Ok(());
-            }
-            if buf[..n].iter().any(|&b| b != 0) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "non-zero bytes found past preallocated WAL zero tail",
-                ));
-            }
-        }
-    }
-
-    fn is_v4_torn_tail_at(&mut self, start_pos: u64) -> io::Result<bool> {
-        self.reader.seek(SeekFrom::Start(start_pos))?;
-        let mut tail = Vec::new();
-        self.reader.read_to_end(&mut tail)?;
-        let Some(last_nonzero) = tail.iter().rposition(|&b| b != 0) else {
-            return Ok(false);
-        };
-        let mut trimmed = io::Cursor::new(&tail[..=last_nonzero]);
-        match WalRecord::read_with_format_version(&mut trimmed, reddb_file::WAL_FILE_VERSION) {
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
-            _ => Ok(false),
-        }
-    }
 }
 
 impl Iterator for WalIterator {
     type Item = io::Result<(u64, WalRecord)>;
 
+    /// `UnexpectedEof` if the log ends inside a write that never finished,
+    /// `InvalidData` if it is damaged. See `reddb_file::wal_waves`.
     fn next(&mut self) -> Option<Self::Item> {
-        // Need to record start position for LSN
-        // Since BufReader buffers, we can't trust file.seek(Current) directly without accounting for buffer.
-        // But `WalRecord::read` reads sequentially.
-        // The simple way: track position manually based on bytes read.
-        // WalRecord::read consumes bytes.
-
-        // Wait, WalRecord::read takes &mut R. We can wrap the reader to count bytes?
-        // Or just rely on the fact that we read sequentially.
-        // But we need to know the *start* LSN of the record to return it.
-
-        let start_pos = self.position;
-
-        // We need a way to track how many bytes were read by `WalRecord::read`.
-        // Let's create a counting wrapper.
-        struct CountingReader<'a, R> {
-            inner: &'a mut R,
-            count: u64,
-        }
-
-        impl<'a, R: Read> Read for CountingReader<'a, R> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let n = self.inner.read(buf)?;
-                self.count += n as u64;
-                Ok(n)
-            }
-        }
-
-        let mut counter = CountingReader {
-            inner: &mut self.reader,
-            count: 0,
-        };
-
-        match WalRecord::read_with_format_version(&mut counter, self.format_version) {
-            Ok(Some((_, record))) => {
-                self.position += counter.count;
-                Some(Ok((start_pos, record)))
-            }
-            Ok(None) => {
-                // In V4 preallocated WAL files, once we hit the `0x00` tail
-                // sentinel, verify no stray non-zero corruption follows it.
-                if self.format_version == reddb_file::WAL_FILE_VERSION_V4 {
-                    if let Err(err) = self.verify_zero_tail(start_pos) {
-                        return Some(Err(err));
-                    }
-                }
-                None
-            }
-            Err(e) => {
-                // In V4 preallocated WAL files, a power-loss torn write leaves
-                // a partial frame followed by pre-zeroed bytes rather than
-                // physical EOF. Distinguish a genuine torn tail (which decodes
-                // as UnexpectedEof once trailing zeros are stripped) from
-                // bitrot / mid-log corruption (which fails closed with InvalidData).
-                if self.format_version == reddb_file::WAL_FILE_VERSION_V4
-                    && e.kind() == io::ErrorKind::InvalidData
-                {
-                    if let Ok(true) = self.is_v4_torn_tail_at(start_pos) {
-                        return Some(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!("incomplete preallocated WAL tail frame at {start_pos}: {e}"),
-                        )));
-                    }
-                }
-                if e.kind() == io::ErrorKind::InvalidData {
-                    return Some(Err(io::Error::new(
-                        e.kind(),
-                        format!("log record at byte {start_pos}: {e}"),
-                    )));
-                }
-                Some(Err(e))
-            }
-        }
+        let found = self.frames.next()?;
+        Some(found.map(|(lsn, frame)| (lsn, WalRecord::from_file_frame(frame))))
     }
 }
 
