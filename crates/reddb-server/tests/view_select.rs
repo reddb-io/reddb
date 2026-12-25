@@ -275,9 +275,7 @@ fn differences(runtime: &RedDBRuntime, selects: &[&str], params: &[Value]) -> Ve
                 let same = match (&table, &got) {
                     (Ok(table), Ok(got)) => same_rows(select, table, got),
                     (Err(_), Err(_)) => true,
-                    // EXISTS reads a collection only.
-                    (Ok(_), Err(_)) => select.contains("EXISTS (SELECT 1 FROM {}"),
-                    (Err(_), Ok(_)) => false,
+                    _ => false,
                 };
                 if !same {
                     wrong.push(format!("{sql}\n    table {table:?}\n    view  {got:?}"));
