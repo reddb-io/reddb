@@ -2303,6 +2303,7 @@ mod repair_secrets_tests;
 mod secret_storage_tests;
 mod side_values;
 pub(crate) use index_store::value_to_bytes_cow;
+mod old_index_entries;
 mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;

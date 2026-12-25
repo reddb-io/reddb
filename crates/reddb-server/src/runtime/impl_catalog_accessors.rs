@@ -274,6 +274,9 @@ impl RedDBRuntime {
             )?;
         }
         let store = self.inner.db.snapshot().store();
+        // A caller that holds the publication lock copies nothing beside others.
+        let _tree_copies = (!store.vault_publication_lock.is_owned_by_current_thread())
+            .then(|| self.index_store_ref().tree_copies.read_recursive());
         let accounting = self.memory_accounting();
         let staging_budget = accounting
             .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))

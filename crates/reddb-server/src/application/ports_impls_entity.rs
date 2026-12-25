@@ -1829,24 +1829,18 @@ impl RedDBRuntime {
                         .filter(|(col, _)| indexed_cols.contains(col))
                         .cloned()
                         .collect();
-                    if !old_index_fields.is_empty() {
-                        self.index_store_ref()
-                            .index_entity_delete(
-                                &applied.collection,
-                                old_version.id,
-                                &old_index_fields,
-                            )
-                            .map_err(crate::RedDBError::Internal)?;
-                    }
-                    if !new_index_fields.is_empty() {
-                        self.index_store_ref()
-                            .index_entity_insert(
-                                &applied.collection,
-                                applied.entity.id,
-                                &new_index_fields,
-                            )
-                            .map_err(crate::RedDBError::Internal)?;
-                    }
+                    // A row without any of the columns has an entry in a
+                    // B-tree too.
+                    self.index_store_ref()
+                        .index_entity_delete(&applied.collection, old_version.id, &old_index_fields)
+                        .map_err(crate::RedDBError::Internal)?;
+                    self.index_store_ref()
+                        .index_entity_insert(
+                            &applied.collection,
+                            applied.entity.id,
+                            &new_index_fields,
+                        )
+                        .map_err(crate::RedDBError::Internal)?;
                 } else {
                     let decision = crate::storage::engine::hot_update::decide(
                         &crate::storage::engine::hot_update::HotUpdateInputs {
