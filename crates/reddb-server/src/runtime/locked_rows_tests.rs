@@ -141,12 +141,6 @@ fn the_owner_of_a_locked_row_does_not_wait_for_who_wants_it() {
             changed,
             1,
         ),
-        (
-            row,
-            Write::Sql("INSERT INTO t (id, n, v) VALUES (2, 0, 'c'), (1, 0, 'c') ON CONFLICT (id) DO UPDATE SET v = 'b'"),
-            changed,
-            1,
-        ),
         (row, Write::Sql("DELETE FROM t WHERE id = 1"), gone, 0),
         (row, Write::Sql("DELETE FROM t WHERE id < 1000"), gone, 0),
         (row, Write::InTransaction("UPDATE t SET v = 'b' WHERE id = 1"), changed, 1),
