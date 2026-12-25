@@ -1468,3 +1468,93 @@ fn only_a_few_snapshots_are_kept_and_those_in_use_stay() {
     assert!(primary.drop_unused_snapshots());
     assert!(!kept("copy-0") && kept("copy-1") && kept("copy-3"));
 }
+
+/// B-1099: replica `gone` never comes back, and the log grows for it. It can't
+/// be removed while it is connected. After that the file gets short, also with
+/// no replica left, and stays without `gone` after a restart.
+#[test]
+fn the_log_gets_short_after_a_replica_was_removed() {
+    use crate::storage::unified::UnifiedStore;
+
+    let directory = tempfile::tempdir().expect("folder");
+    let path = directory.path().join("data.rdb");
+    let config = crate::replication::ReplicationConfig::primary();
+    let open = || {
+        let store = Arc::new(UnifiedStore::open(&path).expect("store"));
+        PrimaryReplication::new_with_store(Some(&path), &config, store).expect("primary")
+    };
+    let log_bytes = || {
+        fs::metadata(LogicalWalSpool::path_for(&path))
+            .expect("log file")
+            .len()
+    };
+    let now_ms = || u128::from(crate::utils::now_unix_millis());
+    let since_start = |primary: &PrimaryReplication, requested: u64| {
+        let oldest = primary
+            .logical_wal_spool
+            .as_ref()
+            .and_then(|spool| spool.oldest_lsn().expect("oldest record"));
+        primary.ensure_replica_registered("gone", requested);
+        primary.plan_replica_resume("gone", requested, oldest)
+    };
+    {
+        let primary = open();
+        assert!(primary.ensure_replica_registered("gone", 0));
+        append_short_records(&primary, 1..=9_000);
+        let long = log_bytes();
+
+        let remove = |id: &str, now_ms| primary.remove_replica(id, now_ms).expect("removal");
+        assert_eq!(remove("other", now_ms()), ReplicaRemoval::Unknown);
+        assert_eq!(remove("gone", now_ms()), ReplicaRemoval::Connected);
+        assert_eq!(primary.retention_floor_lsn(), Some(0));
+
+        let later = now_ms() + REPLICA_GONE_AFTER_MS;
+        assert_eq!(remove("gone", later), ReplicaRemoval::Removed);
+        assert_eq!(remove("gone", later), ReplicaRemoval::Unknown);
+        assert_eq!(primary.replica_count(), 0);
+        assert_eq!(primary.retention_floor_lsn(), None);
+
+        // A backup or a fork still needs what follows 5,000.
+        assert!(primary.prune_unneeded_log(&[5_000]).expect("cleanup"));
+        let spool = primary.logical_wal_spool.as_ref().expect("spool");
+        let oldest = || spool.oldest_lsn().expect("oldest record");
+        assert_eq!(oldest(), Some(5_000 - 1_024 + 1));
+        assert!(primary.prune_unneeded_log(&[]).expect("cleanup"));
+        assert_eq!(oldest(), Some(9_000 - 1_024 + 1));
+        assert!(log_bytes() < long / 5, "{} of {long}", log_bytes());
+    }
+
+    let primary = open();
+    assert!(primary.slot_snapshots().is_empty());
+    // It comes back and misses records that are gone: only a new copy helps.
+    assert!(matches!(
+        since_start(&primary, 0),
+        ResumeMode::FullRebootstrap { .. }
+    ));
+    let later = now_ms() + REPLICA_GONE_AFTER_MS;
+    let removal = primary.remove_replica("gone", later).expect("removal");
+    assert_eq!(removal, ReplicaRemoval::Removed);
+    // The log still has everything that this one misses.
+    assert!(matches!(
+        since_start(&primary, 8_500),
+        ResumeMode::PartialResync { resume_lsn: 8_500 }
+    ));
+    assert_eq!(primary.retention_floor_lsn(), Some(8_500));
+}
+
+/// A replica is removed while its request is being answered. The answer may not
+/// leave out what the log lost since then.
+#[test]
+fn a_request_of_a_removed_replica_gets_no_records_with_a_gap() {
+    let primary = PrimaryReplication::new(None);
+    primary.ensure_replica_registered("gone", 10);
+    let later = u128::from(crate::utils::now_unix_millis()) + REPLICA_GONE_AFTER_MS;
+    let removal = primary.remove_replica("gone", later).expect("removal");
+    assert_eq!(removal, ReplicaRemoval::Removed);
+
+    let reason = |requested, oldest| primary.slot_rebootstrap_reason("gone", requested, oldest);
+    let lost = Some(ReplicationSlotInvalidationCause::WalRemoved);
+    assert_eq!(reason(10, Some(12)), lost);
+    assert_eq!(reason(10, Some(11)), None);
+    assert_eq!(reason(10, None), None);
+}

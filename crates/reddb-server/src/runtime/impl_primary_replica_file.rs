@@ -1742,9 +1742,18 @@ impl RedDBRuntime {
         let Some(catalog) = self.primary_replica_slot_catalog()? else {
             return Ok(None);
         };
+        self.prune_wal_segments_not_in(&plan, &catalog, current_lsn)
+    }
+
+    fn prune_wal_segments_not_in(
+        &self,
+        plan: &reddb_file::PrimaryReplicaFilePlan,
+        catalog: &reddb_file::ReplicationSlotCatalog,
+        current_lsn: u64,
+    ) -> RedDBResult<Option<reddb_file::WalPruneResult>> {
         let fork_lsns = self.primary_replica_fork_lsns()?;
         let retention = plan
-            .plan_wal_retention_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
+            .plan_wal_retention_with_fork_lsns(catalog, &fork_lsns, current_lsn)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         if retention.removable_segments.is_empty() {
             return Ok(Some(reddb_file::WalPruneResult {
@@ -1758,9 +1767,92 @@ impl RedDBRuntime {
             repl.clear_wal_append_cache();
         }
         Ok(Some(
-            plan.prune_wal_segments_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
+            plan.prune_wal_segments_with_fork_lsns(catalog, &fork_lsns, current_lsn)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?,
         ))
+    }
+
+    /// Forgets a replica that is gone for good, and removes from the log what
+    /// was kept only for it.
+    pub(crate) fn remove_replica(
+        &self,
+        replica_id: &str,
+    ) -> RedDBResult<crate::replication::primary::ReplicaRemoval> {
+        use crate::replication::primary::ReplicaRemoval;
+
+        let repl = self.primary_replication().ok_or_else(|| {
+            RedDBError::Internal("this instance is not a replication primary".to_string())
+        })?;
+        let now_ms = u128::from(crate::utils::now_unix_millis());
+        let removal = repl
+            .remove_replica(replica_id, now_ms)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        if removal == ReplicaRemoval::Removed {
+            self.refresh_replication_flow_control();
+            // The replica is gone also when this fails. The next cleanup goes on.
+            if let Err(error) = self.prune_log_of_removed_replica(&repl) {
+                tracing::warn!(%error, "failed to clean up the log of a removed replica");
+            }
+        }
+        Ok(removal)
+    }
+
+    fn prune_log_of_removed_replica(
+        &self,
+        repl: &crate::replication::primary::PrimaryReplication,
+    ) -> RedDBResult<()> {
+        let held_lsns = self.log_positions_in_use()?;
+        for _ in 0..REMOVED_REPLICA_CLEANUPS_MAX {
+            let done = repl
+                .prune_unneeded_log(&held_lsns)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let Some(plan) = self.primary_replica_file_plan_result()? else {
+            return Ok(());
+        };
+        let Some(mut catalog) = self.primary_replica_slot_catalog()? else {
+            return Ok(());
+        };
+        let current_lsn = self
+            .primary_logical_head_lsn()
+            .max(self.replication_commit_lsn());
+        if catalog.retention_floor_lsn().is_none() {
+            // Without a replica the plan keeps every segment. The segments may
+            // not start later than the log itself.
+            let oldest = match &repl.logical_wal_spool {
+                Some(spool) => spool
+                    .oldest_lsn()
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?,
+                None => None,
+            };
+            let floor = oldest.map_or(current_lsn, |lsn| lsn.saturating_sub(1));
+            catalog
+                .upsert(reddb_file::ReplicationSlot::new(
+                    "no-replica-left",
+                    catalog.timeline,
+                    floor,
+                ))
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
+        self.prune_wal_segments_not_in(&plan, &catalog, current_lsn)?;
+        Ok(())
+    }
+
+    /// Positions of forks and of the last online backup, which need the log
+    /// that follows them.
+    fn log_positions_in_use(&self) -> RedDBResult<Vec<u64>> {
+        let mut held_lsns = self.primary_replica_fork_lsns()?;
+        // The next online backup continues where the last one ended, and
+        // fails when records in between are missing.
+        let archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
+        if archived_lsn > 0 && self.db().remote_backend.is_some() {
+            held_lsns.push(archived_lsn);
+        }
+        Ok(held_lsns)
     }
 
     pub fn ack_primary_replica_lsn_and_prune(
@@ -1842,13 +1934,7 @@ impl RedDBRuntime {
             self.prune_primary_replica_wal_segments_at(current_lsn)?;
         }
         if due.spool {
-            let mut held_lsns = self.primary_replica_fork_lsns()?;
-            // The next online backup continues where the last one ended, and
-            // fails when records in between are missing.
-            let archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
-            if archived_lsn > 0 && self.db().remote_backend.is_some() {
-                held_lsns.push(archived_lsn);
-            }
+            let held_lsns = self.log_positions_in_use()?;
             if let Err(error) = repl.maybe_prune_logical_wal_spool(&held_lsns) {
                 tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
             }

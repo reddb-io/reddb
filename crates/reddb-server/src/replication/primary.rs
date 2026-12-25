@@ -1240,6 +1240,19 @@ pub(crate) struct DueLogCleanup {
     _turn: BackgroundPruneGuard,
 }
 
+/// A connected replica asks for new records at least every 30 seconds.
+const REPLICA_GONE_AFTER_MS: u128 = 60_000;
+
+/// What became of the wish to remove a replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicaRemoval {
+    Removed,
+    /// No replica with this name was ever here, or it is removed already.
+    Unknown,
+    /// It asked for records less than a minute ago.
+    Connected,
+}
+
 const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 2_048;
 /// A statement whose records would take more than this waits until the
 /// background worker has written what is before them.
@@ -2512,13 +2525,15 @@ impl PrimaryReplication {
     /// a cursor from a different primary cannot publish future progress.
     /// Reconnects preserve existing progress and do not bump the topology epoch.
     pub fn ensure_replica_registered(&self, id: &str, requested_since_lsn: u64) -> bool {
-        let already = self
-            .replicas
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|r| r.id == id);
-        if already {
+        let known = {
+            let mut replicas = self.replicas.write().unwrap_or_else(|e| e.into_inner());
+            let replica = replicas.iter_mut().find(|r| r.id == id);
+            replica
+                .map(|r| r.last_seen_at_unix_ms = u128::from(crate::utils::now_unix_millis()))
+                .is_some()
+        };
+        // A replica that was removed a moment ago needs a new place in the log.
+        if known && self.has_slot(id) {
             return false;
         }
         let initial_lsn = requested_since_lsn.min(self.current_logical_lsn());
@@ -2544,6 +2559,85 @@ impl PrimaryReplication {
             self.bump_topology_epoch();
         }
         removed
+    }
+
+    fn has_slot(&self, id: &str) -> bool {
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+    }
+
+    /// Forgets a replica that is gone for good, also for the next start: the
+    /// log keeps nothing for it any more. When it comes back, it is a new
+    /// replica, which goes on if the log still has everything it misses, and
+    /// needs a new snapshot otherwise.
+    pub(crate) fn remove_replica(&self, id: &str, now_ms: u128) -> io::Result<ReplicaRemoval> {
+        {
+            let _publication = self
+                .metadata_store
+                .as_ref()
+                .map(|store| store.vault_publication_lock.lock());
+            let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            // No replica can ask for records between the check and the removal.
+            let replicas = self.replicas.write().unwrap_or_else(|e| e.into_inner());
+            // The slot also knows when it was seen before the last start.
+            let seen = replicas
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.last_seen_at_unix_ms)
+                .max(slots.get(id).map(|slot| slot.last_seen_at_unix_ms));
+            if seen.is_some_and(|seen| now_ms.saturating_sub(seen) < REPLICA_GONE_AFTER_MS) {
+                return Ok(ReplicaRemoval::Connected);
+            }
+            let mut kept = slots.clone();
+            kept.remove(id);
+            if seen.is_none() {
+                return Ok(ReplicaRemoval::Unknown);
+            }
+            self.persist_slots_locked(&kept);
+            self.ensure_slot_metadata_durable()?;
+            *slots = kept;
+            let rebuilding = self.rebuild_pins.lock().remove(id).is_some();
+            if let Some(store) = self.metadata_store.as_ref().filter(|_| rebuilding) {
+                super::metadata::write(store, &replica_rebootstrap_proof_key(id), &[])?;
+            }
+        }
+        self.unregister_replica(id);
+        Ok(ReplicaRemoval::Removed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_replica_silent(&self, id: &str) {
+        let mut slots = self.slots.write().expect("slots");
+        slots.get_mut(id).expect("slot").last_seen_at_unix_ms = 0;
+        let mut replicas = self.replicas.write().expect("replicas");
+        let replica = replicas.iter_mut().find(|r| r.id == id);
+        replica.expect("replica").last_seen_at_unix_ms = 0;
+    }
+
+    /// Removes from the log what no replica, backup or position in `held_lsns`
+    /// needs, also when no replica is left. `false` means that another cleanup
+    /// or the writers were in the way: try it again.
+    pub(crate) fn prune_unneeded_log(&self, held_lsns: &[u64]) -> io::Result<bool> {
+        let Some(spool) = &self.logical_wal_spool else {
+            return Ok(true);
+        };
+        let Some(_turn) = self.try_begin_background_prune() else {
+            return Ok(false);
+        };
+        let _ = self.drain_async_projections(false);
+        let needed_from = held_lsns
+            .iter()
+            .copied()
+            .chain(self.retention_floor_lsn())
+            .fold(self.current_logical_lsn(), u64::min);
+        let target = needed_from.saturating_sub(primary_wal_prune_keep_tail());
+        if spool.oldest_lsn()?.is_none_or(|oldest| oldest > target) {
+            return Ok(true);
+        }
+        self.flush_dirty_slots();
+        Ok(self.prune_released_wal_through(target)? > 0)
     }
 
     /// Current topology epoch. Strictly monotonic, bumps on every
@@ -3275,7 +3369,12 @@ impl PrimaryReplication {
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        let slot = slots.get_mut(id)?;
+        let Some(slot) = slots.get_mut(id) else {
+            // It was removed, so the log may have lost what it misses.
+            return oldest_available_lsn
+                .filter(|oldest| *oldest > requested_since_lsn.saturating_add(1))
+                .map(|_| ReplicationSlotInvalidationCause::WalRemoved);
+        };
         if let Some(reason) = slot.invalidation_reason {
             return Some(reason);
         }

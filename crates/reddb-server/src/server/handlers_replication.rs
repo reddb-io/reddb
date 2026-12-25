@@ -373,6 +373,51 @@ impl RedDBServer {
         json_response(200, value)
     }
 
+    /// `DELETE /admin/replication/replicas/:replica`
+    ///
+    /// Forgets a replica that is gone for good, so that the replication log
+    /// keeps nothing for it any more. Refused while the replica is connected.
+    pub(crate) fn handle_admin_replication_remove_replica(&self, replica: &str) -> HttpResponse {
+        use crate::replication::primary::ReplicaRemoval;
+        use crate::runtime::control_events::{EventKind, Outcome};
+
+        if self.runtime.primary_replication().is_none() {
+            return json_error(409, "a replica can only be removed on its primary");
+        }
+        let (outcome, reason) = match self.runtime.remove_replica(replica) {
+            Ok(ReplicaRemoval::Removed) => (Outcome::Allowed, None),
+            Ok(ReplicaRemoval::Unknown) => return json_error(404, "no replica has this name"),
+            Ok(ReplicaRemoval::Connected) => (
+                Outcome::Denied,
+                Some((
+                    409,
+                    "the replica is connected; stop it and try again a minute later".to_string(),
+                )),
+            ),
+            Err(error) => (Outcome::Error, Some((500, error.to_string()))),
+        };
+        if let Err(error) = self.runtime.emit_control_event(
+            EventKind::ReplicationSafety,
+            outcome,
+            "remove_replica",
+            Some(format!("replication:replica:{replica}")),
+            reason.as_ref().map(|(_, text)| text.clone()),
+            Vec::new(),
+        ) {
+            return json_error(500, error.to_string());
+        }
+        if let Some((status, text)) = reason {
+            return json_error(status, text);
+        }
+        let mut object = Map::new();
+        object.insert("ok".to_string(), JsonValue::Bool(true));
+        object.insert(
+            "removed".to_string(),
+            JsonValue::String(replica.to_string()),
+        );
+        json_response(200, JsonValue::Object(object))
+    }
+
     /// POST /replication/snapshot
     ///
     /// Creates a snapshot suitable for bootstrapping a new replica.
@@ -618,6 +663,66 @@ mod tests {
         assert!(body.contains(r#""wal_retention_error":false"#), "{body}");
 
         cleanup_data_path(&data_path);
+    }
+
+    /// B-1099: both copies of the replication log get short, although no
+    /// replica is left that could confirm anything.
+    #[test]
+    fn the_command_removes_a_replica_and_the_log_gets_short() {
+        let data_path = temp_data_path("remove_replica");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
+        )
+        .expect("runtime");
+        let primary = runtime.primary_replication().expect("primary replication");
+        let plan = runtime.primary_replica_file_plan().expect("file plan");
+        let opened = primary.current_logical_lsn();
+        primary.ensure_replica_registered("gone", opened);
+        let append = |first: u64| {
+            for start in (first..first + 8_000).step_by(500) {
+                let mut records: Vec<_> = (start..start + 500)
+                    .map(|lsn| (lsn, vec![7; 200]))
+                    .collect();
+                primary
+                    .try_append_logical_records(&mut records)
+                    .expect("append");
+            }
+        };
+        append(opened + 1);
+        // Far enough that the segments of the first records may go.
+        append(opened + 1_000_000);
+        let first_segment = plan.wal_segment_path(opened + 1);
+        let log_bytes = || {
+            let path = crate::replication::primary::LogicalWalSpool::path_for(&data_path);
+            std::fs::metadata(path).expect("log file").len()
+        };
+        let long = log_bytes();
+        assert!(first_segment.exists());
+
+        let server = RedDBServer::new(runtime.clone());
+        let remove = |replica: &str| server.handle_admin_replication_remove_replica(replica);
+        assert_eq!(remove("other").status, 404);
+        assert_eq!(remove("gone").status, 409);
+        assert_eq!(log_bytes(), long);
+
+        primary.make_replica_silent("gone");
+        let response = remove("gone");
+        let body = String::from_utf8(response.body.to_vec()).expect("body is UTF-8");
+        assert_eq!(response.status, 200, "{body}");
+        assert!(log_bytes() < long / 5, "{} of {long}", log_bytes());
+        assert!(!first_segment.exists());
+        assert_eq!(remove("gone").status, 404);
+
+        drop((server, primary));
+        drop(runtime);
+        cleanup_data_path(&data_path);
+    }
+
+    #[test]
+    fn only_a_primary_removes_a_replica() {
+        let server = RedDBServer::new(replica_waiting_for_rejoin_rewind());
+        let response = server.handle_admin_replication_remove_replica("gone");
+        assert_eq!(response.status, 409);
     }
 
     #[test]

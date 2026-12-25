@@ -427,6 +427,22 @@ paths:
         "412": { description: Remote backend not configured, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "400": { description: Invalid JSON body, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
 
+  /admin/replication/replicas/{replica}:
+    delete:
+      summary: Remove a replica that is gone for good.
+      description: |
+        The primary forgets the replica, and its replication log keeps
+        nothing for it any more. Refused while the replica is connected
+        or was seen less than a minute ago. A replica that comes back
+        later copies the database again if the log no longer has every
+        change that it misses.
+      parameters:
+        - { name: replica, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: The replica is removed }
+        "404": { description: No replica has this name, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: The replica is connected or this is no primary, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
   /admin/status:
     get:
       summary: Full operator state snapshot.
