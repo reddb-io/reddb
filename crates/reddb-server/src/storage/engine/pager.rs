@@ -332,11 +332,11 @@ pub(crate) trait PageOwnershipRecorder: Send + Sync {
     }
     fn detach_free_pages(&self, pages: &[u32]) -> std::io::Result<()>;
     fn retire_pages(&self, pages: &[u32]) -> std::io::Result<()>;
-    /// A page freed while reclamation is deferred: until
-    /// `generation_published` the record may be queued behind
-    /// `flush_page_ownership`; afterwards it must be durable on return.
-    fn retire_deferred_page(&self, page_id: u32) -> std::io::Result<()> {
-        self.retire_pages(&[page_id])
+    /// Pages the next generation no longer needs: until
+    /// `generation_published` the records may be queued behind
+    /// `flush_page_ownership`; afterwards they must be durable on return.
+    fn retire_deferred_pages(&self, pages: &[u32]) -> std::io::Result<()> {
+        self.retire_pages(pages)
     }
     /// The manifest reference of the generation is about to be written.
     fn generation_published(&self) {}
@@ -461,9 +461,9 @@ impl WalBarrier for NativeWalBarrier {
         Ok(())
     }
 
-    fn retire_deferred_page(&self, page_id: u32) -> std::io::Result<()> {
+    fn retire_deferred_pages(&self, pages: &[u32]) -> std::io::Result<()> {
         if let Some(recorder) = self.ownership_recorder()? {
-            recorder.retire_deferred_page(page_id)?;
+            recorder.retire_deferred_pages(pages)?;
         }
         Ok(())
     }

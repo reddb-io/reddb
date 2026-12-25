@@ -1067,22 +1067,27 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
         })
     }
 
-    fn retire_deferred_page(&self, page_id: u32) -> io::Result<()> {
+    fn retire_deferred_pages(&self, pages: &[u32]) -> io::Result<()> {
         if self.published.load(Ordering::Acquire) {
             // A crash from here on finds the generation published and frees
             // exactly the retirements it can read.
-            return self.retire_pages(&[page_id]);
+            return self.retire_pages(pages);
         }
         // An unpublished generation's retirements are not acted on, and the
         // manifest is not written before `flush_page_ownership`. A checkpoint
         // frees a page for every node it replaces; waiting for each record
         // was 284 of the 407 syncs of one that changed 20 small tables.
-        self.coordinator.append_deferred_page_ownership_batch(&[
-            reddb_file::page_ownership_journal::PageOwnershipRecord::Retire {
-                epoch: self.epoch,
-                page_id,
-            },
-        ])
+        let records: Vec<_> = pages
+            .iter()
+            .map(
+                |&page_id| reddb_file::page_ownership_journal::PageOwnershipRecord::Retire {
+                    epoch: self.epoch,
+                    page_id,
+                },
+            )
+            .collect();
+        self.coordinator
+            .append_deferred_page_ownership_batch(&records)
     }
 
     fn generation_published(&self) {
@@ -7337,8 +7342,8 @@ mod tests {
         assert!(!recorder.unpublished_reservation(92), "never reserved");
         let begun = coordinator.fsync_count();
 
-        recorder.retire_deferred_page(70).expect("queue");
-        recorder.retire_deferred_page(71).expect("queue");
+        recorder.retire_deferred_pages(&[70]).expect("queue");
+        recorder.retire_deferred_pages(&[71]).expect("queue");
         assert_eq!(
             coordinator.fsync_count(),
             begun,
@@ -7356,7 +7361,7 @@ mod tests {
             !recorder.unpublished_reservation(90),
             "a published page is double-written again"
         );
-        recorder.retire_deferred_page(72).expect("durable");
+        recorder.retire_deferred_pages(&[72]).expect("durable");
         assert_eq!(
             coordinator.fsync_count(),
             begun + 2,
@@ -7387,6 +7392,82 @@ mod tests {
                 retire(72),
             ]
         );
+    }
+
+    /// A checkpoint records what its catalog releases with the writers
+    /// stopped. The disk is waited for when the catalog is named, and then
+    /// they run again.
+    #[test]
+    fn what_a_catalog_releases_is_durable_when_the_catalog_is_named() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let path = directory.path().join("data.rdb");
+        let wal_path = reddb_file::layout::unified_wal_path(&path);
+        let pager = crate::storage::engine::Pager::open(&path, Default::default())
+            .expect("open native pager");
+        let coordinator = Arc::new(
+            StoreCommitCoordinator::open(
+                &wal_path,
+                DurabilityMode::Strict,
+                GroupCommitOptions::default(),
+            )
+            .expect("open WAL"),
+        );
+        let recorder = Arc::new(
+            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch"),
+        );
+        pager
+            .install_ownership_recorder(recorder)
+            .expect("install recorder");
+        pager
+            .fence_required_capabilities(reddb_file::FILE_CAPABILITY_CATALOG_ROOT)
+            .expect("catalog roots");
+        let page = pager
+            .allocate_page(crate::storage::engine::PageType::Header)
+            .expect("allocate");
+        let root = page.page_id();
+        let digest = reddb_file::page_proof::page_digest(page.as_bytes());
+        pager.write_page(root, page).expect("write the root");
+        pager.sync().expect("sync the root");
+        let released = [root + 1, root + 2];
+        for expected in released {
+            let page = pager
+                .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
+                .expect("allocate");
+            assert_eq!(page.page_id(), expected);
+        }
+        let retired = || {
+            WalReader::open(&wal_path)
+                .expect("read WAL")
+                .iter()
+                .filter_map(|item| match item.expect("WAL record").1 {
+                    WalRecord::PageOwnership {
+                        record:
+                            reddb_file::page_ownership_journal::PageOwnershipRecord::Retire {
+                                page_id,
+                                ..
+                            },
+                    } => Some(page_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let before = coordinator.fsync_count();
+        pager
+            .record_retirement_intent(&released)
+            .expect("record retirement");
+        assert_eq!(
+            coordinator.fsync_count(),
+            before,
+            "the record was waited for with the writers stopped"
+        );
+        pager
+            .publish_manifest_reference(reddb_file::page_proof::PageReference {
+                page_id: root,
+                digest,
+            })
+            .expect("name the catalog");
+        assert_eq!(retired(), released, "the catalog is named without them");
     }
 
     #[test]
