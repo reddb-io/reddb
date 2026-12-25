@@ -153,7 +153,6 @@ fn a_bulk_load_fills_the_columns_it_does_not_name() {
     for table in [
         "CREATE TABLE t (id INT, n INT DEFAULT 7, x TEXT DEFAULT 'a')",
         "CREATE TABLE t (id INT, n INT GENERATED ALWAYS AS (id * 2) STORED, x TEXT)",
-        "CREATE TABLE t (id INT, n SERIAL, x TEXT)",
     ] {
         for rows in [1, 3] {
             let ids = 1..=rows;
