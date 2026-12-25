@@ -2301,6 +2301,8 @@ mod insert_admission_tests;
 mod repair_secrets_tests;
 #[cfg(test)]
 mod secret_storage_tests;
+#[cfg(test)]
+mod short_write_tests;
 mod side_values;
 pub(crate) use index_store::value_to_bytes_cow;
 mod paged_btree_index;
@@ -2433,6 +2435,8 @@ mod text_comparison;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
 mod unique_index_admission;
+#[cfg(test)]
+pub(crate) use unique_index_admission::{KEY_IS_FREE, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;

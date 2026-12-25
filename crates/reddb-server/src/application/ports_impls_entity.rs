@@ -3361,7 +3361,16 @@ impl RedDBRuntime {
             // locks in parallel across cores, holding `row_constraint_lock`
             // ONLY for the ~20 µs hash-probe + segment-append + WAL-enqueue
             // critical section before awaiting coalesced `fdatasync`.
-            if rows_slot.as_ref().is_some_and(|r| r.len() > 1) {
+            // One row of a saved table comes here when only the disk can tell
+            // that its key is new, as for a text key. This writer reads the
+            // disk before it locks.
+            let saved = || {
+                self.db()
+                    .store()
+                    .get_collection(&collection)
+                    .is_some_and(|manager| manager.has_backing())
+            };
+            if rows_slot.as_ref().is_some_and(|r| r.len() > 1) || saved() {
                 let taken_rows = rows_slot.take().expect("rows present");
                 match self.try_create_rows_batch_columnar_parallel(
                     &collection,
@@ -3468,7 +3477,7 @@ impl RedDBRuntime {
         use std::sync::Arc;
 
         let is_primary = self.primary_replication().is_some();
-        if rows.len() <= 1
+        if rows.is_empty()
             || collection.starts_with("red.")
             || self.needs_constraint_publication(collection)
             || self.current_xid().is_some()
@@ -3516,7 +3525,6 @@ impl RedDBRuntime {
         if unique_indexes.len() != 1
             || unique_indexes[0].columns.len() != 1
             || !unique_indexes[0].columns[0].eq_ignore_ascii_case(&pk_rule.columns[0])
-            || idx_store.has_uuid_columns(collection)
             || idx_store.needs_auto_id_index_for_schema(
                 collection,
                 column_names,
@@ -3537,12 +3545,21 @@ impl RedDBRuntime {
         if manager.column_schema().is_none() {
             manager.set_column_schema_if_empty(column_names.as_ref().clone());
         }
-        let Some(target_schema) = manager.column_schema() else {
+        let Some(shared_schema) = manager.column_schema() else {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         };
-        if target_schema.as_slice() != column_names.as_slice() {
+        let target_schema = if shared_schema.as_slice() == column_names.as_slice() {
+            shared_schema
+        } else if shared_schema.len() == column_names.len()
+            && shared_schema.iter().all(|name| column_names.contains(name))
+        {
+            // The same columns in another order: the other writer sorts them.
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
-        }
+        } else {
+            // The shared list is from before an `ADD COLUMN`. These rows keep
+            // their own, as they do in the other writer.
+            Arc::clone(column_names)
+        };
         let schema_epoch = manager.column_schema_epoch();
         let ddl_epoch = self.ddl_epoch();
 
@@ -3551,6 +3568,16 @@ impl RedDBRuntime {
         contract_enforcer.ensure_model(crate::catalog::CollectionModel::TABLE)?;
         let mut rows = rows;
         if !contract_enforcer.normalize_columnar_rows_in_place(column_names, &mut rows)? {
+            return Ok(ParallelColumnarBatchResult::Fallback(rows));
+        }
+        // The keys below go into the index as they are.
+        if idx_store.has_uuid_columns(collection)
+            && rows.iter().filter_map(|row| row.get(pk_slot)).any(|key| {
+                idx_store
+                    .bind_column_value(collection, &pk_rule.columns[0], key)
+                    .is_some()
+            })
+        {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
 
@@ -3581,6 +3608,7 @@ impl RedDBRuntime {
         let mut seen = IntraBatchSeen::MonotonicI64(None);
         let mut pk_buf: Vec<u8> = Vec::with_capacity(n.saturating_mul(8));
         let mut pk_ranges: Vec<(usize, usize)> = Vec::with_capacity(n);
+        let mut pk_stripes = 0u64;
         let mut stack = [0u8; 16];
         let mut key_buf: Vec<u8> = Vec::new();
         for (row_index, row) in rows.iter().enumerate() {
@@ -3718,6 +3746,8 @@ impl RedDBRuntime {
             let enc = crate::runtime::value_to_bytes_cow(val, &mut stack);
             pk_buf.extend_from_slice(&enc);
             pk_ranges.push((start, pk_buf.len()));
+            pk_stripes |=
+                1 << crate::application::collection_contract_enforcer::pk_value_stripe(val);
         }
 
         // Snapshot secondary indexed columns (skipped entirely on PK-only tables).
@@ -3867,6 +3897,10 @@ impl RedDBRuntime {
         // `row_constraint_lock` (`B-35a`) so post-checkpoint batches never hold
         // table locks across B-tree seeks or pin index trees during checkpoints.
         let pk_published_precheck = pk_hash_index.precheck_published_packed(&pk_buf, &pk_ranges);
+        #[cfg(test)]
+        if let Some(pause) = crate::runtime::SAVED_KEYS_READ.take() {
+            pause();
+        }
 
         if hypertable_ts_col_idx.is_some() {
             crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, &entities);
@@ -3878,7 +3912,10 @@ impl RedDBRuntime {
                 &manager,
             );
         let (ids, pending_wal, staged_primary) = {
-            let _constraint_guard = constraint_lock.lock();
+            // The keys are enough: if one of them is in the index, or may be,
+            // the batch goes on to the writer that locks the table. A point
+            // UPDATE keeps its lock while it waits for the disk (B-801).
+            let _constraint_guard = constraint_lock.lock_pk_stripes(pk_stripes);
             let topology_lock = idx_store.collection_topology_lock(collection);
             let _topology_guard = topology_lock.read();
             let drifted = self.ddl_epoch() != ddl_epoch
@@ -4061,12 +4098,12 @@ impl RedDBRuntime {
     /// `FastParamInsertPlan`.
     ///
     /// Normalizes the row outside all locks, hashes the normalized single
-    /// primary key into 1 of 64 stripes (`lock_pk_stripe`), checks the resident
-    /// unique hash pocket with zero heap allocations, enqueues the row into
+    /// primary key into 1 of 64 stripes (`lock_pk_stripe`), checks the unique
+    /// hash pocket with zero heap allocations, enqueues the row into
     /// `WalDurableGrouped`, releases the stripe lock before awaiting the
     /// coalesced `fsync`, and seamlessly falls back to
-    /// `create_rows_batch_columnar_count` on any schema/DDL drift or cold
-    /// backing.
+    /// `create_rows_batch_columnar_count` on any schema/DDL drift, or when a
+    /// saved table cannot rule the key out without reading the disk.
     pub(crate) fn create_single_row_columnar_fast(
         &self,
         plan: &crate::runtime::FastParamInsertPlan,
@@ -4103,95 +4140,103 @@ impl RedDBRuntime {
                 let stripe = pk_val.map_or(0, |v| {
                     crate::application::collection_contract_enforcer::pk_value_stripe(v)
                 });
-                if let Some(manager) = db.store().get_collection(&plan.table) {
-                    if !manager.has_backing() {
-                        let mut row_slot = Some(row);
-                        let (inserted_count, pending_wal) = {
-                            let constraint_lock =
-                                crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(
-                                    &manager,
-                                );
-                            let _stripe_guard = constraint_lock.lock_pk_stripe(stripe);
-                            // Re-verify invariants under `stripe_gate.read()` so
-                            // concurrent DDL / FK / cold-backing transitions are
-                            // strictly linearizable.
-                            let still_valid = self.ddl_epoch() == plan.ddl_epoch
-                                && !self.needs_constraint_publication(&plan.table)
-                                && !manager.has_backing()
-                                && !self.index_store_ref().needs_auto_id_index_for_schema(
-                                    &plan.table,
-                                    &plan.column_names,
-                                    db.store().config().auto_index_id,
-                                );
-                            if still_valid {
-                                let pk_ref = row_slot
-                                    .as_ref()
-                                    .expect("row present")
-                                    .get(pk_spec.col_slot)
-                                    .unwrap_or(&reddb_types::Value::Null);
-                                match self.try_unique_conflict_for_single_pk_pocket(
-                                    &plan.table,
-                                    &pk_spec.pk_hash_pocket,
-                                    &pk_spec.rule.columns[0],
-                                    pk_ref,
-                                ) {
-                                    Some(Ok(Some(_))) => {
-                                        return Err(
-                                            reddb_engine::catalog::enforcement::row_uniqueness_error(
-                                                &pk_spec.rule,
-                                                &plan.table,
-                                            )
-                                            .into(),
-                                        );
-                                    }
-                                    Some(Err(err)) => return Err(err),
-                                    Some(Ok(None)) => {
-                                        let engine = {
-                                            let e = self.mutation_engine();
-                                            if plan.suppress_events {
-                                                e.with_suppress_events()
-                                            } else {
-                                                e
-                                            }
-                                        };
-                                        let taken = row_slot.take().expect("row present");
-                                        let (result, pending) = engine.apply_columnar_with_hints(
-                                            plan.table.clone(),
-                                            std::sync::Arc::clone(&plan.column_names),
-                                            vec![taken],
-                                            crate::runtime::mutation::ColumnarApplyHints {
-                                                skip_contract_unique: true,
-                                                skip_standalone_unique: true,
-                                                constraint_lock_held: true,
-                                                defer_wal_wait: true,
-                                                table_arc: Some(std::sync::Arc::clone(
-                                                    &plan.table_arc,
-                                                )),
-                                                indexed_columns: plan
-                                                    .has_cached_indexed_slots
-                                                    .then_some((
-                                                        plan.indexed_schema.as_slice(),
-                                                        plan.indexed_slots.as_slice(),
-                                                    )),
-                                            },
-                                        )?;
-                                        (Some(result.ids.len()), pending)
-                                    }
-                                    None => (None, None),
+                let has_index_form = pk_val.is_some_and(|key| {
+                    self.index_store_ref()
+                        .bind_column_value(&plan.table, &pk_spec.rule.columns[0], key)
+                        .is_none()
+                });
+                if let Some(manager) = db
+                    .store()
+                    .get_collection(&plan.table)
+                    .filter(|_| has_index_form)
+                {
+                    let mut row_slot = Some(row);
+                    let (inserted_count, pending_wal) = {
+                        let constraint_lock =
+                            crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(
+                                &manager,
+                            );
+                        let _stripe_guard = constraint_lock.lock_pk_stripe(stripe);
+                        // Re-verify invariants under `stripe_gate.read()` so
+                        // concurrent DDL / FK transitions are strictly
+                        // linearizable.
+                        let still_valid = self.ddl_epoch() == plan.ddl_epoch
+                            && !self.needs_constraint_publication(&plan.table)
+                            && !self.index_store_ref().needs_auto_id_index_for_schema(
+                                &plan.table,
+                                &plan.column_names,
+                                db.store().config().auto_index_id,
+                            );
+                        if still_valid {
+                            let pk_ref = row_slot
+                                .as_ref()
+                                .expect("row present")
+                                .get(pk_spec.col_slot)
+                                .unwrap_or(&reddb_types::Value::Null);
+                            match self.try_unique_conflict_for_single_pk_pocket(
+                                &plan.table,
+                                &pk_spec.pk_hash_pocket,
+                                &pk_spec.rule.columns[0],
+                                pk_ref,
+                            ) {
+                                Some(Ok(Some(_))) => {
+                                    return Err(
+                                        reddb_engine::catalog::enforcement::row_uniqueness_error(
+                                            &pk_spec.rule,
+                                            &plan.table,
+                                        )
+                                        .into(),
+                                    );
                                 }
-                            } else {
-                                (None, None)
+                                Some(Err(err)) => return Err(err),
+                                Some(Ok(None)) => {
+                                    #[cfg(test)]
+                                    if let Some(pause) = crate::runtime::KEY_IS_FREE.take() {
+                                        pause();
+                                    }
+                                    let engine = {
+                                        let e = self.mutation_engine();
+                                        if plan.suppress_events {
+                                            e.with_suppress_events()
+                                        } else {
+                                            e
+                                        }
+                                    };
+                                    let taken = row_slot.take().expect("row present");
+                                    let (result, pending) = engine.apply_columnar_with_hints(
+                                        plan.table.clone(),
+                                        std::sync::Arc::clone(&plan.column_names),
+                                        vec![taken],
+                                        crate::runtime::mutation::ColumnarApplyHints {
+                                            skip_contract_unique: true,
+                                            skip_standalone_unique: true,
+                                            constraint_lock_held: true,
+                                            defer_wal_wait: true,
+                                            table_arc: Some(std::sync::Arc::clone(&plan.table_arc)),
+                                            indexed_columns: plan
+                                                .has_cached_indexed_slots
+                                                .then_some((
+                                                    plan.indexed_schema.as_slice(),
+                                                    plan.indexed_slots.as_slice(),
+                                                )),
+                                        },
+                                    )?;
+                                    (Some(result.ids.len()), pending)
+                                }
+                                None => (None, None),
                             }
-                        };
-                        // Stripe lock is dropped before awaiting the coalesced WAL fsync.
-                        if let Some(pending) = pending_wal {
-                            self.complete_pending_single_row_commit(pending)?;
+                        } else {
+                            (None, None)
                         }
-                        if let Some(count) = inserted_count {
-                            return Ok(count);
-                        }
-                        row = row_slot.expect("row retained on fallback");
+                    };
+                    // Stripe lock is dropped before awaiting the coalesced WAL fsync.
+                    if let Some(pending) = pending_wal {
+                        self.complete_pending_single_row_commit(pending)?;
                     }
+                    if let Some(count) = inserted_count {
+                        return Ok(count);
+                    }
+                    row = row_slot.expect("row retained on fallback");
                 }
             }
         }
