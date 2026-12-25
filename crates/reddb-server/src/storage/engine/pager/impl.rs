@@ -951,6 +951,42 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_header_sync_stops_later_writes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let pager = Pager::open(
+            directory.path().join("data.rdb"),
+            PagerConfig {
+                double_write: false,
+                ..Default::default()
+            },
+        )
+        .expect("pager");
+        let first = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate")
+            .page_id();
+        pager.write_page(first, versioned(first, 1)).expect("write");
+        pager.sync().expect("publish");
+
+        // A new page changes the header too. Its sync comes after the page and
+        // is the only one, so it stands for both.
+        let second = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate")
+            .page_id();
+        pager
+            .write_page(second, versioned(second, 2))
+            .expect("write");
+        crate::storage::engine::pager::test_fail_pager_sync_after(0);
+        let error = pager.sync().expect_err("the injected failure is reported");
+        assert!(error.to_string().contains("injected pager"), "{error}");
+
+        assert!(pager.check_writeback_available().is_err());
+        assert!(pager.write_page(second, versioned(second, 3)).is_err());
+        assert!(pager.sync().is_err());
+    }
+
+    #[test]
     fn a_miss_reads_the_published_page_while_another_thread_holds_the_epoch() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("data.rdb");
