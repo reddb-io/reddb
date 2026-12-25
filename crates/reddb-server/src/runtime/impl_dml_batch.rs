@@ -82,7 +82,7 @@ impl RedDBRuntime {
             )
         };
         // Lock order remains topology, row RMW, then store publication.
-        let _publication = store.vault_publication_lock.lock();
+        let mut store_lock = Some(store.vault_publication_lock.lock());
         let active_xid = self.current_xid();
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
@@ -378,11 +378,29 @@ impl RedDBRuntime {
                 active_xid,
                 row_locks,
             );
+            let wait_unlocked = active_xid.is_none()
+                && physical_delete_ids.is_empty()
+                && !super::delete_publication::is_captured()
+                && !published
+                && !versioned_collection
+                && self.may_wait_unlocked(collection);
+            if wait_unlocked {
+                publication.begin_confirming();
+            }
             let persistence = (|| -> RedDBResult<Vec<UnifiedEntity>> {
                 let entities = publication.apply()?;
                 // Never dirty tree pages before this batch has durable WAL.
                 // Checkpoint and WAL replay merge the resident replacements.
-                self.persist_delete_postimages(collection, &entities)?;
+                if wait_unlocked {
+                    match self.queue_delete_postimages(collection, &entities)? {
+                        Some(pending) => {
+                            publication.complete(pending, || drop(store_lock.take()))?;
+                        }
+                        None => publication.already_written(),
+                    }
+                } else {
+                    self.persist_delete_postimages(collection, &entities)?;
+                }
                 Ok(entities)
             })();
             let entities = match persistence {

@@ -1545,6 +1545,9 @@ impl RedDBRuntime {
                     .ok_or_else(|| crate::RedDBError::NotFound(old_version.id.to_string()))?;
                 let previous_xmax =
                     epoch.map_or(old_version.xmax, |epoch| old_version.branch_xmax(epoch));
+                // An `UPDATE` in a transaction holds no row lock. The row of a
+                // deletion that waits for the disk is not its row to replace.
+                self.snapshot_manager().await_confirmed(previous_xmax);
                 // A stale transaction can stage its replacement for conflict detection,
                 // but changing a committed xmax would expose history to fresh readers.
                 if previous_xmax != 0 && previous_xmax != item.entity.xmin {

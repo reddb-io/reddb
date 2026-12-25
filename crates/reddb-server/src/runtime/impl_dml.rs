@@ -222,6 +222,15 @@ impl RedDBRuntime {
                         "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
                     )));
                 }
+                // The entry of a deleted row stays until its deletion is
+                // confirmed, and after a kill.
+                if !self.snapshot_manager().row_reserves_unique_key(
+                    conflicting_xid,
+                    entity.xmax,
+                    &self.own_transaction_xids(),
+                ) {
+                    return Ok(None);
+                }
                 return Ok(Some(entity.logical_id()));
             }
             Ok(None)
