@@ -3,95 +3,38 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 defaults:
   run:
     shell: bash
 jobs:
-  build:
-    name: Joined head, built like a release
+  why:
+    name: Why a save keeps its writers
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { targets: x86_64-unknown-linux-gnu, components: llvm-tools-preview }
       - uses: ./.github/actions/install-protoc
         with: { version: '28.3' }
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - name: Build
+      - name: Build with the reasons
         env:
           CARGO_INCREMENTAL: 0
-          CARGO_BUILD_JOBS: 4
+          CARGO_TERM_COLOR: never
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           set -euo pipefail
-          PGO_DIR="$RUNNER_TEMP/pgo-data-linux-x86_64"
-          PGO_GEN_TARGET="$RUNNER_TEMP/pgo-gen-target-linux-x86_64"
-          rm -rf "$PGO_DIR" "$PGO_GEN_TARGET"
-          mkdir -p "$PGO_DIR"
-          rustup component add llvm-tools-preview
-          LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f -print -quit)"
-          test -x "$LLVM_PROFDATA"
-
-          echo "=== PGO Pass 1: instrumented build (x86_64-unknown-linux-gnu) ==="
-          CARGO_TARGET_DIR="$PGO_GEN_TARGET" \
-            CARGO_PROFILE_RELEASE_LTO=false \
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-            CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
-            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
-            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
-            cargo build --locked --release --target x86_64-unknown-linux-gnu --bin red
-
-          echo "=== PGO Clean-Room Training (x86_64-unknown-linux-gnu) ==="
-          python3 scripts/ci/pgo-train.py \
-            "$PGO_GEN_TARGET/x86_64-unknown-linux-gnu/release/red" \
-            --profile-dir "$PGO_DIR" \
-            --require-profraw
-
-          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR"/*.profraw
-          test -s "$PGO_DIR/merged.profdata"
-          rm -rf "$PGO_GEN_TARGET"
-
-          echo "=== PGO Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, profile-use) ==="
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
-            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
-            cargo build --locked --profile release-pgo --target x86_64-unknown-linux-gnu --bin red
-          cp target/x86_64-unknown-linux-gnu/release-pgo/red red
-          strip --strip-all -R .comment -R '.note*' red
-          sha256sum red
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: red-joined-pgo, path: red, retention-days: 30 }
-  mix:
-    name: Goal of the joined head, ${{ matrix.name }}
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: joined first, slug: a, order: "joined=./red-joined v28=./red-v28" }
-          - { name: v28 first, slug: b, order: "v28=./red-v28 joined=./red-joined" }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+          python3 .github/rights/why.py
+          cargo build --locked --profile release-fast --bin red > build.txt 2>&1 || { grep -E -A20 "^error" build.txt | head -150; exit 1; }
+          cp target/release-fast/red red-joined
       - name: Measure
         env:
-          GH_TOKEN: ${{ github.token }}
           PERF: "true"
           PYTHONIOENCODING: utf8
         run: |
           set -euo pipefail
           rustc --edition 2021 -O -o forms .github/rights/forms.rs
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-joined-pgo -D dj; mv dj/red red-joined
-          gh run download 51780050097 -R reddb-io/reddb -n linux-x86_64 -D d28
-          found=$(find d28 -type f -exec sha256sum {} + | awk '$1=="b78b7a1a7083ad9222f0d9179594a2c3b97fabcd25f3bbe59191a0882bf970a1"{print $2}' | head -1)
-          test -n "$found"
-          cp "$found" red-v28
-          chmod +x red-*; sha256sum red-*; ./red-v28 --version; ./red-joined --version
-          lscpu | grep "Model name"; df -T . | tail -1
-          python3 -u .github/rights/slow1045.py ./forms 2 ${{ matrix.order }} 2>&1 | tee result.txt
+          lscpu | grep "Model name"
+          python3 -u .github/rights/slow1045.py ./forms 2 joined=./red-joined 2>&1 | tee result.txt
           grep -q '^END' result.txt
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "logs-goal-${{ matrix.slug }}", path: result.txt, retention-days: 30, if-no-files-found: ignore }

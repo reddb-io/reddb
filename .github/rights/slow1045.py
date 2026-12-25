@@ -201,6 +201,26 @@ def saves(since):
                             slices=slices, slices_ms=sliced_ms, slices_longest_ms=round(sliced_max, 1), all_ms=sum(held) + sliced_ms)
 
 
+def why(since):
+    """For each kind of save: how many, how many released, and what stood in the way of the others."""
+    kinds, begun = {}, {}
+    for line in [re.sub(r"\x1b\[[0-9;]*m", "", l) for l in open(WORK + "/log", errors="replace")][since:]:
+        at = dict(re.findall(r"(\w+)=(\S+)", line))
+        if "WHY save begins" in line:
+            key = f"volume {at['is_volume_delta']}, writer's own {at['owned']}, thread {at['thread']}"
+            begun[key] = begun.get(key, 0) + 1
+        elif "WHY early release" in line:
+            reasons = ["released"] if at["released"] == "true" else (
+                ["not asked"] * (at["asked"] != "true") + ["log not cut"] * (at["whole_log"] != "true")
+                + ["left out for a reader"] * (at["deferred_tables"] != "0") + ["open rows"] * (at["open_tables"] != "0"))
+            key = " + ".join(reasons) or "a base is busy"
+            kinds.setdefault(key, []).append((int(at["open_tables"]), int(at["open_rows_max"])))
+    for key, n in sorted(begun.items(), key=lambda x: -x[1]):
+        print(f"WHY   {n:4} saves begun: {key}", flush=True)
+    for key, found in sorted(kinds.items(), key=lambda x: -len(x[1])):
+        print(f"WHY   {len(found):4} saves: {key}; tables with open rows {statistics.median(f[0] for f in found):.0f}, at most {max(f[1] for f in found)} in one", flush=True)
+
+
 def size(process):
     files = {f: round(os.path.getsize(os.path.join(d, f)) / 1e6) for d, _, fs in os.walk(WORK) for f in fs if os.path.getsize(os.path.join(d, f)) > 2e6}
     rss = next(int(l.split()[1]) // 1024 for l in open(f"/proc/{process.pid}/status") if l.startswith("VmRSS"))
@@ -212,7 +232,7 @@ STEPS = [("load, not measured", "0,100"), ("mix", "15,10"), ("mix, 45 s", "15,10
          ("mix after both", "15,10"), ("mix after a restart", "15,10"), ("UPDATE after a restart", "100,0")]
 SECONDS = {"load, not measured": 40, "mix, 45 s": 45, "UPDATE": 30, "INSERT": 30}
 names = list(programs)
-for turn, name in enumerate(names + names[::-1]):
+for turn, name in enumerate(names):
     red = programs[name]
     shutil.rmtree(WORK, True)
     print("PROGRAM", turn, name, subprocess.run([red, "--version"], capture_output=True, text=True).stdout.strip()[:200], flush=True)
@@ -229,6 +249,8 @@ for turn, name in enumerate(names + names[::-1]):
             print("  started again in", round(time.time() - began, 1), "s", flush=True)
         result, all_ = run(process, token, load, 48, SECONDS.get(step, 20), first, form="$1")
         first += all_
+        print("WHY", step, flush=True)
+        why(read)
         read, text = saves(read)
         result["saves"] = text
         result["held_share"] = round(text["all_ms"] / 10 / SECONDS.get(step, 20), 1)
@@ -250,9 +272,4 @@ for step, _ in STEPS:
     for name in names:
         rs = found[step, name]
         print(f"{step:28} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']} held {r['held_share']}% {r['saves']}" for r in rs), flush=True)
-print("GOAL against v28: mix at least 1.3, UPDATE at least 1, longest hold below 100 ms, holds below 10% of the time")
-for step, _ in STEPS[1:]:
-    pairs = [b["per_s"] / a["per_s"] for a, b in zip(found[step, "v28"], found[step, "joined"])]
-    longest = [max(r["saves"]["longest_ms"], r["saves"]["slices_longest_ms"]) for r in found[step, "joined"]]
-    print(f"{step:28} times v28 " + "  ".join(f"{p:.2f}" for p in pairs) + f"  longest {longest} ms, held {[r['held_share'] for r in found[step, 'joined']]} %", flush=True)
 print("END", flush=True)
