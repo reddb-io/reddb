@@ -23,8 +23,16 @@ thread_local! {
     static CACHED_PAGES_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// While this lives, a page that is not cached is an error on this thread
-/// instead of a read from the disk. For a thread that must not wait, such as
+/// From this mean time of a page read on, a thread that must not wait leaves
+/// the read to another one. Well above what the change of thread costs: a fast
+/// disk answers sooner than the other thread starts.
+const SLOW_PAGE_READ_NANOS: u64 = 200_000;
+/// A longer read counts as this one, so a single one does not make a disk slow.
+#[cfg(not(target_arch = "wasm32"))]
+const PAGE_READ_NANOS_MAX: u64 = 2_000_000;
+
+/// While this lives and the disk is slow, a page that is not cached is an error
+/// on this thread instead of a read. For a thread that must not wait, such as
 /// one that serves many connections: it leaves the work to another one.
 ///
 /// Code between the caller and the pager may take a failed read for an absent
@@ -46,7 +54,7 @@ impl CachedPagesOnly {
         CACHED_PAGES_ONLY.with(|only| only.get().is_some())
     }
 
-    /// Whether a page was not in the cache since [`Self::install`].
+    /// Whether a page was refused since [`Self::install`].
     pub fn missed(&self) -> bool {
         Self::page_missed()
     }
@@ -364,6 +372,9 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     /// Evicted dirty images that have reached the file. Equal to the cache's
     /// count of dirty evictions when none is between the cache and the file.
     evictions_written: AtomicU64,
+    /// Running mean of the time that one page takes to come from the file.
+    /// Reads of sequential scans do not count: they cost less than others.
+    page_read_nanos: AtomicU64,
     /// Excludes page ownership changes while a host publishes an epoch.
     /// Reentrant so the publishing thread can use ordinary pager methods.
     ownership_mutations: parking_lot::ReentrantMutex<()>,
@@ -462,6 +473,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             freelist: RwLock::new(FreeList::new()),
             deferred_reclamation: Mutex::new(DeferredPageReclamation::default()),
             evictions_written: AtomicU64::new(0),
+            page_read_nanos: AtomicU64::new(0),
             ownership_mutations: parking_lot::ReentrantMutex::new(()),
             allocation_reused: std::sync::atomic::AtomicBool::new(false),
             allocation_fence_pending: std::sync::atomic::AtomicBool::new(false),
@@ -1416,23 +1428,59 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.read_page_after_cache_miss(page_id, verify, strategy)
     }
 
+    /// Two threads may lose one of their values: it is only an estimate.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_page_read(&self, time: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let time = u64::try_from(time.as_nanos())
+            .unwrap_or(PAGE_READ_NANOS_MAX)
+            .min(PAGE_READ_NANOS_MAX);
+        let mean = self.page_read_nanos.load(Relaxed);
+        if mean != u64::MAX {
+            self.page_read_nanos
+                .store(mean - mean / 16 + time / 16, Relaxed);
+        }
+    }
+
+    /// From now on this pager takes its disk for a slow one.
+    #[doc(hidden)]
+    pub fn assume_slow_disk_for_test(&self) {
+        self.page_read_nanos
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn read_page_after_cache_miss(
         &self,
         page_id: u32,
         verify: bool,
         mut strategy: Option<&mut RingBufferContext>,
     ) -> Result<Option<(Page, bool)>, PagerError> {
-        if CachedPagesOnly::active() {
+        if CachedPagesOnly::active()
+            && self
+                .page_read_nanos
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= SLOW_PAGE_READ_NANOS
+        {
             CACHED_PAGES_ONLY.with(|only| only.set(Some(true)));
             return Err(PagerError::Io(std::io::ErrorKind::WouldBlock.into()));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let single = strategy.is_none();
         let read = || {
             super::scan_metrics::record(|m| m.file_page_reads += 1);
-            if verify {
-                return self.read_page_raw(page_id);
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = single.then(std::time::Instant::now);
+            let page = if verify {
+                self.read_page_raw(page_id)
+            } else {
+                // The same byte I/O without a page CRC check.
+                self.read_page_raw_no_checksum(page_id)
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(started) = started {
+                self.note_page_read(started.elapsed());
             }
-            // The same byte I/O without a page CRC check.
-            self.read_page_raw_no_checksum(page_id)
+            page
         };
 
         // A miss can evict and write dirty pages. Keep cache publication
@@ -3424,6 +3472,67 @@ mod positional_io_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_thread_that_must_not_wait_reads_from_a_fast_disk_only() {
+        use reddb_file::{OpenMode, StdVfs, Vfs};
+        use std::time::Duration;
+
+        let guard = TempFileGuard::new("slow-disk");
+        let open = |create| {
+            Pager::open_owned(
+                StdVfs
+                    .open(&guard.0, OpenMode::create_keep())
+                    .expect("open file"),
+                guard.0.clone(),
+                PagerConfig::default(),
+                NoWal,
+                create,
+            )
+            .expect("open pager")
+        };
+        let pager = open(true);
+        let pages: Vec<u32> = (0..4)
+            .map(|_| {
+                let id = pager
+                    .allocate_page(PageType::BTreeLeaf)
+                    .expect("allocate page")
+                    .page_id();
+                pager
+                    .write_page(id, pattern_page(id, 1))
+                    .expect("write page");
+                id
+            })
+            .collect();
+        pager.sync().expect("sync");
+        drop(pager);
+
+        let pager = open(false);
+        // The real reads of this test must not decide.
+        let after_reads_of = |micros| {
+            for _ in 0..200 {
+                pager.note_page_read(Duration::from_micros(micros));
+            }
+        };
+        let read = |page: u32| {
+            let cached_only = CachedPagesOnly::install();
+            let result = pager.read_page(page);
+            assert_eq!(result.is_err(), cached_only.missed());
+            result.is_ok()
+        };
+        after_reads_of(10);
+        assert!(read(pages[0]), "a fast disk");
+        after_reads_of(10);
+        pager.note_page_read(Duration::from_secs(5));
+        assert!(read(pages[1]), "one long read says nothing about the disk");
+        after_reads_of(1_000);
+        assert!(!read(pages[2]), "a slow disk");
+        assert!(read(pages[0]), "a cached page");
+        pager.read_page(pages[2]).expect("a thread that may wait");
+        after_reads_of(10);
+        assert!(read(pages[3]), "the disk is fast again");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

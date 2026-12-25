@@ -1881,8 +1881,8 @@ impl RedDBRuntime {
     }
 
     /// A read by one key for a thread that must not wait: `None` when a page
-    /// is not cached or the rows are large. Then nothing was answered, and the
-    /// caller runs the statement on a thread that may wait.
+    /// has to come from a slow disk or the rows are large. Then nothing was
+    /// answered, and the caller runs the statement on a thread that may wait.
     pub(crate) fn try_point_read_from_memory(
         &self,
         query: &str,
@@ -7665,6 +7665,8 @@ mod tests {
                 );
                 rt = RedDBRuntime::with_options(options.clone()).expect("reopen");
                 rt.stop_background_tasks_for_test();
+                let store = rt.db().store();
+                store.pager().expect("pager").assume_slow_disk_for_test();
                 // Many clients read at once right after the start: some find
                 // a page in memory, some leave the read to another thread.
                 let start = std::sync::Barrier::new(16);
