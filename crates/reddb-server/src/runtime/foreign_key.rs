@@ -5,6 +5,17 @@ use reddb_engine::transaction::read::{entity_visibility_check, SnapshotContext};
 use reddb_types::{Constraint, ConstraintType, TableDef};
 use std::collections::HashSet;
 
+#[cfg(test)]
+thread_local! {
+    /// Rows that the checks of this thread have read to find keys.
+    static ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn row_read() {
+    #[cfg(test)]
+    ROWS_READ.with(|count| count.set(count.get() + 1));
+}
+
 fn keys(contract: &CollectionContract) -> impl Iterator<Item = &Constraint> {
     contract
         .table_def
@@ -417,6 +428,7 @@ impl RedDBRuntime {
         super::function_budget::try_scan_result(
             |visit| manager.try_for_each_entity(max_bytes, visit),
             |entity| {
+                row_read();
                 if (changed != Some(table) || !removed.contains(&entity.id))
                     && entity_visibility_check(snapshot, entity)
                 {
@@ -590,6 +602,7 @@ impl RedDBRuntime {
                     super::function_budget::try_scan_result(
                         |visit| children.try_for_each_entity(child_bytes, visit),
                         |entity| {
+                            row_read();
                             if entity_visibility_check(&snapshot, entity)
                                 && !seen.contains(&entity.id)
                                 && reference_key(entity, &key.columns, child_bytes)?
@@ -658,6 +671,9 @@ fn reference_key(
         },
     )?)
 }
+
+#[cfg(test)]
+mod reads;
 
 #[cfg(test)]
 mod tests {
