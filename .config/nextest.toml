@@ -95,9 +95,11 @@ threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
 
 # CI profile: fail on the first execution so intermittent regressions stay
-# visible. Keep the hard per-test timeout and the runner's JUnit report.
+# visible. Keep a hard per-test timeout and the runner's JUnit report. It is
+# twice the local one: public runners differ by a factor of two, and about
+# thirty tests need 45 to 72 s on a fast one.
 [profile.ci]
-slow-timeout = { period = "60s", terminate-after = 2 }
+slow-timeout = { period = "60s", terminate-after = 4 }
 retries = 0
 # Run every test even after one fails. Stopping at the first failure hid the
 # rest of the red tests behind it and made each CI cycle report one at a time.
@@ -116,7 +118,7 @@ retries = 0
 
 # Building a 200-table persistent catalog is intentionally CPU- and I/O-heavy.
 # Give this one overflow-chain regression exclusive access to the public runner
-# and a larger hard timeout; every other test keeps the 120-second ceiling.
+# and a larger hard timeout; every other test keeps the ordinary ceiling.
 [[profile.ci.overrides]]
 filter = 'test(massive_catalog_forces_meta_overflow_chain)'
 threads-required = "num-cpus"
