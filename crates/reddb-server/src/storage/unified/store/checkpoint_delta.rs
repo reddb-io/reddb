@@ -369,11 +369,12 @@ pub(super) fn delta_fits(changed: usize, indexes: usize, limits: PostingLimits) 
 /// A checkpoint costs the same few hundred milliseconds however few rows
 /// changed, so on a busy table fewer and larger ones leave more time to the
 /// writers. They also keep more pages and WAL in memory, about 5 KiB for each
-/// row, and hold the writers longer each time. One row per 128 KiB of the
-/// budget keeps that near 4% of it: 16,384 rows up to 2 GiB of memory,
-/// `DELTA_ROWS_MOST` from 8 GiB on.
+/// row, and hold the writers longer each time. One row per 16 KiB of the
+/// budget keeps that below a third of it: 16,384 rows up to 256 MiB of memory,
+/// `DELTA_ROWS_MOST` from 1 GiB on. A full copy, which fewer rows lead to
+/// sooner, takes more.
 fn delta_rows_planned(memory: Option<u64>) -> usize {
-    const MEMORY_PER_ROW: u64 = 128 * 1024;
+    const MEMORY_PER_ROW: u64 = 16 * 1024;
     let rows = memory.unwrap_or(0) / MEMORY_PER_ROW;
     usize::try_from(rows).unwrap_or(usize::MAX).clamp(
         crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
@@ -3920,9 +3921,9 @@ mod tests {
             (None, 16_384),
             (Some(0), 16_384),
             (Some(256 * MIB), 16_384),
-            (Some(2048 * MIB), 16_384),
-            (Some(4096 * MIB), 32_768),
-            (Some(6144 * MIB), 49_152),
+            (Some(512 * MIB), 32_768),
+            (Some(768 * MIB), 49_152),
+            (Some(1024 * MIB), 65_536),
             (Some(8192 * MIB), 65_536),
             (Some(256 * 1024 * MIB), 65_536),
             (Some(u64::MAX), 65_536),
@@ -3940,8 +3941,10 @@ mod tests {
             );
             // The index entries are limited by the segments' share of the
             // budget, on a server two fifths of it.
-            let share = memory.map(|bytes| bytes / 5 * 2);
-            assert!(delta_fits(rows, 5, PostingLimits::for_memory(share)));
+            let limits = PostingLimits::for_memory(memory.map(|bytes| bytes / 5 * 2));
+            let planned = rows.min(limits.rows(5, PostingLimits::ENTRY_BYTES));
+            assert!(planned >= 16_384, "{memory:?}: {planned}");
+            assert!(delta_fits(planned, 5, limits));
         }
     }
 
