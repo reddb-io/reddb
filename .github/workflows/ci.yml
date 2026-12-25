@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  new:
-    name: Still with the repair
+  three:
+    name: Three tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 5955dba5f2e4da7e60c10f593c72c1aedf0562b9
+          ref: 1a24051fb5b7be44edced976b5b277ffb5c049f7
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,17 +37,14 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: gdb
+      - name: Routes and points
         if: always()
-        run: 'command -v gdb || (sudo apt-get update -qq && sudo apt-get install -y -qq gdb)'
-      - name: Build
+        run: for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib  -E 'test(every_writing_route_waits_for_the_commit_policy) | test(a_wrong_row_stops_the_whole_insert)'; done; true
+      - name: Eight writers
         if: always()
-        run: 'B=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json 2>/dev/null | jq -r ''select(.executable != null and .target.kind[0] != "bin") | .executable'' | tail -1); echo BIN $B; echo $B > bin.txt; test -x $B'
-      - name: Forty times
-        if: always()
-        run: 'echo IyEvYmluL2Jhc2gKIyBzdGlsbC5zaCBCSU5BUlkgUlVOUyAgIHRoZSB2aWV3IHRlc3QgUlVOUyB0aW1lczsga2VlcHMgdGhlIHN0YWNrcyBvZiByb3VuZHMgaW4gd2hpY2ggYSBTRUxFQ1QgdG9vayBsb25nZXIgdGhhbiAyLjUgcwpUPXJ1bnRpbWU6OmxvY2tfb3JkZXI6OmNoYW5nZXNfYmVzaWRlX3dyaXRlczo6dmlld3NfZGVmaW5lZF90d2ljZV9hdF9vbmNlOyBuPTAKZm9yIGkgaW4gJChzZXEgJDIpOyBkbwogICIkMSIgLS1leGFjdCAkVCAtLW5vY2FwdHVyZSA+b3V0IDI+JjEgJiBwPSQhCiAgc2xlZXAgMjsgZm9yIGQgaW4gMSAyOyBkbyBzdWRvIGdkYiAtcCAkcCAtYmF0Y2ggLWV4ICd0aHJlYWQgYXBwbHkgYWxsIGJ0IDYwJyA+cy4kZCAyPi9kZXYvbnVsbDsgc2xlZXAgMTsgZG9uZQogIHdhaXQgJHAKICByZWFkPSQoZ3JlcCAnVElNRSBjbGllbnQgWzQ1XScgb3V0IHwgc2VkICdzLy4qbG9uZ2VzdCBcKFswLTldKlwpIG1zLiovXDEvJyB8IHNvcnQgLW4gfCB0YWlsIC0xKQogIGRkbD0kKGdyZXAgJ1RJTUUgY2xpZW50IFswMV0nIG91dCB8IHNlZCAncy8uKmxvbmdlc3QgXChbMC05XSpcKSBtcy4qL1wxLycgfCBzb3J0IC1uIHwgdGFpbCAtMSkKICBlY2hvICJST1VORCAkaTogbG9uZ2VzdCBTRUxFQ1QgJHJlYWQgbXMsIGxvbmdlc3QgQ1JFQVRFIG9yIERST1AgJGRkbCBtcywgJChncmVwICdjbGllbnQgWzAtNV06JyBvdXQgfCBzZWQgJ3MvY2xpZW50IC8vOyBzLyBzdGF0ZW1lbnRzLy8nIHwgdHIgJ1xuJyAnICcpIgogIGlmIFsgIiR7cmVhZDotMH0iIC1ndCAyNTAwIF07IHRoZW4gbj0kKChuKzEpKTsgaWYgWyAkbiAtbGUgMiBdOyB0aGVuCiAgICBncmVwIFRJTUUgb3V0OyBmb3IgZCBpbiAxIDI7IGRvIGVjaG8gIiMjIyMjIHJvdW5kICRpLCBzdGFja3MgJGQiOyBncmVwIC12ICdeXFtOZXdcfF53YXJuaW5nJyBzLiRkIHwgY3V0IC1jMS0yNDA7IGRvbmU7IGZpOyBmaQpkb25lCmVjaG8gIj09PSByb3VuZHMgd2l0aCBhIFNFTEVDVCBhYm92ZSAyLjUgczogJG4gb2YgJDIiCg== | base64 -d > still.sh; bash still.sh $(cat bin.txt) 40'
-  v29:
-    name: Still on v29
+        run: for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib  --no-capture -E 'test(eight_writers_read_what_their_snapshot_holds)'; done; true
+  old:
+    name: Routes on v29
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -55,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 0f21858cc5f9e7e828a9cf4dbeab584e9a56f4c7
+          ref: 360bab5744c76e0cfb9584aebbf5bad2d39ff497
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -73,12 +70,6 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: gdb
+      - name: Routes
         if: always()
-        run: 'command -v gdb || (sudo apt-get update -qq && sudo apt-get install -y -qq gdb)'
-      - name: Build
-        if: always()
-        run: 'B=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json 2>/dev/null | jq -r ''select(.executable != null and .target.kind[0] != "bin") | .executable'' | tail -1); echo BIN $B; echo $B > bin.txt; test -x $B'
-      - name: Forty times
-        if: always()
-        run: 'echo IyEvYmluL2Jhc2gKIyBzdGlsbC5zaCBCSU5BUlkgUlVOUyAgIHRoZSB2aWV3IHRlc3QgUlVOUyB0aW1lczsga2VlcHMgdGhlIHN0YWNrcyBvZiByb3VuZHMgaW4gd2hpY2ggYSBTRUxFQ1QgdG9vayBsb25nZXIgdGhhbiAyLjUgcwpUPXJ1bnRpbWU6OmxvY2tfb3JkZXI6OmNoYW5nZXNfYmVzaWRlX3dyaXRlczo6dmlld3NfZGVmaW5lZF90d2ljZV9hdF9vbmNlOyBuPTAKZm9yIGkgaW4gJChzZXEgJDIpOyBkbwogICIkMSIgLS1leGFjdCAkVCAtLW5vY2FwdHVyZSA+b3V0IDI+JjEgJiBwPSQhCiAgc2xlZXAgMjsgZm9yIGQgaW4gMSAyOyBkbyBzdWRvIGdkYiAtcCAkcCAtYmF0Y2ggLWV4ICd0aHJlYWQgYXBwbHkgYWxsIGJ0IDYwJyA+cy4kZCAyPi9kZXYvbnVsbDsgc2xlZXAgMTsgZG9uZQogIHdhaXQgJHAKICByZWFkPSQoZ3JlcCAnVElNRSBjbGllbnQgWzQ1XScgb3V0IHwgc2VkICdzLy4qbG9uZ2VzdCBcKFswLTldKlwpIG1zLiovXDEvJyB8IHNvcnQgLW4gfCB0YWlsIC0xKQogIGRkbD0kKGdyZXAgJ1RJTUUgY2xpZW50IFswMV0nIG91dCB8IHNlZCAncy8uKmxvbmdlc3QgXChbMC05XSpcKSBtcy4qL1wxLycgfCBzb3J0IC1uIHwgdGFpbCAtMSkKICBlY2hvICJST1VORCAkaTogbG9uZ2VzdCBTRUxFQ1QgJHJlYWQgbXMsIGxvbmdlc3QgQ1JFQVRFIG9yIERST1AgJGRkbCBtcywgJChncmVwICdjbGllbnQgWzAtNV06JyBvdXQgfCBzZWQgJ3MvY2xpZW50IC8vOyBzLyBzdGF0ZW1lbnRzLy8nIHwgdHIgJ1xuJyAnICcpIgogIGlmIFsgIiR7cmVhZDotMH0iIC1ndCAyNTAwIF07IHRoZW4gbj0kKChuKzEpKTsgaWYgWyAkbiAtbGUgMiBdOyB0aGVuCiAgICBncmVwIFRJTUUgb3V0OyBmb3IgZCBpbiAxIDI7IGRvIGVjaG8gIiMjIyMjIHJvdW5kICRpLCBzdGFja3MgJGQiOyBncmVwIC12ICdeXFtOZXdcfF53YXJuaW5nJyBzLiRkIHwgY3V0IC1jMS0yNDA7IGRvbmU7IGZpOyBmaQpkb25lCmVjaG8gIj09PSByb3VuZHMgd2l0aCBhIFNFTEVDVCBhYm92ZSAyLjUgczogJG4gb2YgJDIiCg== | base64 -d > still.sh; bash still.sh $(cat bin.txt) 40'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib  -E 'test(every_writing_route_waits_for_the_commit_policy)'
