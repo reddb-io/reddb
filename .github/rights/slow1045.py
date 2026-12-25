@@ -183,6 +183,14 @@ def again(red, process):
     raise SystemExit("does not start again " + open(WORK + "/log", errors="replace").read()[-1500:])
 
 
+def saves(since):
+    """The saves since line `since` of the log: how many held the writers, for how long, and why the first ones came."""
+    lines = [re.sub(r"\[[0-9;]*m", "", l).strip() for l in open(WORK + "/log", errors="replace")]
+    held = [int(m.group(1)) for l in lines[since:] if (m := re.search(r"checkpoint held writers held_ms=(\d+)", l))]
+    why = [l[:300] for l in lines[since:] if "checkpoint" in l or "log_limit" in l][:3]
+    return len(lines), f"SAVES {len(held)} held {sum(held)} ms, longest {max(held, default=0)} ms", why
+
+
 def size(process):
     files = {f: round(os.path.getsize(os.path.join(d, f)) / 1e6) for d, _, fs in os.walk(WORK) for f in fs if os.path.getsize(os.path.join(d, f)) > 2e6}
     rss = next(int(l.split()[1]) // 1024 for l in open(f"/proc/{process.pid}/status") if l.startswith("VmRSS"))
@@ -198,6 +206,7 @@ for turn, name in enumerate(names):
     print("PROGRAM", turn, name, subprocess.run([red, "--version"], capture_output=True, text=True).stdout.strip()[:200], flush=True)
     process, token = begin(red, "no login", "")
     first = ROWS + 1
+    read = saves(0)[0]
     for step, load in STEPS:
         if "rest" in step:
             time.sleep(60)
@@ -207,6 +216,10 @@ for turn, name in enumerate(names):
             print("  started again in", round(time.time() - began, 1), "s", flush=True)
         result, all_ = run(process, token, load, 48, 60 if "long" in step else 12, first, form="$1")
         first += all_
+        read, text, why = saves(read)
+        result["saves"] = text
+        for line in why:
+            print("   ", line, flush=True)
         found.setdefault((step, name), []).append(result)
         print("CASE", turn, name, step, json.dumps(result), size(process), flush=True)
     log = [re.sub(r"\x1b\[[0-9;]*m", "", l).strip()[:260] for l in open(WORK + "/log", errors="replace") if not l.startswith("FENCE ")]
@@ -217,5 +230,5 @@ print("SUMMARY: statements/s and CPU us for each statement; 3 cores, 48 connecti
 for step, _ in STEPS:
     for name in names:
         rs = found[step, name]
-        print(f"{step:32} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']}" for r in rs), flush=True)
+        print(f"{step:32} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']} {r['saves']}" for r in rs), flush=True)
 print("END", flush=True)
