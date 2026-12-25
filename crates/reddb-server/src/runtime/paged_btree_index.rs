@@ -9,6 +9,7 @@ use super::index_store::{
     index_field_value_for_entity, index_field_value_from, index_field_value_from_entity,
     IndexMethodKind, IndexStore, RegisteredIndex,
 };
+use super::old_index_entries::OldEntries;
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::HashCandidates;
 use crate::storage::unified::store::secondary_index::{
@@ -28,11 +29,8 @@ use std::sync::{Arc, Weak};
 
 // Every valid family tag is below 254. An unrepresentable key retains a
 // physical marker (`SCAN_REQUIRED`); the query then takes the existing
-// authoritative scan. `OMITTED_MARKER` is strictly in-memory inside
-// `OverlayBtree::touched` to track live rows that lacked an indexed field so
-// covering index scans fail closed instead of silently dropping rows.
+// authoritative scan.
 const SCAN_REQUIRED: u8 = 255;
-const OMITTED_MARKER: u8 = 254;
 
 /// Maximum base-table rows certified by a single per-root completeness scan.
 const COVERING_CERTIFY_MAX_BASE_ROWS: u64 = 1_000_000;
@@ -300,7 +298,9 @@ pub(crate) fn covering_btree_agg_stats() -> CoveringBtreeAggStatsSnapshot {
     }
 }
 
-struct BtreeProjection {
+/// The key of a row: one value for each column of the index. A row without a
+/// column has `NULL` there, so every row has an entry.
+pub(super) struct BtreeProjection {
     uuid_columns: Arc<[String]>,
     columns: Vec<String>,
     schema: Option<Arc<Vec<String>>>,
@@ -312,42 +312,39 @@ impl BtreeProjection {
         &self,
         entity_id: EntityId,
         fields: &[(String, Value)],
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Vec<u8>, StoreError> {
         let mut output = [0; SECONDARY_KEY_BYTES_MAX];
         let mut length = 0;
         for column in &self.columns {
-            let Some(value) =
-                index_field_value_for_entity(fields, column, self.is_document, entity_id)
-            else {
-                return Ok(None);
-            };
+            let value = index_field_value_for_entity(fields, column, self.is_document, entity_id)
+                .unwrap_or(std::borrow::Cow::Owned(Value::Null));
             let uuid =
                 super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref());
             let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value.as_ref())) else {
-                return Ok(Some(vec![SCAN_REQUIRED]));
+                return Ok(vec![SCAN_REQUIRED]);
             };
             match encode_ordered_key(&key, &mut output[length..]) {
                 Ok(written) => length += written,
                 Err(StoreError::ReadLimitExceeded { .. }) => {
-                    return Ok(Some(vec![SCAN_REQUIRED]));
+                    return Ok(vec![SCAN_REQUIRED]);
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok(Some(output[..length].to_vec()))
+        Ok(output[..length].to_vec())
     }
-}
 
-impl SecondaryIndexProjector for BtreeProjection {
-    fn project(
+    /// The length of the key, and whether the row lacks one of the columns.
+    pub(super) fn project_row(
         &self,
         entity: &UnifiedEntity,
         output: &mut [u8; SECONDARY_KEY_BYTES_MAX],
-    ) -> Result<Option<usize>, StoreError> {
+    ) -> Result<Option<(usize, bool)>, StoreError> {
         if entity.xmax != 0 {
             return Ok(None);
         }
         let mut length = 0;
+        let mut lacks_column = false;
         for column in &self.columns {
             let value = match (&entity.kind, &entity.data) {
                 (EntityKind::TableRow { .. }, EntityData::Row(row)) => {
@@ -371,8 +368,12 @@ impl SecondaryIndexProjector for BtreeProjection {
                                     .and_then(|position| row.columns.get(position))
                             },
                         )
-                    } else {
+                    } else if row.columns.is_empty() {
                         None
+                    } else {
+                        // Nobody knows which value belongs to which column.
+                        output[0] = SCAN_REQUIRED;
+                        return Ok(Some((1, true)));
                     }
                 }
                 (EntityKind::TimeSeriesPoint(_), EntityData::TimeSeries(ts)) => {
@@ -387,25 +388,34 @@ impl SecondaryIndexProjector for BtreeProjection {
                 }
                 _ => return Ok(None),
             };
-            let Some(value) = value else {
-                return Ok(None);
-            };
+            lacks_column |= value.is_none();
+            let value = value.unwrap_or(std::borrow::Cow::Owned(Value::Null));
             let uuid =
                 super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref());
             let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value.as_ref())) else {
                 output[0] = SCAN_REQUIRED;
-                return Ok(Some(1));
+                return Ok(Some((1, lacks_column)));
             };
             match encode_ordered_key(&key, &mut output[length..]) {
                 Ok(written) => length += written,
                 Err(StoreError::ReadLimitExceeded { .. }) => {
                     output[0] = SCAN_REQUIRED;
-                    return Ok(Some(1));
+                    return Ok(Some((1, lacks_column)));
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok(Some(length))
+        Ok(Some((length, lacks_column)))
+    }
+}
+
+impl SecondaryIndexProjector for BtreeProjection {
+    fn project(
+        &self,
+        entity: &UnifiedEntity,
+        output: &mut [u8; SECONDARY_KEY_BYTES_MAX],
+    ) -> Result<Option<usize>, StoreError> {
+        Ok(self.project_row(entity, output)?.map(|(length, _)| length))
     }
 }
 
@@ -416,6 +426,7 @@ fn ordered_identity(
     schema: Option<&[String]>,
     uuid_columns: &[String],
     is_document: bool,
+    every_row: bool,
 ) -> SecondaryIndexIdentity {
     let codec_version =
         crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
@@ -427,6 +438,10 @@ fn ordered_identity(
     if is_document && index.columns.iter().any(|name| name == "id") {
         // Older persisted Document(id) trees omitted documents without a JSON `"id"` key.
         digest.update(b"doc-logical-id-v1");
+    }
+    if every_row {
+        // Trees without this mark have no entry for a row that lacks a column.
+        digest.update(b"every-row-v1");
     }
     // Legacy ordered roots distinguished TEXT from UUID. Bind the indexed UUID positions.
     for (position, name) in index.columns.iter().enumerate() {
@@ -451,10 +466,14 @@ fn ordered_identity(
 
 pub(super) struct RuntimeBtreeIndex {
     runtime: Weak<RuntimeInner>,
-    collection: String,
-    name: String,
-    identity: SecondaryIndexIdentity,
-    projection: Arc<BtreeProjection>,
+    pub(super) collection: String,
+    pub(super) name: String,
+    /// Of a tree with an entry for every row.
+    pub(super) identity: SecondaryIndexIdentity,
+    /// Set while the tree on disk is an older one, which has no entry for a
+    /// row that lacks a column.
+    pub(super) old_entries: parking_lot::RwLock<Option<Arc<OldEntries>>>,
+    pub(super) projection: Arc<BtreeProjection>,
     overlay: parking_lot::RwLock<OverlayBtree>,
     /// Bumped before a checkpoint retires the overlay for the index it
     /// published. A range read without the publication lock checks it around
@@ -500,10 +519,6 @@ struct OverlayBtree {
     last_broad_range: AtomicU64,
     postings: BTreeMap<Vec<u8>, BTreeSet<EntityId>>,
     scan_required: BTreeSet<EntityId>,
-    /// Live dirty rows whose projection returned `Ok(None)` (missing an indexed
-    /// column). Tracked strictly in memory so covering index scans fail closed
-    /// instead of silently dropping rows lacking a column.
-    omitted_rows: BTreeSet<EntityId>,
     revision: u64,
     touched: std::collections::HashMap<EntityId, (u64, Option<Vec<u8>>)>,
     /// Bounded circular delta ring (`1,024` entries, ~8 KiB lazily allocated on
@@ -607,16 +622,6 @@ impl OverlayBtree {
         self.release_touch(entity_id, previous.as_deref());
     }
 
-    fn mark_omitted(&mut self, entity_id: EntityId) {
-        self.record_base_prior(entity_id, subtree_summary::BasePriorKey::Unknown);
-        self.remove_current(entity_id);
-        if self.omitted_rows.insert(entity_id) {
-            self.bytes += OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES;
-        }
-        self.bytes += 1;
-        self.touch(entity_id, Some(vec![OMITTED_MARKER]));
-    }
-
     fn release_touch(&mut self, entity_id: EntityId, previous: Option<&[u8]>) {
         self.release(OVERLAY_ROW_BYTES + OVERLAY_REVISION_BYTES);
         let Some(key) = previous else {
@@ -625,12 +630,6 @@ impl OverlayBtree {
         self.release(key.len());
         if key == [SCAN_REQUIRED] {
             if self.scan_required.remove(&entity_id) {
-                self.release(OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES);
-            }
-            return;
-        }
-        if key == [OMITTED_MARKER] {
-            if self.omitted_rows.remove(&entity_id) {
                 self.release(OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES);
             }
             return;
@@ -651,6 +650,15 @@ impl OverlayBtree {
 
     fn release(&mut self, bytes: usize) {
         self.bytes = self.bytes.saturating_sub(bytes);
+    }
+
+    fn has_others(&self, scope: &ScopedFamily) -> bool {
+        scope.others().into_iter().any(|(lower, upper)| {
+            self.postings
+                .range((Included(lower), upper))
+                .next()
+                .is_some()
+        })
     }
 
     fn remove(&mut self, entity_id: EntityId) {
@@ -760,8 +768,7 @@ impl OverlayBtree {
             + touched
             + priors
             + self.delta_ring.memory_bytes()
-            + (self.scan_required.len() + self.omitted_rows.len())
-                * (OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES)) as u64
+            + self.scan_required.len() * (OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES)) as u64
     }
 }
 
@@ -772,6 +779,8 @@ struct Range {
     matched_columns: usize,
     order_start: usize,
     range_column: bool,
+    /// Positions of the columns that a row of this range may lack.
+    may_lack: Vec<usize>,
 }
 
 impl Range {
@@ -791,6 +800,36 @@ impl Range {
 struct ScopedFamily {
     prefix: Vec<u8>,
     family: u8,
+}
+
+impl ScopedFamily {
+    /// The keys under `prefix` whose value is of another family, which SQL may
+    /// convert. `NULL` is not among them: no comparison is true for it.
+    fn others(&self) -> [(Vec<u8>, Bound<Vec<u8>>); 2] {
+        let under = |family: u8| {
+            let mut key = self.prefix.clone();
+            key.push(family);
+            key
+        };
+        let end = successor(self.prefix.clone()).map_or(Unbounded, Excluded);
+        [
+            (under(1), Excluded(under(self.family))),
+            (under(self.family + 1), end),
+        ]
+    }
+
+    /// `Some(false)` for a key that a comparison never matches, `None` for one
+    /// that only SQL can compare.
+    fn admits(&self, key: &[u8]) -> Option<bool> {
+        let Some(rest) = key.strip_prefix(self.prefix.as_slice()) else {
+            return Some(false);
+        };
+        match rest.first() {
+            Some(family) if *family == self.family => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 // The shortest byte prefix strictly following a complete ordered key (or an
@@ -1189,8 +1228,9 @@ impl Range {
                 let key = encode_bound(value)?;
                 let family = key[0];
                 let (lower, upper) = match op {
-                    CompareOp::Lt => (Unbounded, Excluded(key)),
-                    CompareOp::Le => (Unbounded, Included(key)),
+                    // No comparison is true for NULL, the lowest family.
+                    CompareOp::Lt => (Included(vec![1]), Excluded(key)),
+                    CompareOp::Le => (Included(vec![1]), Included(key)),
                     CompareOp::Gt => (Included(successor(key)?), Unbounded),
                     CompareOp::Ge => (Included(key), Unbounded),
                     _ => return None,
@@ -1219,6 +1259,7 @@ impl Range {
                 matched_columns: 1,
                 order_start: 0,
                 range_column: true,
+                may_lack: Vec::new(),
             },
         ))
     }
@@ -1279,7 +1320,8 @@ impl Range {
         let leaves = conjuncts(filter)?;
         let mut prefix = Vec::new();
         let mut families = Vec::new();
-        let mut append_exact = |column: &str| -> Option<()> {
+        let mut may_lack = Vec::new();
+        let mut append_exact = |position: usize, column: &str| -> Option<()> {
             let (key, require_homogeneous_family) = leaves
                 .iter()
                 .find_map(|filter| exact_prefix_bound(column, filter))?;
@@ -1291,14 +1333,16 @@ impl Range {
                     prefix: prefix.clone(),
                     family: key[0],
                 });
+            } else {
+                may_lack.push(position);
             }
             prefix.extend_from_slice(&key);
             Some(())
         };
 
         let mut exact_columns = 0;
-        for column in columns {
-            if append_exact(column).is_none() {
+        for (position, column) in columns.iter().enumerate() {
+            if append_exact(position, column).is_none() {
                 break;
             }
             exact_columns += 1;
@@ -1326,16 +1370,19 @@ impl Range {
             }
             let has_suffix = exact_columns + 1 < columns.len();
             (range.lower, range.upper) = bounds_below(&prefix, &range, has_suffix)?;
+            may_lack.extend(exact_columns + 1..columns.len());
             range.families = families;
             range.matched_columns = exact_columns + 1;
             range.order_start = exact_columns;
             range.range_column = true;
+            range.may_lack = may_lack;
             return Some(range);
         }
 
         // A leading exact prefix is enough to seek a composite tree even when
         // the remaining columns are used only for ordering. SQL execution
         // still reapplies the complete filter to every returned candidate.
+        may_lack.extend(exact_columns..columns.len());
         (exact_columns > 0).then(|| Self {
             lower: Included(prefix.clone()),
             upper: successor(prefix).map(Excluded).unwrap_or(Unbounded),
@@ -1343,7 +1390,17 @@ impl Range {
             matched_columns: exact_columns,
             order_start: exact_columns,
             range_column: false,
+            may_lack,
         })
+    }
+
+    /// A row whose key is too long is filed under `SCAN_REQUIRED` alone, away
+    /// from its values. The families of the first column notice that entry. A
+    /// range that begins with `NULL` has no such family.
+    fn may_miss_unfiled_rows(&self) -> bool {
+        (self.matched_columns > 1 || self.may_lack.len() > 1)
+            && self.families.iter().all(|scope| !scope.prefix.is_empty())
+            && !self.contains(&[SCAN_REQUIRED])
     }
 
     fn supports_order(
@@ -1405,6 +1462,8 @@ struct SkipRange {
     seek_require_family: bool,
     /// True when more columns follow `seek_col` in the composite index key.
     seek_has_suffix: bool,
+    /// Positions of the columns that a row of this plan may lack.
+    may_lack: Vec<usize>,
 }
 
 impl SkipRange {
@@ -1420,6 +1479,7 @@ impl SkipRange {
             matched_columns: 1,
             order_start: 0,
             range_column: false,
+            may_lack: Vec::new(),
         }
     }
 
@@ -1483,6 +1543,7 @@ impl SkipRange {
         let mut fixed_prefix = Vec::new();
         let mut prefix_families = Vec::new();
         let mut fixed_cols = 0usize;
+        let mut may_lack = Vec::new();
         for column in columns {
             let Some((key, require_homogeneous_family)) = leaves
                 .iter()
@@ -1498,6 +1559,8 @@ impl SkipRange {
                     prefix: fixed_prefix.clone(),
                     family: key[0],
                 });
+            } else {
+                may_lack.push(fixed_cols);
             }
             fixed_prefix.extend_from_slice(&key);
             fixed_cols += 1;
@@ -1555,6 +1618,11 @@ impl SkipRange {
             }
         }
         let (seek_col, seek_ranges, seek_require_family) = chosen_seek?;
+        let skip_col_has_value = skip_col_range.is_some() || skip_in_keys.is_some();
+        may_lack.extend((fixed_cols..columns.len()).filter(|position| {
+            !(*position == fixed_cols && skip_col_has_value
+                || *position == seek_col && seek_require_family)
+        }));
 
         // Build outer prefix segments covering all candidate prefixes up to `seek_col`.
         let outer_segments = if let Some(sr) = skip_col_range {
@@ -1599,6 +1667,7 @@ impl SkipRange {
             seek_ranges,
             seek_require_family,
             seek_has_suffix,
+            may_lack,
         })
     }
 }
@@ -1661,16 +1730,45 @@ impl RuntimeBtreeIndex {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
-        let Some(key) = self
-            .projection
-            .project_fields(entity_id, fields)
-            .map_err(|error| error.to_string())?
-        else {
-            self.overlay.write().mark_omitted(entity_id);
-            return Ok(());
-        };
-        self.overlay.write().insert(key, entity_id);
+        match self.current_key(entity_id, fields)? {
+            Some(key) => self.overlay.write().insert(key, entity_id),
+            None => self.overlay.write().remove(entity_id),
+        }
         Ok(())
+    }
+
+    /// The key of a row that was just stored. `fields` holds the values of the
+    /// row; without any it can't be told whether the row lacks the columns or
+    /// the caller doesn't know them, so the row itself answers.
+    fn current_key(
+        &self,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<Option<Vec<u8>>, String> {
+        if !fields.is_empty() {
+            return self
+                .projection
+                .project_fields(entity_id, fields)
+                .map(Some)
+                .map_err(|error| error.to_string());
+        }
+        let stored = self.runtime.upgrade().and_then(|inner| {
+            inner
+                .db
+                .snapshot()
+                .store()
+                .get_collection(&self.collection)?
+                .get(entity_id)
+        });
+        let Some(row) = stored else {
+            return Ok(Some(vec![SCAN_REQUIRED]));
+        };
+        let mut key = [0; SECONDARY_KEY_BYTES_MAX];
+        let length = self
+            .projection
+            .project(&row, &mut key)
+            .map_err(|error| error.to_string())?;
+        Ok(length.map(|length| key[..length].to_vec()))
     }
 
     /// Zero-clone columnar batch insert into this paged B-tree overlay (`B-35a`).
@@ -1691,28 +1789,17 @@ impl RuntimeBtreeIndex {
         }
         let mut slots = Vec::with_capacity(self.projection.columns.len());
         for column in &self.projection.columns {
-            let Some(pos) = schema.iter().position(|s| s == column) else {
-                // Missing column yields `project_fields -> Ok(None)`: record omitted
-                // live rows so covering scans fail closed instead of dropping them.
-                let mut overlay = self.overlay.write();
-                for &entity_id in ids {
-                    overlay.mark_omitted(entity_id);
-                }
-                return Ok(true);
-            };
-            slots.push(pos);
+            slots.push(schema.iter().position(|s| s == column));
         }
-        let mut encoded: Vec<(EntityId, Option<Vec<u8>>)> = Vec::with_capacity(ids.len());
+        let mut encoded: Vec<(EntityId, Vec<u8>)> = Vec::with_capacity(ids.len());
         let mut output = [0u8; SECONDARY_KEY_BYTES_MAX];
         for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
             let mut length = 0usize;
-            let mut complete = true;
             let mut scan_required = false;
             for (col_idx, column) in self.projection.columns.iter().enumerate() {
-                let Some(value) = vals.get(slots[col_idx]) else {
-                    complete = false;
-                    break;
-                };
+                let value = slots[col_idx]
+                    .and_then(|slot| vals.get(slot))
+                    .unwrap_or(&Value::Null);
                 let uuid = super::index_store::legacy_index_uuid(
                     &self.projection.uuid_columns,
                     column,
@@ -1731,23 +1818,16 @@ impl RuntimeBtreeIndex {
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            if !complete {
-                encoded.push((entity_id, None));
-                continue;
-            }
             if scan_required {
-                encoded.push((entity_id, Some(vec![SCAN_REQUIRED])));
+                encoded.push((entity_id, vec![SCAN_REQUIRED]));
             } else {
-                encoded.push((entity_id, Some(output[..length].to_vec())));
+                encoded.push((entity_id, output[..length].to_vec()));
             }
         }
         if !encoded.is_empty() {
             let mut overlay = self.overlay.write();
             for (entity_id, key) in encoded {
-                match key {
-                    Some(key) => overlay.insert(key, entity_id),
-                    None => overlay.mark_omitted(entity_id),
-                }
+                overlay.insert(key, entity_id);
             }
         }
         Ok(true)
@@ -1758,20 +1838,24 @@ impl RuntimeBtreeIndex {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
-        let Some(old_key) = self
-            .projection
-            .project_fields(entity_id, fields)
-            .map_err(|error| error.to_string())?
-        else {
-            // Update hooks also publish one changed column at a time. A
-            // partial composite key must not erase the full-row projection
-            // installed by `overlay_update` above those hooks.
-            return Ok(());
-        };
-        self.overlay
-            .write()
-            .remove_with_prior(entity_id, subtree_summary::BasePriorKey::Known(old_key));
+        let prior = self.prior_key(entity_id, fields)?;
+        self.overlay.write().remove_with_prior(entity_id, prior);
         Ok(())
+    }
+
+    /// The key that a row had, from its values. Unknown without any.
+    fn prior_key(
+        &self,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<subtree_summary::BasePriorKey, String> {
+        if fields.is_empty() {
+            return Ok(subtree_summary::BasePriorKey::Unknown);
+        }
+        self.projection
+            .project_fields(entity_id, fields)
+            .map(subtree_summary::BasePriorKey::Known)
+            .map_err(|error| error.to_string())
     }
 
     fn overlay_update(
@@ -1780,26 +1864,17 @@ impl RuntimeBtreeIndex {
         old_fields: &[(String, Value)],
         new_fields: &[(String, Value)],
     ) -> Result<(), String> {
-        let old_key = self
-            .projection
-            .project_fields(entity_id, old_fields)
-            .map_err(|error| error.to_string())?;
-        let new_key = self
-            .projection
-            .project_fields(entity_id, new_fields)
-            .map_err(|error| error.to_string())?;
-        if old_key == new_key {
-            return Ok(());
+        let prior = self.prior_key(entity_id, old_fields)?;
+        let new_key = self.current_key(entity_id, new_fields)?;
+        if let (subtree_summary::BasePriorKey::Known(old), Some(new)) = (&prior, &new_key) {
+            if old == new {
+                return Ok(());
+            }
         }
         let mut overlay = self.overlay.write();
-        let prior = old_key.map_or(
-            subtree_summary::BasePriorKey::Unknown,
-            subtree_summary::BasePriorKey::Known,
-        );
-        if let Some(key) = new_key {
-            overlay.insert_with_prior(key, entity_id, prior);
-        } else {
-            overlay.mark_omitted(entity_id);
+        match new_key {
+            Some(key) => overlay.insert_with_prior(key, entity_id, prior),
+            None => overlay.remove_with_prior(entity_id, prior),
         }
         Ok(())
     }
@@ -1829,10 +1904,11 @@ impl RuntimeBtreeIndex {
         manager: &crate::storage::unified::SegmentManager,
         fenced: bool,
     ) -> Option<crate::storage::unified::store::secondary_index::SecondaryIndexRead> {
+        let identity = self.published_identity();
         let published = if fenced {
-            store.secondary_index(&self.collection, &self.name, &self.identity)
+            store.secondary_index(&self.collection, &self.name, &identity)
         } else {
-            store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+            store.secondary_index_unfenced(&self.collection, &self.name, &identity)
         };
         if published.is_some()
             || !super::paged_hash_index::no_rows_on_disk(manager)
@@ -1841,6 +1917,16 @@ impl RuntimeBtreeIndex {
             return published;
         }
         store.empty_secondary_index()
+    }
+
+    fn has_unfiled_row(
+        index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+        scratch: &mut [u8; SECONDARY_KEY_BYTES_MAX],
+    ) -> Result<bool, StoreError> {
+        Ok(index
+            .ordered_range(Included(&[SCAN_REQUIRED][..]), Unbounded)?
+            .next_posting(scratch)?
+            .is_some())
     }
 
     fn lookup(
@@ -1874,6 +1960,10 @@ impl RuntimeBtreeIndex {
         // refuses such a range.
         if !range.admits_a_key() {
             return Ok(Some(HashCandidates::owned(Vec::new(), Box::new(()))));
+        }
+        if self.misses_rows(&range.may_lack) {
+            not_selective.set(true);
+            return Ok(None);
         }
         let inner = self
             .runtime
@@ -1971,20 +2061,16 @@ impl RuntimeBtreeIndex {
                     if family != ANY_NON_NULL_FAMILY {
                         // SQL may coerce a value of another family into the
                         // window: such a value under this group needs the walk.
-                        let mut family_start = group.clone();
-                        family_start.push(family);
-                        let mut family_end = group.clone();
-                        family_end.push(family + 1);
-                        let group_upper = group_end.clone().map(Excluded).unwrap_or(Unbounded);
-                        for (lower, upper) in [
-                            (Included(group.clone()), Excluded(family_start)),
-                            (Included(family_end), group_upper),
-                        ] {
+                        let scope = ScopedFamily {
+                            prefix: group.clone(),
+                            family,
+                        };
+                        for (lower, upper) in scope.others() {
                             let mut other = false;
                             for_each_merged_posting(
                                 index,
                                 overlay,
-                                as_slices(&lower),
+                                Included(lower.as_slice()),
                                 as_slices(&upper),
                                 |_, _| {
                                     other = true;
@@ -2095,27 +2181,18 @@ impl RuntimeBtreeIndex {
         };
         let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
         for scope in &range.families {
-            let mut family_start = scope.prefix.clone();
-            family_start.push(scope.family);
-            let mut family_end = scope.prefix.clone();
-            family_end.push(scope.family + 1);
-            let prefix_end = successor(scope.prefix.clone());
-            let upper = prefix_end.as_deref().map(Excluded).unwrap_or(Unbounded);
-            for (lower, upper) in [
-                (
-                    Included(scope.prefix.as_slice()),
-                    Excluded(family_start.as_slice()),
-                ),
-                (Included(family_end.as_slice()), upper),
-            ] {
+            for (lower, upper) in scope.others() {
                 if index
-                    .ordered_range(lower, upper)?
+                    .ordered_range(Included(lower.as_slice()), as_slices(&upper))?
                     .next_posting(&mut posting)?
                     .is_some()
                 {
                     return Ok(Unfenced::Done(None));
                 }
             }
+        }
+        if range.may_miss_unfiled_rows() && Self::has_unfiled_row(&index, &mut posting)? {
+            return Ok(Unfenced::Done(None));
         }
         let candidates_max = candidates_max(manager.count(), wide);
         let mut candidates = Vec::new();
@@ -2146,31 +2223,8 @@ impl RuntimeBtreeIndex {
             if !overlay.scan_required.is_empty() {
                 return Ok(Unfenced::Done(None));
             }
-            for scope in &range.families {
-                let mut family_start = scope.prefix.clone();
-                family_start.push(scope.family);
-                let mut family_end = scope.prefix.clone();
-                family_end.push(scope.family + 1);
-                let before = overlay
-                    .postings
-                    .range((Included(scope.prefix.clone()), Excluded(family_start)))
-                    .next()
-                    .is_some();
-                let after = match successor(scope.prefix.clone()) {
-                    Some(prefix_end) => overlay
-                        .postings
-                        .range((Included(family_end), Excluded(prefix_end)))
-                        .next()
-                        .is_some(),
-                    None => overlay
-                        .postings
-                        .range((Included(family_end), Unbounded))
-                        .next()
-                        .is_some(),
-                };
-                if before || after {
-                    return Ok(Unfenced::Done(None));
-                }
+            if range.families.iter().any(|scope| overlay.has_others(scope)) {
+                return Ok(Unfenced::Done(None));
             }
             let mut counted = candidates.len();
             candidates.retain(|entity_id| !overlay.touched.contains_key(entity_id));
@@ -2242,12 +2296,13 @@ impl RuntimeBtreeIndex {
             };
             let mut outside = false;
             for scope in &range.families {
-                if !key[..length].starts_with(&scope.prefix) {
-                    outside = true;
-                    break;
-                }
-                if key.get(scope.prefix.len()) != Some(&scope.family) {
-                    return Ok(Unfenced::Fenced);
+                match scope.admits(&key[..length]) {
+                    Some(true) => {}
+                    Some(false) => {
+                        outside = true;
+                        break;
+                    }
+                    None => return Ok(Unfenced::Fenced),
                 }
             }
             if outside || !range.contains(&key[..length]) {
@@ -2396,21 +2451,9 @@ impl RuntimeBtreeIndex {
         // Two seeks per bound component detect mixed families and overflow
         // markers within the matching prefix, without hydrating posting maps.
         for scope in &range.families {
-            let mut family_start = scope.prefix.clone();
-            family_start.push(scope.family);
-            let mut family_end = scope.prefix.clone();
-            family_end.push(scope.family + 1);
-            let prefix_end = successor(scope.prefix.clone());
-            let upper = prefix_end.as_deref().map(Excluded).unwrap_or(Unbounded);
-            for (lower, upper) in [
-                (
-                    Included(scope.prefix.as_slice()),
-                    Excluded(family_start.as_slice()),
-                ),
-                (Included(family_end.as_slice()), upper),
-            ] {
+            for (lower, upper) in scope.others() {
                 if index
-                    .ordered_range(lower, upper)?
+                    .ordered_range(Included(lower.as_slice()), as_slices(&upper))?
                     .next_posting(&mut key)?
                     .is_some()
                 {
@@ -2418,37 +2461,11 @@ impl RuntimeBtreeIndex {
                 }
             }
         }
-        if !overlay.scan_required.is_empty() {
+        if !overlay.scan_required.is_empty()
+            || range.families.iter().any(|scope| overlay.has_others(scope))
+            || (range.may_miss_unfiled_rows() && Self::has_unfiled_row(&index, &mut key)?)
+        {
             return Ok(None);
-        }
-        for scope in &range.families {
-            let mut family_start = scope.prefix.clone();
-            family_start.push(scope.family);
-            let mut family_end = scope.prefix.clone();
-            family_end.push(scope.family + 1);
-            if overlay
-                .postings
-                .range((Included(scope.prefix.clone()), Excluded(family_start)))
-                .next()
-                .is_some()
-            {
-                return Ok(None);
-            }
-            let outside_family = match successor(scope.prefix.clone()) {
-                Some(prefix_end) => overlay
-                    .postings
-                    .range((Included(family_end), Excluded(prefix_end)))
-                    .next()
-                    .is_some(),
-                None => overlay
-                    .postings
-                    .range((Included(family_end), Unbounded))
-                    .next()
-                    .is_some(),
-            };
-            if outside_family {
-                return Ok(None);
-            }
         }
 
         if let Some(walk) = distinct {
@@ -2484,12 +2501,13 @@ impl RuntimeBtreeIndex {
                 return Ok(());
             };
             for scope in &range.families {
-                if !key[..length].starts_with(&scope.prefix) {
-                    return Ok(());
-                }
-                if key.get(scope.prefix.len()) != Some(&scope.family) {
-                    needs_scan.set(true);
-                    return Ok(());
+                match scope.admits(&key[..length]) {
+                    Some(true) => {}
+                    Some(false) => return Ok(()),
+                    None => {
+                        needs_scan.set(true);
+                        return Ok(());
+                    }
                 }
             }
             if range.contains(&key[..length]) {
@@ -2606,6 +2624,9 @@ impl RuntimeBtreeIndex {
     fn skip_scan_lookup(&self, skip: &SkipRange) -> crate::RedDBResult<Option<HashCandidates>> {
         if skip.seek_ranges.iter().all(|r| !r.admits_a_key()) {
             return Ok(Some(HashCandidates::owned(Vec::new(), Box::new(()))));
+        }
+        if self.misses_rows(&skip.may_lack) {
+            return Ok(None);
         }
         let inner = self
             .runtime
@@ -2800,6 +2821,9 @@ impl RuntimeBtreeIndex {
     /// Bounded cardinality probe used by `EXPLAIN` to confirm a durable paged
     /// composite B-tree passes the skip-scan prefix-jump guardrail.
     fn skip_scan_is_viable(&self, skip: &SkipRange) -> bool {
+        if self.misses_rows(&skip.may_lack) {
+            return false;
+        }
         let Some(inner) = self.runtime.upgrade() else {
             return false;
         };
@@ -4006,7 +4030,7 @@ impl IndexStore {
         let gen0 = provider.generation.load(Ordering::Acquire);
         let (rev0, mut delta_overlay) = {
             let overlay = provider.overlay.read();
-            if !overlay.scan_required.is_empty() || !overlay.omitted_rows.is_empty() {
+            if !overlay.scan_required.is_empty() {
                 record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
                 return Ok(None);
             }
@@ -4035,7 +4059,7 @@ impl IndexStore {
         let Some(index) = store.secondary_index_unfenced(
             &provider.collection,
             &provider.name,
-            &provider.identity,
+            &provider.published_identity(),
         ) else {
             record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
             return Ok(None);
@@ -4086,6 +4110,7 @@ impl IndexStore {
         // removed in `touched` fails closed cleanly. Zero work when overlay is empty.
         if !delta_overlay.touched.is_empty() {
             let mut drop_from_postings: Vec<(EntityId, Vec<u8>)> = Vec::new();
+            let mut current = [0; SECONDARY_KEY_BYTES_MAX];
             for (&entity_id, &(_rev, ref key_opt)) in &delta_overlay.touched {
                 let entity = manager
                     .try_get(entity_id, read_limit)
@@ -4099,8 +4124,22 @@ impl IndexStore {
                 });
                 match key_opt {
                     Some(key) => {
-                        if !visible {
+                        let Some(entity) = entity.filter(|_| visible) else {
                             drop_from_postings.push((entity_id, key.clone()));
+                            continue;
+                        };
+                        // The groups come from the entries alone, so each one
+                        // must be that of its row. A deleted row that came back
+                        // still has its deletion mark.
+                        let filed = provider
+                            .projection
+                            .project(&entity, &mut current)
+                            .map_err(crate::RedDBError::from)?;
+                        if entity.xmax == 0
+                            && filed.map(|length| &current[..length]) != Some(key.as_slice())
+                        {
+                            record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
+                            return Ok(None);
                         }
                     }
                     None => {
@@ -4647,7 +4686,7 @@ impl IndexStore {
         let Some(index) = store.secondary_index_unfenced(
             &provider.collection,
             &provider.name,
-            &provider.identity,
+            &provider.published_identity(),
         ) else {
             return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
         };
@@ -4739,7 +4778,7 @@ impl IndexStore {
 
         let plan = {
             let overlay = provider.overlay.read();
-            if !overlay.scan_required.is_empty() || !overlay.omitted_rows.is_empty() {
+            if !overlay.scan_required.is_empty() {
                 return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
             }
             let rev0 = overlay.revision;
@@ -5324,20 +5363,66 @@ impl RedDBRuntime {
             is_document,
         });
         let schema = projection.schema.as_deref().map(Vec::as_slice);
-        let identity = ordered_identity(index, schema, &projection.uuid_columns, is_document);
+        let earlier = super::paged_hash_index::earlier_schemas(schema);
+        let identity_of = |schema, every_row| {
+            ordered_identity(
+                index,
+                schema,
+                &projection.uuid_columns,
+                is_document,
+                every_row,
+            )
+        };
+        // A column that each row must have is never missing, so a tree over
+        // such columns alone is the same as before.
+        let nullable = self.nullable_index_columns(index);
+        let every_row = nullable.contains(&true);
+        let identity = identity_of(schema, every_row);
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key.
-        let predecessors = super::paged_hash_index::earlier_schemas(schema)
-            .into_iter()
-            .map(|earlier| ordered_identity(index, earlier, &projection.uuid_columns, is_document))
+        let mut predecessors: Vec<_> = earlier
+            .iter()
+            .map(|earlier| identity_of(*earlier, every_row))
             .collect();
-        self.db().store().register_optional_secondary_index_after(
-            &index.collection,
-            &index.name,
-            identity.clone(),
-            predecessors,
-            projection.clone(),
-        )?;
+        if !every_row {
+            // `NOT NULL` can be set later.
+            predecessors.push(identity_of(schema, true));
+            predecessors.extend(earlier.iter().map(|earlier| identity_of(*earlier, true)));
+        }
+        let old_entries = every_row
+            .then(|| {
+                let identity = identity_of(schema, false);
+                let before: Vec<_> = earlier
+                    .iter()
+                    .map(|earlier| identity_of(*earlier, false))
+                    .collect();
+                OldEntries::of_published_tree(
+                    self.db()
+                        .store()
+                        .published_secondary_identity(&index.collection, &index.name),
+                    identity,
+                    before,
+                    nullable,
+                    &projection,
+                )
+            })
+            .flatten();
+        match &old_entries {
+            Some(old) => self.db().store().register_optional_secondary_index_after(
+                &index.collection,
+                &index.name,
+                old.identity.clone(),
+                old.before.clone(),
+                old.clone(),
+            )?,
+            None => self.db().store().register_optional_secondary_index_after(
+                &index.collection,
+                &index.name,
+                identity.clone(),
+                predecessors,
+                projection.clone(),
+            )?,
+        }
         if index.columns.len() == 1 || index.unique {
             let mut equality = index.clone();
             equality.name = index.hash_lookup_name().into_owned();
@@ -5360,15 +5445,6 @@ impl RedDBRuntime {
             manager.for_each_entity(|entity| {
                 match projection.project(entity, &mut key) {
                     Ok(Some(length)) => overlay.insert(key[..length].to_vec(), entity.id),
-                    Ok(None)
-                        if entity.xmax == 0
-                            && matches!(
-                                entity.kind,
-                                EntityKind::TableRow { .. } | EntityKind::TimeSeriesPoint(_)
-                            ) =>
-                    {
-                        overlay.mark_omitted(entity.id);
-                    }
                     Ok(None) => overlay.remove(entity.id),
                     Err(_) => overlay.insert(vec![SCAN_REQUIRED], entity.id),
                 }
@@ -5384,6 +5460,7 @@ impl RedDBRuntime {
                 collection: index.collection.clone(),
                 name: index.name.clone(),
                 identity,
+                old_entries: parking_lot::RwLock::new(old_entries),
                 projection,
                 overlay: parking_lot::RwLock::new(overlay),
                 generation: AtomicU64::new(0),
@@ -7498,7 +7575,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_btree_null_family_and_numeric_coercion_keep_sql_fallback() {
+    fn a_range_beside_null_keys_uses_the_index_and_coerced_numbers_do_not_change_it() {
         use super::*;
         let (_directory, runtime, options) = fixture();
         runtime
@@ -7512,16 +7589,16 @@ mod tests {
         assert!(runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("overlay mixed family")
-            .is_none());
-        runtime.flush().expect("publish mixed family");
+            .expect("overlay")
+            .is_some());
+        runtime.flush().expect("checkpoint");
         drop(runtime);
         let runtime = open(&options);
         assert!(runtime
             .index_store_ref()
             .paged_btree_lookup("ordered_rows", &filter)
-            .expect("base mixed family")
-            .is_none());
+            .expect("base")
+            .is_some());
         assert_eq!(
             ids(
                 &runtime,
@@ -7969,8 +8046,7 @@ mod tests {
                     ("window_end".into(), Value::Integer(2050)),
                 ],
             )
-            .expect("insert projection")
-            .expect("insert key");
+            .expect("insert projection");
         {
             let overlay = provider.overlay.read();
             assert_eq!(
@@ -8104,21 +8180,20 @@ mod tests {
                 "INSERT INTO compound_3 (account, bucket, id) VALUES ('alpha', NULL, 80)",
             )
             .expect("mixed target prefix");
-        // The mixed prefix requires SQL comparison; it must not silently lose
-        // a coerced candidate or treat NULL as an ordinary ordered value.
-        assert!(runtime
-            .index_store_ref()
-            .paged_btree_lookup("compound_3", &filter)
-            .expect("mixed overlay")
-            .is_none());
+        // No comparison is true for NULL: the other rows of the prefix are
+        // still found through the index, and only they.
+        let found = |runtime: &RedDBRuntime| {
+            runtime
+                .index_store_ref()
+                .paged_btree_lookup("compound_3", &filter)
+                .expect("lookup")
+                .map(|ids| ids.len())
+        };
+        assert_eq!(found(&runtime), Some(4));
         runtime.flush().expect("publish mixed target prefix");
         drop(runtime);
         let runtime = open(&options);
-        assert!(runtime
-            .index_store_ref()
-            .paged_btree_lookup("compound_3", &filter)
-            .expect("mixed base")
-            .is_none());
+        assert_eq!(found(&runtime), Some(4));
         assert_eq!(ids(&runtime, "SELECT id FROM compound_3 WHERE account = 'alpha' AND bucket = 1 AND id BETWEEN 9 AND 12 ORDER BY id"), [9,10,11,12]);
         assert_eq!(ids(&runtime, "SELECT id FROM compound_3 WHERE account = 'alpha' AND bucket = 1.0 AND id BETWEEN 9 AND 12 ORDER BY id"), [9,10,11,12]);
     }
@@ -8905,7 +8980,7 @@ mod tests {
     }
 
     #[test]
-    fn b71b_covering_btree_ordered_agg_missing_field_negative_control() {
+    fn b71b_covering_btree_ordered_agg_counts_a_row_without_the_field() {
         let directory = tempfile::tempdir().expect("b71b missing field fixture");
         let options = RedDBOptions::persistent(directory.path().join("b71b_missing.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
@@ -8942,34 +9017,20 @@ mod tests {
         let (hits_clean, _, _) = b71b_assert_oracle_parity(&runtime, sql);
         assert_eq!(hits_clean, 1);
 
-        // Insert a row OMITTING nullable `amount`: `BtreeProjection::project` omits this row at :86!
-        // Covering BTREE MUST fail closed (`IncompleteCoverage`) in the dirty overlay so COUNT(*) is exact!
+        // A row without the nullable `amount` has an entry too, with NULL.
         runtime
             .execute_query("INSERT INTO sparse_orders (id, tenant_id) VALUES (9999, 1)")
             .expect("insert missing-field row");
         let (hits_dirty, _, skip_dirty) = b71b_assert_oracle_parity(&runtime, sql);
-        assert_eq!(hits_dirty, 0, "missing-field overlay row must fail closed");
-        assert_eq!(
-            skip_dirty,
-            Some(super::CoveringBtreeSkipReason::IncompleteCoverage)
-        );
+        assert_eq!((hits_dirty, skip_dirty), (1, None));
 
-        // Checkpoint & reopen: Pigeonhole base completeness (`postings < base_rows`) MUST STILL
-        // fail closed (`IncompleteCoverage`) and preserve exact COUNT(*) = 11 for tenant_id = 1!
         runtime
             .checkpoint()
             .expect("checkpoint with missing-field row");
         drop(runtime);
         let reopened = open(&options);
         let (hits_reopen, _, skip_reopen) = b71b_assert_oracle_parity(&reopened, sql);
-        assert_eq!(
-            hits_reopen, 0,
-            "reopened base with missing-field row must fail closed via Pigeonhole check"
-        );
-        assert_eq!(
-            skip_reopen,
-            Some(super::CoveringBtreeSkipReason::IncompleteCoverage)
-        );
+        assert_eq!((hits_reopen, skip_reopen), (1, None));
         reopened.invalidate_result_cache();
         let grouped = reopened.execute_query(sql).expect("verify grouped count");
         let tenant_one = grouped
@@ -9806,8 +9867,7 @@ mod tests {
                     ("amount".to_string(), Value::Integer(7777)),
                 ],
             )
-            .expect("project")
-            .expect("key");
+            .expect("project");
         overlay.insert_with_prior(new_key.clone(), new_eid, BasePriorKey::Absent);
 
         let deferred_set: std::collections::HashSet<EntityId> =
@@ -10263,8 +10323,7 @@ mod tests {
                     ("amount".to_string(), Value::Integer(5000)),
                 ],
             )
-            .expect("project")
-            .expect("key");
+            .expect("project");
         overlay.insert_with_prior(new_key, new_eid, BasePriorKey::Absent);
 
         let deferred_set: std::collections::HashSet<EntityId> =

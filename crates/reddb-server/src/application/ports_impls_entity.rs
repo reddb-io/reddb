@@ -1856,6 +1856,8 @@ impl RedDBRuntime {
                         .filter(|(col, _)| indexed_cols.contains(col))
                         .cloned()
                         .collect();
+                    // A row without any of the columns has an entry in a
+                    // B-tree too.
                     self.index_store_ref()
                         .index_entity_replace_version(
                             &applied.collection,
