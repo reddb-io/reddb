@@ -787,9 +787,10 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
                         // limits — keep those by wrapping the body in
                         // a subquery source. Sentinel name so legacy
                         // `table` consumers can't resolve it against
-                        // the real schema.
+                        // the real schema, and so that no right to it is
+                        // asked for: what the body reads is checked.
                         tq.source = Some(TableSource::Subquery(Box::new(body.clone())));
-                        tq.table = format!("__cte_{name}");
+                        tq.table = format!("__subq_{name}");
                         tq.alias.get_or_insert(name);
                     } else {
                         // Bare `FROM cte` (possibly with alias) —
