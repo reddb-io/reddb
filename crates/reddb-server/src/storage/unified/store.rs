@@ -580,7 +580,9 @@ mod impl_native_b;
 mod impl_native_c;
 mod impl_pages;
 #[cfg(test)]
-pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
+pub(crate) use checkpoint_delta::{
+    save_by_deltas_only_for_test, set_reader_deferral_wal_bytes_max_for_test,
+};
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
 pub(crate) use checkpoint_delta::{
