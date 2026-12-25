@@ -113,7 +113,7 @@ pub(super) fn candidates(
     }
     let mut ids = Vec::with_capacity(found.len() + closed.len());
     ids.extend_from_slice(&found);
-    ids.extend(closed);
+    ids.extend(closed.into_iter().map(|version| version.id));
     ids.sort_unstable();
     ids.dedup();
     #[cfg(test)]
