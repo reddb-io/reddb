@@ -670,6 +670,8 @@ pub struct GrowingSegment {
     row_count: RowCount,
     count_owner: Option<std::sync::Arc<parking_lot::Mutex<SealedRowCount>>>,
     published_count: (u64, bool),
+    /// Those who copy the collection now.
+    change_watches: Option<std::sync::Arc<super::change_watch::ChangeWatches>>,
     checkpoint_revision: u64,
     /// Disabled for non-paged (embedded/in-memory) stores that never run
     /// incremental paged delta checkpoints, saving ~0.5–0.8 MiB per collection.
@@ -1016,6 +1018,7 @@ impl GrowingSegment {
             row_count: RowCount::default(),
             count_owner: None,
             published_count: (0, false),
+            change_watches: None,
             checkpoint_revision: 0,
             track_checkpoint_mutations: true,
             checkpoint_mutations: std::collections::VecDeque::new(),
@@ -1069,11 +1072,29 @@ impl GrowingSegment {
         }
     }
 
+    pub(super) fn set_change_watches(
+        &mut self,
+        watches: std::sync::Arc<super::change_watch::ChangeWatches>,
+    ) {
+        self.change_watches = Some(watches);
+    }
+
+    fn note_changed(&self, ids: impl Iterator<Item = EntityId> + Clone) {
+        if let Some(watches) = &self.change_watches {
+            watches.note(ids);
+        }
+    }
+
     pub fn checkpoint_revision(&self) -> u64 {
         self.checkpoint_revision
     }
 
     fn mark_checkpoint_entity_dirty(&mut self, id: EntityId) {
+        self.note_changed(std::iter::once(id));
+        self.journal_checkpoint_entity(id);
+    }
+
+    fn journal_checkpoint_entity(&mut self, id: EntityId) {
         self.checkpoint_revision = self
             .checkpoint_revision
             .checked_add(1)
@@ -1418,7 +1439,8 @@ impl GrowingSegment {
 
     /// Mark checkpoint delta tracking as overflowed in one O(1) update when a
     /// bulk mutation exceeds `CHECKPOINT_MUTATIONS_MAX`.
-    pub fn mark_checkpoint_mutations_overflow(&mut self) {
+    pub fn mark_checkpoint_mutations_overflow(&mut self, ids: &[EntityId]) {
+        self.note_changed(ids.iter().copied());
         self.checkpoint_revision = self
             .checkpoint_revision
             .checked_add(1)
@@ -1820,6 +1842,7 @@ impl GrowingSegment {
         let can_skip_key_lookup_on_primary = fresh_segment && !primary_has_key_or_kind;
         let can_skip_moderation_on_primary = !primary_has_moderation;
 
+        self.note_changed(entities.iter().map(|entity| entity.id));
         if !self.track_checkpoint_mutations {
             self.checkpoint_revision = self
                 .checkpoint_revision
@@ -1847,7 +1870,7 @@ impl GrowingSegment {
             }
         } else {
             for entity in &entities {
-                self.mark_checkpoint_entity_dirty(entity.id);
+                self.journal_checkpoint_entity(entity.id);
             }
         }
 
@@ -2985,6 +3008,7 @@ impl GrowingSegment {
         // Batch checkpoint dirty-ID tracking: when a bulk batch exceeds
         // `CHECKPOINT_MUTATIONS_MAX`, evicting the excess entries one-by-one
         // wastes HashMap operations on IDs the journal cannot retain.
+        self.note_changed(entities.iter().map(|entity| entity.id));
         if !self.track_checkpoint_mutations {
             self.checkpoint_revision = self
                 .checkpoint_revision
@@ -3013,7 +3037,7 @@ impl GrowingSegment {
             }
         } else {
             for entity in &entities {
-                self.mark_checkpoint_entity_dirty(entity.id);
+                self.journal_checkpoint_entity(entity.id);
             }
         }
 
