@@ -3647,16 +3647,28 @@ impl UnifiedStore {
                     defer = true;
                     return None;
                 }
-                let raw = if plain_record {
-                    reddb_engine::storage::metadata_codec::serialize_entity_record(
-                        entity,
-                        metadata.as_ref(),
-                        self.format_version(),
-                    )
-                } else {
-                    Self::serialize_entity_record(entity, metadata.as_ref(), self.format_version())
+                let record = |entity: &UnifiedEntity| {
+                    if plain_record {
+                        reddb_engine::storage::metadata_codec::serialize_entity_record(
+                            entity,
+                            metadata.as_ref(),
+                            self.format_version(),
+                        )
+                    } else {
+                        Self::serialize_entity_record(
+                            entity,
+                            metadata.as_ref(),
+                            self.format_version(),
+                        )
+                    }
                 };
+                let raw = record(entity);
                 let normalized = without_excluded_deletions(entity, &current.excluded_xids);
+                // An open transaction writes its deletions to the WAL when it
+                // commits. Until then the last record of the row is the row
+                // without them. Taken for a difference, one such row made the
+                // checkpoint copy the whole table.
+                let committed = normalized.as_ref().map(record);
                 // WAL proofs compare the canonical bytes. Only the published
                 // projection may use the replica's denser encoding.
                 let compression = dense_rows.as_ref().and_then(|select| select(entity));
@@ -3679,10 +3691,10 @@ impl UnifiedStore {
                 } else {
                     None
                 };
-                // Only an unmodified paged image may serve as an alternate
-                // WAL proof. Never accept a normalized or compressed projection.
-                let paged_proof = plain_record && !defer && compression.is_none();
-                Some((raw, projected, paged_proof))
+                // Only an uncompressed paged image may serve as an alternate
+                // WAL proof. That of a normalized row is what was committed.
+                let paged_proof = plain_record && compression.is_none();
+                Some((raw, projected, paged_proof, committed))
             });
             if defer {
                 deferred.push(id);
@@ -3693,7 +3705,7 @@ impl UnifiedStore {
                 }
                 continue;
             };
-            let Some((raw, projected, paged_proof)) = row else {
+            let Some((raw, projected, paged_proof, committed)) = row else {
                 if existing.is_some() {
                     return declined("a removed row is still published");
                 }
@@ -3702,9 +3714,12 @@ impl UnifiedStore {
             if existing.as_ref() == Some(projected.as_ref().unwrap_or(&raw)) {
                 continue;
             }
-            let alternative = projected.as_ref().filter(|_| paged_proof);
+            let alternatives = || {
+                let paged = projected.as_ref().filter(|_| paged_proof);
+                paged.into_iter().chain(committed.as_ref())
+            };
             let source =
-                if cached == Some(&raw) || alternative.is_some_and(|bytes| cached == Some(bytes)) {
+                if cached == Some(&raw) || alternatives().any(|bytes| cached == Some(bytes)) {
                     if projected.is_none()
                         && verified_bytes.saturating_add(raw.capacity()) <= verified_budget
                     {
@@ -3714,12 +3729,11 @@ impl UnifiedStore {
                         SparseCheckpointValue::Cached
                     }
                 } else if let (Some(_), Some(reference)) = (&self.commit, reference) {
-                    if !wal_reader.checkpoint_row_matches(reference, &raw)?
-                        && !match alternative {
-                            Some(bytes) => wal_reader.checkpoint_row_matches(reference, bytes)?,
-                            None => false,
-                        }
-                    {
+                    let mut proven = wal_reader.checkpoint_row_matches(reference, &raw)?;
+                    for bytes in alternatives() {
+                        proven = proven || wal_reader.checkpoint_row_matches(reference, bytes)?;
+                    }
+                    if !proven {
                         return declined("a changed row differs from its WAL record");
                     }
                     if projected.is_none()
@@ -3757,6 +3771,8 @@ impl UnifiedStore {
         if manager.checkpoint_revisions() != current.segments {
             return declined("rows changed while the checkpoint read them");
         }
+        #[cfg(test)]
+        super::impl_pages::checkpoint_kill_point(&format!("compared:{collection}"));
         current.has_unprojected_rows = !deferred.is_empty();
         current.deferred_rows = Some(Arc::new(deferred));
         // Validate every source before changing the published tree. Afterwards
