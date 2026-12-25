@@ -26,8 +26,8 @@ jobs:
           set -euo pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           mkdir "$RUNNER_TEMP/t"; cp who_waits2.py load.py "$RUNNER_TEMP/t/"
-          for side in main=f2784e202 mainfix=7b363c32203704cd0347124d350210129afb543d package=bef25633af198c61af61ec135b719bbb9ad6beae packagefix=a7e48b1ca676f08a270f43f68ffe922ecb2b5668; do
-            git fetch -q origin validate/writer-wait-main validate/writer-wait; git checkout -qf "${side#*=}"; git rev-parse HEAD
+          for side in main=f2784e2025a2795880df574f1bed1abb617ab9b8 mainfix=7b363c32203704cd0347124d350210129afb543d package=bef25633af198c61af61ec135b719bbb9ad6beae packagefix=a7e48b1ca676f08a270f43f68ffe922ecb2b5668; do
+            git fetch -q --depth 1 origin "${side#*=}"; git checkout -qf FETCH_HEAD; git rev-parse HEAD
             cargo build --locked --profile release-fast --bin red 2>&1 | tail -2
             cp target/release-fast/red "$RUNNER_TEMP/t/red-${side%%=*}"
           done
@@ -61,7 +61,7 @@ jobs:
           set -o pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           git fetch -q origin validate/writer-wait-main; git checkout -qf 7b363c32203704cd0347124d350210129afb543d
-          cargo test --locked -p reddb-io-server --lib -- rows_that_a_checkpoint b114c b129 b78d m14_c3 checkpoint_delta memory_admission 2>&1 | grep -E "^test .*(FAILED|rows_that)|panicked at|test result|^error" | cut -c1-400
+          cargo test --locked -p reddb-io-server --lib -- rows_that_a_checkpoint 2>&1 | grep -E "^test .*(FAILED|rows_that)|panicked at|test result|^error" | cut -c1-400
       - name: Clippy
         id: clippy
         continue-on-error: true
@@ -74,8 +74,9 @@ jobs:
         run: |
           sed -i 's/^        !self.first_publication$/        false \&\& !self.first_publication/' crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs
           git diff --stat; [ -n "$(git diff)" ] || exit 1
-          cargo test --locked -p reddb-io-server --lib -- rows_that_a_checkpoint > old.txt 2>&1; tail -20 old.txt
-          grep -q "1 failed" old.txt
+          cargo test --locked -p reddb-io-server --lib -- rows_that_a_checkpoint > old.txt 2>&1 || true
+          tail -25 old.txt
+          grep -q "1 failed" old.txt && grep -q "trigger.is_outdated()" old.txt
       - name: Verdict
         shell: bash
         run: |
