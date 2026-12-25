@@ -809,19 +809,16 @@ impl UnifiedStore {
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
     ) -> Result<(Arc<BTree>, Option<u64>), StoreError> {
         let previous = previous.filter(|tree| tree.has_page_proofs());
-        if let Some((base, overlay)) = manager.backing_overlay(&mut encode) {
-            use reddb_engine::storage::collection_read::{CollectionRead, MergedCollection};
-            let merged = MergedCollection::new(base.as_ref(), overlay);
-            let mut cursor = merged.cursor()?;
+        if manager.has_backing() {
             let mut builder = CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
-            while let Some(record) = cursor.next_record(
-                usize::try_from(self.config.resident_memory_bytes_max.unwrap_or(u64::MAX))
-                    .unwrap_or(usize::MAX),
-            )? {
-                builder.push((record.id.raw().to_be_bytes().to_vec(), record.bytes))?;
+            let limit = usize::try_from(self.config.resident_memory_bytes_max.unwrap_or(u64::MAX))
+                .unwrap_or(usize::MAX);
+            if manager.visit_base_and_changes(limit, &mut encode, |id, bytes| {
+                builder.push((id.raw().to_be_bytes().to_vec(), bytes))
+            })? {
+                builder.flush()?;
+                return Ok((builder.tree, Some(builder.count)));
             }
-            builder.flush()?;
-            return Ok((builder.tree, Some(builder.count)));
         }
         let mut cursor = previous
             .map(|tree| tree.cursor_first())
