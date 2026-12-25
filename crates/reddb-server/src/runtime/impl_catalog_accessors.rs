@@ -356,7 +356,8 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .flush_local_after_runtime_snapshots(
-                prepared.as_ref(),
+                // By value: it ends before publication is free again.
+                prepared,
                 deferral,
                 repack_collection,
                 || {
@@ -1384,6 +1385,84 @@ pub(super) mod checkpoint_cut_test {
         resume: mpsc::Receiver<()>,
     ) {
         CUT.with(|slot| *slot.borrow_mut() = Some((ready, resume)));
+    }
+
+    /// A save that copied a table is not over at its cut. The next one may
+    /// begin there, and must not find the first one in its own way: it copied
+    /// all 16 tables of a load again, with the writers held for 36 seconds.
+    /// A lookup that has an index tree then is still in its way.
+    #[test]
+    fn a_save_after_a_copying_one_writes_only_what_changed() {
+        for lookup in [false, true] {
+            save_after_a_copying_one(lookup);
+        }
+    }
+
+    fn save_after_a_copying_one(lookup: bool) {
+        use crate::storage::unified::store::take_republished_collections;
+        let directory = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join("next.rdb"))
+                    .with_memory_budget(1024 * 1024 * 1024)
+                    .with_bounded_disk_residency(true)
+                    .with_auto_checkpoint(0),
+            )
+            .unwrap(),
+        );
+        db.execute_query("CREATE TABLE copied (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        db.execute_query("CREATE INDEX copied_by_v ON copied (v)")
+            .unwrap();
+        let insert = |ids: std::ops::Range<i64>| {
+            let rows = ids
+                .map(|id| format!("({id}, {id})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            db.execute_query(&format!("INSERT INTO copied (id, v) VALUES {rows}"))
+                .unwrap();
+        };
+        for first in (0..5_000).step_by(500) {
+            insert(first..first + 500);
+        }
+        let (ready, cut) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        let copying = Arc::clone(&db);
+        let copying = thread::spawn(move || {
+            CUT.set(Some((ready, proceed)));
+            copying.checkpoint_local().unwrap();
+        });
+        cut.recv_timeout(Duration::from_secs(60)).expect("the cut");
+        let store = db.db().store();
+        let told = store.paced_primary_telemetry();
+        assert!(told.cut_accepted >= 1, "nothing was copied: {told:?}");
+
+        let entries = lookup.then(|| store.hold_index_trees_for_test("copied"));
+        let before = entries.as_ref().map(|entries| entries());
+        insert(5_000..5_010);
+        take_republished_collections();
+        db.checkpoint_local().unwrap();
+        let again = take_republished_collections();
+        assert_eq!(
+            entries.as_ref().map(|entries| entries()),
+            before,
+            "an index changed under its reader"
+        );
+        resume.send(()).unwrap();
+        copying.join().unwrap();
+        let again: Vec<_> = again
+            .iter()
+            .filter_map(|table| table.strip_prefix("copied: "))
+            .collect();
+        let expected = lookup.then_some("a reader holds an index tree");
+        assert_eq!(again, Vec::from_iter(expected), "lookup: {lookup}");
+        let found = db
+            .execute_query("SELECT COUNT(*) AS n FROM copied WHERE v >= 0")
+            .unwrap();
+        assert_eq!(
+            found.result.records[0].get("n"),
+            Some(&reddb_types::Value::Integer(5_010))
+        );
     }
 
     fn open(path: &Path) -> RedDBRuntime {
