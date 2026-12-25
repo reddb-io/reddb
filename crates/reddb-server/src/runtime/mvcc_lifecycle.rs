@@ -263,6 +263,10 @@ impl DeferredUpdates {
                 let update = &pending.update;
                 update.commit();
                 pending.committed = true;
+                pending
+                    .runtime
+                    .index_store_ref()
+                    .forget_moved_keys([pending.old_id]);
             }
         });
     }
@@ -1499,10 +1503,17 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn finalize_pending_versioned_updates(&self, conn_id: u64) {
-        self.inner
+        let committed = self
+            .inner
             .pending_versioned_updates
             .write()
             .remove(&conn_id);
+        self.index_store_ref().forget_moved_keys(
+            committed
+                .into_iter()
+                .flatten()
+                .map(|(_, old_id, ..)| old_id),
+        );
     }
 
     pub(crate) fn finalize_pending_queue_dedup(&self, conn_id: u64) {

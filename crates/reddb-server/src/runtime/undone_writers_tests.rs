@@ -238,9 +238,97 @@ fn two_writers(key: &str, method: &str, on_disk: bool) {
     assert_eq!(wrong, 0, "{key}, {method}, disk {on_disk}");
 }
 
+/// A writer takes a key away from its row and is still open: nobody else gets
+/// the key, readers still find the row by it, and after the end the indexes
+/// hold what a full read shows.
+fn key_of_an_open_writer(key: &str, method: &str, on_disk: bool) {
+    let writers: [&[&str]; 6] = [
+        &["delete"],
+        &["id"],
+        &["delete", "insert"],
+        &["id", "insert"],
+        &["delete", "SAVEPOINT s", "insert", "ROLLBACK TO SAVEPOINT s"],
+        &["id", "SAVEPOINT s", "insert", "ROLLBACK TO SAVEPOINT s"],
+    ];
+    let others = [
+        "INSERT INTO items (id, v, owner) VALUES ({id}, 1, 1)",
+        "INSERT INTO items (id, v, owner) VALUES ({id}, 1, 1) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO items (id, v, owner) VALUES ({new}, 1, 1), ({id}, 1, 1)",
+        "UPDATE items SET id = {id} WHERE id = {spare}",
+    ];
+    let mut cases = Vec::new();
+    for writer in writers {
+        for other in others {
+            for end in ENDS {
+                for checkpoint in [false, true] {
+                    cases.push((writer, other, end, checkpoint));
+                }
+            }
+        }
+    }
+    let server = Server::start(key, method, on_disk, 2 * cases.len());
+    let mut wrong = 0;
+    let mut stories = Vec::new();
+    for (id, (writer, other, how, checkpoint)) in cases.iter().enumerate() {
+        for sql in ["BEGIN", "SAVEPOINT s"] {
+            server.run(2, sql).expect(sql);
+        }
+        for what in *writer {
+            let sql = match *what {
+                "delete" | "id" | "insert" => change(what, id),
+                sql => sql.to_string(),
+            };
+            server.run(2, &sql).expect(&sql);
+        }
+        if *checkpoint {
+            server.runtime.flush().expect("checkpoint");
+        }
+        let mut faults = server.faults(id);
+        let other = other
+            .replace("{id}", &id.to_string())
+            .replace("{new}", &(id + 3 * MOVED).to_string())
+            .replace("{spare}", &(id + cases.len()).to_string());
+        let answer = server.run(3, &other).map(|done| done.affected_rows);
+        if !matches!(answer, Err(_) | Ok(0)) {
+            faults.push("somebody else got the key".to_string());
+        }
+        let ended = end(&server, 2, how);
+        let _ = server.run(2, "ROLLBACK");
+        faults.extend(server.faults(id));
+        faults.extend(server.faults(id + cases.len()));
+        let story = format!(
+            "{key}, {method}, disk {on_disk}, checkpoint {checkpoint}: {writer:?}, {other}, {how}: {answer:?}, {ended}"
+        );
+        if !faults.is_empty() {
+            wrong += 1;
+            println!("OPEN {story}: {faults:?}");
+        }
+        stories.push(story);
+    }
+    println!(
+        "OPENS {key}, {method}, disk {on_disk}: {} cases, {wrong} wrong",
+        cases.len()
+    );
+    server.runtime.flush().expect("checkpoint");
+    let server = server.restart();
+    for (id, story) in stories.iter().enumerate() {
+        let faults = server.faults(id);
+        if !faults.is_empty() {
+            wrong += 1;
+            println!("OPEN after a restart {story}: {faults:?}");
+        }
+    }
+    assert_eq!(wrong, 0, "{key}, {method}, disk {on_disk}");
+}
+
 #[test]
 fn two_writers_of_one_row_hash_in_memory() {
     two_writers("HASH", "HASH", false);
+}
+
+#[test]
+fn the_key_of_an_open_writer_stays_taken_hash_in_memory() {
+    key_of_an_open_writer("HASH", "HASH", false);
 }
 
 #[test]
@@ -249,8 +337,18 @@ fn two_writers_of_one_row_hash_on_disk() {
 }
 
 #[test]
+fn the_key_of_an_open_writer_stays_taken_hash_on_disk() {
+    key_of_an_open_writer("HASH", "HASH", true);
+}
+
+#[test]
 fn two_writers_of_one_row_btree_in_memory() {
     two_writers("BTREE", "BTREE", false);
+}
+
+#[test]
+fn the_key_of_an_open_writer_stays_taken_btree_in_memory() {
+    key_of_an_open_writer("BTREE", "BTREE", false);
 }
 
 #[test]
@@ -259,13 +357,28 @@ fn two_writers_of_one_row_btree_on_disk() {
 }
 
 #[test]
+fn the_key_of_an_open_writer_stays_taken_btree_on_disk() {
+    key_of_an_open_writer("BTREE", "BTREE", true);
+}
+
+#[test]
 fn two_writers_of_one_row_primary_key_in_memory() {
     two_writers("PRIMARY KEY", "BTREE", false);
 }
 
 #[test]
+fn the_key_of_an_open_writer_stays_taken_primary_key_in_memory() {
+    key_of_an_open_writer("PRIMARY KEY", "BTREE", false);
+}
+
+#[test]
 fn two_writers_of_one_row_primary_key_on_disk() {
     two_writers("PRIMARY KEY", "BTREE", true);
+}
+
+#[test]
+fn the_key_of_an_open_writer_stays_taken_primary_key_on_disk() {
+    key_of_an_open_writer("PRIMARY KEY", "BTREE", true);
 }
 
 #[test]
