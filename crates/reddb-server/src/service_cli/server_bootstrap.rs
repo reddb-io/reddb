@@ -191,12 +191,21 @@ impl BootedNode {
         let db_options = config.to_db_options()?;
         let rt_config = detect_runtime_config();
         let worker_threads = config.workers.unwrap_or(rt_config.suggested_workers);
-        let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+        let mut b891 = tokio::runtime::Builder::new_multi_thread();
+        let number = |name: &str| std::env::var(name).ok().and_then(|x| x.parse::<u32>().ok());
+        if let Some(n) = number("B891_EVENT") {
+            b891.event_interval(n);
+        }
+        if let Some(n) = number("B891_GLOBAL") {
+            b891.global_queue_interval(n);
+        }
+        let tokio_runtime = b891
             .enable_all()
             .worker_threads(worker_threads)
             .thread_stack_size(rt_config.stack_size)
             .build()
             .map_err(|err| format!("tokio runtime: {err}"))?;
+        let _ = crate::b891::RUNTIME.set(tokio_runtime.handle().clone());
         let (runtime, auth_store, telemetry_guard) =
             build_runtime_and_auth_store(&config, db_options.clone())?;
         let backup_tasks = spawn_backup_tasks_if_configured(&db_options, &runtime);

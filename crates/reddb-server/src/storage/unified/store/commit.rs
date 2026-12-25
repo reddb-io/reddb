@@ -413,6 +413,7 @@ struct CommitState {
     /// Number of uncovered direct-leader-eligible threads parked on
     /// `next_leader_cond` waiting to receive the wave `N+1` flush baton.
     handoff_waiters: usize,
+    b891_wave: u64,
     shutdown: bool,
     last_error: Option<String>,
 }
@@ -434,6 +435,7 @@ impl CommitState {
             flushing_min_tx_id: 0,
             waiters: 0,
             handoff_waiters: 0,
+            b891_wave: 0,
             shutdown: false,
             last_error: None,
         }
@@ -778,6 +780,7 @@ struct WalLane {
     /// wave N+1 is already pending, starting the next `fdatasync` immediately
     /// before waking wave N's completed followers.
     next_leader_cond: Arc<CommitStateCondvar>,
+    b891_conds: [CommitStateCondvar; 2],
     /// Lock-free, cache-padded EWMA burst predictor driving adaptive sub-ms
     /// coalescing (`0 µs` for lone writers; bounded sector/width target for bursts).
     predictor: Arc<reddb_file::BurstLingerPredictor>,
@@ -1106,6 +1109,7 @@ impl StoreCommitCoordinator {
             state,
             linger_cond,
             next_leader_cond,
+            b891_conds: [CommitStateCondvar::new(), CommitStateCondvar::new()],
             predictor,
             fsync_count,
             durable_commit_seq,
@@ -1948,7 +1952,10 @@ impl StoreCommitCoordinator {
             generation,
             lane_id as u8,
         )?;
+        let b891 = Instant::now();
         self.wait_until_durable_on_lane(lane_id, end, wal_bytes, ready, async_override_ms)?;
+        crate::b891::add("durable_ns", b891.elapsed().as_nanos() as u64);
+        crate::b891::add("durables", 1);
         Ok(references)
     }
 
@@ -1987,7 +1994,10 @@ impl StoreCommitCoordinator {
                     .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
             (end, wal_bytes, references)
         };
+        let b891 = Instant::now();
         self.wait_until_durable_on_lane(lane_id, end, wal_bytes, ready, async_override_ms)?;
+        crate::b891::add("durable_ns", b891.elapsed().as_nanos() as u64);
+        crate::b891::add("durables", 1);
         // In multi-lane Async mode, fence DDL on lane 0 so secondary lanes can
         // never survive a crash ahead of collection creation or drop.
         if self.lanes.len() > 1
@@ -4084,7 +4094,13 @@ impl StoreCommitCoordinator {
                     //   or 4 KiB (`target_bytes`) is staged.
                     if direct_leader_eligible && !state.flushing && !state.shutdown {
                         state.flushing = true;
-                        if !ready && (!self.window.is_zero() || sync_coalesce_target >= 2) {
+                        let b891 = crate::b891::switches();
+                        state.b891_wave += 1;
+                        if !ready
+                            && (!self.window.is_zero()
+                                || sync_coalesce_target >= 2
+                                || b891.wait_us > 0)
+                        {
                             let linger_started = Instant::now();
                             let mut decision = if !self.window.is_zero() {
                                 lane.predictor.decide(
@@ -4130,6 +4146,11 @@ impl StoreCommitCoordinator {
                                         .max(Duration::from_micros(sync_linger_us));
                                 }
                             }
+                            if b891.wait_us > 0 && state.pending_statements < b891.wait_target {
+                                decision.target_statements = b891.wait_target;
+                                decision.target_bytes = 1 << 20;
+                                decision.max_linger = Duration::from_micros(b891.wait_us);
+                            }
                             if !decision.max_linger.is_zero() {
                                 state.lingering = true;
                                 state.linger_target_stmts = decision.target_statements;
@@ -4155,6 +4176,10 @@ impl StoreCommitCoordinator {
                                     let _ = lane.linger_cond.wait_for(&mut state, timeout);
                                 }
                                 state.lingering = false;
+                                crate::b891::add(
+                                    "linger_ns",
+                                    linger_started.elapsed().as_nanos() as u64,
+                                );
                                 if state.shutdown {
                                     state.flushing = false;
                                     lane.next_leader_cond.notify_all();
@@ -4169,6 +4194,7 @@ impl StoreCommitCoordinator {
                         let drained_bytes = state.pending_wal_bytes;
                         let _epoch = lane.queue.epoch.read_recursive();
                         let flush_started = Instant::now();
+                        crate::b891::wave_starts();
                         let wave = lane.queue.drain_ping_pong();
                         let drained_count = wave.len().max(drained_stmts).max(1);
                         state.flushing_min_tx_id = wave.min_tx_id;
@@ -4187,6 +4213,7 @@ impl StoreCommitCoordinator {
                         );
                         let flush_elapsed = flush_started.elapsed();
                         let more_pending = lane.queue.has_pending();
+                        crate::b891::wave_ended(flush_elapsed, more_pending);
 
                         state = state_lock.lock();
                         state.flushing = false;
@@ -4236,6 +4263,13 @@ impl StoreCommitCoordinator {
                                 {
                                     cond.notify_all();
                                 }
+                                if b891.herd {
+                                    let wave = state.b891_wave as usize;
+                                    lane.b891_conds[wave % 2].notify_all();
+                                    if remaining_pending > 0 {
+                                        lane.b891_conds[(wave + 1) % 2].notify_one();
+                                    }
+                                }
                                 if state.durable_lsn >= target_lsn {
                                     return Ok(());
                                 }
@@ -4271,10 +4305,19 @@ impl StoreCommitCoordinator {
                         state.handoff_waiters = state.handoff_waiters.saturating_add(1);
                         lane.next_leader_cond.wait(&mut state);
                         state.handoff_waiters = state.handoff_waiters.saturating_sub(1);
+                    } else if crate::b891::switches().herd {
+                        let later = uncovered && !state.lingering;
+                        let wave = (state.b891_wave + u64::from(later)) as usize;
+                        let _ = lane.b891_conds[wave % 2]
+                            .wait_for(&mut state, Duration::from_millis(2));
                     } else {
                         state.waiters = state.waiters.saturating_add(1);
                         cond.wait(&mut state);
                         state.waiters = state.waiters.saturating_sub(1);
+                    }
+                    crate::b891::add("wakes", 1);
+                    if state.durable_lsn < target_lsn {
+                        crate::b891::add("empty_wakes", 1);
                     }
                     #[cfg(test)]
                     if let Some(probe) = probe {
