@@ -30,15 +30,16 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: red-slices, path: red-slices }
   load:
-    name: One-row UPDATEs beside large ones
+    name: One-row UPDATEs beside large ones (${{ matrix.rows }} rows)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: [build]
+    strategy: { fail-fast: false, matrix: { rows: [2000, 10000] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}" }
+        env: { GH_TOKEN: "${{ github.token }}", STATEMENT_ROWS: "${{ matrix.rows }}" }
         run: |
           set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
-          python3 -u b1016_load.py timed=./red-slices
+          gh run download 51767526970 -R reddb-io/reddb -n red-slices; mv red-slices red-128; gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-*; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
+          python3 -u b1016_load.py keys128=./red-128 keys16384=./red-slices
