@@ -4657,6 +4657,8 @@ impl UnifiedStore {
         let bases_ms = phase();
 
         let held_ms = held.elapsed().as_millis() as u64;
+        let (last_rounds, changes_left) =
+            prepared.map_or((0, 0), |copies| (copies.last_rounds, copies.changes_left));
         self.volume_deltas.record_checkpoint_phases(
             held_ms,
             wal_sync_ms,
@@ -4681,6 +4683,8 @@ impl UnifiedStore {
                 bases_ms,
                 collections = collections.len(),
                 deferred = deferred_for_readers.len(),
+                last_rounds,
+                changes_left,
                 "checkpoint held writers"
             );
         } else {
@@ -4695,6 +4699,8 @@ impl UnifiedStore {
                 bases_ms,
                 collections = collections.len(),
                 deferred = deferred_for_readers.len(),
+                last_rounds,
+                changes_left,
                 "checkpoint held writers"
             );
         }
