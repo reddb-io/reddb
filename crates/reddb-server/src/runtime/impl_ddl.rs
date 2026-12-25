@@ -1400,6 +1400,13 @@ impl RedDBRuntime {
         apply_alter_operations_to_contract(&mut proposed_contract, &query.operations);
         reddb_engine::catalog::schema::validate_contract_expressions(&proposed_contract)
             .map_err(|err| RedDBError::Query(err.message))?;
+        self.check_rows_have_values(
+            &query.name,
+            &query.operations,
+            existing_contract.as_ref(),
+            &proposed_contract,
+            &manager,
+        )?;
         let added_defaults = query
             .operations
             .iter()
