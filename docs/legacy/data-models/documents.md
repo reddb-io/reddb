@@ -352,6 +352,17 @@ curl -X PATCH http://127.0.0.1:5000/collections/events/entities/102 \
 Array positional paths such as `/body/tags/0` are not supported; replace the array or the full
 document body instead.
 
+To change whole fields, send them directly, or inside `body`. The other fields stay:
+
+```bash
+curl -X PATCH http://127.0.0.1:5000/collections/events/entities/102 \
+  -H 'content-type: application/json' \
+  -d '{"body": {"status": "done"}, "ttl": "30m"}'
+```
+
+`ttl`, `ttl_ms` and `expires_at` beside `body` set how long the document lives. See
+[TTL over HTTP](../api/http.md#ttl-over-http) for a document that has fields with these names.
+
 Add `"dry_run": true` to the body to validate operations without mutating; the
 response is `{ok:true, dry_run:true, operations:N}`. Validation failures
 return a structured envelope with `code`, `op_index`, and a JSON Pointer
