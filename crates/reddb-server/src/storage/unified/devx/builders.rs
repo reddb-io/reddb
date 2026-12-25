@@ -173,11 +173,11 @@ impl NodeBuilder {
                     .map_err(|error| DevXError::Storage(error.to_string()))?;
                 return runtime
                     .with_versioned_graph_insert(|| {
-                        self.save_inner(
-                            runtime.current_xid().or_else(|| runtime.graph_insert_xid()),
-                            branch,
-                        )
-                        .map_err(crate::RedDBError::from)
+                        let xmin = runtime
+                            .write_xid(&self.collection)
+                            .or_else(|| runtime.graph_insert_xid());
+                        self.save_inner(xmin, branch)
+                            .map_err(crate::RedDBError::from)
                     })
                     .map_err(|error| DevXError::Storage(error.to_string()));
             }
@@ -385,11 +385,11 @@ impl EdgeBuilder {
                     .map_err(|error| DevXError::Storage(error.to_string()))?;
                 return runtime
                     .with_versioned_graph_insert(|| {
-                        self.save_inner(
-                            runtime.current_xid().or_else(|| runtime.graph_insert_xid()),
-                            branch,
-                        )
-                        .map_err(crate::RedDBError::from)
+                        let xmin = runtime
+                            .write_xid(&self.collection)
+                            .or_else(|| runtime.graph_insert_xid());
+                        self.save_inner(xmin, branch)
+                            .map_err(crate::RedDBError::from)
                     })
                     .map_err(|error| DevXError::Storage(error.to_string()));
             }
