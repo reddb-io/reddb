@@ -1674,6 +1674,16 @@ impl UnifiedStore {
         }
     }
 
+    /// Whether a checkpoint that released the writers is writing its pages.
+    pub(crate) fn writes_late_pages(&self) -> bool {
+        self.late_pages.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_for_test(&self, point: &str) {
+        checkpoint_overlap::pause_at(point);
+    }
+
     /// The publication fence for work that needs the pager's ownership lock as
     /// well. Waiting for a checkpoint's pages under the fence would hold every
     /// writer until they are on disk.
@@ -4931,6 +4941,8 @@ impl UnifiedStore {
         drop(ownership_guard);
         let written_ms = writing.elapsed().as_millis() as u64;
         let ahead = commit.copy_wal_ahead(boundary, runtime_snapshots_durable);
+        #[cfg(test)]
+        self.pause_for_test("cut");
         // Writers wait once more, for the cut alone. Another checkpoint that
         // ran first has cut the WAL itself.
         let cutting = std::time::Instant::now();

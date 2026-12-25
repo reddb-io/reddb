@@ -386,6 +386,170 @@ pub(super) fn pause_catalog_publication() {
     }
 }
 
+thread_local! {
+    static PAUSE_AT: RefCell<Option<(&'static str, mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { RefCell::new(None) };
+}
+
+/// Stop this thread once at `point`, if its test asked for it.
+pub(super) fn pause_at(point: &str) {
+    let asked = PAUSE_AT.with_borrow_mut(|slot| slot.take_if(|(at, _, _)| *at == point));
+    if let Some((_, ready, resume)) = asked {
+        ready.send(()).unwrap();
+        // Goes on when the test asks for it or has failed.
+        let _ = resume.recv();
+    }
+}
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// A table with `rows` rows, all of them 0, in its base.
+fn open_late(path: &Path, rows: usize) -> RedDBRuntime {
+    let db = open_with_budget(path, 256 * 1024 * 1024);
+    for sql in [
+        "CREATE TABLE late (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE INDEX late_n ON late (n) USING BTREE",
+    ] {
+        db.execute_query(sql).unwrap();
+    }
+    for start in (0..rows).step_by(1_000) {
+        let values = (start..start + 1_000)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        db.execute_query(&format!("INSERT INTO late (id, n) VALUES {values}"))
+            .unwrap();
+    }
+    db.checkpoint().unwrap();
+    db
+}
+
+fn count_late(db: &RedDBRuntime, condition: &str) -> usize {
+    db.execute_query(&format!("SELECT id FROM late WHERE {condition}"))
+        .unwrap()
+        .result
+        .records
+        .len()
+}
+
+/// An export is a copy of the file without its WAL. A checkpoint that went on
+/// during the copy left pages of two states in it.
+#[test]
+fn no_checkpoint_changes_the_file_while_an_export_copies_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = open_late(&directory.path().join("late.rdb"), 8_000);
+    db.execute_query("UPDATE late SET n = 1 WHERE id < 2000")
+        .unwrap();
+    let (copying, copies) = mpsc::channel();
+    let (go_on_copying, copy) = mpsc::channel();
+    let (written, writes) = mpsc::channel();
+    let (go_on_writing, write) = mpsc::channel();
+    let (export, early) = thread::scope(|scope| {
+        // Owned here, so that a failed assertion lets both threads finish.
+        let (go_on_copying, go_on_writing) = (go_on_copying, go_on_writing);
+        let db = &db;
+        let exporting = scope.spawn(move || {
+            PAUSE_AT.set(Some(("export", copying, copy)));
+            db.create_export("beside").expect("export")
+        });
+        copies.recv_timeout(LIMIT).expect("the export copies");
+        let saving = scope.spawn(move || {
+            db.execute_query("UPDATE late SET n = 2 WHERE id < 4000")
+                .unwrap();
+            db.execute_query("DELETE FROM late WHERE id >= 7000")
+                .unwrap();
+            // Its pages are in the file, and its catalog is not.
+            PAUSE_CATALOG.set(Some((written, write)));
+            db.checkpoint_for_volume_delta(|| {}).expect("checkpoint");
+        });
+        let early = writes.recv_timeout(Duration::from_secs(3)).is_ok();
+        go_on_copying.send(()).unwrap();
+        if early {
+            // After the copy the export waits for the checkpoint.
+            thread::sleep(Duration::from_secs(1));
+        } else {
+            writes.recv_timeout(LIMIT).expect("the checkpoint goes on");
+        }
+        go_on_writing.send(()).unwrap();
+        let export = exporting.join().expect("export");
+        saving.join().expect("checkpoint");
+        (export, early)
+    });
+    let alone = tempfile::tempdir().unwrap();
+    let path = alone.path().join("late.rdb");
+    std::fs::copy(&export.data_path, &path).unwrap();
+    let copy = open_with_budget(&path, 256 * 1024 * 1024);
+    let found = ["n = 0", "n = 1", "n = 2", "id >= 7000"].map(|which| count_late(&copy, which));
+    assert_eq!(found, [6_000, 2_000, 0, 1_000]);
+    let findings = copy.verify_persisted_indexes("late").unwrap();
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(!early, "a checkpoint wrote its pages during the copy");
+    let found = ["n = 0", "n = 1", "n = 2", "id >= 7000"].map(|which| count_late(&db, which));
+    assert_eq!(found, [3_000, 0, 4_000, 0]);
+}
+
+/// A definition that waited for the pages of a checkpoint goes on before that
+/// checkpoint cuts the WAL, and leaves a finished ownership epoch in it. The
+/// cut took it for one that needs a recovery: the checkpoint failed.
+#[test]
+fn a_definition_before_the_cut_does_not_fail_the_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("late.rdb");
+    let db = open_late(&path, 8_000);
+    db.execute_query("UPDATE late SET n = 1 WHERE id < 400")
+        .unwrap();
+    let (ready, paused) = mpsc::channel();
+    let (go_on, resume) = mpsc::channel();
+    let uncut = thread::scope(|scope| {
+        let go_on = go_on;
+        let db = &db;
+        let saving = scope.spawn(move || {
+            PAUSE_AT.set(Some(("cut", ready, resume)));
+            db.checkpoint_for_volume_delta(|| {})
+        });
+        paused.recv_timeout(LIMIT).expect("the cut comes next");
+        db.execute_query("CREATE TABLE beside (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.execute_query("INSERT INTO beside (id) VALUES (7)")
+            .unwrap();
+        db.execute_query("UPDATE late SET n = 2 WHERE id < 10")
+            .unwrap();
+        let uncut = db.db().store().wal_bytes();
+        go_on.send(()).unwrap();
+        saving.join().unwrap().expect("checkpoint");
+        uncut
+    });
+    let cut = db.db().store().wal_bytes();
+    assert!(cut < uncut / 2, "{cut} of {uncut} bytes");
+    let check = |db: &RedDBRuntime, when: &str| {
+        let found = ["n = 0", "n = 1", "n = 2"].map(|which| count_late(db, which));
+        assert_eq!(found, [7_600, 390, 10], "{when}");
+        let beside = db.execute_query("SELECT id FROM beside").unwrap();
+        assert_eq!(beside.result.records.len(), 1, "{when}");
+        let findings = db.verify_persisted_indexes("late").unwrap();
+        assert!(findings.is_empty(), "{when}: {findings:?}");
+    };
+    check(&db, "after the cut");
+    let kill = |name: &str| {
+        let copy = directory.path().join(name);
+        std::fs::create_dir(&copy).unwrap();
+        for file in std::fs::read_dir(directory.path()).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+        }
+        check(
+            &open_with_budget(&copy.join("late.rdb"), 256 * 1024 * 1024),
+            name,
+        );
+    };
+    kill("killed-after-the-cut");
+    db.checkpoint_for_volume_delta(|| {})
+        .expect("next checkpoint");
+    check(&db, "after the next checkpoint");
+    kill("killed-later");
+}
+
 /// An SQL statement is admitted after a checkpoint and appends under its
 /// publication fence: with the publication paused it waits, and a process
 /// that dies then recovers without its row.
@@ -554,6 +718,12 @@ fn writers_go_on_while_the_next_checkpoint_waits() {
     writers_go_on(Meanwhile::NextCheckpoint);
 }
 
+/// It found no pages to wait for, and they began before it closed the gate.
+#[test]
+fn writers_go_on_when_the_next_checkpoint_comes_to_the_gate_too_late() {
+    writers_go_on(Meanwhile::NextAtTheGate);
+}
+
 /// The WAL is cut last. As long as it is uncut, its length asked for one more
 /// checkpoint, taken by a statement that then held every other writer.
 #[test]
@@ -565,6 +735,7 @@ fn a_long_log_asks_for_no_second_checkpoint_while_the_first_one_ends() {
 enum Meanwhile {
     Writes,
     NextCheckpoint,
+    NextAtTheGate,
     LongLog,
 }
 
@@ -653,14 +824,27 @@ fn writers_go_on(meanwhile: Meanwhile) {
     thread::scope(|scope| {
         // Owned here, so that a failed assertion lets the checkpoint finish.
         let go_on = go_on;
-        let saving = scope.spawn(|| {
+        let (update, db) = (&update, &db);
+        let (at_the_gate, gate) = mpsc::channel();
+        let (go_through, through) = mpsc::channel();
+        if meanwhile == Meanwhile::NextAtTheGate {
+            scope.spawn(move || {
+                PAUSE_AT.set(Some(("gate", at_the_gate, through)));
+                db.checkpoint_for_volume_delta(|| {}).expect("next");
+            });
+            gate.recv_timeout(LIMIT).expect("the gate comes next");
+        }
+        let saving = scope.spawn(move || {
             PAUSE_CATALOG.set(Some((ready, resume)));
             db.checkpoint_for_volume_delta(|| {})
         });
         paused
-            .recv_timeout(Duration::from_secs(60))
+            .recv_timeout(LIMIT)
             .expect("the checkpoint writes its pages");
-        let (update, db) = (&update, &db);
+        if meanwhile == Meanwhile::NextAtTheGate {
+            go_through.send(()).unwrap();
+            thread::sleep(Duration::from_millis(500));
+        }
         if meanwhile == Meanwhile::NextCheckpoint {
             scope.spawn(move || db.checkpoint_for_volume_delta(|| {}).expect("next"));
             thread::sleep(Duration::from_millis(500));
