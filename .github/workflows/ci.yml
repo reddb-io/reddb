@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  all0:
-    name: Failed writes, all server tests
+  last:
+    name: What follows the last row
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: c9eba57e80beecb2c5eebb7a4005bdd1ea257a18
+          ref: 12160112e802314d9174ade65089eb098a3def15
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,11 +37,14 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Tests
+      - name: Main
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
-  clippy0:
-    name: Failed writes, Clippy
+        run: echo Ly8hIFByaW50cyB3aGF0IHN0YW5kcyBpbiB0aGUgbG9ncyBvZiBhIHNlcnZlciBhZnRlciBpdHMgbGFzdCByb3csIGJlZm9yZSBhbmQKLy8hIGFmdGVyIHRoZSBmaXJzdCBxdWVyeS4KdXNlIHJlZGRiX2ZpbGU6OlN0b3JlV2FsQWN0aW9uRnJhbWUgYXMgQWN0aW9uOwp1c2UgcmVkZGJfc2VydmVyOjpzdG9yYWdlOjp3YWw6OntXYWxSZWFkZXIsIFdhbFJlY29yZH07CnVzZSByZWRkYl9zZXJ2ZXI6OntSZWREQk9wdGlvbnMsIFJlZERCUnVudGltZSwgU3RvcmFnZURlcGxveVByZXNldH07CnVzZSBzdGQ6OnBhdGg6OlBhdGg7CgpmbiB0ZXh0KGJ5dGVzOiAmW3U4XSkgLT4gU3RyaW5nIHsKICAgIGxldCB0ZXh0OiBTdHJpbmcgPSBieXRlcwogICAgICAgIC5pdGVyKCkKICAgICAgICAubWFwKHxieXRlfCBtYXRjaCBieXRlIHsKICAgICAgICAgICAgMzIuLj0xMjYgPT4gY2hhcjo6ZnJvbSgqYnl0ZSksCiAgICAgICAgICAgIF8gPT4gJy4nLAogICAgICAgIH0pCiAgICAgICAgLmNvbGxlY3QoKTsKICAgIHRleHQuY2hhcnMoKS50YWtlKDE2MCkuY29sbGVjdCgpCn0KCmZuIHByaW50KHdoZW46ICZzdHIsIGRhdGE6ICZQYXRoKSB7CiAgICBsZXQgbG9nID0gcmVkZGJfZmlsZTo6bGF5b3V0Ojp1bmlmaWVkX3dhbF9wYXRoKGRhdGEpOwogICAgZm9yIGxhbmUgaW4gMC4ucmVkZGJfZmlsZTo6bGF5b3V0OjpNQVhfV0FMX0xBTkVTIHsKICAgICAgICBsZXQgbGFuZSA9IHJlZGRiX2ZpbGU6OmxheW91dDo6dW5pZmllZF93YWxfbGFuZV9wYXRoKCZsb2csIGxhbmUpOwogICAgICAgIGlmICFsYW5lLmV4aXN0cygpIHsKICAgICAgICAgICAgY29udGludWU7CiAgICAgICAgfQogICAgICAgIGxldCBjb3BpZWQgPSBkYXRhLndpdGhfZXh0ZW5zaW9uKCJjb3BpZWQtbG9nIik7CiAgICAgICAgc3RkOjpmczo6Y29weSgmbGFuZSwgJmNvcGllZCkuZXhwZWN0KCJjb3B5Iik7CiAgICAgICAgbGV0IHJlY29yZHM6IFZlYzxfPiA9IFdhbFJlYWRlcjo6b3BlbigmY29waWVkKQogICAgICAgICAgICAuZXhwZWN0KCJsb2ciKQogICAgICAgICAgICAuaXRlcigpCiAgICAgICAgICAgIC5tYXAofHJlY29yZHwgcmVjb3JkLmV4cGVjdCgicmVjb3JkIikpCiAgICAgICAgICAgIC5jb2xsZWN0KCk7CiAgICAgICAgcHJpbnRsbiEoIkxPRyB7d2hlbn06IHt9IHdpdGgge30gcmVjb3JkcyIsIGxhbmUuZGlzcGxheSgpLCByZWNvcmRzLmxlbigpKTsKICAgICAgICBmb3IgKGF0LCByZWNvcmQpIGluIHJlY29yZHMuaXRlcigpLnNraXAocmVjb3Jkcy5sZW4oKS5zYXR1cmF0aW5nX3N1Yig1KSkgewogICAgICAgICAgICBwcmludGxuISgiTE9HICAgYXQge2F0fSwge30gYnl0ZXMiLCByZWNvcmQuZW5jb2RlKCkubGVuKCkpOwogICAgICAgICAgICBsZXQgV2FsUmVjb3JkOjpUeENvbW1pdEJhdGNoIHsgYWN0aW9ucywgLi4gfSA9IHJlY29yZCBlbHNlIHsKICAgICAgICAgICAgICAgIHByaW50bG4hKCJMT0cgICAgIHt9IiwgdGV4dChmb3JtYXQhKCJ7cmVjb3JkOj99IikuYXNfYnl0ZXMoKSkpOwogICAgICAgICAgICAgICAgY29udGludWU7CiAgICAgICAgICAgIH07CiAgICAgICAgICAgIGZvciBhY3Rpb24gaW4gYWN0aW9ucyB7CiAgICAgICAgICAgICAgICBsZXQgbGVuZ3RoID0gYWN0aW9uLmxlbigpOwogICAgICAgICAgICAgICAgbWF0Y2ggcmVkZGJfZmlsZTo6ZGVjb2RlX3N0b3JlX3dhbF9hY3Rpb25fZnJhbWUoYWN0aW9uKS5leHBlY3QoImFjdGlvbiIpIHsKICAgICAgICAgICAgICAgICAgICBBY3Rpb246OlVwc2VydEVudGl0eVJlY29yZCB7IGNvbGxlY3Rpb24sIHJlY29yZCB9ID0+IHsKICAgICAgICAgICAgICAgICAgICAgICAgcHJpbnRsbiEoIkxPRyAgICAgdXBzZXJ0IGludG8ge2NvbGxlY3Rpb259LCB7bGVuZ3RofSBieXRlczoge30iLCB0ZXh0KCZyZWNvcmQpKQogICAgICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgICAgICBBY3Rpb246OkJ1bGtVcHNlcnRFbnRpdHlSZWNvcmRzIHsgY29sbGVjdGlvbiwgcmVjb3JkcyB9ID0+IHByaW50bG4hKAogICAgICAgICAgICAgICAgICAgICAgICAiTE9HICAgICB7fSB1cHNlcnRzIGludG8ge2NvbGxlY3Rpb259LCB7bGVuZ3RofSBieXRlczoge30iLAogICAgICAgICAgICAgICAgICAgICAgICByZWNvcmRzLmxlbigpLAogICAgICAgICAgICAgICAgICAgICAgICB0ZXh0KCZyZWNvcmRzLmNvbmNhdCgpKQogICAgICAgICAgICAgICAgICAgICksCiAgICAgICAgICAgICAgICAgICAgb3RoZXIgPT4gcHJpbnRsbiEoIkxPRyAgICAge2xlbmd0aH0gYnl0ZXM6IHt9IiwgdGV4dChmb3JtYXQhKCJ7b3RoZXI6P30iKS5hc19ieXRlcygpKSksCiAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgIH0KICAgICAgICB9CiAgICB9Cn0KCiNbdGVzdF0KZm4gbGFzdF9sb2dfcmVjb3JkcygpIHsKICAgIGxldCBkaXJlY3RvcnkgPSB0ZW1wZmlsZTo6dGVtcGRpcigpLmV4cGVjdCgiZGlyZWN0b3J5Iik7CiAgICBsZXQgZGF0YSA9IGRpcmVjdG9yeS5wYXRoKCkuam9pbigiZGF0YS5yZGIiKTsKICAgIGxldCBvcHRpb25zID0gUmVkREJPcHRpb25zOjpwZXJzaXN0ZW50KCZkYXRhKQogICAgICAgIC53aXRoX3N0b3JhZ2VfcHJvZmlsZShTdG9yYWdlRGVwbG95UHJlc2V0OjpQcmltYXJ5UmVwbGljYURldi5zZWxlY3Rpb24oKSkKICAgICAgICAuZXhwZWN0KCJwcm9maWxlIikKICAgICAgICAud2l0aF9iYWNrZ3JvdW5kX3dvcmsoZmFsc2UpOwogICAgbGV0IHJ1bnRpbWUgPSBSZWREQlJ1bnRpbWU6OndpdGhfb3B0aW9ucyhvcHRpb25zKS5leHBlY3QoInN0YXJ0Iik7CiAgICBsZXQgcnVuID0gfHNxbDogJnN0cnwgcnVudGltZS5leGVjdXRlX3F1ZXJ5KHNxbCkuZXhwZWN0KCJzdGF0ZW1lbnQiKTsKICAgIHJ1bigiQ1JFQVRFIFRBQkxFIHQgKGlkIElOVCwgdiBURVhUKSIpOwogICAgZm9yIGlkIGluIDAuLjI0IHsKICAgICAgICBsZXQgdmFsdWUgPSAiYSIucmVwZWF0KDI1NjApOwogICAgICAgIHJ1bigmZm9ybWF0ISgiSU5TRVJUIElOVE8gdCAoaWQsIHYpIFZBTFVFUyAoe2lkfSwgJ3t2YWx1ZX0nKSIpKTsKICAgIH0KICAgIHByaW50KCJhZnRlciB0aGUgbGFzdCByb3ciLCAmZGF0YSk7CiAgICBydW4oIlNFTEVDVCBpZCBGUk9NIHQgT1JERVIgQlkgaWQiKTsKICAgIHByaW50KCJhZnRlciB0aGUgZmlyc3QgcXVlcnkiLCAmZGF0YSk7CiAgICBydW4oIlNFTEVDVCBpZCBGUk9NIHQgT1JERVIgQlkgaWQiKTsKICAgIHByaW50KCJhZnRlciB0aGUgc2Vjb25kIHF1ZXJ5IiwgJmRhdGEpOwogICAgcnVuKCJJTlNFUlQgSU5UTyB0IChpZCwgdikgVkFMVUVTICgyNCwgJ2InKSIpOwogICAgcHJpbnQoImFmdGVyIG9uZSBtb3JlIHJvdyIsICZkYXRhKTsKfQo= | base64 -d > crates/reddb-server/tests/last_log_records.rs; cargo test --locked -p reddb-io-server --test last_log_records -- --nocapture
+      - name: Marks
+        if: always()
+        run: git fetch -q origin 1e664e0c4cbe2eb4389de3d91098548733422cf8; git checkout -q -f 1e664e0c4cbe2eb4389de3d91098548733422cf8; echo Ly8hIFByaW50cyB3aGF0IHN0YW5kcyBpbiB0aGUgbG9ncyBvZiBhIHNlcnZlciBhZnRlciBpdHMgbGFzdCByb3csIGJlZm9yZSBhbmQKLy8hIGFmdGVyIHRoZSBmaXJzdCBxdWVyeS4KdXNlIHJlZGRiX2ZpbGU6OlN0b3JlV2FsQWN0aW9uRnJhbWUgYXMgQWN0aW9uOwp1c2UgcmVkZGJfc2VydmVyOjpzdG9yYWdlOjp3YWw6OntXYWxSZWFkZXIsIFdhbFJlY29yZH07CnVzZSByZWRkYl9zZXJ2ZXI6OntSZWREQk9wdGlvbnMsIFJlZERCUnVudGltZSwgU3RvcmFnZURlcGxveVByZXNldH07CnVzZSBzdGQ6OnBhdGg6OlBhdGg7CgpmbiB0ZXh0KGJ5dGVzOiAmW3U4XSkgLT4gU3RyaW5nIHsKICAgIGxldCB0ZXh0OiBTdHJpbmcgPSBieXRlcwogICAgICAgIC5pdGVyKCkKICAgICAgICAubWFwKHxieXRlfCBtYXRjaCBieXRlIHsKICAgICAgICAgICAgMzIuLj0xMjYgPT4gY2hhcjo6ZnJvbSgqYnl0ZSksCiAgICAgICAgICAgIF8gPT4gJy4nLAogICAgICAgIH0pCiAgICAgICAgLmNvbGxlY3QoKTsKICAgIHRleHQuY2hhcnMoKS50YWtlKDE2MCkuY29sbGVjdCgpCn0KCmZuIHByaW50KHdoZW46ICZzdHIsIGRhdGE6ICZQYXRoKSB7CiAgICBsZXQgbG9nID0gcmVkZGJfZmlsZTo6bGF5b3V0Ojp1bmlmaWVkX3dhbF9wYXRoKGRhdGEpOwogICAgZm9yIGxhbmUgaW4gMC4ucmVkZGJfZmlsZTo6bGF5b3V0OjpNQVhfV0FMX0xBTkVTIHsKICAgICAgICBsZXQgbGFuZSA9IHJlZGRiX2ZpbGU6OmxheW91dDo6dW5pZmllZF93YWxfbGFuZV9wYXRoKCZsb2csIGxhbmUpOwogICAgICAgIGlmICFsYW5lLmV4aXN0cygpIHsKICAgICAgICAgICAgY29udGludWU7CiAgICAgICAgfQogICAgICAgIGxldCBjb3BpZWQgPSBkYXRhLndpdGhfZXh0ZW5zaW9uKCJjb3BpZWQtbG9nIik7CiAgICAgICAgc3RkOjpmczo6Y29weSgmbGFuZSwgJmNvcGllZCkuZXhwZWN0KCJjb3B5Iik7CiAgICAgICAgbGV0IHJlY29yZHM6IFZlYzxfPiA9IFdhbFJlYWRlcjo6b3BlbigmY29waWVkKQogICAgICAgICAgICAuZXhwZWN0KCJsb2ciKQogICAgICAgICAgICAuaXRlcigpCiAgICAgICAgICAgIC5tYXAofHJlY29yZHwgcmVjb3JkLmV4cGVjdCgicmVjb3JkIikpCiAgICAgICAgICAgIC5jb2xsZWN0KCk7CiAgICAgICAgcHJpbnRsbiEoIkxPRyB7d2hlbn06IHt9IHdpdGgge30gcmVjb3JkcyIsIGxhbmUuZGlzcGxheSgpLCByZWNvcmRzLmxlbigpKTsKICAgICAgICBmb3IgKGF0LCByZWNvcmQpIGluIHJlY29yZHMuaXRlcigpLnNraXAocmVjb3Jkcy5sZW4oKS5zYXR1cmF0aW5nX3N1Yig1KSkgewogICAgICAgICAgICBwcmludGxuISgiTE9HICAgYXQge2F0fSwge30gYnl0ZXMiLCByZWNvcmQuZW5jb2RlKCkubGVuKCkpOwogICAgICAgICAgICBsZXQgV2FsUmVjb3JkOjpUeENvbW1pdEJhdGNoIHsgYWN0aW9ucywgLi4gfSA9IHJlY29yZCBlbHNlIHsKICAgICAgICAgICAgICAgIHByaW50bG4hKCJMT0cgICAgIHt9IiwgdGV4dChmb3JtYXQhKCJ7cmVjb3JkOj99IikuYXNfYnl0ZXMoKSkpOwogICAgICAgICAgICAgICAgY29udGludWU7CiAgICAgICAgICAgIH07CiAgICAgICAgICAgIGZvciBhY3Rpb24gaW4gYWN0aW9ucyB7CiAgICAgICAgICAgICAgICBsZXQgbGVuZ3RoID0gYWN0aW9uLmxlbigpOwogICAgICAgICAgICAgICAgbWF0Y2ggcmVkZGJfZmlsZTo6ZGVjb2RlX3N0b3JlX3dhbF9hY3Rpb25fZnJhbWUoYWN0aW9uKS5leHBlY3QoImFjdGlvbiIpIHsKICAgICAgICAgICAgICAgICAgICBBY3Rpb246OlVwc2VydEVudGl0eVJlY29yZCB7IGNvbGxlY3Rpb24sIHJlY29yZCB9ID0+IHsKICAgICAgICAgICAgICAgICAgICAgICAgcHJpbnRsbiEoIkxPRyAgICAgdXBzZXJ0IGludG8ge2NvbGxlY3Rpb259LCB7bGVuZ3RofSBieXRlczoge30iLCB0ZXh0KCZyZWNvcmQpKQogICAgICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgICAgICAgICBBY3Rpb246OkJ1bGtVcHNlcnRFbnRpdHlSZWNvcmRzIHsgY29sbGVjdGlvbiwgcmVjb3JkcyB9ID0+IHByaW50bG4hKAogICAgICAgICAgICAgICAgICAgICAgICAiTE9HICAgICB7fSB1cHNlcnRzIGludG8ge2NvbGxlY3Rpb259LCB7bGVuZ3RofSBieXRlczoge30iLAogICAgICAgICAgICAgICAgICAgICAgICByZWNvcmRzLmxlbigpLAogICAgICAgICAgICAgICAgICAgICAgICB0ZXh0KCZyZWNvcmRzLmNvbmNhdCgpKQogICAgICAgICAgICAgICAgICAgICksCiAgICAgICAgICAgICAgICAgICAgb3RoZXIgPT4gcHJpbnRsbiEoIkxPRyAgICAge2xlbmd0aH0gYnl0ZXM6IHt9IiwgdGV4dChmb3JtYXQhKCJ7b3RoZXI6P30iKS5hc19ieXRlcygpKSksCiAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgIH0KICAgICAgICB9CiAgICB9Cn0KCiNbdGVzdF0KZm4gbGFzdF9sb2dfcmVjb3JkcygpIHsKICAgIGxldCBkaXJlY3RvcnkgPSB0ZW1wZmlsZTo6dGVtcGRpcigpLmV4cGVjdCgiZGlyZWN0b3J5Iik7CiAgICBsZXQgZGF0YSA9IGRpcmVjdG9yeS5wYXRoKCkuam9pbigiZGF0YS5yZGIiKTsKICAgIGxldCBvcHRpb25zID0gUmVkREJPcHRpb25zOjpwZXJzaXN0ZW50KCZkYXRhKQogICAgICAgIC53aXRoX3N0b3JhZ2VfcHJvZmlsZShTdG9yYWdlRGVwbG95UHJlc2V0OjpQcmltYXJ5UmVwbGljYURldi5zZWxlY3Rpb24oKSkKICAgICAgICAuZXhwZWN0KCJwcm9maWxlIikKICAgICAgICAud2l0aF9iYWNrZ3JvdW5kX3dvcmsoZmFsc2UpOwogICAgbGV0IHJ1bnRpbWUgPSBSZWREQlJ1bnRpbWU6OndpdGhfb3B0aW9ucyhvcHRpb25zKS5leHBlY3QoInN0YXJ0Iik7CiAgICBsZXQgcnVuID0gfHNxbDogJnN0cnwgcnVudGltZS5leGVjdXRlX3F1ZXJ5KHNxbCkuZXhwZWN0KCJzdGF0ZW1lbnQiKTsKICAgIHJ1bigiQ1JFQVRFIFRBQkxFIHQgKGlkIElOVCwgdiBURVhUKSIpOwogICAgZm9yIGlkIGluIDAuLjI0IHsKICAgICAgICBsZXQgdmFsdWUgPSAiYSIucmVwZWF0KDI1NjApOwogICAgICAgIHJ1bigmZm9ybWF0ISgiSU5TRVJUIElOVE8gdCAoaWQsIHYpIFZBTFVFUyAoe2lkfSwgJ3t2YWx1ZX0nKSIpKTsKICAgIH0KICAgIHByaW50KCJhZnRlciB0aGUgbGFzdCByb3ciLCAmZGF0YSk7CiAgICBydW4oIlNFTEVDVCBpZCBGUk9NIHQgT1JERVIgQlkgaWQiKTsKICAgIHByaW50KCJhZnRlciB0aGUgZmlyc3QgcXVlcnkiLCAmZGF0YSk7CiAgICBydW4oIlNFTEVDVCBpZCBGUk9NIHQgT1JERVIgQlkgaWQiKTsKICAgIHByaW50KCJhZnRlciB0aGUgc2Vjb25kIHF1ZXJ5IiwgJmRhdGEpOwogICAgcnVuKCJJTlNFUlQgSU5UTyB0IChpZCwgdikgVkFMVUVTICgyNCwgJ2InKSIpOwogICAgcHJpbnQoImFmdGVyIG9uZSBtb3JlIHJvdyIsICZkYXRhKTsKfQo= | base64 -d > crates/reddb-server/tests/last_log_records.rs; cargo test --locked -p reddb-io-server --test last_log_records -- --nocapture
+  kill:
+    name: Full disk and kill
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -49,35 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: c9eba57e80beecb2c5eebb7a4005bdd1ea257a18
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - name: Clippy
-        if: always()
-        run: cargo clippy --locked --all -- -D warnings
-  all1:
-    name: Lock order, all server tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: b3de0a058022c7357f2fc58b11882d0c94661fc6
+          ref: 398051d5e806be922e3a6ec834fd63def804b126
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -95,92 +70,15 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Tests
+      - name: Test
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
-  clippy1:
-    name: Lock order, Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: b3de0a058022c7357f2fc58b11882d0c94661fc6
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - name: Clippy
+        run: cargo test --locked -p reddb-io-server --lib -- --exact runtime::cold_keyed_models::disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry
+      - name: Power cuts and the log on a full disk
         if: always()
-        run: cargo clippy --locked --all -- -D warnings
-  all2:
-    name: Full index, all server tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 6c6828a9768ac49e77b459d1e5d9b9f2f85b67a7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Tests
+        run: cargo test --locked -p reddb-io-server --test log_after_a_power_cut --test wal_vfs
+      - name: Power cuts, twenty times
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
-  clippy2:
-    name: Full index, Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 6c6828a9768ac49e77b459d1e5d9b9f2f85b67a7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - name: Clippy
+        run: for n in $(seq 20); do cargo test --locked -q -p reddb-io-server --test log_after_a_power_cut || exit 1; done
+      - name: The same test on the program before the repair must fail
         if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: git fetch -q origin d92d2b31a82cc3b7f980bd38f7ed9424e275c301; git checkout -q d92d2b31a82cc3b7f980bd38f7ed9424e275c301 -- crates; git checkout -q 398051d5e806be922e3a6ec834fd63def804b126 -- crates/reddb-server/src/runtime/cold_keyed_models.rs; if cargo test --locked -p reddb-io-server --lib -- --exact runtime::cold_keyed_models::disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry; then exit 1; fi
