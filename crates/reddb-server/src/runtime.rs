@@ -1194,6 +1194,28 @@ impl RmwLockTable {
         )
     }
 
+    /// Take the locks of several keys. All writers of more than one key or row
+    /// take them in the order of these names, so none waits for the other.
+    fn lock_all<'k>(
+        &self,
+        collection: &str,
+        keys: impl Iterator<Item = &'k str>,
+    ) -> Vec<OwnedRmwRowLockGuard> {
+        // `lock_for` gives "row:7" and "row:07" the same lock.
+        let mut names: Vec<std::borrow::Cow<'k, str>> = keys
+            .map(|key| match key.strip_prefix("row:").map(str::parse) {
+                Some(Ok(id)) => Self::row_key(crate::storage::EntityId::new(id)).into(),
+                _ => key.into(),
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+            .iter()
+            .map(|name| self.lock_for(collection, name).lock_owned())
+            .collect()
+    }
+
     fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
         if let Some(rest) = key.strip_prefix("row:") {
             if let Ok(id) = rest.parse::<u64>() {
@@ -1545,6 +1567,9 @@ struct RuntimeInner {
         parking_lot::RwLock<HashMap<u64, Vec<(u64, queue_transactions::QueueChange)>>>,
     pending_kv_watch_events:
         parking_lot::RwLock<HashMap<u64, Vec<(u64, crate::replication::cdc::KvWatchEvent)>>>,
+    /// Per-connection keys written by an open transaction, as `(xid,
+    /// collection, key)`. COMMIT looks for rows that others stored for them.
+    pending_kv_keys: parking_lot::RwLock<HashMap<u64, Vec<(u64, String, String)>>>,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
     pending_store_wal_actions: parking_lot::RwLock<
         HashMap<u64, Vec<(u64, crate::storage::unified::DeferredStoreWalActions)>>,
@@ -2175,6 +2200,7 @@ mod impl_sql_set_operations;
 mod row_reservation;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
+mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;

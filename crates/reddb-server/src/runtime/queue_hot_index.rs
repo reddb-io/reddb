@@ -50,6 +50,38 @@ struct PositionBounds {
     /// Resident entity count observed at last seed/update; if `manager.count()`
     /// grows unexpectedly (e.g. a raw storage bypass insert), re-seed.
     observed_count: usize,
+    /// The stored messages can have changed since: the next push reads their
+    /// positions again. The old bounds stay, because positions that a running
+    /// push has reserved are not stored yet.
+    stale: bool,
+}
+
+impl PositionBounds {
+    /// The bounds together with those of the stored messages.
+    fn with_stored(self, stored: Self) -> Self {
+        if !self.has_any {
+            return stored;
+        }
+        let (min_pos, max_pos) = if stored.has_any {
+            (
+                self.min_pos.min(stored.min_pos),
+                self.max_pos.max(stored.max_pos),
+            )
+        } else {
+            (self.min_pos, self.max_pos)
+        };
+        Self {
+            min_pos,
+            max_pos,
+            has_any: true,
+            observed_count: if self.stale {
+                stored.observed_count
+            } else {
+                self.observed_count.max(stored.observed_count)
+            },
+            stale: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -263,6 +295,25 @@ struct QueueHotState {
     pending_pushes: BTreeMap<u64, u32>,
 }
 
+impl QueueHotState {
+    /// Forgets everything that is read from the store again. What only running
+    /// pushes know stays.
+    fn clear(&mut self) {
+        self.forget_positions();
+        *self = Self {
+            positions: self.positions,
+            pending_pushes: std::mem::take(&mut self.pending_pushes),
+            ..Self::default()
+        };
+    }
+
+    fn forget_positions(&mut self) {
+        if let Some(bounds) = &mut self.positions {
+            bounds.stale = true;
+        }
+    }
+}
+
 /// RAII guard holding an in-flight push's lowest reserved position in
 /// `QueueHotState::pending_pushes` until `record_pushed` completes (or until
 /// error unwinding).
@@ -341,10 +392,7 @@ impl QueueHotIndex {
     pub(crate) fn invalidate_queue(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
-            let mut state = slot.lock();
-            let pending_pushes = std::mem::take(&mut state.pending_pushes);
-            *state = QueueHotState::default();
-            state.pending_pushes = pending_pushes;
+            slot.lock().clear();
         }
     }
 
@@ -372,7 +420,7 @@ impl QueueHotIndex {
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
             state.ready = None;
-            state.positions = None;
+            state.forget_positions();
         }
     }
 
@@ -381,10 +429,7 @@ impl QueueHotIndex {
         self.volatile.invalidate_all();
         let slots: Vec<_> = self.queues.read().values().cloned().collect();
         for slot in slots {
-            let mut state = slot.lock();
-            let pending_pushes = std::mem::take(&mut state.pending_pushes);
-            *state = QueueHotState::default();
-            state.pending_pushes = pending_pushes;
+            slot.lock().clear();
         }
     }
 
@@ -477,35 +522,37 @@ impl QueueHotIndex {
         }
         let current_resident = store.get_collection(queue).map_or(0, |m| m.count());
         let slot = self.slot(queue);
-        let needs_seed = {
-            let state = slot.lock();
-            match state.positions {
-                None => true,
-                // If entities appeared outside the hot index (e.g. direct raw
-                // manager insert), re-seed from authoritative storage.
-                Some(b) => current_resident > b.observed_count,
-            }
-        };
-        if needs_seed {
-            let bounds = seed_bounds()?;
-            let mut state = slot.lock();
-            state.positions = Some(match bounds {
-                Some((min_pos, max_pos)) => PositionBounds {
+        let mut state = slot.lock();
+        // If entities appeared outside the hot index (e.g. direct raw manager
+        // insert), re-seed from authoritative storage.
+        let known = state
+            .positions
+            .filter(|bounds| !bounds.stale && current_resident <= bounds.observed_count);
+        let known = match known {
+            Some(bounds) => bounds,
+            None => {
+                // Reading the store can wait for a writer that needs this lock.
+                drop(state);
+                let stored = seed_bounds()?;
+                state = slot.lock();
+                let (min_pos, max_pos) =
+                    stored.unwrap_or((QUEUE_POSITION_CENTER, QUEUE_POSITION_CENTER));
+                let stored = PositionBounds {
                     min_pos,
                     max_pos,
-                    has_any: true,
+                    has_any: stored.is_some(),
                     observed_count: current_resident,
-                },
-                None => PositionBounds {
-                    min_pos: QUEUE_POSITION_CENTER,
-                    max_pos: QUEUE_POSITION_CENTER,
-                    has_any: false,
-                    observed_count: current_resident,
-                },
-            });
-        }
-        let mut state = slot.lock();
-        let bounds = state.positions.as_mut().expect("seeded above");
+                    stale: false,
+                };
+                match state.positions {
+                    Some(reserved) => reserved.with_stored(stored),
+                    None => stored,
+                }
+            }
+        };
+        // Another client can change the positions whenever the lock is free, so
+        // they are set and used under the same lock.
+        let bounds = state.positions.insert(known);
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             let pos = if !bounds.has_any {
@@ -1329,6 +1376,83 @@ mod tests {
 
         hot.invalidate_queue("q");
         assert!(!hot.is_pending_seeded("q"));
+    }
+
+    /// Reserves one position. `meanwhile` runs between the read of the stored
+    /// positions, 10 to 20, and the reservation.
+    fn push_position(
+        hot: &QueueHotIndex,
+        store: &UnifiedStore,
+        side: QueueSide,
+        meanwhile: impl FnOnce(),
+    ) -> u64 {
+        hot.reserve_positions(store, "q", side, 1, || {
+            meanwhile();
+            Ok(Some((10, 20)))
+        })
+        .expect("position")
+        .0[0]
+    }
+
+    /// B-847: the push stopped the server when another client cleared the
+    /// positions between two of its locks.
+    #[test]
+    fn pushes_go_on_while_other_clients_clear_the_positions() {
+        let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
+        let store = UnifiedStore::new();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut positions = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    hot.invalidate_messages("q");
+                    hot.invalidate_queue("q");
+                    hot.invalidate_all();
+                }
+            });
+            let pushes: Vec<_> = (0..4)
+                .map(|_| {
+                    threads.spawn(|| {
+                        (0..50_000)
+                            .map(|_| push_position(&hot, &store, QueueSide::Right, || {}))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let finished: Vec<_> = pushes.into_iter().map(|push| push.join()).collect();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            finished
+                .into_iter()
+                .flat_map(|positions| positions.expect("a push failed"))
+                .collect::<Vec<_>>()
+        });
+        positions.sort_unstable();
+        assert_eq!(positions, (21..200_021).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_position_is_given_out_once() {
+        for clear in [
+            |_: &QueueHotIndex| {},
+            |hot: &QueueHotIndex| hot.invalidate_messages("q"),
+            |hot: &QueueHotIndex| hot.invalidate_queue("q"),
+            |hot: &QueueHotIndex| hot.invalidate_all(),
+        ] {
+            let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
+            let store = UnifiedStore::new();
+            // Another push gets its position while this one reads the store, and
+            // its message is not stored when the positions are cleared.
+            let mut other = 0;
+            let own = push_position(&hot, &store, QueueSide::Right, || {
+                other = push_position(&hot, &store, QueueSide::Right, || {});
+                clear(&hot);
+            });
+            assert_eq!((other, own), (21, 22));
+            clear(&hot);
+            assert_eq!(push_position(&hot, &store, QueueSide::Right, || {}), 23);
+            assert_eq!(push_position(&hot, &store, QueueSide::Left, || {}), 9);
+            clear(&hot);
+            assert_eq!(push_position(&hot, &store, QueueSide::Left, || {}), 8);
+        }
     }
 
     #[test]

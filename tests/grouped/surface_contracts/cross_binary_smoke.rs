@@ -18,15 +18,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-// `pick_port()` returns a port that is briefly free, but the OS may
-// hand the same port to a sibling test thread (or another process)
-// before the spawned `red` child has bind()'d to it. On fast runners
-// where multiple smoke tests boot servers concurrently, that
-// TOCTOU race makes `red_client` see "Connection refused" / "transport
-// error" against a port owned by a different test's listener (or no
-// listener at all). Serialise the boot-and-handshake critical section
-// across the tests in this file so each pick/spawn/wait cycle runs to
-// completion before the next one starts.
+// One server start at a time, so that a slow machine still meets the time limit
+// of every start.
 static BOOT_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_boot() -> MutexGuard<'static, ()> {
@@ -54,12 +47,9 @@ fn red_client_binary() -> PathBuf {
     path
 }
 
-fn pick_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    drop(l);
-    p
-}
+#[path = "../../support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
 
 /// Block until `host:port` accepts a TCP connection or the deadline
 /// elapses. Returns true when the listener is up.
@@ -130,7 +120,7 @@ fn boot_red_grpc(port: u16, data_path: &Path) -> Result<ServerHandle, String> {
 
 fn boot_red_http(port: u16, data_path: &Path) -> Result<ServerHandle, String> {
     let bind = format!("127.0.0.1:{port}");
-    let grpc_port = pick_port();
+    let grpc_port = free_port();
     let grpc_bind = format!("127.0.0.1:{grpc_port}");
     let mut cmd = Command::new(red_binary());
     cmd.args([
@@ -154,7 +144,7 @@ fn boot_red_wire(port: u16, data_path: &Path) -> Result<ServerHandle, String> {
     // The server boots a default-port gRPC listener even when only
     // --wire-bind is requested. Pin it to a free port so parallel
     // smoke tests don't collide on 55055.
-    let grpc_port = pick_port();
+    let grpc_port = free_port();
     let grpc_bind = format!("127.0.0.1:{grpc_port}");
     let mut cmd = Command::new(red_binary());
     cmd.args([
@@ -194,7 +184,7 @@ fn red_client_round_trips_against_red_over_grpc() {
         return;
     };
     let _guard = lock_boot();
-    let port = pick_port();
+    let port = free_port();
     let _dir = support::temp_data_dir("cross-smoke-grpc");
     let mut server = match boot_red_grpc(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
@@ -236,7 +226,7 @@ fn red_client_accepts_each_row_format_over_grpc() {
         return;
     };
     let _guard = lock_boot();
-    let port = pick_port();
+    let port = free_port();
     let _dir = support::temp_data_dir("cross-smoke-row-format");
     let mut server = match boot_red_grpc(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
@@ -276,7 +266,7 @@ fn red_client_round_trips_against_red_over_redwire() {
         return;
     };
     let _guard = lock_boot();
-    let port = pick_port();
+    let port = free_port();
     let _dir = support::temp_data_dir("cross-smoke-redwire");
     let mut server = match boot_red_wire(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
@@ -319,7 +309,7 @@ fn red_client_round_trips_against_red_over_http() {
         return;
     };
     let _guard = lock_boot();
-    let port = pick_port();
+    let port = free_port();
     let _dir = support::temp_data_dir("cross-smoke-http");
     let mut server = match boot_red_http(port, &_dir.join("data.rdb")) {
         Ok(h) => h,

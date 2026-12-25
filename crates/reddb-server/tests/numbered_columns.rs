@@ -59,7 +59,7 @@ fn clerk(runtime: &RedDBRuntime, sql: &str) -> Result<(String, u64), String> {
 /// The names that the statement shows to the clerk.
 fn names(runtime: &RedDBRuntime, sql: &str) -> Vec<&'static str> {
     let (records, _) = clerk(runtime, sql).expect(sql);
-    ["Acm", "Non", "Glo"]
+    ["Acm", "Zed", "Glo"]
         .into_iter()
         .filter(|name| records.contains(name))
         .collect()
@@ -126,14 +126,14 @@ fn a_position_does_not_reach_a_denied_or_masked_column() {
 fn a_row_policy_on_a_numbered_column_tests_that_column() {
     let one = [
         "INSERT INTO t (name, note, c1) VALUES ('Acm', 'old', 'acme')",
-        "INSERT INTO t (name, note) VALUES ('Non', 'old')",
+        "INSERT INTO t (name, note) VALUES ('Zed', 'old')",
         "INSERT INTO t (name, note, c1) VALUES ('Glo', 'old', 'globex')",
     ];
     let many = ["INSERT INTO t (name, note, c1) VALUES
-        ('Acm', 'old', 'acme'), ('Non', 'old', NULL), ('Glo', 'old', 'globex')"];
+        ('Acm', 'old', 'acme'), ('Zed', 'old', NULL), ('Glo', 'old', 'globex')"];
     let graph = [
         "INSERT INTO t NODE (label, name, note, c1) VALUES ('n', 'Acm', 'old', 'acme')",
-        "INSERT INTO t NODE (label, name, note) VALUES ('n', 'Non', 'old')",
+        "INSERT INTO t NODE (label, name, note) VALUES ('n', 'Zed', 'old')",
         "INSERT INTO t NODE (label, name, note, c1) VALUES ('n', 'Glo', 'old', 'globex')",
     ];
     let table = "CREATE TABLE t (name TEXT, note TEXT, c1 TEXT)";
@@ -145,9 +145,9 @@ fn a_row_policy_on_a_numbered_column_tests_that_column() {
         for (using, visible) in [
             ("c1 = 'acme'", &["Acm"][..]),
             ("c1 = 'old'", &[][..]),
-            ("c1 IS NULL", &["Non"][..]),
+            ("c1 IS NULL", &["Zed"][..]),
             ("c1 IS NOT NULL", &["Acm", "Glo"][..]),
-            ("NOT (c1 = 'globex')", &["Acm", "Non"][..]),
+            ("NOT (c1 = 'globex')", &["Acm", "Zed"][..]),
         ] {
             let policy = format!("CREATE POLICY p ON t USING ({using})");
             let mut setup = vec![create];
@@ -169,7 +169,7 @@ fn a_row_policy_on_a_numbered_column_tests_that_column() {
             )
             .expect(&what);
             root(&runtime, &["ALTER TABLE t DISABLE ROW LEVEL SECURITY"]);
-            let left: Vec<_> = ["Acm", "Non", "Glo"]
+            let left: Vec<_> = ["Acm", "Zed", "Glo"]
                 .into_iter()
                 .filter(|name| *name == "Acm" || !visible.contains(name))
                 .collect();

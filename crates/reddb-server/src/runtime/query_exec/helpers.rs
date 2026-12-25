@@ -324,6 +324,16 @@ pub(crate) fn extract_index_candidate(
     }
 }
 
+/// The equality of a filter that an index answers: its key and that index.
+pub(crate) fn find_equality_index(
+    filter: &reddb_rql::ast::Filter,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+) -> Option<(Vec<u8>, super::super::index_store::RegisteredIndex)> {
+    let (column, key) = extract_index_candidate(filter)?;
+    Some((key, idx_store.find_hash_index_for_column(table, &column)?))
+}
+
 /// The literal [`extract_index_candidate`] picks, with its column.
 fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Value)> {
     use reddb_rql::ast::{CompareOp, FieldRef, Filter};

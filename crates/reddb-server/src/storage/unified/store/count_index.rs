@@ -359,6 +359,7 @@ impl CountBuild {
             store.count_builds.write().remove(&self.collection);
             return Ok(true);
         };
+        store.end_prewrite_epoch()?;
         let pager = store.pager.as_ref().expect("paged source");
         let _ownership = pager.lock_ownership_mutations();
         commit.force_sync().map_err(StoreError::Io)?;

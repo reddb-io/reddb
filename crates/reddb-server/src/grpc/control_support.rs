@@ -231,7 +231,7 @@ pub(crate) fn to_status(err: crate::api::RedDBError) -> Status {
         crate::api::RedDBError::Query(msg) if msg.starts_with("ask_primary_sync_unavailable:") => {
             Status::unavailable(msg)
         }
-        crate::api::RedDBError::Query(msg) if msg.starts_with(crate::runtime::DENIED_COLUMN) => {
+        crate::api::RedDBError::Query(msg) if msg.starts_with("permission denied") => {
             Status::permission_denied(msg)
         }
         crate::api::RedDBError::QuotaExceeded(msg) => Status::resource_exhausted(msg),

@@ -410,6 +410,15 @@ impl UnifiedRecord {
         }
     }
 
+    /// Drop the values at `places`, highest first. The record then has the
+    /// layout `rest`, which rows with the same layout share.
+    pub fn drop_places(&mut self, places: &[usize], rest: &Arc<Vec<Arc<str>>>) {
+        for &place in places {
+            self.values.remove(place);
+        }
+        self.schema = Arc::clone(rest);
+    }
+
     /// Number of visible fields across both representations.
     pub fn field_count(&self) -> usize {
         self.values.len() + self.overflow.as_ref().map(|m| m.len()).unwrap_or(0)
