@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  b868:
-    name: Lock order
+  b831:
+    name: Common inserts
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: befc5ae78991e7e4110373e28fecc5b8a87103b7
+          ref: 57b59432d80d41c51d71ce75850b16f7d4922a61
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,11 +37,11 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Changes beside writes
+      - name: Inserts and their locks
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(lock_order) | test(kv_write) | test(kv_counter) | test(impl_kv)'
-  b868clippy:
-    name: Lock order Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(insert_table_lock) | test(unique_index_admission) | test(impl_fast_path) | test(insert_admission) | test(query_request)'
+  b831c:
+    name: Common inserts Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -49,7 +49,65 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: befc5ae78991e7e4110373e28fecc5b8a87103b7
+          ref: 57b59432d80d41c51d71ce75850b16f7d4922a61
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - name: Clippy
+        if: always()
+        run: cargo clippy --locked --all -- -D warnings
+  b886:
+    name: New rows
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 2ca88f9eb64828310b93bb9084c63880d2a64b72
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Rows and their records
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(insert) | test(bulk) | test(replica) | test(primary) | test(cdc) | test(event) | test(versioned) | test(metadata) | test(ttl) | test(hypertable)'
+  b886c:
+    name: New rows Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 2ca88f9eb64828310b93bb9084c63880d2a64b72
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
