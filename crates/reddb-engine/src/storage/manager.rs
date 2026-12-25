@@ -8042,7 +8042,9 @@ mod tests {
         let (growing, sealed) = manager.segments_at_once();
         assert!(sealed.len() >= 30, "{} segments", sealed.len());
         for segment in growing.iter().chain(sealed.iter()) {
-            assert!(segment.read().live_entity_count() < 500 + 20);
+            // One batch over the limit, and one single row of each writer that
+            // looked at the segment just before that batch.
+            assert!(segment.read().live_entity_count() < 500 + 20 + 8);
         }
 
         let manager = new(false);
