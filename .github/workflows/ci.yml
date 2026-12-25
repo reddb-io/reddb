@@ -83,3 +83,17 @@ jobs:
           set -euo pipefail
           gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
           python3 -u slices_updates.py p16late=./red-slices,REDDB_TRIAL_SLICES=0,REDDB_TRIAL_CHECKPOINT_ROWS=16384 p16slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=16384 p64late=./red-slices,REDDB_TRIAL_SLICES=0,REDDB_TRIAL_CHECKPOINT_ROWS=65536 p64slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=65536
+  kill:
+    name: Slices, killed inside a pass
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: [build]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -euo pipefail
+          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices
+          gh release download v1.62.26 -R reddb-io/reddb -p red-linux-x86_64; mv red-linux-x86_64 red-old; chmod +x red-old; ./red-old --version
+          python3 -u slices_kill.py ./red-slices ./red-old

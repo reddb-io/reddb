@@ -1,0 +1,77 @@
+"""slices_kill.py NEW OLD   Kill NEW in the middle of a pass, then open what is left with OLD, and with NEW killed again while it starts.
+Loopback, made-up data. Every acknowledged UPDATE has to be there, once, in the table and in its index."""
+import collections, multiprocessing as mp, os, random, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
+NEW, OLD = sys.argv[1:3]
+ROWS, CLIENTS, WIRE, HTTP, ROUNDS = 200000, 8, 45798, 45796, 6
+sys.argv = ["load", "0", str(WIRE), str(HTTP), "none"]
+from load import Wire, frame
+TRIAL = dict(REDDB_TRIAL_SLICES="1", REDDB_TRIAL_CHECKPOINT_ROWS="16384")
+NOTE = "made up text that is as long as a short note, about eighty characters in a row ..."
+def load(k):
+    w = Wire(); w.s.settimeout(300)
+    for s in range(k * 500, ROWS, CLIENTS * 500): w.query(frame("INSERT INTO t (id, n, note) VALUES " + ",".join(f"({i}, 0, '{NOTE}')" for i in range(s, s + 500))))
+def update(k, q):
+    r, done, last = random.Random(time.time() + k), collections.Counter(), None
+    try:
+        w = Wire(); w.s.settimeout(300)
+        while True:
+            last = r.randrange(k, ROWS, CLIENTS); w.query(frame(f"UPDATE t SET n = n + 1 WHERE id = {last}")); done[last] += 1; last = None
+    except (OSError, EOFError): q.put((dict(done), last))
+    except Exception as e: q.put((dict(done), repr(e)[:300]))
+def spawn(red, extra, D):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=str(2 << 30), RUST_LOG="info", **extra); log = open(D + "/log", "ab")
+    return subprocess.Popen([red, "server", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+def start(red, extra, D):
+    p = spawn(red, extra, D); t = time.time()
+    while time.time() - t < 300 and p.poll() is None:
+        try: w = Wire(); w.s.settimeout(300); return p, w
+        except (OSError, EOFError): time.sleep(.05)
+    raise RuntimeError("no start: " + open(D + "/log", errors="replace").read()[-900:])
+def one(w, sql):
+    answer = w.query(frame(sql)); m = re.search(rb'"total":\s*(\d+)', answer); return int(m[1]) if m else 0
+def save():
+    t = time.time()
+    while True:
+        try: urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{HTTP}/checkpoint", data=b"{}", method="POST"), timeout=200).read(); return
+        except urllib.error.HTTPError as e:
+            if e.code != 503 or time.time() - t > 400: raise
+def seen(w):
+    sums = [one(w, f"SELECT SUM(n) AS total FROM t WHERE id >= {s} AND id < {s + 1000}") for s in range(0, ROWS, 1000)]
+    return sums, [one(w, "SELECT COUNT(*) AS total FROM t")] + [one(w, f"SELECT COUNT(*) AS total FROM t WHERE n = {n}") for n in range(1, 6)]
+def judge(what, found, done, lasts):
+    low = [0] * (ROWS // 1000); high = list(low); values = collections.Counter(done.values())
+    for i, n in done.items(): low[i // 1000] += n
+    high = list(low)
+    for i in lasts: high[i // 1000] += 1
+    bad = [(b, low[b], s, high[b]) for b, s in enumerate(found[0]) if not low[b] <= s <= high[b]]
+    counts = found[1][0] == ROWS and all(abs(found[1][n] - values[n]) <= len(lasts) for n in range(1, 6))
+    print(f"  {what}: {sum(found[0])} of {sum(low)} to {sum(high)}, wrong ranges {bad[:5]}, counts {found[1]} right {counts}", flush=True); return not bad and counts
+def turn(number):
+    D = tempfile.mkdtemp(prefix="kill-", dir="/tmp"); p = None; many = []; good = True
+    try:
+        p, w = start(NEW, TRIAL, D); w.query(frame("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, note TEXT NOT NULL)")); w.query(frame("CREATE INDEX t_n ON t (n)"))
+        many = [mp.Process(target=load, args=(k,)) for k in range(CLIENTS)]; [x.start() for x in many]; [x.join() for x in many]; assert all(x.exitcode == 0 for x in many); save()
+        mark = os.path.getsize(D + "/log"); q = mp.Queue(); many = [mp.Process(target=update, args=(k, q)) for k in range(CLIENTS)]; [x.start() for x in many]
+        begun, until = time.time(), time.time() + random.uniform(4, 15)
+        def text(): f = open(D + "/log", errors="replace"); f.seek(mark); return f.read()
+        def inside(): t = text(); return t.count("a pass begins") > t.count("went into its base") + t.count("end early") + t.count("a reader ends")
+        while time.time() < until or not inside():
+            assert time.time() - begun < 120 and p.poll() is None, "never inside a pass"; time.sleep(.003)
+        time.sleep(random.uniform(0, .05)); p.kill(); p.wait(); hit = inside(); parts = [q.get(timeout=60) for _ in many]; [x.join() for x in many]
+        done, lasts = {}, [last for _, last in parts if last is not None]; [done.update(d) for d, _ in parts]; assert all(isinstance(x, int) for x in lasts), lasts
+        print(f"round {number}: killed after {time.time() - begun:.1f} s, inside a pass {hit}, passes {text().count('went into its base')}, acknowledged {sum(done.values())}", flush=True)
+        O = D + "-old"; shutil.copytree(D, O); found = {}
+        for name, red, extra, where in (("v1.62.26", OLD, {}, O), ("killed while it starts", NEW, TRIAL, D)):
+            if red is NEW:
+                for _ in range(4): p = spawn(red, extra, where); time.sleep(random.uniform(.03, .6)); p.kill(); p.wait()
+            p, w = start(red, extra, where); found[name] = seen(w); good &= judge(name, found[name], done, lasts)
+            w.query(frame("UPDATE t SET n = n + 1 WHERE id < 20000")); save(); p.kill(); p.wait(); p, w = start(NEW, TRIAL, where)
+            more = collections.Counter(done); more.update(range(20000)); good &= judge(name + ", saved, opened with slices", seen(w), more, lasts); p.kill(); p.wait()
+        same = found["v1.62.26"] == found["killed while it starts"]; print("  both the same:", same, flush=True); return good and same and hit
+    except Exception as e: print("KILLFAIL", number, repr(e)[:900], flush=True); return False
+    finally:
+        [x.kill() for x in many if x.is_alive()]
+        if p: p.kill(); p.wait()
+        shutil.rmtree(D, True); shutil.rmtree(D + "-old", True)
+right = [turn(n) for n in range(1, ROUNDS + 1)]
+print("KILL", "all right" if all(right) else right); sys.exit(not all(right))
