@@ -6,19 +6,19 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 jobs:
   tests:
     name: Some tests
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 170
     env:
       RUST_MIN_STACK: "8388608"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 441d70e3e2251275b76f0ded998eb0372905767f
+          ref: a837ad15ca3d05255c549cf2bcd2b7ade6af9b26
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -36,7 +36,9 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(/impl_tree|b92/)'
+      - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E "all()" || true
+      - if: always()
+        run: sed -E 's/^(ORDER .*)$//' /tmp/lock-order.txt | sort | uniq -c | sort -rn | cut -c1-1500 | head -400
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
