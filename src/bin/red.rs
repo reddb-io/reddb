@@ -29,6 +29,13 @@ use reddb_client::http::{HttpClient, HttpOptions};
 use reddb_client::{format_query_result, JsonValue, QueryResult, RowFormat};
 use reddb_types::encoding::json_escape;
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(target_env = "musl", test)
+))]
+#[path = "copy/mod.rs"]
+mod copy;
 #[path = "dump/mod.rs"]
 mod dump;
 #[path = "vcs_impact/mod.rs"]
