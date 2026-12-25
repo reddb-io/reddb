@@ -542,3 +542,47 @@ fn views_defined_twice_at_once() {
         assert!(done > 0, "client {client}");
     }
 }
+
+/// A definition that waits for a long read holds back short reads of the same
+/// table for 0.1 s in each second, and no others.
+#[test]
+fn a_waiting_definition_costs_short_reads_a_tenth() {
+    use crate::runtime::lock_manager::LockMode;
+    use crate::runtime::locking::{LockerGuard, Resource};
+
+    let runtime = RedDBRuntime::in_memory().expect("open");
+    for name in ["p", "q"] {
+        let create = format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)");
+        runtime.execute_query(&create).expect("table");
+    }
+    let mut long_read = LockerGuard::new(runtime.inner.lock_manager.clone());
+    long_read
+        .acquire(Resource::Collection("p".into()), LockMode::IntentShared)
+        .expect("the long read");
+    std::thread::scope(|scope| {
+        let runtime = &runtime;
+        let define = scope.spawn(|| runtime.execute_query("ALTER TABLE p ADD COLUMN w INT"));
+        while runtime.inner.lock_manager.stats().waiting == 0 && !define.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The definition gives up after 5 s.
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        let reads = ["p", "q"].map(|name| {
+            scope.spawn(move || {
+                let mut done = 0u64;
+                while std::time::Instant::now() < end {
+                    let read = format!("SELECT v FROM {name} WHERE id = {done}");
+                    runtime.execute_query(&read).expect("read");
+                    done += 1;
+                }
+                done
+            })
+        });
+        let [same, other] = reads.map(|thread| thread.join().expect("reads"));
+        assert!(!define.is_finished(), "the definition did not wait");
+        drop(long_read);
+        define.join().expect("definition").expect("definition");
+        println!("{same} reads of the same table, {other} of another one in 3 s");
+        assert!(same * 100 > other * 80, "{same} of {other} reads");
+    });
+}
