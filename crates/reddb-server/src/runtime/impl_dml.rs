@@ -3698,7 +3698,25 @@ impl RedDBRuntime {
         } else {
             None
         };
-        let ids_to_update = if let Some(ids) = fast_single_pk_ids {
+        let key_range_ids = if autocommit_table_update
+            && fast_single_pk_ids.is_none()
+            && query.claim_limit.is_none()
+            && query.order_by.is_empty()
+            && query.limit.is_none()
+        {
+            let _topology_guard = topology_lock.read();
+            super::dml_target_scan::DmlTargetScan::with_update_target(
+                self,
+                &query.table,
+                effective_filter.as_ref(),
+                None,
+                query.target,
+            )
+            .key_range_targets()?
+        } else {
+            None
+        };
+        let ids_to_update = if let Some(ids) = fast_single_pk_ids.or(key_range_ids) {
             ids
         } else {
             let mut target_scan = super::dml_target_scan::DmlTargetScan::with_update_target(
