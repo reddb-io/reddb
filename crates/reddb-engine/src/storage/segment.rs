@@ -656,6 +656,8 @@ pub struct GrowingSegment {
     unique_key_lookup: parking_lot::RwLock<Vec<SegmentUniqueKey>>,
     unique_key_lookup_bytes: AtomicU64,
     key_lookup: Option<SegmentKeyLookup>,
+    /// Shared by all segments of the collection, see `note_walk`.
+    rows_walked: std::sync::Arc<AtomicU64>,
     /// Type index: homogeneous fast-path tag or lazy per-kind EntityId sets.
     kind_index: SegmentKindIndex,
     /// Conservative physical presence, independent of kind_index and MVCC.
@@ -897,6 +899,7 @@ impl GrowingSegment {
         F: FnMut(&UnifiedEntity) -> bool,
     {
         if self.use_flat {
+            self.note_full_walk();
             let headers = &self.flat_headers;
             let entities = &self.flat_entities;
             let len = headers.len().min(entities.len());
@@ -962,6 +965,7 @@ impl GrowingSegment {
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
+        self.note_full_walk();
         if self.use_flat {
             // Sequential Vec — best cache locality
             if self.deleted.is_empty() {
@@ -1042,6 +1046,7 @@ impl GrowingSegment {
             unique_key_lookup: parking_lot::RwLock::new(Vec::new()),
             unique_key_lookup_bytes: AtomicU64::new(0),
             key_lookup: Some(SegmentKeyLookup::default()),
+            rows_walked: Default::default(),
             kind_index: SegmentKindIndex::Empty,
             graph_read_index: parking_lot::RwLock::new(Some(SegmentGraphIndex::default())),
             graph_read_index_bytes: AtomicU64::new(0),
@@ -1068,6 +1073,24 @@ impl GrowingSegment {
             max_observed_xid: 0,
             published_flat_len: AtomicUsize::new(0),
         }
+    }
+
+    pub(super) fn count_walks_in(&mut self, rows_walked: &std::sync::Arc<AtomicU64>) {
+        self.rows_walked = std::sync::Arc::clone(rows_walked);
+    }
+
+    /// `rows` in memory are gone through one by one. Counted once for each walk,
+    /// also when it stops early, so a walk pays nothing per row.
+    #[inline]
+    fn note_walk(&self, rows: usize) {
+        if rows != 0 {
+            self.rows_walked.fetch_add(rows as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn note_full_walk(&self) {
+        self.note_walk(self.flat_entities.len() + self.entities.len());
     }
 
     /// Monotonic upper bound of `(xmin, xmax)` across all entities in this segment.
@@ -1249,6 +1272,9 @@ impl GrowingSegment {
         };
         if invalidate_unique {
             self.invalidate_unique_key_lookup();
+        }
+        if let Some(index) = self.key_lookup.as_mut() {
+            index.note_positional(entity);
         }
         if self.get(entity.id).is_some_and(|old| {
             SegmentKeyLookup::key(old) != SegmentKeyLookup::key(entity)
@@ -2766,6 +2792,35 @@ impl GrowingSegment {
         self.find_key_candidate(index, key, newest, visible)
     }
 
+    /// Visit every row of `key`. Rows without column names have it in the
+    /// column `position`; only a segment that may hold such rows is read whole.
+    pub(crate) fn for_each_key_entity(
+        &self,
+        key: &str,
+        position: Option<usize>,
+        visit: &mut impl FnMut(&UnifiedEntity),
+    ) {
+        let index = self
+            .key_lookup
+            .as_ref()
+            .expect("segment owns its key index");
+        if let Some(position) = position.filter(|_| index.may_miss_positional_rows()) {
+            self.for_each_fast(|entity| {
+                if let Some(row) = entity.data.as_row().filter(|row| row.is_positional()) {
+                    if matches!(row.columns.get(position), Some(Value::Text(stored)) if stored.as_ref() == key)
+                    {
+                        visit(entity);
+                    }
+                }
+                true
+            });
+        }
+        self.find_key_candidate(index, key, true, &mut |entity| {
+            visit(entity);
+            false
+        });
+    }
+
     fn find_key_candidate(
         &self,
         index: &SegmentKeyLookup,
@@ -2773,6 +2828,7 @@ impl GrowingSegment {
         newest: bool,
         visible: &mut impl FnMut(&UnifiedEntity) -> bool,
     ) -> Option<&UnifiedEntity> {
+        self.note_walk(index.mutated_candidates().len());
         self.select_key_entity(
             index
                 .candidates(key)
@@ -3959,6 +4015,7 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn iter(&self) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
+        self.note_full_walk();
         let base: Box<dyn Iterator<Item = &UnifiedEntity>> = if self.use_flat {
             // Chain flat entities (from bulk_insert) with any entities
             // that landed in the HashMap via per-row `insert()` after
@@ -3975,6 +4032,7 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn iter_kind(&self, kind_filter: &str) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
+        self.note_full_walk();
         let flat: Box<dyn Iterator<Item = &UnifiedEntity>> = if self.use_flat {
             Box::new(self.flat_entities.iter())
         } else {
@@ -4011,6 +4069,7 @@ impl UnifiedSegment for GrowingSegment {
         &self,
         filters: &[(String, super::metadata::MetadataFilter)],
     ) -> Vec<EntityId> {
+        self.note_full_walk();
         // For growing segments, we iterate and filter. In flat mode the
         // IDs live in `flat_entities`, not `entities`, so chain both.
         let flat_ids: Box<dyn Iterator<Item = EntityId> + '_> = if self.use_flat {
