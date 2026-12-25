@@ -9,14 +9,46 @@ env:
   CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
 jobs:
-  update:
-    name: One-row UPDATEs ${{ matrix.gib }} GiB
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: base, ref: cde47caca384a7d83e98191a35c284eb59bfe515, change: "" }
+          - { name: slices, ref: e4aad3a8a322baacce1405ac68981a91f352cd60, change: "" }
+          - { name: mid, ref: e4aad3a8a322baacce1405ac68981a91f352cd60, change: "16 16" }
+          - { name: wide, ref: e4aad3a8a322baacce1405ac68981a91f352cd60, change: "64 4" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: cp distance.py /tmp/distance.py
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+      - if: matrix.change != ''
+        run: |
+          python3 -I /tmp/distance.py ${{ matrix.change }}
+          git diff
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - run: cargo build --locked --profile release-fast --bin red
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "red-${{ matrix.name }}", path: target/release-fast/red, retention-days: 14 }
+  large:
+    name: Large INSERTs ${{ matrix.gib }} GiB, ${{ matrix.millions }} million rows
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        gib: [1, 8]
+        gib: [1, 2, 8]
+        millions: [1, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Measure
@@ -25,10 +57,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for n in v26 base far log both; do gh run download 51753651113 -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
+          gh run download 51753651113 -R reddb-io/reddb -n red-v26 -D v26; mv v26/red red-v26
+          for n in base slices mid wide; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D $n; mv $n/red red-$n; done
           chmod +x red-*; sha256sum red-* | tee sums; [ "$(cut -d' ' -f1 sums | sort -u | wc -l)" = 5 ]
           lscpu | grep "Model name"; free -m | head -2
-          python3 -u package_updates.py saved 8 4 v26=./red-v26,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30)) base=./red-base,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30)) far=./red-far,REDDB_MEMORY_BUDGET=$((${{ matrix.gib }} << 30))
+          BUDGET=$((${{ matrix.gib }} << 30)) SERVER_CPUS=0-3 CLIENT_CPUS="{0, 1, 2, 3}" python3 -u shapes.py ${{ matrix.millions }}000000 4 4x10000,16x1000 key,index v26=./red-v26 base=./red-base slices=./red-slices mid=./red-mid wide=./red-wide
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "logs-update-${{ matrix.gib }}", path: logs, retention-days: 30, if-no-files-found: ignore }
+        with: { name: "logs-large-${{ matrix.gib }}-${{ matrix.millions }}", path: logs, retention-days: 30, if-no-files-found: ignore }
