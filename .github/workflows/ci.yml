@@ -2,130 +2,51 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
-      commit:
-        description: The commit to check
+      run:
+        description: The run that has built the program
         required: true
-      built_in:
-        description: A run of this workflow that has built the same commit
-        default: ''
-      kills:
-        default: '100'
-      rows:
-        description: Rows of 1 KB in the large INSERT
-        default: ''
-      seed:
-        default: ''
-      cases:
-        default: '["plain","login","replica","power","control-async","control-no-fsync"]'
+      artifact:
+        default: red-after
+      minutes:
+        default: '10'
 permissions:
   contents: read
   actions: read
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
 jobs:
-  build:
-    name: Build ${{ inputs.commit }}
-    if: ${{ inputs.built_in == '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.commit }}
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: cargo build --locked --release --bin red
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: red
-          path: target/release/red
   check:
-    name: ${{ matrix.case }}
-    needs: build
-    if: ${{ !cancelled() && needs.build.result != 'failure' }}
+    name: Files of a killed primary, ${{ matrix.case }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        case: ${{ fromJSON(inputs.cases) }}
+        case: [one, two, three, before]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: ${{ matrix.case != 'before' }}
         with:
-          name: red
+          name: ${{ inputs.artifact }}
           path: bin
-          run-id: ${{ inputs.built_in || github.run_id }}
+          run-id: ${{ inputs.run }}
           github-token: ${{ github.token }}
       - name: Kill it
         env:
           GH_TOKEN: ${{ github.token }}
           CASE: ${{ matrix.case }}
-          KILLS: ${{ inputs.kills }}
-          SEED: ${{ inputs.seed }}
-          ROWS: ${{ inputs.rows }}
+          MINUTES: ${{ inputs.minutes }}
         run: |
-          chmod +x bin/red && bin/red --version; nproc; free -g | head -2; df -h . | tail -1
-          options=(--binary bin/red --kills "$KILLS" --dir out)
-          [ -z "$SEED" ] || options+=(--seed "$SEED")
-          case "$CASE" in
-            *power*|*pages*|*no-fsync|flush-*) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
-          esac
-          case "$CASE" in
-            probe-kinds)
-              gh release download v1.62.26 -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-v1.62.26 && chmod +x bin/red-v1.62.26 && bin/red-v1.62.26 --version
-              for red in red-v1.62.26 red; do echo "######## $red"; python3 -u scripts/probe-edges.py --binary "bin/$red" --dir out; done
-              exit 0 ;;
-            only-*)     # only-sketch_node or only-sketch_node-old, for the published version
-              which="${CASE#only-}"
-              case "$CASE" in *-old) which="${which%-old}"; gh release download v1.62.26 -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
-              for kind in ${which//_/ }; do options+=(--only "$kind"); done
-              exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
-            probe-short) exec python3 -u scripts/probe-short-way.py --binary bin/red --dir out ;;
-            trees*)     # trees1, trees-tx1, trees-replica1
-              case "$CASE" in *tx*) options+=(--transaction) ;; *replica*) options+=(--replica) ;; esac
-              exec python3 -u scripts/check-tree-kills.py "${options[@]}" ;;
-            definitions*)     # definitions, definitions-v1.62.27 for a published version
-              case "$CASE" in *-v*) gh release download "${CASE#definitions-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
-              exec python3 -u scripts/check-definitions-after-kill.py --binary bin/red --kills "$KILLS" --dir out ;;
-            beside*)     # beside1: definitions beside repeated reads, without kills; beside-v1.62.23 for a published version
-              case "$CASE" in *-v*) gh release download "${CASE#beside-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
-              exec python3 -u scripts/check-definitions-beside-reads.py --binary bin/red --turns "$KILLS" --dir out ${SEED:+--seed "$SEED"} ;;
-            index-v*)     # index-v1.62.27: a folder goes back and forth. index-v1.52.0: only forward
-              gh release download "${CASE#index-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-old && chmod +x bin/red-old && bin/red-old --version
-              more=()
-              case "$CASE" in *v1.62.*) more+=(--way-back) ;; esac
-              exec python3 -u scripts/check-index-across-versions.py --old bin/red-old --binary bin/red --folders "$KILLS" --dir out "${more[@]}" ${SEED:+--seed "$SEED"} ;;
-            mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out ${SEED:+--seed "$SEED"} ;;
-            control-mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out --must-find ${SEED:+--seed "$SEED"} ;;
-            kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
-            control-kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" --must-find ;;
-            cuts*|control-cuts*)     # one recording, many power cuts
-              sudo modprobe dm-log-writes || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-log-writes; }
-              more=()
-              case "$CASE" in control-*) more+=(--must-find) ;; esac
-              case "$CASE" in *damage*) more+=(--damage) ;; *emptied*) more+=(--emptied) ;; *inside*) more+=(--inside) ;; esac
-              case "$CASE" in *strict*) more+=(--env REDDB_DURABILITY=strict) ;; *async*) more+=(--env REDDB_DURABILITY=async --no-floor) ;; esac
-              exec python3 -u scripts/check-power-cuts.py --binary bin/red --cuts "$KILLS" --dir out "${more[@]}" ${SEED:+--seed "$SEED"} ;;
-            flush-*)
-              gcc -shared -fPIC -O1 -Wall -o flush-kill.so scripts/flush-kill.c
-              exec python3 -u scripts/check-flush-at-start.py --binary bin/red --preload "$PWD/flush-kill.so" --case "${CASE#flush-}" --dir out ;;
-            load-*) options+=(--case "${CASE#load-}" --seconds 30) ;;
-            large*) options+=(--case "${CASE%[0-9]}" --rows "${ROWS:-270000}") ;;
-            control-async) options+=(--case plain --env REDDB_DURABILITY=async --must-find --enough 1) ;;
-            control-no-fsync)
-              printf '#include <unistd.h>\nint fsync(int f){return 0;}\nint fdatasync(int f){return 0;}\nint sync_file_range(int f,long a,long b,unsigned c){return 0;}\n' > no.c
-              gcc -shared -fPIC -o no-fsync.so no.c
-              options+=(--case power --preload no-fsync.so --must-find --enough 1) ;;
-            *) options+=(--case "${CASE%[0-9]}") ;;
-          esac
-          python3 -u scripts/check-crash-safety.py "${options[@]}"
+          more=()
+          if [ "$CASE" = before ]; then
+            mkdir -p bin; gh release download v1.62.27 -R reddb-io/reddb -p red-linux-x86_64 -O bin/red; more+=(--no-minimum)
+          fi
+          find bin -type f | head -20
+          red=$(find bin -type f \( -name red -o -name red-linux-x86_64 \) | head -1)
+          chmod +x "$red"; sha256sum "$red"; "$red" --version; nproc
+          python3 -u scripts/check-replica-files.py --binary "$red" --minutes "$MINUTES" --dir out "${more[@]}"
       - name: Pack what a problem left
         if: ${{ !cancelled() }}
-        run: tar -C out --exclude='*.img' --exclude=disk -czf out.tgz . && ls -l out.tgz
+        run: tar -C out --exclude='*.img' -czf out.tgz . && ls -l out.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
