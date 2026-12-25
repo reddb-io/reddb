@@ -602,3 +602,100 @@ fn a_waiting_definition_costs_short_reads_a_tenth() {
         }
     });
 }
+
+/// `EXPLAIN ANALYZE` reads the rows of the table, so it waits for a definition as
+/// the `SELECT` alone does.
+#[test]
+fn explain_analyze_waits_for_a_definition_of_its_table() {
+    use crate::runtime::lock_manager::LockMode;
+    use crate::runtime::locking::{LockerGuard, Resource};
+
+    let runtime = RedDBRuntime::in_memory().expect("open");
+    for statement in [
+        "CREATE TABLE t (id INT, v INT)",
+        "INSERT INTO t (id, v) VALUES (1, 1), (2, 2)",
+    ] {
+        runtime.execute_query(statement).expect(statement);
+    }
+    for read in ["", "EXPLAIN ANALYZE "] {
+        let read = format!("{read}SELECT COUNT(*) FROM t WHERE v > 0");
+        let mut definition = LockerGuard::new(runtime.inner.lock_manager.clone());
+        definition
+            .acquire(Resource::Collection("t".into()), LockMode::Exclusive)
+            .expect("the definition");
+        std::thread::scope(|scope| {
+            let (sent, done) = mpsc::channel();
+            let (runtime, sql) = (&runtime, &read);
+            scope.spawn(move || sent.send(runtime.execute_query(sql).map(drop)));
+            let early = done.recv_timeout(Duration::from_millis(500));
+            drop(definition);
+            assert!(early.is_err(), "{sql} did not wait");
+            done.recv().expect("read").expect(sql);
+        });
+    }
+}
+
+/// A long `SELECT` on one table and definitions of others.
+#[test]
+fn a_long_read_does_not_stop_definitions_of_other_tables() {
+    let runtime = RedDBRuntime::in_memory().expect("open");
+    for statement in [
+        "CREATE TABLE long (id INT, note TEXT)",
+        "CREATE TABLE other (id INT)",
+        "CREATE MATERIALIZED VIEW kept AS SELECT id FROM other",
+    ] {
+        runtime.execute_query(statement).expect(statement);
+    }
+    let read = |tag: usize| {
+        // 64 patterns that match no row: a long read of a small table.
+        let filter: Vec<String> = (0..64)
+            .map(|k| format!("note LIKE '{}%b{k}'", "%a".repeat(12)))
+            .collect();
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM long WHERE ({}) AND id <> -{tag}",
+            filter.join(" OR ")
+        );
+        let began = std::time::Instant::now();
+        runtime.execute_query(&sql).expect("read");
+        began.elapsed()
+    };
+    // Definitions give up after 5 s, so the read has to be longer, on any machine.
+    let (mut rows, mut took) = (0, Duration::ZERO);
+    while took < Duration::from_secs(9) {
+        let grow = if rows == 0 { 2_000 } else { rows };
+        for first in (0..grow).step_by(500) {
+            let values: Vec<String> = (first..first + 500)
+                .map(|id| format!("({}, '{}')", rows + id, "a".repeat(400)))
+                .collect();
+            let insert = format!("INSERT INTO long (id, note) VALUES {}", values.join(", "));
+            runtime.execute_query(&insert).expect("rows");
+        }
+        rows += grow;
+        took = read(rows);
+        println!("{rows} rows, a read of {took:?}");
+        assert!(rows < 300_000, "no read is long enough");
+    }
+    std::thread::scope(|scope| {
+        let long = scope.spawn(|| read(1));
+        std::thread::sleep(Duration::from_millis(500));
+        let mut refused = Vec::new();
+        for statement in [
+            "CREATE TABLE new (id INT)",
+            "ALTER TABLE other ADD COLUMN v INT",
+            "REFRESH MATERIALIZED VIEW kept",
+            "DROP TABLE new",
+        ] {
+            let (began, beside) = (std::time::Instant::now(), !long.is_finished());
+            let result = runtime.execute_query(statement).map(|_| ());
+            println!(
+                "{statement}: {:?}, beside the read: {beside}, {result:?}",
+                began.elapsed()
+            );
+            if let Err(error) = result {
+                refused.push(format!("{statement}: {error}"));
+            }
+        }
+        println!("the read took {:?}", long.join().expect("long read"));
+        assert!(refused.is_empty(), "{refused:#?}");
+    });
+}

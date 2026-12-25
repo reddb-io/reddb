@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::runtime::lock_manager::{FastIntentGuard, LockManager, LockMode, LockResult, TxnId};
+use crate::runtime::lock_manager::{
+    FastIntentGuard, LockManager, LockMode, LockResult, TableFences, TxnId,
+};
 
 /// Hierarchical resources the runtime locks on. The byte-key encoding
 /// prefixes each level with a discriminator so `Collection("global")`
@@ -133,6 +135,8 @@ pub struct LockerGuard {
     txn_id: TxnId,
     held: Vec<Held>,
     passes_queue: bool,
+    /// The only tables a definition changes, if that is known.
+    tables: Option<TableFences>,
     fast_intent: Option<FastIntentGuard>,
 }
 
@@ -150,6 +154,7 @@ impl LockerGuard {
             txn_id: fresh_txn_id(),
             held: Vec::with_capacity(2),
             passes_queue: nested,
+            tables: None,
             fast_intent: None,
         }
     }
@@ -160,17 +165,38 @@ impl LockerGuard {
         self.passes_queue = true;
     }
 
+    /// For a definition that changes nothing but `tables`: don't wait for
+    /// statements that touch only other tables.
+    pub(crate) fn only_changes(&mut self, tables: TableFences) {
+        self.tables = Some(tables);
+    }
+
     /// Zero-allocation fast path for mutually-compatible statement intent locks
     /// (`IS`/`IX`) when no DDL / Exclusive / Shared lock is active.
     pub fn try_fast_intent(manager: Arc<LockManager>, count: u64) -> Option<Self> {
         let fast = manager.try_acquire_fast_intent(count)?;
-        Some(Self {
+        Some(Self::fast(manager, fast))
+    }
+
+    /// The same for a statement that touches nothing but `tables`.
+    pub(crate) fn try_fast_intent_on(
+        manager: Arc<LockManager>,
+        count: u64,
+        tables: TableFences,
+    ) -> Option<Self> {
+        let fast = manager.try_acquire_fast_intent_on(count, tables)?;
+        Some(Self::fast(manager, fast))
+    }
+
+    fn fast(manager: Arc<LockManager>, fast: FastIntentGuard) -> Self {
+        Self {
             manager,
             txn_id: 0,
             held: Vec::new(),
             passes_queue: false,
+            tables: None,
             fast_intent: Some(fast),
-        })
+        }
     }
 
     /// Acquire a lock on `resource` with `mode`. Records the
@@ -211,7 +237,7 @@ impl LockerGuard {
                 .acquire_passing_queue(self.txn_id, &key, mode, timeout)
         } else {
             self.manager
-                .acquire_with_timeout(self.txn_id, &key, mode, timeout)
+                .acquire_on(self.txn_id, &key, mode, self.tables, timeout)
         };
         match result {
             LockResult::Granted | LockResult::Upgraded | LockResult::Waiting => {
