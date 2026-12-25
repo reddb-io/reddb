@@ -4718,6 +4718,10 @@ impl UnifiedStore {
 mod checkpoint_hidden_refs;
 
 #[cfg(test)]
+#[path = "checkpoint_late_reader_test.rs"]
+mod checkpoint_late_reader;
+
+#[cfg(test)]
 #[path = "checkpoint_overlap_test.rs"]
 mod checkpoint_overlap;
 
