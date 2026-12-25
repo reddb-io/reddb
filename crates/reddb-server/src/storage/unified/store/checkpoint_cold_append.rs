@@ -371,6 +371,8 @@ pub(crate) struct PreparedSparseDelta {
     keys_sealed: Option<(u32, [u8; 32])>,
     secondary_trees: Vec<PreparedSecondaryTree>,
     payload: parking_lot::Mutex<Option<PreparedSparsePayload>>,
+    /// The part of its budget that the payload takes.
+    pub(super) bytes: usize,
     changed_xid_high_water_mark: u64,
     /// Ownership epoch opened during off-lock overflow prewrite (`B-114b-2`),
     /// if overflow pages were streamed directly to disk before lock acquisition.
@@ -423,7 +425,7 @@ impl UnifiedStore {
         if !manager.has_backing() {
             return Ok(None);
         }
-        let max_bytes = budget.min(16 * 1024 * 1024);
+        let max_bytes = budget.min(self.prepared_delta_bytes_max());
         if max_bytes < 256 * 1024 {
             return Ok(None);
         }
@@ -1215,6 +1217,7 @@ impl UnifiedStore {
                 rows,
                 pre_verified_postings,
             })),
+            bytes: used_bytes,
             changed_xid_high_water_mark,
             prewrite_epoch,
         }))

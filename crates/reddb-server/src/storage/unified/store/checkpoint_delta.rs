@@ -386,6 +386,9 @@ fn delta_rows_planned(memory: Option<u64>) -> usize {
 /// What a planned row may take in the form it is published in, where that is
 /// not the one of its WAL record.
 const PROJECTED_BYTES_PER_ROW: usize = 512;
+/// What a row takes that is prepared beside the writers: one of 1 KB with the
+/// keys of its index entries. Longer ones are written to their pages at once.
+const PREPARED_BYTES_PER_ROW: usize = 1_536;
 /// Half of the journal, because one `UPDATE` changes two rows of it: the new
 /// version and the end of the old one.
 const DELTA_ROWS_MOST: usize = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
@@ -2861,6 +2864,15 @@ impl UnifiedStore {
             }
         }
         delta_rows_planned(self.config.memory_budget_bytes)
+    }
+
+    /// Memory for the rows of one delta that are prepared beside the writers.
+    ///
+    /// Rows past it are read, encoded and compared with the WAL while the
+    /// writers stand still. It was 16 MiB for whatever a delta took: 54,650
+    /// short rows, but 13,700 of the 64,000 rows of 1 KB in a delta.
+    pub(crate) fn prepared_delta_bytes_max(&self) -> usize {
+        self.delta_rows_planned() * PREPARED_BYTES_PER_ROW
     }
 
     /// Checkpoints by volume are planned for as many rows as on a store with
@@ -5371,6 +5383,76 @@ mod tests {
             }
             rt.graceful_shutdown(false).expect("shutdown");
         }
+        b114b2_assert_scrub_clean(&path);
+    }
+
+    /// Only the rows a checkpoint has to read, encode and prove with the
+    /// writers stopped count as the tail: here nothing is written beside it.
+    #[test]
+    fn a_delta_of_rows_of_one_kilobyte_is_prepared_whole() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("prepared.rdb");
+        let open = || {
+            let mut runtime = crate::RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(path.clone())
+                    .with_bounded_disk_residency(true)
+                    .with_memory_budget(4 << 30)
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                    .with_auto_checkpoint(0),
+            )
+            .expect("open disk runtime");
+            runtime.stop_background_tasks_for_test();
+            runtime
+        };
+        let count = |runtime: &crate::RedDBRuntime| {
+            runtime
+                .execute_query("SELECT COUNT(*) AS c FROM notes")
+                .expect("count")
+                .result
+                .records[0]
+                .get("c")
+                .cloned()
+        };
+        let runtime = open();
+        runtime
+            .execute_query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+            .expect("create table");
+        let insert = |rows: std::ops::Range<u64>| {
+            let rows: Vec<u64> = rows.collect();
+            for chunk in rows.chunks(500) {
+                let values: Vec<String> = chunk
+                    .iter()
+                    .map(|&id| format!("({id}, '{}')", &b114b2_incompressible_body(id)[..1_000]))
+                    .collect();
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO notes (id, body) VALUES {}",
+                        values.join(", ")
+                    ))
+                    .expect("insert rows");
+            }
+        };
+        insert(0..4_000);
+        runtime.checkpoint().expect("first checkpoint");
+        insert(4_000..24_000);
+        let store = runtime.db().store();
+        let before = store.volume_delta_telemetry();
+        runtime.checkpoint().expect("checkpoint of the delta");
+        let after = store.volume_delta_telemetry();
+        assert_eq!(after.off_lock_consumed, before.off_lock_consumed + 1);
+        assert_eq!(
+            after.off_lock_tail_rows - before.off_lock_tail_rows,
+            0,
+            "rows read with the writers stopped"
+        );
+        assert_eq!(count(&runtime), Some(Value::Integer(24_000)));
+        drop(store);
+        runtime.graceful_shutdown(false).expect("shutdown");
+        drop(runtime);
+        let runtime = open();
+        assert_eq!(count(&runtime), Some(Value::Integer(24_000)));
+        runtime.graceful_shutdown(false).expect("shutdown");
+        drop(runtime);
         b114b2_assert_scrub_clean(&path);
     }
 

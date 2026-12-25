@@ -275,9 +275,11 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         let accounting = self.memory_accounting();
-        let staging_budget = accounting
-            .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
-            as usize;
+        let share = accounting.budget().resolved_bytes / 16;
+        let staging_target =
+            |bytes: usize| accounting.working_set_target(share.min(bytes as u64)) as usize;
+        let copy_budget = staging_target(crate::storage::unified::store::STAGED_COPY_BYTES_MAX);
+        let mut staging_budget = staging_target(store.prepared_delta_bytes_max()).max(copy_budget);
         // A copy is staged in durable batches so that other statements commit
         // between them. A caller that already holds the publication lock (a
         // checkpoint taken at the start of a statement) leaves them no gap:
@@ -290,7 +292,14 @@ impl RedDBRuntime {
         {
             None
         } else {
-            self.try_reserve_query_buffer(staging_budget)
+            loop {
+                let reserved = self.try_reserve_query_buffer(staging_budget);
+                if reserved.is_some() || staging_budget <= copy_budget {
+                    break reserved;
+                }
+                // A part of the rows prepared is better than none.
+                staging_budget = (staging_budget / 2).max(copy_budget);
+            }
         };
         checkpoint_phase(started, "prepare_primary");
         let (prepared, _reservation) = match staged {

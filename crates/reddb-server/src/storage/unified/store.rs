@@ -610,7 +610,9 @@ pub(crate) use checkpoint_delta::{
 };
 pub use commit::DurableWalCommitBatch;
 pub(crate) use commit::{PendingResultCacheAppend, StoreWalAction};
-pub(crate) use impl_pages::paced_primary::{PacedPrimaryTelemetry, PreparedPrimary};
+pub(crate) use impl_pages::paced_primary::{
+    PacedPrimaryTelemetry, PreparedPrimary, STAGED_COPY_BYTES_MAX,
+};
 #[cfg(test)]
 pub(crate) use impl_pages::{
     arm_checkpoint_kill, set_checkpoint_hook, take_deferred_collections,

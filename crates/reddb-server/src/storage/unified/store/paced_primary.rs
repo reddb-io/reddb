@@ -24,6 +24,8 @@ const STAGED_INDEX_BATCH_POSTINGS: usize = 8_192;
 const STAGED_INDEX_BATCH_POSTINGS_SERVER: usize = 65_536;
 const STAGED_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const STAGED_INDEX_BATCH_BYTES_SERVER: usize = 8 * 1024 * 1024;
+/// Memory for copying a collection beside the writers.
+pub(crate) const STAGED_COPY_BYTES_MAX: usize = 32 * 1024 * 1024;
 /// Matches `CheckpointVersion::remember_deferred_row`.
 const STAGED_DEFERRED_ROWS_MAX: usize = 1_024;
 /// Maximum bounded off-lock catch-up passes executed after fused initial
@@ -1379,6 +1381,10 @@ impl UnifiedStore {
             return Ok(None);
         };
         self.publish_deltas_in_slices()?;
+        // Only the rows of a delta are kept in memory until the checkpoint.
+        // A copy goes to its pages in batches, and needs no more than this.
+        let delta_budget = budget;
+        let budget = budget.min(STAGED_COPY_BYTES_MAX);
         let server_scale = budget >= 16 * 1024 * 1024;
         let primary_batch_rows = if server_scale {
             STAGED_PRIMARY_BATCH_ROWS_SERVER
@@ -1589,8 +1595,10 @@ impl UnifiedStore {
         // Phase 2b (`M-14` `c3`): pre-verify WAL images and pre-sort/probe
         // index postings off-lock for eligible published sparse deltas.
         let mut prepared_sparse_deltas = HashMap::with_capacity(sparse_delta_candidates.len());
+        let mut left = delta_budget;
         for (name, manager) in sparse_delta_candidates {
-            if let Some(delta) = self.prepare_sparse_cold_delta(&name, &manager, budget)? {
+            if let Some(delta) = self.prepare_sparse_cold_delta(&name, &manager, left)? {
+                left = left.saturating_sub(delta.bytes);
                 prepared_sparse_deltas.insert(name, delta);
             }
         }
