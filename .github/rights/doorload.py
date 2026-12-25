@@ -119,7 +119,7 @@ def holds(since):
     held = [int(m[1]) for l in part if "checkpoint held writers" in l and (m := re.search(r"held_ms=(\d+)", l))]
     count = lambda text: sum(text in l for l in part)
     return len(lines), dict(saves=len(held), longest_ms=max(held, default=0), held_ms=sum(held), over_300=sum(h > 300 for h in held),
-                            left_for_a_reader=count("checkpoint defers a collection a reader holds"), whole_copies=count("republishes a whole collection"),
+                            left_for_a_reader=count("checkpoint defers a collection"), whole_copies=count("republishes a whole collection"),
                             log_cut=sum("phase ended" in l and "wal_truncate" in l for l in part), warned=count("a long read keeps the WAL"))
 
 
