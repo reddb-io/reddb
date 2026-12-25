@@ -1570,6 +1570,10 @@ impl UnifiedStore {
     /// left alone; copying one costs about what a full delta does.
     pub(crate) fn collection_outgrowing_its_delta(&self) -> Option<VolumeCheckpointTrigger<'_>> {
         use std::sync::atomic::Ordering;
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("RED_TEST_NO_VOLUME_CHECKPOINT").is_some()) {
+            return None;
+        }
         self.pager.as_ref()?;
         let now = crate::utils::now_unix_millis();
         let last = self.delta_sampled_ms.load(Ordering::Relaxed);
