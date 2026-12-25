@@ -95,15 +95,18 @@ fn patch(runtime: &RedDBRuntime, id: EntityId, payload: &str) -> Result<(), Stri
             operations: Vec::new(),
         })
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| format!("PATCH: {error}"))
 }
 
 /// An `UPDATE` that must find one entity.
 fn update(runtime: &RedDBRuntime, sql: &str) -> Result<(), String> {
     match runtime.execute_query(sql) {
         Ok(answer) if answer.affected_rows == 1 => Ok(()),
-        Ok(answer) => Err(format!("not found: {} changed", answer.affected_rows)),
-        Err(error) => Err(error.to_string()),
+        Ok(answer) => Err(format!(
+            "UPDATE: not found: {} changed",
+            answer.affected_rows
+        )),
+        Err(error) => Err(format!("UPDATE: {error}")),
     }
 }
 
@@ -192,8 +195,12 @@ fn check(
         }
         before = found;
     }
+    let updates = refusals
+        .iter()
+        .filter(|refusal| refusal.starts_with("UPDATE"))
+        .count();
     println!(
-        "RESULT {} {place}: {} changes, {} refused, {} lost {:?}",
+        "RESULT {} {place}: {} changes, {} refused ({updates} of them UPDATEs), {} lost {:?}",
         std::thread::current().name().unwrap_or("?"),
         CLIENTS as i64 * ROUNDS,
         refusals.len(),
