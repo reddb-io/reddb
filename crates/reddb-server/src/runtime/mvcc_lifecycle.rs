@@ -209,23 +209,24 @@ enum LocksOfDelete {
     Rows(crate::runtime::lock_order::LocksBeforeKeys),
 }
 
-/// Held for the whole statement.
-#[allow(dead_code)]
-enum HeldLocksOfDelete<'a> {
-    All(crate::runtime::lock_order::HeldCollectionLocks<'a>),
-    Rows(
-        (
-            Option<crate::application::collection_contract_enforcer::RowConstraintGuard<'a>>,
-            crate::runtime::lock_order::TopologyRead<'a>,
-        ),
-    ),
+/// Held for the whole statement. One of the two is there.
+struct HeldLocksOfDelete<'a> {
+    _all: Option<crate::runtime::lock_order::HeldCollectionLocks<'a>>,
+    _rows: Option<(
+        Option<crate::application::collection_contract_enforcer::RowConstraintGuard<'a>>,
+        crate::runtime::lock_order::TopologyRead<'a>,
+    )>,
 }
 
 impl LocksOfDelete {
     fn lock(&self) -> HeldLocksOfDelete<'_> {
-        match self {
-            Self::All(locks) => HeldLocksOfDelete::All(locks.lock()),
-            Self::Rows(locks) => HeldLocksOfDelete::Rows(locks.lock()),
+        let (all, rows) = match self {
+            Self::All(locks) => (Some(locks.lock()), None),
+            Self::Rows(locks) => (None, Some(locks.lock())),
+        };
+        HeldLocksOfDelete {
+            _all: all,
+            _rows: rows,
         }
     }
 }
