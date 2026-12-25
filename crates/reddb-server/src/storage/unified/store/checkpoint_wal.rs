@@ -466,6 +466,22 @@ impl WalRowReferences {
         all_retained
     }
 
+    /// The base has these rows as they are: no delta asks for their records.
+    pub(super) fn forget_rows(&mut self, collection: &str, rows: impl Iterator<Item = EntityId>) {
+        let Some(bucket) = self.collections.get_mut(collection) else {
+            return;
+        };
+        let before = bucket.len();
+        for id in rows {
+            bucket.remove(&id);
+        }
+        let gone = before - bucket.len();
+        self.total_rows = self.total_rows.saturating_sub(gone);
+        self.bytes = self
+            .bytes
+            .saturating_sub(gone.saturating_mul(collection.len().saturating_add(192)));
+    }
+
     /// Recovery cut an incomplete frame off the end of the WAL, which starts
     /// a new generation. Every row remembered so far was read from a complete
     /// frame before the cut, and none of them moved.
