@@ -1,16 +1,19 @@
 //! Evaluate a correlated scalar result against each row in one SELECT snapshot.
 
 use super::authz::policy_columns::collect_field_ref_column;
-use super::impl_core_outer_scope::{first_column_values, query_references_outer_scope};
+use super::impl_core_outer_scope::{
+    first_column_values, query_references_outer_scope, written_table, SelectReads,
+};
+use super::nested_from::{Has, Relation};
 use super::query_exec::execute_runtime_table_query;
-use super::query_exec::lateral::{bind_outer_row, outer_column};
+use super::query_exec::lateral::{bind_outer_row, outer_column, replace_outer_columns};
 use super::statement_frame::ReadFrame;
 use super::RedDBRuntime;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::{RedDBError, RedDBResult};
-use reddb_engine::query::parameters::{visit_expr, visit_query_expr};
+use reddb_engine::query::parameters::{bind, visit_expr, visit_query_expr};
 use reddb_engine::query::runtime::aggregation::has_aggregate_projections;
-use reddb_rql::ast::{Expr, FieldRef, QueryExpr, SelectItem, TableQuery, TableSource};
+use reddb_rql::ast::{Expr, FieldRef, QueryExpr, SelectItem, Span, TableQuery, TableSource};
 use reddb_rql::sql_lowering::effective_table_projections;
 use reddb_types::Value;
 use std::collections::BTreeSet;
@@ -20,8 +23,31 @@ pub(super) fn is_correlated(expr: &Expr, scopes: &[String]) -> bool {
     matches!(expr, Expr::Subquery { query, .. } if query_references_outer_scope(&query.query, scopes))
 }
 
+/// The SELECT that gives one value for each outer row.
+enum ScalarSelect {
+    Stored(TableQuery),
+    /// Over a view or a SELECT in FROM. Its parameters are the values of
+    /// `outer_columns`.
+    Bound {
+        select: QueryExpr,
+        outer_columns: Vec<String>,
+        /// The rows of the view, unless `select` reads the table behind it.
+        rows: Option<TableSource>,
+    },
+}
+
 fn ordinary_table(table: &TableQuery) -> bool {
     matches!(table.source, None | Some(TableSource::Name(_)))
+}
+
+/// The columns that a SELECT over one table reads.
+fn columns_read(table: &TableQuery) -> BTreeSet<String> {
+    let reads = SelectReads::of(&QueryExpr::Table(table.clone()));
+    let mut columns = BTreeSet::new();
+    for field in reads.fields.iter().chain(&reads.fields_after_grouping) {
+        collect_field_ref_column(field, &table.table, table.alias.as_deref(), &mut columns);
+    }
+    columns
 }
 
 impl RedDBRuntime {
@@ -101,6 +127,8 @@ impl RedDBRuntime {
         let scopes = [relation.clone(), table.table.clone()];
         let mut projections = Vec::new();
         let mut outer_columns = BTreeSet::new();
+        let outer_relation = Relation::new(self, table)?;
+        let outer_query = written_table(&table.table, table.alias.as_deref());
         for (index, item) in table.select_items.iter().enumerate() {
             let SelectItem::Expr { expr, alias } = item else {
                 continue;
@@ -136,6 +164,26 @@ impl RedDBRuntime {
                     Expr::FunctionCall { name, .. } => name.to_ascii_lowercase(),
                     _ => "?column?".into(),
                 });
+
+            let inner_relation = Relation::new(self, &inner)?;
+            if inner_relation.is_select() {
+                let select = self.scalar_select_from_view(
+                    table,
+                    &inner_relation,
+                    &inner,
+                    &outer_query,
+                    frame,
+                )?;
+                if let ScalarSelect::Bound {
+                    outer_columns: read,
+                    ..
+                } = &select
+                {
+                    outer_columns.extend(read.iter().cloned());
+                }
+                projections.push((index, label, select));
+                continue;
+            }
 
             let mut inner_columns = BTreeSet::new();
             let mut invalid_scope = false;
@@ -187,7 +235,7 @@ impl RedDBRuntime {
                 inner.where_expr = Some(Expr::lit(Value::Boolean(false)));
                 inner
             };
-            projections.push((index, label, inner));
+            projections.push((index, label, ScalarSelect::Stored(inner)));
         }
         if projections.is_empty() {
             return Ok(None);
@@ -213,20 +261,13 @@ impl RedDBRuntime {
                 "unsupported outer SELECT with a correlated scalar projection".into(),
             ));
         }
-        let contract = self
-            .inner
-            .db
-            .snapshot()
-            .collection_contract_arc(&table.table)
-            .ok_or_else(|| {
-                RedDBError::Query("correlated scalar SELECT requires a declared outer table".into())
-            })?;
+        if !outer_relation.has_known_columns() {
+            return Err(RedDBError::Query(
+                "correlated scalar SELECT requires a declared outer table".into(),
+            ));
+        }
         for name in &outer_columns {
-            if !contract
-                .declared_columns
-                .iter()
-                .any(|column| column.name == *name)
-            {
+            if outer_relation.has(name) == Has::No {
                 return Err(RedDBError::Query(format!(
                     "unknown column {relation}.{name}"
                 )));
@@ -296,12 +337,40 @@ impl RedDBRuntime {
                 .iter()
                 .map(|column| row.get(column).cloned().unwrap_or(Value::Null))
                 .collect();
-            for (index, _, inner) in &projections {
+            for (index, _, select) in &mut projections {
                 super::function_budget::charge(1)?;
                 super::query_budget::charge(1)?;
-                let bound = bind_outer_row(table, inner, &outer_row)?;
-                let inner_result =
-                    execute_runtime_table_query(&self.inner.db.snapshot(), &bound, index_store)?;
+                let run = |select: &TableQuery| {
+                    execute_runtime_table_query(&self.inner.db.snapshot(), select, index_store)
+                };
+                let inner_result = match select {
+                    ScalarSelect::Stored(inner) => run(&bind_outer_row(table, inner, &outer_row)?)?,
+                    ScalarSelect::Bound {
+                        select,
+                        outer_columns,
+                        rows,
+                    } => {
+                        let values: Vec<_> = outer_columns
+                            .iter()
+                            .map(|column| outer_row.get(column).cloned().unwrap_or(Value::Null))
+                            .collect();
+                        let bound = bind(select, &values)
+                            .map_err(|error| RedDBError::Query(error.to_string()))?;
+                        let QueryExpr::Table(mut bound) = bound else {
+                            unreachable!("a scalar SELECT over a view reads one relation");
+                        };
+                        // The rows are lent to this SELECT, not copied for it.
+                        let lent = rows.is_some();
+                        if lent {
+                            bound.source = rows.take();
+                        }
+                        let result = run(&bound);
+                        if lent {
+                            *rows = bound.source.take();
+                        }
+                        result?
+                    }
+                };
                 let mut scalar = first_column_values(inner_result)?;
                 if scalar.len() > 1 {
                     return Err(RedDBError::Query(
@@ -314,5 +383,87 @@ impl RedDBRuntime {
         }
         result.pre_serialized_json = None;
         Ok(Some(result))
+    }
+
+    /// `inner` over a view, with a parameter for each column of the outer row.
+    fn scalar_select_from_view(
+        &self,
+        outer: &TableQuery,
+        relation: &Relation,
+        inner: &TableQuery,
+        outer_query: &QueryExpr,
+        frame: &dyn ReadFrame,
+    ) -> RedDBResult<ScalarSelect> {
+        if inner.as_of.is_some()
+            || !matches!(
+                inner.source,
+                None | Some(TableSource::Name(_) | TableSource::Subquery(_))
+            )
+        {
+            return Err(RedDBError::Query(
+                "unsupported correlated scalar SELECT input".into(),
+            ));
+        }
+        let mut outer_columns = Vec::new();
+        let mut select = replace_outer_columns(outer, inner, |column| {
+            outer_columns.push(column.to_owned());
+            Expr::Parameter {
+                index: outer_columns.len() - 1,
+                span: Span::synthetic(),
+            }
+        })?;
+        let is_plain = |table: &TableQuery| table.as_of.is_none() && table.expand.is_none();
+        let rows = if let Some(behind) = self.select_behind_view(relation, &select, is_plain)? {
+            self.check_query_privilege(&QueryExpr::Table(behind.clone()))
+                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+            let authorized = self.authorize_relational_table_select_with_columns(
+                behind.clone(),
+                frame,
+                columns_read(&behind),
+            )?;
+            select = authorized.unwrap_or_else(|| TableQuery {
+                // As above: an aggregate over denied rows has a value.
+                where_expr: Some(Expr::lit(Value::Boolean(false))),
+                filter: None,
+                ..behind
+            });
+            if select.where_expr.is_some() {
+                select.filter = None;
+            }
+            None
+        } else {
+            let result = self.rows_for_subquery(relation, &select, outer_query)?;
+            let columns = result.columns.clone();
+            let rows = result
+                .records
+                .iter()
+                .map(|record| {
+                    let value = |name: &String| record.get(name).cloned().unwrap_or(Value::Null);
+                    columns.iter().map(|name| Expr::lit(value(name))).collect()
+                })
+                .collect();
+            select.table = format!("__subq_{}", select.table);
+            select.alias = Some(relation.name.clone());
+            select.source = None;
+            Some(TableSource::Values { columns, rows })
+        };
+        // A label or a value may be gone from the old list.
+        select.columns.clear();
+        // A denied SELECT has no condition with the parameters left.
+        let select = QueryExpr::Table(select);
+        let mut used = BTreeSet::new();
+        visit_query_expr(&select, &mut |part| {
+            if let Expr::Parameter { index, .. } = part {
+                used.insert(*index);
+            }
+        });
+        if used.is_empty() {
+            outer_columns.clear();
+        }
+        Ok(ScalarSelect::Bound {
+            select,
+            outer_columns,
+            rows,
+        })
     }
 }

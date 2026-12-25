@@ -2695,6 +2695,8 @@ pub struct IndexStore {
     // selection on one table must not lose its indexes to writes on another.
     collection_mutations: RwLock<HashMap<String, std::sync::Arc<CollectionMutationState>>>,
     checkpoint_gate: std::sync::Arc<CheckpointGate>,
+    /// Indexes with a wrong column name that the start could not repair.
+    pub(super) unrepaired: parking_lot::RwLock<Vec<RegisteredIndex>>,
     #[cfg(test)]
     pub(super) before_build: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -2923,6 +2925,7 @@ impl IndexStore {
             indexed_mutation_generation: AtomicU64::new(0),
             collection_mutations: RwLock::new(HashMap::new()),
             checkpoint_gate: std::sync::Arc::default(),
+            unrepaired: parking_lot::RwLock::default(),
             #[cfg(test)]
             before_build: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -5970,6 +5973,55 @@ impl IndexStore {
             }
         }
         Ok(())
+    }
+
+    /// Undoes [`Self::index_entity_replace_version`]: the entries of `old` are
+    /// put back and those of `new` removed. Without `old` another version has
+    /// replaced both. A unique key that both versions have passes from one to
+    /// the other in one step.
+    pub(crate) fn index_entity_undo_version(
+        &self,
+        collection: &str,
+        new: Option<(EntityId, &[(String, Value)])>,
+        old: Option<(EntityId, &[(String, Value)])>,
+    ) -> Result<(), String> {
+        if let Some((old_id, old_fields)) = old {
+            let old_fields = self.bound_fields(collection, old_fields);
+            self.paged_btree_overlay_insert(collection, old_id, &old_fields)?;
+            self.hash
+                .paged_overlay_insert(collection, old_id, &old_fields);
+            if let Some((new_id, new_fields)) = new {
+                let new_fields = self.bound_fields(collection, new_fields);
+                for index in self.unique_indexes(collection) {
+                    let key = unique_index_key(&index.columns, &old_fields);
+                    let Some(key) = key.filter(|key| {
+                        unique_index_key(&index.columns, &new_fields).as_ref() == Some(key)
+                    }) else {
+                        continue;
+                    };
+                    let pocket = index.hash_lookup_name();
+                    if self.hash.is_paged(collection, &pocket)
+                        || !self
+                            .hash_lookup(collection, &pocket, &key)?
+                            .contains(&new_id)
+                    {
+                        continue;
+                    }
+                    // An undo of another writer may have put it back already.
+                    let _ = self.hash.remove(collection, &pocket, &key, old_id);
+                    let _ = self
+                        .hash
+                        .replace_entity_id(collection, &pocket, &key, new_id, old_id);
+                }
+            }
+        }
+        let removed = new.map_or(Ok(()), |(new_id, fields)| {
+            self.index_entity_delete(collection, new_id, fields)
+        });
+        let restored = old.map_or(Ok(()), |(old_id, fields)| {
+            self.index_entity_insert(collection, old_id, fields)
+        });
+        removed.and(restored)
     }
 
     /// Retire `old_id` from all non-PK single-column `Hash`/`BTree` secondary

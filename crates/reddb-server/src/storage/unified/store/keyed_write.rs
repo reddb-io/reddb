@@ -142,13 +142,12 @@ impl UnifiedStore {
             entity.id = self.next_entity_id();
             let id = entity.id;
             self.publish_rows(RowPublication {
-                versioned_update: None,
-                replacements: Vec::new(),
                 inserts: vec![(collection.to_string(), entity, metadata)],
                 deletes: previous
                     .into_iter()
                     .map(|id| (collection.to_string(), id))
                     .collect(),
+                ..Default::default()
             })?;
             return Ok(id);
         }

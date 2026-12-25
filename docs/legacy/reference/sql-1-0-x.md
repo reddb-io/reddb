@@ -173,7 +173,7 @@ a subquery in `ON` or `WHERE`.
 | PostgreSQL math functions | `SQRT`, `POWER`, `EXP`, `LN`, `LOG`, `LOG10`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COT`, `DEGREES`, `RADIANS`, `PI` | `SELECT SQRT(score) FROM runs` | float | supported |
 | PostgreSQL math aliases | `POW`, `ARCSIN`, `ARCCOS`, `ARCTAN` | `SELECT POW(2, 4)` | float | supported |
 | `EMBED` | `EMBED(text)` | `SELECT EMBED(body) FROM docs` | vector | partial: provider configuration required |
-| ML/cache scalars | `ML_CLASSIFY(model, features)`, `SEMANTIC_CACHE_GET(key)` | `SELECT ML_CLASSIFY('m', payload) FROM events` | JSON/value | partial |
+| ML/cache scalars | `ML_CLASSIFY(model, features)`, `SEMANTIC_CACHE_GET(namespace, embedding)` | `SELECT ML_CLASSIFY('m', payload) FROM events` | JSON/value | partial |
 | Continuous aggregate helpers | `CA_LIST()`, `CA_REFRESH(name)` | `SELECT CA_LIST()` | JSON/value | partial |
 | Hypertable helpers | `SHOW_HYPERTABLES()`, `HYPERTABLE_SHOW_CHUNKS(name)` | `SELECT HYPERTABLE_SHOW_CHUNKS('metrics')` | JSON/value | partial |
 
