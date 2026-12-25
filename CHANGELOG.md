@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.62.31
+
+### Patch Changes
+
+- [#4316](https://github.com/reddb-io/reddb/pull/4316) [`f1fa176`](https://github.com/reddb-io/reddb/commit/f1fa176846a1e55436ffbb5f926ec1206107987d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A server that writes a lot no longer becomes slow for minutes. Once a table had about 100,000 row versions without a checkpoint, its statements spent most of the processor time counting changed rows for a checkpoint that could not use the count. In the worst case 35,000 statements a second fell to a few hundred.
+
+- [#4317](https://github.com/reddb-io/reddb/pull/4317) [`5a0f7ec`](https://github.com/reddb-io/reddb/commit/5a0f7ec920dc661dbbb0ca5af133e541d99034c1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `PATCH /collections/{name}/kvs/{key}` changes the value of the key and nothing else. The key keeps its tags and still ends when it was to end; before, both were gone after the first `PATCH`. Several `PATCH`es of one key at the same moment are all kept, and none of them can answer that a key doesn't exist while it does (B-1061).
+
+- [#4321](https://github.com/reddb-io/reddb/pull/4321) [`0297a14`](https://github.com/reddb-io/reddb/commit/0297a14bb6c5a995ae54f8434c413d5f0930077e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - On a primary, `CREATE TABLE` with a `PRIMARY KEY` and an `INSERT` beside it no longer answer `commit_uncertain` with "replicated collection creation conflicts with …". Two copies of the same definition could look different.
+
+- [#4323](https://github.com/reddb-io/reddb/pull/4323) [`aafc127`](https://github.com/reddb-io/reddb/commit/aafc127a303a5b28e6ead838e02264186416b554) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A search by an index that starts at the same moment as a save no longer reads the index while the save changes it. In rare cases the search could miss a row, or the index answered with errors until the next restart.
+
+- [#4315](https://github.com/reddb-io/reddb/pull/4315) [`a5c9d97`](https://github.com/reddb-io/reddb/commit/a5c9d97c96b466963c6617942402b68170938683) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A client that asks a primary for its new records gets the right position with them (B-1124). Since 1.62.29 the answer could hold a record after the position it named, because the log file is written a moment later than the records in memory. Replicas were not affected.
+
 ## 1.62.30
 
 ### Patch Changes
