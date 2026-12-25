@@ -1,0 +1,67 @@
+name: Validate one update
+on:
+  push:
+    branches: [validate/unique-in-one-update]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+jobs:
+  test:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [all]
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - name: Prepare
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          echo "TMPDIR=$RUNNER_TEMP/tests" >> "$GITHUB_ENV"
+      - name: With the repair
+        shell: bash
+        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast -E 'test(unique) | test(update) | test(upsert) | test(generated) | test(conflict)'
+      - name: Format
+        if: always()
+        run: cargo fmt --all --check
+      - name: Without the repair, this must fail
+        if: always()
+        shell: bash
+        run: |
+          git show HEAD:before-impl_dml.rs > crates/reddb-server/src/runtime/impl_dml.rs
+          if cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast -E 'test(unique_update_tests)'; then exit 1; fi
+      - name: Clippy
+        if: always()
+        shell: bash
+        run: |
+          git checkout -q -- crates
+          cargo clippy --locked -p reddb-io-server --all-targets -- -D warnings
