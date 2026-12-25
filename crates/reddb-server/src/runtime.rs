@@ -2335,6 +2335,8 @@ pub(crate) use impl_timeseries::{
     TimeseriesBatchInterner, TimeseriesSeriesCache,
 };
 pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
+#[cfg(test)]
+mod failed_write_tests;
 mod impl_tree;
 mod impl_vcs;
 mod index_columns;

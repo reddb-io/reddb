@@ -2940,19 +2940,7 @@ impl RedDBRuntime {
         // `value` is optional for analytics-event rows (which are
         // semantically counts of 1); default to 1.0 when missing so
         // analytics inserts don't have to fabricate a metric value.
-        let value = match find_column_value_opt_string(&columns, &values, "value") {
-            Some(s) => s.parse::<f64>().unwrap_or(1.0),
-            None => columns
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case("value"))
-                .and_then(|i| match &values[i] {
-                    Value::Float(f) => Some(*f),
-                    Value::Integer(n) | Value::BigInt(n) => Some(*n as f64),
-                    Value::UnsignedInteger(n) => Some(*n as f64),
-                    _ => None,
-                })
-                .unwrap_or(1.0),
-        };
+        let value = find_timeseries_value(&columns, &values, &metric)?.unwrap_or(1.0);
         let timestamp_ns =
             find_timeseries_timestamp_ns(&columns, &values)?.unwrap_or_else(current_unix_ns);
         let mut tags = find_timeseries_tags(&columns, &values)?;
