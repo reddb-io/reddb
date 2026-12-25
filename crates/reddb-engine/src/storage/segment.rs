@@ -589,6 +589,18 @@ struct FlatIdRun {
 
 const FLAT_ID_RUNS_MAX: usize = 256;
 
+pub fn probe(what: &str, rows: usize, more: usize) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let anon = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"));
+    let anon = anon.and_then(|line| line.split_whitespace().next()?.parse::<u64>().ok());
+    eprintln!(
+        "PROBE {:>8.1} MB {what} {rows} {more}",
+        anon.unwrap_or(0) as f64 / 1024.0
+    );
+}
+
 /// Growing segment implementation (in-memory, writable)
 pub struct GrowingSegment {
     /// Segment ID
@@ -3466,6 +3478,16 @@ impl GrowingSegment {
     /// derived indexes, and memory accounting.
     pub fn compact_dead_tombstones(&mut self, clear_checkpoint_mutations: bool) {
         if self.has_deleted_rows() {
+            probe(
+                "1 start: flat, hash",
+                self.flat_entities.len(),
+                self.entities.len(),
+            );
+            probe(
+                "1 start: flat cap, hash cap",
+                self.flat_entities.capacity(),
+                self.entities.capacity(),
+            );
             self.layout += 1;
             // In place where possible: VACUUM must work on a server that has
             // little memory left.
@@ -3475,6 +3497,11 @@ impl GrowingSegment {
             self.entities.retain(|id, _| !deleted.contains_key(id));
             drop(deleted);
             self.flat_headers = Vec::new();
+            probe(
+                "2 dead rows gone: flat, hash",
+                live.len(),
+                self.entities.len(),
+            );
             self.dead_entity_bytes = 0;
             self.dead_resident_count = 0;
 
@@ -3493,8 +3520,15 @@ impl GrowingSegment {
                 .store(total_bytes as u64, Ordering::Relaxed);
 
             self.hash_scan_ids = Vec::new();
+            probe("3 ids collected", ids.len(), ids.capacity());
             if let Some(layout) = self.flat_layout(&ids) {
+                probe("4 layout: runs", layout.1.len(), layout.1.capacity());
                 live.extend(std::mem::take(&mut self.entities).into_values());
+                probe(
+                    "5 out of the hash map: flat, cap",
+                    live.len(),
+                    live.capacity(),
+                );
                 self.store_flat(live, layout);
             } else {
                 self.base_entity_id = 0;
@@ -3512,6 +3546,11 @@ impl GrowingSegment {
                 self.hash_scan_ids = ids;
             }
 
+            probe(
+                "6 stored: flat, cap",
+                self.flat_entities.len(),
+                self.flat_entities.capacity(),
+            );
             self.invalidate_unique_key_lookup();
             self.invalidate_graph_read_index();
             if self.key_lookup.is_some() {

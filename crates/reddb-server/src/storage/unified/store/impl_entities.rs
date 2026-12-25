@@ -2435,6 +2435,7 @@ impl UnifiedStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
+        reddb_engine::storage::segment::probe("0 VACUUM", 0, 0);
         // Only rows with a dead version: VACUUM must also work on a server at
         // its memory limit.
         let mut logical: Vec<u64> = Vec::new();
@@ -2452,6 +2453,11 @@ impl UnifiedStore {
         if trims {
             crate::runtime::release_unused_pages_now(0, 0);
         }
+        reddb_engine::storage::segment::probe(
+            "0 dead rows found",
+            logical.len(),
+            logical.capacity(),
+        );
         logical.sort_unstable();
         logical.dedup();
         let mut has_live = vec![false; logical.len()];
@@ -2503,10 +2509,18 @@ impl UnifiedStore {
         }
         if !manager.has_backing() && !defer_paged_btree_rebuild {
             for ids in reclaim_ids.chunks(DELETE_AND_FREE_ROWS) {
+                reddb_engine::storage::segment::probe(
+                    "A part starts",
+                    ids.len(),
+                    reclaim_ids.len(),
+                );
                 self.delete_batch(collection, ids)?;
+                reddb_engine::storage::segment::probe("B part deleted", ids.len(), 0);
                 manager.free_deleted_rows(false, || {
                     if trims {
+                        reddb_engine::storage::segment::probe("7 before the trim", 0, 0);
                         crate::runtime::release_unused_pages_now(0, 0);
+                        reddb_engine::storage::segment::probe("8 after the trim", 0, 0);
                     }
                 });
             }
