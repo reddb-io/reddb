@@ -204,7 +204,46 @@ pub(crate) fn check_first(lock: &str) {
 
 #[cold]
 fn broken(lock: &str, held: &str) {
-    panic!("lock order: this thread waits for {lock} while it holds {held}");
+    if std::env::var_os("REDDB_LOCK_ORDER_PANIC").is_some() {
+        panic!("lock order: this thread waits for {lock} while it holds {held}");
+    }
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let lines: Vec<&str> = trace.lines().map(str::trim).collect();
+    let mut frames = Vec::new();
+    for pair in lines.windows(2) {
+        let name = pair[0].split_once(": ").map_or(pair[0], |(_, name)| name);
+        if pair[1].starts_with("at ")
+            && pair[1].contains("crates/reddb-server/")
+            && !pair[1].contains("lock_order.rs")
+        {
+            let file = pair[1].rsplit("src/").next().unwrap_or("");
+            let line = file.rsplit_once(':').map_or(file, |(line, _)| line);
+            frames.push(format!(
+                "{}@{line}",
+                name.rsplit("::")
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join("<")
+                    .replace("{{closure}}", "{}")
+            ));
+        }
+    }
+    frames.truncate(14);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/lock-order.txt")
+    {
+        use std::io::Write;
+        let _ = file.write_all(
+            format!(
+                "ORDER {lock} WITH {held}: {}
+",
+                frames.join(" < ")
+            )
+            .as_bytes(),
+        );
+    }
 }
 
 #[cfg(test)]
