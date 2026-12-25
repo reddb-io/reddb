@@ -74,22 +74,25 @@ class Main:
         # Clients that commit at once share a write: one with two commits or more is needed.
         def large(client):
             own = crash.Pg(server.pg)
-            for i in range(6):
-                crash.must(own, f"INSERT INTO t (id, note) VALUES ({1000 + client * 10 + i}, '{'y' * 20000}')")
+            for i in range(10):
+                first = 1_000_000 + client * 10_000 + i * 100
+                crash.must(own, "INSERT INTO t (id, note) VALUES " + ", ".join(f"({first + n}, '{'y' * 500}')" for n in range(40)))
         threads = [threading.Thread(target=large, args=(client,)) for client in range(24)]
         [t.start() for t in threads]; [t.join() for t in threads]
         server.end()
 
         # As if the power had gone inside of that write: its first commit is there, the rest is missing.
-        waves = []
+        waves, seen = [], collections.Counter()
         for path in logs_of(folder):
             data = path.read_bytes()
             for at, end in marks_of(data):
                 ends = records_of(data, at, end) if end <= len(data) else None
-                if ends and len(ends) > 1 and ends[1] - ends[0] > 30 * BLOCK:
+                seen["unread" if ends is None else len(ends)] += 1
+                if ends and len(ends) > 1 and ends[1] - ends[0] > 20 * BLOCK:
                     waves.append((at, end, ends, path))
         if not waves:
-            return [{"result": "no write with two large commits"}]
+            sizes = {path.name: path.stat().st_size for path in logs_of(folder)}
+            return [{"result": "no write with two large commits", "commits per write": dict(seen), "logs": sizes}]
         start, end, ends, path = rng.choice(waves)
         data = bytearray(path.read_bytes())
         cut = (ends[0] // BLOCK + 1) * BLOCK
