@@ -260,26 +260,26 @@ impl RedDBRuntime {
                 }
             }
         }
-        let outcome = self
-            .db()
-            .store()
-            .prepare_and_publish_rows(move |store, previous| {
-                match refuse(store, previous) {
-                    Ok(None) => {}
-                    Ok(Some(value)) => return Ok((RowPublication::default(), Ok(Some(value)))),
-                    Err(error) => return Ok((RowPublication::default(), Err(error))),
-                }
-                let mut present = Vec::with_capacity(rows.deletes.len());
-                for (collection, id) in std::mem::take(&mut rows.deletes) {
-                    if !taken_before(previous, &collection, id)
-                        && store.try_get(&collection, id, usize::MAX)?.is_some()
-                    {
-                        present.push((collection, id));
+        let outcome =
+            self.db()
+                .store()
+                .prepare_and_publish_queue_rows(move |store, previous| {
+                    match refuse(store, previous) {
+                        Ok(None) => {}
+                        Ok(Some(value)) => return Ok((RowPublication::default(), Ok(Some(value)))),
+                        Err(error) => return Ok((RowPublication::default(), Err(error))),
                     }
-                }
-                rows.deletes = present;
-                Ok((rows, Ok(None)))
-            })?;
+                    let mut present = Vec::with_capacity(rows.deletes.len());
+                    for (collection, id) in std::mem::take(&mut rows.deletes) {
+                        if !taken_before(previous, &collection, id)
+                            && store.try_get(&collection, id, usize::MAX)?.is_some()
+                        {
+                            present.push((collection, id));
+                        }
+                    }
+                    rows.deletes = present;
+                    Ok((rows, Ok(None)))
+                })?;
         Ok(match outcome? {
             Some(value) => Err(value),
             None => Ok(StoredQueueRows {
