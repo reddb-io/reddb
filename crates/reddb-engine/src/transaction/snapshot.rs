@@ -318,19 +318,27 @@ struct ClosedRows {
     dropped: Xid,
 }
 
+/// A version of a row that a writer closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedVersion {
+    pub id: EntityId,
+    /// The row it is a version of. `None` if the writer has not read it.
+    pub row: Option<EntityId>,
+}
+
 struct ClosedRow {
     /// The next transaction number when the entry was made. It is greater than
     /// the number of the writer and never falls from one entry to the next.
     number: Xid,
     writer: Xid,
-    row: EntityId,
+    version: ClosedVersion,
 }
 
 /// Up to this length a list only grows.
 const CLOSED_ROWS_FREE: usize = 256;
 
-/// The longest list of closed versions, about 200 KB.
-const CLOSED_ROWS_MAX: usize = 8192;
+/// The longest list of closed versions, about 330 KB.
+pub const CLOSED_ROWS_MAX: usize = 8192;
 
 impl ClosedRows {
     fn drop_oldest(&mut self, count: usize) {
@@ -677,7 +685,7 @@ impl SnapshotManager {
     /// are open again, and a reader that finds one twice drops the double.
     pub fn will_close<I>(&self, xid: Xid, collection: &str, rows: I)
     where
-        I: IntoIterator<Item = EntityId>,
+        I: IntoIterator<Item = ClosedVersion>,
         I::IntoIter: ExactSizeIterator,
     {
         let rows = rows.into_iter();
@@ -700,10 +708,10 @@ impl SnapshotManager {
         list.make_room(rows.len(), || {
             self.oldest_live_required_xid().unwrap_or(number)
         });
-        list.entries.extend(rows.map(|row| ClosedRow {
+        list.entries.extend(rows.map(|version| ClosedRow {
             number,
             writer: xid,
-            row,
+            version,
         }));
     }
 
@@ -731,7 +739,7 @@ impl SnapshotManager {
         own: &HashSet<Xid>,
         collection: &str,
         max: usize,
-    ) -> Option<Vec<EntityId>> {
+    ) -> Option<Vec<ClosedVersion>> {
         let opened_at = self.opened_at.load(Ordering::Acquire);
         if self.replays_changes.load(Ordering::Acquire)
             // Nothing is known about changes from before the start.
@@ -782,7 +790,7 @@ impl SnapshotManager {
             if rows.len() == max {
                 return None;
             }
-            rows.push(entry.row);
+            rows.push(entry.version);
         }
         Some(rows)
     }
@@ -2156,11 +2164,15 @@ mod tests {
     fn closed(m: &SnapshotManager, snapshot: &Snapshot, own: &[Xid]) -> Option<Vec<u64>> {
         let own = own.iter().copied().collect();
         let rows = m.closed_since(snapshot, &own, "orders", 1_000)?;
-        Some(rows.into_iter().map(|row| row.raw()).collect())
+        Some(rows.into_iter().map(|row| row.id.raw()).collect())
     }
 
     fn close(m: &SnapshotManager, xid: Xid, rows: std::ops::Range<u64>) {
-        let rows: Vec<_> = rows.map(EntityId::new).collect();
+        let version = |id| ClosedVersion {
+            id: EntityId::new(id),
+            row: Some(EntityId::new(id + 1_000)),
+        };
+        let rows: Vec<_> = rows.map(version).collect();
         m.will_close(xid, "orders", rows);
     }
 
@@ -2293,7 +2305,11 @@ mod tests {
         let later = m.fresh_read_snapshot();
         update(&m, count);
         assert_eq!(all(&before), None, "its oldest entry is gone");
-        assert_eq!(all(&later), Some(vec![EntityId::new(count)]));
+        let newest = ClosedVersion {
+            id: EntityId::new(count),
+            row: Some(EntityId::new(count + 1_000)),
+        };
+        assert_eq!(all(&later), Some(vec![newest]));
 
         // With nobody left who needs them, the entries go and the list is short.
         m.commit(reader);

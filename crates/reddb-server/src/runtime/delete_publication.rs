@@ -198,7 +198,14 @@ impl DeletePublication {
         let autocommit_xid = active_xid.is_none().then(|| {
             let manager = runtime.snapshot_manager();
             let xid = manager.begin_listed_in(collection);
-            manager.will_close(xid, collection, preimages.iter().map(|row| row.id));
+            let closes =
+                preimages
+                    .iter()
+                    .map(|row| crate::storage::transaction::snapshot::ClosedVersion {
+                        id: row.id,
+                        row: Some(row.logical_id()),
+                    });
+            manager.will_close(xid, collection, closes);
             xid
         });
         Self {
