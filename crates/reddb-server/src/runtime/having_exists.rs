@@ -3,6 +3,7 @@
 use super::authz::policy_columns::collect_expr_columns;
 use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::join_filter::evaluate_runtime_filter_result_with_db;
+use super::nested_from::{Has, Relation};
 use super::query_exec::{
     execute_runtime_table_query_with_exists, table_query_is_implicit_scalar_select, RowBufferArena,
 };
@@ -80,8 +81,10 @@ impl RedDBRuntime {
             ));
         }
         let groups = prepare_aggregate_group_bindings(&table).map_err(query_error)?;
-        let outer = Relation::new(self, &table);
+        let outer = Relation::new(self, &table)?;
+        let outer_query = written_table(&table.table, table.alias.as_deref());
         let mut outer_columns = BTreeSet::new();
+        let mut rows = HashMap::new();
         let mut having = table.having_expr.take().expect("EXISTS found in HAVING");
         rewrite_expr(&mut having, &mut |expr| {
             let Expr::FunctionCall { name, args, .. } = expr else {
@@ -96,7 +99,11 @@ impl RedDBRuntime {
             let QueryExpr::Table(inner) = query.query.as_mut() else {
                 return Err(query_error("HAVING EXISTS requires a single inner table"));
             };
-            let bindings = self.bind_exists(inner, &outer, Some(&groups), frame)?;
+            let (bindings, read) =
+                self.bind_exists(inner, &outer, &outer_query, Some(&groups), frame)?;
+            if let Some(read) = read {
+                keep_rows(inner, read, &mut rows);
+            }
             for binding in &bindings {
                 collect_expr_columns(
                     binding,
@@ -119,7 +126,10 @@ impl RedDBRuntime {
             let QueryExpr::Table(inner) = bound else {
                 return Err(query_error("HAVING EXISTS requires a single inner table"));
             };
-            self.having_exists_matches(&inner)
+            match rows.get(&inner.table) {
+                Some(rows) => self.any_row_matches(rows, inner),
+                None => self.having_exists_matches(&inner),
+            }
         };
         execute_runtime_table_query_with_exists(
             &self.inner.db.snapshot(),
@@ -240,54 +250,53 @@ impl RedDBRuntime {
         &self,
         inner: &mut TableQuery,
         outer: &Relation,
+        outer_query: &QueryExpr,
         groups: Option<&[AggregateGroupBinding]>,
         frame: &dyn ReadFrame,
-    ) -> RedDBResult<Vec<Expr>> {
-        if (inner.source.is_some() && !matches!(inner.source, Some(TableSource::Name(_))))
-            || !inner.group_by.is_empty()
-            || !inner.group_by_exprs.is_empty()
-            || inner.having.is_some()
-            || inner.having_expr.is_some()
-            || inner.expand.is_some()
-            || inner.sessionize.is_some()
-            || inner.as_of.is_some()
-            || inner.limit_param.is_some()
-            || inner.offset_param.is_some()
-            || inner.distinct && inner.offset.unwrap_or(0) > 0
-            || has_aggregate_projections(&effective_table_projections(inner))
+    ) -> RedDBResult<(Vec<Expr>, Option<Vec<UnifiedRecord>>)> {
+        if !matches!(
+            inner.source,
+            None | Some(TableSource::Name(_) | TableSource::Subquery(_))
+        ) || !only_tests_rows(inner)
         {
             return Err(query_error("unsupported SELECT shape in HAVING EXISTS"));
         }
-        let local = Relation::new(self, inner);
-        if groups.is_none() && local.columns.is_empty() {
+        let local = Relation::new(self, inner)?;
+        if groups.is_none() && !local.has_known_columns() {
             return Err(query_error(format!(
                 "EXISTS requires a declared inner table: {}",
                 inner.table
             )));
         }
+        if local.is_select() && inner.where_expr.is_none() {
+            inner.where_expr = inner
+                .filter
+                .take()
+                .map(|filter| reddb_rql::sql_lowering::filter_to_expr(&filter));
+        }
         let mut parameters = Vec::new();
         if let Some(predicate) = &mut inner.where_expr {
             rewrite_expr(predicate, &mut |expr| {
                 let span = expr.span();
-                if groups.is_none() {
-                    if let Expr::Column { field, .. } = expr {
-                        let relation = if is_outer_column(&local, outer, field)? {
-                            outer
-                        } else {
-                            &local
-                        };
-                        if let FieldRef::TableColumn { column, .. } = field {
-                            if !relation.columns.contains(column) {
-                                return Err(query_error(format!(
-                                    "unknown column {}.{}",
-                                    relation.name, column
-                                )));
-                            }
+                if let Expr::Column { field, .. } = expr {
+                    let relation = if local.leaves_to(outer, field)? {
+                        outer
+                    } else {
+                        &local
+                    };
+                    if let FieldRef::TableColumn { column, .. } = field {
+                        if (groups.is_none() || relation.is_select())
+                            && relation.has(column) == Has::No
+                        {
+                            return Err(query_error(format!(
+                                "unknown column {}.{}",
+                                relation.name, column
+                            )));
                         }
                     }
                 }
                 let outer_arg = match expr {
-                    Expr::Column { field, .. } if is_outer_column(&local, outer, field)? => {
+                    Expr::Column { field, .. } if local.leaves_to(outer, field)? => {
                         let FieldRef::TableColumn { column, .. } = field else {
                             unreachable!("relation binding requires table columns");
                         };
@@ -317,7 +326,7 @@ impl RedDBRuntime {
                             rewrite_expr(arg, &mut |part| {
                                 if let Expr::Column { field, .. } = part {
                                     contains_column = true;
-                                    if is_outer_column(&local, outer, field)? {
+                                    if local.leaves_to(outer, field)? {
                                         let FieldRef::TableColumn { table, .. } = field else {
                                             unreachable!("relation binding requires table columns");
                                         };
@@ -349,6 +358,23 @@ impl RedDBRuntime {
             inner.filter = None;
         }
 
+        if local.is_select() {
+            match self.select_behind_view(&local, inner, only_tests_rows)? {
+                Some(behind) => {
+                    self.check_query_privilege(&QueryExpr::Table(behind.clone()))
+                        .map_err(|error| query_error(format!("permission denied: {error}")))?;
+                    *inner = behind;
+                }
+                None => {
+                    let rows = self.rows_for_subquery(&local, inner, outer_query)?.records;
+                    inner.alias = Some(local.name);
+                    inner.source = None;
+                    test_one_row(inner);
+                    return Ok((parameters, Some(rows)));
+                }
+            }
+        }
+
         // Authorize predicate columns and apply row policies before scanning.
         // Preserve the original projection for the column gate. EXISTS itself
         // only tests whether there is a row, so the scan can project a constant.
@@ -370,7 +396,7 @@ impl RedDBRuntime {
         )?
         else {
             inner.limit = Some(0);
-            return Ok(parameters);
+            return Ok((parameters, None));
         };
         *inner = authorized;
         if inner.where_expr.is_none() {
@@ -388,16 +414,74 @@ impl RedDBRuntime {
             }),
             (policy, predicate) => policy.or(predicate),
         };
-        inner.select_items = vec![SelectItem::Expr {
-            expr: Expr::lit(Value::Integer(1)),
-            alias: None,
-        }];
-        inner.columns.clear();
-        inner.order_by.clear();
-        inner.distinct = false;
-        inner.limit = Some(inner.limit.unwrap_or(1).min(1));
-        Ok(parameters)
+        test_one_row(inner);
+        Ok((parameters, None))
     }
+
+    /// Whether one of `rows`, which `inner` stands for, passes its conditions.
+    fn any_row_matches(&self, rows: &[UnifiedRecord], inner: TableQuery) -> RedDBResult<bool> {
+        if inner.limit == Some(0) {
+            return Ok(false);
+        }
+        let predicate = inner.where_expr.map(conditions);
+        let mut offset = inner.offset.unwrap_or(0);
+        for record in rows {
+            super::function_budget::charge(1)?;
+            super::query_budget::charge(1)?;
+            if let Some(filter) = &predicate {
+                if !evaluate_runtime_filter_result_with_db(
+                    Some(&self.inner.db.snapshot()),
+                    record,
+                    filter,
+                    Some(&inner.table),
+                    inner.alias.as_deref(),
+                )? {
+                    continue;
+                }
+            }
+            if offset == 0 {
+                return Ok(true);
+            }
+            offset -= 1;
+        }
+        Ok(false)
+    }
+}
+
+/// Whether `EXISTS (inner)` depends on its FROM and WHERE only.
+fn only_tests_rows(inner: &TableQuery) -> bool {
+    inner.group_by.is_empty()
+        && inner.group_by_exprs.is_empty()
+        && inner.having.is_none()
+        && inner.having_expr.is_none()
+        && inner.expand.is_none()
+        && inner.sessionize.is_none()
+        && inner.as_of.is_none()
+        && inner.limit_param.is_none()
+        && inner.offset_param.is_none()
+        && !(inner.distinct && inner.offset.unwrap_or(0) > 0)
+        && !has_aggregate_projections(&effective_table_projections(inner))
+}
+
+fn test_one_row(inner: &mut TableQuery) {
+    inner.select_items = vec![SelectItem::Expr {
+        expr: Expr::lit(Value::Integer(1)),
+        alias: None,
+    }];
+    inner.columns.clear();
+    inner.order_by.clear();
+    inner.distinct = false;
+    inner.limit = Some(inner.limit.unwrap_or(1).min(1));
+}
+
+/// Keeps the rows of a view for `inner`, under a name that no table can have.
+fn keep_rows(
+    inner: &mut TableQuery,
+    read: Vec<UnifiedRecord>,
+    rows: &mut HashMap<String, Vec<UnifiedRecord>>,
+) {
+    inner.table = format!("\0view{}", rows.len());
+    rows.insert(inner.table.clone(), read);
 }
 
 #[derive(Clone, Copy)]
@@ -489,7 +573,8 @@ impl<'a> RowExists<'a> {
             expr: Expr::lit(Value::Integer(1)),
             alias: None,
         }];
-        let outer = Relation::new(runtime, &outer_query);
+        let outer = Relation::new(runtime, &outer_query)?;
+        let written = written_table(table, alias);
         let mut plan = Self {
             rows: HashMap::new(),
             outer_columns: BTreeSet::new(),
@@ -509,9 +594,19 @@ impl<'a> RowExists<'a> {
             let QueryExpr::Table(inner) = query.query.as_mut() else {
                 return Err(query_error("EXISTS requires one inner table"));
             };
-            let bindings = runtime.bind_exists(inner, &outer, None, scope)?;
+            let (bindings, read) = runtime.bind_exists(inner, &outer, &written, None, scope)?;
             for binding in &bindings {
                 collect_expr_columns(binding, table, alias, &mut plan.outer_columns);
+            }
+            if let Some(read) = read {
+                for record in &read {
+                    plan.memory.admit_growth(
+                        (record.retained_heap_bytes() + std::mem::size_of::<UnifiedRecord>())
+                            as u64,
+                        "exists",
+                    )?;
+                }
+                keep_rows(inner, read, &mut plan.rows);
             }
             if inner.limit != Some(0) && !plan.rows.contains_key(&inner.table) {
                 // Materialize the statement snapshot before acquiring target row locks.
@@ -565,28 +660,8 @@ impl<'a> RowExists<'a> {
         if inner.limit == Some(0) {
             return Ok(false);
         }
-        let predicate = inner.where_expr.map(conditions);
-        let mut offset = inner.offset.unwrap_or(0);
-        for record in &self.rows[&inner.table] {
-            super::function_budget::charge(1)?;
-            super::query_budget::charge(1)?;
-            if let Some(filter) = &predicate {
-                if !evaluate_runtime_filter_result_with_db(
-                    Some(&self.runtime.inner.db.snapshot()),
-                    record,
-                    filter,
-                    Some(&inner.table),
-                    inner.alias.as_deref(),
-                )? {
-                    continue;
-                }
-            }
-            if offset == 0 {
-                return Ok(true);
-            }
-            offset -= 1;
-        }
-        Ok(false)
+        self.runtime
+            .any_row_matches(&self.rows[&inner.table], inner)
     }
 }
 
@@ -622,52 +697,6 @@ fn conditions(predicate: Expr) -> Filter {
             op: CompareOp::Eq,
             rhs: Expr::lit(Value::Boolean(true)),
         },
-    }
-}
-
-struct Relation {
-    name: String,
-    columns: Vec<String>,
-}
-
-impl Relation {
-    fn new(runtime: &RedDBRuntime, query: &TableQuery) -> Self {
-        Self {
-            name: query.alias.as_ref().unwrap_or(&query.table).clone(),
-            columns: runtime
-                .inner
-                .db
-                .snapshot()
-                .collection_contract_arc(&query.table)
-                .map(|contract| {
-                    contract
-                        .declared_columns
-                        .iter()
-                        .map(|column| column.name.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        }
-    }
-}
-
-fn is_outer_column(local: &Relation, outer: &Relation, field: &FieldRef) -> RedDBResult<bool> {
-    let FieldRef::TableColumn { table, column } = field else {
-        return Err(query_error("HAVING EXISTS requires relational columns"));
-    };
-    if table.is_empty() {
-        return Ok(column != "*"
-            && !local.columns.contains(column)
-            && outer.columns.contains(column));
-    }
-    if table == &local.name {
-        Ok(false)
-    } else if table == &outer.name {
-        Ok(true)
-    } else {
-        Err(query_error(format!(
-            "relation {table} does not exist in HAVING EXISTS"
-        )))
     }
 }
 
