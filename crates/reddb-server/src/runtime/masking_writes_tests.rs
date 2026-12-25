@@ -5,6 +5,7 @@ use crate::auth::policies::Policy;
 use crate::auth::store::PrincipalRef;
 use crate::auth::{Role, UserId};
 use crate::runtime::RedDBRuntime;
+use reddb_types::Value;
 
 type User = (&'static str, Role);
 const ADMIN: User = ("admin", Role::Admin);
@@ -835,4 +836,178 @@ fn a_generated_column_does_not_show_a_masked_column() {
     );
     let rows = ok(&runtime, WRITER, "SELECT twice FROM made");
     assert!(rows.contains(RAW), "{rows}");
+}
+
+/// Run `statement` while an administrator changes a definition between its
+/// checks and its lock. For the statement that is the same as a wait for that
+/// change.
+fn run_beside(
+    runtime: &RedDBRuntime,
+    statement: &str,
+    values: &[Value],
+    change: &'static str,
+) -> Result<String, String> {
+    use crate::runtime::statement_frame::BEFORE_THE_LOCK;
+
+    let administrator = runtime.clone();
+    BEFORE_THE_LOCK.set(Some(Box::new(move || {
+        std::thread::spawn(move || ok(&administrator, ADMIN, change))
+            .join()
+            .expect(change);
+    })));
+    let result = as_user(WRITER.0, WRITER.1, || {
+        if values.is_empty() {
+            runtime.execute_query(statement)
+        } else {
+            runtime.execute_query_with_params(statement, values)
+        }
+    })
+    .map(|result| seen(&result))
+    .map_err(|error| error.to_string());
+    assert!(
+        BEFORE_THE_LOCK.take().is_none(),
+        "{statement} did not come to its lock: {result:?}"
+    );
+    assert!(
+        !crate::runtime::masking::any_active_masking(),
+        "{statement} left its masks behind"
+    );
+    result
+}
+
+/// A table that shows everything, and a policy that nothing uses yet.
+fn setup_plain_table() -> RedDBRuntime {
+    let (runtime, _auth) = setup_auth_runtime();
+    for statement in [
+        "CREATE TABLE plain (n INT, email TEXT, note TEXT)",
+        "INSERT INTO plain (n, email, note) VALUES (1, 'alice@example.com', 'one'), (2, 'alice@example.com', 'two')",
+        "CREATE TABLE copies (n INT, note TEXT)",
+        "INSERT INTO copies (n, note) VALUES (1, 'four'), (2, 'five')",
+        "CREATE POLICY only_two ON plain USING (n = 2)",
+    ] {
+        ok(&runtime, ADMIN, statement);
+    }
+    runtime
+}
+
+const SET_MASK: &str = "ALTER TABLE plain ALTER COLUMN email SET MASKED WITH EMAIL";
+
+#[test]
+fn a_read_that_waited_for_a_mask_keeps_it() {
+    for (statement, values) in [
+        ("SELECT n, email FROM plain", &[][..]),
+        (
+            "SELECT n, email FROM plain WHERE note = $1",
+            &[Value::text("two")],
+        ),
+        (
+            "SELECT p.email FROM plain p JOIN copies c ON p.n = c.n",
+            &[],
+        ),
+        ("SELECT x.email FROM (SELECT email FROM plain) x", &[]),
+    ] {
+        let runtime = setup_plain_table();
+        let rows = run_beside(&runtime, statement, values, SET_MASK).expect(statement);
+        assert!(
+            rows.contains(MASKED) && !rows.contains(RAW),
+            "{statement}: {rows}"
+        );
+    }
+}
+
+#[test]
+fn a_mask_that_goes_while_a_statement_waits_still_counts_for_it() {
+    let read = "SELECT n, email FROM plain";
+    for change in [
+        "ALTER TABLE plain ALTER COLUMN email DROP MASKED",
+        // Another mask comes, and the scope is not empty.
+        "ALTER TABLE plain ALTER COLUMN email DROP MASKED, ALTER COLUMN note SET MASKED WITH NULL",
+    ] {
+        let runtime = setup_plain_table();
+        ok(&runtime, ADMIN, SET_MASK);
+        let rows = run_beside(&runtime, read, &[], change).expect(read);
+        assert!(rows.contains(MASKED) && !rows.contains(RAW), "{rows}");
+        let rows = ok(&runtime, WRITER, read);
+        assert!(rows.contains(RAW), "{change}: {rows}");
+    }
+}
+
+#[test]
+fn a_write_that_waited_for_a_mask_does_not_copy_the_column() {
+    for statement in [
+        "UPDATE plain SET note = email",
+        "UPDATE plain SET note = 'x' WHERE email LIKE 'alice%'",
+        "DELETE FROM plain WHERE email LIKE 'alice%'",
+        "UPDATE copies SET note = p.email FROM plain p WHERE copies.n = p.n",
+    ] {
+        let runtime = setup_plain_table();
+        let before = stored(&runtime, &["plain", "copies"]);
+        let error = run_beside(&runtime, statement, &[], SET_MASK).expect_err(statement);
+        assert!(error.contains("masked for you"), "{statement}: {error}");
+        assert_eq!(
+            stored(&runtime, &["plain", "copies"]),
+            before,
+            "{statement}"
+        );
+    }
+}
+
+const SET_POLICIES: &str = "ALTER TABLE plain ENABLE ROW LEVEL SECURITY";
+
+/// Every row of `plain`: the policies count for an administrator too.
+fn stored_without_policies(runtime: &RedDBRuntime) -> Vec<String> {
+    ok(
+        runtime,
+        ADMIN,
+        "ALTER TABLE plain DISABLE ROW LEVEL SECURITY",
+    );
+    stored(runtime, &["plain"])
+}
+
+#[test]
+fn rows_are_chosen_by_the_policies_behind_the_lock() {
+    for (statement, shown, hidden) in [
+        ("SELECT note FROM plain", "two", "one"),
+        (
+            "SELECT note FROM copies WHERE n IN (SELECT n FROM plain)",
+            "five",
+            "four",
+        ),
+        (
+            "SELECT c.note FROM plain p JOIN copies c ON p.n = c.n",
+            "five",
+            "four",
+        ),
+    ] {
+        let runtime = setup_plain_table();
+        let rows = run_beside(&runtime, statement, &[], SET_POLICIES).expect(statement);
+        assert!(
+            rows.contains(shown) && !rows.contains(hidden),
+            "{statement}: {rows}"
+        );
+    }
+    for statement in ["UPDATE plain SET note = 'x'", "DELETE FROM plain"] {
+        let runtime = setup_plain_table();
+        run_beside(&runtime, statement, &[], SET_POLICIES).expect(statement);
+        let rows = stored_without_policies(&runtime).join(" ");
+        assert!(
+            rows.contains("\"one\"") && !rows.contains("\"two\""),
+            "{statement}: {rows}"
+        );
+    }
+}
+
+#[test]
+fn a_change_of_a_table_that_waited_for_row_policies_is_refused() {
+    for statement in [
+        "TRUNCATE TABLE plain",
+        "DROP TABLE plain",
+        "ALTER TABLE plain DROP COLUMN note",
+    ] {
+        let runtime = setup_plain_table();
+        let before = stored(&runtime, &["plain"]);
+        let error = run_beside(&runtime, statement, &[], SET_POLICIES).expect_err(statement);
+        assert!(error.contains("has row policies"), "{statement}: {error}");
+        assert_eq!(stored_without_policies(&runtime), before, "{statement}");
+    }
 }

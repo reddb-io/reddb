@@ -15,7 +15,7 @@ use crate::runtime::keyword_columns;
 use crate::storage::timeseries::hypertable::RowTime;
 use crate::storage::unified::store::RangeCursor;
 use crate::storage::unified::DeferredStoreWalActions;
-use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
+use crate::storage::{EntityId, EntityKind, RedDB, UnifiedEntity, UnifiedStore};
 use reddb_engine::storage::store_wal::StoreWalAction;
 
 // Checkpoints upgrade each peer independently. The range payload must carry
@@ -1653,6 +1653,26 @@ impl LogicalChangeApplier {
                 .into_iter()
                 .collect(),
         };
+        // A local transaction that is still open may have marked a version. The
+        // mark of this change replaces it: `COMMIT` of that transaction then
+        // finds that somebody came before it, and is refused.
+        let is_open = |xid: u64| {
+            xid != 0
+                && transaction_xid != Some(xid)
+                && runtime.is_some_and(|runtime| runtime.snapshot_manager().is_active(xid))
+        };
+        let is_aborted =
+            |xid: u64| runtime.is_some_and(|runtime| runtime.snapshot_manager().is_aborted(xid));
+        let can_close = |xmax: u64| xmax == 0 || is_aborted(xmax) || is_open(xmax);
+        let note_contested = |version: &UnifiedEntity| {
+            if let Some(runtime) = runtime.filter(|_| is_open(version.xmax)) {
+                runtime.snapshot_manager().record_contested_predecessor(
+                    version.id,
+                    None,
+                    version.xmax,
+                );
+            }
+        };
         // Perf: fresh `INSERT`s carry a unique `EntityId` with
         // `logical_id == entity.id` (idempotent replay of the same `entity_id`
         // is already captured by the `store.get` lookup above). Skip the O(N)
@@ -1663,12 +1683,13 @@ impl LogicalChangeApplier {
             if matches!(entity.kind, EntityKind::TableRow { .. })
                 && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
             {
-                let is_aborted =
-                    |xid| runtime.is_some_and(|runtime| runtime.snapshot_manager().is_aborted(xid));
                 // The store knows one live version of a row. Close the others
                 // that an older fault left, or that row stays visible twice.
+                // What an open transaction of this server wrote doesn't count.
                 let mut superseded = store
-                    .try_superseded_open_versions(&record.collection, is_aborted)
+                    .try_superseded_open_versions(&record.collection, |xid| {
+                        is_aborted(xid) || is_open(xid)
+                    })
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 if !superseded.is_empty() {
                     tracing::warn!(
@@ -1684,11 +1705,16 @@ impl LogicalChangeApplier {
                 previous.append(&mut superseded);
                 // The live version can't be used when it comes from an earlier
                 // attempt at this change, because the version before that one is
-                // then live again.
+                // then live again, nor when an open transaction made it.
                 let head = store
                     .try_live_table_row_head(&record.collection, entity.logical_id())
                     .map_err(|err| RedDBError::Internal(err.to_string()))?
-                    .filter(|head| one_version && head.id != entity.id && !is_aborted(head.xmin));
+                    .filter(|head| {
+                        one_version
+                            && head.id != entity.id
+                            && !is_aborted(head.xmin)
+                            && !is_open(head.xmin)
+                    });
                 if let Some(head) = head {
                     previous.push(head);
                 } else {
@@ -1702,9 +1728,7 @@ impl LogicalChangeApplier {
                             &record.collection,
                             entity.logical_id(),
                             |version| {
-                                if version.id != entity.id
-                                    && (version.xmax == 0 || is_aborted(version.xmax))
-                                {
+                                if version.id != entity.id && can_close(version.xmax) {
                                     previous.push(version.clone());
                                 }
                                 true
@@ -1747,34 +1771,33 @@ impl LogicalChangeApplier {
             ChangeOperation::Delete => {
                 // Runtime readers may still hold snapshots of this table row.
                 // Retain a durable tombstone until normal MVCC reclamation.
-                let deletion = if let (Some(runtime), Some(entity)) = (
-                    runtime.as_ref(),
-                    previous
-                        .first()
-                        .filter(|entity| matches!(entity.kind, EntityKind::TableRow { .. })),
-                ) {
-                    let mut tombstone = entity.clone();
-                    if tombstone.xmax == 0 || runtime.snapshot_manager().is_aborted(tombstone.xmax)
-                    {
-                        tombstone.set_xmax(
-                            transaction_xid.unwrap_or_else(|| {
+                let deletion =
+                    if let (Some(runtime), Some(entity)) = (
+                        runtime.as_ref(),
+                        previous
+                            .first()
+                            .filter(|entity| matches!(entity.kind, EntityKind::TableRow { .. })),
+                    ) {
+                        let mut tombstone = entity.clone();
+                        if can_close(tombstone.xmax) {
+                            note_contested(&tombstone);
+                            tombstone.set_xmax(transaction_xid.unwrap_or_else(|| {
                                 runtime.snapshot_manager().allocate_replayed_xid()
-                            }),
-                        );
-                        let manager = store
-                            .get_collection(&record.collection)
-                            .expect("existing row collection");
-                        manager
-                            .update(tombstone.clone())
-                            .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                        store
-                            .persist_entities_to_pager(&record.collection, &[tombstone])
-                            .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                    }
-                    Ok(true)
-                } else {
-                    store.delete(&record.collection, EntityId::new(record.entity_id))
-                };
+                            }));
+                            let manager = store
+                                .get_collection(&record.collection)
+                                .expect("existing row collection");
+                            manager
+                                .update(tombstone.clone())
+                                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                            store
+                                .persist_entities_to_pager(&record.collection, &[tombstone])
+                                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                        }
+                        Ok(true)
+                    } else {
+                        store.delete(&record.collection, EntityId::new(record.entity_id))
+                    };
                 match deletion {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1919,13 +1942,7 @@ impl LogicalChangeApplier {
                     let superseding_xid = if entity.xmin != 0 { entity.xmin } else { 1 };
                     let stale: Vec<_> = previous
                         .iter()
-                        .filter(|version| {
-                            version.id != new_id
-                                && (version.xmax == 0
-                                    || runtime.is_some_and(|runtime| {
-                                        runtime.snapshot_manager().is_aborted(version.xmax)
-                                    }))
-                        })
+                        .filter(|version| version.id != new_id && can_close(version.xmax))
                         .cloned()
                         .collect();
                     if !stale.is_empty() {
@@ -1934,6 +1951,7 @@ impl LogicalChangeApplier {
                             .ok_or_else(|| RedDBError::NotFound(record.collection.clone()))?;
                         let mut changed = Vec::with_capacity(stale.len());
                         for mut version in stale {
+                            note_contested(&version);
                             version.set_xmax(superseding_xid);
                             manager
                                 .update(version.clone())

@@ -745,6 +745,19 @@ impl SnapshotManager {
         collection: &str,
         max: usize,
     ) -> Option<Vec<ClosedVersion>> {
+        let closed = self.closed_by_others_since(snapshot, own, collection, max)?;
+        Some(closed.into_iter().map(|(_, version)| version).collect())
+    }
+
+    /// [`closed_since`](Self::closed_since), each version with the writer that
+    /// listed it. That one can be open, committed or rolled back.
+    pub fn closed_by_others_since(
+        &self,
+        snapshot: &Snapshot,
+        own: &HashSet<Xid>,
+        collection: &str,
+        max: usize,
+    ) -> Option<Vec<(Xid, ClosedVersion)>> {
         let opened_at = self.opened_at.load(Ordering::Acquire);
         if self.replays_changes.load(Ordering::Acquire)
             // Nothing is known about changes from before the start.
@@ -795,7 +808,7 @@ impl SnapshotManager {
             if rows.len() == max {
                 return None;
             }
-            rows.push(entry.version);
+            rows.push((entry.writer, entry.version));
         }
         Some(rows)
     }

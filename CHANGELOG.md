@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.62.34
+
+### Patch Changes
+
+- b5e475d: In a cluster, an `INSERT` of several rows and statements with `WITHIN TENANT` run on all servers that hold the data. An `INSERT` into a table must name the column that places its rows, unless the session already gives its value.
+- b5e475d: `red connect` and a replica take `host:port`, `grpc://` and `http://` as the address of a server over gRPC. `red connect` refuses another scheme with a message.
+- b5e475d: The system views, and statements that waited for a changed definition, use the current definitions.
+
+## 1.62.33
+
+### Patch Changes
+
+- [#4312](https://github.com/reddb-io/reddb/pull/4312) [`119c3cb`](https://github.com/reddb-io/reddb/commit/119c3cb6ed86f3323931130fd4298dde56a6aa2c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A vector collection no longer makes the database file larger with every start. Until now each `INSERT` also wrote the search code of the vector to pages of its own that nothing ever read, and the first `INSERT` after a start reserved at least 1 MB of new ones for each collection.
+
+- [#4332](https://github.com/reddb-io/reddb/pull/4332) [`ef49e4f`](https://github.com/reddb-io/reddb/commit/ef49e4f4e5164bf4e8421dd51ec7f9eb4b4937b7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A commit with more than 16,384 rows no longer makes the next checkpoint copy every other changed table. Only the table of that commit is copied. The others are saved row by row, as after small commits.
+
+- [#4288](https://github.com/reddb-io/reddb/pull/4288) [`308fcaf`](https://github.com/reddb-io/reddb/commit/308fcaffe670fc210fd3be9c07ce40211df8bc4a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Loads no longer get slower as the table grows. The index of a primary key was stored in the order of a hash, so a load wrote nearly every page of it at each checkpoint. Indexes of new tables, and new indexes, now have the order of their keys: numbers, texts and UUIDs, also two columns together. Indexes that exist keep their order (B-992).
+
+- [#4320](https://github.com/reddb-io/reddb/pull/4320) [`5eb7a35`](https://github.com/reddb-io/reddb/commit/5eb7a35850ad31fcc2453dfb0481e61a836803f0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `GROUP BY`, `HAVING`, `DISTINCT` and window functions now work directly on the `red.*` lists, for example `SELECT COUNT(*) FROM red.collections`. Until now they returned one row per entry, with `null` instead of the number.
+
+- [#4284](https://github.com/reddb-io/reddb/pull/4284) [`1c1ba48`](https://github.com/reddb-io/reddb/commit/1c1ba48a631b8260e5166114c1846676e712e5fa) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A durability that you set with `SET CONFIG durability.mode` also counts after a restart. Before, a server with `REDDB_DURABILITY=async_window(1000)` went back to that mode, and a crash could lose confirmed rows. If you start the server with another `REDDB_DURABILITY`, that one counts. `PUT /config/durability.mode` now changes the mode too, and `SHOW CONFIG` shows the mode in use. After such a server is switched to `sync`, a write no longer takes a full second. If you set a mode with an earlier version, set it once again.
+
+- [#4334](https://github.com/reddb-io/reddb/pull/4334) [`23c88c4`](https://github.com/reddb-io/reddb/commit/23c88c40951e3280b47229a44bdf384a74af75d4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A cluster without `REDDB_CLUSTER_VOTERS` could give the data of a healthy member to another one because one heartbeat answer came late, and writes that were already confirmed could then be missing. The default time for this was shorter than the pause between two heartbeats. It now follows the lease, as with `REDDB_CLUSTER_VOTERS`, and a lower `REDDB_CLUSTER_FAILOVER_MS` is raised with a line in the server log. The lease now starts at the last answer that the leader got from the member, so a heartbeat that arrives late no longer extends it.
+
+  After a member dies, its part of the data therefore takes no writes for about 20 seconds with the default profile (14 to 22 measured) and 13 seconds with the aggressive one, instead of 1 to 2. The lease in such a cluster is shorter than before to keep this time low: 10 seconds instead of 30 with the default profile (B-1105).
+
+- [#4237](https://github.com/reddb-io/reddb/pull/4237) [`c6c5ace`](https://github.com/reddb-io/reddb/commit/c6c5aceada32e7a671698f218cc77ca9345fbb64) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A primary starts faster. It read its replication log twice, field by field, and kept every record in memory; now it reads it once, through a buffer, and keeps none.
+
 ## 1.62.32
 
 ### Patch Changes

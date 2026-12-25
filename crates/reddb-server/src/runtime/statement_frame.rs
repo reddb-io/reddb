@@ -350,6 +350,8 @@ pub(super) struct StatementExecutionFrame {
     /// Collection-level lock intent the statement implies. The
     /// lock-acquisition path short-circuits when this is `None`.
     lock_intent: LockIntent,
+    /// The definitions that the checks before the lock count for.
+    definitions: u64,
     /// Set of collection ids the active `(tenant, role)` scope is
     /// allowed to observe, resolved lazily on first access so hot OLTP
     /// statements never pay catalog listing + HashSet cloning when no AI
@@ -365,6 +367,14 @@ pub(super) struct StatementExecutionFrame {
 
 thread_local! {
     static SQL_TIME_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in the next statement of this thread, after its checks and
+    /// before it takes its lock.
+    pub(super) static BEFORE_THE_LOCK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn sql_transaction_timestamp_ms() -> i64 {
@@ -429,11 +439,24 @@ pub(super) struct PreparedStatement {
     pub(super) mode: QueryMode,
 }
 
+/// What a statement holds while it runs. The masks go before the lock.
+pub(super) struct DispatchGuards {
+    _masking: Option<super::masking::ActiveMaskingGuard>,
+    lock: Option<crate::runtime::locking::LockerGuard>,
+}
+
+impl DispatchGuards {
+    /// The lock alone, for a statement that gives it back before its end.
+    pub(super) fn take_lock(&mut self) -> Option<crate::runtime::locking::LockerGuard> {
+        self.lock.take()
+    }
+}
+
 // Every statement returns one by value and matches on it at once, so the size
 // costs nothing. Boxing the result would add an allocation to each short circuit.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum DispatchPreparation {
-    Proceed(Option<crate::runtime::locking::LockerGuard>),
+    Proceed(DispatchGuards),
     ShortCircuit(super::RuntimeQueryResult),
 }
 
@@ -666,6 +689,7 @@ impl StatementExecutionFrame {
             hidden_writers_only,
             required_privilege,
             lock_intent,
+            definitions: runtime.ddl_epoch(),
             auth_store,
             db_snapshot,
             visible_collections: std::cell::OnceCell::new(),
@@ -1014,15 +1038,35 @@ impl StatementExecutionFrame {
         raw_query: &str,
         expr: &QueryExpr,
     ) -> RedDBResult<DispatchPreparation> {
-        runtime.validate_model_operations_before_auth(expr)?;
-        self.check_query_privilege(runtime, expr)?;
+        self.check_rights(runtime, expr)?;
         self.release_snapshot_for_maintenance(expr);
         if let Some(result) = self.try_short_circuit_if_not_exists(runtime, raw_query, expr)? {
             return Ok(DispatchPreparation::ShortCircuit(result));
         }
-        Ok(DispatchPreparation::Proceed(
-            self.acquire_intent_locks(runtime, expr)?,
-        ))
+        #[cfg(test)]
+        if let Some(meanwhile) = BEFORE_THE_LOCK.take() {
+            meanwhile();
+        }
+        let lock = self.acquire_intent_locks(runtime, expr)?;
+        // The statement may have waited for one that set a mask or row
+        // policies. Behind the lock they no longer change. What was refused or
+        // hidden before it stays so.
+        let masking = if runtime.ddl_epoch() == self.definitions {
+            None
+        } else {
+            let masking = super::masking::ActiveMaskingGuard::enter_again(runtime);
+            self.check_rights(runtime, expr)?;
+            Some(masking)
+        };
+        Ok(DispatchPreparation::Proceed(DispatchGuards {
+            _masking: masking,
+            lock,
+        }))
+    }
+
+    fn check_rights(&self, runtime: &RedDBRuntime, expr: &QueryExpr) -> RedDBResult<()> {
+        runtime.validate_model_operations_before_auth(expr)?;
+        self.check_query_privilege(runtime, expr)
     }
 
     fn try_short_circuit_if_not_exists(
@@ -3240,6 +3284,17 @@ fn scope_visible_collections(
     if let Some(runtime) = db.runtime.get().and_then(super::WeakRuntime::upgrade) {
         for name in runtime.masked_views(None) {
             visible.remove(&name);
+        }
+        // Finding them asks for the rights on every collection.
+        if visible
+            .iter()
+            .any(|name| super::impl_ddl::is_system_schema_name(name))
+        {
+            let closed = runtime.closed_stored_lists();
+            visible.retain(|name| {
+                let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
+                !closed.iter().any(|list| list.eq_ignore_ascii_case(name))
+            });
         }
     }
     visible

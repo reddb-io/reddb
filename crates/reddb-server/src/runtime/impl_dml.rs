@@ -493,14 +493,7 @@ impl RedDBRuntime {
         let mut from_select;
         let query = if let Some(source) = &query.source {
             self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-            let result = self.execute_query_expr((**source).clone())?.result;
-            let mut names = std::collections::HashSet::new();
-            if result.columns.iter().any(|column| !names.insert(column)) {
-                return Err(RedDBError::Query(
-                    "INSERT SELECT needs distinct output names; assign aliases to repeated names"
-                        .into(),
-                ));
-            }
+            let (width, rows) = self.rows_to_insert(source)?;
             from_select = query.clone();
             if from_select.columns.is_empty() {
                 let contract = self
@@ -518,29 +511,22 @@ impl RedDBRuntime {
                 from_select.columns = table
                     .columns
                     .iter()
-                    .take(result.columns.len())
+                    .filter(|column| {
+                        !super::insert_select::is_set_by_server(&contract, &column.name)
+                    })
+                    .take(width)
                     .map(|column| column.name.clone())
                     .collect();
             }
-            if result.columns.len() != from_select.columns.len() {
+            if width != from_select.columns.len() {
                 return Err(RedDBError::Query(format!(
                     "INSERT column count ({}) does not match SELECT column count ({})",
                     from_select.columns.len(),
-                    result.columns.len()
+                    width
                 )));
             }
             from_select.source = None;
-            from_select.values = result
-                .records
-                .iter()
-                .map(|record| {
-                    result
-                        .columns
-                        .iter()
-                        .map(|column| record.get(column).cloned().unwrap_or(Value::Null))
-                        .collect()
-                })
-                .collect();
+            from_select.values = rows;
             if from_select.values.len() > 1
                 && matches!(
                     from_select

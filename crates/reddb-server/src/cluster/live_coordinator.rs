@@ -114,6 +114,8 @@ mod managed;
 mod mirror_rebalance;
 mod read_coalescer;
 pub use read_coalescer::ReadCoalescerTelemetry;
+#[cfg(test)]
+mod caller_rights_tests;
 mod repair_slots;
 mod snapshot_batches;
 mod snapshot_installs;
@@ -1706,9 +1708,30 @@ struct RangeMirrorState {
     resume_predecessor: Option<u64>,
     last_epoch: u64,
     last_term: u64,
+    epoch_start: Option<EpochStart>,
+}
+
+/// Where a range owner began to write in its epoch.
+#[derive(Clone, Copy, Default)]
+struct EpochStart {
+    epoch: u64,
+    first_lsn: u64,
+    /// The epoch of the position before `first_lsn`.
+    previous: u64,
 }
 
 impl RangeMirrorState {
+    /// Whether this copy holds nothing that the owner of `start.epoch` doesn't
+    /// have. A position alone can't tell: the last writes of the former owner
+    /// may have reached only one copy, and the next owner gives their
+    /// positions to other rows.
+    fn agrees_with(&self, start: EpochStart) -> bool {
+        self.last_epoch == 0
+            || self.last_epoch >= start.epoch
+            || (self.last_epoch == start.previous
+                && self.applier.last_applied_lsn() < start.first_lsn)
+    }
+
     fn remember_applied(&mut self, records: Vec<ChangeRecord>, req: &ClusterRangeBatchRequest) {
         self.remember_applied_for(records, &req.collection, req.range_id, req.ownership_epoch);
     }
@@ -1759,6 +1782,13 @@ impl RangeMirrorState {
         last_lsn: u64,
         count: usize,
     ) -> VecDeque<ChangeRecord> {
+        if epoch > self.last_epoch && self.epoch_start.is_none_or(|start| start.epoch < epoch) {
+            self.epoch_start = Some(EpochStart {
+                epoch,
+                first_lsn: self.applier.last_applied_lsn() + 1,
+                previous: self.last_epoch,
+            });
+        }
         if term < self.last_term
             || epoch < self.last_epoch
             || self.applier.last_applied_lsn().checked_add(count as u64) != Some(last_lsn)
@@ -1790,6 +1820,7 @@ impl RangeMirrorState {
             resume_predecessor: None,
             last_epoch: 0,
             last_term: 0,
+            epoch_start: None,
         }
     }
 }
@@ -1892,6 +1923,7 @@ struct MirrorShipItem {
     range_id: u64,
     term: u64,
     ownership_epoch: u64,
+    epoch_start: EpochStart,
     record_count: u32,
     /// Pre-encoded binary `ChangeRecord` fragments shared across all `RF - 1`
     /// hot-mirror replicas via `Arc` (zero per-replica cloning, zero JSON/hex).
@@ -8417,6 +8449,18 @@ impl LiveClusterCoordinator {
         incoming_hops: u8,
         local_only: bool,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        use crate::runtime::within_clause::try_strip_within_prefix;
+        if !in_cluster_local_exec() && !matches!(try_strip_within_prefix(sql), Ok(None)) {
+            return self.runtime_ref()?.in_statement_scope(sql, |statement| {
+                self.intercept_scoped_query(
+                    statement,
+                    params,
+                    requested_commit_policy,
+                    incoming_hops,
+                    local_only,
+                )
+            });
+        }
         let result = self.route_query_with_expr(
             sql,
             params,
@@ -8431,6 +8475,38 @@ impl LiveClusterCoordinator {
             self.check_every_row_is_here(&runtime.tables_of_statement(sql, preparsed_expr)?)?;
         }
         Ok(result)
+    }
+
+    /// Run `statement`, whose `WITHIN` prefix is in force on this thread. Its
+    /// parts run on other threads and other servers, and those learn the tenant
+    /// of the session.
+    fn intercept_scoped_query(
+        self: &Arc<Self>,
+        statement: &str,
+        params: &[Value],
+        requested_commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+        local_only: bool,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        use crate::runtime::execution_context::{
+            current_scope_override, current_tenant, SessionTenantGuard,
+        };
+        if current_scope_override()
+            .is_some_and(|scope| scope.user.is_active() || scope.role.is_active())
+        {
+            return Err(RedDBError::InvalidOperation(
+                "unsupported in a cluster: WITHIN can name a tenant, but no USER and no ROLE, because the other servers don't learn them".to_string(),
+            ));
+        }
+        let _tenant = SessionTenantGuard::install(current_tenant());
+        self.intercept_query_with_expr(
+            statement,
+            params,
+            None,
+            requested_commit_policy,
+            incoming_hops,
+            local_only,
+        )
     }
 
     /// Refuse a statement for which this server would need every row of one of
@@ -8580,14 +8656,18 @@ impl LiveClusterCoordinator {
             } else {
                 None
             };
+            let expr = parsed_expr
+                .as_ref()
+                .or(authenticated_expr.as_ref())
+                .expect("authenticated cluster query has a parsed expression");
             runtime
-                .check_query_privilege(
-                    parsed_expr
-                        .as_ref()
-                        .or(authenticated_expr.as_ref())
-                        .expect("authenticated cluster query has a parsed expression"),
-                )
+                .check_query_privilege(expr)
                 .map_err(RedDBError::Query)?;
+            if !local_only && !self.can_forward_client_identity() {
+                let mut tables = runtime.tables_of_statement(sql, Some(expr))?;
+                tables.extend(classified.rows_of().map(str::to_string));
+                self.check_no_column_is_denied_elsewhere(&tables)?;
+            }
         }
 
         let read_pref = current_cluster_read_preference();
@@ -10408,6 +10488,27 @@ impl LiveClusterCoordinator {
     /// authenticated end-to-end by the target data node (`B-118b`).
     fn can_forward_client_identity(&self) -> bool {
         self.supervisor.config().shared_secret.is_some()
+    }
+
+    /// Without a shared secret another owner doesn't learn who the caller is,
+    /// so it can't leave out or refuse the columns that a policy denies them.
+    fn check_no_column_is_denied_elsewhere(&self, tables: &[String]) -> RedDBResult<()> {
+        let runtime = self.runtime_ref()?;
+        let has_other_owner = |table: &str| {
+            CollectionId::new(table).is_ok_and(|id| {
+                let catalog = self.catalog.read();
+                let mut ranges = catalog.ranges_for(&id);
+                ranges.any(|range| range.owner() != &self.local_identity)
+            })
+        };
+        for table in tables {
+            if has_other_owner(table) && runtime.caller_has_denied_columns(table) {
+                return Err(RedDBError::Query(format!(
+                    "authenticated query on protected collection '{table}' must target locally owned ranges"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn capture_forwarded_identity_snapshot(&self) -> ForwardedIdentitySnapshot {
@@ -13993,6 +14094,9 @@ impl LiveClusterCoordinator {
         self.wait_for_admission(None)?;
         let runtime = self.runtime_ref()?;
         runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
+        // Another owner gets the rows without the caller, so it cannot check this.
+        runtime.check_insert_columns(&collection, columns.iter().map(String::as_str))?;
+        runtime.check_wire_fields_inserted(&collection, &columns, &rows)?;
         let caller_context = crate::runtime::execution_context::snapshot_bundle();
         let coll_id = CollectionId::new(&collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
@@ -14027,10 +14131,8 @@ impl LiveClusterCoordinator {
 
         let shard_col = self.shard_column_for(&collection);
         let time_bucket_ns = self.time_bucket_ns_for(&collection);
-        let shard_col_idx = columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(&shard_col))
-            .unwrap_or(0);
+        let shard_col_idx = placing_column(runtime, &collection, &columns, &shard_col)
+            .map_err(RedDBError::InvalidOperation)?;
 
         let mut local_groups: BTreeMap<(RangeId, OwnershipEpoch), (Vec<u8>, Vec<Vec<Value>>)> =
             BTreeMap::new();
@@ -15242,6 +15344,22 @@ impl LiveClusterCoordinator {
         {
             state.snapshot = SnapshotInstall::NeedsReset;
         }
+        let start = EpochStart {
+            epoch: req.ownership_epoch,
+            first_lsn: req.epoch_first_lsn,
+            previous: req.previous_epoch,
+        };
+        if !req.is_range_snapshot
+            && matches!(state.snapshot, SnapshotInstall::Idle)
+            && !state.agrees_with(start)
+        {
+            if let Err(error) = self.leave_former_owner(&req, range_slots, &mut state) {
+                return ClusterRangeBatchReply {
+                    error,
+                    ..Default::default()
+                };
+            }
+        }
         // A returning mirror may still need a full base across several ranges.
         // Use the writer's existing budget only for recovery, keeping the short
         // reorder window for live mirrors and a single deadline for both waits.
@@ -15792,6 +15910,7 @@ impl LiveClusterCoordinator {
             range_id: u64,
             term: u64,
             ownership_epoch: u64,
+            epoch_start: EpochStart,
             min_term: u64,
             min_epoch: u64,
             member_seqs: Vec<(usize, u64)>,
@@ -15877,6 +15996,11 @@ impl LiveClusterCoordinator {
                         range_id: frame.range_id,
                         term: frame.term,
                         ownership_epoch: frame.ownership_epoch,
+                        epoch_start: EpochStart {
+                            epoch: frame.ownership_epoch,
+                            first_lsn: frame.epoch_first_lsn,
+                            previous: frame.previous_epoch,
+                        },
                         min_term,
                         min_epoch,
                         member_seqs: vec![(idx, seq)],
@@ -15937,7 +16061,9 @@ impl LiveClusterCoordinator {
                     {
                         state.snapshot = SnapshotInstall::NeedsReset;
                     }
-                    if !matches!(state.snapshot, SnapshotInstall::Idle) {
+                    if !matches!(state.snapshot, SnapshotInstall::Idle)
+                        || !state.agrees_with(group.epoch_start)
+                    {
                         drop(state);
                         fallback_frames.extend(group.raw_frames);
                         continue;
@@ -16299,6 +16425,8 @@ impl LiveClusterCoordinator {
                 reset_range_before_apply: false,
                 snapshot_final: false,
                 snapshot_watermark_lsn: 0,
+                epoch_first_lsn: frame.epoch_first_lsn,
+                previous_epoch: frame.previous_epoch,
             });
             acks[idx] = Some(ClusterRangeStreamAck {
                 seq,
@@ -16722,6 +16850,7 @@ impl LiveClusterCoordinator {
             range_id,
             term,
             ownership_epoch,
+            epoch_start: self.epoch_start(collection, range_id, ownership_epoch),
             record_count,
             encoded_fragments,
             expected_peers,
@@ -16802,6 +16931,7 @@ impl LiveClusterCoordinator {
             range_id: u64,
             term: u64,
             ownership_epoch: u64,
+            epoch_start: EpochStart,
             total_records: u32,
             expected_peers: u8,
             fragments: Vec<Arc<Vec<u8>>>,
@@ -16917,6 +17047,7 @@ impl LiveClusterCoordinator {
                     range_id: item.range_id,
                     term: item.term,
                     ownership_epoch: item.ownership_epoch,
+                    epoch_start: item.epoch_start,
                     total_records: item.record_count,
                     expected_peers: item.expected_peers,
                     fragments: vec![item.encoded_fragments],
@@ -16993,6 +17124,8 @@ impl LiveClusterCoordinator {
                 reset_range_before_apply: false,
                 snapshot_final: false,
                 snapshot_watermark_lsn: 0,
+                epoch_first_lsn: batch.epoch_start.first_lsn,
+                previous_epoch: batch.epoch_start.previous,
             };
             let outcome = match sup
                 .send_replicate_range_batch_rpc(addr, req, MIRROR_DELIVERY_TIMEOUT)
@@ -17281,6 +17414,8 @@ impl LiveClusterCoordinator {
                         ownership_epoch,
                         owner_id: owner_id.clone(),
                         change_records_binary: binary,
+                        epoch_first_lsn: batch.epoch_start.first_lsn,
+                        previous_epoch: batch.epoch_start.previous,
                     };
                     stream.inflight.lock().insert(
                         seq,
@@ -17346,6 +17481,54 @@ impl LiveClusterCoordinator {
             .entry((collection.to_string(), range_id))
             .or_insert(0);
         *entry = (*entry).max(lsn);
+    }
+
+    /// Where this node's epoch as the owner of a range began.
+    fn epoch_start(&self, collection: &str, range_id: u64, epoch: u64) -> EpochStart {
+        let mirror = self.range_mirror_state(collection, range_id);
+        let start = mirror.state.lock().epoch_start;
+        start
+            .filter(|start| start.epoch == epoch)
+            .unwrap_or_default()
+    }
+
+    /// This copy holds rows of the former owner that the owner of `req` doesn't
+    /// have. Confirm nothing and offer no position until a full copy is here.
+    fn leave_former_owner(
+        &self,
+        req: &ClusterRangeBatchRequest,
+        range_slots: Option<(u16, u16)>,
+        state: &mut RangeMirrorState,
+    ) -> Result<(), String> {
+        let (_, slot_end) = range_slots.ok_or("range placement unavailable")?;
+        let runtime = self.runtime_ref().map_err(|error| error.to_string())?;
+        self.snapshot_installs
+            .begin(
+                runtime.db().options().data_path.as_deref(),
+                &req.collection,
+                req.range_id,
+                slot_end,
+            )
+            .map_err(|error| format!("persist snapshot fence: {error}"))?;
+        tracing::warn!(
+            target: "reddb::cluster",
+            collection = %req.collection,
+            range_id = req.range_id,
+            owner = %req.owner_id,
+            epoch = req.ownership_epoch,
+            epoch_first_lsn = req.epoch_first_lsn,
+            held_epoch = state.last_epoch,
+            held_lsn = state.applier.last_applied_lsn(),
+            "this copy went on differently than its new owner; waiting for a full copy"
+        );
+        self.range_watermarks
+            .write()
+            .remove(&(req.collection.clone(), req.range_id));
+        state.pending.clear();
+        state.applied_tail.clear();
+        state.resume_epoch = None;
+        state.snapshot = SnapshotInstall::NeedsReset;
+        Ok(())
     }
 
     fn record_local_range_watermark(
@@ -17545,6 +17728,19 @@ enum ClusterStatement {
         is_delete: bool,
     },
     Unsupported(String),
+}
+
+impl ClusterStatement {
+    /// The collection whose rows the statement reads or writes.
+    fn rows_of(&self) -> Option<&str> {
+        match self {
+            Self::SingleKeyOp { collection, .. }
+            | Self::MultiRowInsert { collection, .. }
+            | Self::ScatterRead { collection, .. }
+            | Self::ScatterWrite { collection, .. } => Some(collection),
+            _ => None,
+        }
+    }
 }
 
 fn classify_cluster_query_with_expr<F, B>(
@@ -18465,6 +18661,66 @@ fn classify_scatter_delete(del: &reddb_rql::ast::DeleteQuery) -> ClusterStatemen
     }
 }
 
+/// The position of the column that places the rows of an `INSERT`. A row of a
+/// table is refused without it: the value that the row gets later belongs to
+/// another server.
+fn placing_column(
+    runtime: &RedDBRuntime,
+    table: &str,
+    columns: &[String],
+    shard_col: &str,
+) -> Result<usize, String> {
+    let position = |name: &str| columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+    if let Some(idx) = position(shard_col) {
+        return Ok(idx);
+    }
+    use crate::catalog::CollectionModel;
+    let model = runtime
+        .db()
+        .collection_contract_arc(table)
+        .map(|contract| contract.declared_model);
+    match model {
+        Some(CollectionModel::Table(_)) if !columns.is_empty() => Err(format!(
+            "unsupported in a cluster: an INSERT into `{table}` must name the column `{shard_col}`, because its value decides which server keeps the row. A default or a generated number isn't filled in"
+        )),
+        Some(CollectionModel::TIME_SERIES) if shard_col.eq_ignore_ascii_case("metric") => {
+            Ok(position("event_name").unwrap_or(0))
+        }
+        _ => Ok(0),
+    }
+}
+
+/// The tenant that the server which stores the rows writes into the placing
+/// column, if that column is the one of the tenant and the `INSERT` leaves it out.
+fn filled_in_tenant(runtime: &RedDBRuntime, table: &str, shard_col: &str) -> Option<String> {
+    let column = runtime.tenant_column(table)?;
+    if !column.eq_ignore_ascii_case(shard_col) {
+        return None;
+    }
+    crate::runtime::execution_context::current_tenant()
+}
+
+/// All rows of the statement belong to one tenant, so they have one place. The
+/// owner runs the statement as it is and fills in the tenant.
+fn insert_for_tenant(ins: InsertQuery, tenant: String) -> ClusterStatement {
+    let shard_key = value_to_shard_key_bytes(&Value::text(tenant));
+    let rows = ins.values.len().max(ins.value_exprs.len());
+    if rows == 1 {
+        return ClusterStatement::SingleKeyOp {
+            collection: ins.table,
+            shard_key,
+            is_write: true,
+        };
+    }
+    ClusterStatement::MultiRowInsert {
+        collection: ins.table,
+        entity_type: ins.entity_type,
+        columns: ins.columns,
+        rows: ins.values,
+        shard_keys: vec![shard_key; rows],
+    }
+}
+
 fn classify_insert<F, B>(
     runtime: &RedDBRuntime,
     ins: InsertQuery,
@@ -18486,22 +18742,13 @@ where
     }
     let shard_col = shard_col_lookup(&ins.table);
     let time_bucket_ns = time_bucket_lookup(&ins.table);
-    let column = |name: &str| {
-        ins.columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(name))
+    let col_idx = match placing_column(runtime, &ins.table, &ins.columns, &shard_col) {
+        Ok(idx) => idx,
+        Err(reason) => match filled_in_tenant(runtime, &ins.table, &shard_col) {
+            Some(tenant) => return insert_for_tenant(ins, tenant),
+            None => return ClusterStatement::Unsupported(reason),
+        },
     };
-    let col_idx = column(&shard_col)
-        .or_else(|| {
-            if !shard_col.eq_ignore_ascii_case("metric") {
-                return None;
-            }
-            let event = column("event_name")?;
-            let contract = runtime.db().collection_contract_arc(&ins.table)?;
-            (contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES)
-                .then_some(event)
-        })
-        .unwrap_or(0);
 
     let rows: Vec<Vec<Value>> = if !ins.values.is_empty() {
         ins.values
@@ -25324,7 +25571,106 @@ mod tests {
             ownership_epoch: epoch,
             owner_id: if epoch == 1 { "node-2" } else { "node-1" }.into(),
             change_records_binary: encode_change_batch_binary(records),
+            // An owner that has every row of the epoch before.
+            epoch_first_lsn: u64::MAX,
+            previous_epoch: epoch.saturating_sub(1),
             ..Default::default()
+        }
+    }
+
+    /// The batch as `owner` sends it.
+    fn owner_batch(
+        owner: &LiveClusterCoordinator,
+        records: &[ChangeRecord],
+        epoch: u64,
+    ) -> ClusterRangeBatchRequest {
+        let start = owner.epoch_start("kv", 0, epoch);
+        ClusterRangeBatchRequest {
+            epoch_first_lsn: start.first_lsn,
+            previous_epoch: start.previous,
+            ..mirror_batch(records, epoch)
+        }
+    }
+
+    /// The last writes of the former owner reached only one copy, and another
+    /// copy became the owner. It gives their positions to its own rows.
+    #[test]
+    fn a_copy_of_the_former_owner_confirms_no_row_that_it_does_not_store() {
+        let owner = mirror_replica();
+        let peer = mirror_replica();
+        // Eight ids that belong to the first range.
+        let id: Vec<u64> = (1..)
+            .filter(|id| {
+                let key = value_to_shard_key_bytes(&Value::Integer(*id as i64));
+                hash_shard_key_to_slot(&key).value() < 8192
+            })
+            .take(8)
+            .collect();
+        let row = |id: u64, lsn: usize, epoch: u64| {
+            let mut row = mirror_row(id, epoch);
+            row.lsn = lsn as u64;
+            row
+        };
+        let first: Vec<_> = (1..=5).map(|lsn| row(id[lsn - 1], lsn, 1)).collect();
+        for (copy, count) in [(&owner, 3), (&peer, 5)] {
+            let reply = copy.handle_replicate_range_batch(mirror_batch(&first[..count], 1));
+            assert!(reply.accepted, "{}", reply.error);
+        }
+        let last = |lsn: usize| row(id[lsn + 1], lsn, 2);
+        let mut next: Vec<_> = (4..=6).map(last).collect();
+        owner.record_owner_commit("kv", 0, 2, 6, 2, &mut next);
+        let stored = || {
+            let _local = LocalExecGuard::enter();
+            let rows = peer
+                .runtime_ref()
+                .unwrap()
+                .execute_query(r#"SELECT id FROM "kv" ORDER BY id"#)
+                .unwrap();
+            let id = |row: &crate::storage::query::unified::UnifiedRecord| match row.get("id") {
+                Some(Value::Integer(id)) => *id as u64,
+                other => panic!("{other:?}"),
+            };
+            rows.result.records.iter().map(id).collect::<Vec<_>>()
+        };
+
+        let reply = peer.handle_replicate_range_batch(owner_batch(&owner, &next, 2));
+        assert!(!reply.accepted && !reply.fenced, "confirmed {:?}", stored());
+        // It can't become the owner either.
+        assert!(peer.range_install_incomplete("kv", 0));
+
+        let mut base: Vec<_> = (1..=3).map(|lsn| row(id[lsn - 1], lsn, 2)).collect();
+        base.extend((4..=6).map(last));
+        let copied = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 6,
+            ..owner_batch(&owner, &base, 2)
+        });
+        assert!(copied.accepted, "{}", copied.error);
+        let reply = peer.handle_replicate_range_batch(owner_batch(&owner, &next, 2));
+        assert!(reply.accepted, "{}", reply.error);
+        assert_eq!(stored(), [&id[..3], &id[5..]].concat());
+    }
+
+    /// A copy that is only behind goes on without a full copy.
+    #[test]
+    fn a_copy_that_missed_nothing_of_its_new_owner_goes_on() {
+        let owner = mirror_replica();
+        let first: Vec<_> = (1..=5).map(|lsn| mirror_row(lsn, 1)).collect();
+        owner.handle_replicate_range_batch(mirror_batch(&first, 1));
+        for held in [4, 5] {
+            let peer = mirror_replica();
+            peer.handle_replicate_range_batch(mirror_batch(&first[..held], 1));
+            let mut next = vec![mirror_row(6, 2)];
+            owner.record_owner_commit("kv", 0, 2, 6, 2, &mut next);
+            // The second time the owner sends no older rows any more.
+            next = (1..=5)
+                .map(|lsn| mirror_row(lsn, 2))
+                .chain([mirror_row(6, 2)])
+                .collect();
+            let reply = peer.handle_replicate_range_batch(owner_batch(&owner, &next, 2));
+            assert!(reply.accepted, "{held}: {}", reply.error);
         }
     }
 
@@ -26961,6 +27307,7 @@ mod tests {
             ownership_epoch: 2,
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 2, 1, 1001)]),
+            ..Default::default()
         };
         let f2 = ClusterRangeStreamFrame {
             seq: 11,
@@ -26970,6 +27317,7 @@ mod tests {
             ownership_epoch: 2,
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 2, 2, 1002)]),
+            ..Default::default()
         };
         let f3 = ClusterRangeStreamFrame {
             seq: 12,
@@ -26979,6 +27327,7 @@ mod tests {
             ownership_epoch: 2,
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_b", 2, 2, 1, 2001)]),
+            ..Default::default()
         };
 
         let fsyncs_before = store.wal_fsync_count();
@@ -27008,6 +27357,7 @@ mod tests {
             ownership_epoch: 2,
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 1, 3, 1003)]),
+            ..Default::default()
         };
         let stale_acks = coord.handle_replicate_range_stream_batch(vec![stale]);
         assert_eq!(stale_acks.len(), 1);
@@ -27025,6 +27375,7 @@ mod tests {
             ownership_epoch: 1,
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 1, 3, 1004)]),
+            ..Default::default()
         };
         let stale_epoch_acks = coord.handle_replicate_range_stream_batch(vec![stale_frame_epoch]);
         assert_eq!(stale_epoch_acks.len(), 1);
@@ -27048,6 +27399,7 @@ mod tests {
             ownership_epoch: 2,
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_c", 3, 2, 1, 3001)]),
+            ..Default::default()
         };
         let incomplete_acks = coord.handle_replicate_range_stream_batch(vec![incomplete_frame]);
         assert_eq!(incomplete_acks.len(), 1);
@@ -27092,6 +27444,7 @@ mod tests {
             ownership_epoch: 2,
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 2, 3, 1004)]),
+            ..Default::default()
         })
         .await
         .expect("send frame 21");
@@ -27103,6 +27456,7 @@ mod tests {
             ownership_epoch: 2,
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_b", 2, 2, 2, 2002)]),
+            ..Default::default()
         })
         .await
         .expect("send frame 22");
@@ -27494,6 +27848,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_a", 1, 2, 2, 1, 1001,
             )]),
+            ..Default::default()
         };
         let acks = coord.handle_replicate_range_stream_batch(vec![live_on_incomplete.clone()]);
         assert_eq!(acks.len(), 1);
@@ -27530,6 +27885,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_b", 2, 2, 2, 1, 2001,
             )]),
+            ..Default::default()
         };
         let f_a1 = ClusterRangeStreamFrame {
             seq: 11,
@@ -27541,6 +27897,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_a", 1, 2, 2, 1, 1001,
             )]),
+            ..Default::default()
         };
         let acks = coord.handle_replicate_range_stream_batch(vec![f_b1, f_a1]);
         assert!(acks.iter().all(|a| a.accepted && !a.fenced));
@@ -27583,6 +27940,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_a", 1, 2, 1, 2, 1002,
             )]),
+            ..Default::default()
         };
         let stale_term = ClusterRangeStreamFrame {
             seq: 13,
@@ -27594,6 +27952,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_a", 1, 1, 2, 2, 1002,
             )]),
+            ..Default::default()
         };
         let gapped_lsn = ClusterRangeStreamFrame {
             seq: 14,
@@ -27605,6 +27964,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_a", 1, 2, 2, 10, 1010,
             )]),
+            ..Default::default()
         };
         let fenced_acks = coord.handle_replicate_range_stream_batch(vec![stale_epoch, stale_term]);
         assert!(fenced_acks.iter().all(|a| !a.accepted && a.fenced));
@@ -27666,6 +28026,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_a", 1, 2, 2, 2, 1002,
             )]),
+            ..Default::default()
         };
         // Attempt A: stops after MirrorStaged before sync.
         let ack_stop = coord.handle_replicate_range_stream_batch(vec![f_a2.clone()]);
@@ -27711,6 +28072,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_a", 1, 2, 2, 1, 1001,
             )]),
+            ..Default::default()
         };
         let f_a2_dup = ClusterRangeStreamFrame {
             seq: 22,
@@ -27783,6 +28145,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_b32_record(
                 fmt, "m_a", 1, 2, 2, 3, 1003,
             )]),
+            ..Default::default()
         };
         let fsyncs_before = rt.db().store().wal_fsync_count();
         let ack_lost = coord.handle_replicate_range_stream_batch(vec![f_a3.clone()]);
@@ -27828,6 +28191,7 @@ mod tests {
                 make_b32_record(fmt, "m_a", 1, 2, 2, 2, 1002),
                 make_b32_record(fmt, "m_a", 1, 2, 2, 3, 1003),
             ]),
+            ..Default::default()
         }]);
         assert!(retry_all[0].accepted);
         assert_eq!(retry_all[0].range_applied_lsn, 3);

@@ -688,6 +688,76 @@ pub(super) fn may_start_with_keyword(sql: &str, keyword: &[u8]) -> bool {
             .is_none_or(|prefix| prefix.eq_ignore_ascii_case(keyword))
 }
 
+/// What a person writes and the name that the statement gets.
+const VIEW_NAMES: &[(&str, &str)] = &[
+    (COLLECTIONS, COLLECTIONS_INTERNAL),
+    (COLUMNS, COLUMNS_INTERNAL),
+    (DESCRIBE, DESCRIBE_INTERNAL),
+    (SHOW_CREATE, SHOW_CREATE_INTERNAL),
+    (SHOW_INDEXES, SHOW_INDEXES_INTERNAL),
+    (INDICES, INDICES_INTERNAL),
+    (POLICY_ACTIONS, POLICY_ACTIONS_INTERNAL),
+    (POLICIES, POLICIES_INTERNAL),
+    (STATS, STATS_INTERNAL),
+    (SUBSCRIPTIONS, SUBSCRIPTIONS_INTERNAL),
+    (RETENTION, RETENTION_INTERNAL),
+    (MATERIALIZED_VIEWS, MATERIALIZED_VIEWS_INTERNAL),
+    (QUEUE_PENDING, QUEUE_PENDING_INTERNAL),
+    (QUEUES, QUEUES_INTERNAL),
+    (FORKS, FORKS_INTERNAL),
+    (ANALYTICS_METRICS, ANALYTICS_METRICS_INTERNAL),
+    (ANALYTICS_SLOS, ANALYTICS_SLOS_INTERNAL),
+    (ANALYTICS_SOURCES, ANALYTICS_SOURCES_INTERNAL),
+    (SCHEMA_REGISTRY, SCHEMA_REGISTRY_INTERNAL),
+    (
+        GOVERNANCE_REGISTRY_HISTORY,
+        GOVERNANCE_REGISTRY_HISTORY_INTERNAL,
+    ),
+    (GOVERNANCE_REGISTRY, GOVERNANCE_REGISTRY_INTERNAL),
+    (MANAGED_POLICIES, MANAGED_POLICIES_INTERNAL),
+    (CONTROL_EVENTS, CONTROL_EVENTS_INTERNAL),
+    (USERS, USERS_INTERNAL),
+    (API_KEYS, API_KEYS_INTERNAL),
+    (CONTROL_CAPABILITIES, CONTROL_CAPABILITIES_INTERNAL),
+    (TABLES, TABLES_INTERNAL),
+    (DOCUMENTS, DOCUMENTS_INTERNAL),
+    (KV, KV_INTERNAL),
+    (VECTORS, VECTORS_INTERNAL),
+    (GRAPHS, GRAPHS_INTERNAL),
+    // `red.timeseries_writes` and `red.hypertable_chunks` must
+    // run before `red.timeseries` because the substring rewrite
+    // would otherwise turn `red.timeseries_writes` into
+    // `__red_schema_timeseries_writes` (the wrong target).
+    (TIMESERIES_WRITES, TIMESERIES_WRITES_INTERNAL),
+    (HYPERTABLE_CHUNKS, HYPERTABLE_CHUNKS_INTERNAL),
+    (TIMESERIES, TIMESERIES_INTERNAL),
+    (METRICS, METRICS_INTERNAL),
+    (SKETCHES, SKETCHES_INTERNAL),
+    (COMMITS, COMMITS_INTERNAL),
+    (BRANCHES, BRANCHES_INTERNAL),
+    (TAGS, TAGS_INTERNAL),
+    (STATUS, STATUS_INTERNAL),
+    (CONFLICTS, CONFLICTS_INTERNAL),
+    (VERSIONED, VERSIONED_INTERNAL),
+];
+
+/// Both names of the `red.*` view that `name` stands for, whichever it is.
+pub(crate) fn view_names(name: &str) -> Option<(&'static str, &'static str)> {
+    let starts = |prefix: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    if !starts("red.") && !starts("__red_schema_") {
+        return None;
+    }
+    VIEW_NAMES
+        .iter()
+        .find(|(public, internal)| {
+            name.eq_ignore_ascii_case(public) || name.eq_ignore_ascii_case(internal)
+        })
+        .copied()
+}
+
 pub(super) fn rewrite_virtual_names(query: &str) -> Option<String> {
     // Every virtual name contains this ASCII marker. Look only at dots and
     // leave quoting, identifier boundaries and rewrite order to the rewriter.
@@ -704,57 +774,7 @@ fn rewrite_virtual_names_full(query: &str) -> Option<String> {
     let mut rewritten = query.to_string();
     let mut changed = false;
 
-    for (public, internal) in [
-        (COLLECTIONS, COLLECTIONS_INTERNAL),
-        (COLUMNS, COLUMNS_INTERNAL),
-        (DESCRIBE, DESCRIBE_INTERNAL),
-        (SHOW_CREATE, SHOW_CREATE_INTERNAL),
-        (SHOW_INDEXES, SHOW_INDEXES_INTERNAL),
-        (INDICES, INDICES_INTERNAL),
-        (POLICY_ACTIONS, POLICY_ACTIONS_INTERNAL),
-        (POLICIES, POLICIES_INTERNAL),
-        (STATS, STATS_INTERNAL),
-        (SUBSCRIPTIONS, SUBSCRIPTIONS_INTERNAL),
-        (RETENTION, RETENTION_INTERNAL),
-        (MATERIALIZED_VIEWS, MATERIALIZED_VIEWS_INTERNAL),
-        (QUEUE_PENDING, QUEUE_PENDING_INTERNAL),
-        (QUEUES, QUEUES_INTERNAL),
-        (FORKS, FORKS_INTERNAL),
-        (ANALYTICS_METRICS, ANALYTICS_METRICS_INTERNAL),
-        (ANALYTICS_SLOS, ANALYTICS_SLOS_INTERNAL),
-        (ANALYTICS_SOURCES, ANALYTICS_SOURCES_INTERNAL),
-        (SCHEMA_REGISTRY, SCHEMA_REGISTRY_INTERNAL),
-        (
-            GOVERNANCE_REGISTRY_HISTORY,
-            GOVERNANCE_REGISTRY_HISTORY_INTERNAL,
-        ),
-        (GOVERNANCE_REGISTRY, GOVERNANCE_REGISTRY_INTERNAL),
-        (MANAGED_POLICIES, MANAGED_POLICIES_INTERNAL),
-        (CONTROL_EVENTS, CONTROL_EVENTS_INTERNAL),
-        (USERS, USERS_INTERNAL),
-        (API_KEYS, API_KEYS_INTERNAL),
-        (CONTROL_CAPABILITIES, CONTROL_CAPABILITIES_INTERNAL),
-        (TABLES, TABLES_INTERNAL),
-        (DOCUMENTS, DOCUMENTS_INTERNAL),
-        (KV, KV_INTERNAL),
-        (VECTORS, VECTORS_INTERNAL),
-        (GRAPHS, GRAPHS_INTERNAL),
-        // `red.timeseries_writes` and `red.hypertable_chunks` must
-        // run before `red.timeseries` because the substring rewrite
-        // would otherwise turn `red.timeseries_writes` into
-        // `__red_schema_timeseries_writes` (the wrong target).
-        (TIMESERIES_WRITES, TIMESERIES_WRITES_INTERNAL),
-        (HYPERTABLE_CHUNKS, HYPERTABLE_CHUNKS_INTERNAL),
-        (TIMESERIES, TIMESERIES_INTERNAL),
-        (METRICS, METRICS_INTERNAL),
-        (SKETCHES, SKETCHES_INTERNAL),
-        (COMMITS, COMMITS_INTERNAL),
-        (BRANCHES, BRANCHES_INTERNAL),
-        (TAGS, TAGS_INTERNAL),
-        (STATUS, STATUS_INTERNAL),
-        (CONFLICTS, CONFLICTS_INTERNAL),
-        (VERSIONED, VERSIONED_INTERNAL),
-    ] {
+    for (public, internal) in VIEW_NAMES {
         if let Some(next) = replace_case_insensitive_outside_quotes(&rewritten, public, internal) {
             rewritten = next;
             changed = true;
@@ -937,10 +957,12 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn indexes_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
-        let visible = (!self.caller_is_platform_admin()).then(|| {
-            let mut names = self.db().store().list_collections();
-            self.retain_listable(&mut names, |name| Some(name.as_str()));
-            names.into_iter().collect::<HashSet<_>>()
+        let hidden = self.hidden_collections_for_caller();
+        let visible = (!hidden.is_empty()).then(|| {
+            let names = self.db().store().list_collections().into_iter();
+            names
+                .filter(|name| !hidden.contains(name))
+                .collect::<HashSet<_>>()
         });
         catalog_views::indices_snapshot(self, visible.as_ref())
     }
@@ -1002,9 +1024,39 @@ fn leave_out_row_counts(
     }
 }
 
-/// Labels of nodes and edges and names of metrics are stored values. A listing
-/// leaves them out where they are masked for the caller.
-fn leave_out_masked_names(
+/// Whether each row of a listing is about one object that the caller may not be
+/// allowed to read. The listings that check that on their own aren't among
+/// them, and neither are the policies and the control events: they are the
+/// record of who may do what and who did what.
+fn lists_objects(kind: VirtualTableKind) -> bool {
+    matches!(
+        kind,
+        VirtualTableKind::ShowIndexes
+            | VirtualTableKind::Indices
+            | VirtualTableKind::Stats
+            | VirtualTableKind::Subscriptions
+            | VirtualTableKind::Retention
+            | VirtualTableKind::QueuePending
+            | VirtualTableKind::Queues
+            | VirtualTableKind::AnalyticsSources
+            | VirtualTableKind::Tables
+            | VirtualTableKind::Documents
+            | VirtualTableKind::Kv
+            | VirtualTableKind::Vectors
+            | VirtualTableKind::Graphs
+            | VirtualTableKind::Timeseries
+            | VirtualTableKind::Metrics
+            | VirtualTableKind::HypertableChunks
+            | VirtualTableKind::TimeseriesWrites
+            | VirtualTableKind::Versioned
+    )
+}
+
+/// Labels of nodes and edges, names of metrics and the most common values of a
+/// column come out of stored rows. A listing leaves them out where the caller
+/// can't read them: masked, denied, or perhaps from a row that a row policy
+/// hides. The numbers beside them stay.
+fn leave_out_stored_values(
     runtime: &RedDBRuntime,
     kind: VirtualTableKind,
     records: &mut Vec<UnifiedRecord>,
@@ -1014,40 +1066,66 @@ fn leave_out_masked_names(
         VirtualTableKind::Stats => "collection",
         _ => return,
     };
-    if !runtime.has_masked_tables() {
-        return;
-    }
-    let mut plans = HashMap::new();
+    let mut known = HashMap::new();
+    let mut is_hidden = |collection: &str, column: &str| -> bool {
+        let key = (collection.to_string(), column.to_string());
+        *known.entry(key).or_insert_with_key(|(collection, column)| {
+            let plan = runtime.masking_plan_for_caller(collection);
+            plan.is_some_and(|plan| plan.function_for(column).is_some())
+                || runtime.check_columns_read(collection, [column]).is_err()
+        })
+    };
+    let limited = super::execution_context::row_policies_limit_caller();
+    let hides_rows =
+        |collection: &str| limited && super::rls_injection::rls_is_enabled(runtime, collection);
+    // The columns of the server's own collections hold names and values of all
+    // the others.
+    let mut system_values = None;
+    let mut hides_system_values = || {
+        *system_values.get_or_insert_with(|| {
+            let closed = runtime.closed_stored_lists();
+            closed.contains(&super::authz::privilege::VALUE_LIST)
+        })
+    };
+    let sees_all_tenants = runtime.caller_is_platform_admin();
+    let store = runtime.db().store();
     records.retain_mut(|record| {
         let Some(Value::Text(collection)) = record.get(name) else {
             return true;
         };
-        let plan = plans
-            .entry(collection.to_string())
-            .or_insert_with_key(|collection| runtime.masking_plan_for_caller(collection));
-        let Some(plan) = plan else {
-            return true;
-        };
-        let masked = |column: &str| plan.function_for(column).is_some();
-        // A node without a type repeats its label there.
-        let nodes = masked("label") || masked("node_type");
+        let collection = collection.clone();
+        let mut hidden = |column: &str| is_hidden(&collection, column);
         if matches!(kind, VirtualTableKind::Graphs) {
-            for (column, hidden) in [("node_labels", nodes), ("edge_labels", masked("label"))] {
+            let rows = hides_rows(&collection);
+            // A node without a type repeats its label there.
+            let nodes = rows || hidden("label") || hidden("node_type");
+            let edges = rows || hidden("label");
+            for (column, hidden) in [("node_labels", nodes), ("edge_labels", edges)] {
                 if hidden {
                     record.set(column, Value::Null);
                 }
             }
             return true;
         }
-        let Some(Value::Text(metric)) = record.get("metric") else {
+        let (Some(Value::Text(metric)), Some(Value::Text(entity))) =
+            (record.get("metric"), record.get("entity"))
+        else {
             return true;
         };
-        !match metric.as_ref() {
-            "node_label_count" => nodes,
-            "edge_label_count" => masked("label"),
-            "metric_point_count" => masked("metric"),
-            _ => false,
-        }
+        let hidden = match metric.as_ref() {
+            "node_label_count" => hidden("label") || hidden("node_type"),
+            "edge_label_count" => hidden("label"),
+            "metric_point_count" => hidden("metric"),
+            "null_count" | "distinct_count" | "coverage" | "value_type_count" => return true,
+            metric if metric.starts_with("type_count:") => return true,
+            // Parts of the memory and of the file, which are no collection.
+            _ if store.get_collection(&collection).is_none() => return true,
+            // Whatever else is known about a column is taken from its values.
+            _ => !sees_all_tenants || hidden(entity),
+        };
+        !(hidden
+            || hides_rows(&collection)
+            || super::impl_ddl::is_system_schema_name(&collection) && hides_system_values())
     });
 }
 
@@ -1063,6 +1141,15 @@ pub(super) fn red_query(
         )));
     }
     let virtual_kind = virtual_table_kind(virtual_name)?;
+    let projections = effective_table_projections(query);
+    let whole_rows = projections.is_empty()
+        || projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::All));
+    if whole_rows {
+        let columns = virtual_kind.columns().iter().copied();
+        runtime.check_columns_read(&query.table, columns.chain(["*"]))?;
+    }
     // `COUNT`, `GROUP BY`, `DISTINCT` and window functions run on the finished
     // rows, and what comes after them, like `ORDER BY` and `LIMIT`, does too.
     let steps = super::view_select::needs_all_rows(query).then_some(query);
@@ -1098,21 +1185,37 @@ pub(super) fn red_query(
         frame.visible_collections()
     };
     let db = runtime.db();
-    // An administrator of a tenant has no visible set, and still does not see
-    // the materialized views of the others.
-    let without_refused = if caller_is_admin && runtime.authentication_enabled().is_some() {
-        let refused = super::authz::privilege::refused_views(db.store().as_ref(), None)?;
-        (!refused.is_empty()).then(|| {
-            let mut names: HashSet<String> = db.store().list_collections().into_iter().collect();
-            for (name, _) in &refused {
-                names.remove(name);
-            }
-            names
-        })
+    // The visible set follows the grants, and an administrator has none. What
+    // a policy denies the caller, and the materialized views of other tenants,
+    // are taken out here.
+    let refused: Vec<String> = if runtime.authentication_enabled().is_none() {
+        Vec::new()
+    } else if lists_objects(virtual_kind) {
+        // A platform administrator sees all tenants, whichever is chosen.
+        let tenant = tenant.filter(|_| !runtime.caller_is_platform_admin());
+        let hidden = runtime.hidden_collections(tenant).into_iter();
+        hidden
+            .filter(|name| !super::impl_ddl::is_system_schema_name(name))
+            .collect()
+    } else if caller_is_admin {
+        super::authz::privilege::refused_views(db.store().as_ref(), None)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
     } else {
-        None
+        Vec::new()
     };
-    let visible_collections = visible_collections.or(without_refused.as_ref());
+    let without_refused = (!refused.is_empty()).then(|| {
+        let mut names: HashSet<String> = match visible_collections {
+            Some(visible) => visible.clone(),
+            None => db.store().list_collections().into_iter().collect(),
+        };
+        for name in &refused {
+            names.remove(name);
+        }
+        names
+    });
+    let visible_collections = without_refused.as_ref().or(visible_collections);
     let mut _event_snapshot = None;
     let control_events = matches!(virtual_kind, VirtualTableKind::ControlEvents);
     let mut records = match virtual_kind {
@@ -1136,15 +1239,7 @@ pub(super) fn red_query(
             governance_views::policies_snapshot(runtime, tenant, visible_collections)
         }
         VirtualTableKind::Stats => {
-            let mut rows = catalog_views::stats_snapshot(runtime, visible_collections, query)?;
-            // These are values of stored rows, of every tenant and before
-            // masks and row policies.
-            if !super::authz::privilege::caller_is_platform_admin() {
-                rows.retain(|row| {
-                    !matches!(row.get("metric"), Some(Value::Text(metric)) if metric.as_ref() == "most_common_values")
-                });
-            }
-            rows
+            catalog_views::stats_snapshot(runtime, visible_collections, query)?
         }
         VirtualTableKind::Subscriptions => {
             ops_views::subscriptions_snapshot(runtime, visible_collections)?
@@ -1152,7 +1247,7 @@ pub(super) fn red_query(
         VirtualTableKind::Retention => ops_views::retention_snapshot(runtime, visible_collections)?,
         VirtualTableKind::MaterializedViews => {
             let mut views = ops_views::materialized_views_snapshot(runtime);
-            if !caller_is_admin || tenant.is_some() {
+            if runtime.authentication_enabled().is_some() || tenant.is_some() {
                 views.retain(|view| match view.get("name") {
                     Some(Value::Text(name)) => catalog_collection_visible(runtime, tenant, name),
                     _ => false,
@@ -1215,7 +1310,14 @@ pub(super) fn red_query(
         VirtualTableKind::TimeseriesWrites => {
             model_views::timeseries_writes_snapshot(runtime, tenant, visible_collections, query)
         }
-        VirtualTableKind::Sketches => catalog_views::sketches_snapshot(runtime),
+        VirtualTableKind::Sketches => {
+            let mut sketches = catalog_views::sketches_snapshot(runtime);
+            runtime.retain_listable(&mut sketches, |sketch| match sketch.get("name") {
+                Some(Value::Text(name)) => Some(name.as_ref()),
+                _ => None,
+            });
+            sketches
+        }
         VirtualTableKind::Commits => vcs_views::commits_snapshot(runtime, query)?,
         VirtualTableKind::Branches => vcs_views::refs_snapshot(runtime, Some("refs/heads/"))?,
         VirtualTableKind::Tags => vcs_views::refs_snapshot(runtime, Some("refs/tags/"))?,
@@ -1224,7 +1326,7 @@ pub(super) fn red_query(
         VirtualTableKind::Versioned => vcs_views::versioned_snapshot(runtime, visible_collections)?,
     };
     leave_out_row_counts(runtime, virtual_kind, &mut records);
-    leave_out_masked_names(runtime, virtual_kind, &mut records);
+    leave_out_stored_values(runtime, virtual_kind, &mut records);
 
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref();
@@ -1273,12 +1375,7 @@ pub(super) fn red_query(
         records.truncate(limit as usize);
     }
 
-    let projections = effective_table_projections(query);
-    if !projections.is_empty()
-        && !projections
-            .iter()
-            .any(|projection| matches!(projection, Projection::All))
-    {
+    if !whole_rows {
         records = records
             .iter()
             .map(|record| {
@@ -1295,11 +1392,7 @@ pub(super) fn red_query(
             .collect::<crate::RedDBResult<Vec<_>>>()?;
     }
 
-    let columns = if projections.is_empty()
-        || projections
-            .iter()
-            .any(|projection| matches!(projection, Projection::All))
-    {
+    let columns = if whole_rows {
         virtual_kind
             .columns()
             .iter()
@@ -1678,6 +1771,8 @@ fn virtual_table_kind(name: &str) -> RedDBResult<VirtualTableKind> {
 
 mod catalog_views;
 mod control_event_reads;
+#[cfg(test)]
+mod denied_objects_tests;
 mod governance_views;
 pub(crate) use governance_views::render_filter_for_catalog;
 mod helpers;

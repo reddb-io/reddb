@@ -1093,7 +1093,9 @@ impl RedDB {
 
     /// List graph projections declared in the catalog view.
     pub fn declared_graph_projections(&self) -> Vec<PhysicalGraphProjection> {
-        self.catalog_model_snapshot().declared_graph_projections
+        self.physical_metadata()
+            .map(|metadata| metadata.graph_projections)
+            .unwrap_or_default()
     }
 
     /// List graph projections currently observed in the operational view.
@@ -1120,7 +1122,9 @@ impl RedDB {
 
     /// List analytics jobs declared in the catalog view.
     pub fn declared_analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
-        self.catalog_model_snapshot().declared_analytics_jobs
+        self.physical_metadata()
+            .map(|metadata| metadata.analytics_jobs)
+            .unwrap_or_default()
     }
 
     /// List analytics jobs currently observed in the operational view.
@@ -1139,25 +1143,26 @@ impl RedDB {
 
     /// List indexes declared in the catalog view.
     pub fn declared_indexes(&self) -> Vec<PhysicalIndexState> {
-        self.catalog_model_snapshot().declared_indexes
+        self.index_view().declared.clone()
     }
 
     /// List indexes currently observed in the operational view.
     pub fn operational_indexes(&self) -> Vec<PhysicalIndexState> {
-        self.catalog_model_snapshot().operational_indexes
+        self.index_view().operational.clone()
     }
 
     /// List reconciled index status entries from the catalog snapshot.
     pub fn index_statuses(&self) -> Vec<CatalogIndexStatus> {
-        self.catalog_model_snapshot().index_statuses
+        self.index_view().statuses.clone()
     }
 
     /// Resolve one index status entry from the catalog snapshot.
     pub fn index_status(&self, name: &str) -> Option<CatalogIndexStatus> {
-        self.catalog_model_snapshot()
-            .index_statuses
-            .into_iter()
+        self.index_view()
+            .statuses
+            .iter()
             .find(|status| status.name == name)
+            .cloned()
     }
 
     /// Upsert a named graph projection in the persisted physical metadata.

@@ -4,6 +4,7 @@
 
 use super::*;
 use reddb_rql::ast::{Expr, FieldRef, QueryExpr, UpdateQuery};
+use reddb_wire::legacy::WireValue;
 
 impl RedDBRuntime {
     /// Refuse an `UPDATE` that changes a denied field without naming it. The
@@ -105,6 +106,35 @@ impl RedDBRuntime {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::check_fields_inserted`] for rows that still have the types of the
+    /// binary protocol. Only a text or bytes can hold fields there.
+    pub(crate) fn check_wire_fields_inserted(
+        &self,
+        collection: &str,
+        columns: &[String],
+        rows: &[Vec<WireValue>],
+    ) -> RedDBResult<()> {
+        if self.denied_columns_for("insert", collection).is_none() {
+            return Ok(());
+        }
+        let mut values = Vec::new();
+        for (name, value) in rows.iter().flat_map(|row| columns.iter().zip(row)) {
+            match value {
+                WireValue::Text(text) if looks_like_json(text) => {
+                    values.push((name.as_str(), Value::text(text.clone())));
+                }
+                WireValue::Bytes(bytes) => {
+                    values.push((name.as_str(), Value::Blob(bytes.clone())));
+                }
+                _ => {}
+            }
+        }
+        self.check_fields_inserted(
+            collection,
+            values.iter().map(|(name, value)| (*name, value)),
+        )
     }
 
     /// [`Self::check_fields_inserted`] for the body of a new document.

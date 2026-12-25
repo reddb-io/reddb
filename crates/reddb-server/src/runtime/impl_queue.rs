@@ -1480,7 +1480,7 @@ impl RedDBRuntime {
         }
         let actual = crate::runtime::ddl::polymorphic_resolver::resolve(
             &query.name,
-            &self.inner.db.snapshot().catalog_model_snapshot(),
+            &self.inner.db.snapshot(),
         )?;
         crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
             crate::catalog::CollectionModel::Queue,

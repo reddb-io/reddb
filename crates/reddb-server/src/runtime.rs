@@ -1371,6 +1371,7 @@ struct RuntimeInner {
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
     pub(crate) memory_line: memory_line::MemoryLine,
     memory_count: memory_accounting::LastCount,
+    probe_answers: probe_answers::ProbeAnswers,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -1551,9 +1552,9 @@ struct RuntimeInner {
     foreign_tables: Arc<crate::storage::fdw::ForeignTableRegistry>,
     /// Per-connection list of tuples marked for deletion by the current
     /// transaction (Phase 2.3.2b MVCC tombstones + 2.3.2e savepoints).
-    /// Each entry is `(collection, entity_id, stamper_xid, previous_xmax)`
-    /// — the xid that stamped xmax on the tuple plus the value it
-    /// replaced. For a plain transaction the
+    /// Each entry is `(collection, entity_id, stamper_xid, previous_xmax,
+    /// branch_epoch, replaced)` — the xid that stamped xmax on the tuple plus
+    /// the value it replaced. For a plain transaction the
     /// stamper equals `ctx.xid`; with savepoints the stamper equals
     /// the innermost open sub-xid so ROLLBACK TO SAVEPOINT can revive
     /// only the matching subset. COMMIT drains the whole conn list
@@ -1569,12 +1570,13 @@ struct RuntimeInner {
                 crate::storage::transaction::snapshot::Xid,
                 crate::storage::transaction::snapshot::Xid,
                 Option<u64>,
+                mvcc_lifecycle::ReplacedVersion,
             )>,
         >,
     >,
     /// Per-connection table-row UPDATE versions created by an open
     /// transaction. Each entry is `(collection, old_entity_id,
-    /// new_entity_id, stamper_xid, previous_xmax)`. COMMIT keeps both physical
+    /// new_entity_id, stamper_xid, previous_xmax, replaced)`. COMMIT keeps both physical
     /// versions and drops the pending marker; ROLLBACK revives the old
     /// version and removes the new uncommitted version.
     pending_versioned_updates: parking_lot::RwLock<
@@ -1586,6 +1588,7 @@ struct RuntimeInner {
                 crate::storage::unified::entity::EntityId,
                 crate::storage::transaction::snapshot::Xid,
                 crate::storage::transaction::snapshot::Xid,
+                mvcc_lifecycle::ReplacedVersion,
             )>,
         >,
     >,
@@ -2218,6 +2221,7 @@ mod delete_publication;
 mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
+mod drop_column;
 mod dump;
 mod durability_setting;
 pub(crate) mod engine_config_keys;
@@ -2246,6 +2250,7 @@ mod impl_core_result_cache_scopes;
 mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
+mod insert_select;
 pub(crate) mod insert_table_lock;
 #[cfg(test)]
 mod locked_rows_tests;
@@ -2457,6 +2462,7 @@ mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
+pub(crate) mod probe_answers;
 pub mod query_audit;
 pub(crate) mod query_budget;
 pub(crate) mod query_exec;
@@ -2485,7 +2491,7 @@ pub mod repair_secrets;
 pub(crate) mod request_connection;
 mod tree_writer;
 pub(crate) use red_schema::{
-    render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection,
+    render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection, view_names,
 };
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;

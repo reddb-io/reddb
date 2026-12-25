@@ -4487,7 +4487,8 @@ impl RedDBRuntime {
     fn ask_primary_sync_endpoint(&self) -> Option<String> {
         match self.replication_role() {
             crate::replication::ReplicationRole::Replica { primary_addr } => {
-                Some(normalize_primary_sync_endpoint(&primary_addr))
+                // An address that can't be used stays an error when it connects.
+                Some(reddb_wire::grpc_endpoint(&primary_addr).unwrap_or_default())
             }
             _ => None,
         }
@@ -5131,14 +5132,6 @@ fn ask_cost_guard_tenant_key(tenant: Option<&str>) -> String {
     match tenant {
         Some(tenant) if !tenant.trim().is_empty() => format!("tenant:{tenant}"),
         _ => "tenant:<default>".to_string(),
-    }
-}
-
-fn normalize_primary_sync_endpoint(primary_addr: &str) -> String {
-    if primary_addr.starts_with("http://") || primary_addr.starts_with("https://") {
-        primary_addr.to_string()
-    } else {
-        format!("http://{primary_addr}")
     }
 }
 
