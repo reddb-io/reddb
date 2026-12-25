@@ -213,7 +213,7 @@ for turn, name in enumerate(names + names[::-1]):
     if not re.search(r'^reddb_checkpoint_lock_holds_total', http('/metrics'), re.M):
         raise SystemExit('the server has no counter for saves')
     for step, load in STEPS:
-        if "rest" in step:
+        if "of rest" in step:
             time.sleep(60)
         if "restart" in step:
             began = time.time()
