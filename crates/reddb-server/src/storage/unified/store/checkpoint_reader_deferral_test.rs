@@ -1508,6 +1508,12 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         .get_collection("copied")
         .expect("copied")
         .forget_checkpoint_mutations();
+    // The large `UPDATE` began a checkpoint by write volume. One that is still
+    // running would publish the next table first.
+    let store = runtime.db().store();
+    for table in scenario.tables() {
+        store.wait_for_in_flight_volume_delta(&table, Duration::from_secs(120));
+    }
     // A table created and indexed between the deferrals, first published by
     // the second one while a scan holds it.
     scenario.create("late");
