@@ -303,6 +303,7 @@ fn a_document_with_another_type_matches_neither_a_condition_nor_its_opposite() {
         // LOWER takes the number 5 as the text '5'.
         for (condition, matching, opposite) in [
             (format!("LOWER({name}) = 'x'"), 1, 2),
+            (format!("LOWER({name}) <> 'x'"), 2, 1),
             (format!("SUBSTR({name}, 1) = 'x'"), 1, 1),
             (format!("SUBSTR({name}, 1) IS NULL"), 0, 2),
             (format!("SUBSTR({name}, 1) IN ('x', 'y')"), 1, 1),

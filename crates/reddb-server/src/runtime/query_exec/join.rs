@@ -3547,11 +3547,15 @@ fn try_evaluate_runtime_join_filter_with_db(
             let (Some(left), Some(right)) = (side(lhs)?, side(rhs)?) else {
                 return Ok(None);
             };
-            let left = literal_beside_number(lhs, left, (rhs, &right));
-            let right = literal_beside_number(rhs, right, (lhs, &left));
             if left.is_null() || right.is_null() {
                 return Ok(None);
             }
+            let Some(left) = literal_beside_number(lhs, left, (rhs, &right)) else {
+                return Ok(Some(*op == CompareOp::Ne));
+            };
+            let Some(right) = literal_beside_number(rhs, right, (lhs, &left)) else {
+                return Ok(Some(*op == CompareOp::Ne));
+            };
             refuse_unnamed_variant(&left, &right)?;
             return Ok(Some(compare_runtime_values(&left, &right, *op)));
         }

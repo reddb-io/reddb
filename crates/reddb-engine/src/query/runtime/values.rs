@@ -38,28 +38,29 @@ pub fn compare_runtime_values(
 }
 
 /// A quoted number next to the result of an expression, as a number:
-/// `n + 1 > '9'`. Text that is no number has no order next to one.
+/// `n + 1 > '9'`. `None` for text that is no number: it differs from every
+/// number and has no order next to one.
 ///
 /// A column alone keeps the comparison of its own type, and a document can hold
 /// text and numbers in one field.
-pub fn literal_beside_number(literal: &Expr, value: Value, other: (&Expr, &Value)) -> Value {
+pub fn literal_beside_number(
+    literal: &Expr,
+    value: Value,
+    other: (&Expr, &Value),
+) -> Option<Value> {
     let (expression, number) = other;
     let is_number = matches!(
         number,
         Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) | Value::Float(_)
     );
-    let read = match (literal, &value) {
+    match (literal, &value) {
         (Expr::Literal { .. }, Value::Text(text))
             if is_number && !matches!(expression, Expr::Column { .. }) =>
         {
-            Some(
-                reddb_types::value_compare::text_as_type(text, number.data_type())
-                    .unwrap_or(Value::Null),
-            )
+            reddb_types::value_compare::text_as_type(text, number.data_type())
         }
-        _ => None,
-    };
-    read.unwrap_or(value)
+        _ => Some(value),
+    }
 }
 
 /// Evaluate SQL equality against a one-dimensional array, including NULL elements.

@@ -228,7 +228,8 @@ fn resolve_direct_or_fallback<'r>(
 
 /// Hash join — O(n+m) with L1/L2 cache-resident flat linked-list buckets and
 /// radix partitioning for large integer joins (Maor Kern cache-locality pattern).
-/// Preserves exact `#1339` null/empty/cross-type string-equivalence semantics.
+/// Keys of different types are compared as text (`#1339`). An empty or missing
+/// key has no partner.
 pub(crate) fn execute_runtime_hash_join(
     left_query: &TableQuery,
     left_records: &[UnifiedRecord],
@@ -264,8 +265,6 @@ pub(crate) fn execute_runtime_hash_join(
     let mut right_is_pure_int =
         !right_records.is_empty() && right_records.len() < u32::MAX as usize;
     let mut right_int_entries: Vec<(i64, u32)> = Vec::new();
-    let mut right_nulls: Vec<u32> = Vec::new();
-    let mut right_missing: Vec<u32> = Vec::new();
     if right_is_pure_int {
         right_int_entries.reserve(right_records.len());
         for (idx, right_record) in right_records.iter().enumerate() {
@@ -277,9 +276,9 @@ pub(crate) fn execute_runtime_hash_join(
                 right_table_name,
                 right_table_alias,
             ) {
-                None => right_missing.push(idx as u32),
+                None => {}
                 Some(v) => match v.as_ref() {
-                    Value::Null => right_nulls.push(idx as u32),
+                    Value::Null => {}
                     other => {
                         if let Some(n) = try_value_as_join_i64(other) {
                             right_int_entries.push((n, idx as u32));
@@ -302,8 +301,6 @@ pub(crate) fn execute_runtime_hash_join(
             left_table_name,
             left_table_alias,
             &right_int_entries,
-            &right_nulls,
-            &right_missing,
             join_type,
             hasher,
             &mut merger,
@@ -325,15 +322,17 @@ pub(crate) fn execute_runtime_hash_join(
     // right-side row order in O(1) without a tail array or per-bucket Vecs.
     for (idx, right_record) in right_records.iter().enumerate().rev() {
         crate::runtime::function_budget::charge(1)?;
-        let key = resolve_direct_or_fallback(
+        let Some(key) = resolve_direct_or_fallback(
             &right_col,
             right_record,
             right_join_field,
             right_table_name,
             right_table_alias,
         )
-        .map(|v| v.to_string())
-        .unwrap_or_default();
+        .filter(|v| !v.is_null())
+        .map(|v| v.to_string()) else {
+            continue;
+        };
         let idx_u32 = idx as u32;
         if let Some(head) = heads.get_mut(&key) {
             next[idx] = *head;
@@ -355,19 +354,22 @@ pub(crate) fn execute_runtime_hash_join(
     let mut key = String::new();
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
-        key.clear();
-        if let Some(value) = resolve_direct_or_fallback(
+        let value = resolve_direct_or_fallback(
             &left_col,
             left_record,
             left_join_field,
             left_table_name,
             left_table_alias,
-        ) {
+        )
+        .filter(|value| !value.is_null());
+        let head = value.and_then(|value| {
+            key.clear();
             write!(key, "{}", value.as_ref()).expect("String writes are infallible");
-        }
+            heads.get(&key)
+        });
 
         let mut matched = false;
-        if let Some(&head) = heads.get(&key) {
+        if let Some(&head) = head {
             let mut cur = head;
             while cur != FLAT_CHAIN_END {
                 crate::runtime::function_budget::charge(1)?;
@@ -407,8 +409,6 @@ fn execute_int_hash_join(
     left_table_name: Option<&str>,
     left_table_alias: Option<&str>,
     right_int_entries: &[(i64, u32)],
-    right_nulls: &[u32],
-    right_missing: &[u32],
     join_type: JoinType,
     hasher: crate::runtime::fast_hash::SeededFastBuildHasher,
     merger: &mut JoinRecordMerger<'_>,
@@ -443,7 +443,6 @@ fn execute_int_hash_join(
         let mut left_parts: Vec<Vec<(i64, u32)>> = (0..RADIX_JOIN_PARTITIONS)
             .map(|_| Vec::with_capacity(left_cap))
             .collect();
-        let mut special_pairs: Vec<(u32, u32)> = Vec::new();
         let mut left_matched = if matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
             vec![false; left_records.len()]
         } else {
@@ -460,27 +459,11 @@ fn execute_int_hash_join(
                 left_table_name,
                 left_table_alias,
             ) {
-                None => {
-                    for &r_idx in right_missing {
-                        special_pairs.push((l_u32, r_idx));
-                    }
-                }
+                None => {}
                 Some(v) => match v.as_ref() {
-                    Value::Null => {
-                        for &r_idx in right_nulls {
-                            special_pairs.push((l_u32, r_idx));
-                        }
-                    }
+                    Value::Null => {}
                     Value::Text(s) => {
-                        if s.is_empty() {
-                            for &r_idx in right_missing {
-                                special_pairs.push((l_u32, r_idx));
-                            }
-                        } else if s.as_ref() == "NULL" {
-                            for &r_idx in right_nulls {
-                                special_pairs.push((l_u32, r_idx));
-                            }
-                        } else if let Ok(n) = s.parse::<i64>() {
+                        if let Ok(n) = s.parse::<i64>() {
                             let p = (hasher.hash_i64(n) >> (64 - RADIX_JOIN_BITS)) as usize;
                             left_parts[p].push((n, l_u32));
                         }
@@ -499,7 +482,6 @@ fn execute_int_hash_join(
         }
 
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(left_records.len());
-        pairs.extend_from_slice(&special_pairs);
 
         // Single reused L1-resident hash table + flat chain across all 128 partitions!
         let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
@@ -610,24 +592,6 @@ fn execute_int_hash_join(
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let mut matched = false;
-        let emit_slice = |slice: &[u32],
-                          matched: &mut bool,
-                          matched_right: &mut [bool],
-                          records: &mut dyn JoinOutput,
-                          merger: &mut JoinRecordMerger<'_>|
-         -> RedDBResult<()> {
-            for &r_idx in slice {
-                crate::runtime::function_budget::charge(1)?;
-                let idx = r_idx as usize;
-                *matched = true;
-                if need_matched_right {
-                    matched_right[idx] = true;
-                }
-                push_pair(records, merger, left_record, &right_records[idx])?;
-            }
-            Ok(())
-        };
-
         let mut int_probe: Option<i64> = None;
         match resolve_direct_or_fallback(
             left_col,
@@ -636,39 +600,11 @@ fn execute_int_hash_join(
             left_table_name,
             left_table_alias,
         ) {
-            None => emit_slice(
-                right_missing,
-                &mut matched,
-                &mut matched_right,
-                records,
-                merger,
-            )?,
+            None => {}
             Some(v) => match v.as_ref() {
-                Value::Null => emit_slice(
-                    right_nulls,
-                    &mut matched,
-                    &mut matched_right,
-                    records,
-                    merger,
-                )?,
+                Value::Null => {}
                 Value::Text(s) => {
-                    if s.is_empty() {
-                        emit_slice(
-                            right_missing,
-                            &mut matched,
-                            &mut matched_right,
-                            records,
-                            merger,
-                        )?;
-                    } else if s.as_ref() == "NULL" {
-                        emit_slice(
-                            right_nulls,
-                            &mut matched,
-                            &mut matched_right,
-                            records,
-                            merger,
-                        )?;
-                    } else if let Ok(n) = s.parse::<i64>() {
+                    if let Ok(n) = s.parse::<i64>() {
                         int_probe = Some(n);
                     }
                 }

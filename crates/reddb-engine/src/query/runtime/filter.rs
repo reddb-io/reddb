@@ -72,11 +72,15 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
                 let (Some(left), Some(right)) = (left, right) else {
                     return Ok(None);
                 };
-                let left = literal_beside_number(lhs, left, (rhs, &right));
-                let right = literal_beside_number(rhs, right, (lhs, &left));
                 if left.is_null() || right.is_null() {
                     return Ok(None);
                 }
+                let Some(left) = literal_beside_number(lhs, left, (rhs, &right)) else {
+                    return Ok(Some(*op == CompareOp::Ne));
+                };
+                let Some(right) = literal_beside_number(rhs, right, (lhs, &left)) else {
+                    return Ok(Some(*op == CompareOp::Ne));
+                };
                 host.try_compare_values(&left, &right, *op).map(Some)
             }
             _ => evaluate_column_condition(

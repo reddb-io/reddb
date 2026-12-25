@@ -691,6 +691,38 @@ fn join_semantics_null_both_sides_inner() {
     );
 }
 
+/// The hash join has a way for whole numbers, one for many of them, and one
+/// for everything else.
+#[test]
+fn hash_join_pairs_no_empty_or_missing_keys() {
+    let tq = left_tq();
+    let key = jfield("k");
+    for size in [3_usize, 8_192] {
+        let numbers = || (0..size as i64).map(|n| jrec("k", Value::Integer(n)));
+        let empty = || [jrec("k", Value::Null), jrec("other", Value::Integer(1))];
+        let mut left: Vec<_> = numbers().chain(empty()).collect();
+        left.push(jrec("k", Value::text("")));
+        left.push(jrec("k", Value::text("NULL")));
+        let whole: Vec<_> = numbers().chain(empty()).collect();
+        let mut mixed = whole.clone();
+        mixed.push(jrec("k", Value::text("x")));
+        for right in [whole, mixed] {
+            for (join_type, expected) in [
+                (JoinType::Inner, size),
+                (JoinType::LeftOuter, left.len()),
+                (JoinType::RightOuter, right.len()),
+                (JoinType::FullOuter, left.len() + right.len() - size),
+            ] {
+                let rows = hash_join(
+                    &tq, &left, None, None, &key, &right, None, None, &key, join_type,
+                )
+                .unwrap();
+                assert_eq!(rows.len(), expected, "{size}, {join_type:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn join_semantics_missing_field_nested_loop_no_inner_match() {
     // Nested loop returns false when the join field is absent from a record

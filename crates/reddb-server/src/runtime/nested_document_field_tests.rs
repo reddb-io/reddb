@@ -49,7 +49,7 @@ const CONDITIONS: [(&str, Hits); 18] = [
     ("deep.org IS NOT NULL", Hits::AsSelect),
     ("NOT (deep.org IS NULL)", Hits::AsSelect),
     ("deep.n > 0", Hits::AsSelect),
-    ("NOT (deep.n > 0)", Hits::AsSelect),
+    ("NOT (deep.n > 1)", Hits::AsSelect),
     ("deep.n BETWEEN 1 AND 3", Hits::AsSelect),
     ("deep.org = 'y' AND deep.n > 0", Hits::AsSelect),
     ("body.deep.org = 'y'", Hits::AsSelect),

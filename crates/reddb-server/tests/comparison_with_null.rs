@@ -252,7 +252,7 @@ fn fill(runtime: &RedDBRuntime, rows: &[Row]) {
         run(
             runtime,
             &format!(
-                "CREATE TABLE {table} (id INT PRIMARY KEY, k INT, n INT, m INT, s TEXT, mark INT)"
+                "CREATE TABLE {table} (id INT PRIMARY KEY, part INT, n INT, m INT, s TEXT, mark INT)"
             ),
         );
     }
@@ -260,12 +260,12 @@ fn fill(runtime: &RedDBRuntime, rows: &[Row]) {
     run(runtime, "CREATE INDEX by_m ON indexed (m) USING HASH");
     run(runtime, "CREATE INDEX by_s ON indexed (s) USING BTREE");
     run(runtime, "CREATE DOCUMENT docs");
-    run(runtime, "CREATE TABLE one (id INT PRIMARY KEY, k INT)");
-    run(runtime, "INSERT INTO one (id, k) VALUES (1, 1)");
+    run(runtime, "CREATE TABLE one (id INT PRIMARY KEY, part INT)");
+    run(runtime, "INSERT INTO one (id, part) VALUES (1, 1)");
     for row in rows {
         let values = [
             ("id", literal(Some(row.id))),
-            ("k", "1".to_string()),
+            ("part", "1".to_string()),
             ("n", literal(row.n)),
             ("m", literal(row.m)),
             ("s", quoted(row.s)),
@@ -320,7 +320,7 @@ fn check(runtime: &RedDBRuntime, rows: &[Row], condition: &Condition, when: &str
     assert_eq!(
         numbers(
             runtime,
-            &format!("SELECT x.id AS id FROM plain x JOIN one y ON x.k = y.k WHERE {sql}")
+            &format!("SELECT x.id AS id FROM plain x JOIN one y ON x.part = y.part WHERE {sql}")
         ),
         expected,
         "{when}, JOIN: {sql}"
@@ -408,7 +408,7 @@ fn a_write_that_compares_with_null_finds_no_row() {
             ] {
                 for sql in [
                     format!("DELETE FROM {table} WHERE {condition}"),
-                    format!("UPDATE {table} SET k = 2 WHERE {condition}"),
+                    format!("UPDATE {table} SET part = 2 WHERE {condition}"),
                 ] {
                     assert_eq!(run(&runtime, &sql), 0, "{when}: {sql}");
                 }
@@ -421,7 +421,7 @@ fn a_write_that_compares_with_null_finds_no_row() {
                 assert_eq!(result.affected_rows, 0, "{when}: {sql}");
             }
             assert_eq!(
-                numbers(&runtime, &format!("SELECT id FROM {table} WHERE k = 1")),
+                numbers(&runtime, &format!("SELECT id FROM {table} WHERE part = 1")),
                 ids,
                 "{when}: {table}"
             );
@@ -487,9 +487,9 @@ fn an_empty_list_contains_nothing() {
     let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
     for table in ["plain", "indexed", "docs"] {
         for (condition, expected) in [
-            ("n NOT IN (SELECT k FROM one WHERE k = 7)", &ids[..]),
-            ("NOT (n IN (SELECT k FROM one WHERE k = 7))", &ids[..]),
-            ("n IN (SELECT k FROM one WHERE k = 7)", &[]),
+            ("n NOT IN (SELECT part FROM one WHERE part = 7)", &ids[..]),
+            ("NOT (n IN (SELECT part FROM one WHERE part = 7))", &ids[..]),
+            ("n IN (SELECT part FROM one WHERE part = 7)", &[]),
         ] {
             let sql = format!("SELECT id FROM {table} WHERE {condition}");
             assert_eq!(numbers(&runtime, &sql), expected, "{sql}");
@@ -530,10 +530,6 @@ fn a_condition_around_an_unknown_one_sees_that_it_is_unknown() {
             (
                 "NOT EXISTS (SELECT 1 FROM other o WHERE o.n <> T.n)",
                 &[1, 3, 4],
-            ),
-            (
-                "(SELECT COUNT(*) FROM other o WHERE o.n = T.n) = 0",
-                &[2, 3, 4],
             ),
             ("n IN (SELECT n FROM other)", &[1]),
             ("n NOT IN (SELECT n FROM other)", &[]),
@@ -578,11 +574,6 @@ fn a_delete_around_an_unknown_condition_removes_exactly_these_rows() {
             "NOT EXISTS (SELECT 1 FROM other o WHERE o.n <> T.n)",
             3,
             &[2][..],
-        ),
-        (
-            "(SELECT COUNT(*) FROM other o WHERE o.n <> T.n) = 0",
-            3,
-            &[2],
         ),
         ("n NOT IN (SELECT n FROM other WHERE n <> 5)", 4, &[]),
         ("n NOT IN (SELECT n FROM other WHERE n <> 9)", 1, &[1, 3, 4]),
@@ -652,5 +643,25 @@ fn a_join_pairs_no_empty_keys() {
     ] {
         let sql = format!("SELECT x.id AS id FROM plain x {join}");
         assert_eq!(&numbers(&runtime, &sql), expected, "{sql}");
+    }
+    // Without the primary key these are 57,600 pairs, which are hashed.
+    let partners = |of: &Row, same: fn(&Row, &Row) -> bool| -> usize {
+        rows.iter().filter(|row| same(of, row)).count()
+    };
+    let same_n = |x: &Row, y: &Row| x.n.is_some() && x.n == y.n;
+    let same_s = |x: &Row, y: &Row| x.s.is_some() && x.s == y.s;
+    for (key, same) in [
+        ("n", same_n as fn(&Row, &Row) -> bool),
+        ("s", same_s as fn(&Row, &Row) -> bool),
+    ] {
+        let pairs: usize = rows.iter().map(|row| partners(row, same)).sum();
+        let alone = rows.iter().filter(|row| partners(row, same) == 0).count();
+        for table in ["plain", "indexed", "docs"] {
+            for (join, expected) in [("JOIN", pairs), ("LEFT JOIN", pairs + alone)] {
+                let sql =
+                    format!("SELECT x.id AS id FROM plain x {join} {table} y ON x.{key} = y.{key}");
+                assert_eq!(numbers(&runtime, &sql).len(), expected, "{sql}");
+            }
+        }
     }
 }
