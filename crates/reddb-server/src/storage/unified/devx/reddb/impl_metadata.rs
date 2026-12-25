@@ -624,7 +624,43 @@ impl RedDB {
         // Pending deliveries retain their persisted lock deadlines on recovery
         // (ADR 0020). The lifecycle lazily reclaims expired locks on delivery;
         // deleting every pending row here would redeliver still-owned work.
+        if let Some(metadata) = &boot_metadata {
+            self.finish_metadata_publication(metadata)?;
+        }
         Ok(self)
+    }
+
+    /// A checkpoint logs its metadata first and then writes the header with
+    /// the data. After a kill in between, the log brings the metadata back and
+    /// the header is one checkpoint behind it. Nothing is lost, but the store
+    /// reports itself as degraded until the next checkpoint, which may never
+    /// come by itself. Write the header again from the metadata. A header
+    /// that is ahead of the metadata stays as it is.
+    fn finish_metadata_publication(
+        &self,
+        metadata: &PhysicalMetadataFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.options.read_only || !self.paged_mode {
+            return Ok(());
+        }
+        let Some(header) = self.store.physical_file_header() else {
+            return Ok(());
+        };
+        let inspection = Self::inspect_native_header_against_metadata(header, metadata);
+        if Self::repair_policy_for_inspection(&inspection)
+            != NativeHeaderRepairPolicy::RepairNativeFromMetadata
+        {
+            return Ok(());
+        }
+        self.persist_native_physical_header(metadata)?;
+        let fields: Vec<&str> = inspection.mismatches.iter().map(|m| m.field).collect();
+        tracing::info!(
+            header_sequence = header.sequence,
+            metadata_sequence = metadata.superblock.sequence,
+            fields = %fields.join(", "),
+            "wrote the file header again from its metadata: the last checkpoint was interrupted"
+        );
+        Ok(())
     }
 
     pub(crate) fn persist_metadata(&self) -> Result<(), Box<dyn std::error::Error>> {
