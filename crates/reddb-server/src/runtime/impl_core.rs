@@ -2251,6 +2251,7 @@ impl RedDBRuntime {
                                 undo?;
                                 return Err(err);
                             }
+                            self.note_pushed_keys(conn_id, ctx.xid);
                             #[cfg(test)]
                             self.index_store_ref().mutation_test_hook(
                                 "",
