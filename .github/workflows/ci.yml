@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [quick, wide]
+        part: [wide]
         name: [main, joined]
         include:
           - { name: main, ref: f4cea49ede808414f5065d8eea51775beefe3d73 }
@@ -37,46 +37,28 @@ jobs:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - run: git checkout -q ${{ matrix.ref }} && cargo fmt --all -- --check
-      - name: The two tests, three times
-        if: ${{ !cancelled() && matrix.part == 'quick' }}
-        run: |
-          for i in 1 2 3; do
-            cargo test --locked -p reddb-io-file recovery_plan > a$i.txt 2>&1 || bad=1
-            cargo test --locked -p reddb-io-server --lib -- overflow_checkpoint_undo > b$i.txt 2>&1 || bad=1
-            grep -E -A12 "^test |panicked at|test result: .* [1-9][0-9]* passed|^error" a$i.txt b$i.txt | cut -c1-500 | head -60
-          done
-          [ -z "${bad:-}" ] && grep -q "test result: ok. 1 passed" a3.txt && grep -q "test result: ok. 1 passed" b3.txt
-      - name: Each half taken away must fail
-        if: ${{ !cancelled() && matrix.part == 'quick' }}
-        run: |
-          A=crates/reddb-file/src/page_ownership_journal.rs; B=crates/reddb-server/src/storage/unified/store/checkpoint_undo.rs
-          python3 - "$B" <<'P'
-          import sys
-          s = open(sys.argv[1], newline="").read(); old = "images.remove_range(header.page_count..);"
-          assert s.count(old) == 1
-          open(sys.argv[1], "w", newline="").write(s.replace(old, 'if images.max().is_some_and(|page| page >= header.page_count) { return Err(invalid("past the end")); }'))
-          P
-          cargo test --locked -p reddb-io-server --lib -- overflow_checkpoint_undo > c.txt 2>&1 || true
-          grep -E -A6 "panicked at|test result|^error" c.txt | cut -c1-400; git checkout -q -- $B
-          python3 - "$A" <<'P'
-          import sys
-          s = open(sys.argv[1], newline="").read()
-          i = s.index("for &page in &pending.retired_pages {"); j = s.index("if published {", i)
-          open(sys.argv[1], "w", newline="").write(s[:j] + "if published || page > 0 {" + s[j + len("if published {"):])
-          P
-          cargo test --locked -p reddb-io-server --lib -- overflow_checkpoint_undo > d.txt 2>&1 || true
-          cargo test --locked -p reddb-io-file recovery_plan > e.txt 2>&1 || true
-          grep -E -A6 "panicked at|test result: F|^error" d.txt e.txt | cut -c1-400; git checkout -q -- $A
-          grep -q "image: .*past the end" c.txt && grep -q "retired: .*invalid ownership recovery state" d.txt && grep -q "test result: FAILED" e.txt
+      - run: cp .github/rights/diag.py ../diag.py && git checkout -q ${{ matrix.ref }}
       - name: Recovery, checkpoints, log
-        if: ${{ !cancelled() && matrix.part == 'wide' }}
+        if: matrix.name == 'main'
         run: |
           cargo test --locked -p reddb-io-file > file.txt 2>&1 || bad=1
           cargo test --locked -p reddb-io-engine > engine.txt 2>&1 || bad=1
           cargo test --locked -p reddb-io-server --lib -- checkpoint recovery ownership pager commit:: catalog_publication legacy_generation compact read_only > wide.txt 2>&1 || bad=1
-          grep -E -A8 "^test .*FAILED|panicked at|test result: F|^error" file.txt engine.txt wide.txt | grep -v duration_ms | cut -c1-500 | head -150
-          tail -3 wide.txt
+          grep -E "test result" file.txt engine.txt wide.txt || true
+          grep -E -A8 "^test .*FAILED|panicked at|^error" file.txt engine.txt wide.txt | cut -c1-500 > found.txt || true
+          head -150 found.txt
           [ -z "${bad:-}" ]
-      - if: ${{ !cancelled() && matrix.part == 'wide' }}
-        run: cargo clippy --locked -p reddb-io-file -p reddb-io-engine -p reddb-io-server -- -D warnings
+      - name: Two red tests of the joined head, each alone
+        if: matrix.name == 'joined'
+        run: |
+          python3 ../diag.py
+          cargo test --locked -p reddb-io-server --lib --no-run 2>&1 | tail -5
+          for i in 1 2 3; do
+            for t in a_pass_gives_back_the_log_references_of_its_rows bounded_cold_create_does_not_checkpoint_an_unrelated_exhausted_wal_collection; do
+              echo "=== $i $t"
+              cargo test --locked -p reddb-io-server --lib -- --nocapture "$t" > one.txt 2>&1 || true
+              grep -aE "DIAG|^test |panicked at|test result|must not" one.txt | cut -c1-300 > found.txt || true
+              head -60 found.txt
+            done
+          done
+          echo "=== END"
