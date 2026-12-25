@@ -1022,8 +1022,9 @@ mod tests {
 
     const INSERT_KEYED: &str = "INSERT INTO keyed (id, val, n) VALUES ($1, $2, $3)";
     const FAST_UPDATE: &str = "UPDATE keyed SET n = n + 1 WHERE id = 7";
-    // Without arithmetic the text goes the normal way, with the same lock.
-    const NORMAL_UPDATE: &str = "UPDATE keyed SET n = 1 WHERE id = 7";
+    // The short way does not read parentheses. So this text goes the normal
+    // way, with the same lock.
+    const NORMAL_UPDATE: &str = "UPDATE keyed SET n = 1 WHERE (id = 7)";
 
     fn open_keyed(directory: &tempfile::TempDir) -> RedDBRuntime {
         let mut runtime = RedDBRuntime::with_options(

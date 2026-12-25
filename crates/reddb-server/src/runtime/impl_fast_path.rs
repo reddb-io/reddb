@@ -6630,19 +6630,20 @@ mod tests {
         });
         assert_eq!(columnar_rows, 20, "single-row INSERT must stay columnar");
 
+        // The short way does not need the shared plan. It does not read parentheses.
         // Repeated normalized UPDATEs with different BIGINT PK literals must populate
         // and reuse the normalized plan cache (`PlanCache::peek` on the read-lock hot
         // path does not mutate `hits`, so verify the normalized shape entry exists
         // and carries `parameter_count == 2` across all 10 varying literal updates).
         for id in 1..=10i64 {
             rt.execute_query(&format!(
-                "UPDATE accounts SET balance = {} WHERE id = {id}",
+                "UPDATE accounts SET balance = {} WHERE (id = {id})",
                 id * 1000
             ))
             .expect("update");
         }
         let (shape, binds) = crate::storage::query::planner::cache_key::normalize_and_extract(
-            "UPDATE accounts SET balance = 7000 WHERE id = 7",
+            "UPDATE accounts SET balance = 7000 WHERE (id = 7)",
         );
         assert_eq!(binds.len(), 2);
         let cache = rt.inner.query_cache.read();
