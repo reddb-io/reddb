@@ -29,6 +29,10 @@ use crate::runtime::audit_log::{
 };
 use crate::runtime::write_gate::{LeaseGateState, WriteGate};
 
+/// Pauses between the tries of one refresh. Each is twice the one before.
+const FIRST_REFRESH_PAUSE: Duration = Duration::from_millis(50);
+const LONGEST_REFRESH_PAUSE: Duration = Duration::from_secs(1);
+
 /// Callback the lifecycle uses to ask the surrounding runtime to
 /// drain when the lease is lost. Production wires it to
 /// `Lifecycle::mark_draining`. Tests pass a recorder.
@@ -73,8 +77,11 @@ impl LeaseLifecycle {
         ttl_ms: u64,
     ) -> Self {
         write_gate.set_lease_state(LeaseGateState::NotHeld);
+        // A refresh starts with two thirds of the lease left. A store that
+        // doesn't answer must leave time for another try.
+        let limit = Duration::from_millis(ttl_ms / 6).max(Duration::from_secs(1));
         Self {
-            store,
+            store: store.with_request_limit(limit),
             write_gate,
             audit_log,
             mark_draining,
@@ -283,14 +290,28 @@ impl LeaseLifecycle {
     }
 
     /// Refresh the held lease. On success, updates the in-memory
-    /// snapshot and returns `Ok(())`. On any backend error, flips
-    /// the gate to `NotHeld`, audits `lease/lost`, asks the runtime
-    /// to drain, and returns `Err`.
+    /// snapshot and returns `Ok(())`. A backend error doesn't say that
+    /// somebody else has the lease, so the refresh is tried again until
+    /// the local deadline of the lease. When the lease is lost or the
+    /// deadline comes, flips the gate to `NotHeld`, audits `lease/lost`,
+    /// asks the runtime to drain, and returns `Err`.
     ///
     /// The refresh thread should treat `Err` as terminal and exit
     /// — re-acquiring after a loss could race a freshly promoted
     /// writer.
     pub fn refresh(&self) -> RedDBResult<()> {
+        let mut pause = FIRST_REFRESH_PAUSE;
+        while !self.try_refresh(pause)? {
+            // Without the transition lock, so a stop doesn't wait for this.
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(LONGEST_REFRESH_PAUSE);
+        }
+        Ok(())
+    }
+
+    /// `Ok(false)`: the backend failed, and the lease is still valid after
+    /// `pause`.
+    fn try_refresh(&self, pause: Duration) -> RedDBResult<bool> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         let deadline = self.request_deadline()?;
         let snapshot = match self.current.lock().expect("poisoned lease mutex").clone() {
@@ -318,7 +339,18 @@ impl LeaseLifecycle {
                 }
                 *self.current.lock().expect("poisoned lease mutex") = Some(updated);
                 self.write_gate.grant_lease_until(deadline);
-                Ok(())
+                Ok(true)
+            }
+            Err(LeaseError::Backend(err)) if self.write_gate.lease_remaining() > pause => {
+                tracing::warn!(
+                    target: "reddb::serverless::lease",
+                    error = %err,
+                    holder = %self.holder_id,
+                    database_key = %self.database_key,
+                    remaining_ms = self.write_gate.lease_remaining().as_millis() as u64,
+                    "lease refresh failed; trying again while the lease is valid"
+                );
+                Ok(false)
             }
             Err(err) => {
                 self.on_refresh_lost(err);
@@ -489,8 +521,12 @@ pub fn admin_promote_lease(
 mod tests {
     use super::*;
     use crate::api::RedDBOptions;
-    use crate::storage::backend::LocalBackend;
-    use std::path::PathBuf;
+    use crate::storage::backend::{
+        AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalDelete, ConditionalPut,
+        LocalBackend, RemoteBackend,
+    };
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     fn temp_prefix(tag: &str) -> PathBuf {
@@ -564,6 +600,377 @@ mod tests {
             current_term_value,
             prefix,
         )
+    }
+
+    /// What happens to one lease write.
+    enum Write {
+        /// It doesn't arrive.
+        Lost,
+        /// It arrives, its answer doesn't.
+        AnswerLost,
+        /// It arrives just before the next one.
+        Late,
+        /// It doesn't arrive, and another server takes the lease.
+        LostToAnother,
+    }
+
+    /// A folder as a store that can be reached badly.
+    #[derive(Default)]
+    struct BadLine {
+        /// Reads that fail from now on.
+        failing_reads: AtomicUsize,
+        reads: AtomicUsize,
+        writes: Mutex<VecDeque<Write>>,
+        late: Mutex<Option<(Vec<u8>, ConditionalPut)>>,
+    }
+
+    fn no_answer<T>() -> Result<T, BackendError> {
+        Err(BackendError::Transport("no answer".into()))
+    }
+
+    impl RemoteBackend for BadLine {
+        fn name(&self) -> &str {
+            "bad-line"
+        }
+        fn download(&self, key: &str, path: &Path) -> Result<bool, BackendError> {
+            LocalBackend.download(key, path)
+        }
+        fn upload(&self, path: &Path, key: &str) -> Result<(), BackendError> {
+            LocalBackend.upload(path, key)
+        }
+        fn exists(&self, key: &str) -> Result<bool, BackendError> {
+            LocalBackend.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<(), BackendError> {
+            LocalBackend.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
+            LocalBackend.list(prefix)
+        }
+    }
+
+    impl AtomicRemoteBackend for BadLine {
+        fn object_version(&self, key: &str) -> Result<Option<BackendObjectVersion>, BackendError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let fails = self
+                .failing_reads
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if fails {
+                return no_answer();
+            }
+            LocalBackend.object_version(key)
+        }
+        fn upload_conditional(
+            &self,
+            path: &Path,
+            key: &str,
+            condition: ConditionalPut,
+        ) -> Result<BackendObjectVersion, BackendError> {
+            let late = self.late.lock().unwrap().take();
+            if let Some((bytes, condition)) = late {
+                let earlier = path.with_extension("late");
+                std::fs::write(&earlier, bytes).unwrap();
+                LocalBackend
+                    .upload_conditional(&earlier, key, condition)
+                    .expect("the late write is still valid");
+                std::fs::remove_file(earlier).unwrap();
+            }
+            let write = self.writes.lock().unwrap().pop_front();
+            match write {
+                None => LocalBackend.upload_conditional(path, key, condition),
+                Some(Write::Lost) => no_answer(),
+                Some(Write::AnswerLost) => {
+                    LocalBackend.upload_conditional(path, key, condition)?;
+                    no_answer()
+                }
+                Some(Write::Late) => {
+                    let bytes = std::fs::read(path).unwrap();
+                    *self.late.lock().unwrap() = Some((bytes, condition));
+                    no_answer()
+                }
+                Some(Write::LostToAnother) => {
+                    let ours = std::fs::read(path).unwrap();
+                    let mut lease = reddb_file::decode_serverless_writer_lease_json(&ours).unwrap();
+                    lease.holder_id = "writer-2".to_string();
+                    lease.generation += 1;
+                    let theirs = reddb_file::encode_serverless_writer_lease_json(&lease).unwrap();
+                    std::fs::write(path, theirs).unwrap();
+                    LocalBackend.upload_conditional(path, key, condition)?;
+                    no_answer()
+                }
+            }
+        }
+        fn delete_conditional(
+            &self,
+            key: &str,
+            condition: ConditionalDelete,
+        ) -> Result<(), BackendError> {
+            LocalBackend.delete_conditional(key, condition)
+        }
+    }
+
+    struct OnBadLine {
+        lifecycle: Arc<LeaseLifecycle>,
+        line: Arc<BadLine>,
+        gate: Arc<WriteGate>,
+        drained: Arc<AtomicUsize>,
+        prefix: PathBuf,
+    }
+
+    /// A server that has the lease, before anything goes wrong.
+    fn on_bad_line(tag: &str, ttl_ms: u64) -> OnBadLine {
+        let (mut lifecycle, gate, _audit, drained, prefix) = build_lifecycle(tag);
+        let line = Arc::new(BadLine::default());
+        let owned = Arc::get_mut(&mut lifecycle).expect("test owns the lifecycle");
+        owned.store = Arc::new(
+            LeaseStore::new(Arc::clone(&line) as Arc<dyn AtomicRemoteBackend>)
+                .with_prefix(prefix.to_string_lossy().to_string()),
+        );
+        owned.ttl_ms = ttl_ms;
+        lifecycle.try_acquire().expect("acquire");
+        line.reads.store(0, Ordering::SeqCst);
+        OnBadLine {
+            lifecycle,
+            line,
+            gate,
+            drained,
+            prefix,
+        }
+    }
+
+    impl OnBadLine {
+        fn assert_kept(&self) {
+            assert_eq!(self.gate.lease_state(), LeaseGateState::Held);
+            assert_eq!(self.drained.load(Ordering::SeqCst), 0);
+            let published = self.lifecycle.store.current("main").expect("read");
+            assert_eq!(published, self.lifecycle.current_lease());
+            assert_eq!(published.expect("a lease").holder_id, "writer-1");
+        }
+
+        fn assert_lost(&self) {
+            assert_eq!(self.gate.lease_state(), LeaseGateState::NotHeld);
+            assert_eq!(self.drained.load(Ordering::SeqCst), 1);
+            assert!(self.lifecycle.current_lease().is_none());
+        }
+    }
+
+    impl Drop for OnBadLine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.prefix);
+        }
+    }
+
+    #[test]
+    fn a_failed_request_does_not_cost_the_lease() {
+        let server = on_bad_line("one-failure", 60_000);
+        let before = server.lifecycle.current_lease().expect("lease");
+        server.line.failing_reads.store(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        server.lifecycle.refresh().expect("the second try works");
+        server.assert_kept();
+        let after = server.lifecycle.current_lease().expect("lease");
+        assert!(after.expires_at_ms > before.expires_at_ms);
+
+        server.line.writes.lock().unwrap().push_back(Write::Lost);
+        server.lifecycle.refresh().expect("the second write works");
+        server.assert_kept();
+    }
+
+    #[test]
+    fn a_store_that_stays_away_costs_the_lease_at_its_deadline() {
+        let server = on_bad_line("no-store", 1_500);
+        let left = server.gate.lease_remaining();
+        let started = Instant::now();
+        server
+            .line
+            .failing_reads
+            .store(usize::MAX, Ordering::SeqCst);
+        server.lifecycle.refresh().expect_err("no store");
+        let took = started.elapsed();
+        server.assert_lost();
+        assert!(
+            server.line.reads.load(Ordering::SeqCst) >= 3,
+            "several tries"
+        );
+        // It gives up when the next pause would end after the deadline, and
+        // the gate is closed at the deadline however long a try takes.
+        assert!(took >= left / 3, "gave up after {took:?} of {left:?}");
+    }
+
+    #[test]
+    fn a_refresh_that_arrived_without_an_answer_is_its_own() {
+        let server = on_bad_line("answer-lost", 60_000);
+        for write in [Write::AnswerLost, Write::Late] {
+            server.line.writes.lock().unwrap().push_back(write);
+            server.lifecycle.refresh().expect("it knows its own write");
+            assert!(server.line.writes.lock().unwrap().is_empty());
+            assert!(server.line.late.lock().unwrap().is_none());
+            server.assert_kept();
+        }
+        assert_eq!(server.lifecycle.current_lease().unwrap().generation, 1);
+    }
+
+    #[test]
+    fn another_holder_ends_the_tries_at_once() {
+        let server = on_bad_line("second-holder", 60_000);
+        server
+            .line
+            .writes
+            .lock()
+            .unwrap()
+            .push_back(Write::LostToAnother);
+        server.lifecycle.refresh().expect_err("writer-2 has it");
+        server.assert_lost();
+        // Two for the try whose write failed, two for the one that saw writer-2.
+        assert_eq!(server.line.reads.load(Ordering::SeqCst), 4);
+        let published = server.lifecycle.store.current("main").unwrap().unwrap();
+        assert_eq!(published.holder_id, "writer-2");
+    }
+
+    /// A small HTTP store with `If-Match`. It accepts as many connections as
+    /// `silent` says without ever answering them.
+    fn http_store(silent: Arc<AtomicUsize>) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        std::thread::spawn(move || {
+            let mut unanswered = Vec::new();
+            let mut objects = std::collections::HashMap::<String, (String, Vec<u8>)>::new();
+            let mut version = 0_u64;
+            for stream in listener.incoming().flatten() {
+                let is_silent = silent
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+                if is_silent {
+                    unanswered.push(stream);
+                    continue;
+                }
+                let mut reader = BufReader::new(stream);
+                let mut head = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line
+                            == "
+"
+                    {
+                        break;
+                    }
+                    head.push(line.trim_end().to_string());
+                }
+                let Some(request) = head.first() else {
+                    continue;
+                };
+                let mut words = request.split(' ');
+                let method = words.next().unwrap_or_default().to_string();
+                let key = words.next().unwrap_or_default().to_string();
+                let header = |name: &str| {
+                    head.iter().find_map(|line| {
+                        let (found, value) = line.split_once(':')?;
+                        found
+                            .eq_ignore_ascii_case(name)
+                            .then(|| value.trim().to_string())
+                    })
+                };
+                let length = header("content-length").and_then(|value| value.parse().ok());
+                let mut body = vec![0; length.unwrap_or(0)];
+                reader.read_exact(&mut body).expect("request body");
+                let stored = objects.get(&key).map(|(tag, _)| tag.clone());
+                let (status, tag, answer) = match (method.as_str(), stored) {
+                    ("PUT", stored) => {
+                        let allowed = match header("if-match") {
+                            Some(wanted) => stored == Some(wanted),
+                            None => stored.is_none(),
+                        };
+                        if allowed {
+                            version += 1;
+                            let tag = format!("\"{version}\"");
+                            objects.insert(key, (tag.clone(), body));
+                            ("200 OK", tag, Vec::new())
+                        } else {
+                            ("412 Precondition Failed", String::new(), Vec::new())
+                        }
+                    }
+                    (_, None) => ("404 Not Found", String::new(), Vec::new()),
+                    ("GET", Some(tag)) => ("200 OK", tag, objects[&key].1.clone()),
+                    (_, Some(tag)) => ("200 OK", tag, Vec::new()),
+                };
+                let mut stream = reader.into_inner();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}
+ETag: {tag}
+Content-Length: {}
+Connection: close
+
+",
+                    answer.len()
+                );
+                let _ = stream.write_all(&answer);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_store_that_is_silent_for_a_while_does_not_cost_the_lease() {
+        use crate::storage::backend::{AtomicHttpBackend, HttpBackendConfig};
+        let silent = Arc::new(AtomicUsize::new(0));
+        let config =
+            HttpBackendConfig::new(http_store(Arc::clone(&silent))).with_conditional_writes(true);
+        let backend = AtomicHttpBackend::try_new(config).expect("conditional writes");
+        let (parts, gate, audit, drained, prefix) = build_lifecycle("silent-store");
+        // One request may take two seconds.
+        let ttl_ms = 12_000;
+        let lifecycle = LeaseLifecycle::new(
+            Arc::new(LeaseStore::new(Arc::new(backend))),
+            Arc::clone(&gate),
+            audit,
+            Arc::clone(&parts.mark_draining),
+            Arc::clone(&parts.current_term),
+            "writer-1".to_string(),
+            "main".to_string(),
+            ttl_ms,
+        );
+        lifecycle.try_acquire().expect("acquire");
+        let before = lifecycle.current_lease().expect("lease");
+
+        silent.store(1, Ordering::SeqCst);
+        let started = Instant::now();
+        lifecycle.refresh().expect("the store answers again");
+        assert_eq!(silent.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() >= Duration::from_millis(1_500));
+        assert_eq!(gate.lease_state(), LeaseGateState::Held);
+        assert_eq!(drained.load(Ordering::SeqCst), 0);
+        let after = lifecycle.current_lease().expect("lease");
+        assert!(after.expires_at_ms > before.expires_at_ms);
+        assert_eq!(lifecycle.store.current("main").expect("read"), Some(after));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_the_tries() {
+        let server = on_bad_line("stop", 60_000);
+        server
+            .line
+            .failing_reads
+            .store(usize::MAX, Ordering::SeqCst);
+        let worker = Arc::clone(&server.lifecycle);
+        let refresh = std::thread::spawn(move || worker.refresh());
+        while server.line.reads.load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        server.lifecycle.release().expect("release");
+        assert!(refresh.join().expect("no panic").is_err());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(server.gate.lease_state(), LeaseGateState::NotHeld);
+        assert_eq!(server.drained.load(Ordering::SeqCst), 0, "it was no loss");
     }
 
     /// A publication must allow lease renewals throughout capture and upload.

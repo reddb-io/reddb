@@ -26,6 +26,8 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
 use super::{
     AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalDelete, ConditionalPut,
@@ -78,11 +80,16 @@ impl HttpBackendConfig {
 
 pub struct HttpBackend {
     config: HttpBackendConfig,
+    /// Longest time for one request. `None` waits as long as it takes.
+    request_limit: Option<Duration>,
 }
 
 impl HttpBackend {
     pub fn new(config: HttpBackendConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            request_limit: None,
+        }
     }
 
     fn url_for(&self, key: &str) -> String {
@@ -111,6 +118,10 @@ impl HttpBackend {
         let mut cmd = Command::new("curl");
         cmd.arg("-sS"); // silent + show errors
         cmd.arg("-w").arg("HTTPSTATUS:%{http_code}");
+        if let Some(limit) = self.request_limit {
+            cmd.arg("--max-time")
+                .arg(format!("{:.3}", limit.as_secs_f64()));
+        }
         for a in args {
             cmd.arg(a);
         }
@@ -350,6 +361,15 @@ impl RemoteBackend for AtomicHttpBackend {
 }
 
 impl AtomicRemoteBackend for AtomicHttpBackend {
+    fn with_request_limit(&self, limit: Duration) -> Option<Arc<dyn AtomicRemoteBackend>> {
+        Some(Arc::new(Self {
+            inner: HttpBackend {
+                config: self.inner.config.clone(),
+                request_limit: Some(limit),
+            },
+        }))
+    }
+
     fn object_version(
         &self,
         remote_key: &str,
@@ -488,6 +508,23 @@ fn urlencode_simple(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store accepts the connection and never answers.
+    #[test]
+    fn a_request_with_a_limit_does_not_wait_for_a_silent_store() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let address = silent.local_addr().expect("address");
+        let config =
+            HttpBackendConfig::new(format!("http://{address}")).with_conditional_writes(true);
+        let backend = AtomicHttpBackend::try_new(config)
+            .expect("conditional writes")
+            .with_request_limit(Duration::from_millis(300))
+            .expect("HTTP can limit a request");
+        let started = std::time::Instant::now();
+        let error = backend.object_version("leases/db").expect_err("no answer");
+        assert!(matches!(error, BackendError::Transport(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn url_for_strips_leading_slash() {
