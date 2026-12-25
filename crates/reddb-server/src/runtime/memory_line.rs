@@ -185,6 +185,20 @@ impl RedDBRuntime {
         self.check_memory_line_slowly(collection, growth)
     }
 
+    /// The same question from a short way, which leaves the refusal and its
+    /// message to the full executor.
+    pub(super) fn is_below_memory_line(&self, collection: &str, growth: u64) -> bool {
+        let counted = self.memory_accounting().admission_committed_bytes();
+        let accepted_until = self
+            .inner
+            .memory_line
+            .accepted_until
+            .load(Ordering::Acquire);
+        counted.saturating_add(growth) <= accepted_until
+            || super::impl_ddl::is_system_schema_name(collection)
+            || self.measure_memory_line(growth, false)
+    }
+
     #[cold]
     fn check_memory_line_slowly(&self, collection: &str, growth: u64) -> RedDBResult<()> {
         // The server's own records are small, and it needs them to work.
