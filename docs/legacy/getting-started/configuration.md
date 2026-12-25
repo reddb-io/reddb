@@ -96,7 +96,7 @@ hand.
 - `RUST_LOG` overrides `--log-level` when set (standard
   `tracing-subscriber::EnvFilter` syntax)
 - Fields stamped on every record when available: `conn_id`,
-  `tenant`, `query_len`, `transport`, `bind`, `peer`, `err`
+  `tenant`, `transport`, `bind`, `peer`, `err`
 
 ### Examples
 
@@ -130,7 +130,7 @@ red server --path ./data.rdb --no-log-file --log-format json
 
 ```json
 {"timestamp":"2026-04-17T13:42:01.123Z","level":"INFO","fields":{"transport":"wire","bind":"127.0.0.1:50080","message":"listener online"},"target":"reddb::wire::listener"}
-{"timestamp":"2026-04-17T13:42:05.456Z","level":"INFO","span":{"conn_id":7,"tenant":"acme","query_len":28,"name":"query"},"fields":{"message":"listener online"},"target":"reddb::runtime::impl_core"}
+{"timestamp":"2026-04-17T13:42:05.456Z","level":"INFO","span":{"conn_id":7,"tenant":"acme","name":"query"},"fields":{"message":"listener online"},"target":"reddb::runtime::impl_core"}
 ```
 
 Correlation via `jq`:

@@ -538,7 +538,12 @@ impl StatementExecutionFrame {
         identity_source: StatementIdentity<'_>,
     ) -> RedDBResult<Self> {
         let query = identity_source.text();
-        let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query) if statement_uses_result_cache(query) && !cold_cache_count(runtime, query));
+        let conn_id = current_connection_id();
+        // A transaction neither reads nor keeps answers: see `result_cache_safe`.
+        let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query)
+            if !runtime.inner.transaction_state.in_transaction(conn_id)
+                && statement_uses_result_cache(query)
+                && !cold_cache_count(runtime, query));
         let (cache_data_epoch, cache_revision) = match identity_source {
             StatementIdentity::Text(_) if uses_result_cache => runtime.result_cache_snapshot(),
             StatementIdentity::Text(_)
@@ -551,7 +556,6 @@ impl StatementExecutionFrame {
                 refuse_nested_as_of(query)?
             }
         }
-        let conn_id = current_connection_id();
         let tx_local_tenant = runtime.inner.transaction_state.local_tenant(conn_id);
         let tx_context = runtime.inner.transaction_state.context(conn_id);
         let mut own_xids = own_transaction_xids(tx_context.as_ref());
@@ -627,7 +631,8 @@ impl StatementExecutionFrame {
         };
         // Branch and tag references can move without changing the query text.
         // The result cache key does not include the resolved snapshot.
-        let cache_safe = !super::execution_context::UncachedResults::active()
+        let cache_safe = uses_result_cache
+            && !super::execution_context::UncachedResults::active()
             && !caller_policies_depend_on_time(runtime)
             && !runtime.has_masked_tables()
             && !runtime.has_subquery_policies()
