@@ -278,3 +278,63 @@ fn whole_rows_share_their_names() {
         assert_eq!(record.get("rkind"), Some(&Value::text("document")));
     }
 }
+
+#[test]
+fn points_and_nodes_share_their_names() {
+    use crate::storage::entity::{TimeSeriesData, TimeSeriesPointKind};
+    use std::collections::HashMap;
+
+    // The names come out of a map in another order each time.
+    let more = |value: i64| -> HashMap<String, Value> {
+        let names = ["created_at", "red_kind", "x", "y", "z"];
+        names
+            .map(|name| (name.to_string(), Value::Integer(value)))
+            .into()
+    };
+    let point = |value: f64| {
+        let mut entity = entity(RowData::new(vec![]));
+        entity.kind = EntityKind::TimeSeriesPoint(Box::new(TimeSeriesPointKind {
+            series: "things".into(),
+            metric: "cpu".into(),
+        }));
+        entity.data = EntityData::TimeSeries(Box::new(TimeSeriesData {
+            metric: "cpu".into(),
+            series_id: None,
+            timestamp_ns: 5,
+            value,
+            tags: HashMap::from([("host".to_string(), "a".to_string())]),
+            fields: more(3),
+        }));
+        entity
+    };
+    let node = |value: f64| {
+        let mut properties = more(3);
+        properties.insert("value".into(), Value::Float(value));
+        UnifiedEntity::graph_node(EntityId::new(7), "Host", "server", properties)
+    };
+    let readers: [fn(&UnifiedEntity) -> Option<UnifiedRecord>; 4] = [
+        |entity| runtime_table_record_from_entity(entity.clone()),
+        runtime_table_record_from_entity_ref,
+        |entity| runtime_any_record_from_entity(entity.clone()),
+        runtime_any_record_from_entity_ref,
+    ];
+    for (kind, first, second) in [
+        ("timeseries", point(1.0), point(2.0)),
+        ("graph_node", node(1.0), node(2.0)),
+    ] {
+        for read in readers {
+            let (first, second) = (read(&first).expect(kind), read(&second).expect(kind));
+            assert!(first.overflow().is_none() && second.overflow().is_none());
+            assert!(Arc::ptr_eq(
+                first.columnar_schema().expect("layout"),
+                second.columnar_schema().expect("layout")
+            ));
+            assert_eq!(fields(&first).len(), fields(&second).len());
+            assert_eq!(first.get("value"), Some(&Value::Float(1.0)));
+            assert_eq!(second.get("value"), Some(&Value::Float(2.0)));
+            // A field counts more than the time of the entry.
+            assert_eq!(second.get("created_at"), Some(&Value::Integer(3)));
+            assert_eq!(second.get("red_entity_type"), Some(&Value::text(kind)));
+        }
+    }
+}
