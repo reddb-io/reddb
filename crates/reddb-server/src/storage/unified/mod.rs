@@ -105,6 +105,7 @@ pub use segment::{
     ZoneColPred, ZoneColPredKind,
 };
 pub use segment_codec::{select_codecs, ColumnSemantics};
+pub(crate) use store::publication_fence::note_order;
 pub(crate) use store::DeferredStoreWalActions;
 pub use store::{StoreError, StoreStats, UnifiedStore, UnifiedStoreConfig};
 pub use ts_block_summary::{

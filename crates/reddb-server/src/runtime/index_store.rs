@@ -3282,7 +3282,9 @@ impl IndexStore {
     /// Shared across row admission and maintenance; exclusive across topology
     /// changes, including the snapshot used to backfill. Release before events.
     /// Lock order: row constraint -> topology -> reservation -> storage/index.
+    #[track_caller]
     pub(crate) fn collection_topology_lock(&self, collection: &str) -> std::sync::Arc<RwLock<()>> {
+        crate::storage::unified::note_order(std::panic::Location::caller());
         if let Some(lock) = self.topology.read().get(collection) {
             return std::sync::Arc::clone(lock);
         }

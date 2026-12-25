@@ -93,6 +93,45 @@ pub(crate) struct PublicationFence {
     collection_stripes: Box<[PaddedCollectionStripe]>,
 }
 
+/// Not for main: whether this thread holds the lock of any store.
+pub(crate) fn any_owned() -> bool {
+    THREAD_FENCES.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|entry| entry.exclusive_depth > 0 || entry.shared_depth > 0)
+    })
+}
+
+/// Not for main: write down who asks for a topology lock with a store locked.
+pub(crate) fn note_order(at: &std::panic::Location<'_>) {
+    static SEEN: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+    if !any_owned() {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match seen.iter_mut().find(|(line, _)| *line == at.line()) {
+        Some((_, count)) if *count >= 6 => return,
+        Some((_, count)) => *count += 1,
+        None => seen.push((at.line(), 1)),
+    }
+    drop(seen);
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let frames: Vec<String> = trace
+        .lines()
+        .filter_map(|line| line.trim().split_once(": ").map(|(_, name)| name))
+        .filter(|name| name.contains("reddb") && !name.contains("note_order"))
+        .map(|name| name.replace("reddb_server::", "").replace("{{closure}}", "{}"))
+        .take(14)
+        .collect();
+    let text = format!("{}:{} <- {}", at.file(), at.line(), frames.join(" <- "));
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&text, &mut hash);
+    let name = format!("/tmp/order/{:x}", std::hash::Hasher::finish(&hash));
+    let _ = std::fs::create_dir_all("/tmp/order");
+    let _ = std::fs::write(name, text + "
+");
+}
+
 impl std::fmt::Debug for PublicationFence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PublicationFence")
