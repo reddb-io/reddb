@@ -1,0 +1,432 @@
+//! Changes of a collection beside writes to it. With two orders of the same
+//! locks, some of these stopped the whole server for good (B-868).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use crate::application::entity::{CreateDocumentInput, DeleteEntityInput};
+use crate::application::ports::RuntimeEntityPort;
+use crate::catalog::CollectionModel;
+use crate::runtime::impl_kv::KvAtomicOps;
+use crate::{RedDBOptions, RedDBRuntime};
+use reddb_types::Value;
+
+const ROUNDS: u64 = 12;
+
+/// Statements are separated by `;`. The writers start after `before` and don't
+/// stop for `create` and `change`, which run in turn.
+struct Case {
+    name: &'static str,
+    before: &'static str,
+    create: &'static str,
+    change: &'static str,
+    write: fn(&RedDBRuntime, u64),
+}
+
+fn sql(runtime: &RedDBRuntime, text: &str) {
+    // Between a DROP and the next CREATE every write is refused.
+    for statement in text.split(';') {
+        let _ = runtime.execute_query(statement);
+    }
+}
+
+fn table(runtime: &RedDBRuntime, n: u64) {
+    let id = n % 40;
+    let statement = match n % 6 {
+        0 => format!("INSERT INTO d (id, v) VALUES ({id}, 'x')"),
+        1 => format!("UPDATE d SET v = 'y' WHERE id = {id}"),
+        2 => format!("UPDATE d SET v = 'z' WHERE id IN ({id}, {})", id + 1),
+        3 => format!(
+            "INSERT INTO d (id, v) VALUES ({id}, 'x') ON CONFLICT (id) DO UPDATE SET v = 'u'"
+        ),
+        4 => format!("BEGIN;UPDATE d SET v = 't' WHERE id = {id};COMMIT"),
+        _ => format!("DELETE FROM d WHERE id = {id}"),
+    };
+    sql(runtime, &statement);
+}
+
+fn few_rows(runtime: &RedDBRuntime, n: u64) {
+    let id = n % 3;
+    let statement = match n % 4 {
+        0 => format!("DELETE FROM d WHERE id = {id}"),
+        1 => format!("INSERT INTO d (id, v) VALUES ({id}, 'x')"),
+        _ => format!("UPDATE d SET v = 'y{n}' WHERE id = {id}"),
+    };
+    sql(runtime, &statement);
+}
+
+fn document(runtime: &RedDBRuntime, n: u64) {
+    let k = n % 40;
+    let statement = match n % 3 {
+        0 => format!(r#"INSERT INTO d DOCUMENT VALUES ({{"k":{k},"v":"x"}})"#),
+        1 => format!("UPDATE d SET v = 'y' WHERE k = {k}"),
+        _ => format!("DELETE FROM d WHERE k = {k}"),
+    };
+    sql(runtime, &statement);
+}
+
+fn key(runtime: &RedDBRuntime, n: u64) {
+    let k = n % 40;
+    let statement = match n % 6 {
+        0 => format!("DELETE FROM d WHERE key = 'k{k}'"),
+        1 => format!("UPDATE d SET value = 'u' WHERE key = 'k{k}'"),
+        2 => format!("BEGIN;KV PUT d.k{k} = 't';KV PUT d.k{} = 't';COMMIT", k + 1),
+        3 => format!("KV INCR d.n{k}"),
+        4 => format!("KV DELETE d.k{k}"),
+        _ => format!("KV PUT d.k{k} = 'x'"),
+    };
+    sql(runtime, &statement);
+}
+
+fn node(runtime: &RedDBRuntime, n: u64) {
+    let k = n % 40;
+    let statement = match n % 3 {
+        0 => format!("DELETE FROM d WHERE name = 'n{k}'"),
+        _ => format!("INSERT INTO d NODE (label, name) VALUES ('p', 'n{k}')"),
+    };
+    sql(runtime, &statement);
+}
+
+fn vector(runtime: &RedDBRuntime, n: u64) {
+    let k = n % 40;
+    let statement = match n % 3 {
+        0 => format!("DELETE FROM d WHERE content = 'n{k}'"),
+        _ => format!("INSERT INTO d VECTOR (dense, content) VALUES ([0.1, 0.2, 0.3, 0.4], 'n{k}')"),
+    };
+    sql(runtime, &statement);
+}
+
+fn cascade(runtime: &RedDBRuntime, n: u64) {
+    let id = n % 40;
+    let statement = match n % 3 {
+        0 => format!("INSERT INTO p (id) VALUES ({id})"),
+        1 => format!("INSERT INTO d (id, up) VALUES ({n}, {id})"),
+        _ => format!("DELETE FROM p WHERE id = {id}"),
+    };
+    sql(runtime, &statement);
+}
+
+fn table_and_vacuum(runtime: &RedDBRuntime, n: u64) {
+    match n % 7 {
+        0 => sql(runtime, "VACUUM d"),
+        _ => table(runtime, n),
+    }
+}
+
+/// HTTP and gRPC delete by number, without the lock that SQL statements take.
+fn delete_by_call(runtime: &RedDBRuntime, n: u64) {
+    let Some(rows) = runtime.db().store().get_collection("d") else {
+        return;
+    };
+    let rows = rows.query_all(|_| true);
+    if let Some(row) = rows.get(n as usize % rows.len().max(1)) {
+        let input = DeleteEntityInput {
+            collection: "d".into(),
+            id: row.id,
+        };
+        let _ = runtime.delete_entity(input);
+    }
+}
+
+fn row_by_call(runtime: &RedDBRuntime, n: u64) {
+    if n % 2 == 0 {
+        return delete_by_call(runtime, n);
+    }
+    let id = n % 400;
+    sql(
+        runtime,
+        &format!("INSERT INTO d (id, v) VALUES ({id}, 'x')"),
+    );
+}
+
+fn document_by_call(runtime: &RedDBRuntime, n: u64) {
+    if n % 2 == 0 {
+        return delete_by_call(runtime, n);
+    }
+    let _ = runtime.create_document(CreateDocumentInput {
+        collection: "d".into(),
+        body: crate::json::json!({"k": (n % 40) as i64}),
+        metadata: Vec::new(),
+        node_links: Vec::new(),
+        vector_links: Vec::new(),
+    });
+}
+
+/// The server answers, whatever the order in which the threads arrive.
+fn run(cases: &[Case]) {
+    for case in cases {
+        let name = case.name;
+        let directory = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(directory.path().join("d.rdb"))
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        let runtime = RedDBRuntime::with_options(options).expect("open");
+        let execute = move |runtime: &RedDBRuntime, statements: &str| {
+            for statement in statements.split(';').filter(|text| !text.is_empty()) {
+                let done = runtime.execute_query(statement);
+                done.unwrap_or_else(|error| panic!("{name}, {statement}: {error}"));
+            }
+        };
+        execute(&runtime, "CREATE TABLE other (id BIGINT PRIMARY KEY)");
+        execute(&runtime, case.before);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicU64::new(0));
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let (runtime, stop, writes) = (runtime.clone(), stop.clone(), writes.clone());
+                let write = case.write;
+                std::thread::spawn(move || {
+                    crate::runtime::mvcc::set_current_connection_id(1_000 + writer);
+                    let mut n = writer * 7;
+                    while !stop.load(Relaxed) {
+                        write(&runtime, n);
+                        writes.fetch_add(1, Relaxed);
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        let (finished, rounds) = mpsc::channel();
+        let (create, change) = (case.create, case.change);
+        let changes = std::thread::spawn(move || {
+            crate::runtime::mvcc::set_current_connection_id(2_000);
+            for round in 0..ROUNDS {
+                // Without the collection an INSERT creates it.
+                sql(&runtime, create);
+                std::thread::sleep(Duration::from_millis(30));
+                sql(&runtime, change);
+                execute(
+                    &runtime,
+                    &format!("INSERT INTO other (id) VALUES ({round})"),
+                );
+                finished.send(()).expect("round");
+            }
+        });
+        for round in 0..ROUNDS {
+            match rounds.recv_timeout(Duration::from_secs(60)) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("{name}: the server stopped in round {round}")
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        changes.join().expect(name);
+        stop.store(true, Relaxed);
+        for writer in writers {
+            writer.join().expect(name);
+        }
+        assert!(writes.load(Relaxed) > 0, "{name}");
+    }
+}
+
+const TABLE: &str = "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)";
+const INDEX: &str = "CREATE INDEX d_i ON d (v) USING BTREE;DROP INDEX d_i ON d;\
+    CREATE INDEX d_i ON d (v) USING HASH;DROP TABLE d";
+
+#[test]
+fn a_table() {
+    let case = |name, change| Case {
+        name,
+        before: "",
+        create: TABLE,
+        change,
+        write: table,
+    };
+    run(&[
+        case("DROP TABLE", "DROP TABLE d"),
+        case("DROP COLLECTION", "DROP COLLECTION d"),
+        case("TRUNCATE", "TRUNCATE TABLE d;DROP TABLE d"),
+        case(
+            "ALTER TABLE",
+            "ALTER TABLE d ADD COLUMN w INT DEFAULT 1;ALTER TABLE d DROP COLUMN w;DROP TABLE d",
+        ),
+        case("CREATE INDEX", INDEX),
+        Case {
+            write: table_and_vacuum,
+            ..case("VACUUM", INDEX)
+        },
+    ]);
+}
+
+/// A `DELETE` with events holds its row locks while an `UPDATE` waits for one.
+#[test]
+fn a_table_with_events() {
+    let events = "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT) WITH EVENTS TO q";
+    run(&[
+        Case {
+            name: "CREATE INDEX with events",
+            before: events,
+            create: "CREATE INDEX d_i ON d (v) USING BTREE",
+            change: "DROP INDEX d_i ON d",
+            write: few_rows,
+        },
+        Case {
+            name: "VERSIONED with events",
+            before: "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT) WITH EVENTS TO q;\
+                ALTER TABLE d SET VERSIONED = true",
+            create: "CREATE INDEX d_i ON d (v) USING BTREE",
+            change: "DROP INDEX d_i ON d",
+            write: few_rows,
+        },
+    ]);
+}
+
+#[test]
+fn a_versioned_table() {
+    run(&[Case {
+        name: "VERSIONED",
+        before: "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT);ALTER TABLE d SET VERSIONED = true",
+        create: "CREATE INDEX d_i ON d (v) USING BTREE",
+        change: "DROP INDEX d_i ON d",
+        write: table,
+    }]);
+}
+
+#[test]
+fn documents() {
+    run(&[
+        Case {
+            name: "DROP DOCUMENT",
+            before: "",
+            create: "CREATE DOCUMENT d",
+            change: "DROP DOCUMENT d",
+            write: document,
+        },
+        Case {
+            name: "DROP COLLECTION",
+            before: "",
+            create: "CREATE DOCUMENT d",
+            change: "DROP COLLECTION d",
+            write: document,
+        },
+    ]);
+}
+
+#[test]
+fn keys_nodes_and_vectors() {
+    run(&[
+        Case {
+            name: "DROP KV",
+            before: "",
+            create: "CREATE KV d",
+            change: "DROP KV d",
+            write: key,
+        },
+        Case {
+            name: "CREATE INDEX on keys",
+            before: "",
+            create: "CREATE KV d",
+            change: "CREATE INDEX d_i ON d (value) USING HASH;DROP INDEX d_i ON d;DROP KV d",
+            write: key,
+        },
+        Case {
+            name: "DROP GRAPH",
+            before: "",
+            create: "CREATE GRAPH d",
+            change: "DROP GRAPH d",
+            write: node,
+        },
+        Case {
+            name: "DROP VECTOR",
+            before: "",
+            create: "CREATE VECTOR d DIM 4",
+            change: "DROP VECTOR d",
+            write: vector,
+        },
+    ]);
+}
+
+/// Both writes create their collection. The transaction already holds the
+/// store lock then, and the other one waits for it.
+#[test]
+fn a_transaction_creates_a_collection_beside_another_write() {
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("d.rdb"));
+    let runtime = RedDBRuntime::with_options(options).expect("open");
+    let (start, started) = mpsc::channel();
+    let other = {
+        let runtime = runtime.clone();
+        std::thread::spawn(move || {
+            started.recv().expect("start");
+            runtime
+                .execute_query("KV PUT first.k = 1")
+                .expect("first write");
+        })
+    };
+    let (finished, done) = mpsc::channel();
+    let transaction = std::thread::spawn(move || {
+        let locks = runtime.locks_before_keys("second");
+        let _held = locks.lock();
+        let store = runtime.db().store();
+        let _store = store.vault_publication_lock.lock();
+        start.send(()).expect("start");
+        std::thread::sleep(Duration::from_millis(300));
+        KvAtomicOps::new(&runtime)
+            .set_holding_key(
+                CollectionModel::KV,
+                "second",
+                "k",
+                Value::Integer(1),
+                None,
+                &[],
+                false,
+                Vec::new(),
+            )
+            .expect("write of the transaction");
+        finished.send(()).expect("end");
+    });
+    if done.recv_timeout(Duration::from_secs(60)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        panic!("the server stopped");
+    }
+    transaction.join().expect("transaction");
+    other.join().expect("other write");
+}
+
+#[test]
+fn a_cascade() {
+    let case = |name, change| Case {
+        name,
+        before: "CREATE TABLE p (id BIGINT PRIMARY KEY)",
+        create: "CREATE TABLE d (id BIGINT PRIMARY KEY, up BIGINT, \
+            FOREIGN KEY (up) REFERENCES p (id) ON DELETE CASCADE)",
+        change,
+        write: cascade,
+    };
+    run(&[
+        case("DROP TABLE", "DROP TABLE d"),
+        case(
+            "CREATE INDEX",
+            "CREATE INDEX d_i ON d (up) USING BTREE;DROP INDEX d_i ON d;DROP TABLE d",
+        ),
+    ]);
+}
+
+#[test]
+fn calls_without_sql() {
+    let rows = |name, change| Case {
+        name,
+        before: "",
+        create: TABLE,
+        change,
+        write: row_by_call,
+    };
+    let documents = |name, change| Case {
+        name,
+        before: "",
+        create: "CREATE DOCUMENT d",
+        change,
+        write: document_by_call,
+    };
+    run(&[
+        documents("DROP DOCUMENT", "DROP DOCUMENT d"),
+        documents("DROP COLLECTION", "DROP COLLECTION d"),
+        rows("DROP TABLE", "DROP TABLE d"),
+        rows("TRUNCATE", "TRUNCATE TABLE d;DROP TABLE d"),
+        rows("CREATE INDEX", INDEX),
+        rows(
+            "ALTER TABLE",
+            "ALTER TABLE d ENABLE TENANCY ON (v);ALTER TABLE d DISABLE TENANCY;DROP TABLE d",
+        ),
+    ]);
+}
