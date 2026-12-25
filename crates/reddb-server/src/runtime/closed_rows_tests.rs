@@ -34,8 +34,9 @@ fn check_five(server: &Server, connection: u64, expected: &[i64], listed: bool, 
             "{step}: {condition}"
         );
     }
+    // Without `v = 5` the row can still be there with another value.
     let (found, by_list) = read(server, connection, "id = 5");
-    assert_eq!(found.len(), usize::from(expected.contains(&5)), "{step}");
+    assert!(!expected.contains(&5) || found == [5], "{step}: {found:?}");
     assert_eq!(by_list, listed, "{step}: id = 5");
 }
 
