@@ -462,10 +462,23 @@ impl UnifiedStore {
             {
                 return Ok(None);
             }
+            // Before the tree map: a checkpoint waits for whoever holds the map,
+            // and may have locked this base by then. One that replaces the
+            // base after this look finds another highest ID and does without
+            // the preparation.
+            let Some(base_max_id) = manager
+                .backing_source()
+                .and_then(|src| src.max_entity_id())
+                .map(|id| id.raw())
+            else {
+                return Ok(None);
+            };
             // Match publication's lock order. It holds the tree map for writing
-            // while it replaces checkpoint versions.
+            // while it replaces checkpoint versions. It reads the versions
+            // when it asks for the map, so do not queue behind a writer of
+            // them that waits for the checkpoint.
             let trees = self.sparse_delta_trees();
-            let versions = self.checkpoint_versions.read();
+            let versions = self.checkpoint_versions.read_recursive();
             let Some(previous) = versions.get(collection) else {
                 return Ok(None);
             };
@@ -521,13 +534,6 @@ impl UnifiedStore {
                     ));
                 }
             }
-            let Some(base_max_id) = manager
-                .backing_source()
-                .and_then(|src| src.max_entity_id())
-                .map(|id| id.raw())
-            else {
-                return Ok(None);
-            };
             let snapshot_revisions = manager.checkpoint_revisions();
             let Some(mutated) = manager.checkpoint_mutations_since(&previous.segments) else {
                 return Ok(None);
