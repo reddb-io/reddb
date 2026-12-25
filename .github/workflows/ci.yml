@@ -12,8 +12,8 @@ defaults:
   run:
     shell: bash
 jobs:
-  pieces:
-    name: Tests of the prepared delta
+  mutation:
+    name: Seven tests without the prepared work
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -26,17 +26,32 @@ jobs:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - run: cargo fmt --all -- --check
-      - name: One definition beside a table with a long log, five times
+      - name: As they are, all green
         run: |
-          for i in 1 2 3 4 5; do
-            cargo test --locked -p reddb-io-server --lib -- bounded_cold_create --nocapture > ddl.txt 2>&1 || bad=1
-            { grep -E -A8 "FAILED|panicked at|test result|^error" ddl.txt || true; } | cut -c1-600 | head -40
+          cargo test --locked -p reddb-io-server --lib --no-run 2>&1 | tail -3
+          for t in b114b2_offlock_overflow_prewrite_attaches_and_reopens_clean b114b2_superseded_and_registry_reclaimed_prewritten_pages_stay_clean b114b2_crash_recovery_reclaims_unfinished_prewritten_overflow_epoch a_catalog_change_gets_past_a_checkpoint_that_prepares_large_rows prepared_work_is_used_although_other_transactions_are_open a_row_that_changes_after_the_check_is_published_with_its_change prepared_work_and_an_update_that_is_logged_and_not_yet_committed; do
+            timeout 600 cargo test --locked -p reddb-io-server --lib -- "$t" > one.txt 2>&1 || bad=1
+            echo "$t: $(grep 'test result' one.txt | head -1)"
+            grep -q "test result: ok. [1-9]" one.txt || { bad=1; grep -A6 "panicked at" one.txt | cut -c1-500 | head -12 || true; }
           done
           [ -z "${bad:-}" ]
-      - name: Tests of the prepared delta and of the slices
+      - name: Without the prepared work, each one red
         if: ${{ !cancelled() }}
         run: |
-          cargo test --locked -p reddb-io-server --lib -- a_catalog_change_gets_past b114b2_ a_row_that_changes_after_the_check prepared_work_ checkpoint_slices > tests.txt 2>&1 || bad=1
-          { grep -E -A8 "FAILED|panicked at|test result|^error" tests.txt || true; } | cut -c1-600 | head -150
+          python3 - <<'E'
+          import pathlib
+          p = pathlib.Path("crates/reddb-server/src/storage/unified/store/paced_primary.rs")
+          t = p.read_text(encoding="utf-8")
+          a = "        self.publish_deltas_in_slices()?;\n"
+          assert t.count(a) == 1
+          p.write_text(t.replace(a, a + "        if std::hint::black_box(true) {\n            return Ok(None);\n        }\n"), encoding="utf-8")
+          E
+          git diff --stat
+          cargo test --locked -p reddb-io-server --lib --no-run 2>&1 | tail -3
+          for t in b114b2_offlock_overflow_prewrite_attaches_and_reopens_clean b114b2_superseded_and_registry_reclaimed_prewritten_pages_stay_clean b114b2_crash_recovery_reclaims_unfinished_prewritten_overflow_epoch a_catalog_change_gets_past_a_checkpoint_that_prepares_large_rows prepared_work_is_used_although_other_transactions_are_open a_row_that_changes_after_the_check_is_published_with_its_change prepared_work_and_an_update_that_is_logged_and_not_yet_committed; do
+            timeout 600 cargo test --locked -p reddb-io-server --lib -- "$t" > one.txt 2>&1 || true
+            echo "$t: $(grep 'test result' one.txt | head -1)"
+            grep -A3 "panicked at" one.txt | cut -c1-400 | head -4 || true
+            grep -q "test result: FAILED" one.txt || { bad=1; echo "NOT RED: $t"; tail -5 one.txt; }
+          done
           [ -z "${bad:-}" ]
