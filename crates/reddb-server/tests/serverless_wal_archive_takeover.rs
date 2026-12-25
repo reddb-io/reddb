@@ -71,6 +71,33 @@ fn wait_archived(runtime: &RedDBRuntime, remote_key: &str) {
     }
 }
 
+/// The marks of a log belong to that file. The archive has the records alone,
+/// so a restored log gets marks of its own.
+fn assert_archived_without_marks(folder: &Path, remote_key: &str) {
+    let log = reddb_file::layout::unified_wal_path(&folder.join("data.rdb"));
+    let bytes = std::fs::read(&log).expect("log");
+    let header = bytes[..reddb_file::WAL_FILE_HEADER_BYTES].try_into();
+    let header = reddb_file::decode_wal_file_header(&header.expect("header")).expect("header");
+    assert!(header.marked, "the writer marks its log");
+    let segments = LocalBackend.list(&reddb_file::serverless_wal_prefix(remote_key));
+    let segments = segments.expect("list WAL").into_iter();
+    let mut records = 0;
+    for key in segments.filter(|key| key.ends_with(".seg")) {
+        let segment = std::fs::read(&key).expect("segment");
+        let segment = reddb_file::decode_serverless_wal_segment(&segment).expect("segment");
+        for frame in segment.frames {
+            let version = segment.header.wal_format_version;
+            let (_, frame) =
+                reddb_file::decode_main_wal_record_frame(&mut frame.as_slice(), version, 1)
+                    .expect("record")
+                    .expect("record");
+            assert!(!reddb_file::is_wal_wave_mark(&frame), "a mark in {key}");
+            records += 1;
+        }
+    }
+    assert!(records > 5, "{records} records");
+}
+
 #[test]
 fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
     // LocalBackend uses filesystem paths as object keys. A key is
@@ -103,6 +130,7 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
             .expect("insert");
     }
     wait_archived(&a, &remote_key);
+    assert_archived_without_marks(&root.path().join("a"), &remote_key);
 
     // The successor restores while A still holds the lease.
     let (b, plan_b) = boot(&root.path().join("b"), &remote_key);
