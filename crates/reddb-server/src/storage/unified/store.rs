@@ -449,6 +449,9 @@ pub struct UnifiedStore {
     /// Rows background maintenance changed in each collection since the last
     /// checkpoint, which it must not outrun: see `maintenance_allowance`.
     maintenance_spent: parking_lot::Mutex<HashMap<String, checkpoint_delta::MaintenanceSpend>>,
+    /// Saved rows changed in each collection since its last checkpoint, as
+    /// counted last: see `delta_room`.
+    saved_rows_changed: parking_lot::Mutex<HashMap<String, checkpoint_delta::SavedRowsChanged>>,
     /// When `collection_outgrowing_its_delta` last looked, and when a
     /// checkpoint was last taken, and warned about, for that reason (unix ms).
     delta_sampled_ms: std::sync::atomic::AtomicU64,

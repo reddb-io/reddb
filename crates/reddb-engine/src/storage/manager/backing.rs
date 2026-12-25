@@ -1235,6 +1235,11 @@ impl SegmentManager {
             .unwrap_or_default()
     }
 
+    /// The highest row ID in the published base.
+    pub fn backing_max_entity_id(&self) -> Option<u64> {
+        self.backing.read().as_ref()?.max_entity_id
+    }
+
     /// How many rows [`Self::backing_removed_rows`] lists.
     pub fn backing_removed_count(&self) -> usize {
         self.backing
