@@ -4,11 +4,11 @@ For each program a new primary (2 cores), a new replica (1 core) and a client wi
 INSERTs, of UPDATEs by key, and of a mix (30% UPDATE, 20% INSERT, 50% reads by key), rows of about 100 bytes in 16 tables. At the end the replica must have the same
 rows. The size of the replication log is read five times a second; a cleanup is where it gets smaller.
 Loopback, made-up data."""
-import json, os, re, secrets, shutil, statistics, subprocess, sys, threading, time, urllib.request
+import datetime, json, os, re, secrets, shutil, statistics, subprocess, sys, threading, time, urllib.request
 
 CLIENT = os.path.abspath(sys.argv[1])
 PROGRAMS = [a.split("=", 1) for a in sys.argv[2:]]
-PORT, ROWS, TABLES, WARM, SECONDS = 16300, 5_000, 16, 3, int(os.environ.get("SECONDS_EACH", "60"))
+PORT, ROWS, TABLES, WARM, SECONDS, MIX_SECONDS = 16300, 5_000, 16, 3, int(os.environ.get("SECONDS_EACH", "60")), int(os.environ.get("MIX_SECONDS", "110"))
 WORK = os.path.abspath(os.environ.get("WORK", "work-log"))
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}
 
@@ -82,6 +82,30 @@ def cpu(process):
 
 
 RESULTS = []
+
+
+def report(lines, shorter):
+    """Everything that happened, by the clock: stops of the clients, cleanups of the log, saves of the server."""
+    events = []
+    for line in lines:
+        if line.startswith("STOP "):
+            at, count, longest, reads, updates, inserts = map(int, line.split()[1:])
+            if longest >= 30:
+                events.append((at, f"CLIENTS {count} waited, longest {longest} ms ({reads} reads, {updates} UPDATEs, {inserts} INSERTs)"))
+    for at, a, b in shorter:
+        events.append((at, f"CLEANUP {a / 1e6:.1f} -> {b / 1e6:.1f} MB"))
+    began = min([at for at, _ in events], default=0) - 5000
+    for line in open(f"{WORK}/primary.log", errors="replace"):
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+        if "checkpoint" in line and re.match(r"\d{4}-", line):
+            at = datetime.datetime.fromisoformat(line[:26].rstrip("Z") + "+00:00").timestamp() * 1000
+            if at >= began:
+                events.append((at, "SERVER " + line[28:900]))
+    events.sort()
+    for at, what in events[:120]:
+        print("  EVENT", datetime.datetime.fromtimestamp(at / 1000, datetime.timezone.utc).strftime("%H:%M:%S.%f")[:-3], what, flush=True)
+
+
 # changes, inserts; the rest are reads by key.
 STEPS = (("INSERT", "0,100"), ("UPDATE", "100,0"), ("MIXED", "30,20"))
 for turn, (name, red) in enumerate(PROGRAMS):
@@ -99,16 +123,19 @@ for turn, (name, red) in enumerate(PROGRAMS):
     time.sleep(2)
     first = ROWS + 1
     for step, load in STEPS:
-        sizes, going = [log_size()], threading.Event()
+        sizes, going, shorter = [log_size()], threading.Event(), []
+        seconds = MIX_SECONDS if step == "MIXED" else SECONDS
 
         def watch():
-            while not going.wait(.2):
+            while not going.wait(.01):
                 sizes.append(log_size())
+                if sizes[-1] < sizes[-2]:
+                    shorter.append((time.time() * 1000, sizes[-2], sizes[-1]))
 
         watcher = threading.Thread(target=watch)
         watcher.start()
         before, bytes_before = (cpu(primary), cpu(replica)), written(primary)
-        done = subprocess.run(["taskset", "-c", "3", CLIENT, f"127.0.0.1:{PORT + 2}", load, "48", str(WARM), str(SECONDS), str(ROWS), str(first), str(TABLES)],
+        done = subprocess.run(["taskset", "-c", "3", CLIENT, f"127.0.0.1:{PORT + 2}", load, "48", str(WARM), str(seconds), str(ROWS), str(first), str(TABLES)],
                               env=dict(ENV, FORM="$1"), capture_output=True, text=True)
         used = [round(b - a, 1) for a, b in zip(before, (cpu(primary), cpu(replica)))]
         bytes_used = [b - a for a, b in zip(bytes_before, written(primary))]
@@ -116,17 +143,19 @@ for turn, (name, red) in enumerate(PROGRAMS):
         watcher.join()
         lines = done.stdout.split("\n")
         counts = [int(l) for l in lines if l.strip().isdigit()]
-        if done.returncode or len(counts) < SECONDS:
+        if done.returncode or len(counts) < seconds:
             raise SystemExit("the client failed " + (done.stdout + done.stderr)[-800:] + open(f"{WORK}/primary.log", errors="replace").read()[-1500:])
         steps = [b - a for a, b in zip(counts, counts[1:])]
         last = json.loads([l for l in lines if l.startswith("{")][-1])
         kind = 2 if step == "INSERT" else 1
         RESULTS.append((name, step, result := dict(
             per_s=sum(steps) // len(steps), worst_second=min(steps), worst_5s=min(sum(steps[i:i + 5]) for i in range(len(steps) - 4)) // 5,
-            p99_ms=last["p99_us"][kind] / 1000, longest_ms=round(last["longest_us"][kind] / 1000), cpu_s=used, cpu_us=round(used[0] * 1e6 / last["all"]), written=round(bytes_used[0] / last["all"]), to_disk=round(bytes_used[1] / last["all"]),
+            p99_ms=last["p99_us"][kind] / 1000, p999_ms=last["p999_us"][kind] / 1000, longest_ms=round(last["longest_us"][kind] / 1000),
+            all_kinds={what: last[what + "_us"] for what in ("p50", "p99", "p999", "longest")}, cpu_s=used, cpu_us=round(used[0] * 1e6 / last["all"]), written=round(bytes_used[0] / last["all"]), to_disk=round(bytes_used[1] / last["all"]),
             cleanups=sum(b < a for a, b in zip(sizes, sizes[1:])), log_mb_most=round(max(sizes) / 1e6, 1), log_mb_end=round(sizes[-1] / 1e6, 1))))
         print("CASE", turn, name, step, json.dumps(result), flush=True)
         print("SECONDS", steps, flush=True)
+        report(lines, shorter)
         first += last["all"]
         equal("after " + step)
     text = [re.sub(r"\x1b\[[0-9;]*m", "", l).strip()[:300] for who in ("primary", "replica") for l in open(f"{WORK}/{who}.log", errors="replace") if " WARN" in l or " ERROR" in l]
@@ -136,9 +165,9 @@ for turn, (name, red) in enumerate(PROGRAMS):
         process.wait()
 print("END", flush=True)
 for step, _ in STEPS:
-    for what in ("per_s", "worst_5s", "cpu_us", "written", "to_disk", "longest_ms", "cleanups", "log_mb_most"):
+    for what in ("per_s", "worst_5s", "cpu_us", "written", "to_disk", "p99_ms", "p999_ms", "longest_ms", "cleanups", "log_mb_most"):
         by = {name: [f[what] for n, s, f in RESULTS if n == name and s == step] for name, _ in PROGRAMS}
-        print("TOTAL", step, what, "  ".join(f"{n}: {sum(v) / len(v):.0f} {v}" for n, v in by.items()), flush=True)
+        print("TOTAL", step, what, "  ".join(f"{n}: {sum(v) / len(v):.1f} {v}" for n, v in by.items()), flush=True)
         if {"old", "new"} <= set(by) and all(by["old"]):
             pairs = [100 * (b / a - 1) for a, b in zip(by["old"], by["new"])]
             print("  new against old, pair by pair:", " ".join(f"{x:+.1f}%" for x in pairs), f"median {statistics.median(pairs):+.1f}%",

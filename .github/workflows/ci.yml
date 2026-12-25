@@ -39,10 +39,10 @@ jobs:
           chmod +x red-*; sha256sum red-*
           lscpu | grep "Model name"; df -h . | tail -1
       - name: INSERT, UPDATE and a mix with 48 connections, six pairs
-        env: { WORK: "${{ inputs.files == 'memory' && '/dev/shm/work-log' || 'work-log' }}", SECONDS_EACH: "${{ inputs.files == 'memory' && '60' || '150' }}" }
+        env: { WORK: "${{ inputs.files == 'memory' && '/dev/shm/work-log' || 'work-log' }}", SECONDS_EACH: "${{ inputs.files == 'memory' && '60' || '150' }}", MIX_SECONDS: "${{ inputs.files == 'memory' && '110' || '150' }}" }
         run: |
           set -euo pipefail
           O=old=./red-old; N=new=./red-new
-          timeout 9600 python3 -u .github/rights/replog.py ./forms $O $N $N $O $O $N $N $O $O $N $N $O > all.txt 2>&1 || { tail -40 all.txt | cut -c1-1500; exit 1; }
-          cut -c1-900 all.txt
+          timeout 11000 python3 -u .github/rights/replog.py ./forms $O $N $N $O $O $N $N $O $O $N $N $O > all.txt 2>&1 || { tail -40 all.txt | cut -c1-1500; exit 1; }
+          cut -c1-1100 all.txt
           grep -q '^TOTAL MIXED' all.txt

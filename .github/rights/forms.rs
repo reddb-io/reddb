@@ -137,6 +137,7 @@ fn main() {
                     }
                 }
                 let (mut all, mut waits, mut turn) = (0u64, [Vec::new(), Vec::new(), Vec::new()], k << 40);
+                let mut slow: Vec<(u64, u64, u8)> = Vec::new();
                 while phase.load(SeqCst) < 2 {
                     turn += 1;
                     let (dice, table) = (mix(turn ^ 0x55AA) % 100, mix(turn ^ 0x3333) % tables);
@@ -149,10 +150,15 @@ fn main() {
                     all += 1;
                     done.fetch_add(1, SeqCst);
                     if before == 1 && phase.load(SeqCst) == 1 {
-                        waits[kind as usize].push(began.elapsed().as_nanos() as u64);
+                        let waited = began.elapsed().as_nanos() as u64;
+                        waits[kind as usize].push(waited);
+                        if waited > 20_000_000 {
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+                            slow.push((now, waited / 1_000_000, kind));
+                        }
                     }
                 }
-                (all, waits)
+                (all, waits, slow)
             })
         })
         .collect();
@@ -166,12 +172,29 @@ fn main() {
     }
     phase.store(2, SeqCst);
     let (mut all, mut waits) = (0, [Vec::new(), Vec::new(), Vec::new()]);
+    let mut slow = Vec::new();
     for thread in threads {
-        let (count, mine) = thread.join().unwrap();
+        let (count, mine, late) = thread.join().unwrap();
+        slow.extend(late);
         all += count;
         for (to, from) in waits.iter_mut().zip(mine) {
             to.extend(from);
         }
+    }
+    // Statements above 20 ms that ended within 50 ms of each other are one stop:
+    // its end, how many, the longest, and how many of each kind.
+    slow.sort_unstable();
+    let mut stops: Vec<(u64, u64, u64, [u64; 3])> = Vec::new();
+    for (at, ms, kind) in slow {
+        if stops.last().is_none_or(|stop| at > stop.0 + 50) {
+            stops.push((at, 0, 0, [0; 3]));
+        }
+        let stop = stops.last_mut().unwrap();
+        (stop.0, stop.1, stop.2) = (at, stop.1 + 1, stop.2.max(ms));
+        stop.3[kind as usize] += 1;
+    }
+    for (at, count, longest, kinds) in stops {
+        println!("STOP {at} {count} {longest} {} {} {}", kinds[0], kinds[1], kinds[2]);
     }
     // What a request waits on average that arrives at a random moment: every
     // connection sends one statement after the other, so a wait of t counts t times.
