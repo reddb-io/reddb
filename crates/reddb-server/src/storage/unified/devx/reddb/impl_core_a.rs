@@ -1224,6 +1224,15 @@ impl RedDB {
     /// shutdown / checkpoint paths where the runtime decides whether
     /// the remote upload is allowed (lease, dry-run, read-only).
     pub fn flush_local_only(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.flush_local_only_with(Default::default())
+    }
+
+    /// `flush_local_only`, which may leave a collection a reader holds where
+    /// the previous checkpoint published it.
+    pub(crate) fn flush_local_only_with(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if self.options.read_only {
             return Ok(());
         }
@@ -1244,7 +1253,7 @@ impl RedDB {
                 "acquired publication lock"
             );
         }
-        self.flush_local_data(false, None, Default::default(), None)?;
+        self.flush_local_data(false, None, deferral, None)?;
         self.finish_local_flush()
     }
 
