@@ -91,22 +91,12 @@ impl RedDBRuntime {
             ));
         }
 
-        if self.find_tree(&query.collection, &query.name)?.is_some() {
-            if query.if_not_exists {
-                return Ok(RuntimeQueryResult::ok_message(
-                    raw_query.to_string(),
-                    &format!("tree '{}.{}' already exists", query.collection, query.name),
-                    "create",
-                ));
+        let created = self.change_tree(&query.collection, &query.name, |_| {
+            // Only when its turn has come: another client may just have made it.
+            if self.find_tree(&query.collection, &query.name)?.is_some() {
+                return Ok(None);
             }
-            return Err(RedDBError::Query(format!(
-                "tree '{}.{}' already exists",
-                query.collection, query.name
-            )));
-        }
-        self.free_tree_name(&query.collection, &query.name)?;
-
-        let root_id = self.with_versioned_graph_insert(|| {
+            self.free_tree_name(&query.collection, &query.name)?;
             let root = self.create_node_unchecked(self.build_tree_create_node_input(
                 &query.collection,
                 &query.name,
@@ -142,8 +132,19 @@ impl RedDBRuntime {
             db.persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             step();
-            Ok(root.id)
+            Ok(Some(root.id))
         })?;
+        let Some(root_id) = created else {
+            let exists = format!("tree '{}.{}' already exists", query.collection, query.name);
+            if query.if_not_exists {
+                return Ok(RuntimeQueryResult::ok_message(
+                    raw_query.to_string(),
+                    &exists,
+                    "create",
+                ));
+            }
+            return Err(RedDBError::Query(exists));
+        };
         self.note_table_write(&query.collection);
         // Issue #120 — surface the tree name in the schema-vocabulary,
         // scoped to its parent collection. Trees behave like an
@@ -2940,6 +2941,42 @@ mod tests {
         assert_eq!(rows.len(), 1 + 2 * 4 * 8);
         drop(runtime);
         assert_eq!(shape(&open_in(directory.path()), "g"), (tree, rows));
+    }
+
+    /// The first tree also makes the graph.
+    #[test]
+    fn many_clients_make_one_tree_of_a_name() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = open_in(directory.path());
+        let start = std::sync::Barrier::new(4);
+        for round in 0..20 {
+            let make = |client: u64| {
+                crate::runtime::impl_core::set_current_connection_id(50 + client);
+                let wanted = if client == 0 { "IF NOT EXISTS " } else { "" };
+                let sql = format!(
+                    "CREATE TREE {wanted}org IN g{round} ROOT LABEL company MAX_CHILDREN 3"
+                );
+                start.wait();
+                let answer = runtime.execute_query(&sql);
+                match answer {
+                    Ok(answer) => {
+                        usize::from(answer.result.columns.contains(&"root_id".to_string()))
+                    }
+                    Err(error) => {
+                        assert!(error.to_string().contains("already exists"), "{error}");
+                        0
+                    }
+                }
+            };
+            let created: usize = std::thread::scope(|scope| {
+                let clients: Vec<_> = (0..4).map(|n| scope.spawn(move || make(n))).collect();
+                clients.into_iter().map(|c| c.join().expect("client")).sum()
+            });
+            let graph = format!("g{round}");
+            let definitions = runtime.db().tree_definitions_named(&graph, "org");
+            assert_eq!((created, definitions.len()), (1, 1), "{graph}");
+            assert_eq!(shape(&runtime, &graph).1.len(), 1, "{graph}");
+        }
     }
 
     /// A replica gets each command as one change, and has the same rows then.
