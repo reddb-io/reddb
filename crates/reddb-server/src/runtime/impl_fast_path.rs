@@ -2827,6 +2827,53 @@ impl RedDBRuntime {
         plan: &FastPointLookupPlan,
         raw_param: &Value,
         values_capacity: usize,
+        build_row: F,
+    ) -> Option<(Vec<T>, u64)>
+    where
+        F: FnMut(&crate::storage::UnifiedEntity, &crate::storage::RowData, Vec<Value>) -> T,
+    {
+        let found =
+            self.execute_fast_point_lookup_by_key(plan, raw_param, values_capacity, build_row)?;
+        // After the read: what was stored meanwhile is seen here.
+        if matches!(plan.source, FastPointLookupSource::Document { .. })
+            && self.may_have_equal_documents_elsewhere(plan, raw_param)
+        {
+            return None;
+        }
+        Some(found)
+    }
+
+    /// Whether the index has an entry for an equal value of another type:
+    /// `"5"` beside `5`. The lookup reads one key only.
+    fn may_have_equal_documents_elsewhere(
+        &self,
+        plan: &FastPointLookupPlan,
+        raw_param: &Value,
+    ) -> bool {
+        use super::query_exec::{ColumnHolds, EqualKeys};
+        let own = encode_stack_hash_key(raw_param);
+        let has_entry = |key: &[u8]| {
+            own.as_ref().is_none_or(|own| own.as_bytes() != key)
+                && self.index_store_ref().hash.entries_at_most(
+                    &plan.table,
+                    &plan.hash_index_name,
+                    key,
+                    1,
+                ) != Some(0)
+        };
+        match raw_param {
+            Value::Boolean(true) => has_entry(b"true"),
+            Value::Boolean(false) => has_entry(b"false"),
+            literal => EqualKeys::of(ColumnHolds::WhatADocumentCan, literal)
+                .is_some_and(|keys| keys.into_iter().any(|key| has_entry(key.as_ref()))),
+        }
+    }
+
+    fn execute_fast_point_lookup_by_key<T, F>(
+        &self,
+        plan: &FastPointLookupPlan,
+        raw_param: &Value,
+        values_capacity: usize,
         mut build_row: F,
     ) -> Option<(Vec<T>, u64)>
     where

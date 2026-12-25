@@ -221,6 +221,8 @@ DELETE FROM orders WHERE id IN (2, 3);
 - **Queries don't use an index on a nested name such as `meta.level` if an older version made
   it.** The answers are right, and a `UNIQUE` index still refuses duplicates. To make the
   queries fast, drop the index and create it again.
+- **A `UNIQUE` index on a field of documents keeps the number `5` and the text `"5"` apart**,
+  although `=` finds both. It accepts one document with each of them.
 - **Comparisons with a date, a decimal or another typed column have some limits.** RedDB reads
   text next to such a column as a value of its type. Text without a time zone is UTC, and a
   date alone is its midnight. Text that the type can't hold, such as `created < 'yesterday'`,
