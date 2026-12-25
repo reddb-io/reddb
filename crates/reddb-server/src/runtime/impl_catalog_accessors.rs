@@ -293,6 +293,13 @@ impl RedDBRuntime {
             self.try_reserve_query_buffer(staging_budget)
         };
         checkpoint_phase(started, "prepare_primary");
+        eprintln!(
+            "PROBE begin budget={staging_budget} total={} used={} owned={} reserved={} volume={is_volume_delta}",
+            accounting.budget().resolved_bytes,
+            accounting.total_used_bytes(),
+            store.vault_publication_lock.is_owned_by_current_thread(),
+            staged.is_some()
+        );
         let (prepared, _reservation) = match staged {
             Some(guard) => match store.prepare_paced_primary(staging_budget)? {
                 Some(prepared) => (Some(prepared), Some(guard)),
@@ -300,6 +307,12 @@ impl RedDBRuntime {
             },
             None => (None, None),
         };
+        eprintln!(
+            "PROBE copied={} ms={} {:?}",
+            prepared.is_some(),
+            started.elapsed().as_millis(),
+            store.paced_primary_telemetry()
+        );
         // Scans of the tables this checkpoint will write are waited for here,
         // while nobody waits on the checkpoint. A caller that already holds
         // the publication lock has others waiting on it and does not wait.
