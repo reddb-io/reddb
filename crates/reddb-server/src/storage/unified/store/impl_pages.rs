@@ -5380,6 +5380,8 @@ mod checkpoint_work_tests {
         const BASE_ROWS: u64 = 2_048;
         const WAL_ROWS: u64 = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
         const PAYLOAD_BYTES: usize = 1_024;
+        // Many rows, and still far less than the memory limit.
+        const WAL_PAYLOAD_BYTES: usize = 64;
 
         let directory = tempfile::tempdir().expect("DDL checkpoint fixture");
         let path = directory.path().join("data.rdb");
@@ -5415,7 +5417,7 @@ mod checkpoint_work_tests {
                         EntityId::new(id),
                         "payloads",
                         id,
-                        vec![Value::text("w".repeat(PAYLOAD_BYTES))],
+                        vec![Value::text("w".repeat(WAL_PAYLOAD_BYTES))],
                     )
                 })
                 .collect();
@@ -5488,7 +5490,7 @@ mod checkpoint_work_tests {
                 .as_row()
                 .expect("payload row")
                 .columns,
-            vec![Value::text("w".repeat(PAYLOAD_BYTES))]
+            vec![Value::text("w".repeat(WAL_PAYLOAD_BYTES))]
         );
         reopened
             .execute_query("INSERT INTO ddl_probe (id) VALUES (1)")
