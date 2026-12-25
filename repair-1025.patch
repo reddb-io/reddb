@@ -1,0 +1,391 @@
+diff --git a/crates/reddb-engine/src/transaction/state.rs b/crates/reddb-engine/src/transaction/state.rs
+index 1661a6291326ced289b0120c8f07cac0ec7538a6..ea2ca05b4bdbb62ec1a7bfe83a3f038e41044145 100644
+--- a/crates/reddb-engine/src/transaction/state.rs
++++ b/crates/reddb-engine/src/transaction/state.rs
+@@ -328,6 +328,17 @@ impl TransactionState {
+         self.contexts.read().contains_key(&connection_id)
+     }
+ 
++    /// Whether each statement of the connection's transaction reads what others
++    /// have committed by then.
++    pub fn reads_committed(&self, connection_id: u64) -> bool {
++        self.contexts_count.load(Ordering::Acquire) != 0
++            && self
++                .contexts
++                .read()
++                .get(&connection_id)
++                .is_some_and(|context| context.isolation == IsolationLevel::ReadCommitted)
++    }
++
+     pub fn current_snapshot(&self, connection_id: u64) -> Snapshot {
+         if let Some(context) = self.context(connection_id) {
+             if context.isolation == IsolationLevel::ReadCommitted {
+diff --git a/crates/reddb-server/src/runtime/execution_context.rs b/crates/reddb-server/src/runtime/execution_context.rs
+index 4abef121ef310881e73f2844507293ef1fedf498..b555f7026455871fcb8341d51c4f9ca030b1214f 100644
+--- a/crates/reddb-server/src/runtime/execution_context.rs
++++ b/crates/reddb-server/src/runtime/execution_context.rs
+@@ -1745,6 +1745,18 @@ pub(crate) fn xids_visible_under_current_snapshot(xmin: u64, xmax: u64) -> bool
+     })
+ }
+ 
++/// Whether the installed snapshot is this one, without a copy of it. Of two with
++/// the same last number, the older one has more transactions in progress: they
++/// can only end meanwhile.
++pub(crate) fn current_snapshot_is(other: &crate::storage::transaction::snapshot::Snapshot) -> bool {
++    CURRENT_SNAPSHOT.with(|cell| {
++        cell.borrow().as_ref().is_some_and(|ctx| {
++            ctx.snapshot.xid == other.xid
++                && ctx.snapshot.in_progress.len() == other.in_progress.len()
++        })
++    })
++}
++
+ /// Clone the current thread's snapshot context. Parallel scan paths
+ /// (`query_all_zoned` with `std::thread::scope`) call this on the main
+ /// thread *before* spawning workers so the captured `SnapshotContext`
+diff --git a/crates/reddb-server/src/runtime/impl_core.rs b/crates/reddb-server/src/runtime/impl_core.rs
+index 38024d273176c1fc65e1b55ca3e9ee3438335d4c..c70809ffbfa49e5bacd53fba17cfd358bf576712 100644
+--- a/crates/reddb-server/src/runtime/impl_core.rs
++++ b/crates/reddb-server/src/runtime/impl_core.rs
+@@ -2242,6 +2242,7 @@ impl RedDBRuntime {
+                             for sub in &ctx.released_sub_xids {
+                                 own_xids.insert(*sub);
+                             }
++                            let statements = self.take_statement_snapshots(conn_id);
+                             // Autocommit publishes under this same fence. Keep it from
+                             // conflict validation through WAL append and xid visibility.
+                             // Undo takes index topology first and must run outside it.
+@@ -2250,6 +2251,7 @@ impl RedDBRuntime {
+                                 .check_table_row_write_conflicts(
+                                     conn_id,
+                                     &ctx.snapshot,
++                                    &statements,
+                                     &own_xids,
+                                     ctx.isolation,
+                                 )
+@@ -2257,6 +2259,7 @@ impl RedDBRuntime {
+                                     self.check_key_write_conflicts(
+                                         &written_keys,
+                                         &ctx.snapshot,
++                                        &statements,
+                                         &own_xids,
+                                     )
+                                 })
+@@ -2274,6 +2277,7 @@ impl RedDBRuntime {
+                             if let Err(err) = self.check_queue_dedup_write_conflicts(
+                                 conn_id,
+                                 &ctx.snapshot,
++                                &statements,
+                                 &own_xids,
+                             ) {
+                                 drop(publication);
+diff --git a/crates/reddb-server/src/runtime/impl_lifecycle.rs b/crates/reddb-server/src/runtime/impl_lifecycle.rs
+index 88d59df762dbd1ae22abefa46c10579a371d580d..c8658104a776d04349c06bdb41e93218bf307fda 100644
+--- a/crates/reddb-server/src/runtime/impl_lifecycle.rs
++++ b/crates/reddb-server/src/runtime/impl_lifecycle.rs
+@@ -722,6 +722,7 @@ impl RedDBRuntime {
+                 pending_queue_changes: parking_lot::RwLock::new(HashMap::new()),
+                 pending_kv_watch_events: parking_lot::RwLock::new(HashMap::new()),
+                 pending_kv_keys: parking_lot::RwLock::new(HashMap::new()),
++                statement_snapshots: Default::default(),
+                 pending_vault_writes: parking_lot::RwLock::new(HashMap::new()),
+                 pending_store_wal_actions: parking_lot::RwLock::new(HashMap::new()),
+                 pending_logical_records: parking_lot::Mutex::new(HashMap::new()),
+diff --git a/crates/reddb-server/src/runtime/mvcc_lifecycle.rs b/crates/reddb-server/src/runtime/mvcc_lifecycle.rs
+index 54aa6676d52fffecbe89d6f388895b14168e489c..4872b0a10bac8330faca09f51e017335a7b10fda 100644
+--- a/crates/reddb-server/src/runtime/mvcc_lifecycle.rs
++++ b/crates/reddb-server/src/runtime/mvcc_lifecycle.rs
+@@ -806,6 +806,7 @@ impl RedDBRuntime {
+         previous_xmax: crate::storage::transaction::snapshot::Xid,
+         branch_epoch: Option<u64>,
+     ) {
++        self.note_changed_row(conn_id, collection, id);
+         self.inner
+             .pending_tombstones
+             .write()
+@@ -829,6 +830,7 @@ impl RedDBRuntime {
+         stamper_xid: crate::storage::transaction::snapshot::Xid,
+         previous_xmax: crate::storage::transaction::snapshot::Xid,
+     ) {
++        self.note_changed_row(conn_id, collection, new_id);
+         self.inner
+             .pending_versioned_updates
+             .write()
+@@ -850,6 +852,11 @@ impl RedDBRuntime {
+         dedup_key: &str,
+         metadata_id: crate::storage::unified::entity::EntityId,
+     ) {
++        self.note_changed_row(
++            conn_id,
++            crate::runtime::impl_queue::QUEUE_META_COLLECTION,
++            metadata_id,
++        );
+         self.inner
+             .pending_queue_dedup
+             .write()
+@@ -1381,10 +1388,12 @@ impl RedDBRuntime {
+         Ok(())
+     }
+ 
+-    pub(crate) fn check_table_row_write_conflicts(
++    /// `snapshot` is the one of `BEGIN`.
++    pub(super) fn check_table_row_write_conflicts(
+         &self,
+         conn_id: u64,
+         snapshot: &crate::storage::transaction::snapshot::Snapshot,
++        statements: &super::statement_snapshots::StatementSnapshots,
+         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
+         isolation: crate::storage::transaction::IsolationLevel,
+     ) -> RedDBResult<()> {
+@@ -1444,6 +1453,19 @@ impl RedDBRuntime {
+                 ))
+             })
+             .collect::<Vec<_>>();
++        // The one that a row was changed with.
++        let read =
++            |collection: &str, version| statements.of_row(collection, version).unwrap_or(snapshot);
++        let oldest = super::statement_snapshots::StatementSnapshots::oldest(
++            versioned_updates
++                .iter()
++                .map(|update| read(&update.0, update.3))
++                .chain(
++                    tombstones
++                        .iter()
++                        .map(|tombstone| read(&tombstone.0, tombstone.2)),
++                ),
++        );
+         let versions = self.written_row_versions(
+             versioned_updates
+                 .iter()
+@@ -1453,12 +1475,13 @@ impl RedDBRuntime {
+                         .iter()
+                         .map(|tombstone| (tombstone.0.as_str(), tombstone.1, tombstone.6)),
+                 ),
+-            snapshot,
++            oldest.unwrap_or(snapshot),
+             own_xids,
+         );
+         for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
+             versioned_updates
+         {
++            let snapshot = read(&collection, new_id);
+             serializable_write_set.insert((collection.clone(), logical_id));
+             if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
+                 return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
+@@ -1478,6 +1501,7 @@ impl RedDBRuntime {
+         }
+ 
+         for (collection, logical_id, id, xid, previous_xmax, xmax, epoch) in tombstones {
++            let snapshot = read(&collection, id);
+             serializable_write_set.insert((collection.clone(), logical_id));
+             if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
+                 return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
+@@ -1518,11 +1542,12 @@ impl RedDBRuntime {
+     pub(super) fn record_pending_kv_keys<'k>(
+         &self,
+         collection: &str,
+-        keys: impl Iterator<Item = &'k str>,
++        keys: impl Iterator<Item = &'k str> + Clone,
+     ) {
+         let Some(xid) = self.current_xid().map(OpenXid::for_bookkeeping) else {
+             return;
+         };
++        self.note_changed_keys(current_connection_id(), collection, keys.clone());
+         self.inner
+             .pending_kv_keys
+             .write()
+@@ -1560,11 +1585,13 @@ impl RedDBRuntime {
+     }
+ 
+     /// Refuse a COMMIT that would leave a key with two rows: another writer
+-    /// stored one after this transaction began.
++    /// stored one after this transaction began, or under `READ COMMITTED` after
++    /// its statement did.
+     pub(super) fn check_key_write_conflicts(
+         &self,
+         written: &WrittenKeys,
+         snapshot: &crate::storage::transaction::snapshot::Snapshot,
++        statements: &super::statement_snapshots::StatementSnapshots,
+         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
+     ) -> RedDBResult<()> {
+         let store = self.inner.db.snapshot().store();
+@@ -1589,6 +1616,7 @@ impl RedDBRuntime {
+                 serializable_reader: None,
+             };
+             for key in keys {
++                let snapshot = statements.of_key(collection, key).unwrap_or(snapshot);
+                 for (row, _) in rows.try_visible_key_entities(key, &view)? {
+                     if self.xid_conflicts_with_snapshot(row.xmin, snapshot, own_xids) {
+                         return Err(RedDBError::Query(format!(
+@@ -1602,10 +1630,11 @@ impl RedDBRuntime {
+         Ok(())
+     }
+ 
+-    pub(crate) fn check_queue_dedup_write_conflicts(
++    pub(super) fn check_queue_dedup_write_conflicts(
+         &self,
+         conn_id: u64,
+         snapshot: &crate::storage::transaction::snapshot::Snapshot,
++        statements: &super::statement_snapshots::StatementSnapshots,
+         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
+     ) -> RedDBResult<()> {
+         let pending = self
+@@ -1626,6 +1655,12 @@ impl RedDBRuntime {
+         };
+ 
+         for (queue, dedup_key, metadata_id) in pending {
++            let snapshot = statements
++                .of_row(
++                    crate::runtime::impl_queue::QUEUE_META_COLLECTION,
++                    metadata_id,
++                )
++                .unwrap_or(snapshot);
+             // With row policies, tenants don't share keys, see
+             // `find_queue_duplicate`.
+             let tenant = |row: &crate::storage::unified::entity::RowData| {
+@@ -1990,6 +2025,7 @@ impl RedDBRuntime {
+     }
+ 
+     pub(crate) fn release_pending_claim_locks(&self, conn_id: u64) {
++        self.take_statement_snapshots(conn_id);
+         self.inner.row_reservations.release(conn_id, 0);
+         self.inner
+             .pending_claim_locks
+diff --git a/crates/reddb-server/src/runtime/statement_snapshots.rs b/crates/reddb-server/src/runtime/statement_snapshots.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..39ef53cd4c2c1795434de8e46dde2ec30f798a27
+--- /dev/null
++++ b/crates/reddb-server/src/runtime/statement_snapshots.rs
+@@ -0,0 +1,132 @@
++//! What the statements of a `READ COMMITTED` transaction had read when they
++//! changed something.
++//!
++//! `COMMIT` refuses a change of a row that somebody else has changed as well,
++//! since the transaction read it. Under `SNAPSHOT` and `SERIALIZABLE` every
++//! statement reads the snapshot of `BEGIN`, so that one decides. Under
++//! `READ COMMITTED` each statement reads what others have committed by then,
++//! and only what they commit after that is a conflict.
++//!
++//! The snapshot of the running statement is the oldest one it reads with. An
++//! `UPDATE` can choose its rows with a newer one. A change between the two is
++//! then refused without need, never the other way round.
++
++use std::cmp::Reverse;
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use super::execution_context::{capture_current_snapshot, current_snapshot_is};
++use super::RedDBRuntime;
++use crate::storage::transaction::snapshot::Snapshot;
++use crate::storage::EntityId;
++
++type ByCollection<K> = HashMap<String, HashMap<K, Arc<Snapshot>>>;
++
++/// Of one transaction. Empty unless that reads `READ COMMITTED`.
++#[derive(Default)]
++pub(super) struct StatementSnapshots {
++    /// Of the last statement that changed something.
++    last: Option<Arc<Snapshot>>,
++    rows: ByCollection<EntityId>,
++    keys: ByCollection<String>,
++}
++
++fn find<'s, K, Q>(notes: &'s ByCollection<K>, collection: &str, of: &Q) -> Option<&'s Snapshot>
++where
++    K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
++    Q: Eq + std::hash::Hash + ?Sized,
++{
++    notes.get(collection)?.get(of).map(Arc::as_ref)
++}
++
++impl StatementSnapshots {
++    /// The one behind the change of a row. `version` is the new version, or the
++    /// deleted one. `None`: the one of `BEGIN`.
++    pub(super) fn of_row(&self, collection: &str, version: EntityId) -> Option<&Snapshot> {
++        find(&self.rows, collection, &version)
++    }
++
++    /// The one behind the first change of a key.
++    pub(super) fn of_key(&self, collection: &str, key: &str) -> Option<&Snapshot> {
++        find(&self.keys, collection, key)
++    }
++
++    /// Of several snapshots the one that has seen the least.
++    pub(super) fn oldest<'s>(
++        snapshots: impl Iterator<Item = &'s Snapshot>,
++    ) -> Option<&'s Snapshot> {
++        snapshots.min_by_key(|snapshot| (snapshot.xid, Reverse(snapshot.in_progress.len())))
++    }
++
++    fn running(&mut self) -> Option<Arc<Snapshot>> {
++        let known = self.last.as_deref().is_some_and(current_snapshot_is);
++        if !known {
++            self.last = capture_current_snapshot().map(|context| Arc::new(context.snapshot));
++        }
++        self.last.clone()
++    }
++}
++
++impl RedDBRuntime {
++    fn note_statement_snapshot(
++        &self,
++        connection: u64,
++        note: impl FnOnce(&mut StatementSnapshots, Option<Arc<Snapshot>>),
++    ) {
++        if !self.inner.transaction_state.reads_committed(connection) {
++            return;
++        }
++        let mut transactions = self.inner.statement_snapshots.lock();
++        let snapshots = transactions.entry(connection).or_default();
++        let running = snapshots.running();
++        note(snapshots, running);
++    }
++
++    /// The running statement has stored `version`, or marked it as deleted.
++    pub(super) fn note_changed_row(&self, connection: u64, collection: &str, version: EntityId) {
++        self.note_statement_snapshot(connection, |snapshots, running| {
++            if !snapshots.rows.contains_key(collection) {
++                snapshots
++                    .rows
++                    .insert(collection.to_string(), HashMap::new());
++            }
++            if let Some(rows) = snapshots.rows.get_mut(collection) {
++                // A row that was deleted, brought back by `ROLLBACK TO` and
++                // deleted again belongs to the last statement.
++                match running {
++                    Some(running) => rows.insert(version, running),
++                    None => rows.remove(&version),
++                };
++            }
++        });
++    }
++
++    /// The running statement stores rows for `keys`.
++    pub(super) fn note_changed_keys<'k>(
++        &self,
++        connection: u64,
++        collection: &str,
++        keys: impl Iterator<Item = &'k str>,
++    ) {
++        self.note_statement_snapshot(connection, |snapshots, running| {
++            let Some(running) = running else {
++                return;
++            };
++            let known = snapshots.keys.entry(collection.to_string()).or_default();
++            for key in keys {
++                known
++                    .entry(key.to_string())
++                    .or_insert_with(|| Arc::clone(&running));
++            }
++        });
++    }
++
++    /// For the `COMMIT` of `connection`.
++    pub(super) fn take_statement_snapshots(&self, connection: u64) -> StatementSnapshots {
++        self.inner
++            .statement_snapshots
++            .lock()
++            .remove(&connection)
++            .unwrap_or_default()
++    }
++}

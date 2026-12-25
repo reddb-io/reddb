@@ -1,0 +1,348 @@
+diff --git a/crates/reddb-server/src/application/ports_impls_entity.rs b/crates/reddb-server/src/application/ports_impls_entity.rs
+index 031a1a1803662064a846e678217635034f6f8fff..0e771d4b7ff58cf10e92b32e3ed7733f1663fe4c 100644
+--- a/crates/reddb-server/src/application/ports_impls_entity.rs
++++ b/crates/reddb-server/src/application/ports_impls_entity.rs
+@@ -3216,7 +3216,21 @@ impl RedDBRuntime {
+         let topology_lock = self
+             .index_store_ref()
+             .collection_topology_lock(&input.collection);
+-        let topology_guard = topology_lock.read();
++        let mut topology_guard = topology_lock.read();
++        // The first uniqueness rule of the table may have come in between.
++        let new_rule = (constraint_lock.is_none()
++            && self.index_store_ref().has_unique_index(&input.collection))
++        .then(|| self.db().store().get_collection(&input.collection))
++        .flatten()
++        .map(|rows| {
++            crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(&rows)
++        });
++        let _new_rule_guard;
++        if let Some(lock) = &new_rule {
++            drop(topology_guard);
++            _new_rule_guard = lock.lock();
++            topology_guard = topology_lock.read();
++        }
+         let PatchEntityInput {
+             collection,
+             id,
+@@ -4320,10 +4334,11 @@ impl RedDBRuntime {
+                                         }
+                                     };
+                                     let taken = row_slot.take().expect("row present");
+-                                    let (result, pending) = engine.apply_columnar_with_hints(
++                                    let stored = engine.apply_columnar_with_hints(
+                                         plan.table.clone(),
+                                         std::sync::Arc::clone(&plan.column_names),
+                                         vec![taken],
++                                        plan.ddl_epoch,
+                                         crate::runtime::mutation::ColumnarApplyHints {
+                                             skip_contract_unique: true,
+                                             skip_standalone_unique: true,
+@@ -4338,7 +4353,13 @@ impl RedDBRuntime {
+                                                 )),
+                                         },
+                                     )?;
+-                                    (Some(result.ids.len()), pending)
++                                    match stored {
++                                        Ok((result, pending)) => (Some(result.ids.len()), pending),
++                                        Err(mut rows) => {
++                                            row_slot = rows.pop();
++                                            (None, None)
++                                        }
++                                    }
+                                 }
+                                 None => (None, None),
+                             }
+diff --git a/crates/reddb-server/src/runtime/impl_ddl.rs b/crates/reddb-server/src/runtime/impl_ddl.rs
+index 18e8db3daa605c6dbe232f867f213b4aaa912938..9868c6bbe4ea806a533fed9fdc753524a487920b 100644
+--- a/crates/reddb-server/src/runtime/impl_ddl.rs
++++ b/crates/reddb-server/src/runtime/impl_ddl.rs
+@@ -2806,6 +2806,9 @@ impl RedDBRuntime {
+                 tracing::warn!(index = %index.name, %error, "a failed index may return after a restart");
+             }
+         }
++        // After the index is known, and before the topology is given back: a
++        // statement that made its plan without it sees the new number (B-1042).
++        self.invalidate_plan_cache();
+         persisted
+     }
+ 
+@@ -2817,8 +2820,6 @@ impl RedDBRuntime {
+         indexed_count: usize,
+         total_count: usize,
+     ) -> RedDBResult<RuntimeQueryResult> {
+-        self.invalidate_plan_cache();
+-
+         let descriptor = super::index_store::RegisteredIndex {
+             name: query.name.clone(),
+             collection: query.table.clone(),
+diff --git a/crates/reddb-server/src/runtime/impl_dml.rs b/crates/reddb-server/src/runtime/impl_dml.rs
+index 61488e162a84d3c3524e39f5a7dcfa7948f965c3..9bd049ecff596b3fcc2c955a6ebbc3dd94a3c46c 100644
+--- a/crates/reddb-server/src/runtime/impl_dml.rs
++++ b/crates/reddb-server/src/runtime/impl_dml.rs
+@@ -3137,6 +3137,23 @@ impl RedDBRuntime {
+         if let Some(source) = &query.source {
+             return self.execute_joined_update(raw_query, query, source);
+         }
++        loop {
++            if let Some(result) = self.update_under_its_rules(raw_query, query)? {
++                return Ok(result);
++            }
++        }
++    }
++
++    /// One attempt of an `UPDATE`. `None`, and nothing is changed, when a
++    /// uniqueness rule for one of its columns came after it had chosen its lock
++    /// (B-1042). The next attempt knows the rule.
++    fn update_under_its_rules(
++        &self,
++        raw_query: &str,
++        query: &UpdateQuery,
++    ) -> RedDBResult<Option<RuntimeQueryResult>> {
++        // Read before the rules: whoever adds one counts up after it.
++        let ddl_epoch = self.ddl_epoch();
+         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+         let resolved_subqueries;
+         let query = match self.resolve_update_subqueries(query)? {
+@@ -3184,7 +3201,7 @@ impl RedDBRuntime {
+         // queue's declared model) so QueueLifecycle stays the sole authority
+         // for delivery state.
+         if query.claim_limit.is_some() && self.is_queue_collection(&query.table) {
+-            return self.execute_queue_shaped_claim(raw_query, query);
++            return self.execute_queue_shaped_claim(raw_query, query).map(Some);
+         }
+         // ADR 0067 (#1711): the DOCUMENTS / ROWS / KV UPDATE markers were
+         // removed. Resolve the model of an unmarked UPDATE from the catalog so
+@@ -3277,7 +3294,7 @@ impl RedDBRuntime {
+                 if let Some(items) = query.returning.clone() {
+                     response.result = build_returning_result(&items, &[], None);
+                 }
+-                return Ok(response);
++                return Ok(Some(response));
+             };
+             post_image_policy = Some(policy.clone());
+             if query.claim_limit.is_some() {
+@@ -3296,7 +3313,7 @@ impl RedDBRuntime {
+                     if let Some(items) = query.returning.clone() {
+                         response.result = build_returning_result(&items, &[], None);
+                     }
+-                    return Ok(response);
++                    return Ok(Some(response));
+                 };
+                 policy = reddb_rql::ast::Filter::And(Box::new(read_policy), Box::new(policy));
+             }
+@@ -3316,7 +3333,7 @@ impl RedDBRuntime {
+                 if let Some(result) =
+                     self.try_execute_point_update(raw_query, effective_query, lock)?
+                 {
+-                    return Ok(result);
++                    return Ok(Some(result));
+                 }
+             }
+         }
+@@ -3329,8 +3346,16 @@ impl RedDBRuntime {
+         if let Some(items) = effective_query.returning.clone() {
+             let mut inner_query = effective_query.clone();
+             inner_query.returning = None;
+-            let (mut response, touched_ids) =
+-                self.execute_update_inner_tracked(raw_query, &inner_query, post_image_policy)?;
++            let Some((mut response, touched_ids)) = self.execute_update_inner_tracked(
++                raw_query,
++                &inner_query,
++                post_image_policy,
++                ddl_epoch,
++                _constraint_guard.is_some(),
++            )?
++            else {
++                return Ok(None);
++            };
+ 
+             let mut snapshots = if matches!(
+                 effective_query.target,
+@@ -3356,11 +3381,38 @@ impl RedDBRuntime {
+                 &mut response.result.records,
+             );
+             response.engine = "runtime-dml-returning";
+-            return Ok(response);
++            return Ok(Some(response));
+         }
+ 
+-        self.execute_update_inner_tracked(raw_query, effective_query, post_image_policy)
+-            .map(|(response, _)| response)
++        let updated = self.execute_update_inner_tracked(
++            raw_query,
++            effective_query,
++            post_image_policy,
++            ddl_epoch,
++            _constraint_guard.is_some(),
++        )?;
++        Ok(updated.map(|(response, _)| response))
++    }
++
++    /// Whether a uniqueness rule for a column of this `UPDATE` came after it had
++    /// chosen its lock and made its plan. Ask with the topology in hand: the
++    /// rules stay as they are from then on. Without a new definition since
++    /// `ddl_epoch` it costs one number.
++    fn has_rule_unknown_to(
++        &self,
++        plan: &CompiledUpdatePlan,
++        query: &UpdateQuery,
++        ddl_epoch: u64,
++        table_locked: bool,
++    ) -> RedDBResult<bool> {
++        if self.ddl_epoch() == ddl_epoch {
++            return Ok(false);
++        }
++        let now = self.compile_update_plan(query)?;
++        let known = table_locked
++            && (plan.row_touches_unique_columns || !now.row_touches_unique_columns)
++            && (plan.touches_unique_index || !now.touches_unique_index);
++        Ok((now.row_touches_unique_columns || now.touches_unique_index) && !known)
+     }
+ 
+     fn try_execute_point_update(
+@@ -3511,7 +3563,9 @@ impl RedDBRuntime {
+         raw_query: &str,
+         query: &UpdateQuery,
+         post_image_policy: Option<Filter>,
+-    ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
++        ddl_epoch: u64,
++        table_locked: bool,
++    ) -> RedDBResult<Option<(RuntimeQueryResult, Vec<EntityId>)>> {
+         self.enforce_claim_order_by_index_gate(query)?;
+         let store = self.inner.db.snapshot().store();
+         let topology_lock = self
+@@ -3563,7 +3617,7 @@ impl RedDBRuntime {
+                     skipped_locked,
+                     "concurrent claim skipped locked candidates"
+                 );
+-                return Ok((
++                return Ok(Some((
+                     RuntimeQueryResult::dml_result(
+                         raw_query.to_string(),
+                         0,
+@@ -3571,7 +3625,7 @@ impl RedDBRuntime {
+                         "runtime-dml",
+                     ),
+                     Vec::new(),
+-                ));
++                )));
+             };
+             Some(guard)
+         } else {
+@@ -3811,15 +3865,19 @@ impl RedDBRuntime {
+             self.inner
+                 .claim_telemetry
+                 .record_miss(&query.table, claim_model);
+-            return Ok((
++            return Ok(Some((
+                 RuntimeQueryResult::dml_result(raw_query.to_string(), 0, "update", "runtime-dml"),
+                 Vec::new(),
+-            ));
++            )));
+         }
+ 
+         // Cover the interval from post-image preparation through storage and
+         // secondary-index publication. Target selection above remains indexed.
+         let _indexed_mutation = self.begin_row_mutation(&query.table);
++        let topology_guard = topology_lock.read();
++        if self.has_rule_unknown_to(&compiled_plan, query, ddl_epoch, table_locked)? {
++            return Ok(None);
++        }
+         if needs_rmw_lock {
+             let result = self.execute_update_inner_tracked_locked(
+                 raw_query,
+@@ -3827,7 +3885,7 @@ impl RedDBRuntime {
+                 &compiled_plan,
+                 &ids_to_update,
+                 effective_filter.as_ref(),
+-                topology_lock.read(),
++                topology_guard,
+             )?;
+             if query.claim_limit.is_some() {
+                 self.record_pending_claim_locks_for_touched_ids(&query.table, &result.1);
+@@ -3839,13 +3897,12 @@ impl RedDBRuntime {
+                 claim_model,
+                 result.0.affected_rows,
+             );
+-            return Ok(result);
++            return Ok(Some(result));
+         }
+ 
+         // Keep topology fixed while reserving every post-image. No chunk is
+         // published until all targets fit; a later denial cannot leave earlier
+         // autocommit chunks visible. Prepared payload is bounded by admission.
+-        let topology_guard = topology_lock.read();
+         // Another client can have locked the rows with `FOR UPDATE`.
+         let _row_reservations = if query.target == UpdateTarget::Rows {
+             let rows = self.logical_ids(&query.table, &ids_to_update)?;
+@@ -3965,7 +4022,7 @@ impl RedDBRuntime {
+             affected,
+         );
+ 
+-        Ok((
++        Ok(Some((
+             RuntimeQueryResult::dml_result(
+                 raw_query.to_string(),
+                 affected,
+@@ -3973,7 +4030,7 @@ impl RedDBRuntime {
+                 "runtime-dml",
+             ),
+             touched_ids,
+-        ))
++        )))
+     }
+ 
+     fn filter_claim_locked_target_ids(
+diff --git a/crates/reddb-server/src/runtime/mutation.rs b/crates/reddb-server/src/runtime/mutation.rs
+index f96bc38284c40df0c82d3a7e8dbd8e99ac7666b6..e21eb9e045e9bf55d4705e0293ca2cf6a08c3c12 100644
+--- a/crates/reddb-server/src/runtime/mutation.rs
++++ b/crates/reddb-server/src/runtime/mutation.rs
+@@ -137,6 +137,10 @@ impl<'a> RowIndexTopologyGuard<'a> {
+     }
+ }
+ 
++/// What [`MutationEngine::apply_columnar_with_hints`] stored, or the rows that
++/// it gives back.
++type StoredOrGivenBack = Result<(MutationResult, Option<PendingSingleRowCommit>), Vec<Vec<Value>>>;
++
+ /// Internal hints for [`MutationEngine::apply_columnar_with_hints`] allowing
+ /// callers that already hold the collection/PK-stripe constraint lock and
+ /// resolved DDL-epoch-pinned metadata to skip redundant allocations and locks.
+@@ -339,14 +343,33 @@ impl<'rt> MutationEngine<'rt> {
+ 
+     /// Fast-path columnar insert with pre-resolved DDL-epoch-pinned metadata
+     /// and caller-held constraint lock (exclusive or PK-striped).
++    ///
++    /// Gives the rows back, and stores none, when a definition has changed since
++    /// `ddl_epoch`: a new uniqueness rule needs more than the lock of the key
++    /// (B-1042).
+     pub(crate) fn apply_columnar_with_hints(
+         &self,
+         collection: String,
+         schema: Arc<Vec<String>>,
+         rows: Vec<Vec<Value>>,
+-        hints: ColumnarApplyHints<'_>,
+-    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
+-        self.apply_columnar_inner(collection, schema, rows, hints)
++        ddl_epoch: u64,
++        mut hints: ColumnarApplyHints<'_>,
++    ) -> RedDBResult<StoredOrGivenBack> {
++        let has_fk = self.runtime.participates_in_foreign_key(&collection);
++        self.runtime.admit_row_insert(&collection)?;
++        let topology_lock = self
++            .runtime
++            .index_store_ref()
++            .collection_topology_lock(&collection);
++        let topology_guard = RowIndexTopologyGuard::for_insert(&topology_lock, || {
++            self.needs_auto_id_index(&collection, &schema)
++        });
++        if self.runtime.ddl_epoch() != ddl_epoch {
++            return Ok(Err(rows));
++        }
++        hints.defer_wal_wait &= !has_fk;
++        self.apply_columnar_with_topology(collection, schema, rows, has_fk, topology_guard, hints)
++            .map(Ok)
+     }
+ 
+     fn apply_columnar_inner(
