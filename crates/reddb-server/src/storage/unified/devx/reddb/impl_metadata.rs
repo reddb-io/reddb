@@ -21,6 +21,9 @@ fn metadata_qualification_phase(started: &std::time::Instant, name: &str) {
 impl RedDB {
     /// Physical metadata follows the same WAL and checkpoint boundary as data.
     /// Legacy sidecars are import sources only, never a publication target.
+    ///
+    /// It holds the definitions of every session, so it never waits for the
+    /// `COMMIT` of one. A definition whose rows are not there yet is allowed.
     pub(crate) fn persist_physical_metadata_record(
         &self,
         metadata: &PhysicalMetadataFile,
@@ -29,8 +32,10 @@ impl RedDB {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
         let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
-        self.store
-            .try_set_storage_metadata(PHYSICAL_METADATA_KEY, &value)?;
+        crate::storage::UnifiedStore::outside_deferred_capture(|| {
+            self.store
+                .try_set_storage_metadata(PHYSICAL_METADATA_KEY, &value)
+        })?;
         Ok(())
     }
 

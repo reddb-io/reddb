@@ -5121,6 +5121,23 @@ impl UnifiedStore {
         deferred_store_wal_capture_active()
     }
 
+    /// Runs `f` without the unit of the open transaction or statement: what it
+    /// writes is in the log when it returns, and stays after a `ROLLBACK`.
+    ///
+    /// For a record that is one for all sessions, like the definitions. Kept
+    /// in the unit until the `COMMIT`, an old one lands after a newer one of
+    /// another session and takes back what that session has confirmed.
+    pub(crate) fn outside_deferred_capture<T>(f: impl FnOnce() -> T) -> T {
+        struct Unit(Option<Vec<StoreWalAction>>);
+        impl Drop for Unit {
+            fn drop(&mut self) {
+                DEFERRED_STORE_WAL_ACTIONS.with(|cell| *cell.borrow_mut() = self.0.take());
+            }
+        }
+        let _unit = Unit(DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow_mut().take()));
+        f()
+    }
+
     pub(crate) fn begin_deferred_store_wal_capture() {
         begin_deferred_store_wal_capture();
     }

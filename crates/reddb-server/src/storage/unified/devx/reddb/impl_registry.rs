@@ -578,7 +578,9 @@ impl RedDB {
                 // leaves no collection that its creator cannot change.
                 let tenant = crate::runtime::tenant_of_new_collection(name);
                 let created_at = contract.created_at_unix_ms;
-                crate::runtime::set_collection_tenant(&self.store, name, tenant, created_at)?;
+                crate::storage::UnifiedStore::outside_deferred_capture(|| {
+                    crate::runtime::set_collection_tenant(&self.store, name, tenant, created_at)
+                })?;
             }
             self.save_received_contract(contract)?
         };
