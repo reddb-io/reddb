@@ -3513,6 +3513,64 @@ mod receipt_tests {
         }
     }
 
+    /// `ack_n` holds the answer of the short way back until the replica has
+    /// the change: it waits for the position of that change.
+    #[test]
+    fn the_short_way_waits_for_the_replicas_of_the_commit_policy() {
+        use crate::replication::CommitPolicy;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("waits.rdb"));
+        one_row_update_table(&rt);
+        let base = rt.primary_logical_head_lsn();
+        let (answer, lsn) = rt.with_commit_lsn(|| {
+            rt.execute_query("UPDATE counted SET n = n + 1 WHERE id = 1")
+                .unwrap()
+        });
+        assert_eq!(answer.engine, "runtime-dml-fast");
+        assert_eq!(lsn, base + 1);
+        let waiter = &rt.primary_replication().unwrap().commit_waiter;
+        waiter.record_replica_ack("replica", base);
+        std::thread::scope(|scope| {
+            let (sent, confirmed) = std::sync::mpsc::channel();
+            let rt = &rt;
+            scope.spawn(move || {
+                let kept = rt.enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1));
+                sent.send(kept.is_ok()).unwrap();
+            });
+            let early = confirmed.recv_timeout(std::time::Duration::from_millis(100));
+            assert!(early.is_err(), "confirmed without the replica");
+            waiter.record_replica_ack("replica", lsn);
+            assert!(confirmed.recv().unwrap());
+        });
+    }
+
+    /// A primary that lost its lease refuses the short way like every write.
+    #[test]
+    fn a_primary_without_its_lease_refuses_the_short_way() {
+        use crate::runtime::write_gate::LeaseGateState;
+        use reddb_types::Value;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("lease.rdb"));
+        one_row_update_table(&rt);
+        let base = rt.primary_logical_head_lsn();
+        let update = || {
+            rt.try_fast_param_update(
+                "UPDATE counted SET n = $1 WHERE id = $2",
+                &[Value::Integer(5), Value::Integer(1)],
+            )
+            .expect("the short way")
+        };
+        rt.write_gate().set_lease_state(LeaseGateState::NotHeld);
+        update().expect_err("no lease");
+        assert_eq!(counted(&rt, "id = 1"), [Value::Integer(0)]);
+        assert_eq!(rt.primary_logical_head_lsn(), base);
+
+        rt.write_gate().set_lease_state(LeaseGateState::Held);
+        update().unwrap();
+        assert_eq!(counted(&rt, "id = 1"), [Value::Integer(5)]);
+        assert_eq!(rt.primary_logical_head_lsn(), base + 1);
+    }
+
     /// B-554: a scan publishes a finished write and keeps it in the tracker
     /// when a later write is unfinished. Its own writer must not send it again.
     #[test]
