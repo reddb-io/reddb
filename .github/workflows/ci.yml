@@ -47,12 +47,18 @@ jobs:
             echo "PROGRAM $p, turn $turn"; python3 -u primary-start.py 1000000 $PWD/red-$p 2>&1 | tee result-$p-$turn.txt
             grep -q '^END' result-$p-$turn.txt
           done; done
-          echo; grep -H '^START' result-*.txt
+          for turn in 1 2; do for p in one new; do
+            echo "PROGRAM $p, turn $turn"; python3 -u checkpoint-compare.py 1000000 $PWD/red-$p 2>&1 | tee result-compare-$p-$turn.txt
+            grep -q '^END' result-compare-$p-$turn.txt
+          done; done
+          echo; grep -HE '^(START|CHECKPOINT|RIGHT)' result-*.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: start
-          path: pkg/result-*.txt
+          path: |
+            pkg/result-*.txt
+            pkg/red-new
           retention-days: 14
   lib:
     name: Library tests and Clippy
