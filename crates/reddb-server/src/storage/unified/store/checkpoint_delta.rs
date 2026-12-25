@@ -1425,6 +1425,11 @@ impl VolumeCheckpointTrigger<'_> {
         if !store.volume_deltas.try_claim(&self.collection) {
             return Err(self);
         }
+        // Nobody else publishes the collection by volume from here on.
+        if self.is_outdated() {
+            store.volume_deltas.release(&self.collection, false);
+            return Err(self);
+        }
         self.handed_off = true;
         let collection = std::mem::take(&mut self.collection);
         Ok(VolumeDeltaHandoff {
@@ -1432,6 +1437,20 @@ impl VolumeCheckpointTrigger<'_> {
             collection,
             completed: false,
         })
+    }
+
+    /// Whether a checkpoint has published the rows this trigger counted.
+    ///
+    /// A statement counts them while a checkpoint runs, and can end the count
+    /// after it. It then asked for a second checkpoint of next to no rows, and
+    /// writers told to wait for the first one waited for both.
+    ///
+    /// Every row counted is at least one mutation, and only a publication makes
+    /// the mutations fewer. Half leaves room for what was written since.
+    pub(crate) fn is_outdated(&self) -> bool {
+        !self.first_publication
+            && self.store.mutations_since_checkpoint(&self.collection)
+                < self.pending_rows as u64 / 2
     }
 
     pub(crate) fn mark_started(&mut self) {
