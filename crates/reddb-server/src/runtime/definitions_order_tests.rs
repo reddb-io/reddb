@@ -100,7 +100,12 @@ fn open_transactions_beside_definitions(pages: bool) {
     let rt = open(&files.join("order.rdb"), pages);
     assert_eq!(rt.db().store().is_paged(), pages);
     let mut expected = Vec::new();
-    for (number, statements) in OPEN.iter().enumerate() {
+    // `CREATE TREE` is refused in a file without pages.
+    let has_trees = pages;
+    let open_statements = OPEN
+        .iter()
+        .filter(|statements| has_trees || !statements.iter().any(|sql| sql.contains("TREE")));
+    for (number, statements) in open_statements.enumerate() {
         for end in ["COMMIT", "ROLLBACK", "still open"] {
             let name = format!("{}_{number}", end.split(' ').next().unwrap().to_lowercase());
             let (graph, new, table) = (
@@ -109,14 +114,18 @@ fn open_transactions_beside_definitions(pages: bool) {
                 format!("t_{name}"),
             );
             run(&rt, 2, &format!("CREATE GRAPH {graph}"));
-            let old = run(
-                &rt,
-                2,
-                &format!("CREATE TREE old IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
-            );
-            let Some(Value::UnsignedInteger(root)) = old.result.records[0].get("root_id") else {
-                panic!("{old:?}")
-            };
+            let mut root = 0;
+            if has_trees {
+                let old = run(
+                    &rt,
+                    2,
+                    &format!("CREATE TREE old IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
+                );
+                let Some(Value::UnsignedInteger(id)) = old.result.records[0].get("root_id") else {
+                    panic!("{old:?}")
+                };
+                root = *id;
+            }
             run(&rt, 2, &format!("CREATE TABLE {table} (id INTEGER)"));
 
             // Each of these transactions has a connection of its own.
@@ -139,21 +148,23 @@ fn open_transactions_beside_definitions(pages: bool) {
                 2,
                 &format!("CREATE TABLE more_{table} (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"),
             );
-            run(
-                &rt,
-                2,
-                &format!("CREATE TREE theirs IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
-            );
-            // A tree of a transaction changes the record in its place, a new
-            // one would win over an older copy that is written behind it.
-            let third = 1000 + first;
-            run(&rt, third, "BEGIN");
-            run(
-                &rt,
-                third,
-                &format!("CREATE TREE third IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
-            );
-            run(&rt, third, "COMMIT");
+            if has_trees {
+                run(
+                    &rt,
+                    2,
+                    &format!("CREATE TREE theirs IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
+                );
+                // A tree of a transaction changes the record in its place, a new
+                // one would win over an older copy that is written behind it.
+                let third = 1000 + first;
+                run(&rt, third, "BEGIN");
+                run(
+                    &rt,
+                    third,
+                    &format!("CREATE TREE third IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
+                );
+                run(&rt, third, "COMMIT");
+            }
             if end != "still open" {
                 run(&rt, first, end);
             }
@@ -169,7 +180,7 @@ fn open_transactions_beside_definitions(pages: bool) {
     for (statements, end, name, killed) in expected {
         let what = format!("{statements:?}, {end}");
         let rt = open(&killed.join("order.rdb"), pages);
-        for tree in ["theirs", "third"] {
+        for tree in ["theirs", "third"].into_iter().filter(|_| has_trees) {
             assert!(
                 is_tree(&rt, &format!("g_{name}"), tree),
                 "{what}: {tree} is gone"
@@ -200,12 +211,14 @@ fn open_transactions_beside_definitions(pages: bool) {
                 "{what}"
             );
         }
-        let old_ended = has("TREE DELETE") || (has("DROP TREE") && !has("CREATE TREE old"));
-        assert_eq!(
-            is_tree(&rt, &format!("g_{name}"), "old"),
-            !(committed && old_ended),
-            "{what}"
-        );
+        if has_trees {
+            let old_ended = has("TREE DELETE") || (has("DROP TREE") && !has("CREATE TREE old"));
+            assert_eq!(
+                is_tree(&rt, &format!("g_{name}"), "old"),
+                !(committed && old_ended),
+                "{what}"
+            );
+        }
         if has("{new}") {
             let new = format!("new_{name}");
             let contract = rt.db().collection_contract(&new);
