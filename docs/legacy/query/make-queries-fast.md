@@ -27,6 +27,7 @@ Without an index, the server reads the whole table for each query:
 | `WHERE status = 'refunded'` (1% of the rows) | `CREATE INDEX i3 ON orders (status) USING HASH` | 312 ms | 20 ms |
 | `WHERE created BETWEEN 1000 AND 1099` | `CREATE INDEX i4 ON orders (created)` | 278 ms | 2.4 ms |
 | `WHERE customer = 42 ORDER BY created DESC LIMIT 5` | the `HASH` index on `customer` is enough | 289 ms | 0.7 ms |
+| `ORDER BY created DESC LIMIT 10` | the `BTREE` index on `created` | 219 ms | 0.7 ms |
 
 - **`HASH` is for `=` and `IN`.** It doesn't help with `<`, `>` and `BETWEEN`.
 - **`BTREE`, the default, is for ranges,** and also works for `=`. After you create it, call
