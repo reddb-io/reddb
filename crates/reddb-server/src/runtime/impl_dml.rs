@@ -1146,7 +1146,7 @@ impl RedDBRuntime {
                 None
             };
         let mut returning_result: Option<UnifiedResult> = None;
-        let mut conflict_returning_records: Vec<UnifiedRecord> = Vec::new();
+        let mut changed_conflicts = ChangedConflicts::default();
         let mut auto_embed_ids = Vec::new();
 
         if matches!(query.entity_type, InsertEntityType::Row)
@@ -1441,7 +1441,7 @@ impl RedDBRuntime {
                                         updated_conflicts.insert(logical_id);
                                     }
                                     inserted_count += updated.affected_rows;
-                                    conflict_returning_records.extend(updated.result.records);
+                                    changed_conflicts.add(updated.result);
                                     continue;
                                 }
                             }
@@ -1834,9 +1834,7 @@ impl RedDBRuntime {
                         super::virtual_columns::null_if_failed,
                     )?;
                     let mut result = build_returning_result(items, &snaps, Some(outputs));
-                    result
-                        .records
-                        .splice(0..0, conflict_returning_records.drain(..));
+                    changed_conflicts.put_before(&mut result);
                     returning_result = Some(result);
                 }
             }
@@ -1914,8 +1912,7 @@ impl RedDBRuntime {
                                                     assignments,
                                                 )?;
                                             inserted_count += updated.affected_rows;
-                                            conflict_returning_records
-                                                .extend(updated.result.records);
+                                            changed_conflicts.add(updated.result);
                                             continue;
                                         }
                                     }
@@ -2011,8 +2008,7 @@ impl RedDBRuntime {
                                                     assignments,
                                                 )?;
                                             inserted_count += updated.affected_rows;
-                                            conflict_returning_records
-                                                .extend(updated.result.records);
+                                            changed_conflicts.add(updated.result);
                                             continue;
                                         }
                                     }
@@ -2409,8 +2405,7 @@ impl RedDBRuntime {
                                                     assignments,
                                                 )?;
                                             inserted_count += updated.affected_rows;
-                                            conflict_returning_records
-                                                .extend(updated.result.records);
+                                            changed_conflicts.add(updated.result);
                                             continue;
                                         }
                                     }
@@ -2487,9 +2482,7 @@ impl RedDBRuntime {
             if let Some(items) = query.returning.as_ref() {
                 let mut result =
                     build_returning_result(items, &returning_field_snaps, Some(&entity_outputs));
-                result
-                    .records
-                    .splice(0..0, conflict_returning_records.drain(..));
+                changed_conflicts.put_before(&mut result);
                 returning_result = Some(result);
             }
         }
