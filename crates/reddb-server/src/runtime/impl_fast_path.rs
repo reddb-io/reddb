@@ -5053,7 +5053,8 @@ impl RedDBRuntime {
             return Some(Err(error.into()));
         }
 
-        let xid = snap_mgr.begin_in(&plan.table);
+        let xid = snap_mgr.begin_listed_in(&plan.table);
+        snap_mgr.will_close(xid, &plan.table, Some(old_id));
         let new_id = store.next_entity_id();
         old_version.set_xmax(xid);
         new_version.id = new_id;
@@ -5143,7 +5144,7 @@ impl RedDBRuntime {
         // Inserting `new_id` BEFORE `snap_mgr.commit(xid)` and removing `old_id`
         // AFTER guarantees readers never observe an empty candidate window.
         {
-            let _idx_mut = idx_store.begin_indexed_mutation(&plan.table);
+            let _idx_mut = self.begin_row_mutation(&plan.table);
             let _ = plan
                 .pk_hash_index
                 .insert_for_update(pk_key.as_bytes(), new_id);

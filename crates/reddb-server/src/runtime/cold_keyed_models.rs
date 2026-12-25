@@ -4330,7 +4330,14 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
             .persist()
             .expect("publish captured delete");
         install_indexed_cold(&runtime, "cold_dml_probe", 4096);
-        let visible = || observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2");
+        // Only the column of the answer. The ways to read a row differ in the
+        // internal fields that a record carries along.
+        let visible = || -> Vec<_> {
+            observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2")
+                .into_iter()
+                .map(|mut row| row.remove("id"))
+                .collect()
+        };
         let expected = visible();
         let scope = super::delete_publication::DeletePublicationScope::begin();
         UnifiedStore::begin_deferred_store_wal_capture();
