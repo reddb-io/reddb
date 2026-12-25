@@ -153,6 +153,10 @@ pub struct SnapshotManager {
     /// Active xids whose changes are being undone, see
     /// [`note_undoing`](Self::note_undoing).
     undoing: parking_lot::Mutex<HashSet<Xid>>,
+    /// Active xids whose changes are in the log and wait for the disk, see
+    /// [`set_confirming`](Self::set_confirming), and how many.
+    confirming: parking_lot::Mutex<HashSet<Xid>>,
+    confirming_count: std::sync::atomic::AtomicUsize,
     /// Newest xid handed out by `begin`, never one from the autocommit pool.
     last_real_xid: AtomicU64,
     /// Newest of those that did not name the one collection it changes.
@@ -482,6 +486,8 @@ impl SnapshotManager {
             state: CachePadded::new(parking_lot::RwLock::new(ManagerState::default())),
             logged: parking_lot::Mutex::new(HashSet::new()),
             undoing: parking_lot::Mutex::new(HashSet::new()),
+            confirming: parking_lot::Mutex::new(HashSet::new()),
+            confirming_count: std::sync::atomic::AtomicUsize::new(0),
             last_real_xid: AtomicU64::new(0),
             last_unscoped_xid: AtomicU64::new(0),
             replays_changes: std::sync::atomic::AtomicBool::new(false),
@@ -1034,6 +1040,35 @@ impl SnapshotManager {
     /// rolled back. Returns whether that was reached.
     pub fn await_finished(&self, xid: Xid, wait: std::time::Duration) -> bool {
         self.await_writers(wait, || self.is_active(xid).then_some(false))
+    }
+
+    /// The transaction `xid` has passed its last check and waits for the disk,
+    /// or it no longer does: it is visible, or it failed and is undone next.
+    /// In between readers see it as open, and whoever wants to write one of
+    /// its rows asks [`await_confirmed`](Self::await_confirmed) first.
+    pub fn set_confirming(&self, xid: Xid, confirming: bool) {
+        let mut all = self.confirming.lock();
+        if confirming {
+            all.insert(xid);
+        } else {
+            all.remove(&xid);
+        }
+        self.confirming_count.store(all.len(), Ordering::Release);
+    }
+
+    /// Whether [`await_confirmed`](Self::await_confirmed) would wait for any
+    /// transaction.
+    pub fn any_confirming(&self) -> bool {
+        self.confirming_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Waits until the transaction `xid` is on the disk or has failed. Returns
+    /// at once for any other one. `xid` needs no lock to get there but the
+    /// one of this state, so the caller may hold any other.
+    pub fn await_confirmed(&self, xid: Xid) {
+        while xid != XID_NONE && self.any_confirming() && self.confirming.lock().contains(&xid) {
+            self.await_finished(xid, std::time::Duration::from_millis(20));
+        }
     }
 
     /// Waits, at most `wait`, until `pending` is `None`, which can only happen
@@ -1605,6 +1640,8 @@ impl SnapshotManager {
     /// reader's snapshot. An invisible active/newly committed writer still
     /// reserves its key; an aborted creator or completed replacement does not.
     pub fn row_reserves_unique_key(&self, xmin: Xid, xmax: Xid, own_xids: &HashSet<Xid>) -> bool {
+        self.await_confirmed(xmin);
+        self.await_confirmed(xmax);
         // Lock-free Dekker pair with `sync_fast_visibility_atomics` (`aborted_count`
         // stored `SeqCst` before `active_count` drops to `0`): if `active_count == 0`
         // and `aborted_count == 0`, every existing tuple is committed live iff

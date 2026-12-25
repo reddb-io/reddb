@@ -2646,6 +2646,8 @@ pub(crate) enum MutationTestPhase {
     StoragePublished,
     BeforeResultCacheInvalidation,
     TransactionWalCommitted,
+    /// A COMMIT has released the lock of the store and waits for the disk.
+    WaitingForDisk,
     /// The log record of a change is on disk, its xid is still open.
     LoggedBeforeCommit,
     ResultCacheFormatCheckpointed,
