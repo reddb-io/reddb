@@ -25,7 +25,8 @@ pub(super) struct OldEntries {
     pub(super) identity: SecondaryIndexIdentity,
     /// The identities of the same tree before columns were added to the table.
     pub(super) before: Vec<SecondaryIndexIdentity>,
-    /// By position in the index: can a row lack this column?
+    /// By position in the index: may a row lack this column? `NOT NULL` says no,
+    /// but it can be set while rows lack the column.
     nullable: Vec<bool>,
     projection: Arc<BtreeProjection>,
     /// A row on disk lacks a column, so the tree has no entry for it.
@@ -85,10 +86,10 @@ impl RuntimeBtreeIndex {
     /// Whether the tree on disk may have no entry for a row that a statement
     /// wants. `may_lack`: the columns such a row can be without.
     pub(super) fn misses_rows(&self, may_lack: &[usize]) -> bool {
-        self.old_entries
-            .read()
-            .as_ref()
-            .is_some_and(|old| may_lack.iter().any(|column| old.nullable[*column]))
+        self.old_entries.read().as_ref().is_some_and(|old| {
+            let found = old.without_entry.load(Ordering::Acquire);
+            may_lack.iter().any(|column| found || old.nullable[*column])
+        })
     }
 }
 
@@ -109,7 +110,7 @@ impl IndexStore {
 }
 
 impl RedDBRuntime {
-    /// By position in the index: can a row of the collection lack the column?
+    /// By position in the index: may a row of the collection lack the column?
     pub(super) fn nullable_index_columns(&self, index: &RegisteredIndex) -> Vec<bool> {
         use crate::catalog::CollectionModel;
         let contract = self.db().collection_contract_arc(&index.collection);

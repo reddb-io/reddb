@@ -406,8 +406,9 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     same_answers(&runtime, "older trees");
     for table in ["gaps", "whole"] {
         assert!(is_old(&runtime, table, &format!("{table}_n")));
-        // A row that always has the columns can't be missing.
-        assert!(!is_old(&runtime, table, &format!("{table}_id")));
+        assert!(is_old(&runtime, table, &format!("{table}_id")));
+        let id = compare(table, "id", CompareOp::Eq, 1);
+        assert_eq!(found(&runtime, table, &id), Some(1), "{table}");
         assert_eq!(found(&runtime, table, &one(table)), Some(1), "{table}");
         assert_eq!(found(&runtime, table, &is_null(table, "n")), None);
         assert_eq!(found(&runtime, table, &prefix(table)), None);
@@ -416,6 +417,7 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
 
     check_old_indexes(&runtime);
     assert!(is_old(&runtime, "gaps", "gaps_n"));
+    assert!(!is_old(&runtime, "gaps", "gaps_id"));
     assert!(!is_old(&runtime, "whole", "whole_n"));
     assert_eq!(found(&runtime, "gaps", &prefix("gaps")), None);
     assert_eq!(found(&runtime, "whole", &prefix("whole")), Some(2));
@@ -449,6 +451,98 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     assert!(is_old(&runtime, "gaps", "gaps_n"));
     check(&runtime, "after a restart");
     same_answers(&runtime, "after a restart");
+}
+
+/// `SET NOT NULL` does not look at the rows that are there.
+#[test]
+fn an_older_tree_over_not_null_columns_is_checked_too() {
+    let store = Store::new();
+    before_the_change(|| {
+        let runtime = store.open();
+        for (table, row) in [
+            ("gaps", "(id, a) VALUES (2, 1)"),
+            ("whole", "(id, a, n) VALUES (2, 1, 6)"),
+        ] {
+            run(
+                &runtime,
+                &format!("CREATE TABLE {table} (id BIGINT, a INT, n INT)"),
+            );
+            run(
+                &runtime,
+                &format!("INSERT INTO {table} (id, a, n) VALUES (1, 1, 5)"),
+            );
+            run(&runtime, &format!("INSERT INTO {table} {row}"));
+            for column in ["a", "n"] {
+                run(
+                    &runtime,
+                    &format!("ALTER TABLE {table} ALTER COLUMN {column} SET NOT NULL"),
+                );
+            }
+            run(
+                &runtime,
+                &format!("CREATE INDEX {table}_i ON {table} (a, n) USING BTREE"),
+            );
+        }
+        runtime.checkpoint().expect("save");
+    });
+    let runtime = store.open();
+    let prefix = |table: &str| compare(table, "a", CompareOp::Eq, 1);
+    // Before the check the columns are taken as they are declared.
+    assert_eq!(found(&runtime, "whole", &prefix("whole")), Some(2));
+    check_old_indexes(&runtime);
+    let check = |runtime: &RedDBRuntime, when: &str| {
+        for table in ["gaps", "whole"] {
+            let sql = format!("SELECT id FROM {table} WHERE a = 1");
+            assert_eq!(ids(runtime, &sql), [1, 2], "{table}, {when}");
+        }
+        assert_eq!(
+            ids(runtime, "SELECT id FROM gaps WHERE n IS NULL"),
+            [2],
+            "{when}"
+        );
+        assert!(is_old(runtime, "gaps", "gaps_i"), "{when}");
+        assert!(!is_old(runtime, "whole", "whole_i"), "{when}");
+        assert_eq!(found(runtime, "whole", &prefix("whole")), Some(2), "{when}");
+    };
+    check(&runtime, "checked");
+    runtime.checkpoint().expect("save");
+    drop(runtime);
+    let runtime = store.open();
+    check_old_indexes(&runtime);
+    check(&runtime, "after a restart");
+    // Made again, the index has the row.
+    run(&runtime, "DROP INDEX gaps_i ON gaps");
+    run(&runtime, "CREATE INDEX gaps_i ON gaps (a, n) USING BTREE");
+    assert!(!is_old(&runtime, "gaps", "gaps_i"));
+    assert_eq!(found(&runtime, "gaps", &prefix("gaps")), Some(2));
+}
+
+/// A server from before the change does not know the tree that counts as
+/// complete: it builds its own, and the next newer one checks that again.
+#[test]
+fn a_tree_that_an_older_server_made_after_the_check_is_checked_again() {
+    let store = old_store();
+    let runtime = store.open();
+    check_old_indexes(&runtime);
+    assert!(!is_old(&runtime, "whole", "whole_n"));
+    runtime.checkpoint().expect("save");
+    drop(runtime);
+    before_the_change(|| {
+        let runtime = store.open();
+        run(&runtime, "INSERT INTO whole (id, a) VALUES (9, 1)");
+        runtime.checkpoint().expect("save");
+    });
+    let runtime = store.open();
+    let check = |when: &str| {
+        assert!(is_old(&runtime, "whole", "whole_n"), "{when}");
+        for (condition, right) in [("n IS NULL", vec![2, 9]), ("a = 1", vec![1, 2, 9])] {
+            let sql = format!("SELECT id FROM whole WHERE {condition}");
+            assert_eq!(ids(&runtime, &sql), right, "{when}: {condition}");
+        }
+    };
+    check("before the check");
+    check_old_indexes(&runtime);
+    check("after the check");
 }
 
 #[test]

@@ -5373,40 +5373,27 @@ impl RedDBRuntime {
                 every_row,
             )
         };
-        // A column that each row must have is never missing, so a tree over
-        // such columns alone is the same as before.
-        let nullable = self.nullable_index_columns(index);
-        let every_row = nullable.contains(&true);
-        let identity = identity_of(schema, every_row);
+        // Also for columns that are `NOT NULL`: that can be set while rows lack
+        // the column, and an older tree has no entry for these.
+        let identity = identity_of(schema, true);
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key.
-        let mut predecessors: Vec<_> = earlier
+        let predecessors: Vec<_> = earlier
             .iter()
-            .map(|earlier| identity_of(*earlier, every_row))
+            .map(|earlier| identity_of(*earlier, true))
             .collect();
-        if !every_row {
-            // `NOT NULL` can be set later.
-            predecessors.push(identity_of(schema, true));
-            predecessors.extend(earlier.iter().map(|earlier| identity_of(*earlier, true)));
-        }
-        let old_entries = every_row
-            .then(|| {
-                let identity = identity_of(schema, false);
-                let before: Vec<_> = earlier
-                    .iter()
-                    .map(|earlier| identity_of(*earlier, false))
-                    .collect();
-                OldEntries::of_published_tree(
-                    self.db()
-                        .store()
-                        .published_secondary_identity(&index.collection, &index.name),
-                    identity,
-                    before,
-                    nullable,
-                    &projection,
-                )
-            })
-            .flatten();
+        let old_entries = OldEntries::of_published_tree(
+            self.db()
+                .store()
+                .published_secondary_identity(&index.collection, &index.name),
+            identity_of(schema, false),
+            earlier
+                .iter()
+                .map(|earlier| identity_of(*earlier, false))
+                .collect(),
+            self.nullable_index_columns(index),
+            &projection,
+        );
         match &old_entries {
             Some(old) => self.db().store().register_optional_secondary_index_after(
                 &index.collection,
