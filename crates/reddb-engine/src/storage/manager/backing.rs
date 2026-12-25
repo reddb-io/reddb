@@ -26,6 +26,14 @@ const UNSHARED_BACKING_WAIT: std::time::Duration = std::time::Duration::from_mil
 const UNSHARED_BACKING_WAIT_PER_ROW: std::time::Duration = std::time::Duration::from_micros(25);
 const UNSHARED_BACKING_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Whether nothing but the manager owns the source of a base locked for
+/// writing.
+fn is_unshared(mut backing: ShardedRwLockWriteGuard<'_, Option<BackingRead>>) -> bool {
+    backing
+        .as_mut()
+        .is_none_or(|backing| Arc::get_mut(&mut backing.source).is_some())
+}
+
 /// Item yielded by [`SegmentManager::try_scan_projected_for_group_agg`] (`B-35c`).
 /// Resident overlay rows and fallback backed rows are yielded as `&UnifiedEntity`;
 /// hot backed table rows are yielded as zero-allocation [`ProjectedGroupRow`] slices
@@ -1150,12 +1158,15 @@ impl SegmentManager {
     /// delta is to publish every row of the collection again.
     #[doc(hidden)]
     pub fn backing_is_free(&self) -> bool {
-        match self.backing.try_write() {
-            Some(mut backing) => backing
-                .as_mut()
-                .is_none_or(|backing| Arc::get_mut(&mut backing.source).is_some()),
-            None => false,
-        }
+        self.backing.try_write().is_some_and(is_unshared)
+    }
+
+    /// As `backing_is_free`, asking for the backing for at most `wait`. The
+    /// question takes the next gap between two lookups, and most new readers
+    /// wait behind it: many short lookups don't look like a scan.
+    #[doc(hidden)]
+    pub fn backing_is_free_within(&self, wait: std::time::Duration) -> bool {
+        self.backing.try_write_for(wait).is_some_and(is_unshared)
     }
 
     /// Why `try_with_unshared_backing_source_delta` declined. The host still
