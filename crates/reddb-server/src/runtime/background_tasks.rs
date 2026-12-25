@@ -313,6 +313,14 @@ mod tests {
         runtime.checkpoint().expect("first save");
         drop(runtime);
         let runtime = open();
+        // A save leaves a table for later only if one before it wrote the
+        // table since the store was opened.
+        for table in ["a", "b"] {
+            runtime
+                .execute_query(&format!("UPDATE {table} SET n = 1 WHERE id = 2999"))
+                .expect("change one row");
+        }
+        runtime.checkpoint().expect("save after the start");
         for table in ["a", "b"] {
             runtime
                 .execute_query(&format!("UPDATE {table} SET n = 1 WHERE id < 900"))
