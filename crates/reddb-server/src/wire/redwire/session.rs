@@ -1072,6 +1072,14 @@ fn can_run_redwire_inline(runtime: &RedDBRuntime) -> bool {
     }
 }
 
+/// Whether this is a primary whose point reads need no other thread. Its other
+/// statements do: they may wait for the acknowledgement of a replica, which
+/// arrives on the same I/O workers. Cluster nodes are left out, a read there
+/// may ask another member.
+fn primary_answers_point_reads_inline(runtime: &RedDBRuntime) -> bool {
+    runtime.primary_replication().is_some() && runtime.cluster_coordinator().is_none()
+}
+
 pub(super) async fn redwire_spawn_blocking_with_permit<F, R>(
     runtime: &RedDBRuntime,
     permit: crate::transport::execution_admission::ExecutionPermit,
@@ -1364,7 +1372,13 @@ where
                                     &base_op_ctx,
                                     role,
                                     read_only,
-                                    || try_run_fast_point_select_inline(runtime.as_ref(), &frame),
+                                    || {
+                                        try_run_fast_point_select_inline(
+                                            runtime.as_ref(),
+                                            &frame,
+                                            RedDBRuntime::try_fast_point_select_inline,
+                                        )
+                                    },
                                 )
                             } else {
                                 None
@@ -1698,6 +1712,44 @@ where
                 MessageKind::Query | MessageKind::QueryWithParams
             )
             .then(|| session_cancellation.clone());
+
+            // A point read waits for no replica, so a primary answers it here,
+            // as a single server does. One that needs the disk or large rows,
+            // and every other statement, leaves the I/O workers below.
+            if session.browser_login.is_none()
+                && redwire_is_fast_point_select(&frame)
+                && primary_answers_point_reads_inline(runtime.as_ref())
+            {
+                let hit = {
+                    let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
+                    let _cancellation_scope = cancellation
+                        .clone()
+                        .map(|cancellation| cancellation.install());
+                    execute_with_redwire_session_context(&base_op_ctx, role, read_only, || {
+                        try_run_fast_point_select_inline(
+                            runtime.as_ref(),
+                            &frame,
+                            RedDBRuntime::try_point_read_from_memory,
+                        )
+                    })
+                };
+                if let Some(hit) = hit {
+                    drop(permit);
+                    match hit {
+                        QueryResponse::Frame(reply) => queue_send(&out_tx, reply).await?,
+                        QueryResponse::Legacy(legacy, corr) => {
+                            out_tx.send_legacy_response(legacy, corr).await?;
+                        }
+                    }
+                    sync_redwire_txn_permit(
+                        runtime.as_ref(),
+                        connection.id(),
+                        &mut active_txn_permit,
+                        stmt_txn_permit,
+                    );
+                    continue;
+                }
+            }
 
             // Fast inline path on multi-threaded Tokio runtimes: avoids the
             // per-query `spawn_blocking` thread hop, `tokio::spawn(enforce_deadline)`
@@ -3284,11 +3336,16 @@ fn redwire_io_err(err: reddb_wire::redwire::RedWireIoError) -> io::Error {
 fn try_run_fast_point_select_inline(
     runtime: &RedDBRuntime,
     frame: &Frame,
+    read: fn(
+        &RedDBRuntime,
+        &str,
+        &[reddb_types::Value],
+    ) -> Option<crate::api::RedDBResult<crate::runtime::RuntimeQueryResult>>,
 ) -> Option<QueryResponse> {
     match frame.kind {
         MessageKind::Query => {
             let sql = std::str::from_utf8(&frame.payload).ok()?;
-            let result = runtime.try_fast_point_select_inline(sql, &[])?;
+            let result = read(runtime, sql, &[])?;
             if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
                 return Some(QueryResponse::Frame(
                     reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved),
@@ -3321,7 +3378,7 @@ fn try_run_fast_point_select_inline(
                 });
             }
             let binary_result = request.options.binary_result;
-            let result = runtime.try_fast_point_select_inline(&request.sql, &params)?;
+            let result = read(runtime, &request.sql, &params)?;
             if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
                 return Some(QueryResponse::Frame(
                     reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved),
@@ -5575,6 +5632,104 @@ mod tests {
         use crate::auth::login_guard::LoginGuardCounter as C;
         assert_eq!(guard.counter(C::Failures), 3);
         assert_eq!(guard.counter(C::SourceBans), 1);
+    }
+
+    /// The gate holds a statement on the blocking worker. A point read on a
+    /// primary never gets there; a write does, it may wait for a replica.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_primary_answers_point_reads_without_another_thread() {
+        use reddb_wire::query_with_params::{encode_query_with_params, ParamValue};
+        use std::sync::atomic::Ordering;
+        const READ: u64 = 7_310_001;
+        const WRITE: u64 = 7_310_002;
+
+        let dir = tempfile::tempdir().expect("directory");
+        let runtime = RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("primary.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary runtime");
+        for sql in [
+            "CREATE TABLE point_reads (id INT PRIMARY KEY, note TEXT)",
+            "INSERT INTO point_reads (id, note) VALUES (1, 'first'), (2, 'second')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let runtime = Arc::new(runtime);
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let rt = Arc::clone(&runtime);
+        let server = tokio::spawn(async move {
+            let _ = handle_session(server_io, rt, None, None).await;
+        });
+        client.write_all(&[1u8]).await.unwrap();
+        let hello =
+            reddb_wire::redwire::build_client_hello_frame(1, ["anonymous"], 0, None).unwrap();
+        client.write_all(&encode_frame(&hello)).await.unwrap();
+        assert_eq!(
+            read_frame_async(&mut client).await.unwrap().kind,
+            MessageKind::HelloAck
+        );
+        let login = reddb_wire::redwire::build_auth_response_frame(2, b"{}".to_vec()).unwrap();
+        client.write_all(&encode_frame(&login)).await.unwrap();
+        assert_eq!(
+            read_frame_async(&mut client).await.unwrap().kind,
+            MessageKind::AuthOk
+        );
+
+        let read = |correlation: u64, id: i64| {
+            let payload = encode_query_with_params(
+                "SELECT note FROM point_reads WHERE id = $1",
+                &[ParamValue::Int(id)],
+            )
+            .unwrap();
+            encode_frame(
+                &build_request_frame(correlation, MessageKind::QueryWithParams, payload).unwrap(),
+            )
+        };
+        REDWIRE_TEST_BLOCKING_GATE_CORRELATION.store(READ, Ordering::Release);
+        client.write_all(&read(READ, 2)).await.unwrap();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            read_frame_async(&mut client),
+        )
+        .await;
+        REDWIRE_TEST_BLOCKING_GATE_CORRELATION.store(WRITE, Ordering::Release);
+        let reply = reply.expect("the read waited for a worker").unwrap();
+        let body = String::from_utf8_lossy(&reply.payload).into_owned();
+        assert!(body.contains("second") && !body.contains("first"), "{body}");
+
+        let update = encode_query_with_params(
+            "UPDATE point_reads SET note = 'changed' WHERE id = $1",
+            &[ParamValue::Int(2)],
+        )
+        .unwrap();
+        let update = build_request_frame(WRITE, MessageKind::QueryWithParams, update).unwrap();
+        client.write_all(&encode_frame(&update)).await.unwrap();
+        let entered = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while REDWIRE_TEST_BLOCKING_GATE_ENTERED.load(Ordering::Acquire) != WRITE {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        REDWIRE_TEST_BLOCKING_GATE_CORRELATION.store(0, Ordering::Release);
+        entered.expect("a write left the I/O workers");
+        let reply = read_frame_async(&mut client).await.unwrap();
+        assert_ne!(reply.kind, MessageKind::Error);
+
+        // The next read sees the write, and a missing row is no error.
+        client.write_all(&read(READ + 10, 2)).await.unwrap();
+        let reply = read_frame_async(&mut client).await.unwrap();
+        let body = String::from_utf8_lossy(&reply.payload).into_owned();
+        assert!(body.contains("changed"), "{body}");
+        client.write_all(&read(READ + 11, 3)).await.unwrap();
+        let reply = read_frame_async(&mut client).await.unwrap();
+        let body = String::from_utf8_lossy(&reply.payload).into_owned();
+        assert!(
+            reply.kind != MessageKind::Error && !body.contains("changed"),
+            "{body}"
+        );
+        drop(client);
+        server.await.unwrap();
     }
 
     #[test]

@@ -21,6 +21,10 @@ use reddb_types::{DataType, Value};
 const FAST_POINT_LOOKUP_CACHE_MAX: usize = 512;
 const FAST_IN_LITERAL_MAX: usize = 256;
 const FAST_RANGE_LIMIT_MAX_WINDOW: usize = 4096;
+/// Rows, and bytes of rows, a read may look at on a thread that serves other
+/// connections too. More of them go to a thread of their own.
+const POINT_READ_FROM_MEMORY_ROWS_MAX: usize = 32;
+const POINT_READ_FROM_MEMORY_BYTES_MAX: usize = 64 * 1024;
 const FAST_DOC_MAX_ROOTS: usize = 16;
 
 #[derive(Clone)]
@@ -1872,6 +1876,33 @@ impl RedDBRuntime {
         self.try_fast_param_indexed_lookup(query, params)
     }
 
+    /// Like [`Self::try_fast_point_select_inline`], for a thread that must not
+    /// wait: `None` also when a page is not cached or the rows are large. Then
+    /// nothing was answered, and the caller runs the statement on a thread that
+    /// may wait. The checks before the read are the same.
+    pub(crate) fn try_point_read_from_memory(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if !self.fast_point_lookup_context_eligible()
+            || crate::runtime::query_budget::request_cancelled()
+        {
+            return None;
+        }
+        let (plan, key) = match params {
+            [] => {
+                let (template, key) = split_trailing_int_eq_literal(query)?;
+                (self.resolve_fast_point_lookup_plan(&template)?, key)
+            }
+            [key] => (self.resolve_fast_point_lookup_plan(query)?, key.clone()),
+            _ => return None,
+        };
+        let cached = reddb_engine::storage::pager::CachedPagesOnly::install();
+        let result = self.execute_fast_point_lookup_plan(query, &plan, &key)?;
+        (!cached.missed()).then_some(result)
+    }
+
     pub(crate) fn try_fast_param_indexed_lookup(
         &self,
         query: &str,
@@ -2675,10 +2706,17 @@ impl RedDBRuntime {
 
         let snap_mgr = self.snapshot_manager();
         let row_limit = plan.limit.unwrap_or(usize::MAX);
+        let from_memory = reddb_engine::storage::pager::CachedPagesOnly::active();
+        let mut bytes_left = POINT_READ_FROM_MEMORY_BYTES_MAX;
         // `has_explicit_retention == false`, `metadata_expiry_projection_ready == true`,
         // and `scheduled_metadata_expiry_count() == 0` above guarantee no TTL/retention
         // expiry applies to this collection, avoiding 3x `db.snapshot()` + `contracts.read()`.
         let mut project_entity = |entity: &crate::storage::UnifiedEntity| -> Result<Option<T>, ()> {
+            if from_memory {
+                bytes_left = bytes_left
+                    .checked_sub(crate::storage::unified::memory_size::entity_bytes(entity))
+                    .ok_or(())?;
+            }
             let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
             else {
                 return Err(());
@@ -2816,12 +2854,15 @@ impl RedDBRuntime {
             let mut spill_ids: Option<Vec<crate::storage::unified::EntityId>> = None;
             let mut owned_candidates: Option<crate::storage::unified::hash_index::HashCandidates> =
                 None;
+            let mut too_many = false;
             let resident_ok = if use_cached_hash {
                 plan.hash_index
                     .lookup_resident_with(key.as_bytes(), |slice| {
                         if slice.len() <= stack_ids.len() {
                             stack_ids[..slice.len()].copy_from_slice(slice);
                             stack_len = slice.len();
+                        } else if from_memory && slice.len() > POINT_READ_FROM_MEMORY_ROWS_MAX {
+                            too_many = true;
                         } else {
                             spill_ids = Some(slice.to_vec());
                         }
@@ -2837,6 +2878,8 @@ impl RedDBRuntime {
                             if slice.len() <= stack_ids.len() {
                                 stack_ids[..slice.len()].copy_from_slice(slice);
                                 stack_len = slice.len();
+                            } else if from_memory && slice.len() > POINT_READ_FROM_MEMORY_ROWS_MAX {
+                                too_many = true;
                             } else {
                                 spill_ids = Some(slice.to_vec());
                             }
@@ -2844,6 +2887,9 @@ impl RedDBRuntime {
                     )
                     .ok()?
             };
+            if too_many {
+                return None;
+            }
             records.clear();
             let mut fallback = false;
             let mut handled_direct_paged = false;
@@ -2904,6 +2950,9 @@ impl RedDBRuntime {
                             .lookup_owned(&plan.table, &plan.hash_index_name, key.as_bytes())
                             .ok()?
                     };
+                    if from_memory && owned.len() > POINT_READ_FROM_MEMORY_ROWS_MAX {
+                        return None;
+                    }
                     if owned.len() > 1 {
                         owned.as_mut_slice().sort_unstable();
                     }
@@ -7526,6 +7575,115 @@ mod tests {
             .execute_query("SELECT COUNT(*) AS cnt FROM items")
             .expect("count");
         assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(20)));
+    }
+
+    /// A read on a thread that must not wait answers what is in memory and
+    /// small. A page on disk, a large row and many rows are left to another
+    /// thread, and are never taken for a missing row.
+    #[test]
+    fn a_point_read_from_memory_leaves_disk_and_large_rows_to_another_thread() {
+        const ROWS: i64 = 20_000;
+        const BY_ID: &str = "SELECT id, note FROM memory_reads WHERE id = $1";
+        const BY_GROUP: &str = "SELECT id FROM memory_reads WHERE grp = $1";
+        let ids = |result: &RuntimeQueryResult| {
+            let mut ids: Vec<Value> = result
+                .result
+                .records
+                .iter()
+                .map(|row| row.get("id").expect("id").clone())
+                .collect();
+            ids.sort_by_key(|id| format!("{id:?}"));
+            ids
+        };
+        let dir = tempfile::tempdir().expect("directory");
+        let options = crate::RedDBOptions::persistent(dir.path().join("memory-reads.rdb"))
+            .with_memory_budget(1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let mut rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        rt.stop_background_tasks_for_test();
+        rt.execute_query(
+            "CREATE TABLE memory_reads (id INTEGER PRIMARY KEY, grp INTEGER, note TEXT)",
+        )
+        .expect("table");
+        rt.execute_query("CREATE INDEX by_grp ON memory_reads (grp) USING HASH")
+            .expect("index");
+        // Group 1 has 100 rows, every other group 2.
+        for from in (0..ROWS).step_by(500) {
+            let rows: Vec<String> = (from..from + 500)
+                .map(|id| {
+                    let grp = if id < 100 { 1 } else { 100 + id / 2 };
+                    format!("({id}, {grp}, 'note of row {id}')")
+                })
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO memory_reads (id, grp, note) VALUES {}",
+                rows.join(",")
+            ))
+            .expect("rows");
+        }
+        rt.execute_query(&format!(
+            "INSERT INTO memory_reads (id, grp, note) VALUES ({ROWS}, 5, '{}')",
+            "x".repeat(100_000)
+        ))
+        .expect("large row");
+
+        for reopened in [false, true] {
+            if reopened {
+                rt.checkpoint().expect("checkpoint");
+                drop(rt);
+                rt = RedDBRuntime::with_options(options.clone()).expect("reopen");
+                rt.stop_background_tasks_for_test();
+            }
+            let mut left = 0;
+            for id in (0..ROWS).step_by(397) {
+                let key = [Value::Integer(id)];
+                let check = |result: RuntimeQueryResult| {
+                    assert_eq!(ids(&result), [Value::Integer(id)], "reopened {reopened}");
+                };
+                match rt.try_point_read_from_memory(BY_ID, &key) {
+                    Some(result) => check(result.expect("read")),
+                    None => left += 1,
+                }
+                check(
+                    rt.execute_query_with_params(BY_ID, &key)
+                        .expect("full read"),
+                );
+                // Now its pages are cached.
+                let literal = format!("SELECT id, note FROM memory_reads WHERE id = {id}");
+                for hit in [
+                    rt.try_point_read_from_memory(BY_ID, &key),
+                    rt.try_point_read_from_memory(&literal, &[]),
+                ] {
+                    check(hit.expect("the pages are cached").expect("read"));
+                }
+            }
+            assert_eq!(left > 0, reopened, "{left} reads needed the disk");
+
+            for (query, key, rows) in [(BY_ID, ROWS, 1), (BY_GROUP, 1, 100)] {
+                let key = [Value::Integer(key)];
+                for _ in 0..2 {
+                    assert!(
+                        rt.try_point_read_from_memory(query, &key).is_none(),
+                        "{query}, reopened {reopened}"
+                    );
+                    let full = rt
+                        .execute_query_with_params(query, &key)
+                        .expect("full read");
+                    assert_eq!(full.result.records.len(), rows);
+                }
+            }
+            let pair = [Value::Integer(100 + 5_000)];
+            let full = rt.execute_query_with_params(BY_GROUP, &pair).expect("pair");
+            assert_eq!(full.result.records.len(), 2);
+            if let Some(result) = rt.try_point_read_from_memory(BY_GROUP, &pair) {
+                assert_eq!(ids(&result.expect("read")), ids(&full));
+            }
+            let missing = [Value::Integer(-1)];
+            if let Some(result) = rt.try_point_read_from_memory(BY_ID, &missing) {
+                assert!(result.expect("read").result.records.is_empty());
+            }
+        }
+        assert!(!reddb_engine::storage::pager::CachedPagesOnly::active());
     }
 
     #[test]

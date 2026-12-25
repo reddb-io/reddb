@@ -17,6 +17,47 @@ use std::sync::{Mutex, RwLock};
 
 mod batch;
 
+thread_local! {
+    /// `None`: this thread reads pages as usual. `Some(missed)`: it may only
+    /// use cached ones, and `missed` says whether it asked for another.
+    static CACHED_PAGES_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// While this lives, a page that is not cached is an error on this thread
+/// instead of a read from the disk. For a thread that must not wait, such as
+/// one that serves many connections: it leaves the work to another one.
+///
+/// Code between the caller and the pager may take a failed read for an absent
+/// row, so a result is only valid when [`Self::missed`] is false.
+pub struct CachedPagesOnly {
+    previous: Option<bool>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl CachedPagesOnly {
+    pub fn install() -> Self {
+        Self {
+            previous: CACHED_PAGES_ONLY.with(|only| only.replace(Some(false))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    pub fn active() -> bool {
+        CACHED_PAGES_ONLY.with(|only| only.get().is_some())
+    }
+
+    /// Whether a page was not in the cache since [`Self::install`].
+    pub fn missed(&self) -> bool {
+        CACHED_PAGES_ONLY.with(|only| only.get() == Some(true))
+    }
+}
+
+impl Drop for CachedPagesOnly {
+    fn drop(&mut self) {
+        CACHED_PAGES_ONLY.with(|only| only.set(self.previous));
+    }
+}
+
 /// Pager error types
 #[derive(Debug)]
 pub enum PagerError {
@@ -1375,6 +1416,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         verify: bool,
         mut strategy: Option<&mut RingBufferContext>,
     ) -> Result<Option<(Page, bool)>, PagerError> {
+        if CachedPagesOnly::active() {
+            CACHED_PAGES_ONLY.with(|only| only.set(Some(true)));
+            return Err(PagerError::Io(std::io::ErrorKind::WouldBlock.into()));
+        }
         let read = || {
             super::scan_metrics::record(|m| m.file_page_reads += 1);
             if verify {

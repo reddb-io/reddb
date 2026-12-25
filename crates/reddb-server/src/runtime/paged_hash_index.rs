@@ -1514,8 +1514,11 @@ impl PagedHashIndex for RuntimeHashIndex {
         let mut limit = ceiling.min(64 * 1024);
         loop {
             match self.try_lookup_entities_with_limit(runtime, manager, key, limit, visit) {
+                // A thread that must not wait leaves a large row to another.
                 Err(HashIndexError::ReadLimit { required_bytes, .. })
-                    if required_bytes > limit && required_bytes <= ceiling =>
+                    if required_bytes > limit
+                        && required_bytes <= ceiling
+                        && !reddb_engine::storage::pager::CachedPagesOnly::active() =>
                 {
                     limit = required_bytes;
                 }
