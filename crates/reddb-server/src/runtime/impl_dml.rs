@@ -40,6 +40,7 @@ use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::record_search::StoredRows;
 use super::text_comparison::refuse_filled;
+use super::update_rows::PreparedRows;
 use super::*;
 // Insert-support and value-conversion helpers were extracted to
 // `impl_dml_support` (issue #1632); import them so existing call sites keep
@@ -3892,7 +3893,7 @@ impl RedDBRuntime {
         };
         let denied = self.denied_in_results(query);
         let statement = crate::application::entity::StatementUpdate::default();
-        let mut prepared = Vec::new();
+        let mut prepared = PreparedRows::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for chunk in ids_to_update.chunks(UPDATE_APPLY_CHUNK_SIZE) {
             for id in chunk {
@@ -3936,7 +3937,8 @@ impl RedDBRuntime {
         )?;
         let affected = prepared.len() as u64;
         let published = std::cell::Cell::new(0);
-        let _update_publication = self.begin_update_publication(&query.table, &prepared);
+        let _update_publication =
+            self.begin_update_publication(&query.table, prepared.to_store().number);
         let mut records = self.statement_records(prepared.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
@@ -3950,8 +3952,10 @@ impl RedDBRuntime {
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
             let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, prepared.len());
             let mut last_lsn = 0;
-            let stored = self.store_update_as_one(&prepared, &published, &mut last_lsn, || {
-                for chunk in prepared.chunks(UPDATE_APPLY_CHUNK_SIZE) {
+            let stored = self.store_update_as_one(prepared.to_store(), &published, &mut last_lsn, || {
+                let free = self.may_free_stored_rows(query, &prepared, records.is_some());
+                for place in 0..prepared.blocks() {
+                    let chunk = prepared.block(place);
                     if compiled_plan.row_touches_unique_columns
                         || compiled_plan
                             .row_contract_plan
@@ -3976,6 +3980,9 @@ impl RedDBRuntime {
                     }
                     self.persist_update_chunk(chunk, records.as_mut())?;
                     published.set(published.get() + chunk.len());
+                    if free {
+                        self.free_stored_rows(&mut prepared, place);
+                    }
                 }
                 Ok(())
             });
@@ -3986,11 +3993,7 @@ impl RedDBRuntime {
         })();
         // An error undid the rows. Only changes in place stay as far as they
         // came: finish their indexes and events before returning it.
-        let published_mutations = &prepared[..published.get()];
-        let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
-        if !query.suppress_events {
-            self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
-        }
+        self.announce_update(query, &prepared, published.get(), records, topology_guard)?;
         persistence?;
         drop(reservations);
 
@@ -3998,10 +4001,7 @@ impl RedDBRuntime {
             if query.target == UpdateTarget::Rows {
                 self.record_custom_table_fields(&query.table, &compiled_plan.row_modified_columns);
             }
-            let native_row_update = query.target == UpdateTarget::Rows
-                && published_mutations
-                    .iter()
-                    .all(|item| item.autocommit_update.is_some());
+            let native_row_update = query.target == UpdateTarget::Rows && prepared.versioned();
             self.note_table_write_with_ranges(&query.table, native_row_update);
         }
         if query.claim_limit.is_some() {
@@ -4128,7 +4128,7 @@ impl RedDBRuntime {
         let stored = StoredRows::of(&self.db(), &query.table);
         let denied = self.denied_in_results(query);
         let statement = crate::application::entity::StatementUpdate::default();
-        let mut applied_chunk = Vec::new();
+        let mut applied_chunk = PreparedRows::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for (_, logical_id, _, selected) in &lock_entries {
             #[cfg(test)]
@@ -4191,7 +4191,8 @@ impl RedDBRuntime {
         )?;
         let affected = applied_chunk.len() as u64;
         let published = std::cell::Cell::new(0);
-        let _update_publication = self.begin_update_publication(&query.table, &applied_chunk);
+        let _update_publication =
+            self.begin_update_publication(&query.table, applied_chunk.to_store().number);
         let mut records = self.statement_records(applied_chunk.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
@@ -4202,8 +4203,10 @@ impl RedDBRuntime {
             _durable_publication = Some(super::query_budget::begin_durable_publication()?);
             let _chunk_checkpoints = self.chunk_checkpoints_for(&query.table, applied_chunk.len());
             let mut last_lsn = 0;
-            let stored = self.store_update_as_one(&applied_chunk, &published, &mut last_lsn, || {
-                for chunk in applied_chunk.chunks(UPDATE_APPLY_CHUNK_SIZE) {
+            let stored = self.store_update_as_one(applied_chunk.to_store(), &published, &mut last_lsn, || {
+                let free = self.may_free_stored_rows(query, &applied_chunk, records.is_some());
+                for place in 0..applied_chunk.blocks() {
+                    let chunk = applied_chunk.block(place);
                     if compiled_plan.row_touches_unique_columns
                         || compiled_plan
                             .row_contract_plan
@@ -4228,6 +4231,9 @@ impl RedDBRuntime {
                     }
                     self.persist_update_chunk(chunk, records.as_mut())?;
                     published.set(published.get() + chunk.len());
+                    if free {
+                        self.free_stored_rows(&mut applied_chunk, place);
+                    }
                 }
                 Ok(())
             });
@@ -4238,21 +4244,20 @@ impl RedDBRuntime {
         })();
         // An error undid the rows. Only changes in place stay as far as they
         // came: finish their indexes and events before returning it.
-        let published_mutations = &applied_chunk[..published.get()];
-        let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
-        if !query.suppress_events {
-            self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
-        }
+        self.announce_update(
+            query,
+            &applied_chunk,
+            published.get(),
+            records,
+            topology_guard,
+        )?;
         persistence?;
 
         if affected > 0 {
             if query.target == UpdateTarget::Rows {
                 self.record_custom_table_fields(&query.table, &compiled_plan.row_modified_columns);
             }
-            let native_row_update = query.target == UpdateTarget::Rows
-                && published_mutations
-                    .iter()
-                    .all(|item| item.autocommit_update.is_some());
+            let native_row_update = query.target == UpdateTarget::Rows && applied_chunk.versioned();
             self.note_table_write_with_ranges(&query.table, native_row_update);
         }
 
@@ -4271,7 +4276,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         compiled_plan: &CompiledUpdatePlan,
-        applied: &[AppliedEntityMutation],
+        applied: &PreparedRows,
     ) -> RedDBResult<()> {
         if !compiled_plan.touches_unique_index {
             return Ok(());

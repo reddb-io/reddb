@@ -172,29 +172,37 @@ impl Drop for GraphInsertWriter {
     }
 }
 
+/// The rows that one UPDATE has stored and not committed yet.
 struct DeferredUpdate {
     runtime: RedDBRuntime,
     collection: String,
-    old_id: EntityId,
-    new_id: EntityId,
-    previous_xmax: u64,
+    rows: Vec<DeferredRow>,
     update: Arc<crate::application::entity::AutocommitUpdate>,
     committed: bool,
 }
 
+struct DeferredRow {
+    old_id: EntityId,
+    new_id: EntityId,
+    previous_xmax: u64,
+}
+
 impl Drop for DeferredUpdate {
     fn drop(&mut self) {
-        if !self.committed {
-            let topology = self
-                .runtime
-                .index_store_ref()
-                .collection_topology_lock(&self.collection);
+        if self.committed {
+            return;
+        }
+        let topology = self
+            .runtime
+            .index_store_ref()
+            .collection_topology_lock(&self.collection);
+        for row in self.rows.iter().rev() {
             if let Err(error) = self.runtime.revive_versioned_update(
                 &self.collection,
-                self.old_id,
-                self.new_id,
+                row.old_id,
+                row.new_id,
                 self.update.xid,
-                self.previous_xmax,
+                row.previous_xmax,
                 topology.read(),
             ) {
                 tracing::error!(%error, "autocommit update rollback failed");
@@ -256,11 +264,8 @@ thread_local! {
 struct StoringUpdate(Option<u64>);
 
 impl StoringUpdate {
-    fn begin(applied: &[crate::application::entity::AppliedEntityMutation]) -> Self {
-        let update = applied
-            .iter()
-            .find_map(|item| item.autocommit_update.as_ref());
-        Self(STORING_UPDATE.with(|slot| slot.replace(update.map(|update| update.xid))))
+    fn begin(number: Option<u64>) -> Self {
+        Self(STORING_UPDATE.with(|slot| slot.replace(number)))
     }
 }
 
@@ -348,7 +353,7 @@ impl DeferredUpdates {
                 pending
                     .runtime
                     .index_store_ref()
-                    .forget_moved_keys([pending.old_id]);
+                    .forget_moved_keys(pending.rows.iter().map(|row| row.old_id));
             }
         });
     }
@@ -362,25 +367,28 @@ impl DeferredUpdates {
                         "updated collection disappeared".into(),
                     ));
                 };
-                let epoch = manager
-                    .try_get(pending.new_id, usize::MAX)?
-                    .and_then(|entity| entity.branch_version().map(|version| version.origin));
-                let old_owned = manager
-                    .try_get(pending.old_id, usize::MAX)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
-                    .is_some_and(|old| {
-                        epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == pending.update.xid
-                    });
-                let new_owned = manager
-                    .try_get(pending.new_id, usize::MAX)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
-                    .is_some_and(|new| new.xmin == pending.update.xid);
-                if !old_owned || !new_owned {
-                    return Err(RedDBRuntime::conflict_error(
-                        &pending.collection,
-                        pending.old_id,
-                        pending.update.xid,
-                    ));
+                for row in &pending.rows {
+                    let epoch = manager
+                        .try_get(row.new_id, usize::MAX)?
+                        .and_then(|entity| entity.branch_version().map(|version| version.origin));
+                    let old_owned = manager
+                        .try_get(row.old_id, usize::MAX)
+                        .map_err(|error| RedDBError::Internal(error.to_string()))?
+                        .is_some_and(|old| {
+                            epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch))
+                                == pending.update.xid
+                        });
+                    let new_owned = manager
+                        .try_get(row.new_id, usize::MAX)
+                        .map_err(|error| RedDBError::Internal(error.to_string()))?
+                        .is_some_and(|new| new.xmin == pending.update.xid);
+                    if !old_owned || !new_owned {
+                        return Err(RedDBRuntime::conflict_error(
+                            &pending.collection,
+                            row.old_id,
+                            pending.update.xid,
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -418,19 +426,24 @@ pub(crate) fn publish_autocommit_update(
     update: &Arc<crate::application::entity::AutocommitUpdate>,
 ) {
     if UnifiedStore::deferred_store_wal_capture_active() {
+        let row = DeferredRow {
+            old_id: item.replaced_entity.as_ref().expect("versioned update").id,
+            new_id: item.entity.id,
+            previous_xmax: item.replaced_entity_previous_xmax,
+        };
         DEFERRED_UPDATES.with(|slot| {
-            slot.borrow_mut()
-                .as_mut()
-                .expect("update WAL scope")
-                .push(DeferredUpdate {
+            let mut slot = slot.borrow_mut();
+            let pending = slot.as_mut().expect("update WAL scope");
+            match pending.last_mut() {
+                Some(last) if Arc::ptr_eq(&last.update, update) => last.rows.push(row),
+                _ => pending.push(DeferredUpdate {
                     runtime: runtime.clone(),
                     collection: item.collection.clone(),
-                    old_id: item.replaced_entity.as_ref().expect("versioned update").id,
-                    new_id: item.entity.id,
-                    previous_xmax: item.replaced_entity_previous_xmax,
+                    rows: vec![row],
                     update: Arc::clone(update),
                     committed: false,
-                });
+                }),
+            }
         });
     } else {
         update.commit();
@@ -1130,7 +1143,7 @@ impl RedDBRuntime {
     /// and can't be undone: their blocks are logged one by one.
     pub(crate) fn store_update_as_one(
         &self,
-        applied: &[crate::application::entity::AppliedEntityMutation],
+        applied: super::update_rows::RowsToStore,
         stored: &std::cell::Cell<usize>,
         last_lsn: &mut u64,
         store_blocks: impl FnOnce() -> RedDBResult<()>,
@@ -1139,8 +1152,7 @@ impl RedDBRuntime {
             .inner
             .transaction_state
             .in_transaction(current_connection_id());
-        let versioned = applied.iter().all(|item| item.autocommit_update.is_some());
-        if applied.len() < 2 || in_transaction || !versioned {
+        if applied.rows < 2 || in_transaction || !applied.versioned {
             return store_blocks();
         }
         let store = self.inner.db.snapshot().store();
@@ -1149,9 +1161,9 @@ impl RedDBRuntime {
             let before = CollectedBefore::now();
             // Until the rows are logged. A checkpoint between two blocks would
             // meet rows that no log entry covers yet.
-            let publication = (applied.len() > super::impl_dml::UPDATE_APPLY_CHUNK_SIZE)
+            let publication = (applied.rows > super::impl_dml::UPDATE_APPLY_CHUNK_SIZE)
                 .then(|| store.vault_publication_lock.lock());
-            let own_number = StoringUpdate::begin(applied);
+            let own_number = StoringUpdate::begin(applied.number);
             let result = store_blocks();
             drop(own_number);
             match result {
@@ -2371,20 +2383,15 @@ impl RedDBRuntime {
         }
     }
 
-    /// Marks the time between the commit of the first of `applied` and the
-    /// last of their index entries, for autocommit UPDATEs.
+    /// Marks the time between the commit of an autocommit UPDATE and the last
+    /// of its index entries. `number` is that of the statement.
     pub(crate) fn begin_update_publication(
         &self,
         collection: &str,
-        applied: &[crate::application::entity::AppliedEntityMutation],
+        number: Option<u64>,
     ) -> Option<super::index_store::IndexedMutationGuard<'_>> {
-        let first = applied
-            .iter()
-            .find_map(|item| item.autocommit_update.as_ref())?;
-        Some(
-            self.index_store_ref()
-                .begin_update_publication(collection, first.xid),
-        )
+        let indexes = self.index_store_ref();
+        number.map(|xid| indexes.begin_update_publication(collection, xid))
     }
 
     pub(crate) fn own_transaction_xids(&self) -> std::collections::HashSet<u64> {

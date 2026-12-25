@@ -2522,6 +2522,7 @@ mod unique_index_admission;
 pub(crate) use unique_index_admission::{KEY_IS_FREE, ROWS_UNLOCKED, SAVED_KEYS_READ};
 #[cfg(test)]
 mod update_as_one_tests;
+mod update_rows;
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;
