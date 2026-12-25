@@ -16,6 +16,9 @@ With --damage there is no cut inside a write. One block of the log that was alre
 wrong bit, or is empty although later blocks of the same log are not. Then the server may refuse to
 start, or it may not need that block any more, but it must never start without confirmed rows.
 
+With --emptied most cuts fall where a checkpoint empties a log: around each write of a first page of
+a log that holds nothing but the header.
+
 Needs Linux, root without a password and the module `dm-log-writes`.
 """
 import argparse, collections, importlib.util, json, os, pathlib, random, shutil, struct, subprocess, sys, threading, time
@@ -347,8 +350,8 @@ class Main:
                 thread.start()
             end = time.monotonic() + self.o.seconds / self.o.parts
             while time.monotonic() < end:
-                time.sleep(min(4, max(0.1, end - time.monotonic())))
-                if part % 2 == 0 and time.monotonic() < end:
+                time.sleep(min(0.7 if self.o.emptied else 4, max(0.1, end - time.monotonic())))
+                if (part % 2 == 0 or self.o.emptied) and time.monotonic() < end:
                     crash.Http(server.http).post("/checkpoint", {})
             stop.set()
             server.end()
@@ -364,7 +367,17 @@ class Main:
         print(f"{sum(client.sure for client in clients)} statements with an answer: {dict(kinds)}", flush=True)
         return recording, clients
 
-    def moments(self, entries):
+    @staticmethod
+    def empties(recording, entry):
+        """Whether this writes the first page of a log with a header and no record."""
+        if entry.flags & (MARK | DISCARD) or not entry.count:
+            return False
+        with open(recording.log, "rb") as log:
+            log.seek(entry.at)
+            page = log.read(min(entry.count * SECTOR, 4096))
+        return page[:4] == b"RDBW" and not any(page[8:])
+
+    def moments(self, recording, entries):
         """(last flush, moment): half anywhere, half between the blocks of the larger waves."""
         ready = next(i for i, entry in enumerate(entries) if entry.mark == "ready")
         groups, begin = [], None
@@ -378,7 +391,17 @@ class Main:
         large = [group for group in groups if group[2] > 1]
         print("kills and starts:", {e.mark: i for i, e in enumerate(entries) if e.mark and "-" in e.mark}, flush=True)
         print(f"{len(entries)} entries, {len(groups)} groups of writes between two flushes, {len(large)} with more than one block", flush=True)
-        some = [self.rng.choice(groups if n % 2 else large) for n in range(self.o.cuts)]
+        if self.o.emptied:
+            aimed = [group for group in groups if any(self.empties(recording, e) for e in entries[group[0] + 1:group[1]])]
+            print(f"{len(aimed)} groups empty a log. The first ones, with what follows up to the next flush but one:", flush=True)
+            for begin, end, _ in aimed[:3]:
+                after = next((i for i in range(end + 1, len(entries)) if entries[i].flags & FLUSH), end)
+                print("  ", [("header " if self.empties(recording, e) else "") + f"{e.sector}+{e.count}" + (" flush" if e.flags & FLUSH else "")
+                             + (" fua" if e.flags & FUA else "") for e in entries[begin:after + 1] if not e.flags & (MARK | DISCARD)][:40], flush=True)
+            if not aimed:
+                raise RuntimeError("no checkpoint emptied a log while the server was recorded")
+            large = aimed
+        some = [self.rng.choice(groups if n % 4 == 3 or n % 2 and not self.o.emptied else large) for n in range(self.o.cuts)]
         return sorted((begin, end if self.rng.random() < 0.6 else self.rng.randrange(begin + 2, end + 1)) for begin, end, _ in some)
 
     def keep(self, folder, logs):
@@ -443,7 +466,7 @@ class Main:
         folder.mkdir()
         results, tally, words = [], collections.Counter(), collections.Counter()
         limit = time.monotonic() + self.o.minutes * 60
-        for number, (begin, moment) in enumerate(self.moments(entries)):
+        for number, (begin, moment) in enumerate(self.moments(recording, entries)):
             found = self.one(number, player, begin, moment, clients, folder, target)
             results.append(found)
             tally[found["result"]] += 1
@@ -485,6 +508,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-floor", action="store_true", help="for a server that confirms before the flush")
     parser.add_argument("--must-find", action="store_true")
     parser.add_argument("--damage", action="store_true", help="damage the log instead of cutting the power inside a write")
+    parser.add_argument("--emptied", action="store_true", help="cut the power where a checkpoint empties a log")
     options = parser.parse_args()
     options.seed = options.seed if options.seed is not None else random.randrange(1 << 30)
     sys.exit(Main(options).run())

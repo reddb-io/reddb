@@ -91,7 +91,7 @@ jobs:
               sudo modprobe dm-log-writes || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-log-writes; }
               more=()
               case "$CASE" in control-*) more+=(--must-find) ;; esac
-              case "$CASE" in *damage*) more+=(--damage) ;; esac
+              case "$CASE" in *damage*) more+=(--damage) ;; *emptied*) more+=(--emptied) ;; esac
               case "$CASE" in *strict*) more+=(--env REDDB_DURABILITY=strict) ;; *async*) more+=(--env REDDB_DURABILITY=async --no-floor) ;; esac
               exec python3 -u scripts/check-power-cuts.py --binary bin/red --cuts "$KILLS" --dir out "${more[@]}" ${SEED:+--seed "$SEED"} ;;
             flush-*)
