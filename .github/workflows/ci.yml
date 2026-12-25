@@ -23,6 +23,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       RUST_MIN_STACK: "8388608"
+      TOOLS: /tmp/tools
       ONE: storage::unified::store::checkpoint_delta::reader_deferral_tests::the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -34,6 +35,7 @@ jobs:
         with:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - run: mkdir -p /tmp/tools && cp .github/scripts-tmp/*.py /tmp/tools/
       - name: The code before the change, with the same output lines
         if: matrix.side == 'base'
         run: |
@@ -41,36 +43,42 @@ jobs:
           git checkout -q 6936b2ff3
           python3 -I /tmp/walbound.py crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs
           git diff --stat
+      - name: Say who cuts the log
+        run: |
+          python3 -I "$TOOLS/cutby.py"
+          git diff --stat
       - name: Build
         run: |
           cargo test -p reddb-io-server --lib --locked --no-run 2>&1 | tee build.txt
           bin=$(sed -n 's/.*Executable unittests .*(\(.*\))/\1/p' build.txt | tail -1)
           test -x "$bin" && echo "BIN=$PWD/$bin" >> "$GITHUB_ENV"
-      - name: Alone
+      - name: Short of memory
         run: |
           cd crates/reddb-server
-          for n in $(seq 1 12); do
-            echo "== alone $n"
-            "$BIN" --exact "$ONE" --nocapture > out.txt 2>&1 && echo PASSED || echo FAILED
-            grep -aE 'LOG|resident limit|panicked|deferred past' out.txt || true
-          done
-      - name: On a busy machine
-        run: |
-          cd crates/reddb-server
-          for n in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done
-          for n in $(seq 1 12); do
-            echo "== busy $n"
-            "$BIN" --exact "$ONE" --nocapture > out.txt 2>&1 && echo PASSED || echo FAILED
-            grep -aE 'LOG|resident limit|panicked|deferred past' out.txt || true
-          done
-          kill $(jobs -p) || true
-      - name: Four at once
-        run: |
-          cd crates/reddb-server
-          for n in $(seq 1 8); do
-            for k in 1 2 3 4; do
-              ( "$BIN" --exact "$ONE" --nocapture > out$k.txt 2>&1 && echo PASSED >> out$k.txt || echo FAILED >> out$k.txt ) &
+          free -m
+          for share in 0.70 0.80 0.87 0.93; do
+            python3 -I "$TOOLS/hog.py" $share & hog=$!
+            sleep 12
+            for n in $(seq 1 10); do
+              ( "$BIN" --exact "$ONE" --nocapture > a.txt 2>&1 && echo PASSED >> a.txt || echo FAILED >> a.txt ) &
+              one=$!
+              ( "$BIN" --exact "$ONE" --nocapture > b.txt 2>&1 && echo PASSED >> b.txt || echo FAILED >> b.txt ) &
+              two=$!
+              wait $one $two
+              for k in a b; do echo "== memory $share $n$k"; grep -aE '^PASSED|^FAILED|LOG|panicked|deferred past' $k.txt | cut -c1-900 || true; done
             done
-            wait
-            for k in 1 2 3 4; do echo "== four $n.$k"; grep -aE '^PASSED|^FAILED|LOG|resident limit|panicked|deferred past' out$k.txt || true; done
+            kill $hog || true; wait $hog 2>/dev/null || true
+          done
+      - name: With the tests around it, as in the full run
+        if: ${{ !cancelled() }}
+        run: |
+          cd crates/reddb-server
+          for n in $(seq 1 14); do
+            "$BIN" --test-threads=4 reader_deferral_tests:: catalog_count_tests:: > group.txt 2>&1 & group=$!
+            sleep 3
+            while kill -0 $group 2>/dev/null; do
+              "$BIN" --exact "$ONE" --nocapture > a.txt 2>&1 && echo PASSED >> a.txt || echo FAILED >> a.txt
+              echo "== group $n"; grep -aE '^PASSED|^FAILED|LOG|panicked|deferred past' a.txt | cut -c1-900 || true
+            done
+            grep -aE '^test result|FAILED' group.txt | sort | uniq -c || true
           done
