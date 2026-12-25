@@ -2244,6 +2244,7 @@ mod impl_core_result_cache_scopes;
 mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
+pub(crate) mod insert_table_lock;
 #[cfg(test)]
 mod locked_rows_tests;
 mod row_reservation;
@@ -2502,7 +2503,7 @@ pub mod turbo_crash_inject;
 mod undone_writers_tests;
 mod unique_index_admission;
 #[cfg(test)]
-pub(crate) use unique_index_admission::{KEY_IS_FREE, SAVED_KEYS_READ};
+pub(crate) use unique_index_admission::{KEY_IS_FREE, ROWS_UNLOCKED, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;
