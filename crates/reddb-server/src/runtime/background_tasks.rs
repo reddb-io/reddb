@@ -281,16 +281,21 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    /// Tables `a` and `b`, saved once, with 900 changed rows each.
+    /// Tables `a` and `b`, saved once, with 900 changed rows each. The other
+    /// rows are only on disk.
     fn two_changed_tables(directory: &std::path::Path) -> RedDBRuntime {
-        let mut runtime = RedDBRuntime::with_options(
-            RedDBOptions::persistent(directory.join("waiting.rdb"))
-                .with_memory_budget(1024 * 1024 * 1024)
-                .with_bounded_disk_residency(true),
-        )
-        .expect("runtime");
-        // Only the test saves.
-        drop(runtime.background_tasks.take());
+        let open = || {
+            let mut runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.join("waiting.rdb"))
+                    .with_memory_budget(1024 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .expect("runtime");
+            // Only the test saves.
+            drop(runtime.background_tasks.take());
+            runtime
+        };
+        let runtime = open();
         for table in ["a", "b"] {
             runtime
                 .execute_query(&format!(
@@ -306,6 +311,8 @@ mod tests {
                 .expect("rows");
         }
         runtime.checkpoint().expect("first save");
+        drop(runtime);
+        let runtime = open();
         for table in ["a", "b"] {
             runtime
                 .execute_query(&format!("UPDATE {table} SET n = 1 WHERE id < 900"))
@@ -370,11 +377,22 @@ mod tests {
         let runtime = two_changed_tables(directory.path());
         let store = runtime.db().store();
         let manager = store.get_collection("b").expect("table");
+        // Stopped on a row in memory, the scan would hold its segment too, and
+        // the save would wait for it. It must stop on a row of the saved copy.
+        assert!(manager.has_backing());
+        let mut in_memory = std::collections::HashSet::new();
+        manager.for_each_entity(|entity| {
+            in_memory.insert(entity.id);
+            true
+        });
         let (entered, scan_runs) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let scan = std::thread::spawn(move || {
             manager
-                .try_for_each_entity(usize::MAX, |_| {
+                .try_for_each_entity(usize::MAX, |entity| {
+                    if in_memory.contains(&entity.id) {
+                        return true;
+                    }
                     let _ = entered.send(());
                     let _ = released.recv_timeout(Duration::from_secs(60));
                     false

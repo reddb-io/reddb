@@ -4638,9 +4638,10 @@ mod tests {
         assert_eq!(after.handoff_headroom_waits, before.handoff_headroom_waits);
         assert!(after.pace_skipped_unrelated >= before.pace_skipped_unrelated + 3);
 
-        // Cross the original 75% reference limit without adding any mutations
-        // to hot_tbl. The critical fallback must still be available.
-        insert_pacing_rows(&rt, "side_tbl", 3, 2_000);
+        // Cross the 75% reference limit (32,768 rows of all tables) without
+        // adding any mutations to hot_tbl. The critical fallback must still be
+        // available.
+        insert_pacing_rows(&rt, "side_tbl", 3, 18_800);
         store.reset_delta_sample_clock_for_test();
         let trigger = store
             .collection_outgrowing_its_delta()
@@ -4674,7 +4675,12 @@ mod tests {
             );
         });
         drop(store);
-        verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_401), ("side_tbl", 2_002)], true);
+        verify_pacing_reopen(
+            rt,
+            &path,
+            &[("hot_tbl", 47_401), ("side_tbl", 18_802)],
+            true,
+        );
     }
 
     /// A table with a saved copy, and a claim that stands for a checkpoint that
