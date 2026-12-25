@@ -129,11 +129,11 @@ impl Session {
         let previous_conn = execution_context::current_connection_id();
         execution_context::set_current_connection_id(self.connection_id);
         let previous_read_only = execution_context::set_session_read_only(self.is_read_only());
-        ConnectionScope(
+        ConnectionScope {
             previous_conn,
             previous_read_only,
-            ConnectionLog::enter(Some(Arc::clone(&self.log))),
-        )
+            _log: ConnectionLog::enter(Some(Arc::clone(&self.log))),
+        }
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -257,12 +257,16 @@ impl Drop for Session {
     }
 }
 
-pub(super) struct ConnectionScope(u64, bool, #[allow(dead_code)] ConnectionLogGuard);
+pub(super) struct ConnectionScope {
+    previous_conn: u64,
+    previous_read_only: bool,
+    _log: ConnectionLogGuard,
+}
 
 impl Drop for ConnectionScope {
     fn drop(&mut self) {
-        execution_context::set_current_connection_id(self.0);
-        execution_context::set_session_read_only(self.1);
+        execution_context::set_current_connection_id(self.previous_conn);
+        execution_context::set_session_read_only(self.previous_read_only);
     }
 }
 
