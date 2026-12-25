@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  after:
-    name: Start with the repair
+  v31:
+    name: Next version
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 1a24051fb5b7be44edced976b5b277ffb5c049f7
+          ref: dae2a7c442362e38f964f0d168303c6839d5835d
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,11 +37,14 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Sixty
+      - name: Counts and views
         if: always()
-        run: f=0; for i in $(seq 60); do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test populated_cold_start > out.txt 2>&1 || { f=$((f+1)); grep -A3 'panicked' out.txt; }; done; echo "FAILED $f OF 60"; tail -5 out.txt; [ $f = 0 ]
-  before:
-    name: Start before
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(paged_count) | test(view) | test(refresh) | test(lock_order) | test(a_killed_primary)'
+      - name: Crashes
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test transactional_replication
+  clippy:
+    name: Next version Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -49,9 +52,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: f28bb0a43d6b588433be550227f2dd88439d4af7
+          ref: dae2a7c442362e38f964f0d168303c6839d5835d
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -63,10 +68,6 @@ jobs:
           workspaces: |
             . -> target
             . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Sixty
+      - name: Clippy
         if: always()
-        run: f=0; for i in $(seq 60); do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test populated_cold_start > out.txt 2>&1 || { f=$((f+1)); grep -A3 'panicked' out.txt; }; done; echo "FAILED $f OF 60"; tail -5 out.txt; [ $f = 0 ]
+        run: cargo clippy --locked --all -- -D warnings
