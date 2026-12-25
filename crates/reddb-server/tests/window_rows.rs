@@ -87,3 +87,94 @@ fn limit_and_offset_come_after_the_window() {
         }
     }
 }
+
+/// `runtime` with a table to join: two rows for the id 3 and none for 4.
+fn runtime_with_orders() -> RedDBRuntime {
+    let runtime = runtime();
+    for sql in [
+        "CREATE TABLE o (oid INT, w INT)",
+        "INSERT INTO o (oid, w) VALUES (1, 5), (2, 9), (3, 1), (3, 7)",
+        "CREATE TABLE stored (id INT, r INT)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    runtime
+}
+
+/// They were NULL in every row, without an error (B-885).
+#[test]
+fn a_join_refuses_a_window_function_in_its_select_list() {
+    let runtime = runtime_with_orders();
+    let numbered = "SELECT t.id AS id, ROW_NUMBER() OVER (ORDER BY o.w) AS r \
+                    FROM t JOIN o ON o.oid = t.id";
+    runtime
+        .execute_query(&format!("CREATE VIEW numbered AS {numbered}"))
+        .expect("view");
+    for sql in [
+        numbered.to_string(),
+        "SELECT t.id, SUM(o.w) OVER (PARTITION BY t.shop) AS r FROM t LEFT JOIN o ON o.oid = t.id"
+            .into(),
+        "SELECT t.id, ROW_NUMBER() OVER (ORDER BY o.w) + 1 AS r FROM t JOIN o ON o.oid = t.id"
+            .into(),
+        "SELECT t.id, CASE WHEN RANK() OVER (ORDER BY o.w) = 1 THEN 1 ELSE 0 END AS r \
+         FROM t CROSS JOIN o"
+            .into(),
+        "SELECT t.id, ROW_NUMBER() OVER (ORDER BY o.w) AS r \
+         FROM t JOIN o ON o.oid = t.id JOIN v ON v.id = t.id"
+            .into(),
+        format!("SELECT id, r FROM ({numbered}) q"),
+        format!("WITH q AS ({numbered}) SELECT id, r FROM q"),
+        format!("SELECT id FROM t WHERE id IN (SELECT r FROM ({numbered}) q)"),
+        "SELECT id, r FROM numbered".into(),
+        format!("INSERT INTO stored (id, r) {numbered}"),
+    ] {
+        let error = match runtime.execute_query(&sql) {
+            Err(error) => error.to_string(),
+            Ok(result) => panic!("{sql}: {:?}", result.result.records),
+        };
+        assert!(
+            error.contains("a window function in the select list of a JOIN"),
+            "{sql}: {error}"
+        );
+    }
+    let stored = runtime
+        .execute_query("SELECT id, r FROM stored")
+        .expect("stored");
+    assert!(stored.result.records.is_empty());
+}
+
+/// What the error above tells to write, and a window function on one side.
+#[test]
+fn a_window_function_around_or_inside_a_join_numbers_the_rows() {
+    let runtime = runtime_with_orders();
+    let join = "SELECT t.id AS id, t.shop AS shop, o.w AS w FROM t JOIN o ON o.oid = t.id";
+    let by_weight = "SELECT id, ROW_NUMBER() OVER (ORDER BY w DESC) AS r";
+    let by_shop = "SELECT id, ROW_NUMBER() OVER (PARTITION BY shop ORDER BY w) AS r";
+    for (sql, expected) in [
+        (
+            format!("{by_weight} FROM ({join}) AS q"),
+            [(1, 3), (2, 1), (3, 2), (3, 4)],
+        ),
+        (
+            format!("WITH q AS ({join}) {by_weight} FROM q"),
+            [(1, 3), (2, 1), (3, 2), (3, 4)],
+        ),
+        (
+            format!("{by_shop} FROM ({join}) AS q"),
+            [(1, 1), (2, 2), (3, 1), (3, 2)],
+        ),
+        (
+            "SELECT q.id AS id, q.r AS r \
+             FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY n) AS r FROM t) q \
+             JOIN o ON o.oid = q.id"
+                .into(),
+            [(1, 4), (2, 3), (3, 2), (3, 2)],
+        ),
+        (
+            "SELECT v.id AS id, v.r AS r FROM o JOIN v ON o.oid = v.id".into(),
+            [(1, 4), (2, 3), (3, 2), (3, 2)],
+        ),
+    ] {
+        assert_eq!(sorted(numbered(&runtime, &sql)), expected, "{sql}");
+    }
+}
