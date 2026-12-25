@@ -1,5 +1,15 @@
 # @reddb-io/sdk
 
+## 1.62.30
+
+### Patch Changes
+
+- 97db3dc: Make `SELECT COUNT(*), SUM(column)` answer while a large `UPDATE` or a checkpoint runs, instead of waiting for its end.
+
+  No statement waits for that end any more because it reads a setting first.
+
+- f73b3e4: A time series refuses a `value` that is no number, also `NULL`. It stored 1 for it before, also for a `DECIMAL`, which is now stored as its number. A point that leaves `value` out still counts as 1. (B-983)
+
 ## 1.62.29
 
 ### Patch Changes

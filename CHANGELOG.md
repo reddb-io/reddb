@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.62.30
+
+### Patch Changes
+
+- 7322bd1: This patch updates access rules, accounts and writes to the fields of a document.
+- 97db3dc: Make `SELECT COUNT(*), SUM(column)` answer while a large `UPDATE` or a checkpoint runs, instead of waiting for its end.
+
+  No statement waits for that end any more because it reads a setting first.
+
+- 5b3bd85: `AS OF` in a subquery, a `WITH` query or a view is an error now (B-478). Before, it was ignored there without an error, so `DELETE FROM users WHERE id IN (SELECT id FROM users AS OF TAG 'v1')` also deleted rows that were added after `v1`.
+
+  `SELECT * FROM users AS  OF TAG 'v1'` returns the rows of `v1`, also with more than one space, a line break or a comment between `AS` and `OF` (B-1047). Before, such a statement returned the current rows without an error.
+
+- bd0bcfb: A replica, and a primary set to read-only, refuse `CREATE` and `DROP VIEW`, `REFRESH MATERIALIZED VIEW`, `CREATE` and `DROP SCHEMA`, `CREATE` and `DROP SEQUENCE`, and `CREATE MIGRATION`. They accepted these statements before, and a replica then differed from its primary.
+- ea7ff18: Statements of a client with a login cost less: the check of the rights no longer copies the list of policies and writes no names into new strings (B-1020).
+- 5c1e2ba: A `SELECT` by a unique key no longer waits for other clients that change rows of the same table. It could wait up to 150 ms and then read the whole table. This met every client with a login and every prepared statement. A prepared `SELECT ... WHERE key = $1` also takes the same short way now as one that is sent whole (B-1020).
+- 3857495: A client that has locked a row with `SELECT … FOR UPDATE` no longer stands still for up to five seconds while others wait for that row. The others held the locks of the table, or all execution slots of the server, that the client needed to go on, and most of them then got the error `could not obtain row lock`. An `UPDATE` with constant values in a transaction now waits for a locked row too, instead of failing at its `COMMIT`. An `UPDATE` or `DELETE` of many rows gets its turn beside many clients that each lock one of them for a moment. (B-1022)
+- ef663ec: A server that starts while its disk is busy no longer treats a fast disk as a slow one until its next start. It now takes the fastest of up to eight small writes, not the middle one of three. A virtual disk that calls itself a spinning disk also counts as fast if its writes are.
+- 8eb8802: An `UPDATE` in a transaction that computes its values (`SET n = n + 1`) no longer changes rows that somebody else has inserted after the transaction began. A `SELECT` of the same transaction does not see them either. (B-1043)
+- 153b197: After a failed write to the log, for example on a full disk, a checkpoint that was waiting at that moment could start a new log, and a client could be told that its lost row was saved. The checkpoint now ends with the error, the log takes no more writes until the next start, and every client that waits for the lost row gets the error (B-1046).
+- 7d557e2: An open transaction no longer makes a checkpoint copy a whole table. This happened when the transaction had replaced or deleted a row written since the last checkpoint, and writers waited for the copy.
+- 77de136: Three places looked at the text of a statement instead of its meaning, so a second space, a line break or a comment between two words changed what they did. In a cluster, equal reads at the same moment share one answer: a read with a function that makes a new value, such as `UUIDV7()` or `gen_random_uuid ()`, now runs for each caller, so two callers no longer get the same id (B-1054). An answer as NDJSON keeps the order of the statement also with `ORDER  BY` (B-1052). In a cluster, `DROP  INDEX` no longer makes the servers forget the table for one that joins later, and `DROP` with a line break before `TABLE` does (B-1053).
+- fa02289: After a kill in the last step of a save, `/health` no longer answers 503 until the next save (B-1056). No rows were lost, but a load balancer took the server for a broken one. The start now finishes the interrupted step and writes a line into the log.
+- b471012: Two `UPDATE`s that change different fields of the same node or edge at the same moment both keep their change. One of them could be lost although both were answered with OK. (B-1062)
+- 35906d4: Fix the `quorum` commit policy on a replication primary reporting success without waiting for replicas. A write now waits for the configured quorum. If the quorum is not reached, the client gets the same `commit_uncertain` error as with `ack_n`, and the write stays committed on the primary (B-208).
+- 45ca5cd: Fix `REVOKE` removing more than it names. `REVOKE INSERT` after `GRANT SELECT, INSERT` now leaves `SELECT`, and after `GRANT ALL` it leaves the other rights on the table. `REVOKE ALL` also removes single rights (B-290).
+- 45ca5cd: Fix `WITH` queries being refused for users who have rights on single tables. A `WITH` query now needs the rights to the tables that it reads, like the same query with a subquery in `FROM` (B-435).
+- ed2c239: `ORDER BY deep.n` sorts by the field `n` in the object `deep`, also under an output name and with `LIMIT` (B-525). It used to sort by nothing or by another field `n`, so an `UPDATE` or a `DELETE` with such a subquery and a `LIMIT` could change the wrong rows.
+- 3b4739e: In a `JOIN`, `o.email` no longer shows the `email` of another table if the row of `o` has none (B-531). This also held for `WHERE`, so an `UPDATE`, a `DELETE` or an `ON CONFLICT DO UPDATE` with such a join in a subquery could change the wrong rows.
+- 6c1788e: `ABS(a.n)` and `a.n + 1` read the field `n` of the table or alias `a`, also in documents that have a field `a` of their own (B-533). They used to read inside that field, in the select list and in `ORDER BY`.
+- 343187a: A `COMMIT` no longer reads all rows in memory to look for conflicts when an old version of a changed row has already gone to the disk. With many clients, each `COMMIT` did that, one after the other.
+- b0231c2: Use indexes inside of a transaction. Between `BEGIN` and `COMMIT`, every `SELECT`, `UPDATE` and `DELETE` with an indexed condition read the whole table. Now they use the index, also for rows that the transaction itself changed, and also while others change the same table. Serializable transactions still read the table.
+- 181f9a2: An `INSERT` that leaves out a column, names the columns in another order or has `RETURNING` locks only its key and no longer the whole table. Many clients that insert into one table wait less for each other. The new counter `reddb_insert_table_locks_total` in `/metrics` says why an `INSERT` still locked its table.
+- f73b3e4: An `INSERT` that the server could not write to its log no longer leaves rows behind: rows of a table `WITH EVENTS`, rows with `WITH EXPIRES AT`, and several points of a time series in one statement stayed visible until the next start, although the statement had returned an error. (B-933)
+- f73b3e4: A time series refuses a `value` that is no number, also `NULL`. It stored 1 for it before, also for a `DECIMAL`, which is now stored as its number. A point that leaves `value` out still counts as 1. (B-983)
+- 732899e: An `UPDATE` of one row that could not be written to the disk no longer keeps queries from the indexes of its table until the next restart, and old row versions are removed again.
+- 078a28e: A change or a removal of a row by its id (`PATCH` and `DELETE` over HTTP, gRPC and MCP) does what `UPDATE` and `DELETE` do. Before, a removal after an `UPDATE` of the same row said that the row was deleted, and the row stayed. A change beside an open transaction was confirmed and then lost with its `COMMIT`. In a transaction, a `ROLLBACK` did not take these calls back. A call that meets an open transaction on its row gets a conflict error now, and can be sent again. After an `UPDATE`, the row is also found without a read of the whole table.
+- 673d2d7: `UPDATE docs SET body.note = 'b'` changes the field `note` of a document and keeps the rest (B-1028). Before, the new value was stored in a second object, and `body` in every later answer showed only that object. The same is true for `ON CONFLICT DO UPDATE SET body.note = …`, for `UPDATE … FROM`, and for a `PATCH` by row ID with `{"fields": {"body": {…}}}`. If a document has a field `body` of its own, write `body.body.note` for a field in it. `SET body._ttl`, `body._ttl_ms` and `body._expires_at` are refused: write `SET _ttl = …` to set how long a document lives.
+- d71dfb0: The commit of a transaction no longer looks through all rows in memory of the tables it wrote when nobody else changed the same rows.
+- 9e91a46: An `UPDATE` that computes a value from itself (`SET n = n + 1`) works more than once on a node or an edge of a graph that keeps old versions. Before, every such `UPDATE` after the first change of the node was refused with "serialization conflict".
+- 0413b58: Small transactions no longer count all rows that were changed since the last checkpoint every few milliseconds.
+- 7322bd1: The clients refuse a connection they can't encrypt when encryption is asked for.
+- b575ed9: One read that the disk does not answer now fails only its statement. Before, every later read of that table or index failed until a restart. A checkpoint asks the disk again, for up to 0.4 seconds. Before, the server saved nothing more until a restart.
+- cf99e44: Reads and writes no longer wait for one another to count the memory in use, so more connections make better use of more processor cores.
+- d39d29d: `UPDATE`, `DELETE` and `INSERT` accept a table whose name ends in `red`, for example `UPDATE shared SET n = shared.n + 1`. Before, the answer was "system schema is read-only".
+- a8d5efc: A server killed during a checkpoint starts again when the checkpoint had taken pages at the end of the file and given them back.
+- b156403: `PATCH /collections/{name}/entities/{rid}` with `{"fields": {...}}` on a document changes these fields and no longer also stores a field named `fields`. To remove such a field from a document, send `{"fields": null}`.
+- 64ae0fe: Views are still there after a restart. Until now the server forgot every view that is not a materialized one, and it had to be created again. Replicas get them too. A replica and a read-only server refuse `CREATE VIEW` and `DROP VIEW`.
+- c1c3263: The first save after a large load is faster. A save that copies a whole table wrote its index entries in hundreds of small steps, each with its own waits for the disk.
+
 ## 1.62.29
 
 ### Patch Changes
