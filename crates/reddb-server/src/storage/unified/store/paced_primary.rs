@@ -11,19 +11,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 type Source = Arc<dyn CollectionRead + Send + Sync>;
 
 /// Rows buffered per paced primary staging batch.
-/// Low-memory edge budgets keep smaller 4,096-row batches; server budgets
-/// (`>= 16 MiB` staging budget) use 16,384-row batches to slash ownership-epoch
-/// and manifest fsync cycles during off-lock first publication (`M-14` Stage 1B).
+/// Server budgets (`>= 16 MiB` staging budget) use 16,384-row batches to slash
+/// ownership-epoch and manifest fsync cycles during off-lock first publication
+/// (`M-14` Stage 1B). Smaller budgets take as many rows as their batch bytes
+/// hold, and at least 4,096.
 const STAGED_PRIMARY_BATCH_ROWS_EDGE: usize = 4_096;
 const STAGED_PRIMARY_BATCH_ROWS_SERVER: usize = 16_384;
 const STAGED_PRIMARY_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const STAGED_PRIMARY_BATCH_BYTES_SERVER: usize = 8 * 1024 * 1024;
-/// Postings buffered per paced index staging batch (packed jointly across all
-/// non-spilled key + secondary index trees on servers).
+/// Postings published together, chosen like the rows above. One publication
+/// writes the whole catalog and waits for the disk several times, however few
+/// postings it carries. A larger one makes the writers wait longer.
 const STAGED_INDEX_BATCH_POSTINGS: usize = 8_192;
-const STAGED_INDEX_BATCH_POSTINGS_SERVER: usize = 65_536;
+const STAGED_INDEX_BATCH_POSTINGS_SERVER: usize = 32_768;
 const STAGED_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const STAGED_INDEX_BATCH_BYTES_SERVER: usize = 8 * 1024 * 1024;
+/// Memory a buffered row or posting takes besides its own bytes.
+const STAGED_ENTRY_OVERHEAD_BYTES: usize = 80;
 /// Matches `CheckpointVersion::remember_deferred_row`.
 const STAGED_DEFERRED_ROWS_MAX: usize = 1_024;
 /// Maximum bounded off-lock catch-up passes executed after fused initial
@@ -73,6 +77,11 @@ type CatchupPassHook = Box<dyn FnMut(&str, usize) + Send>;
 thread_local! {
     static CATCHUP_PASS_HOOK: std::cell::RefCell<Option<CatchupPassHook>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static STAGED_PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -171,6 +180,13 @@ impl PreparedPrimary {
     }
 }
 
+/// What one publication of staged index postings may carry.
+#[derive(Clone, Copy)]
+struct IndexBatch {
+    postings: usize,
+    bytes: usize,
+}
+
 /// Off-lock posting run collector that spills to crash-safe retired B-trees
 /// when a single index exceeds its staging memory slice.
 #[derive(Default)]
@@ -195,15 +211,17 @@ impl StagedPostingRun {
         self.spans.is_empty() && self.spilled.is_empty()
     }
 
-    fn spill(&mut self, store: &UnifiedStore, pager: &Arc<Pager>) -> Result<(), StoreError> {
+    fn spill(
+        &mut self,
+        store: &UnifiedStore,
+        pager: &Arc<Pager>,
+        batch: IndexBatch,
+    ) -> Result<(), StoreError> {
         if self.spans.is_empty() {
             return Ok(());
         }
         let temp = UnifiedStore::new_derived_btree(pager)?;
-        let batches = self.take_sorted_batches();
-        for batch in batches {
-            store.write_staged_trees_batch(&[(&temp, &batch)])?;
-        }
+        self.write_sorted(store, &temp, batch)?;
         self.spilled.push(temp);
         Ok(())
     }
@@ -224,34 +242,52 @@ impl StagedPostingRun {
         entries
     }
 
-    fn take_sorted_batches(&mut self) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+    /// Write the buffered postings into `tree` in key order. A publication
+    /// carries a whole `batch`, copied in smaller parts: its memory stays the
+    /// run's own.
+    fn write_sorted(
+        &mut self,
+        store: &UnifiedStore,
+        tree: &Arc<BTree>,
+        batch: IndexBatch,
+    ) -> Result<(), StoreError> {
         let bytes = &self.bytes;
         let posting = |&(start, length): &(u32, u16)| {
             &bytes[start as usize..start as usize + usize::from(length)]
         };
         self.spans
             .sort_unstable_by(|a, b| posting(a).cmp(posting(b)));
-        let mut batches = Vec::new();
-        let mut current = Vec::new();
-        let mut current_bytes = 0usize;
-        for span in &self.spans {
-            let key = posting(span);
-            if !current.is_empty()
-                && (current.len() >= STAGED_INDEX_BATCH_POSTINGS
-                    || current_bytes.saturating_add(key.len() + 8) > STAGED_INDEX_BATCH_BYTES)
-            {
-                batches.push(std::mem::take(&mut current));
-                current_bytes = 0;
-            }
-            current_bytes = current_bytes.saturating_add(key.len() + 8);
-            current.push((key.to_vec(), Vec::new()));
-        }
-        if !current.is_empty() {
-            batches.push(current);
+        let mut rest = self.spans.as_slice();
+        while !rest.is_empty() {
+            let mut batch_bytes = 0usize;
+            let fitting = rest
+                .iter()
+                .take(batch.postings)
+                .take_while(|(_, length)| {
+                    batch_bytes += usize::from(*length) + 8;
+                    batch_bytes <= batch.bytes
+                })
+                .count()
+                .max(1);
+            let (now, later) = rest.split_at(fitting);
+            store.publish_staged(|| {
+                let mut part = Vec::with_capacity(now.len().min(STAGED_INDEX_BATCH_POSTINGS));
+                for spans in now.chunks(STAGED_INDEX_BATCH_POSTINGS) {
+                    part.clear();
+                    part.extend(
+                        spans
+                            .iter()
+                            .map(|span| (posting(span).to_vec(), Vec::new())),
+                    );
+                    store.fill_staged_tree(tree, &part)?;
+                }
+                Ok(())
+            })?;
+            rest = later;
         }
         self.spans.clear();
         self.bytes.clear();
-        batches
+        Ok(())
     }
 
     fn finish_into(
@@ -259,15 +295,15 @@ impl StagedPostingRun {
         store: &UnifiedStore,
         pager: &Arc<Pager>,
         target: &Arc<BTree>,
+        limit: IndexBatch,
     ) -> Result<(), StoreError> {
         if self.spilled.is_empty() {
-            let batches = self.take_sorted_batches();
-            for batch in batches {
-                store.write_staged_trees_batch(&[(target, &batch)])?;
-            }
-            return Ok(());
+            return self.write_sorted(store, target, limit);
         }
-        self.spill(store, pager)?;
+        self.spill(store, pager, limit)?;
+        // The merge below needs this memory for its batches.
+        self.bytes = Vec::new();
+        self.spans = Vec::new();
         let failed = |error: BTreeError| StoreError::Io(std::io::Error::other(error.to_string()));
         let mut cursors = Vec::with_capacity(self.spilled.len());
         let mut heads = std::collections::BinaryHeap::with_capacity(self.spilled.len());
@@ -283,8 +319,8 @@ impl StagedPostingRun {
         while let Some(std::cmp::Reverse((posting, run))) = heads.pop() {
             let entry_bytes = posting.len() + 8;
             if !batch.is_empty()
-                && (batch.len() >= STAGED_INDEX_BATCH_POSTINGS
-                    || batch_bytes.saturating_add(entry_bytes) > STAGED_INDEX_BATCH_BYTES)
+                && (batch.len() >= limit.postings
+                    || batch_bytes.saturating_add(entry_bytes) > limit.bytes)
             {
                 store.write_staged_trees_batch(&[(target, &batch)])?;
                 batch.clear();
@@ -371,13 +407,18 @@ impl StagedIndexCollector {
     }
 
     /// Spill oversized runs strictly outside any segment shard lock.
-    fn maybe_spill(&mut self, store: &UnifiedStore, pager: &Arc<Pager>) -> Result<(), StoreError> {
+    fn maybe_spill(
+        &mut self,
+        store: &UnifiedStore,
+        pager: &Arc<Pager>,
+        batch: IndexBatch,
+    ) -> Result<(), StoreError> {
         if self.indexed && self.key_run.bytes() >= self.per_run_bytes {
-            self.key_run.spill(store, pager)?;
+            self.key_run.spill(store, pager, batch)?;
         }
         for (_, _, run) in &mut self.sec_builds {
             if run.bytes() >= self.per_run_bytes {
-                run.spill(store, pager)?;
+                run.spill(store, pager, batch)?;
             }
         }
         Ok(())
@@ -387,8 +428,7 @@ impl StagedIndexCollector {
         mut self,
         store: &UnifiedStore,
         pager: &Arc<Pager>,
-        batch_postings_limit: usize,
-        batch_byte_limit: usize,
+        batch: IndexBatch,
     ) -> Result<PreparedKeyIndex, StoreError> {
         let key_tree = UnifiedStore::new_derived_btree(pager)?;
         let mut sec_trees: Vec<(String, SecondaryIndexSpec, Arc<BTree>, StagedPostingRun)> =
@@ -448,9 +488,8 @@ impl StagedIndexCollector {
                 for entry in entries {
                     let entry_bytes = entry.0.len() + 8;
                     if (pending_postings > 0 || !current_chunk.is_empty())
-                        && (pending_postings.saturating_add(current_chunk.len())
-                            >= batch_postings_limit
-                            || pending_bytes.saturating_add(entry_bytes) > batch_byte_limit)
+                        && (pending_postings.saturating_add(current_chunk.len()) >= batch.postings
+                            || pending_bytes.saturating_add(entry_bytes) > batch.bytes)
                     {
                         if !current_chunk.is_empty() {
                             pending_postings = pending_postings.saturating_add(current_chunk.len());
@@ -470,7 +509,7 @@ impl StagedIndexCollector {
         }
 
         for (tree, run) in spilled_runs {
-            run.finish_into(store, pager, &tree)?;
+            run.finish_into(store, pager, &tree, batch)?;
         }
 
         let secondary = sec_trees
@@ -1379,15 +1418,22 @@ impl UnifiedStore {
             return Ok(None);
         };
         let server_scale = budget >= 16 * 1024 * 1024;
+        let entries_in_a_batch = budget / 4 / STAGED_ENTRY_OVERHEAD_BYTES;
         let primary_batch_rows = if server_scale {
             STAGED_PRIMARY_BATCH_ROWS_SERVER
         } else {
-            STAGED_PRIMARY_BATCH_ROWS_EDGE
+            entries_in_a_batch.clamp(
+                STAGED_PRIMARY_BATCH_ROWS_EDGE,
+                STAGED_PRIMARY_BATCH_ROWS_SERVER,
+            )
         };
         let index_batch_postings = if server_scale {
             STAGED_INDEX_BATCH_POSTINGS_SERVER
         } else {
-            STAGED_INDEX_BATCH_POSTINGS
+            entries_in_a_batch.clamp(
+                STAGED_INDEX_BATCH_POSTINGS,
+                STAGED_INDEX_BATCH_POSTINGS_SERVER,
+            )
         };
         let batch_byte_limit = (budget / 4).clamp(
             256 * 1024,
@@ -1405,6 +1451,10 @@ impl UnifiedStore {
                 STAGED_INDEX_BATCH_BYTES
             },
         );
+        let index_batch = IndexBatch {
+            postings: index_batch_postings,
+            bytes: index_batch_byte_limit,
+        };
         let index_run_budget = (budget / 2).clamp(512 * 1024, POSTING_RUNS_BYTES_MAX);
         let read_limit = self
             .config
@@ -1575,8 +1625,7 @@ impl UnifiedStore {
                 t0_untracked_visibility_revision,
                 primary_batch_rows,
                 batch_byte_limit,
-                index_batch_postings,
-                index_batch_byte_limit,
+                index_batch,
                 index_run_budget,
                 read_limit,
             )? {
@@ -1614,8 +1663,7 @@ impl UnifiedStore {
         t0_untracked_visibility_revision: u64,
         primary_batch_rows: usize,
         batch_byte_limit: usize,
-        index_batch_postings: usize,
-        index_batch_byte_limit: usize,
+        index_batch: IndexBatch,
         index_run_budget: usize,
         read_limit: usize,
     ) -> Result<Option<PreparedCollection>, StoreError> {
@@ -1747,7 +1795,7 @@ impl UnifiedStore {
                             &mut index_collector,
                         )? {
                             if let Some(col) = index_collector.as_mut() {
-                                col.maybe_spill(self, pager)?;
+                                col.maybe_spill(self, pager, index_batch)?;
                             }
                             flush_record(r, bytes)?;
                         }
@@ -1761,7 +1809,7 @@ impl UnifiedStore {
                             &mut index_collector,
                         )? {
                             if let Some(col) = index_collector.as_mut() {
-                                col.maybe_spill(self, pager)?;
+                                col.maybe_spill(self, pager, index_batch)?;
                             }
                             flush_record(r, bytes)?;
                         }
@@ -1777,7 +1825,7 @@ impl UnifiedStore {
                                     match record.decode_with_budget(format_version, read_limit) {
                                         Ok((entity, _)) => {
                                             col.record_entity(&entity)?;
-                                            col.maybe_spill(self, pager)?;
+                                            col.maybe_spill(self, pager, index_batch)?;
                                         }
                                         Err(StoreError::ReadLimitExceeded { .. }) => {
                                             index_collector = None;
@@ -1809,7 +1857,7 @@ impl UnifiedStore {
                     &mut index_collector,
                 )? {
                     if let Some(col) = index_collector.as_mut() {
-                        col.maybe_spill(self, pager)?;
+                        col.maybe_spill(self, pager, index_batch)?;
                     }
                     flush_record(r, bytes)?;
                 }
@@ -1829,9 +1877,7 @@ impl UnifiedStore {
         // Flush all key + secondary index postings collected in-pass into
         // minimal joint multi-tree ownership epochs (zero disk re-scan!).
         let key_index = match index_collector {
-            Some(collector) => {
-                Some(collector.finish(self, pager, index_batch_postings, index_batch_byte_limit)?)
-            }
+            Some(collector) => Some(collector.finish(self, pager, index_batch)?),
             None => None,
         };
 
@@ -1884,6 +1930,37 @@ impl UnifiedStore {
         &self,
         batches: &[(&Arc<BTree>, &[(Vec<u8>, Vec<u8>)])],
     ) -> Result<(), StoreError> {
+        self.publish_staged(|| {
+            for &(tree, records) in batches {
+                self.fill_staged_tree(tree, records)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Append sorted records to a staged tree, inside `publish_staged`.
+    fn fill_staged_tree(
+        &self,
+        tree: &Arc<BTree>,
+        records: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), StoreError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        tree.bulk_insert_sorted(records)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        self.retire_btree(Arc::clone(tree));
+        Ok(())
+    }
+
+    /// Run `fill` in an ownership epoch of its own and publish the catalog
+    /// with the trees it wrote: a crash then frees them, or keeps them whole.
+    fn publish_staged(
+        &self,
+        fill: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        STAGED_PUBLICATIONS.with(|count| count.set(count.get() + 1));
         let commit = self.commit.as_ref().expect("logged checkpoint");
         // Pre-drain any large pending WAL burst BEFORE acquiring
         // `vault_publication_lock` so foreground writers aren't stalled behind
@@ -1909,13 +1986,7 @@ impl UnifiedStore {
             }
         }
         let mut fence = Fence(pager, true);
-        for &(tree, records) in batches {
-            if !records.is_empty() {
-                tree.bulk_insert_sorted(records)
-                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                self.retire_btree(Arc::clone(tree));
-            }
-        }
+        fill()?;
         self.flush_paged_registry()?;
         commit
             .finish_count_batch_ownership_epoch(self, epoch)
@@ -3114,6 +3185,53 @@ mod tests {
             );
         }
         assert_scrub_clean(&path, "direct store.persist() auto-staging");
+    }
+
+    /// Every publication waits for the disk many times. The postings of one
+    /// index were published 8,192 at a time, first as runs and again when the
+    /// runs were merged: hundreds of publications for a million rows (B-902).
+    #[test]
+    fn spilled_index_postings_are_published_in_full_batches() {
+        const POSTINGS: u32 = 100_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("spilled_postings.rdb");
+        let store = UnifiedStore::open_with_config(
+            &path,
+            UnifiedStoreConfig {
+                resident_memory_bytes_max: Some(64 * 1024 * 1024),
+                durability_mode: DurabilityMode::Strict,
+                ..UnifiedStoreConfig::default()
+            },
+        )
+        .expect("open");
+        let pager = store.pager.as_ref().expect("pager");
+        let batch = IndexBatch {
+            postings: STAGED_INDEX_BATCH_POSTINGS_SERVER,
+            bytes: STAGED_INDEX_BATCH_BYTES_SERVER,
+        };
+        let mut run = StagedPostingRun::default();
+        STAGED_PUBLICATIONS.with(|count| count.set(0));
+        for number in 0..POSTINGS {
+            // Not in key order: 7,919 and 100,000 have no common divisor.
+            let key = (u64::from(number) * 7_919 % u64::from(POSTINGS)) as u32;
+            let mut posting = [0u8; 24];
+            posting[..4].copy_from_slice(&key.to_be_bytes());
+            run.push(&posting);
+            if number == POSTINGS / 2 {
+                run.spill(&store, pager, batch).expect("spill");
+            }
+        }
+        let tree = UnifiedStore::new_derived_btree(pager).expect("tree");
+        run.finish_into(&store, pager, &tree, batch).expect("merge");
+        let published = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
+        assert_eq!(published, 8, "two for each run, four for the merged index");
+
+        let mut cursor = tree.cursor_first().expect("cursor");
+        for key in 0..POSTINGS {
+            let (posting, _) = cursor.next().expect("read").expect("posting");
+            assert_eq!(posting[..4], key.to_be_bytes());
+        }
+        assert!(cursor.next().expect("read").is_none());
     }
 
     #[test]
