@@ -67,6 +67,15 @@ pub(super) fn stamp_leaves_index_behind(xmax: u64) -> bool {
         })
 }
 
+/// Whether the writers of a collection of this model list what they close. A
+/// changed row or document gets a new version; the others can change in place.
+pub(super) fn lists_versions_of(model: crate::catalog::CollectionModel) -> bool {
+    matches!(
+        model,
+        crate::catalog::CollectionModel::TABLE | crate::catalog::CollectionModel::Document
+    )
+}
+
 /// Whether the list can answer for this kind of snapshot at all: the one of a
 /// transaction, or one that hides writers that are not done.
 fn usable(context: &SnapshotContext) -> bool {
