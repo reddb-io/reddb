@@ -85,6 +85,9 @@ jobs:
               for kind in ${which//_/ }; do options+=(--only "$kind"); done
               exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
             probe-short) exec python3 -u scripts/probe-short-way.py --binary bin/red --dir out ;;
+            trees*)     # trees1, trees-tx1, trees-replica1
+              case "$CASE" in *tx*) options+=(--transaction) ;; *replica*) options+=(--replica) ;; esac
+              exec python3 -u scripts/check-tree-kills.py "${options[@]}" ;;
             mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out ${SEED:+--seed "$SEED"} ;;
             control-mark*) exec python3 -u scripts/check-cut-mark.py --binary bin/red --dir out --must-find ${SEED:+--seed "$SEED"} ;;
             kinds*) exec python3 -u scripts/check-replica-kinds.py "${options[@]}" ;;
