@@ -114,7 +114,7 @@ pub(in crate::runtime) fn keyed_read_permitted(
     key: &str,
     is_config: bool,
 ) -> bool {
-    use crate::auth::privileges::{Action, AuthzContext, Resource};
+    use crate::auth::privileges::AuthzContext;
 
     if crate::runtime::execution_context::VisitorInsert::active() {
         return false;
@@ -131,9 +131,7 @@ pub(in crate::runtime) fn keyed_read_permitted(
             effective_role: *role,
             tenant: tenant.as_deref(),
         };
-        auth_store
-            .check_grant(&ctx, Action::Select, &Resource::table_from_name(collection))
-            .is_ok()
+        auth_store.role_opens_table(&ctx, collection)
     }
 }
 
