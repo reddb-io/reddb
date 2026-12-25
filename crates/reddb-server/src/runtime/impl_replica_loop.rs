@@ -1794,6 +1794,79 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chunks_that_wait_in_the_stream_are_all_applied() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::ReplicationConfig;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+        let mut config = ReplicationConfig::replica(endpoint.clone());
+        config.poll_interval_ms = 20;
+        config.max_batch_size = 4;
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::temporary()
+                .with_replication(config)
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        let log = primary.primary_replication().expect("primary replication");
+        // The primary has already sent the rules of its vault.
+        let first = log.register_replica(replica.resolve_replica_id()) + 1;
+        let last = first + 2_999;
+
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            server.serve_on(listener).await.expect("gRPC server");
+        });
+        replica.start_replica_loop(endpoint);
+        // They come faster than the replica applies them, and three at a time, so
+        // that chunks of different sizes wait and don't add up to a full batch.
+        let writer = primary.clone();
+        tokio::task::spawn_blocking(move || {
+            let log = writer.primary_replication().expect("primary replication");
+            for lsn in first..=last {
+                let record = ChangeRecord::for_refresh(lsn, lsn, "items", vec![]);
+                log.append_logical_record(lsn, record.encode());
+                if lsn % 3 == 0 {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+        })
+        .await
+        .expect("writer");
+        let gaps = &replica.inner.replica_apply_metrics.gap_total;
+        let applied = || replica.config_u64("replication.last_applied_lsn", 0);
+        let finished = tokio::time::timeout(Duration::from_secs(60), async {
+            while applied() < last && gaps.load(AtomicOrdering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        replica.stop_replica_loop();
+        task.abort();
+        assert_eq!(gaps.load(AtomicOrdering::Relaxed), 0, "a chunk was lost");
+        assert!(finished.is_ok(), "stopped at {} of {last}", applied());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stream_wal_bidi_delivers_chunks_and_acknowledges_inline_without_unary_ack() {
         use crate::auth::{AuthConfig, AuthStore};
         use crate::grpc::proto::red_db_client::RedDbClient;
@@ -4247,6 +4320,7 @@ impl RedDBRuntime {
                                 }),
                             ) {
                                 active_stream = None;
+                                prefetched = None;
                                 persist_health(
                                     "cursor_error",
                                     &format!(
@@ -4497,6 +4571,7 @@ impl RedDBRuntime {
                                 has_pipelined_inflight = false;
                             }
                             active_stream = None;
+                            prefetched = None;
                             self.inner.db.begin_rebootstrap();
                             let staged_lsn = if self.config_string("replication.state", "")
                                 == "rebootstrap_ready"
@@ -5414,7 +5489,13 @@ impl RedDBRuntime {
                                             .and_then(|s| s.bidi_ack_tx.clone())
                                     }).flatten();
                                     let mut receive_client = client.clone();
+                                    let buffered = prefetched.take();
                                     let receive = async {
+                                        // The stream is already past a chunk that didn't fit into
+                                        // this batch, so that chunk comes next.
+                                        if let Some(next) = buffered {
+                                            return Ok(next);
+                                        }
                                         // Hand a pull error back to the outer loop after publishing
                                         // the ACK of the previous, durable batch.
                                         Ok(pull_wal_chunk(
