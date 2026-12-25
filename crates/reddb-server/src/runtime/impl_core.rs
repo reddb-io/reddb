@@ -437,6 +437,12 @@ pub(super) fn collections_referenced(expr: &QueryExpr) -> Vec<String> {
     out
 }
 
+/// Rows an `INSERT` has in its text. Those of a `SELECT` are not known before
+/// it has run.
+fn rows_written_out(insert: &reddb_rql::ast::InsertQuery) -> usize {
+    insert.values.len().max(insert.value_exprs.len())
+}
+
 impl RedDBRuntime {
     /// Execute a query under a typed scope override without embedding
     /// the tenant / user / role values into the SQL string. Use this
@@ -1545,8 +1551,10 @@ impl RedDBRuntime {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
                     .expect("invariant: the guard found the refusal"))
             }
-            QueryExpr::Insert(ref insert) => self
-                .with_active_write_collection(&insert.table, || self.execute_insert(query, insert)),
+            QueryExpr::Insert(ref insert) => {
+                let _write = self.begin_active_write(&insert.table, rows_written_out(insert));
+                self.execute_insert(query, insert)
+            }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || self.execute_update(query, update)),
             QueryExpr::Update(ref update) => {
@@ -4454,10 +4462,10 @@ impl RedDBRuntime {
                 Err(super::text_comparison::refuse_write(&self.db(), &expr)
                     .expect("invariant: the guard found the refusal"))
             }
-            QueryExpr::Insert(ref insert) => self
-                .with_active_write_collection(&insert.table, || {
-                    self.execute_insert(query_str, insert)
-                }),
+            QueryExpr::Insert(ref insert) => {
+                let _write = self.begin_active_write(&insert.table, rows_written_out(insert));
+                self.execute_insert(query_str, insert)
+            }
             QueryExpr::Update(ref update) if update.source.is_some() => self
                 .with_active_write_collection(&update.table, || {
                     self.execute_update(query_str, update)

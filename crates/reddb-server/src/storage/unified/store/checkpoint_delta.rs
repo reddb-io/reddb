@@ -402,6 +402,9 @@ pub(crate) const MAINTENANCE_ROWS_PER_CHECKPOINT: usize = 2_048;
 pub(crate) const MAINTENANCE_PACED_FROM_ROWS: u64 = 32_768;
 /// Part of a delta kept for the statements that arrive before the checkpoint.
 const STATEMENT_ROWS_RESERVED: usize = 1_024;
+/// An `INSERT` of up to this many rows does not announce them: those that run
+/// at the same time fit into the part that is kept for statements.
+pub(crate) const ROWS_NOT_ANNOUNCED: usize = 8;
 /// What maintenance may do in a period however busy the collection is, so
 /// retention never stops for good on a table that is always being written.
 const MAINTENANCE_ROWS_FLOOR: usize = 256;
@@ -589,6 +592,9 @@ enum PrewriteEpochState {
 #[derive(Default)]
 pub(in crate::storage::unified) struct VolumeDeltaTracker {
     in_flight: std::collections::HashSet<String>,
+    /// Rows that running statements will add to a collection and that are not
+    /// in its mutation journal yet.
+    announced_rows: HashMap<String, usize>,
     /// Keyed by monotonic unique `staging_id` (NEVER by collection name alone)
     /// so overlapping `prepare_paced_primary` calls on the same collection
     /// (e.g. background first publication + explicit `runtime.checkpoint()`)
@@ -771,6 +777,28 @@ impl VolumeDeltaCoordinator {
             entry.base_revisions = next_revisions.clone();
             entry.watermark_revisions = next_revisions;
             entry.journal_lost = false;
+        }
+    }
+
+    /// Announces rows and returns how many others had announced before.
+    fn announce_rows(&self, collection: &str, rows: usize) -> usize {
+        let mut state = self.state.lock();
+        if let Some(announced) = state.announced_rows.get_mut(collection) {
+            let others = *announced;
+            *announced += rows;
+            return others;
+        }
+        state.announced_rows.insert(collection.to_owned(), rows);
+        0
+    }
+
+    fn take_back_announced_rows(&self, collection: &str, rows: usize) {
+        let mut state = self.state.lock();
+        if let Some(announced) = state.announced_rows.get_mut(collection) {
+            *announced = announced.saturating_sub(rows);
+            if *announced == 0 {
+                state.announced_rows.remove(collection);
+            }
         }
     }
 
@@ -1106,6 +1134,47 @@ impl VolumeDeltaCoordinator {
 
     pub(crate) fn telemetry(&self) -> VolumeDeltaTelemetry {
         self.state.lock().telemetry
+    }
+}
+
+thread_local! {
+    /// What the statement of this thread has announced.
+    static ANNOUNCED_ROWS: std::cell::RefCell<Option<AnnouncedRows>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Rows a statement is about to insert. Taken back when dropped: also after
+/// an error or a panic.
+struct AnnouncedRows {
+    coordinator: Arc<VolumeDeltaCoordinator>,
+    collection: String,
+    rows: usize,
+}
+
+impl Drop for AnnouncedRows {
+    fn drop(&mut self) {
+        if self.rows > 0 {
+            self.coordinator
+                .take_back_announced_rows(&self.collection, self.rows);
+        }
+    }
+}
+
+/// While a statement writes to one collection: what it announces ends with it.
+/// Holds what the statement around it had announced.
+pub(crate) struct AnnouncedRowsScope(Option<AnnouncedRows>);
+
+impl AnnouncedRowsScope {
+    pub(crate) fn enter() -> Self {
+        Self(ANNOUNCED_ROWS.with(|slot| slot.borrow_mut().take()))
+    }
+}
+
+impl Drop for AnnouncedRowsScope {
+    fn drop(&mut self) {
+        let ended =
+            ANNOUNCED_ROWS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.0.take()));
+        drop(ended);
     }
 }
 
@@ -1674,15 +1743,32 @@ impl UnifiedStore {
     /// it costs the changed rows instead of the table. Smaller collections are
     /// left alone; copying one costs about what a full delta does.
     pub(crate) fn collection_outgrowing_its_delta(&self) -> Option<VolumeCheckpointTrigger<'_>> {
+        self.outgrowing_collection(None)
+    }
+
+    /// The same for one collection, which has no room for the rows of a
+    /// statement: a checkpoint is due however few rows changed.
+    pub(crate) fn collection_without_room(
+        &self,
+        collection: &str,
+    ) -> Option<VolumeCheckpointTrigger<'_>> {
+        self.outgrowing_collection(Some(Self::canonical_collection(collection)))
+    }
+
+    fn outgrowing_collection(
+        &self,
+        without_room: Option<&str>,
+    ) -> Option<VolumeCheckpointTrigger<'_>> {
         use std::sync::atomic::Ordering;
         self.pager.as_ref()?;
         let now = crate::utils::now_unix_millis();
         let last = self.delta_sampled_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < DELTA_SAMPLE_MS
-            || self
-                .delta_sampled_ms
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
+        if without_room.is_none()
+            && (now.saturating_sub(last) < DELTA_SAMPLE_MS
+                || self
+                    .delta_sampled_ms
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err())
         {
             return None;
         }
@@ -1691,6 +1777,7 @@ impl UnifiedStore {
             .collections
             .read()
             .iter()
+            .filter(|(name, _)| without_room.is_none_or(|one| one == name.as_str()))
             .filter(|(_, manager)| manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS)
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
             .collect();
@@ -1778,7 +1865,7 @@ impl UnifiedStore {
                 && mutations < room.writers_wait as u64
                 && wal_bytes < wal_deferral_half
                 && resident_limit.is_some_and(|limit| segment_bytes < limit / 4);
-            if ample_server_headroom {
+            if ample_server_headroom && without_room.is_none() {
                 // Suppress redundant volume-only deltas right after a heavy
                 // non-tail secondary index delta (`sorted_trees > 0` with
                 // `postings_ms >= 200 ms`) while WAL, resident memory, dirty
@@ -1823,6 +1910,11 @@ impl UnifiedStore {
                 (room.early, VolumeTriggerReason::RowsEarly)
             } else {
                 (room.due, VolumeTriggerReason::RowsStandard)
+            };
+            let due = if without_room.is_some() {
+                due.min(super::impl_pages::CHECKPOINT_BATCH_ROWS)
+            } else {
+                due
             };
             if mutations < due as u64 {
                 return None;
@@ -2124,6 +2216,124 @@ impl UnifiedStore {
 
     pub(crate) fn note_volume_delta_pace_skipped_unrelated(&self) {
         self.volume_deltas.note_pace_skipped_unrelated();
+    }
+
+    /// Announces the rows an `INSERT` is about to add to `collection`, as soon
+    /// as the next checkpoint can still write all of them without copying the
+    /// collection. Waits for a checkpoint that is on its way, for at most
+    /// `max_wait`. Returns false if there is no room and nothing to wait for.
+    ///
+    /// The journal holds `CHECKPOINT_MUTATIONS_MAX` rows. A statement looks at
+    /// it before it writes, so without this the rows of all statements that
+    /// had looked already came on top: eight of 500 rows each went past the
+    /// end, and each time a checkpoint copied the whole table with its writers
+    /// waiting.
+    ///
+    /// Call it with no lock held, and not in a transaction. The rows of the
+    /// statement itself are never what it waits for.
+    pub(crate) fn admit_rows(
+        &self,
+        collection: &str,
+        rows: usize,
+        max_wait: std::time::Duration,
+    ) -> bool {
+        if rows <= ROWS_NOT_ANNOUNCED || ANNOUNCED_ROWS.with(|slot| slot.borrow().is_some()) {
+            return true;
+        }
+        let collection = Self::canonical_collection(collection);
+        let Some(manager) = self.get_collection(collection) else {
+            return true;
+        };
+        if manager.count() as u64 <= MAINTENANCE_PACED_FROM_ROWS {
+            return true;
+        }
+        let started = std::time::Instant::now();
+        loop {
+            let room = self.delta_room(collection);
+            let limit = room
+                .rows
+                .saturating_sub(STATEMENT_ROWS_RESERVED)
+                .max(room.writers_wait);
+            // One that needs more than that would find no room in any journal.
+            let rows = rows.min(limit / 2);
+            // Announced first: of two statements at once, one sees the other.
+            let others = self.volume_deltas.announce_rows(collection, rows);
+            let announced = AnnouncedRows {
+                coordinator: Arc::clone(&self.volume_deltas),
+                collection: collection.to_owned(),
+                rows,
+            };
+            let changed = self.rows_of_next_delta(collection, &manager);
+            if changed.is_none_or(|changed| changed + others + rows <= limit) {
+                ANNOUNCED_ROWS.with(|slot| *slot.borrow_mut() = Some(announced));
+                return true;
+            }
+            drop(announced);
+            let left = max_wait.saturating_sub(started.elapsed());
+            if left.is_zero() || !self.volume_deltas.is_in_flight(collection) {
+                return false;
+            }
+            self.volume_deltas.wait_while_in_flight(collection, left);
+        }
+    }
+
+    /// Changed rows the next checkpoint of a collection has to write, or more
+    /// than those. `None` if it copies the collection in any case.
+    fn rows_of_next_delta(&self, collection: &str, manager: &Arc<SegmentManager>) -> Option<usize> {
+        if manager.backing_root_page().unwrap_or(0) == 0 {
+            return None;
+        }
+        if let Some(rows) = self.checkpoint_row_bound(collection, manager) {
+            return Some(rows);
+        }
+        // Not known at the moment, or the journal is past its end.
+        usize::try_from(self.checkpoint_mutations(collection, manager))
+            .ok()
+            .filter(|&rows| rows <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX)
+    }
+
+    /// Rows of this thread's statement are in the journal now, where the next
+    /// one counts them.
+    pub(super) fn announced_rows_arrived(&self, collection: &str, rows: usize) {
+        ANNOUNCED_ROWS.with(|slot| {
+            if let Some(announced) = slot.borrow_mut().as_mut().filter(|announced| {
+                announced.rows > 0
+                    && announced.collection == collection
+                    && Arc::ptr_eq(&announced.coordinator, &self.volume_deltas)
+            }) {
+                let arrived = rows.min(announced.rows);
+                announced.rows -= arrived;
+                self.volume_deltas
+                    .take_back_announced_rows(collection, arrived);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn announced_rows_for_test(&self, collection: &str) -> usize {
+        let state = self.volume_deltas.state.lock();
+        state.announced_rows.get(collection).copied().unwrap_or(0)
+    }
+
+    /// Whether the next checkpoint can write the changes of a collection
+    /// without copying it.
+    #[cfg(test)]
+    pub(crate) fn next_checkpoint_is_a_delta_for_test(&self, collection: &str) -> bool {
+        let manager = self.get_collection(collection).expect("collection");
+        let saved = || {
+            let versions = self.checkpoint_versions.read();
+            versions.get(collection).map(|saved| saved.segments.clone())
+        };
+        loop {
+            let before = saved();
+            if self.checkpoint_pending_rows(collection, &manager).is_some() {
+                return true;
+            }
+            // A checkpoint that ended in between has made room.
+            if saved() == before {
+                return false;
+            }
+        }
     }
 
     /// Pace only writers targeting a collection whose delta is in flight.
