@@ -54,7 +54,7 @@ runs:
         case "${{ inputs.lane }}" in
           native)
             cargo test --locked -p reddb-io-ffi
-            cargo build --locked -p reddb-io-ffi
+            cargo build --locked -p reddb-io-ffi -p reddb-io
             ;;
           wire)
             cargo build --locked --bin red
@@ -129,7 +129,7 @@ runs:
         cargo check --locked --no-default-features
         maturin build --locked --compatibility linux --out "$RUNNER_TEMP/python-wheel"
         python -m pip install "$RUNNER_TEMP"/python-wheel/*.whl
-        python -m pytest -q tests/test_smoke.py
+        python -m pytest -q tests/test_smoke.py tests/test_numbers.py
     - name: Python asyncio driver tests
       if: inputs.lane == 'all' || inputs.lane == 'wire'
       working-directory: drivers/python-asyncio

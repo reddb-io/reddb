@@ -1246,6 +1246,7 @@ impl QueueClient {
             .ok_or_else(|| err("INVALID_RESPONSE", "QUEUE LEN expected len column"))?;
         Ok(match value {
             ScalarOut::Int(n) => (*n).max(0) as u64,
+            ScalarOut::UInt(n) => *n,
             ScalarOut::Float(n) => n.max(0.0) as u64,
             _ => 0,
         })
@@ -1586,6 +1587,7 @@ impl QueueConsumer {
                     (name == "delivery_id").then(|| match value {
                         ScalarOut::Text(value) | ScalarOut::Json(value) => value.clone(),
                         ScalarOut::Int(value) => value.to_string(),
+                        ScalarOut::UInt(value) => value.to_string(),
                         _ => String::new(),
                     })
                 })
@@ -2342,7 +2344,7 @@ fn query_rows_to_pydict<'py>(py: Python<'py>, qr: QueryRows) -> PyResult<Bound<'
     for row in qr.rows {
         let dict = PyDict::new(py);
         for (col, val) in row {
-            dict.set_item(col, scalar_to_py(py, val))?;
+            dict.set_item(col, scalar_to_py(py, val)?)?;
         }
         rows.append(dict)?;
     }
@@ -2351,26 +2353,20 @@ fn query_rows_to_pydict<'py>(py: Python<'py>, qr: QueryRows) -> PyResult<Bound<'
 }
 
 #[cfg(feature = "embedded")]
-fn scalar_to_py(py: Python<'_>, v: ScalarOut) -> Py<PyAny> {
+fn scalar_to_py(py: Python<'_>, v: ScalarOut) -> PyResult<Py<PyAny>> {
     use pyo3::IntoPyObject;
-    match v {
+    Ok(match v {
         ScalarOut::Null => py.None(),
         ScalarOut::Bool(b) => b.into_pyobject(py).unwrap().to_owned().into_any().unbind(),
         ScalarOut::Int(n) => n.into_pyobject(py).unwrap().into_any().unbind(),
+        ScalarOut::UInt(n) => n.into_pyobject(py).unwrap().into_any().unbind(),
         ScalarOut::Float(n) => n.into_pyobject(py).unwrap().into_any().unbind(),
-        ScalarOut::Text(s) => {
-            if let Ok(value) = json_text_to_py(py, &s) {
-                return value.unbind();
-            }
-            s.into_pyobject(py).unwrap().into_any().unbind()
-        }
-        ScalarOut::Json(s) => {
-            if let Ok(value) = json_text_to_py(py, &s) {
-                return value.unbind();
-            }
-            s.into_pyobject(py).unwrap().into_any().unbind()
-        }
-    }
+        ScalarOut::Decimal(digits) => decimal_to_py(py, &digits)?.unbind(),
+        ScalarOut::Text(s) | ScalarOut::Json(s) => match json_text_to_py(py, &s) {
+            Ok(value) => value.unbind(),
+            Err(_) => s.into_pyobject(py).unwrap().into_any().unbind(),
+        },
+    })
 }
 
 #[cfg(feature = "embedded")]
@@ -2380,7 +2376,7 @@ fn row_to_pydict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     for (col, val) in row {
-        dict.set_item(col, scalar_to_py(py, val.clone()))?;
+        dict.set_item(col, scalar_to_py(py, val.clone())?)?;
     }
     Ok(dict)
 }
@@ -2543,7 +2539,10 @@ fn scalar_string(value: &ScalarOut) -> String {
         ScalarOut::Bool(value) => value.to_string(),
         ScalarOut::Int(value) => value.to_string(),
         ScalarOut::Float(value) => value.to_string(),
-        ScalarOut::Text(value) | ScalarOut::Json(value) => value.clone(),
+        ScalarOut::UInt(value) => value.to_string(),
+        ScalarOut::Text(value) | ScalarOut::Json(value) | ScalarOut::Decimal(value) => {
+            value.clone()
+        }
     }
 }
 
@@ -2554,7 +2553,7 @@ fn kv_scalar_to_py<'py>(py: Python<'py>, value: &ScalarOut) -> PyResult<Bound<'p
             .or_else(|_| Ok(text.as_str().into_pyobject(py).unwrap().into_any())),
         ScalarOut::Json(text) => json_text_to_py(py, text)
             .or_else(|_| Ok(text.as_str().into_pyobject(py).unwrap().into_any())),
-        other => Ok(scalar_to_py(py, other.clone()).into_bound(py)),
+        other => Ok(scalar_to_py(py, other.clone())?.into_bound(py)),
     }
 }
 
@@ -2649,7 +2648,7 @@ fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<B
                     .and_then(|value| value.as_object())
                     .unwrap_or(&map);
                 for (k, v) in values {
-                    dict.set_item(k, json_value_to_py(py, &v)?)?;
+                    dict.set_item(k, cell_to_py(py, v)?)?;
                 }
             }
             rows_py.append(dict)?;
@@ -2689,6 +2688,68 @@ fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<B
     out.set_item("statement", statement)?;
 
     Ok(out)
+}
+
+fn decimal_to_py<'py>(py: Python<'py>, digits: &str) -> PyResult<Bound<'py, PyAny>> {
+    py.import("decimal")?.getattr("Decimal")?.call1((digits,))
+}
+
+/// A number that the server writes as an object of one text, because a JSON
+/// number can't hold it. It does so only when it has to: `{"$int":"5"}` is a
+/// document of the user.
+fn exact_number<'py>(
+    py: Python<'py>,
+    value: &serde_json::Value,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    use pyo3::IntoPyObject;
+    const MAX_JSON_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    let Some((form, text)) = value
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.iter().next())
+        .and_then(|(form, text)| Some((form.as_str(), text.as_str()?)))
+    else {
+        return Ok(None);
+    };
+    Ok(match form {
+        "$int" => match text.parse::<i64>() {
+            Ok(n) if n.unsigned_abs() > MAX_JSON_SAFE_INTEGER => {
+                Some(n.into_pyobject(py).unwrap().into_any())
+            }
+            _ => None,
+        },
+        "$uint" => match text.parse::<u64>() {
+            Ok(n) if n > MAX_JSON_SAFE_INTEGER => Some(n.into_pyobject(py).unwrap().into_any()),
+            _ => None,
+        },
+        "$decimal" if serde_json::from_str::<serde_json::Number>(text).is_ok() => {
+            Some(decimal_to_py(py, text)?)
+        }
+        "$float" => match text {
+            "NaN" => Some(f64::NAN),
+            "Infinity" => Some(f64::INFINITY),
+            "-Infinity" => Some(f64::NEG_INFINITY),
+            _ => None,
+        }
+        .map(|n| n.into_pyobject(py).unwrap().into_any()),
+        _ => None,
+    })
+}
+
+/// The value of a column. The server writes no such forms inside a document, so
+/// what looks like one there belongs to the user.
+fn cell_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
+    if let serde_json::Value::Array(items) = value {
+        let list = PyList::empty(py);
+        for item in items {
+            list.append(cell_to_py(py, item)?)?;
+        }
+        return Ok(list.into_any());
+    }
+    match exact_number(py, value)? {
+        Some(number) => Ok(number),
+        None => json_value_to_py(py, value),
+    }
 }
 
 fn json_value_to_py<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {

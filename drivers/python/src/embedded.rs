@@ -37,6 +37,9 @@ pub enum ScalarOut {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
+    /// The digits of an exact decimal number.
+    Decimal(String),
     Float(f64),
     Text(String),
     Json(String),
@@ -130,6 +133,8 @@ fn scalar_to_schema_value(v: &ScalarOut) -> SchemaValue {
         ScalarOut::Null => SchemaValue::Null,
         ScalarOut::Bool(b) => SchemaValue::Boolean(*b),
         ScalarOut::Int(n) => SchemaValue::Integer(*n),
+        ScalarOut::UInt(n) => SchemaValue::UnsignedInteger(*n),
+        ScalarOut::Decimal(digits) => SchemaValue::DecimalText(digits.clone()),
         ScalarOut::Float(n) => SchemaValue::Float(*n),
         ScalarOut::Text(s) => SchemaValue::Text(Arc::from(s.as_str())),
         ScalarOut::Json(s) => SchemaValue::Json(s.as_bytes().to_vec()),
@@ -173,13 +178,15 @@ fn schema_value_to_scalar(v: &SchemaValue) -> ScalarOut {
         SchemaValue::Null => ScalarOut::Null,
         SchemaValue::Boolean(b) => ScalarOut::Bool(*b),
         SchemaValue::Integer(n) => ScalarOut::Int(*n),
-        SchemaValue::UnsignedInteger(n) => ScalarOut::Int(*n as i64),
+        SchemaValue::UnsignedInteger(n) => ScalarOut::UInt(*n),
         SchemaValue::Float(n) => ScalarOut::Float(*n),
         SchemaValue::BigInt(n) => ScalarOut::Int(*n),
-        SchemaValue::TimestampMs(n)
-        | SchemaValue::Timestamp(n)
-        | SchemaValue::Duration(n)
-        | SchemaValue::Decimal(n) => ScalarOut::Int(*n),
+        SchemaValue::TimestampMs(n) | SchemaValue::Timestamp(n) | SchemaValue::Duration(n) => {
+            ScalarOut::Int(*n)
+        }
+        SchemaValue::Decimal(_) | SchemaValue::DecimalText(_) => {
+            ScalarOut::Decimal(v.display_string())
+        }
         SchemaValue::Password(_) | SchemaValue::Secret(_) => ScalarOut::Text("***".to_string()),
         SchemaValue::Text(s) => ScalarOut::Text(s.to_string()),
         SchemaValue::Json(bytes) => {
