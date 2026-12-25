@@ -3781,7 +3781,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("m14_c3_crossover.rdb");
         let mut options = RedDBOptions::persistent(&path)
-            .with_memory_budget(4 * 1024 * 1024 * 1024)
+            .with_memory_budget(1024 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_auto_checkpoint(0);
@@ -4165,7 +4165,7 @@ mod tests {
         let path_srv = dir.path().join("b78d_srv.rdb");
         let rt_srv = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path_srv)
-                .with_memory_budget(2 * 1024 * 1024 * 1024)
+                .with_memory_budget(1024 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
         .expect("open server runtime");
@@ -4301,7 +4301,7 @@ mod tests {
     fn pacing_runtime(path: &std::path::Path) -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
-                .with_memory_budget(2 * 1024 * 1024 * 1024)
+                .with_memory_budget(1024 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
         .expect("open pacing database")
