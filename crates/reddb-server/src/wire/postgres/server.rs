@@ -4226,6 +4226,35 @@ where
 /// Heuristically map a runtime error message onto a PG SQLSTATE. Full
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
+/// The code for a name that a statement about a definition can't use. For
+/// tables, views and sequences the common codes are right.
+fn definition_sqlstate(detail: &str) -> Option<&'static str> {
+    let (exists, missing) = if detail.starts_with("schema ") {
+        ("42P06", "3F000") // duplicate_schema, invalid_schema_name
+    } else if detail.starts_with("policy ") || detail.starts_with("server ") {
+        ("42710", "42704") // duplicate_object, undefined_object
+    } else if detail.starts_with("foreign table ") {
+        ("42P07", "42704") // duplicate_table, undefined_object
+    } else if detail.starts_with("savepoint ") {
+        ("XX000", "3B001") // invalid_savepoint_specification
+    } else if detail.starts_with("fdw object '") || detail.starts_with("fdw wrapper '") {
+        return Some("42704");
+    } else if detail.starts_with("fdw option '") {
+        return Some("HV002"); // fdw_dynamic_parameter_value_needed
+    } else if detail.starts_with("view ") && detail.contains(" is not materialized") {
+        return Some("0A000"); // feature_not_supported
+    } else {
+        return None;
+    };
+    if detail.ends_with(" already exists") {
+        Some(exists)
+    } else if detail.ends_with(" does not exist") {
+        Some(missing)
+    } else {
+        None
+    }
+}
+
 pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     // Not 08007: client libraries repeat a statement after that code.
     if msg.starts_with("commit_uncertain: ") {
@@ -4261,7 +4290,10 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         return "57014";
     }
     let detail = lower.strip_prefix("query error: ").unwrap_or(&lower);
-    if detail.starts_with("temporary tables do not support ") {
+    let definition = lower.strip_prefix("not found: ").unwrap_or(detail);
+    if let Some(code) = definition_sqlstate(definition) {
+        code
+    } else if detail.starts_with("temporary tables do not support ") {
         "0A000"
     } else if detail.starts_with("foreign key violation:") {
         "23503"
@@ -4364,6 +4396,88 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     mod redwire_parity;
+
+    /// A mistake in a statement about a definition is told to the client with
+    /// its reason, and with the code that PostgreSQL gives.
+    #[test]
+    fn mistakes_in_definitions_name_their_reason_and_code() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER)",
+            "CREATE VIEW v AS SELECT id FROM t",
+            "CREATE SCHEMA s",
+            "CREATE SEQUENCE q",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        for (sql, code, reason) in [
+            (
+                "CREATE VIEW v AS SELECT id FROM t",
+                "42P07",
+                "view v already exists",
+            ),
+            ("DROP VIEW nothing", "42P01", "view nothing does not exist"),
+            (
+                "REFRESH MATERIALIZED VIEW nothing",
+                "42P01",
+                "view nothing does not exist",
+            ),
+            (
+                "REFRESH MATERIALIZED VIEW v",
+                "0A000",
+                "view v is not materialized",
+            ),
+            ("CREATE SCHEMA s", "42P06", "schema s already exists"),
+            (
+                "DROP SCHEMA nothing",
+                "3F000",
+                "schema nothing does not exist",
+            ),
+            ("CREATE SEQUENCE q", "42P07", "sequence q already exists"),
+            (
+                "DROP SEQUENCE nothing",
+                "42P01",
+                "sequence nothing does not exist",
+            ),
+            (
+                "DROP POLICY nothing ON t",
+                "42704",
+                "policy nothing on t does not exist",
+            ),
+            (
+                "CREATE SERVER f FOREIGN DATA WRAPPER nothing",
+                "42704",
+                "FDW wrapper 'nothing' is not registered",
+            ),
+            (
+                "CREATE SERVER f FOREIGN DATA WRAPPER csv",
+                "HV002",
+                "FDW option 'base_path' is required",
+            ),
+            (
+                "DROP SERVER nothing",
+                "42704",
+                "server nothing does not exist",
+            ),
+            (
+                "CREATE FOREIGN TABLE f (id INTEGER) SERVER nothing",
+                "42704",
+                "server 'nothing'",
+            ),
+            (
+                "DROP FOREIGN TABLE nothing",
+                "42704",
+                "foreign table nothing does not exist",
+            ),
+        ] {
+            let error = runtime.execute_query(sql).expect_err(sql);
+            let shown = crate::api::client_facing_message(&error);
+            assert!(shown.contains(reason), "{sql}: {shown}");
+            assert_eq!(classify_sqlstate(&error.to_string()), code, "{sql}");
+        }
+        let savepoint = "query error: savepoint nothing does not exist";
+        assert_eq!(classify_sqlstate(savepoint), "3B001");
+    }
 
     #[test]
     fn stored_write_error_does_not_invite_a_repeat() {
