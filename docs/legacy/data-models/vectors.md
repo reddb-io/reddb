@@ -2,11 +2,6 @@
 
 RedDB includes a native vector engine for similarity search, supporting HNSW, IVF, product quantization, and hybrid retrieval. Vectors live alongside rows and graph entities in the same database.
 
-> [!WARNING]
-> Stay well below 100 vector collections. With more, a server started with `--role primary`
-> can stop saving, and **after the next stop it doesn't start again**. Keep several groups in
-> one collection instead, and read the [known issue](../reference/limitations.md#known-issues).
-
 ## SQL First
 
 If you want to work with vectors from the query language, RedDB exposes search commands directly in SQL-style syntax:
@@ -170,9 +165,8 @@ These types go to the server in binary:
 The same statement works over HTTP too. There, the client sends the numbers as text.
 
 **Don't write long vectors into the statement itself.** Every number counts towards
-[the size of a statement](../reference/limitations.md#size-of-a-statement): with 128 numbers in each
-vector, 31 vectors fit in one `INSERT`, and with 1,536 numbers only 2. As parameters, 500 vectors
-of 1,536 numbers worked.
+[the size of a statement](../reference/limitations.md#size-of-a-statement), at most 1 MiB of text.
+As parameters, 500 vectors of 1,536 numbers worked.
 
 ## Vector Fields
 
