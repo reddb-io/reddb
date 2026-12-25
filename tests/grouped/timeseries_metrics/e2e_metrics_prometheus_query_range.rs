@@ -312,6 +312,12 @@ fn seed_sensors(rt: &RedDBRuntime) {
 
 fn write_late_sample(rt: &RedDBRuntime) {
     write_sensors(rt, "lab", vec![sample(21.5, SENSOR_START_MS + 1_000)]);
+    // A worker writes the replication log a moment after the answer.
+    if let Some(primary) = rt.primary_replication() {
+        primary
+            .sync_durable_projections()
+            .expect("the record reaches the file");
+    }
 }
 
 fn lab_query(runtime: &RedDBRuntime) -> JsonValue {
