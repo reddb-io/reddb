@@ -110,6 +110,8 @@ pub struct BaseBackupChunk {
     pub snapshot_lsn: Option<u64>,
     pub snapshot_token: Option<String>,
     pub snapshot_total_bytes: Option<u64>,
+    /// CRC-32 of the whole image, for a replica that puts it together from pieces.
+    pub snapshot_checksum: Option<u64>,
     pub snapshot_offset: u64,
     pub next_snapshot_offset: Option<u64>,
     pub snapshot_complete: bool,
@@ -145,6 +147,7 @@ impl BaseBackupChunk {
             snapshot_lsn: None,
             snapshot_token: None,
             snapshot_total_bytes: None,
+            snapshot_checksum: None,
             snapshot_offset: 0,
             next_snapshot_offset: None,
             snapshot_complete: false,
@@ -195,6 +198,7 @@ impl BaseBackupChunk {
                 JsonValue::Number(bytes.into()),
             );
         }
+        insert_opt_u64(&mut obj, "snapshot_checksum", self.snapshot_checksum);
         obj.insert(
             "snapshot_offset".to_string(),
             JsonValue::Number(self.snapshot_offset.into()),
@@ -301,6 +305,7 @@ impl BaseBackupChunk {
             snapshot_lsn: get_opt_u64(&obj, "snapshot_lsn"),
             snapshot_token: get_opt_string(&obj, "snapshot_token"),
             snapshot_total_bytes: get_opt_u64(&obj, "snapshot_total_bytes"),
+            snapshot_checksum: get_opt_u64(&obj, "snapshot_checksum"),
             snapshot_offset: get_opt_u64(&obj, "snapshot_offset").unwrap_or(0),
             next_snapshot_offset: get_opt_u64(&obj, "next_snapshot_offset"),
             snapshot_complete: get_bool_default(&obj, "snapshot_complete", false),
@@ -413,6 +418,7 @@ mod tests {
             snapshot_lsn: Some(9),
             snapshot_token: Some("snapshot:replica-a:9:100".to_string()),
             snapshot_total_bytes: Some(100),
+            snapshot_checksum: Some(77),
             snapshot_offset: 0,
             next_snapshot_offset: Some(10),
             snapshot_complete: false,
