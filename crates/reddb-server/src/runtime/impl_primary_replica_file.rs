@@ -2514,7 +2514,7 @@ mod tests {
         std::thread::scope(|scope| {
             let writer = scope
                 .spawn(|| runtime.execute_query("UPDATE logged SET n = n + 1 WHERE val = 'v-8'"));
-            is_logged.recv_timeout(wait).expect("the update is logged");
+            let writer = crate::runtime::wait_for_test_hook(&is_logged, writer, "logged update");
             during();
             go_on.send(()).expect("writer waits");
             let result = writer.join().expect("writer").expect("update");
@@ -2769,7 +2769,7 @@ mod tests {
         let remote = folder("remote");
         let snapshots = format!("{}/", remote.join("snapshots").display());
         let wal = format!("{}/", remote.join("wal").display());
-        let options = RedDBOptions::persistent(folder("source").join("data.rdb"))
+        let mut options = RedDBOptions::persistent(folder("source").join("data.rdb"))
             .with_remote_backend(
                 Arc::new(LocalBackend),
                 remote.join("head.rdb").to_string_lossy(),
@@ -2780,6 +2780,9 @@ mod tests {
                 "red.config.backup.head_key",
                 remote.join("HEAD.json").to_string_lossy(),
             );
+        // On a slow disk updates wait for each other otherwise. Such an update
+        // keeps the lock until its commit, so nothing comes in between.
+        options.group_commit.window_us_override = Some(0);
         let runtime = RedDBRuntime::with_options(options).expect("source");
         create_logged_rows(&runtime);
         let restore_a_backup = |name: &str, allowed: &[i64]| {

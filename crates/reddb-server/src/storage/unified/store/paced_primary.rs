@@ -2041,18 +2041,25 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn open_disk_runtime(path: &std::path::Path) -> RedDBRuntime {
-        open_disk_runtime_with(path, DurabilityMode::Strict)
+        open_disk_runtime_with(path, DurabilityMode::Strict, 0)
     }
 
-    fn open_disk_runtime_with(path: &std::path::Path, mode: DurabilityMode) -> RedDBRuntime {
-        let mut rt = RedDBRuntime::with_options(
-            RedDBOptions::persistent(path.to_owned())
-                .with_bounded_disk_residency(true)
-                .with_memory_budget(256 * 1024 * 1024)
-                .with_durability_mode(mode)
-                .with_auto_checkpoint(0),
-        )
-        .expect("open disk runtime");
+    /// `window_ms` is how long a one-row update waits for others. The server
+    /// takes it from the speed of the disk at its start, so a test must set it.
+    fn open_disk_runtime_with(
+        path: &std::path::Path,
+        mode: DurabilityMode,
+        window_ms: u64,
+    ) -> RedDBRuntime {
+        let mut options = RedDBOptions::persistent(path.to_owned())
+            .with_bounded_disk_residency(true)
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_durability_mode(mode)
+            .with_group_commit_window_ms(window_ms)
+            .with_auto_checkpoint(0);
+        options.group_commit.window_us_override = Some(window_ms * 1_000);
+        let mut rt = RedDBRuntime::with_options(options).expect("open disk runtime");
+        assert_eq!(rt.db().store().config().group_commit.window_ms, window_ms);
         rt.stop_background_tasks_for_test();
         rt
     }
@@ -2139,14 +2146,15 @@ mod tests {
             use reddb_types::Value;
             use std::sync::{mpsc, Arc, Mutex};
             let open = |path: &std::path::Path| {
-                let mut rt = RedDBRuntime::with_options(
-                    RedDBOptions::persistent(path.to_owned())
-                        .with_bounded_disk_residency(!single_file)
-                        .with_memory_budget(256 * 1024 * 1024)
-                        .with_durability_mode(mode)
-                        .with_auto_checkpoint(0),
-                )
-                .expect("open disk runtime");
+                let mut options = RedDBOptions::persistent(path.to_owned())
+                    .with_bounded_disk_residency(!single_file)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_durability_mode(mode)
+                    .with_auto_checkpoint(0);
+                // With a window, which a slow disk brings, the update keeps
+                // the lock from its log record until its commit.
+                options.group_commit.window_us_override = Some(0);
+                let mut rt = RedDBRuntime::with_options(options).expect("open disk runtime");
                 rt.stop_background_tasks_for_test();
                 rt
             };
@@ -2229,9 +2237,7 @@ mod tests {
                         })));
                     scope.spawn(&update)
                 };
-                if is_logged.recv_timeout(wait).is_err() {
-                    panic!("the test did not reach the update it is for: {engine}");
-                }
+                let writer = crate::runtime::wait_for_test_hook(&is_logged, writer, engine);
                 if engine == "runtime-dml-fast" {
                     begin_reader();
                 }
@@ -2293,24 +2299,43 @@ mod tests {
     /// logged and not yet committed. The checkpoint must save it (B-730, B-739).
     #[test]
     fn prepared_work_and_an_update_that_is_logged_and_not_yet_committed() {
+        prepared_around_an_update(0);
+    }
+
+    /// The same with updates that wait for each other, as on a slow disk. They
+    /// keep the lock from the log record until the commit, so no checkpoint
+    /// comes in between. It can come before the update is in the indexes.
+    #[test]
+    fn prepared_work_and_an_update_that_is_stored_and_not_yet_in_the_indexes() {
+        prepared_around_an_update(1);
+    }
+
+    fn prepared_around_an_update(window_ms: u64) {
         for id in [100, 2_500] {
             for (prepare, publish) in [(0, 1), (0, 2), (1, 1), (1, 2)] {
-                prepared_around_a_logged_update(id, prepare, publish);
+                prepared_around_one_update(window_ms, id, prepare, publish);
             }
         }
     }
 
     /// Row 100 is in the data file, row 2,500 only in the log. The steps are
-    /// 0 before the update, 1 while it is logged, 2 after its commit.
-    fn prepared_around_a_logged_update(id: usize, prepare: usize, publish: usize) {
+    /// 0 before the update, 1 while it stands at the hook, 2 after its end.
+    fn prepared_around_one_update(window_ms: u64, id: usize, prepare: usize, publish: usize) {
         run_with_server_stack(move || {
             use crate::runtime::MutationTestPhase;
             use std::sync::{mpsc, Arc, Mutex};
-            let case = format!("row {id}, prepared at {prepare}, published at {publish}");
+            let case = format!(
+                "window {window_ms} ms, row {id}, prepared at {prepare}, published at {publish}"
+            );
+            let stop = if window_ms == 0 {
+                MutationTestPhase::LoggedBeforeCommit
+            } else {
+                MutationTestPhase::StoragePublished
+            };
             let dir = tempfile::tempdir().expect("tempdir");
             // In `Strict` mode this update commits before it gives back the lock.
             let mode = DurabilityMode::WalDurableGrouped;
-            let rt = open_disk_runtime_with(&dir.path().join("logged.rdb"), mode);
+            let rt = open_disk_runtime_with(&dir.path().join("logged.rdb"), mode, window_ms);
             for sql in [
                 "CREATE TABLE logged (id INTEGER, grp INTEGER, val TEXT)",
                 "CREATE UNIQUE INDEX logged_val ON logged (val)",
@@ -2329,7 +2354,7 @@ mod tests {
             let may_go_on = Mutex::new(may_go_on);
             rt.index_store_ref()
                 .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
-                    if phase == MutationTestPhase::LoggedBeforeCommit {
+                    if phase == stop {
                         logged.send(()).expect("test waits");
                         let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
                     }
@@ -2375,7 +2400,7 @@ mod tests {
                 let writer = scope.spawn(|| {
                     rt.execute_query(&format!("UPDATE logged SET grp = 99 WHERE val = 'v-{id}'"))
                 });
-                is_logged.recv_timeout(wait).expect("the update is logged");
+                let writer = crate::runtime::wait_for_test_hook(&is_logged, writer, &case);
                 step(1);
                 go_on.send(()).expect("writer waits");
                 let result = writer.join().expect("writer").expect("update");
@@ -2384,7 +2409,7 @@ mod tests {
             rt.index_store_ref().set_mutation_test_hook(None);
             step(2);
 
-            let reopened = open_disk_runtime_with(&copy.path().join("logged.rdb"), mode);
+            let reopened = open_disk_runtime_with(&copy.path().join("logged.rdb"), mode, window_ms);
             for (runtime, when) in [(&reopened, "after a kill"), (&rt, "running")] {
                 let rows = |condition: &str| {
                     let sql = format!("SELECT id FROM logged {condition}");

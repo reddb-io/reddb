@@ -2659,6 +2659,40 @@ pub(crate) enum MutationTestPhase {
     IndexTopologyDropping,
 }
 
+#[cfg(test)]
+type StatementThread<'scope> =
+    std::thread::ScopedJoinHandle<'scope, crate::api::RedDBResult<super::RuntimeQueryResult>>;
+
+/// Waits until `statement` stands at the hook that sends to `at_hook`. Fails at
+/// once if the statement ends without it, and says what it answered.
+#[cfg(test)]
+pub(crate) fn wait_for_test_hook<'scope>(
+    at_hook: &std::sync::mpsc::Receiver<()>,
+    statement: StatementThread<'scope>,
+    context: &str,
+) -> StatementThread<'scope> {
+    let started = std::time::Instant::now();
+    loop {
+        // Before the look at the hook, or its last signal could be missed.
+        let ended = statement.is_finished();
+        let pause = std::time::Duration::from_millis(5);
+        if at_hook.recv_timeout(pause).is_ok() {
+            return statement;
+        }
+        if ended {
+            let answer = statement
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                .map(|result| (result.engine, result.affected_rows));
+            panic!("{context}: the statement never reached the hook: {answer:?}");
+        }
+        assert!(
+            started.elapsed().as_secs() < 60,
+            "{context}: the statement neither reached the hook nor ended"
+        );
+    }
+}
+
 type PagedBtreeProviders =
     HashMap<(String, String), std::sync::Arc<super::paged_btree_index::RuntimeBtreeIndex>>;
 
