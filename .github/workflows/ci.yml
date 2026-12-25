@@ -120,6 +120,7 @@ jobs:
               printf '#include <unistd.h>\nint fsync(int f){return 0;}\nint fdatasync(int f){return 0;}\nint sync_file_range(int f,long a,long b,unsigned c){return 0;}\n' > no.c
               gcc -shared -fPIC -o no-fsync.so no.c
               options+=(--case power --preload no-fsync.so --must-find --enough 1) ;;
+            big*) options+=(--case "${CASE%[0-9]}" --rows "${ROWS:-200000}") ;;
             *) options+=(--case "${CASE%[0-9]}") ;;
           esac
           python3 -u scripts/check-crash-safety.py "${options[@]}"
