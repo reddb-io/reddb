@@ -2713,6 +2713,9 @@ impl PrimaryQueueStore {
     ) -> Result<std::collections::HashSet<MessageId>> {
         #[cfg(test)]
         before_take();
+        if ids.len() == 1 && self.runtime.primary_replication().is_none() {
+            return self.take_one_without_replicas(queue, ids);
+        }
         let adapter = Self::new(self.runtime.clone());
         let queue_owned = queue.to_string();
         let records = self.runtime.queue_records(false);
@@ -2743,6 +2746,54 @@ impl PrimaryQueueStore {
                     "queue_message",
                 ));
             }
+            super::impl_queue::forget_queue_message_lock(&self.runtime, queue, EntityId::new(id));
+        }
+        Ok(taken.into_iter().collect())
+    }
+
+    /// [`Self::take_messages`] for one message, without replicas.
+    ///
+    /// Others are kept out while the message is checked and removed, but not
+    /// while the disk confirms it. In a shared write, every PUSH and READ would
+    /// wait for that too, and then for its own (B-943).
+    fn take_one_without_replicas(
+        &self,
+        queue: &str,
+        ids: Vec<MessageId>,
+    ) -> Result<std::collections::HashSet<MessageId>> {
+        let store = self.store();
+        let on_disk = store.begin_deferred_fsync_scope();
+        let removed = {
+            let _publication = store.vault_publication_lock.lock();
+            self.prepare_take(&store, queue, ids, &[])
+                .and_then(|(rows, taken)| {
+                    match rows.deletes.as_slice() {
+                        // One record in the log: a crash keeps all of it or
+                        // nothing, so it needs no shared write.
+                        [(collection, id)] => {
+                            store.delete(collection, *id)?;
+                            store.context_index().remove_entity(*id);
+                        }
+                        _ => store.publish_rows(rows)?,
+                    }
+                    Ok(taken)
+                })
+        };
+        let confirmed = store.complete_deferred_fsyncs(on_disk.finish());
+        let taken = match removed.and_then(|taken| confirmed.map(|()| taken)) {
+            Ok(taken) => taken,
+            Err(error) => {
+                self.runtime.queue_hot_index().invalidate_queue(queue);
+                return Err(queue_error(error));
+            }
+        };
+        for &id in &taken {
+            let _ = recorded(self.runtime.cdc_emit(
+                crate::replication::cdc::ChangeOperation::Delete,
+                queue,
+                id,
+                "queue_message",
+            ));
             super::impl_queue::forget_queue_message_lock(&self.runtime, queue, EntityId::new(id));
         }
         Ok(taken.into_iter().collect())
