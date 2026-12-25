@@ -3657,6 +3657,117 @@ mod tests {
             .collect()
     }
 
+    fn insert_in_one_statement(rt: &RedDBRuntime, table: &str, ids: std::ops::Range<i64>) {
+        let rows: Vec<String> = ids
+            .map(|id| format!("({id}, {}, 'v-{id}')", id % 16))
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO {table} (id, grp, val) VALUES {}",
+            rows.join(",")
+        ))
+        .expect("one large insert");
+    }
+
+    /// While one table was copied, a statement changed more rows of another
+    /// than its journal holds. The checkpoint copied that one with everybody
+    /// waiting: a table of 7,900,000 rows for 30 seconds.
+    #[test]
+    fn a_checkpoint_goes_back_when_another_table_passed_its_journal() {
+        run_with_server_stack(|| {
+            const FIRST: i64 = 33_000;
+            const LARGE: i64 = 17_000;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("second_look.rdb");
+            {
+                let rt = open_disk_runtime(&path);
+                table_with_rows(&rt, "copied", FIRST);
+                table_with_rows(&rt, "other", FIRST);
+                rt.checkpoint().expect("first copies");
+                insert_in_one_statement(&rt, "copied", FIRST..FIRST + LARGE);
+                let store = rt.db().store();
+                let budget = 32 * 1024 * 1024;
+                let prepared = store.prepare_paced_primary(budget).expect("prepare");
+                assert!(prepared.as_ref().is_some_and(|p| p.get("copied").is_some()));
+                assert!(!store.preparation_is_behind(prepared.as_ref()));
+
+                insert_in_one_statement(&rt, "other", FIRST..FIRST + LARGE);
+                assert!(store.preparation_is_behind(prepared.as_ref()));
+                let prepared = store
+                    .prepare_paced_primary_again(budget, prepared)
+                    .expect("prepare again");
+                assert!(!store.preparation_is_behind(prepared.as_ref()));
+
+                // Also the one that is copied already.
+                insert_in_one_statement(&rt, "copied", FIRST + LARGE..FIRST + 2 * LARGE);
+                assert!(store.preparation_is_behind(prepared.as_ref()));
+                let prepared = store
+                    .prepare_paced_primary_again(budget, prepared)
+                    .expect("prepare again");
+                assert!(!store.preparation_is_behind(prepared.as_ref()));
+
+                copied_in_hold();
+                store
+                    .persist_checkpoint(
+                        false,
+                        prepared.as_ref(),
+                        super::super::checkpoint_delta::ReaderDeferral::Never,
+                        None,
+                        &HashMap::new(),
+                    )
+                    .expect("checkpoint");
+                assert_eq!(copied_in_hold(), Vec::<String>::new());
+            }
+            let rt = open_disk_runtime(&path);
+            assert_rows(&rt, "copied", FIRST + 2 * LARGE);
+            assert_rows(&rt, "other", FIRST + LARGE);
+        });
+    }
+
+    /// Rows of an open transaction are not in the copy, and are again and
+    /// again among those a copy has to look at.
+    #[test]
+    fn a_copy_beside_an_open_transaction_of_many_rows() {
+        run_with_server_stack(|| {
+            const FIRST: i64 = 33_000;
+            const OPEN: i64 = 4_000;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("open_transaction.rdb");
+            {
+                let rt = open_disk_runtime(&path);
+                table_with_rows(&rt, "items", FIRST);
+                rt.checkpoint().expect("first copy");
+                insert_in_one_statement(&rt, "items", FIRST..FIRST + 17_000);
+                rt.execute_query("BEGIN").expect("begin");
+                rt.execute_query(&format!("UPDATE items SET grp = 99 WHERE id < {OPEN}"))
+                    .expect("update");
+                let other = rt.clone();
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        copied_in_hold();
+                        other.checkpoint().expect("checkpoint");
+                        assert_eq!(copied_in_hold(), Vec::<String>::new());
+                    })
+                    .expect("thread")
+                    .join()
+                    .expect("checkpoint beside the transaction");
+                rt.execute_query("COMMIT").expect("commit");
+            }
+            for _ in 0..2 {
+                let rt = open_disk_runtime(&path);
+                assert_rows(&rt, "items", FIRST + 17_000);
+                let changed = rt
+                    .execute_query("SELECT COUNT(*) AS c FROM items WHERE grp = 99")
+                    .expect("count");
+                assert_eq!(
+                    changed.result.records[0].get("c").cloned(),
+                    Some(Value::Integer(OPEN))
+                );
+                rt.checkpoint().expect("checkpoint");
+            }
+        });
+    }
+
     fn forget_log_records(store: &UnifiedStore) {
         *store.checkpoint_durable_rows.write() = Default::default();
     }
