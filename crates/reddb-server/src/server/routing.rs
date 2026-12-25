@@ -5154,6 +5154,10 @@ mod tests {
         ] {
             runtime.execute_query(statement).expect(statement);
         }
+        // Counters change only rows that keep their fields by name.
+        let counter = vec![("total", reddb_types::Value::Float(0.0))];
+        let counter = runtime.db().row("wallets", counter).save();
+        let counter = counter.expect("counter").raw();
         let ids = |collection: &str| -> Vec<u64> {
             let page = runtime.scan_collection(collection, None, 10).expect("scan");
             page.items.iter().map(|entity| entity.id.raw()).collect()
@@ -5165,7 +5169,7 @@ mod tests {
             r#"{{"label":"knows","from":{},"to":{}}}"#,
             people[0], people[1]
         );
-        let amount = format!(r#"{{"id":{row},"value":1}}"#);
+        let amount = format!(r#"{{"id":{counter},"value":1}}"#);
         let child = format!(r#"{{"parent_id":{root},"node":{{"label":"team"}}}}"#);
         let fields = r#"{"fields":{"id":3,"name":"c","total":0}}"#.to_string();
         let text = str::to_string;
@@ -5301,25 +5305,25 @@ mod tests {
             (
                 "ops.ec.add",
                 "POST",
-                text("/ec/t/total/add"),
+                text("/ec/wallets/total/add"),
                 amount.clone(),
             ),
             (
                 "ops.ec.sub",
                 "POST",
-                text("/ec/t/total/sub"),
+                text("/ec/wallets/total/sub"),
                 amount.clone(),
             ),
             (
                 "ops.ec.set",
                 "POST",
-                text("/ec/t/total/set"),
+                text("/ec/wallets/total/set"),
                 amount.clone(),
             ),
             (
                 "ops.ec.consolidate",
                 "POST",
-                text("/ec/t/total/consolidate"),
+                text("/ec/wallets/total/consolidate"),
                 text(""),
             ),
             (

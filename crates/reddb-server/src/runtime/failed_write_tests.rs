@@ -197,6 +197,8 @@ fn a_write_that_the_log_refuses_changes_nothing() {
 fn sent_rows(runtime: &RedDBRuntime) -> usize {
     use crate::replication::cdc::{ChangeOperation, ChangeRecord};
     let primary = runtime.primary_replication().expect("primary");
+    // A worker of its own writes the records to this file.
+    primary.sync_durable_projections().expect("written");
     let records = primary.logical_wal_spool.as_ref().expect("records");
     let records = records.read_since(0, 10_000).expect("records");
     let is_row = |(_, bytes): &(u64, Vec<u8>)| {
