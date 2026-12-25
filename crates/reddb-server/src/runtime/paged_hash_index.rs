@@ -1096,6 +1096,11 @@ struct RuntimeHashIndex {
 
 /// Attempts of a lookup without the publication lock before it takes it.
 const UNFENCED_ATTEMPTS: usize = 3;
+/// Keys of one range that may take the publication lock before a walk of the
+/// table is the better answer.
+const RANGE_FENCED_MAX: usize = 16;
+/// Room for keys of a range that have two versions while their rows change.
+const RANGE_SPARE_VERSIONS: usize = 64;
 
 /// What a lookup without the publication lock found.
 enum Unfenced {
@@ -1605,19 +1610,34 @@ impl PagedHashIndex for RuntimeHashIndex {
         else {
             return Ok(None);
         };
-        let Some(output) = runtime
-            .try_reserve_query_buffer_from_sample(key_count * std::mem::size_of::<EntityId>())
-        else {
+        // A key can have two versions while its row is changed.
+        let ids_max = key_count.saturating_add(RANGE_SPARE_VERSIONS);
+        let Some(output) = runtime.try_reserve_query_buffer_from_sample(
+            ids_max.saturating_mul(std::mem::size_of::<EntityId>()),
+        ) else {
             return Ok(None);
         };
-        let mut ids = Vec::with_capacity(key_count);
+        let mut ids = Vec::with_capacity(ids_max);
+        let mut fenced = 0;
         for value in keys {
             let key = value.to_le_bytes();
             let matches =
                 |entity: &UnifiedEntity| self.matches_probe_key(entity, &key, read_bytes_max);
-            match self.unfenced_lookup(&store, &manager, &key, &matches, read_bytes_max) {
-                Ok(Unfenced::Found(postings)) if postings.len() <= key_count - ids.len() => {
-                    ids.extend(postings);
+            let found = match self.unfenced_lookup(&store, &manager, &key, &matches, read_bytes_max)
+            {
+                Ok(Unfenced::Found(postings)) => Ok(HashCandidates::from(postings)),
+                // One key met a checkpoint or a writer. It is looked up like a
+                // key alone; the others are not given up for it.
+                Ok(Unfenced::Retry | Unfenced::Fenced) if fenced < RANGE_FENCED_MAX => {
+                    fenced += 1;
+                    self.lookup_with_limit(&runtime, &key, read_bytes_max)
+                }
+                Ok(_) => return Ok(None),
+                Err(error) => Err(error),
+            };
+            match found {
+                Ok(postings) if postings.len() <= ids_max - ids.len() => {
+                    ids.extend_from_slice(&postings);
                 }
                 Ok(_) | Err(HashIndexError::ReadLimit { .. }) => return Ok(None),
                 Err(error) => return Err(error),

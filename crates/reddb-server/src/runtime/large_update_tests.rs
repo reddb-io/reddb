@@ -1,8 +1,9 @@
 //! An `UPDATE` of many rows beside statements that change other rows (B-1016).
 use super::index_store::MutationTestPhase;
+use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use super::RedDBRuntime;
 use reddb_types::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -263,4 +264,196 @@ fn many_updates_of_the_same_rows_lose_nothing() {
         changed as i64
     );
     assert_eq!(number(&runtime, "SELECT COUNT(*) AS n FROM stock"), ROWS);
+}
+
+const LONG_ROWS: i64 = 16_000;
+const LARGE_TURNS: i64 = 40;
+
+/// So many rows that a range of up to 500 keys is found over the key.
+fn long_table(directory: &tempfile::TempDir) -> Arc<RedDBRuntime> {
+    let options = crate::RedDBOptions::persistent(directory.path().join("long.rdb"))
+        .with_bounded_disk_residency(true)
+        .with_memory_budget(128 * 1024 * 1024);
+    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    runtime
+        .execute_query("CREATE TABLE stock (id INTEGER PRIMARY KEY, n INTEGER)")
+        .expect("table");
+    for first in (0..LONG_ROWS).step_by(1_000) {
+        let rows = (first..first + 1_000)
+            .map(|id| format!("({id},0)"))
+            .collect::<Vec<_>>();
+        let sql = format!("INSERT INTO stock (id, n) VALUES {}", rows.join(","));
+        runtime.execute_query(&sql).expect("rows");
+    }
+    runtime.checkpoint().expect("checkpoint");
+    Arc::new(runtime)
+}
+
+/// Counts the rows that a walk of the table looks at.
+fn count_walked(runtime: &RedDBRuntime) -> Arc<AtomicUsize> {
+    let walked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&walked);
+    runtime
+        .index_store_ref()
+        .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+            if phase == MutationTestPhase::DmlTargetScanCandidate {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+    walked
+}
+
+fn on_connection(runtime: &RedDBRuntime, connection: u64, sql: &str) -> u64 {
+    set_current_connection_id(connection);
+    let answer = runtime.execute_query(sql);
+    clear_current_connection_id();
+    answer.expect(sql).affected_rows
+}
+
+/// Another change of the table is under way during the whole search. The rows
+/// were found by a walk of the table then, however few they were.
+#[test]
+fn a_key_range_is_found_over_the_key_while_others_write() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = long_table(&directory);
+    let walked = count_walked(&runtime);
+    let index_store = runtime.index_store_ref();
+    let writer = index_store.begin_indexed_mutation("stock");
+    let large = "UPDATE stock SET n = n + 1 WHERE id >= 1000 AND id < 1400";
+    // Rows of the base, then rows changed since the checkpoint.
+    for _ in 0..2 {
+        let rows = runtime.execute_query(large).expect(large).affected_rows;
+        assert_eq!((rows, walked.load(Ordering::Relaxed)), (400, 0));
+    }
+    drop(writer);
+    index_store.set_mutation_test_hook(None);
+    assert_eq!(number(&runtime, "SELECT SUM(n) AS n FROM stock"), 800);
+}
+
+/// Rows of the range that an open transaction has added, changed or deleted.
+/// The large one does not wait for the first and waits for the others, and it
+/// does what the end of the transaction makes right.
+#[test]
+fn a_key_range_with_rows_of_an_open_transaction() {
+    let large = "UPDATE stock SET n = n + 1 WHERE id >= 1000 AND id < 1400";
+    for commit in [true, false] {
+        let end = if commit { "COMMIT" } else { "ROLLBACK" };
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = long_table(&directory);
+        on_connection(&runtime, 41, "DELETE FROM stock WHERE id = 1300");
+        on_connection(&runtime, 41, "BEGIN");
+        on_connection(&runtime, 41, "INSERT INTO stock (id, n) VALUES (1300, 100)");
+        let walked = count_walked(&runtime);
+        let (answer, thread) = soon(&runtime, large, Duration::from_secs(30));
+        assert_eq!(answer, Some(Ok(399)), "the new row is not there yet");
+        thread.join().expect(large);
+        assert_eq!(walked.load(Ordering::Relaxed), 0);
+        on_connection(&runtime, 41, end);
+
+        on_connection(&runtime, 41, "BEGIN");
+        for sql in [
+            "UPDATE stock SET n = n + 10 WHERE id = 1100",
+            "UPDATE stock SET n = n + 10 WHERE id = 1100",
+            "DELETE FROM stock WHERE id = 1200",
+        ] {
+            assert_eq!(on_connection(&runtime, 41, sql), 1, "{sql}");
+        }
+        let server = Arc::clone(&runtime);
+        let thread = std::thread::spawn(move || {
+            server
+                .execute_query(large)
+                .map(|answer| answer.affected_rows)
+                .map_err(|error| error.to_string())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!thread.is_finished(), "it waits for the transaction");
+        on_connection(&runtime, 41, end);
+        // Either the added row is there and the deleted one is not, or neither
+        // happened.
+        assert_eq!(thread.join().expect(large), Ok(399), "{end}");
+        runtime.index_store_ref().set_mutation_test_hook(None);
+        let n = |id: i64| number(&runtime, &format!("SELECT n FROM stock WHERE id = {id}"));
+        assert_eq!((n(1000), n(1100)), (2, if commit { 22 } else { 2 }));
+        let left = number(&runtime, "SELECT COUNT(*) AS n FROM stock");
+        assert_eq!(left, LONG_ROWS - 1, "{end}");
+        let sum = number(&runtime, "SELECT SUM(n) AS n FROM stock");
+        let expected = if commit { 397 * 2 + 22 + 101 } else { 399 * 2 };
+        assert_eq!(sum, expected, "{end}");
+    }
+}
+
+/// Key ranges beside one-row changes of the same rows, and checkpoints that
+/// write them out: no change is lost, and hardly any search walks the table.
+#[test]
+fn key_ranges_beside_other_changes_and_checkpoints_lose_nothing() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = long_table(&directory);
+    let walked = count_walked(&runtime);
+    let stop = Arc::new(AtomicBool::new(false));
+    let ones = (0..4_i64)
+        .map(|k| {
+            let (runtime, stop) = (Arc::clone(&runtime), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let (mut changed, mut id) = (0, k * 37);
+                while !stop.load(Ordering::Relaxed) {
+                    id = (id * 31 + 17) % 2_000;
+                    let sql = format!("UPDATE stock SET n = n + 1 WHERE id = {id}");
+                    changed += runtime.execute_query(&sql).expect(&sql).affected_rows;
+                }
+                changed
+            })
+        })
+        .collect::<Vec<_>>();
+    let checkpoints = {
+        let (runtime, stop) = (Arc::clone(&runtime), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                // A reader can hold the base; the next one takes the rows.
+                let _ = runtime.checkpoint();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    let large = (0..2_i64)
+        .map(|k| {
+            let runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || {
+                let mut changed = 0;
+                for turn in 0..LARGE_TURNS {
+                    let first = (k * 400 + turn * 130) % 1_500;
+                    let end = first + 500;
+                    let sql =
+                        format!("UPDATE stock SET n = n + 1 WHERE id >= {first} AND id < {end}");
+                    changed += runtime.execute_query(&sql).expect(&sql).affected_rows;
+                }
+                changed
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut changed = 0;
+    for thread in large {
+        changed += thread.join().expect("large UPDATE");
+    }
+    assert_eq!(changed, 2 * LARGE_TURNS as u64 * 500);
+    stop.store(true, Ordering::Relaxed);
+    checkpoints.join().expect("checkpoints");
+    for thread in ones {
+        changed += thread.join().expect("one-row UPDATE");
+    }
+    runtime.index_store_ref().set_mutation_test_hook(None);
+    let sum = "SELECT SUM(n) AS n FROM stock";
+    let count = "SELECT COUNT(*) AS n FROM stock";
+    assert_eq!(number(&runtime, sum), changed as i64);
+    assert_eq!(number(&runtime, count), LONG_ROWS);
+    let walks = walked.load(Ordering::Relaxed) as i64 / LONG_ROWS;
+    assert!(
+        walks <= LARGE_TURNS / 5,
+        "{walks} of {} searches walked the table",
+        2 * LARGE_TURNS
+    );
+    drop(runtime);
+    let options = crate::RedDBOptions::persistent(directory.path().join("long.rdb"));
+    let runtime = RedDBRuntime::with_options(options).expect("start");
+    assert_eq!(number(&runtime, sum), changed as i64);
+    assert_eq!(number(&runtime, count), LONG_ROWS);
 }

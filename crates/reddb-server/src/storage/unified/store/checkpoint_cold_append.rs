@@ -1302,7 +1302,12 @@ impl UnifiedStore {
         if slice.is_some() && !relabeled.is_empty() {
             return super::checkpoint_delta::declined("an index gets a new identity");
         }
-        if !super::checkpoint_delta::readers_leave(|| {
+        // A slice comes again after a pause in which the writers run.
+        let index_wait = match (slice, backing_wait) {
+            (Some(_), Some(wait)) => wait,
+            _ => super::checkpoint_delta::READER_PIN_WAIT,
+        };
+        if !super::checkpoint_delta::readers_leave(index_wait, || {
             keys.secondary.iter().any(|(_, index)| {
                 Arc::strong_count(&index.tree) != 1 || index.tree.has_retirement_readers()
             })
