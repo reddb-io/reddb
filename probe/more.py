@@ -65,7 +65,7 @@ shutil.rmtree(W, True); p = start(programs[0][1], "single"); setup("setup", 16, 
 print("\nfolder MB", sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(W) for f in fs) >> 20)
 def reads(pid): return int(next(l.split()[1] for l in open(f"/proc/{pid}/io") if l.startswith("read_bytes")))
 print("| program | reader of the disk | memory reads per s | p50 ms | p99 ms | max ms | disk reads per s | p50 ms | p99 ms | MB read from the disk |\n|---|---|---|---|---|---|---|---|---|---|", flush=True)
-for turn in range(5):
+for turn in range(2):
     for cold in (0, BIG):
         for name, path in programs if turn % 2 == 0 else programs[::-1]:
             subprocess.run(["sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)

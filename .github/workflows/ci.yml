@@ -10,7 +10,7 @@ env:
   PYTHONIOENCODING: utf8
 jobs:
   measure:
-    name: Reads from the disk
+    name: What the internal error says
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -24,15 +24,33 @@ jobs:
           path: pkg
           run-id: 51718326220
           github-token: ${{ github.token }}
-      - run: cp probe/*.py pkg/ && chmod +x pkg/red-* pkg/load && sha256sum pkg/red-*
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - name: Programs that show the text of the error
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: 0
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          cp probe/*.py pkg/
+          git checkout 7efacfc19 -- crates
+          python3 probe/show.py text
+          cargo build --locked --release --bin red && cp target/release/red pkg/red-shown
+          python3 probe/show.py slow
+          cargo build --locked --release --bin red && cp target/release/red pkg/red-slow
+          chmod +x pkg/red-* pkg/load
       - run: |
-          set -o pipefail; sudo apt-get update -q; sudo apt-get install -yq linux-tools-common linux-tools-$(uname -r) >/dev/null
-          cd pkg; python3 -u more.py ./load main=red-main new=red-new 2>&1 | tee result.txt
+          set -o pipefail
+          cd pkg; python3 -u more.py ./load main=red-main shown=red-shown slow=red-slow 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: primary-reads-3
+          name: primary-reads-error
           path: |
             pkg/result.txt
             pkg/wmore/log
