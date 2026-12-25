@@ -83,6 +83,11 @@ pub struct ManagerConfig {
     /// Track per-entity dirty revision logs for incremental paged checkpoints.
     /// Disabled automatically by non-paged (embedded/in-memory) stores.
     pub track_checkpoint_mutations: bool,
+    /// Seal a full growing segment also between batches, not only between
+    /// single rows. For stores whose rows never leave the memory: one segment
+    /// with all rows needs a second copy of its tables to grow or to be cleaned
+    /// (B-880).
+    pub seal_between_batches: bool,
 }
 
 impl Default for ManagerConfig {
@@ -96,6 +101,7 @@ impl Default for ManagerConfig {
             enable_archival: true,
             archive_age_secs: 86400 * 7, // 7 days
             track_checkpoint_mutations: true,
+            seal_between_batches: false,
         }
     }
 }
@@ -1676,19 +1682,22 @@ impl SegmentManager {
         self.maybe_seal_growing()?;
 
         self.snapshot_rows_aligned.store(false, Ordering::Release);
-        let segment_arc = self.get_or_create_growing();
-        let mut segment = segment_arc.write();
-
         let entity_id = entity.id;
-        let segment_id = segment.id();
-
         self.record_observed_row_fields(&entity);
         let version_hint = Self::live_row_version_key(&entity);
-        segment.insert(entity)?;
-        let mapped = map(segment
-            .get(entity_id)
-            .ok_or(SegmentError::NotFound(entity_id))?);
-        drop(segment);
+        let (segment_id, mapped) = loop {
+            let segment_arc = self.get_or_create_growing();
+            let mut segment = segment_arc.write();
+            // Another writer can have sealed it just now.
+            if !segment.state().is_writable() {
+                continue;
+            }
+            segment.insert(entity)?;
+            let mapped = map(segment
+                .get(entity_id)
+                .ok_or(SegmentError::NotFound(entity_id))?);
+            break (segment.id(), mapped);
+        };
         if let Some(logical_id) = version_hint {
             self.remember_live_row_version(logical_id, entity_id);
         }
@@ -2190,13 +2199,27 @@ impl SegmentManager {
         }
 
         self.snapshot_rows_aligned.store(false, Ordering::Release);
-        let segment_arc = self.get_or_create_growing();
-        let mut segment = segment_arc.write();
-        // Single call to GrowingSegment.bulk_insert (one lock, no bloom/cross-refs)
-        let ids = if preserve_sequence {
-            segment.bulk_insert_preserving_sequence(entities)?
-        } else {
-            segment.bulk_insert(entities)?
+        let is_full = |segment: &GrowingSegment| {
+            segment.live_entity_count() >= self.config.segment_config.max_entities
+        };
+        let ids = loop {
+            let segment_arc = self.get_or_create_growing();
+            let mut segment = segment_arc.write();
+            // Another writer can have sealed it just now.
+            if !segment.state().is_writable() {
+                continue;
+            }
+            if self.config.seal_between_batches && is_full(&segment) {
+                drop(segment);
+                self.seal_current_if(is_full)?;
+                continue;
+            }
+            // Single call to GrowingSegment.bulk_insert (one lock, no bloom/cross-refs)
+            break if preserve_sequence {
+                segment.bulk_insert_preserving_sequence(entities)?
+            } else {
+                segment.bulk_insert(entities)?
+            };
         };
 
         // Skip entity-segment mapping for bulk inserts (saves ~56 bytes/entity).
@@ -3248,19 +3271,19 @@ impl SegmentManager {
 
     /// Check if growing segment should be sealed
     fn maybe_seal_growing(&self) -> Result<(), SegmentError> {
-        let should_seal = {
-            let growing_opt = self.growing.read();
-            if let Some(growing_arc) = growing_opt.as_ref() {
-                let growing = growing_arc.read();
-                growing.should_seal(&self.config.segment_config)
-                    || growing.idle_secs() >= self.config.idle_seal_secs
-            } else {
-                false
-            }
+        let should_seal = |growing: &GrowingSegment| {
+            growing.should_seal(&self.config.segment_config)
+                || growing.idle_secs() >= self.config.idle_seal_secs
         };
-
-        if should_seal {
-            self.seal_current()?;
+        let seal = {
+            let growing = self.growing.read();
+            growing
+                .as_ref()
+                .is_some_and(|growing| should_seal(&growing.read()))
+        };
+        if seal {
+            // Ask again: another writer can have sealed it.
+            self.seal_current_if(should_seal)?;
         }
 
         Ok(())
@@ -4800,13 +4823,33 @@ impl SegmentManager {
         wait: std::time::Duration,
         clear_checkpoint_mutations: bool,
     ) -> usize {
-        self.for_each_segment_to_compact(wait, |segment, may_move_rows| {
+        let compact = |segment: &mut GrowingSegment, may_move_rows| {
             if may_move_rows || !segment.has_deleted_rows() {
                 segment.compact_dead_tombstones(clear_checkpoint_mutations);
             } else if clear_checkpoint_mutations {
                 segment.forget_checkpoint_mutations();
             }
-        })
+            false
+        };
+        self.for_each_segment_to_compact(wait, compact, || {})
+    }
+
+    /// Give back the memory of deleted rows, one segment after the other, and
+    /// leave segments without any alone. Segments with other rows are left too
+    /// if `only_empty`: their rows would have to move. `freed` runs after each
+    /// segment without a lock, so that the next one can use its memory. A
+    /// segment that a query reads keeps its rows; the caller doesn't wait.
+    pub fn free_deleted_rows(&self, only_empty: bool, freed: impl Fn()) {
+        let free = |segment: &mut GrowingSegment, may_move_rows| {
+            let frees = may_move_rows
+                && segment.has_deleted_rows()
+                && (!only_empty || segment.live_entity_count() == 0);
+            if frees {
+                segment.compact_dead_tombstones(false);
+            }
+            frees
+        };
+        self.for_each_segment_to_compact(std::time::Duration::ZERO, free, freed);
     }
 
     /// Whether a segment still holds rows that are deleted.
@@ -4821,10 +4864,12 @@ impl SegmentManager {
     /// position. Wait up to `wait` in total for the end of such queries, without
     /// a lock; then the segment is visited with `false` and must keep its rows
     /// in place until the next VACUUM. Returns how many still have deleted rows.
+    /// After a visit that returns `true`, `freed` runs without a lock.
     fn for_each_segment_to_compact(
         &self,
         wait: std::time::Duration,
-        mut visit: impl FnMut(&mut GrowingSegment, bool),
+        mut visit: impl FnMut(&mut GrowingSegment, bool) -> bool,
+        freed: impl Fn(),
     ) -> usize {
         let give_up = std::time::Instant::now() + wait;
         let segments: Vec<Weak<ShardedRwLock<GrowingSegment>>> = {
@@ -4849,7 +4894,11 @@ impl SegmentManager {
                 if unused {
                     let mut segment = held.write();
                     drop((growing, sealed));
-                    visit(&mut segment, true);
+                    let frees = visit(&mut segment, true);
+                    drop(segment);
+                    if frees {
+                        freed();
+                    }
                     break;
                 }
                 drop((growing, sealed));
@@ -7720,6 +7769,109 @@ mod tests {
             let kept: HashSet<_> = (3_501..=4_000).map(EntityId::new).collect();
             assert_eq!(left, kept, "sealed={sealed}");
         }
+    }
+
+    /// `VACUUM` at the memory limit has no room for a hash map next to the
+    /// rows it keeps, however the deleted rows are spread.
+    #[test]
+    fn vacuum_keeps_rows_flat_after_deletes_all_over_a_table() {
+        let mut config = ManagerConfig::default();
+        config.segment_config.max_entities = 4_000;
+        let manager = SegmentManager::with_config("users", config);
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "users", id, Vec::new());
+        for first in (1..=6_000).step_by(500) {
+            let rows = (first..first + 500).map(row).collect();
+            manager.bulk_insert(rows).expect("insert");
+        }
+        let deleted: Vec<_> = (1..=6_000)
+            .filter(|id| id % 2 == 0)
+            .map(EntityId::new)
+            .collect();
+        manager.delete_batch(&deleted).expect("delete");
+        assert_eq!(manager.compact_resident_tombstones(false), 0);
+
+        let (growing, sealed) = manager.segments_at_once();
+        for segment in growing.iter().chain(sealed.iter()) {
+            assert!(segment.read().all_rows_flat());
+        }
+        drop((growing, sealed));
+        for id in 1..=6_000 {
+            let found = manager.get_with(EntityId::new(id), |row| row.id.raw());
+            assert_eq!(found, (id % 2 == 1).then_some(id));
+        }
+
+        // The next rows find their place too.
+        for id in [6_001, 6_002, 6_010] {
+            manager.insert(row(id)).expect("insert");
+        }
+        manager
+            .bulk_insert((6_020..6_030).map(row).collect())
+            .expect("insert");
+        let mut seen = Vec::new();
+        manager.for_each_entity(|row| {
+            seen.push(row.id.raw());
+            true
+        });
+        seen.sort_unstable();
+        let kept = (1..=6_000).filter(|id| id % 2 == 1);
+        let wanted: Vec<u64> = kept
+            .chain([6_001, 6_002, 6_010])
+            .chain(6_020..6_030)
+            .collect();
+        assert_eq!(seen, wanted);
+        assert!(manager.get(EntityId::new(6_010)).is_some());
+        assert!(manager.get(EntityId::new(6_025)).is_some());
+    }
+
+    /// Eight writers with batches: no segment gets much larger than its limit,
+    /// and no write fails because another writer sealed the segment.
+    #[test]
+    fn batches_seal_a_full_segment_if_rows_stay_in_memory() {
+        let row = |id: u64| {
+            let columns = vec![Value::Integer(id as i64)];
+            UnifiedEntity::table_row(EntityId::new(id), "users", id, columns)
+        };
+        let new = |seal_between_batches| {
+            let mut config = ManagerConfig {
+                seal_between_batches,
+                ..ManagerConfig::default()
+            };
+            config.segment_config.max_entities = 500;
+            SegmentManager::with_config("users", config)
+        };
+
+        let manager = new(true);
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let manager = &manager;
+                scope.spawn(move || {
+                    for batch in 0..100 {
+                        let first = writer * 100_000 + batch * 21 + 1;
+                        let rows = (first..first + 20).map(row).collect();
+                        manager.bulk_insert(rows).expect("batch");
+                        manager.insert(row(first + 20)).expect("row");
+                    }
+                });
+            }
+        });
+        assert_eq!(manager.count(), 8 * 2_100);
+        assert_eq!(live_ids(&manager).len(), 8 * 2_100);
+        let (growing, sealed) = manager.segments_at_once();
+        assert!(sealed.len() >= 30, "{} segments", sealed.len());
+        for segment in growing.iter().chain(sealed.iter()) {
+            assert!(segment.read().live_entity_count() < 500 + 20);
+        }
+
+        let manager = new(false);
+        for first in [1, 1_001, 2_001] {
+            let rows = (first..first + 600).map(row).collect();
+            manager.bulk_insert(rows).expect("batch");
+        }
+        assert_eq!(
+            manager.stats().sealed_count,
+            0,
+            "only where it is asked for"
+        );
     }
 
     fn growing_tombstones_fixture() -> SegmentManager {
