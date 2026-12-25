@@ -19,9 +19,15 @@ fn read(server: &Server, connection: u64, condition: &str) -> (Vec<i64>, bool) {
     (found.into_iter().map(|row| row.0).collect(), listed)
 }
 
-/// The rows with `v = 5`, in the ways an index can find them.
+/// The rows with `v = 5`, in the ways an index can find them. A HASH index has
+/// no order, so a range reads the table there.
 fn check_five(server: &Server, connection: u64, expected: &[i64], listed: bool, step: &str) {
-    for condition in ["v = 5", "v >= 5 AND v < 6", "v = 5 AND owner < 9"] {
+    for (condition, is_range) in [
+        ("v = 5", false),
+        ("v >= 5 AND v < 6", true),
+        ("v = 5 AND owner < 9", false),
+    ] {
+        let listed = listed && !(is_range && step.starts_with("HASH"));
         assert_eq!(
             read(server, connection, condition),
             (expected.to_vec(), listed),
