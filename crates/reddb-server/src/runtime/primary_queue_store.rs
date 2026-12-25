@@ -1068,8 +1068,8 @@ impl PrimaryQueueStore {
         if hot.is_ready_seeded(store.as_ref(), queue) {
             return;
         }
-        let ordered: Vec<(MessageId, u64)> = self
-            .list_free_messages(queue)
+        let (messages, leaving_from) = self.committed_messages(queue);
+        let ordered: Vec<(MessageId, u64)> = messages
             .into_iter()
             .map(|m| (m.id.raw(), m.position))
             .collect();
@@ -1078,7 +1078,7 @@ impl PrimaryQueueStore {
         // (zero metadata lookups on the hot path until a delayed or keyed push
         // flips them). When seeding a pre-existing queue after restart, keep
         // them conservatively true so per-candidate metadata checks stay exact.
-        hot.seed_ready(queue, ordered, true, non_empty, non_empty);
+        hot.seed_ready(queue, ordered, true, non_empty, non_empty, leaving_from);
     }
 
     // New READ reservations have already excluded legacy pending rows.
@@ -1912,7 +1912,8 @@ impl PrimaryQueueStore {
         let durable_pending: std::collections::HashSet<MessageId> =
             self.pending_message_ids(queue, None).into_iter().collect();
         let ordered: Vec<(MessageId, u64)> = self
-            .list_free_messages(queue)
+            .committed_messages(queue)
+            .0
             .into_iter()
             .filter(|m| !durable_pending.contains(&m.id.raw()))
             .map(|m| (m.id.raw(), m.position))
@@ -2905,6 +2906,30 @@ impl PrimaryQueueStore {
         messages
     }
 
+    /// The free messages for a list that every client uses, and the lowest
+    /// position that an open transaction is removing. Call under the publication
+    /// fence. The snapshot of the statement can be older than a COMMIT that has
+    /// already cleared the list: its messages would then be missing for good.
+    fn committed_messages(&self, queue: &str) -> (Vec<QueueMessageOrdered>, Option<u64>) {
+        let manager = self.runtime.snapshot_manager();
+        let (snapshot, _retention) = manager.fresh_retained_snapshot();
+        let _snapshot =
+            super::impl_core::CurrentSnapshotGuard::install(super::impl_core::SnapshotContext {
+                branch: None,
+                snapshot,
+                manager,
+                own_xids: std::collections::HashSet::new(),
+                requires_index_fallback: true,
+                hidden_writers_only: false,
+                serializable_reader: None,
+            });
+        let (leaving, free): (Vec<_>, Vec<_>) = self
+            .list_queue_messages(queue)
+            .into_iter()
+            .partition(|message| self.runtime.queue_message_is_leaving(message.xmax));
+        (free, leaving.iter().map(|message| message.position).min())
+    }
+
     #[cfg(test)]
     fn next_position(&self, queue: &str) -> Result<u64> {
         let store = self.store();
@@ -3116,6 +3141,49 @@ enum FanoutHotApply {
         removed_deliveries: Vec<super::queue_hot_index::HotPendingEntry>,
         residual_acked: Vec<(MessageId, EntityId)>,
     },
+}
+
+/// The stored progress of the consumer groups of `queue`, as `(position, message)`.
+/// The message itself can be gone, by TTL or `POP` for example.
+pub(super) fn group_progress(
+    store: &UnifiedStore,
+    queue: &str,
+) -> crate::RedDBResult<Vec<(u64, MessageId)>> {
+    let rows = match super::queue_storage_index::subject_rows_store(
+        store,
+        KIND_GROUP_OFFSET_LC,
+        queue,
+        None,
+        None,
+    )? {
+        Some(rows) => rows,
+        None => super::vcs_queue::metadata_rows(store, |row| {
+            row_text(row, "kind").as_deref() == Some(KIND_GROUP_OFFSET_LC)
+                && row_text(row, "queue").as_deref() == Some(queue)
+        })?,
+    };
+    Ok(rows
+        .iter()
+        .filter_map(|(_, row)| {
+            Some((
+                row_u64(row, "committed_position")?,
+                row_u64(row, "committed_message_id")?,
+            ))
+        })
+        .collect())
+}
+
+/// The highest position that a group has finished.
+pub(super) fn finished_position(
+    store: &UnifiedStore,
+    queue: &str,
+) -> crate::RedDBResult<Option<u64>> {
+    Ok(group_progress(store, queue)?
+        .into_iter()
+        // SEEK TO POSITION names a place, which no message needs to have.
+        .filter(|(_, message)| *message != u64::MAX)
+        .map(|(position, _)| position)
+        .max())
 }
 
 fn group_offset_fields(
@@ -4028,10 +4096,15 @@ impl QueueStore for PrimaryQueueStore {
             return Ok(0);
         }
         let xid = self.runtime.current_xid();
+        let (positions, _push) = self
+            .runtime
+            .reserve_queue_positions(&store, dest, reddb_rql::ast::QueueSide::Right, popped.len())
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
         let mut inserted: Vec<EntityId> = Vec::with_capacity(popped.len());
-        for (_, payload) in &popped {
-            match super::impl_queue::insert_moved_queue_message_payload(&store, dest, payload, xid)
-            {
+        for ((_, payload), &position) in popped.iter().zip(&positions) {
+            match super::impl_queue::insert_moved_queue_message_payload(
+                &store, dest, position, payload, xid,
+            ) {
                 Ok(id) => inserted.push(id),
                 Err(_) => {
                     for id in inserted {
@@ -6779,6 +6852,56 @@ mod tests {
                 .len();
             assert_eq!(seen, 21, "{kind} {durability}");
         }
+    }
+
+    /// The statement that loads the list can be older than a COMMIT that has just
+    /// cleared it.
+    #[test]
+    fn a_list_loaded_by_an_older_statement_has_the_committed_messages() {
+        use crate::runtime::impl_core::{CurrentSnapshotGuard, SnapshotContext};
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let mut wrong = Vec::new();
+        for kind in ["WORK", "FANOUT"] {
+            for durability in ["DURABLE", "VOLATILE"] {
+                let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+                let run = |connection: u64, sql: &str| {
+                    set_current_connection_id(connection);
+                    let result = rt.execute_query(sql);
+                    clear_current_connection_id();
+                    result.unwrap_or_else(|error| panic!("{sql}: {error}"))
+                };
+                run(
+                    2,
+                    &format!("CREATE QUEUE q {kind} LEASE_DURABILITY {durability}"),
+                );
+                run(2, "QUEUE GROUP CREATE q g");
+                run(2, "QUEUE PUSH q 'one'");
+                run(1, "BEGIN");
+                run(1, "QUEUE PUSH q 'two'");
+                let manager = rt.snapshot_manager();
+                let (snapshot, _retention) = manager.fresh_retained_snapshot();
+                run(1, "COMMIT");
+                {
+                    let _older = CurrentSnapshotGuard::install(SnapshotContext {
+                        branch: None,
+                        snapshot,
+                        manager,
+                        own_xids: Default::default(),
+                        requires_index_fallback: true,
+                        hidden_writers_only: false,
+                        serializable_reader: None,
+                    });
+                    let ps = PrimaryQueueStore::new(rt.clone());
+                    ps.ensure_ready_seeded("q");
+                    ps.ensure_volatile_seeded("q");
+                }
+                let read = run(2, "QUEUE READ q GROUP g CONSUMER c COUNT 10");
+                if read.result.records.len() != 2 {
+                    wrong.push(format!("{kind} {durability}: {:?}", read.result.records));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
