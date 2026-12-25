@@ -17,12 +17,19 @@ pub type ContractMap = HashMap<String, Arc<CollectionContract>>;
 struct CacheState {
     generation: u64,
     contracts: Option<Arc<ContractMap>>,
-    foreign_key_tables: Option<HashSet<String>>,
+    summary: Option<Summary>,
+}
+
+/// What a statement asks about all definitions together. Kept until one of them
+/// changes, so that its cost does not grow with the number of tables.
+struct Summary {
+    foreign_key_tables: HashSet<String>,
+    has_graph_contracts: bool,
 }
 
 impl CacheState {
     fn advance_generation(&mut self) {
-        self.foreign_key_tables = None;
+        self.summary = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -127,15 +134,34 @@ impl CollectionContractCache {
         &self,
         table: Option<&str>,
         bypass_if_contended: bool,
-        mut load: impl FnMut() -> Vec<CollectionContract>,
+        load: impl FnMut() -> Vec<CollectionContract>,
     ) -> bool {
-        let contains = |tables: &HashSet<String>| match table {
-            Some(table) => tables.contains(table),
-            None => !tables.is_empty(),
-        };
+        self.look(bypass_if_contended, load, |summary| match table {
+            Some(table) => summary.foreign_key_tables.contains(table),
+            None => !summary.foreign_key_tables.is_empty(),
+        })
+    }
+
+    /// Whether any graph has a contract, which `COMMIT` has to check.
+    pub fn has_graph_contracts_or_bypass(
+        &self,
+        bypass_if_contended: bool,
+        load: impl FnMut() -> Vec<CollectionContract>,
+    ) -> bool {
+        self.look(bypass_if_contended, load, |summary| {
+            summary.has_graph_contracts
+        })
+    }
+
+    fn look(
+        &self,
+        bypass_if_contended: bool,
+        mut load: impl FnMut() -> Vec<CollectionContract>,
+        answer: impl Fn(&Summary) -> bool,
+    ) -> bool {
         loop {
-            if let Some(tables) = &self.state.read().foreign_key_tables {
-                return contains(tables);
+            if let Some(summary) = &self.state.read().summary {
+                return answer(summary);
             }
             self.get_or_load_or_bypass(bypass_if_contended, &mut load);
             let mut state = self.state.write();
@@ -157,8 +183,14 @@ impl CollectionContractCache {
                     }
                 }
             }
-            let result = contains(&tables);
-            state.foreign_key_tables = Some(tables);
+            let summary = Summary {
+                foreign_key_tables: tables,
+                has_graph_contracts: contracts
+                    .values()
+                    .any(|contract| contract.graph_contract.is_some()),
+            };
+            let result = answer(&summary);
+            state.summary = Some(summary);
             return result;
         }
     }

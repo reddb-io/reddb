@@ -213,6 +213,16 @@ impl RedDB {
             .has_foreign_keys_or_bypass(table, bypass, || self.load_collection_contracts())
     }
 
+    /// Whether any graph has a contract. The answer is kept with the definitions.
+    pub(crate) fn has_graph_contracts(&self) -> bool {
+        let bypass = self
+            .store
+            .vault_publication_lock
+            .is_owned_by_current_thread();
+        self.collection_contract_cache
+            .has_graph_contracts_or_bypass(bypass, || self.load_collection_contracts())
+    }
+
     pub(crate) fn invalidate_collection_contract_cache(&self) {
         self.collection_contract_cache.invalidate();
     }

@@ -56,6 +56,24 @@ mod tests {
     }
 
     #[test]
+    fn a_graph_contract_is_seen_as_soon_as_it_is_saved() {
+        let cache = CollectionContractCache::default();
+        let plain = fixture();
+        let mut graph = plain.clone();
+        graph.graph_contract = Some(Default::default());
+        let seen = || cache.has_graph_contracts_or_bypass(false, || vec![plain.clone()]);
+        assert!(!seen());
+        cache.insert(graph.clone());
+        assert!(seen());
+        cache.insert(plain.clone());
+        assert!(!seen());
+        cache.insert(graph);
+        assert!(seen());
+        cache.remove(&plain.name);
+        assert!(!seen());
+    }
+
+    #[test]
     fn contract_cache_rebuild_retries_after_invalidation() {
         race_rebuild(|cache| cache.invalidate(), Some(2));
     }

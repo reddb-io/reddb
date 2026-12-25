@@ -6,6 +6,7 @@ use super::protocol::{PgWireError, TransactionStatus, PG_PROTOCOL_V3_2};
 use crate::crypto::{const_time::constant_time_eq, os_random};
 use crate::runtime::query_budget::RequestCancellation;
 use crate::runtime::{execution_context, RedDBRuntime};
+use crate::telemetry::span::{ConnectionLog, ConnectionLogGuard};
 
 #[derive(Default)]
 pub(super) struct Sessions {
@@ -51,6 +52,7 @@ pub(super) struct Session {
     read_only: AtomicBool,
     pub temporary: std::sync::OnceLock<Mutex<crate::runtime::temporary_tables::TemporaryTables>>,
     pub cursors: Mutex<HashMap<String, super::sql_session::SqlCursor>>,
+    log: Arc<ConnectionLog>,
 }
 
 tokio::task_local! { pub(super) static SESSION: Session; }
@@ -107,6 +109,7 @@ impl Session {
             read_only: AtomicBool::new(default_transaction_read_only),
             temporary: Default::default(),
             cursors: Mutex::default(),
+            log: Arc::default(),
         })
     }
 
@@ -126,7 +129,11 @@ impl Session {
         let previous_conn = execution_context::current_connection_id();
         execution_context::set_current_connection_id(self.connection_id);
         let previous_read_only = execution_context::set_session_read_only(self.is_read_only());
-        ConnectionScope(previous_conn, previous_read_only)
+        ConnectionScope(
+            previous_conn,
+            previous_read_only,
+            ConnectionLog::enter(Some(Arc::clone(&self.log))),
+        )
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -250,7 +257,7 @@ impl Drop for Session {
     }
 }
 
-pub(super) struct ConnectionScope(u64, bool);
+pub(super) struct ConnectionScope(u64, bool, #[allow(dead_code)] ConnectionLogGuard);
 
 impl Drop for ConnectionScope {
     fn drop(&mut self) {
