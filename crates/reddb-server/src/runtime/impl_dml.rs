@@ -4292,6 +4292,22 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         applied: &[AppliedEntityMutation],
     ) -> RedDBResult<()> {
+        // The rules of `CREATE TABLE`, also over a generated column.
+        if applied.len() > 1
+            && (compiled_plan.row_touches_unique_columns
+                || compiled_plan
+                    .row_contract_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.has_expressions))
+        {
+            let db = self.db();
+            let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, collection);
+            contract.enforce_updated_rows_differ(
+                applied
+                    .iter()
+                    .map(|item| (&item.entity, item.pre_mutation_fields.as_slice())),
+            )?;
+        }
         if !compiled_plan.touches_unique_index {
             return Ok(());
         }
@@ -4426,9 +4442,21 @@ impl RedDBRuntime {
             })
         });
 
+        // A generated column changes with the columns that it is made of.
+        let mut changed_columns = row_modified_columns.clone();
+        if row_contract_plan
+            .as_ref()
+            .is_some_and(|plan| plan.has_expressions)
+        {
+            if let Some(contract) = self.db().collection_contract_arc(&query.table) {
+                let columns = contract.declared_columns.iter();
+                let generated = columns.filter(|column| column.generated.is_some());
+                changed_columns.extend(generated.map(|column| column.name.clone()));
+            }
+        }
         let touches_unique_index = self
             .index_store_ref()
-            .touches_unique_index(&query.table, &row_modified_columns);
+            .touches_unique_index(&query.table, &changed_columns);
 
         if let Some(ttl_ms) = query.ttl_ms {
             static_metadata_assignments

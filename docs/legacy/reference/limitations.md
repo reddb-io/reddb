@@ -190,6 +190,10 @@ DELETE FROM orders WHERE id IN (2, 3);
 
   This also works for a table that is already slow, without a restart. In our tests,
   `INSERT` was then fast, and duplicates were still refused.
+- **An `UPDATE` that moves unique values between rows can be refused.** The values are checked
+  row by row within the statement. `UPDATE t SET v = v + 1` fails if another row still has the
+  new value, and changes nothing. Move the values out of the way first, for example with
+  `UPDATE t SET v = v + 1000000`, and then to their place with a second `UPDATE`.
 - **On a primary, old versions of updated rows are never removed.** The same is true for its
   replicas. This affects tables of any size, also when no replica is connected. Every `UPDATE`
   leaves one stored row behind, so the database folder, the memory use and the time to read a
