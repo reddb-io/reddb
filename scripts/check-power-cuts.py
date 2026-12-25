@@ -131,25 +131,30 @@ def read(line):
 
 
 def fits(done, have, least):
-    """The m whose first m statements leave exactly these rows, or None and what is nearest to it."""
-    rows, wrong = {}, set(have)
+    """The last m whose first m statements leave exactly these rows, or None and what is nearest to it."""
+    rows, wrong, found = {}, set(have), None
 
     def look(key):
         if rows.get(key) == have.get(key):
             wrong.discard(key)
         else:
             wrong.add(key)
-    best = (len(wrong), 0)
+    def short(row):
+        return row and (*row[:2], row[2][:24])
+    best = (len(wrong), 0, "")
     for number in range(len(done) + 1):
         if number:
             apply(rows, done[number - 1])
             for key in done[number - 1]:
                 look(key)
         if not wrong and number >= least:
-            return number, None
-        best = min(best, (len(wrong), number))
+            found = number
+        if len(wrong) <= best[0]:
+            best = (len(wrong), number, "; ".join(f"{key}: should be {short(rows.get(key))}, is {short(have.get(key))}" for key in sorted(wrong)[:3]))
+    if found is not None:
+        return found, None
     return None, (f"no m from {least} to {len(done)} gives these {len(have)} rows; nearest: the first {best[1]} statements, "
-                  f"with {best[0]} rows different")
+                  f"with {best[0]} rows different: {best[2]}")
 
 
 # --------------------------------------------------------------------------- the recording
@@ -250,7 +255,8 @@ class Player:
             if len(written) > 4000:
                 break
         with open(target, "r+b") as image:
-            for sector in self.rng.sample(sorted(written), min(len(written), 200)):
+            recent = list(written)[:self.rng.choice([8, 64, 4000])]     # what is far from the end is often no longer needed
+            for sector in self.rng.sample(recent, min(len(recent), 200)):
                 name, at = written[sector]
                 image.seek(sector * SECTOR)
                 old = bytearray(image.read(SECTOR))
@@ -323,12 +329,17 @@ class Main:
                     crash.must(line, sql)
                 recording.mark("ready")
             else:       # the statement without an answer: is it there or not?
+                recording.mark(f"started {part}")
+                gone = {}
                 for client, have in zip(clients, read(line)):
                     number, why = fits(client.done, have, 0 if self.o.no_floor else client.sure)
                     if number is None:
                         raise RuntimeError(f"after kill {part} without a power cut, client {client.c}: {why}")
+                    if number < client.sure:
+                        gone[client.c] = f"{client.sure} -> {number}"
                     del client.done[number:]
                     client.rows, client.sure = have, number
+                print(f"after kill {part}: statements with an answer that are gone, per client: {gone}", flush=True)
             stop = threading.Event()
             clients = [client.again(server.pg, stop) for client in clients]
             marker = threading.Thread(target=self.marking, args=(recording, clients, stop))
@@ -343,6 +354,8 @@ class Main:
             server.end()
             for thread in [*clients, marker]:
                 thread.join(30)
+            recording.mark(f"killed {part + 1}")
+            shutil.copytree(server.folder, self.work / f"killed{part + 1}", ignore_dangling_symlinks=True)
             faults = [client.fault for client in clients if client.fault and "lost" not in client.fault]
             if faults:
                 raise RuntimeError(f"a client was refused: {faults[:3]}")
@@ -363,6 +376,7 @@ class Main:
                         groups.append((begin, i, sum(e.count for e in writes)))
                 begin = i
         large = [group for group in groups if group[2] > 1]
+        print("kills and starts:", {e.mark: i for i, e in enumerate(entries) if e.mark and " " in e.mark}, flush=True)
         print(f"{len(entries)} entries, {len(groups)} groups of writes between two flushes, {len(large)} with more than one block", flush=True)
         some = [self.rng.choice(groups if n % 2 else large) for n in range(self.o.cuts)]
         return sorted((begin, end if self.rng.random() < 0.6 else self.rng.randrange(begin + 2, end + 1)) for begin, end, _ in some)
