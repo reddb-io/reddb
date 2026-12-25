@@ -1105,6 +1105,31 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     );
 
     // 4. ALTER TABLE ALTER COLUMN SET NOT NULL / DROP NOT NULL enforces contract dynamically.
+    //    Like PostgreSQL, SET NOT NULL is refused while a row has no value in the column.
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("ALTER TABLE laravel_items ALTER COLUMN subtitle SET NOT NULL"),
+    )
+    .await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        frames
+            .iter()
+            .any(|(tag, body)| *tag == b'E' && String::from_utf8_lossy(body).contains("C23502")),
+        "SET NOT NULL should fail while two rows have no subtitle: {frames:?}"
+    );
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("UPDATE laravel_items SET subtitle = 'none' WHERE subtitle IS NULL"),
+    )
+    .await;
+    let frames = read_until_ready(&mut stream).await;
+    assert!(
+        !frames.iter().any(|(tag, _)| *tag == b'E'),
+        "filling the subtitles failed: {frames:?}"
+    );
     write_frontend_frame(
         &mut stream,
         b'Q',

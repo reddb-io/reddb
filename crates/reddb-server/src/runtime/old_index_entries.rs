@@ -308,3 +308,5 @@ fn read_rows(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::{before_the_change, write_old_trees};
