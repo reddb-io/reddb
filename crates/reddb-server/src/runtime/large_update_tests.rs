@@ -1,0 +1,266 @@
+//! An `UPDATE` of many rows beside statements that change other rows (B-1016).
+use super::index_store::MutationTestPhase;
+use super::RedDBRuntime;
+use reddb_types::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+const ROWS: i64 = 2_000;
+
+/// The key and a second column with `UNIQUE`.
+fn table(directory: &tempfile::TempDir) -> Arc<RedDBRuntime> {
+    table_with(directory, "INTEGER UNIQUE")
+}
+
+fn table_with(directory: &tempfile::TempDir, code: &str) -> Arc<RedDBRuntime> {
+    let options = crate::RedDBOptions::persistent(directory.path().join("large.rdb"))
+        .with_bounded_disk_residency(true)
+        .with_memory_budget(128 * 1024 * 1024);
+    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    runtime
+        .execute_query(&format!(
+            "CREATE TABLE stock (id INTEGER PRIMARY KEY, code {code}, n INTEGER)"
+        ))
+        .expect("table");
+    let rows = (0..ROWS)
+        .map(|id| format!("({id},{id},0)"))
+        .collect::<Vec<_>>();
+    for rows in rows.chunks(500) {
+        let sql = format!("INSERT INTO stock (id, code, n) VALUES {}", rows.join(","));
+        runtime.execute_query(&sql).expect("rows");
+    }
+    runtime.checkpoint().expect("checkpoint");
+    Arc::new(runtime)
+}
+
+fn number(runtime: &RedDBRuntime, sql: &str) -> i64 {
+    let answer = runtime.execute_query(sql).expect(sql);
+    match answer.result.records[0].get("n") {
+        Some(Value::Integer(n) | Value::BigInt(n)) => *n,
+        Some(Value::UnsignedInteger(n)) => *n as i64,
+        Some(Value::Float(n)) => *n as i64,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// Starts `sql` on a thread and stops it after it has found its rows. The
+/// sender lets it go on.
+fn stopped_after_the_search(
+    runtime: &Arc<RedDBRuntime>,
+    sql: &'static str,
+) -> (std::thread::JoinHandle<u64>, mpsc::Sender<()>) {
+    let (found, has_found) = mpsc::channel();
+    let (go, may_go) = mpsc::channel::<()>();
+    let (found, may_go) = (
+        parking_lot::Mutex::new(found),
+        parking_lot::Mutex::new(may_go),
+    );
+    let first = AtomicBool::new(true);
+    runtime
+        .index_store_ref()
+        .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+            if phase == MutationTestPhase::DmlTargetsSelected && first.swap(false, Ordering::SeqCst)
+            {
+                let _ = found.lock().send(());
+                let _ = may_go.lock().recv_timeout(Duration::from_secs(60));
+            }
+        })));
+    let server = Arc::clone(runtime);
+    let large = std::thread::spawn(move || server.execute_query(sql).expect(sql).affected_rows);
+    has_found
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the large UPDATE finds its rows");
+    (large, go)
+}
+
+/// Runs `sql` on another thread; `None` when it is still waiting after a while.
+fn soon(
+    runtime: &Arc<RedDBRuntime>,
+    sql: &'static str,
+    wait: Duration,
+) -> (Option<Result<u64, String>>, std::thread::JoinHandle<()>) {
+    let (done, is_done) = mpsc::channel();
+    let server = Arc::clone(runtime);
+    let thread = std::thread::spawn(move || {
+        let answer = server
+            .execute_query(sql)
+            .map(|answer| answer.affected_rows)
+            .map_err(|error| error.to_string());
+        let _ = done.send(answer);
+    });
+    (is_done.recv_timeout(wait).ok(), thread)
+}
+
+#[test]
+fn a_large_update_lets_others_change_other_rows_and_its_own() {
+    let directory = tempfile::tempdir().expect("directory");
+    // An `INSERT` locks only its key where the key is the one rule.
+    let runtime = table_with(&directory, "INTEGER");
+    let (large, go) = stopped_after_the_search(
+        &runtime,
+        "UPDATE stock SET n = n + 1 WHERE id >= 0 AND id < 1000",
+    );
+    let long = Duration::from_secs(30);
+    // A row that the large one does not have, one that it has found, and one
+    // that no longer is what it looked for.
+    for sql in [
+        "UPDATE stock SET n = n + 10 WHERE id = 1500",
+        "UPDATE stock SET n = n + 10 WHERE id = 500",
+        "INSERT INTO stock (id, code, n) VALUES (5000, 5000, 0)",
+    ] {
+        let (answer, thread) = soon(&runtime, sql, long);
+        assert_eq!(answer, Some(Ok(1)), "{sql}");
+        thread.join().expect(sql);
+    }
+    // The keys stay taken, whether the large one has their rows or not.
+    for sql in [
+        "INSERT INTO stock (id, code, n) VALUES (500, 6000, 0)",
+        "INSERT INTO stock (id, code, n) VALUES (1500, 6001, 0)",
+    ] {
+        let (answer, thread) = soon(&runtime, sql, long);
+        assert!(matches!(answer, Some(Err(_))), "{sql}: {answer:?}");
+        thread.join().expect(sql);
+    }
+    go.send(()).expect("the large UPDATE waits");
+    assert_eq!(large.join().expect("large UPDATE"), 1_000);
+    runtime.index_store_ref().set_mutation_test_hook(None);
+    let n = |id: i64| number(&runtime, &format!("SELECT n FROM stock WHERE id = {id}"));
+    assert_eq!((n(500), n(501), n(1500), n(5000)), (11, 1, 10, 0));
+    let all = "SELECT SUM(n) AS n FROM stock";
+    assert_eq!(number(&runtime, all), 1_020);
+    assert_eq!(
+        number(&runtime, "SELECT COUNT(*) AS n FROM stock"),
+        ROWS + 1
+    );
+    drop(runtime);
+    // The same after a start.
+    let options = crate::RedDBOptions::persistent(directory.path().join("large.rdb"));
+    let runtime = RedDBRuntime::with_options(options).expect("start");
+    assert_eq!(number(&runtime, all), 1_020);
+    assert_eq!(
+        number(&runtime, "SELECT COUNT(*) AS n FROM stock"),
+        ROWS + 1
+    );
+}
+
+#[test]
+fn a_row_that_stopped_matching_is_left_alone() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = table(&directory);
+    let (large, go) = stopped_after_the_search(
+        &runtime,
+        "UPDATE stock SET n = n + 1 WHERE n = 0 AND id < 1000",
+    );
+    let (answer, thread) = soon(
+        &runtime,
+        "UPDATE stock SET n = 7 WHERE id = 500",
+        Duration::from_secs(30),
+    );
+    assert_eq!(answer, Some(Ok(1)));
+    thread.join().expect("one row");
+    go.send(()).expect("the large UPDATE waits");
+    assert_eq!(large.join().expect("large UPDATE"), 999);
+    runtime.index_store_ref().set_mutation_test_hook(None);
+    assert_eq!(number(&runtime, "SELECT n FROM stock WHERE id = 500"), 7);
+    assert_eq!(number(&runtime, "SELECT SUM(n) AS n FROM stock"), 999 + 7);
+}
+
+/// A statement that changes a key, or a column with `UNIQUE`, still locks the
+/// table, and it waits for a large one that does not. So does an `INSERT` into
+/// a table with a second rule.
+#[test]
+fn an_update_of_a_key_still_waits_and_makes_others_wait() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = table(&directory);
+    let short = Duration::from_millis(500);
+    for (first, second) in [
+        (
+            "UPDATE stock SET id = id + 10000 WHERE id >= 0 AND id < 300",
+            "UPDATE stock SET n = n + 1 WHERE id = 1500",
+        ),
+        (
+            "UPDATE stock SET code = code + 10000 WHERE id >= 300 AND id < 600",
+            "UPDATE stock SET n = n + 1 WHERE id = 1500",
+        ),
+        (
+            "UPDATE stock SET n = n + 1 WHERE id >= 600 AND id < 900",
+            "UPDATE stock SET id = 20000 WHERE id = 1600",
+        ),
+        (
+            "UPDATE stock SET n = n + 1 WHERE id >= 600 AND id < 900",
+            "DELETE FROM stock WHERE id = 1601",
+        ),
+        (
+            "UPDATE stock SET n = n + 1 WHERE id >= 600 AND id < 900",
+            "INSERT INTO stock (id, code, n) VALUES (30000, 30000, 0)",
+        ),
+    ] {
+        let (large, go) = stopped_after_the_search(&runtime, first);
+        let (answer, thread) = soon(&runtime, second, short);
+        assert_eq!(answer, None, "{second} beside {first}");
+        go.send(()).expect("the first one waits");
+        assert_eq!(large.join().expect(first), 300, "{first}");
+        thread.join().expect(second);
+        runtime.index_store_ref().set_mutation_test_hook(None);
+    }
+    assert_eq!(number(&runtime, "SELECT SUM(n) AS n FROM stock"), 902);
+    // One row less, one more.
+    assert_eq!(number(&runtime, "SELECT COUNT(*) AS n FROM stock"), ROWS);
+}
+
+/// Large ones and one-row ones on the same rows, from many threads: no change
+/// is lost, and no key appears twice.
+#[test]
+fn many_updates_of_the_same_rows_lose_nothing() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = table(&directory);
+    let stop = Arc::new(AtomicBool::new(false));
+    let ones = (0..4_i64)
+        .map(|k| {
+            let (runtime, stop) = (Arc::clone(&runtime), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut changed = 0;
+                let mut id = k * 37;
+                while !stop.load(Ordering::Relaxed) {
+                    id = (id * 31 + 17) % ROWS;
+                    let sql = format!("UPDATE stock SET n = n + 1 WHERE id = {id}");
+                    changed += runtime.execute_query(&sql).expect(&sql).affected_rows;
+                    let sql = format!("INSERT INTO stock (id, code, n) VALUES ({id}, -1, 0)");
+                    assert!(runtime.execute_query(&sql).is_err(), "{id} is there twice");
+                }
+                changed
+            })
+        })
+        .collect::<Vec<_>>();
+    let large = (0..2_i64)
+        .map(|k| {
+            let runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || {
+                let mut changed = 0;
+                for turn in 0..15 {
+                    let first = (k * 400 + turn * 130) % (ROWS - 700);
+                    let end = first + 700;
+                    let sql =
+                        format!("UPDATE stock SET n = n + 1 WHERE id >= {first} AND id < {end}");
+                    changed += runtime.execute_query(&sql).expect(&sql).affected_rows;
+                }
+                changed
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut changed = 0;
+    for thread in large {
+        changed += thread.join().expect("large UPDATE");
+    }
+    assert_eq!(changed, 2 * 15 * 700);
+    stop.store(true, Ordering::Relaxed);
+    for thread in ones {
+        changed += thread.join().expect("one-row UPDATE");
+    }
+    assert_eq!(
+        number(&runtime, "SELECT SUM(n) AS n FROM stock"),
+        changed as i64
+    );
+    assert_eq!(number(&runtime, "SELECT COUNT(*) AS n FROM stock"), ROWS);
+}
