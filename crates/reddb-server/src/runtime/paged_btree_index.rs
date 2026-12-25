@@ -3072,6 +3072,24 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Drops the entries of rows of a rolled back transaction that were just
+    /// removed. A checkpoint writes an entry for such a row while the row is
+    /// still there. Left behind, it names a row that does not exist, and until
+    /// the next checkpoint each range with it reads the whole table (B-850).
+    pub(crate) fn paged_btree_forget_rows(&self, collection: &str, rows: &[EntityId]) {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return;
+        }
+        for provider in self.paged_btrees.read().values() {
+            if provider.collection == collection {
+                let mut overlay = provider.overlay.write();
+                for row in rows {
+                    overlay.remove(*row);
+                }
+            }
+        }
+    }
+
     pub(crate) fn paged_btree_overlay_update(
         &self,
         collection: &str,
@@ -6117,6 +6135,72 @@ mod tests {
         runtime
             .execute_query("DELETE FROM numbers WHERE id = 3000")
             .expect("remove the row");
+        drop(runtime);
+        verify(
+            &RedDBRuntime::with_options(options).expect("reopen"),
+            "after a restart",
+        );
+    }
+
+    /// The cleanup removes the row of a rolled back `INSERT`. Its index entry
+    /// stayed until the next checkpoint, and each range with it read the whole
+    /// table.
+    #[test]
+    fn b850_a_range_uses_its_index_after_a_rolled_back_insert_is_removed() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let (_directory, mut runtime, options) = numbers(0);
+        // Only this test decides when the cleanup runs.
+        drop(runtime.background_tasks.take());
+        add_numbers(&runtime, 0..1000);
+        let rolled_back = |runtime: &RedDBRuntime, id: i64, v: i64| {
+            set_current_connection_id(85001);
+            for sql in [
+                "BEGIN".to_string(),
+                format!("INSERT INTO numbers (id, v) VALUES ({id}, {v})"),
+                "ROLLBACK".to_string(),
+            ] {
+                runtime.execute_query(&sql).expect(&sql);
+            }
+            clear_current_connection_id();
+        };
+        let clean_up = |runtime: &RedDBRuntime, low: i64, when: &str| {
+            let range = v_between(low, low + 9);
+            assert_eq!(named(runtime, &range).0, Some(11), "{when}: the extra row");
+            for _ in 0..200 {
+                runtime.try_reclaim_history_tick();
+                if named(runtime, &range).0 != Some(11) {
+                    break;
+                }
+            }
+            let sql = format!(
+                "SELECT id FROM numbers WHERE v BETWEEN {low} AND {}",
+                low + 9
+            );
+            let expected: Vec<_> = (low..low + 10).collect();
+            assert_eq!(sorted_ids(runtime, &sql), expected, "{when}: {sql}");
+            assert_eq!(named(runtime, &range).0, Some(10), "{when}: after cleanup");
+        };
+        rolled_back(&runtime, 2000, 12);
+        clean_up(&runtime, 10, "entry in memory");
+        rolled_back(&runtime, 2001, 32);
+        runtime.flush().expect("checkpoint with the extra row");
+        clean_up(&runtime, 30, "entry on disk");
+
+        // A row with the same value is still found, and all of it survives
+        // the next checkpoint and a restart.
+        runtime
+            .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 32)")
+            .expect("same value");
+        let verify = |runtime: &RedDBRuntime, when: &str| {
+            let sql = "SELECT id FROM numbers WHERE v BETWEEN 30 AND 39";
+            let mut expected: Vec<_> = (30..40).collect();
+            expected.push(3000);
+            assert_eq!(sorted_ids(runtime, sql), expected, "{when}");
+            assert_eq!(named(runtime, &v_between(30, 39)).0, Some(11), "{when}");
+        };
+        verify(&runtime, "before the checkpoint");
+        runtime.flush().expect("checkpoint");
+        verify(&runtime, "after the checkpoint");
         drop(runtime);
         verify(
             &RedDBRuntime::with_options(options).expect("reopen"),
