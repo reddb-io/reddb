@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::impl_core_outer_scope::{written_table, OuterScope};
+use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::record_search::StoredRows;
 use super::*;
 // Insert-support and value-conversion helpers were extracted to
@@ -769,14 +770,17 @@ impl RedDBRuntime {
     /// Store one plain row under the lock of its key. A statement with a login
     /// or a tenant comes this way. The rest of `execute_insert_inner` locks the
     /// table, and then the row waits for every point `UPDATE` that waits for
-    /// the disk. `None` when the statement or its table needs the rest.
+    /// the disk. An outer error says why the statement needs the rest.
     fn insert_row_with_key_lock(
         &self,
         raw_query: &str,
         query: &InsertQuery,
-    ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        if self.current_xid().is_some() || super::execution_context::VisitorInsert::active() {
-            return None;
+    ) -> Result<RedDBResult<RuntimeQueryResult>, TableLockReason> {
+        if self.current_xid().is_some() {
+            return Err(TableLockReason::Transaction);
+        }
+        if super::execution_context::VisitorInsert::active() {
+            return Err(TableLockReason::Other);
         }
         let plan = self.bound_row_insert_plan(query)?;
         // The order of these checks is the order of the errors below.
@@ -787,32 +791,43 @@ impl RedDBRuntime {
         )
         .and_then(|()| self.check_insert_column_policy(query))
         {
-            return Some(Err(error));
+            return Ok(Err(error));
         }
-        let mut rows = effective_insert_rows(query).ok()?;
-        let row = rows.pop().filter(|row| {
-            rows.is_empty()
-                && row.len() == query.columns.len()
-                // `SECRET()` and `PASSWORD()` are resolved below.
-                && !row
-                    .iter()
-                    .any(crate::storage::unified::store::secret_guard::has_plaintext_marker)
-        })?;
+        let mut rows = effective_insert_rows(query).map_err(|_| TableLockReason::Other)?;
+        let row = rows
+            .pop()
+            .filter(|row| {
+                rows.is_empty()
+                    && row.len() == query.columns.len()
+                    // `SECRET()` and `PASSWORD()` are resolved below.
+                    && !row
+                        .iter()
+                        .any(crate::storage::unified::store::secret_guard::has_plaintext_marker)
+            })
+            .ok_or(TableLockReason::Other)?;
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&query.table);
-        Some(
-            self.create_single_row_columnar_fast(&plan, row)
-                .map(|inserted| {
-                    if inserted > 0 {
-                        self.note_table_write(&query.table);
-                    }
-                    RuntimeQueryResult::dml_result(
-                        raw_query.to_string(),
-                        inserted as u64,
-                        "insert",
-                        "runtime-dml",
-                    )
-                }),
-        )
+        let _table_lock = InsertTableLock::because(plan.table_lock);
+        let returning = query.returning.as_deref();
+        let given = || query.columns.iter().cloned().zip(row.iter().cloned());
+        let given = vec![returning.map_or_else(Vec::new, |_| given().collect())];
+        let stored = self.create_single_row_columnar_fast(&plan, row, returning.is_some());
+        Ok(stored.map(|(inserted, output)| {
+            if inserted > 0 {
+                self.note_table_write(&query.table);
+            }
+            let mut result = RuntimeQueryResult::dml_result(
+                raw_query.to_string(),
+                inserted as u64,
+                "insert",
+                "runtime-dml",
+            );
+            if let (Some(items), Some(output)) = (returning, output) {
+                let outputs = [output];
+                let rows = row_insert_returning_snapshots(&outputs, given);
+                result.result = build_returning_result(items, &rows, Some(&outputs));
+            }
+            result
+        }))
     }
 
     fn execute_insert_inner(
@@ -824,11 +839,15 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self.prepare_insert_policies(query)?;
-        if identity.is_empty() {
-            if let Some(result) = self.insert_row_with_key_lock(raw_query, query) {
-                return result;
+        let table_lock = if identity.is_empty() {
+            match self.insert_row_with_key_lock(raw_query, query) {
+                Ok(result) => return result,
+                Err(reason) => reason,
             }
-        }
+        } else {
+            TableLockReason::Identity
+        };
+        let _table_lock = InsertTableLock::because(table_lock);
         // A plain INSERT adds rows and index entries and removes none, so it
         // leaves no index behind a concurrent reader. An upsert can update.
         let _indexed_mutation = query
@@ -852,10 +871,10 @@ impl RedDBRuntime {
             .flatten();
         // One writer below checks and stores all rows of a plain INSERT. It locks
         // what it needs, and waits for the disk without a lock where it can. A
-        // statement that also reads rows keeps the table from here on.
+        // statement that reads rows before it writes keeps the table from here on.
+        // `RETURNING` reads only the rows that the statement has stored.
         let keeps_table = !matches!(query.entity_type, InsertEntityType::Row)
             || query.on_conflict.is_some()
-            || query.returning.is_some()
             || query.auto_embed.is_some()
             || _branch_publication.is_some()
             || crate::runtime::blockchain_kind::try_is_chain_for_db(
@@ -1183,7 +1202,10 @@ impl RedDBRuntime {
                 && !chain_mode
                 && !signed_mode
                 && query.on_conflict.is_none()
-                && query.returning.is_none()
+                && (query.returning.is_none()
+                    || contract.as_ref().is_some_and(|contract| {
+                        !super::virtual_columns::contract_has_virtual_generated_columns(contract)
+                    }))
                 && query.auto_embed.is_none()
                 && query.ttl_ms.is_none()
                 && query.expires_at_ms.is_none()
@@ -1207,12 +1229,32 @@ impl RedDBRuntime {
                         )));
                     }
                 }
-                inserted_count += self.create_rows_batch_columnar_count(
+                let given = |row: &Vec<Value>| {
+                    let columns = query.columns.iter().cloned();
+                    columns.zip(row.iter().cloned()).collect::<Vec<_>>()
+                };
+                let given = query
+                    .returning
+                    .as_ref()
+                    .map(|_| effective_rows.iter().map(given).collect::<Vec<_>>());
+                let ids = self.create_rows_batch_columnar_ids(
                     query.table.clone(),
                     Arc::new(query.columns.clone()),
                     effective_rows,
                     query.suppress_events,
-                )? as u64;
+                )?;
+                inserted_count += ids.len() as u64;
+                if let (Some(items), Some(given)) = (query.returning.as_deref(), given) {
+                    let outputs: Vec<_> = ids
+                        .into_iter()
+                        .map(|id| CreateEntityOutput {
+                            id,
+                            entity: store.get(&query.table, id),
+                        })
+                        .collect();
+                    let rows = row_insert_returning_snapshots(&outputs, given);
+                    returning_result = Some(build_returning_result(items, &rows, Some(&outputs)));
+                }
             } else {
                 let mut rows = Vec::with_capacity(effective_rows.len());
                 let mut accepted_row_fields: Vec<Vec<(String, Value)>> = Vec::new();

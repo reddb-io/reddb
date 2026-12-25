@@ -9,6 +9,7 @@ use super::execution_context::{
     current_auth_identity, current_tenant, entity_visible_under_current_snapshot,
 };
 use super::impl_core::has_scope_override_active;
+use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::mvcc::current_connection_id;
 use super::*;
 use reddb_engine::query::records::{projected_row_schema, projected_table_row};
@@ -112,12 +113,12 @@ pub(crate) struct FastParamUpdatePlan {
     unmodified_secondary_cols: Vec<(String, usize)>,
 }
 
-/// `INSERT INTO <table> (<columns>) VALUES (...)` and no other clause.
+/// `INSERT INTO <table> (<columns>) VALUES (...)` and no other clause than
+/// `RETURNING`.
 fn is_plain_row_insert(insert: &reddb_rql::ast::InsertQuery) -> bool {
     insert.entity_type == reddb_rql::ast::InsertEntityType::Row
         && insert.source.is_none()
         && insert.on_conflict.is_none()
-        && insert.returning.is_none()
         && insert.auto_embed.is_none()
         && insert.ttl_ms.is_none()
         && insert.expires_at_ms.is_none()
@@ -141,8 +142,12 @@ pub(crate) struct FastParamInsertPlan {
     pub(crate) table: String,
     pub(crate) table_arc: Arc<str>,
     pub(crate) ddl_epoch: u64,
+    /// The columns that the statement names, in its order.
+    pub(crate) given_columns: Arc<Vec<String>>,
+    /// The columns that a row stores: those and the ones with a default, in the
+    /// order of the table. The same `Arc` if the statement names them like this.
     pub(crate) column_names: Arc<Vec<String>>,
-    /// Flattened `(row_count * column_names.len())` cell bindings so both
+    /// Flattened `(row_count * given_columns.len())` cell bindings so both
     /// single-row (`row_count == 1`) and multi-row parameterized batches
     /// (`VALUES ($1,$2), ($3,$4), ...`) skip per-statement RQL lexing/parsing.
     row_count: usize,
@@ -150,6 +155,8 @@ pub(crate) struct FastParamInsertPlan {
     expected_param_count: usize,
     pub(crate) suppress_events: bool,
     pub(crate) single_pk_stripe: Option<SinglePkStripePlan>,
+    /// Why the table is locked, if it is.
+    pub(crate) table_lock: TableLockReason,
     pub(crate) indexed_schema: Vec<String>,
     pub(crate) indexed_slots: Vec<usize>,
     pub(crate) has_cached_indexed_slots: bool,
@@ -1782,7 +1789,7 @@ impl RedDBRuntime {
                 return None;
             }
             let col_idx = plan
-                .column_names
+                .given_columns
                 .iter()
                 .position(|c| c.eq_ignore_ascii_case(&shard_col))
                 .unwrap_or(0);
@@ -5242,6 +5249,7 @@ impl RedDBRuntime {
 
         // Neither plan is built for a ledger or a table with signed rows.
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&plan.table);
+        let _table_lock = InsertTableLock::because(plan.table_lock);
         let inserted_res = if plan.row_count == 1 {
             let mut row = Vec::with_capacity(plan.cells.len());
             for cell in &plan.cells {
@@ -5255,13 +5263,14 @@ impl RedDBRuntime {
             }
             if in_tx {
                 self.with_deferred_store_wal_if_transaction(|| {
-                    self.create_single_row_columnar_fast(plan, row)
+                    self.create_single_row_columnar_fast(plan, row, false)
                 })
             } else {
-                self.create_single_row_columnar_fast(plan, row)
+                self.create_single_row_columnar_fast(plan, row, false)
             }
+            .map(|(inserted, _)| inserted)
         } else {
-            let col_count = plan.column_names.len();
+            let col_count = plan.given_columns.len();
             let mut rows = Vec::with_capacity(plan.row_count);
             for chunk in plan.cells.chunks_exact(col_count) {
                 let mut row = Vec::with_capacity(col_count);
@@ -5280,7 +5289,7 @@ impl RedDBRuntime {
                 self.with_deferred_store_wal_if_transaction(|| {
                     self.create_rows_batch_columnar_count(
                         plan.table.clone(),
-                        Arc::clone(&plan.column_names),
+                        Arc::clone(&plan.given_columns),
                         rows,
                         plan.suppress_events,
                     )
@@ -5288,7 +5297,7 @@ impl RedDBRuntime {
             } else {
                 self.create_rows_batch_columnar_count(
                     plan.table.clone(),
-                    Arc::clone(&plan.column_names),
+                    Arc::clone(&plan.given_columns),
                     rows,
                     plan.suppress_events,
                 )
@@ -5368,7 +5377,7 @@ impl RedDBRuntime {
         let FastLiteralBatchInsert {
             table,
             columns,
-            rows,
+            mut rows,
         } = match take_preparsed_fast_literal_batch_insert(query) {
             Some(parsed) => {
                 #[cfg(test)]
@@ -5455,7 +5464,19 @@ impl RedDBRuntime {
             .filter(|existing| existing.as_slice() == columns.as_slice())
             .unwrap_or_else(|| Arc::new(columns));
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&table);
-        match self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false) {
+        // One row locks its key and not the table.
+        let plan = (rows.len() == 1)
+            .then(|| self.plain_insert_plan(&table, &column_names, 1, false, self.ddl_epoch()))
+            .and_then(Result::ok);
+        let stored = match plan {
+            Some(plan) => {
+                let row = rows.pop().expect("one row");
+                self.create_single_row_columnar_fast(&plan, row, false)
+                    .map(|(inserted, _)| inserted)
+            }
+            None => self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false),
+        };
+        match stored {
             Ok(inserted) => {
                 if inserted > 0 {
                     self.note_table_write(&table);
@@ -5542,7 +5563,7 @@ impl RedDBRuntime {
         let QueryExpr::Insert(insert) = parsed else {
             return None;
         };
-        if !is_plain_row_insert(&insert) {
+        if !is_plain_row_insert(&insert) || insert.returning.is_some() {
             return None;
         }
         let col_count = insert.columns.len();
@@ -5574,7 +5595,17 @@ impl RedDBRuntime {
             }
         }
         let expected_param_count = max_param_idx?.checked_add(1)?;
-        let plan = self.plain_insert_plan(&insert, ddl_epoch)?;
+        let plan = match self.plain_insert_plan(
+            &insert.table,
+            &insert.columns,
+            row_count,
+            insert.suppress_events,
+            ddl_epoch,
+        ) {
+            Ok(plan) => Ok(plan),
+            Err(None) => Err(()),
+            Err(Some(_)) => return None,
+        };
         Some(plan.map(|plan| {
             Arc::new(FastParamInsertPlan {
                 cells,
@@ -5589,80 +5620,118 @@ impl RedDBRuntime {
     pub(super) fn bound_row_insert_plan(
         &self,
         insert: &reddb_rql::ast::InsertQuery,
-    ) -> Option<FastParamInsertPlan> {
-        if insert.value_exprs.len() != 1 || !is_plain_row_insert(insert) {
-            return None;
+    ) -> Result<FastParamInsertPlan, TableLockReason> {
+        if insert.on_conflict.is_some() {
+            return Err(TableLockReason::OnConflict);
         }
-        self.plain_insert_plan(insert, self.ddl_epoch())?
-            .ok()
-            .filter(|plan| plan.single_pk_stripe.is_some())
+        if !is_plain_row_insert(insert) {
+            return Err(TableLockReason::Other);
+        }
+        let plan = self
+            .plain_insert_plan(
+                &insert.table,
+                &insert.columns,
+                insert.value_exprs.len(),
+                insert.suppress_events,
+                self.ddl_epoch(),
+            )
+            .map_err(|reason| reason.unwrap_or(TableLockReason::Other))?;
+        if plan.single_pk_stripe.is_none() {
+            Err(plan.table_lock)
+        } else if insert.value_exprs.len() != 1 {
+            Err(TableLockReason::SeveralRows)
+        } else {
+            Ok(plan)
+        }
     }
 
-    /// What the table says about a plain `INSERT` into all its columns. The
-    /// plan has no cells. `Some(Err(()))` when the table may change right now.
+    /// What the table says about a plain `INSERT`. The plan has no cells.
+    /// `Err(None)` when the table may change right now, otherwise the error
+    /// says what the short way does not do.
     fn plain_insert_plan(
         &self,
-        insert: &reddb_rql::ast::InsertQuery,
+        table: &str,
+        columns: &[String],
+        rows: usize,
+        suppress_events: bool,
         ddl_epoch: u64,
-    ) -> Option<Result<FastParamInsertPlan, ()>> {
+    ) -> Result<FastParamInsertPlan, Option<TableLockReason>> {
         // Check target table contract — if table hasn't been created yet, wait (`RetryLater`).
         let db = self.inner.db.snapshot();
-        let Some(contract) = db.collection_contract_arc(&insert.table) else {
-            return Some(Err(()));
+        let Some(contract) = db.collection_contract_arc(table) else {
+            return Err(None);
         };
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
-            || contract.is_ledger()
-            || contract.timestamps_enabled
-            || contract.default_ttl_ms.is_some()
-            || !contract.subscriptions.is_empty()
-            || self.tenant_column(&insert.table).is_some()
-            || crate::runtime::rls_injection::rls_is_enabled(self, &insert.table)
-            || self
-                .collection_moderate_policy(&insert.table)
-                .is_some_and(|p| p.sync_gate)
-            || self.vcs_is_versioned(&insert.table).unwrap_or(true)
-            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), &insert.table)
-                .unwrap_or(true)
-        {
-            return None;
+        if !contract.subscriptions.is_empty() {
+            return Err(Some(TableLockReason::Events));
         }
-        if contract.declared_columns.len() != insert.columns.len()
-            || !contract
-                .declared_columns
-                .iter()
-                .zip(&insert.columns)
-                .all(|(declared, col)| {
-                    declared.name == *col
-                        && declared.generated.is_none()
-                        && declared.check.is_none()
-                        && !declared.data_type.eq_ignore_ascii_case("secret")
-                })
+        if self.tenant_column(table).is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(self, table)
         {
-            return None;
+            return Err(Some(TableLockReason::Policy));
         }
-        if contract.table_def.as_ref().is_some_and(|table| {
-            table
+        if self.vcs_is_versioned(table).unwrap_or(true) {
+            return Err(Some(TableLockReason::Versioned));
+        }
+        let declared_columns = &contract.declared_columns;
+        if declared_columns.iter().any(|column| column.check.is_some()) {
+            return Err(Some(TableLockReason::Check));
+        }
+        if contract.table_def.as_ref().is_some_and(|definition| {
+            definition
                 .columns
                 .iter()
                 .any(|c| c.metadata.contains_key("identity_generation"))
         }) {
-            return None;
+            return Err(Some(TableLockReason::Identity));
         }
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+            || contract.is_ledger()
+            || contract.timestamps_enabled
+            || contract.default_ttl_ms.is_some()
+            || self
+                .collection_moderate_policy(table)
+                .is_some_and(|p| p.sync_gate)
+            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), table).unwrap_or(true)
+            || declared_columns.iter().any(|column| {
+                column.generated.is_some() || column.data_type.eq_ignore_ascii_case("secret")
+            })
+        {
+            return Err(Some(TableLockReason::Other));
+        }
+        let given_columns = Arc::new(columns.to_vec());
+        let column_names = if declared_columns
+            .iter()
+            .map(|column| &column.name)
+            .eq(given_columns.iter())
+        {
+            Arc::clone(&given_columns)
+        } else {
+            // Without a list: an unknown or repeated name, or a value is missing.
+            let stored =
+                reddb_engine::catalog::enforcement::InsertNormalizer::new(&contract, table, 0, 0)
+                    .ok()
+                    .flatten()
+                    .and_then(|normalizer| normalizer.stored_column_names(&given_columns))
+                    .ok_or(Some(TableLockReason::Other))?;
+            if stored == *given_columns {
+                Arc::clone(&given_columns)
+            } else {
+                Arc::new(stored)
+            }
+        };
 
         let idx_store = self.index_store_ref();
         let rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
-        let unique_indexes = idx_store.unique_indexes(&insert.table);
+        let unique_indexes = idx_store.unique_indexes(table);
+        let table_lock = self.insert_table_lock_reason(table, &rules, rows);
         let single_pk_stripe = if rules.len() == 1
             && rules[0].columns.len() == 1
             && unique_indexes.len() == 1
             && unique_indexes[0].columns.len() == 1
             && unique_indexes[0].columns[0].eq_ignore_ascii_case(&rules[0].columns[0])
-            && !self.needs_constraint_publication(&insert.table)
+            && !self.needs_constraint_publication(table)
         {
-            let col_slot = insert
-                .columns
-                .iter()
-                .rposition(|c| c == &rules[0].columns[0]);
+            let col_slot = column_names.iter().rposition(|c| c == &rules[0].columns[0]);
             let pocket = unique_indexes[0].hash_lookup_name();
             col_slot.map(|col_slot| SinglePkStripePlan {
                 col_slot,
@@ -5674,18 +5743,18 @@ impl RedDBRuntime {
         };
 
         let needs_auto_id = idx_store.needs_auto_id_index_for_schema(
-            &insert.table,
-            &insert.columns,
+            table,
+            &column_names,
             db.store().config().auto_index_id,
         );
         let (indexed_schema, indexed_slots, has_cached_indexed_slots) = if !needs_auto_id {
-            let indexed_cols = idx_store.indexed_columns_set(&insert.table);
+            let indexed_cols = idx_store.indexed_columns_set(table);
             if indexed_cols.is_empty() {
                 (Vec::new(), Vec::new(), true)
             } else {
                 let mut s = Vec::with_capacity(indexed_cols.len());
                 let mut slots = Vec::with_capacity(indexed_cols.len());
-                for (idx, name) in insert.columns.iter().enumerate() {
+                for (idx, name) in column_names.iter().enumerate() {
                     if indexed_cols.contains(name) {
                         s.push(name.clone());
                         slots.push(idx);
@@ -5693,8 +5762,8 @@ impl RedDBRuntime {
                 }
                 if s.len() < indexed_cols.len() {
                     (
-                        insert.columns.clone(),
-                        (0..insert.columns.len()).collect(),
+                        column_names.as_ref().clone(),
+                        (0..column_names.len()).collect(),
                         true,
                     )
                 } else {
@@ -5706,24 +5775,26 @@ impl RedDBRuntime {
         };
 
         if self.ddl_epoch() != ddl_epoch {
-            return Some(Err(()));
+            return Err(None);
         }
-        let table_arc: Arc<str> = Arc::from(insert.table.as_str());
-        Some(Ok(FastParamInsertPlan {
+        let table_arc: Arc<str> = Arc::from(table);
+        Ok(FastParamInsertPlan {
             runtime_id: self.runtime_cache_id(),
-            table: insert.table.clone(),
+            table: table.to_string(),
             table_arc,
             ddl_epoch,
-            column_names: Arc::new(insert.columns.clone()),
-            row_count: insert.value_exprs.len(),
+            given_columns,
+            column_names,
+            row_count: rows,
             cells: Vec::new(),
             expected_param_count: 0,
-            suppress_events: insert.suppress_events,
+            suppress_events,
             single_pk_stripe,
+            table_lock,
             indexed_schema,
             indexed_slots,
             has_cached_indexed_slots,
-        }))
+        })
     }
 
     pub(crate) fn invalidate_plan_cache(&self) {
@@ -9998,8 +10069,8 @@ mod tests {
         rt.execute_query("COMMIT").expect("commit 1");
         assert_eq!(fast_param_insert_test_counters(), (1, 1));
 
-        // 1. ALTER TABLE adds a column with DEFAULT 77: 2-column INSERT must invalidate
-        //    stale fast plan and route through standard SQL insert (populating DEFAULT 77).
+        // 1. ALTER TABLE adds a column with DEFAULT 77: the 2-column INSERT must
+        //    not use the plan from before, which does not know the default.
         rt.execute_query("ALTER TABLE drift ADD COLUMN extra INTEGER DEFAULT 77")
             .expect("alter table");
         reset_fast_param_insert_test_counters();
@@ -10007,12 +10078,9 @@ mod tests {
         let r2 = rt
             .execute_query_with_params(insert_sql, &[Value::Integer(2), Value::text("after-alter")])
             .expect("insert after alter");
-        assert_ne!(
-            r2.engine, "runtime-dml-fast",
-            "subset-column insert after ALTER TABLE must not reuse stale 2-column fast plan"
-        );
+        assert_eq!(r2.engine, "runtime-dml-fast");
         rt.execute_query("COMMIT").expect("commit 2");
-        assert_eq!(fast_param_insert_test_counters(), (0, 0));
+        assert_eq!(fast_param_insert_test_counters(), (1, 1));
 
         let check = rt
             .execute_query("SELECT id, val, extra FROM drift WHERE id = 2")
