@@ -29,9 +29,14 @@ const OPEN: [&[&str]; 9] = [
     ],
 ];
 
-fn open(path: &Path) -> RedDBRuntime {
-    let options =
+/// With pages, or as one file that is read into memory. The second kind keeps
+/// the definitions of tables in another place (B-1015).
+fn open(path: &Path, pages: bool) -> RedDBRuntime {
+    let mut options =
         RedDBOptions::persistent(path).with_durability_mode(DurabilityMode::WalDurableGrouped);
+    if !pages {
+        options = options.with_bounded_disk_residency(false);
+    }
     RedDBRuntime::with_options(options).expect("runtime")
 }
 
@@ -80,10 +85,20 @@ fn is_tree(rt: &RedDBRuntime, graph: &str, tree: &str) -> bool {
 
 #[test]
 fn an_open_transaction_takes_back_no_definition_of_another_session() {
+    open_transactions_beside_definitions(true);
+}
+
+#[test]
+fn an_open_transaction_takes_back_no_definition_in_a_file_without_pages() {
+    open_transactions_beside_definitions(false);
+}
+
+fn open_transactions_beside_definitions(pages: bool) {
     let directory = tempfile::tempdir().expect("directory");
     let files = directory.path().join("server");
     std::fs::create_dir(&files).expect("directory");
-    let rt = open(&files.join("order.rdb"));
+    let rt = open(&files.join("order.rdb"), pages);
+    assert_eq!(rt.db().store().is_paged(), pages);
     let mut expected = Vec::new();
     for (number, statements) in OPEN.iter().enumerate() {
         for end in ["COMMIT", "ROLLBACK", "still open"] {
@@ -129,6 +144,16 @@ fn an_open_transaction_takes_back_no_definition_of_another_session() {
                 2,
                 &format!("CREATE TREE theirs IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
             );
+            // A tree of a transaction changes the record in its place, a new
+            // one would win over an older copy that is written behind it.
+            let third = 1000 + first;
+            run(&rt, third, "BEGIN");
+            run(
+                &rt,
+                third,
+                &format!("CREATE TREE third IN {graph} ROOT LABEL a MAX_CHILDREN 3"),
+            );
+            run(&rt, third, "COMMIT");
             if end != "still open" {
                 run(&rt, first, end);
             }
@@ -143,8 +168,13 @@ fn an_open_transaction_takes_back_no_definition_of_another_session() {
 
     for (statements, end, name, killed) in expected {
         let what = format!("{statements:?}, {end}");
-        let rt = open(&killed.join("order.rdb"));
-        assert!(is_tree(&rt, &format!("g_{name}"), "theirs"), "{what}");
+        let rt = open(&killed.join("order.rdb"), pages);
+        for tree in ["theirs", "third"] {
+            assert!(
+                is_tree(&rt, &format!("g_{name}"), tree),
+                "{what}: {tree} is gone"
+            );
+        }
         for (table, columns) in [
             (format!("t_{name}"), vec!["id", "extra"]),
             (format!("more_t_{name}"), vec!["id", "name"]),
@@ -199,10 +229,16 @@ fn an_open_transaction_takes_back_no_definition_of_another_session() {
 /// everybody at once, so the rows of others keep it after a `ROLLBACK`.
 #[test]
 fn a_rollback_leaves_the_definition_for_the_rows_of_others() {
+    for pages in [true, false] {
+        a_rollback_beside_rows_of_others(pages);
+    }
+}
+
+fn a_rollback_beside_rows_of_others(pages: bool) {
     let directory = tempfile::tempdir().expect("directory");
     let files = directory.path().join("server");
     std::fs::create_dir(&files).expect("directory");
-    let rt = open(&files.join("others.rdb"));
+    let rt = open(&files.join("others.rdb"), pages);
     run(&rt, 1, "BEGIN");
     run(&rt, 1, "INSERT INTO fresh DOCUMENT VALUES ({\"id\": 1})");
     run(&rt, 2, "INSERT INTO fresh DOCUMENT VALUES ({\"id\": 2})");
@@ -214,7 +250,7 @@ fn a_rollback_leaves_the_definition_for_the_rows_of_others() {
     let before = model(&rt);
     let killed = directory.path().join("killed");
     copy(&files, &killed);
-    let rt = open(&killed.join("others.rdb"));
+    let rt = open(&killed.join("others.rdb"), pages);
     assert_eq!(model(&rt), before);
     let rows = run(&rt, 2, "SELECT id FROM fresh").result.records;
     assert_eq!(rows.len(), 1);

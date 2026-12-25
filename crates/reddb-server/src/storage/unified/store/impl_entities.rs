@@ -1052,13 +1052,18 @@ impl UnifiedStore {
 
     /// Persist single-file contracts through the same commit fence as rows.
     /// Memory-only stores retain the same auxiliary snapshot behavior.
+    ///
+    /// They are the contracts of every session, so they never wait for the
+    /// `COMMIT` of one, see [`Self::outside_deferred_capture`].
     pub(crate) fn persist_aux_metadata(&self, bytes: Vec<u8>) -> Result<(), StoreError> {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(&bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         let _publication = self.vault_publication_lock.lock();
-        self.finish_paged_write([StoreWalAction::SetAuxMetadata {
-            bytes: bytes.clone(),
-        }])?;
+        Self::outside_deferred_capture(|| {
+            self.finish_paged_write([StoreWalAction::SetAuxMetadata {
+                bytes: bytes.clone(),
+            }])
+        })?;
         self.resident.set_aux_metadata(bytes);
         Ok(())
     }
