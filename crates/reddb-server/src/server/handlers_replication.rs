@@ -75,11 +75,7 @@ impl RedDBServer {
                     JsonValue::Number(self.runtime.replication_partial_resync_count() as f64),
                 );
                 if let Some(primary) = self.runtime.primary_replication() {
-                    let wal_lsn = primary
-                        .logical_wal_spool
-                        .as_ref()
-                        .map(|spool| spool.current_lsn())
-                        .unwrap_or_else(|| primary.wal_buffer.current_lsn());
+                    let wal_lsn = primary.current_logical_lsn();
                     object.insert("wal_lsn".to_string(), JsonValue::Number(wal_lsn as f64));
                     object.insert(
                         "commit_watermark".to_string(),

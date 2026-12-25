@@ -78,12 +78,7 @@ impl RedDBRuntime {
                 };
                 let current_lsn = self
                     .primary_replication()
-                    .map(|repl| {
-                        repl.logical_wal_spool
-                            .as_ref()
-                            .map(|spool| spool.current_lsn())
-                            .unwrap_or_else(|| repl.wal_buffer.current_lsn())
-                    })
+                    .map(|repl| repl.position_for_copy())
                     .unwrap_or_else(|| self.inner.cdc.current_lsn());
                 (snapshot, payload, current_lsn)
             };

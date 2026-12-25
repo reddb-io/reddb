@@ -1594,6 +1594,24 @@ impl PrimaryReplication {
         Ok(self.logical_wal_spool.as_deref())
     }
 
+    /// Nothing is written to the two files while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn hold_files(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.primary_replica_wal_lock.lock().unwrap()
+    }
+
+    /// The position for a copy of the store, read under its publication lock.
+    /// It can be behind the rows of that copy, whose records then come a second
+    /// time. It must never be ahead of them: nobody would send those again.
+    pub(crate) fn position_for_copy(&self) -> u64 {
+        // The worker reports an error itself, and the file is then only behind.
+        let _ = self.drain_async_projections(false);
+        self.logical_wal_spool.as_ref().map_or_else(
+            || self.wal_buffer.current_lsn(),
+            |spool| spool.current_lsn(),
+        )
+    }
+
     /// Returns `true` once on boot so recovery reconciles any unretired outbox
     /// rows into both WAL segments and `LogicalWalSpool`.
     pub(crate) fn needs_boot_projection_reconcile(&self) -> bool {

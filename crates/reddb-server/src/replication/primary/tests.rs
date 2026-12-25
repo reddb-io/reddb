@@ -1123,6 +1123,21 @@ fn a_statement_waits_for_the_files_only_when_much_is_waiting() {
     assert_eq!(primary.projection_failures_total(), 0);
 }
 
+/// B-1124: a copy of the store has the rows of records that still wait.
+#[test]
+fn the_position_for_a_copy_waits_for_the_background_worker() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
+    let busy = primary.hold_files();
+    b554_send(&primary, &[1, 2]).unwrap();
+    std::thread::scope(|scope| {
+        let position = scope.spawn(|| primary.position_for_copy());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(busy);
+        assert_eq!(position.join().unwrap(), 2);
+    });
+}
+
 /// B-554: some records are written directly. Earlier ones can still wait for
 /// the background worker.
 #[test]

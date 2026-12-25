@@ -3667,11 +3667,7 @@ impl RedDb for GrpcRuntime {
                     JsonValue::Number(self.runtime.replication_partial_resync_count() as f64),
                 );
                 if let Some(repl) = self.runtime.primary_replication() {
-                    let lsn = repl
-                        .logical_wal_spool
-                        .as_ref()
-                        .map(|spool| spool.current_lsn())
-                        .unwrap_or_else(|| repl.wal_buffer.current_lsn());
+                    let lsn = repl.current_logical_lsn();
                     map.insert("current_lsn".into(), JsonValue::Number(lsn as f64));
                     map.insert(
                         "commit_watermark".into(),
@@ -4324,11 +4320,7 @@ impl RedDb for GrpcRuntime {
             let publication = store.vault_publication_lock.lock();
             let snapshot = runtime.capture_serverless_snapshot().map_err(to_status)?;
 
-            let snapshot_lsn = repl
-                .logical_wal_spool
-                .as_ref()
-                .map(|spool| spool.current_lsn())
-                .unwrap_or_else(|| repl.wal_buffer.current_lsn());
+            let snapshot_lsn = repl.position_for_copy();
             let basebackup_manifest = if let Some(checkpoint_lsn) = resumed_basebackup_lsn {
                 if let Some(plan) = runtime.primary_replica_file_plan() {
                     let backup = reddb_file::BaseBackupPlan::new(plan.timeline, 0, checkpoint_lsn);
@@ -5911,6 +5903,146 @@ mod tests {
             .await
             .expect("whole image");
         assert!(old.snapshot_hex.is_some() && old.snapshot_checksum.is_none());
+    }
+
+    /// B-1124: the image has the rows of statements whose records still wait
+    /// for the log file, so the position with it has to have them too. A replica
+    /// that gets such records a second time ends with the same rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_copy_names_the_position_of_its_rows() {
+        use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
+        use crate::replication::ReplicationConfig;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |name: &str, replication| {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(dir.path().join(name)).with_replication(replication),
+            )
+            .expect("runtime")
+        };
+        let run = |runtime: &RedDBRuntime, statements: &[&str]| {
+            for sql in statements {
+                runtime.execute_query(sql).expect(sql);
+            }
+        };
+        let runtime = open("primary.rdb", ReplicationConfig::primary());
+        let primary = runtime.primary_replication().expect("primary");
+        let opened = primary.current_logical_lsn();
+        run(
+            &runtime,
+            &[
+                "CREATE TABLE items (id INT, n INT)",
+                "CREATE TABLE again (id INT)",
+                "CREATE KV cache",
+                "CREATE QUEUE jobs",
+                "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+                "INSERT INTO items (id, n) VALUES (1, 1), (2, 1), (3, 1)",
+                "INSERT INTO again (id) VALUES (1), (2)",
+                "KV INCR cache.hits",
+                "QUEUE PUSH jobs 'one'",
+                "DROP TABLE again",
+                "CREATE TABLE again (id INT)",
+                "INSERT INTO again (id) VALUES (7)",
+            ],
+        );
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let copy = |id: &'static str| {
+            let service = &service;
+            async move {
+                let mut request = Request::new(Empty {});
+                let headers = request.metadata_mut();
+                headers.insert("x-reddb-replica-id", id.parse().unwrap());
+                headers.insert("x-reddb-snapshot-image", "1".parse().unwrap());
+                headers.insert("x-reddb-snapshot-max-bytes", "67108864".parse().unwrap());
+                headers.insert("x-reddb-snapshot-offset", "0".parse().unwrap());
+                let answer = RedDb::replication_snapshot(service, request).await;
+                let answer = answer.expect("first copy").into_inner();
+                reddb_wire::replication::BaseBackupChunk::decode_json(answer.payload.as_bytes())
+                    .expect("decode the copy")
+            }
+        };
+        // The replica is known already when the files are held.
+        copy("replica").await;
+
+        let (held, holds) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let files = runtime.primary_replication().expect("primary");
+        let holder = std::thread::spawn(move || {
+            let _files = files.hold_files();
+            held.send(()).unwrap();
+            released
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("no statement may wait for the files");
+            // The copy begins in this time.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        holds.recv().unwrap();
+        run(
+            &runtime,
+            &[
+                "UPDATE items SET n = n + 1 WHERE id < 3",
+                "UPDATE items SET n = n + 1 WHERE id = 1",
+                "DELETE FROM items WHERE id = 3",
+                "INSERT INTO items (id, n) VALUES (4, 1), (5, 1)",
+                "DELETE FROM items WHERE id = 5",
+                "INSERT INTO again (id) VALUES (8)",
+                "KV INCR cache.hits",
+                "KV INCR cache.hits",
+                "QUEUE POP jobs",
+                "QUEUE PUSH jobs 'two'",
+                "INSERT INTO cpu (ts, v) VALUES (1000, 1), (5000000000000, 2)",
+            ],
+        );
+        release.send(()).unwrap();
+        let answer = copy("replica").await;
+        holder.join().unwrap();
+        assert_eq!(answer.snapshot_lsn, Some(primary.current_logical_lsn()));
+        assert!(answer.snapshot_complete);
+
+        std::fs::write(
+            dir.path().join("replica.rdb"),
+            answer.snapshot_chunk.expect("image"),
+        )
+        .expect("write the image");
+        let replica = open(
+            "replica.rdb",
+            ReplicationConfig::replica("http://127.0.0.1:1"),
+        );
+        let same = |when: &str| {
+            for sql in [
+                "SELECT id, n FROM items ORDER BY id",
+                "SELECT COUNT(*) AS c FROM items",
+                "SELECT id FROM again ORDER BY id",
+                "SELECT key, value FROM cache ORDER BY key",
+                "SELECT ts, v FROM cpu ORDER BY ts",
+                "SELECT COUNT(*) AS c FROM cpu",
+                "QUEUE PEEK jobs 10",
+            ] {
+                let rows = |runtime: &RedDBRuntime| {
+                    let result = runtime.execute_query(sql).expect(sql).result;
+                    assert!(!result.records.is_empty(), "{sql}");
+                    let columns = &result.columns;
+                    let row = |record: &UnifiedRecord| -> Vec<_> {
+                        columns
+                            .iter()
+                            .map(|name| record.get(name).cloned())
+                            .collect()
+                    };
+                    result.records.iter().map(row).collect::<Vec<_>>()
+                };
+                assert_eq!(rows(&replica), rows(&runtime), "{when}: {sql}");
+            }
+        };
+        same("the copy alone");
+        let applier = LogicalChangeApplier::new(opened);
+        let records = primary.wal_buffer.read_since(opened, usize::MAX);
+        assert!(records.len() > 20, "{} records", records.len());
+        for (_, bytes) in records {
+            let record = crate::replication::cdc::ChangeRecord::decode(&bytes).expect("record");
+            applier
+                .apply(&replica.db(), &record, ApplyMode::Replica)
+                .expect("apply a second time");
+        }
+        same("every record a second time");
     }
 
     fn ask_runtime_result(answer_tokens_json: Option<&str>) -> RuntimeQueryResult {
