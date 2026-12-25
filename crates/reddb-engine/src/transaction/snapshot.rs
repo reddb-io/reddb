@@ -605,9 +605,9 @@ impl SnapshotManager {
         self.await_writers(wait, || self.is_active(xid))
     }
 
-    /// The deletion or update `xid` marks its rows and waits for the disk, or
-    /// it has ended. In between readers see its old rows, and whoever wants to
-    /// write one of them waits for the result. An update has ended when the
+    /// The statement or whole transaction `xid` has marked its rows and waits
+    /// for the disk, or it has ended. In between readers see its old rows, and
+    /// whoever wants to write one of them waits for the result. An update has ended when the
     /// indexes have its new rows: until then a key looks free.
     pub fn set_confirming(&self, xid: Xid, confirming: bool) {
         let mut all = self.confirming.lock();
@@ -617,6 +617,11 @@ impl SnapshotManager {
             all.remove(&xid);
         }
         self.confirming_count.store(all.len(), Ordering::Release);
+    }
+
+    /// Whether [`Self::await_confirmed`] would wait for any transaction.
+    pub fn any_confirming(&self) -> bool {
+        self.confirming_count.load(Ordering::Acquire) != 0
     }
 
     /// Waits until the statement `xid` is on the disk or has failed. Returns at

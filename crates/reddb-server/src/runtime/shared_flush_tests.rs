@@ -145,6 +145,8 @@ fn waits(runtime: &RedDBRuntime, sql: &str, release: &dyn Fn()) -> Result<u64, S
 struct Kind {
     name: &'static str,
     setup: &'static [&'static str],
+    /// What the writer runs before, in a transaction.
+    open: &'static [&'static str],
     sql: &'static str,
     /// Reads the rows of the statement: how many before it, how many after.
     read: &'static str,
@@ -159,6 +161,7 @@ const KINDS: &[Kind] = &[
             "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
             "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
         ],
+        open: &[],
         sql: "DELETE FROM d WHERE id = 2",
         read: "SELECT id FROM d",
         before: 3,
@@ -171,6 +174,7 @@ const KINDS: &[Kind] = &[
             "CREATE INDEX d_v ON d (v) USING BTREE",
             "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'b')",
         ],
+        open: &[],
         sql: "DELETE FROM d WHERE v = 'b'",
         read: "SELECT id FROM d WHERE v = 'b'",
         before: 2,
@@ -182,6 +186,7 @@ const KINDS: &[Kind] = &[
             "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
             "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
         ],
+        open: &[],
         sql: "UPDATE d SET v = 'new' WHERE id IN (1, 2)",
         read: "SELECT id FROM d WHERE v = 'new'",
         before: 0,
@@ -194,6 +199,7 @@ const KINDS: &[Kind] = &[
             "CREATE UNIQUE INDEX d_code ON d (code) USING HASH",
             r#"INSERT INTO d DOCUMENT VALUES ({"code":1,"v":"a"})"#,
         ],
+        open: &[],
         sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":2,"v":"b"})"#,
         read: "SELECT code FROM d",
         before: 1,
@@ -202,6 +208,7 @@ const KINDS: &[Kind] = &[
     Kind {
         name: "two documents",
         setup: &["CREATE DOCUMENT d"],
+        open: &[],
         sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":1}), ({"code":2})"#,
         read: "SELECT code FROM d",
         before: 0,
@@ -213,12 +220,48 @@ const KINDS: &[Kind] = &[
             "CREATE DOCUMENT d",
             "CREATE UNIQUE INDEX d_code ON d (code) USING HASH",
         ],
+        open: &[],
         sql: r#"INSERT INTO d DOCUMENT VALUES ({"code":1,"v":"a"}) ON CONFLICT (code) DO UPDATE SET v = 'b'"#,
         read: "SELECT code FROM d WHERE v = 'a'",
         before: 0,
         after: 1,
     },
+    Kind {
+        name: "a transaction",
+        setup: &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        ],
+        open: &[
+            "BEGIN",
+            "UPDATE d SET v = 'new' WHERE id = 2",
+            "DELETE FROM d WHERE id = 1",
+            "INSERT INTO d (id, v) VALUES (5, 'new')",
+        ],
+        sql: "COMMIT",
+        read: "SELECT id FROM d WHERE v = 'new'",
+        before: 0,
+        after: 2,
+    },
+    Kind {
+        name: "a transaction with two tables and a savepoint",
+        setup: &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
+            "CREATE TABLE e (id BIGINT PRIMARY KEY, v TEXT)",
+        ],
+        open: &[
+            "BEGIN",
+            "INSERT INTO d (id, v) VALUES (1, 'a')",
+            "SAVEPOINT s",
+            "INSERT INTO e (id, v) VALUES (1, 'b')",
+        ],
+        sql: "COMMIT",
+        read: "SELECT d.id FROM d JOIN e ON d.id = e.id",
+        before: 0,
+        after: 1,
+    },
 ];
+const TRANSACTION: &Kind = &KINDS[6];
 
 /// These waited without the lock of the store before, but kept the lock of
 /// their table. The log keeps their numbers apart from the epoch of a lane.
@@ -229,6 +272,7 @@ const ONE_ROW: &[Kind] = &[
             "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
             "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
         ],
+        open: &[],
         sql: "UPDATE d SET v = 'new' WHERE id = 2",
         read: "SELECT id FROM d WHERE v = 'new'",
         before: 0,
@@ -240,6 +284,7 @@ const ONE_ROW: &[Kind] = &[
             "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT)",
             "INSERT INTO d (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
         ],
+        open: &[],
         sql: "UPDATE d SET v = LOWER('NEW') WHERE id = 2",
         read: "SELECT id FROM d WHERE v = 'new'",
         before: 0,
@@ -253,6 +298,9 @@ fn prepared(kind: &Kind) -> (tempfile::TempDir, RedDBRuntime) {
     ok(&runtime, 9, "CREATE TABLE other (id BIGINT PRIMARY KEY)");
     for sql in kind.setup {
         ok(&runtime, 9, sql);
+    }
+    for sql in kind.open {
+        ok(&runtime, 1, sql);
     }
     (directory, runtime)
 }
@@ -285,7 +333,7 @@ fn others_write_while_a_statement_waits_for_the_disk() {
 /// The statement releases the lock of its table too, once it is in the log.
 #[test]
 fn others_write_other_rows_of_the_same_table_meanwhile() {
-    for kind in [&KINDS[0], &KINDS[2], &ONE_ROW[0], &ONE_ROW[1]] {
+    for kind in [&KINDS[0], &KINDS[2], TRANSACTION, &ONE_ROW[0], &ONE_ROW[1]] {
         for (sql, read, rows) in [
             (
                 "DELETE FROM d WHERE id = 3",
@@ -508,7 +556,7 @@ fn a_kill_before_the_index_entries_are_removed_frees_the_key() {
 /// statement that ended before it.
 #[test]
 fn writers_of_a_row_that_is_being_written_wait() {
-    let tables = [&KINDS[0], &KINDS[2], &ONE_ROW[0], &ONE_ROW[1]];
+    let tables = [&KINDS[0], &KINDS[2], TRANSACTION, &ONE_ROW[0], &ONE_ROW[1]];
     let cases = [
         (true, "UPDATE d SET v = 'x' WHERE id = 2"),
         (true, "UPDATE d SET v = 'x' WHERE id IN (2, 3)"),
@@ -569,24 +617,83 @@ fn writers_of_a_row_that_is_being_written_wait() {
     }
 }
 
+/// Two transactions wrote the same row. The second one to commit learns the
+/// result of the first one, which is already in the log.
 #[test]
-fn definition_commands_wait_for_a_deletion() {
-    for (sql, left) in [
-        ("DROP TABLE d", None),
-        ("DROP COLLECTION d", None),
-        ("TRUNCATE TABLE d", Some(0)),
-        ("ALTER TABLE d ADD COLUMN w INT DEFAULT 7", Some(2)),
-        ("ALTER TABLE d DROP COLUMN v", Some(2)),
-        ("CREATE INDEX d_v ON d (v) USING BTREE", Some(2)),
-    ] {
-        let (directory, runtime) = prepared(&KINDS[0]);
-        paused(&runtime, "d", WaitingForDisk, KINDS[0].sql, |release| {
-            waits(&runtime, sql, release).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        })
-        .expect("deletion");
-        runtime.invalidate_result_cache();
+fn a_commit_waits_for_the_commit_of_the_same_row() {
+    for fails in [false, true] {
+        let (directory, runtime) = prepared(TRANSACTION);
+        ok(&runtime, 2, "BEGIN");
+        ok(&runtime, 2, "INSERT INTO other (id) VALUES (1)");
+        ok(&runtime, 2, "UPDATE d SET v = 'x' WHERE id = 2");
+        let mut second = None;
+        let first = paused(&runtime, "d", WaitingForDisk, "COMMIT", |release| {
+            if fails {
+                runtime.db().store().test_fail_wal_flush_after(0);
+            }
+            second = Some(waits(&runtime, "COMMIT", release));
+        });
+        assert_eq!(first.is_err(), fails, "{first:?}");
+        // After a failed flush the log takes no other transaction.
+        assert!(matches!(second, Some(Err(_))), "{second:?}");
+        let new = if fails { 0 } else { TRANSACTION.after };
         for runtime in [&runtime, &killed(directory.path()).1] {
-            assert_eq!(run(runtime, 9, "SELECT id FROM d").ok(), left, "{sql}");
+            assert_rows(runtime, TRANSACTION, new, "at the end");
+            assert_eq!(ok(runtime, 9, "SELECT id FROM d"), 3);
+            assert_eq!(ok(runtime, 9, "SELECT id FROM d WHERE v = 'x'"), 0);
+            assert_eq!(ok(runtime, 9, "SELECT id FROM other"), 0);
+        }
+        assert_eq!(runtime.snapshot_manager().oldest_active_xid(), None);
+    }
+}
+
+#[test]
+fn a_commit_does_not_wait_for_the_commit_of_other_rows() {
+    let (directory, runtime) = prepared(TRANSACTION);
+    ok(&runtime, 2, "BEGIN");
+    ok(&runtime, 2, "UPDATE d SET v = 'x' WHERE id = 3");
+    paused(&runtime, "d", WaitingForDisk, "COMMIT", |_| {
+        std::thread::scope(|scope| {
+            let (done, is_done) = mpsc::channel();
+            let runtime = &runtime;
+            scope.spawn(move || {
+                let _ = done.send(run(runtime, 2, "COMMIT"));
+            });
+            let answer = is_done.recv_timeout(LONG / 2);
+            assert!(matches!(answer, Ok(Ok(_))), "{answer:?}");
+        });
+        assert_rows(&runtime, TRANSACTION, 0, "during the wait");
+    })
+    .expect("the first commit");
+    for runtime in [&runtime, &killed(directory.path()).1] {
+        assert_rows(runtime, TRANSACTION, TRANSACTION.after, "at the end");
+        assert_eq!(ok(runtime, 9, "SELECT id FROM d WHERE v = 'x'"), 1);
+    }
+}
+
+#[test]
+fn definition_commands_wait_for_a_writer() {
+    for (kind, rows) in [(&KINDS[0], 2), (TRANSACTION, 3)] {
+        for (sql, left) in [
+            ("DROP TABLE d", None),
+            ("DROP COLLECTION d", None),
+            ("TRUNCATE TABLE d", Some(0)),
+            ("ALTER TABLE d ADD COLUMN w INT DEFAULT 7", Some(rows)),
+            ("ALTER TABLE d DROP COLUMN v", Some(rows)),
+            ("CREATE INDEX d_v ON d (v) USING BTREE", Some(rows)),
+        ] {
+            let name = kind.name;
+            let (directory, runtime) = prepared(kind);
+            paused(&runtime, "d", WaitingForDisk, kind.sql, |release| {
+                waits(&runtime, sql, release)
+                    .unwrap_or_else(|error| panic!("{name}, {sql}: {error}"));
+            })
+            .expect(name);
+            runtime.invalidate_result_cache();
+            for runtime in [&runtime, &killed(directory.path()).1] {
+                let found = run(runtime, 9, "SELECT id FROM d").ok();
+                assert_eq!(found, left, "{name}, {sql}");
+            }
         }
     }
 }

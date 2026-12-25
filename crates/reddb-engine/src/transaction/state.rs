@@ -107,6 +107,25 @@ impl TransactionState {
         connection_id: u64,
         prepare: impl FnOnce(&TxnContext) -> Result<Publication, E>,
     ) -> Result<Option<TxnContext>, E> {
+        self.commit_when_written(connection_id, |context, commit| {
+            // A writer can return its publication guard after validation and
+            // WAL append. Keep it through the transaction's visibility
+            // transition.
+            let _publication = prepare(context)?;
+            commit();
+            Ok(())
+        })
+    }
+
+    /// Ends the transaction of `connection_id`. `write` puts it on the disk and
+    /// then calls its second argument, which makes it visible and takes no
+    /// lock but those of this state. After an error the transaction is rolled
+    /// back; `write` must not have made it visible then.
+    pub fn commit_when_written<E>(
+        &self,
+        connection_id: u64,
+        write: impl FnOnce(&TxnContext, &dyn Fn()) -> Result<(), E>,
+    ) -> Result<Option<TxnContext>, E> {
         {
             let mut tenants = self.local_tenants.write();
             if tenants.remove(&connection_id).is_some() {
@@ -126,23 +145,19 @@ impl TransactionState {
             return Ok(None);
         };
 
-        // A writer can return its publication guard after validation and WAL
-        // append. Keep it through the transaction's visibility transition.
-        let _publication = match prepare(&context) {
-            Ok(publication) => publication,
-            Err(error) => {
-                self.rollback_context(&context);
-                return Err(error);
+        let commit = || {
+            for (_, xid) in &context.savepoints {
+                self.snapshot_manager.commit(*xid);
             }
+            for xid in &context.released_sub_xids {
+                self.snapshot_manager.commit(*xid);
+            }
+            self.snapshot_manager.commit(context.xid);
         };
-
-        for (_, xid) in &context.savepoints {
-            self.snapshot_manager.commit(*xid);
+        if let Err(error) = write(&context, &commit) {
+            self.rollback_context(&context);
+            return Err(error);
         }
-        for xid in &context.released_sub_xids {
-            self.snapshot_manager.commit(*xid);
-        }
-        self.snapshot_manager.commit(context.xid);
         Ok(Some(context))
     }
 

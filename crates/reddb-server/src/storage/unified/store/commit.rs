@@ -299,8 +299,19 @@ pub(crate) struct DeferredStoreWalActions {
 }
 
 impl DeferredStoreWalActions {
-    /// Whether these are only new versions of rows of `collection`. An event,
-    /// a queue message or a change of another table makes it false.
+    /// Whether these are only new versions of rows.
+    pub(crate) fn only_write_rows(&self) -> bool {
+        self.actions.iter().all(|action| {
+            matches!(
+                action,
+                StoreWalAction::UpsertEntityRecord { .. }
+                    | StoreWalAction::BulkUpsertEntityRecords { .. }
+                    | StoreWalAction::BulkStampXmax { .. }
+            )
+        })
+    }
+
+    /// [`Self::only_write_rows`], and all of them are in `collection`.
     pub(crate) fn only_write_rows_of(&self, collection: &str) -> bool {
         let collection = UnifiedStore::canonical_collection(collection);
         !self.actions.is_empty()
