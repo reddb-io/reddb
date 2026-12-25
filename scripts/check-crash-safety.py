@@ -13,7 +13,8 @@ clients read meanwhile. After each kill:
   - keys are unique, sums and each index agree with the table;
   - a replica has the same rows as its primary.
 `big` has 200,000 rows and 8 clients, so that kills fall into long checkpoints.
-`power` and `big-power` also throw away what the program hadn't forced to the disk. They need root
+`large` kills during and after one INSERT … SELECT of --rows times 1 KB.
+`power`, `big-power` and `large-power` also throw away what the program hadn't forced to the disk. They need root
 and a Linux kernel with device-mapper. The other cases only end the process, so a
 missing fsync stays unnoticed there.
 Nothing is built, and only servers started here are stopped.
@@ -39,6 +40,7 @@ import time
 PASSWORD = "made-up-password-1"
 CLIENTS, WORKERS, BIG = 48, 8, 0         # `big` has fewer clients and BIG rows from the start
 STYLES = ("text", "params", "prepared", "http")
+WRITING = "persist_data"    # the phase in the server's log
 HOT, COUNTERS, START_BALANCE = 16, 8, 1_000_000
 COLOR = re.compile(r"\x1b\[[0-9;]*m")
 SPAN = 100_000              # keys of one client
@@ -765,6 +767,17 @@ class Server:
         took = [ms for phase, ms in self.phases() if phase == "complete"][-5:]
         return max(took, default=300) / 1000
 
+    def usual_writing(self):
+        """How long the last checkpoints that ended took from WRITING to the end."""
+        took, began = [], None
+        for phase, ms in self.phases():
+            if phase == WRITING:
+                began = ms
+            elif phase == "complete" and began is not None:
+                took.append(ms - began)
+                began = None
+        return max(took[-5:], default=100) / 1000
+
     def killed_inside(self):
         """The phase of the checkpoint that the kill has interrupted, if any."""
         last = (self.phases(self.started_at) or [("complete", 0)])[-1][0]
@@ -1075,15 +1088,16 @@ class Main:
         for i, pipe in enumerate(self.pipes):
             pipe.send((target, epoch.states[i * share:(i + 1) * share], f"{self.options.seed}/{self.round}"))
         time.sleep(seconds)
-        if aim and self.rng.random() < (0.65 if self.big else 0.4):
-            # So that the end falls into a checkpoint. Others start by themselves.
-            at, end = server.log.stat().st_size, time.monotonic() + 15
+        if aim and self.rng.random() < (0.85 if self.big else 0.4):
+            # So that the end falls into the part of a checkpoint that writes the
+            # table. Others start by themselves.
+            at, end = server.log.stat().st_size, time.monotonic() + 40
             threading.Thread(target=self.checkpoint, args=(target,), daemon=True).start()
-            while not server.phases(at) and time.monotonic() < end:
-                time.sleep(0.002)
+            while WRITING not in dict(server.phases(at)) and time.monotonic() < end:
+                time.sleep(0.001)
             if not server.phases(at):
-                self.problem("harness", "no line about a checkpoint in the log within 15 s after the request")
-            time.sleep(self.rng.uniform(0, server.usual_checkpoint()))
+                self.problem("harness", "no line about a checkpoint in the log within 40 s after the request")
+            time.sleep(self.rng.uniform(0, server.usual_writing()))
         self.busy.append((cpu_seconds(target["pid"]) - cpu) / (time.monotonic() - started))
         failed = None
         try:
@@ -1166,7 +1180,8 @@ class Main:
                 started = time.monotonic()
                 epoch.fill(line)
                 self.checkpoint(server.target())
-                print(f"{BIG} rows in {time.monotonic() - started:.1f} s, last checkpoint {server.usual_checkpoint():.2f} s", flush=True)
+                print(f"{BIG} rows in {time.monotonic() - started:.1f} s, last checkpoint {server.usual_checkpoint():.2f} s, "
+                      f"{server.usual_writing():.2f} s of them writing", flush=True)
             if number == 0:
                 for sql in ("SELECT id FROM item WHERE owner = 5", "SELECT id FROM item WHERE v >= 5 AND v < 9",
                             "SELECT id FROM item WHERE id = 5", "SELECT id FROM item WHERE note = 'a'"):
@@ -1176,8 +1191,9 @@ class Main:
                 replica.wait_ready().close()
             if self.options.seconds:
                 line.close()
-                self.load(epoch, server, self.options.seconds, self.stop.set, aim=False)
+                runs, readers, _ = self.load(epoch, server, self.options.seconds, self.stop.set, aim=False)
                 line = server.wait_ready()
+                epoch.compare(line, runs, readers)
             end = self.killed() + kills
             while self.killed() < end:
                 self.round += 1
@@ -1202,6 +1218,79 @@ class Main:
                 shutil.rmtree(base, ignore_errors=True)
             elif self.disk:
                 shutil.copytree(base, self.work / f"db{number}")
+                shutil.rmtree(base, ignore_errors=True)
+
+    def large(self):
+        """One INSERT … SELECT of several hundred MB, killed while it runs and after its answer."""
+        o, memory = self.options, []
+        base = (self.disk.folder if self.disk else self.work) / "db0"
+        server = Server(o, base, self.work)
+        try:
+            server.launch()
+            line = server.wait_ready()
+            must(line, "CREATE TABLE source (id INTEGER NOT NULL, body TEXT NOT NULL)")
+            for at in range(0, o.rows, 1000):
+                rows = (f"({key}, '{key:010}{'y' * 990}')" for key in range(at, min(at + 1000, o.rows)))
+                must(line, "INSERT INTO source (id, body) VALUES " + ", ".join(rows))
+            usual = None
+            while self.killed() < o.kills:
+                self.round += 1
+                table = f"copy{self.round}"
+                must(line, f"CREATE TABLE {table} (id INTEGER NOT NULL, body TEXT NOT NULL)")
+                answers, started = [], time.monotonic()
+
+                def insert(line=line, table=table, answers=answers):
+                    try:
+                        answers.append((line.run(f"INSERT INTO {table} (id, body) SELECT id, body FROM source"), time.monotonic()))
+                    except Lost:
+                        pass
+
+                thread = threading.Thread(target=insert, daemon=True)
+                thread.start()
+                if usual is None or self.round % 2:
+                    thread.join(600)
+                    if not answers:
+                        raise RuntimeError(f"no answer to the large INSERT within 600 s: {server.tail()}")
+                    if usual is None:
+                        usual = answers[0][1] - started
+                    time.sleep(self.rng.choice([0, 0, self.rng.uniform(0, 1)]))
+                else:
+                    time.sleep(self.rng.uniform(usual * 0.3, usual * 1.05))
+                seconds = time.monotonic() - started
+                before = list(answers)
+                logs = sum(f.stat().st_size for f in base.rglob("*wal*") if f.is_file())
+                server.end()
+                self.cut()
+                self.kills["of the server"] += 1
+                thread.join(60)
+                line.close()
+                answer = (before or answers or [(None, 0)])[0][0]
+                if answer and answer.error:
+                    raise RuntimeError(f"the large INSERT is refused: {answer.error}")
+                again = time.monotonic()
+                server.launch()
+                line = server.wait_ready(600)
+                self.starts.append(time.monotonic() - again)
+                peak = [x.split()[1] for x in pathlib.Path(f"/proc/{server.process.pid}/status").read_text().splitlines() if x.startswith("VmHWM")]
+                memory.append(int(peak[0]) // 1024)
+                have = sorted(int(row[0]) for row in must(line, f"SELECT id FROM {table}"))
+                if have != list(range(o.rows)) and (answer or have):
+                    self.problem("confirmed row lost" if answer else "half a statement",
+                                 f"{len(have)} of {o.rows} rows, the INSERT was {'confirmed' if answer else 'not confirmed'}")
+                bodies = must(line, f"SELECT COUNT(*) FROM {table} WHERE body LIKE '%yyyyyyyyyy'")
+                if int(bodies[0][0]) != len(have):
+                    self.problem("mixed row", f"{bodies[0][0]} of {len(have)} rows have their text")
+                if int(must(line, "SELECT COUNT(*) FROM source")[0][0]) != o.rows:
+                    self.problem("confirmed row lost", "rows of the source are missing")
+                self.total["large INSERT confirmed" if answer else "large INSERT without an answer, " + ("stored" if have else "not stored")] += 1
+                print(f"kill {self.killed()}: after {seconds:.1f} s, {'confirmed' if answer else 'no answer'}, logs {logs >> 20} MB, "
+                      f"{len(have)} rows, start {self.starts[-1]:.1f} s with at most {memory[-1]} MB, {len(self.problems)} problems", flush=True)
+                must(line, f"DROP TABLE {table}")
+        except (RuntimeError, Lost) as error:
+            self.problem("stopped", str(error))
+        finally:
+            server.end()
+            if not self.problems:
                 shutil.rmtree(base, ignore_errors=True)
 
     def one_round(self, epoch, server, replica, line):
@@ -1245,10 +1334,12 @@ class Main:
         o, number, started = self.options, 0, time.monotonic()
         print(f"seed {o.seed}, case {o.case}, {o.kills} kills, {CLIENTS} clients", flush=True)
         try:
-            if o.seconds:
+            if o.case.startswith("large"):
+                self.large()
+            elif o.seconds:
                 self.epoch(0, 0)
                 print(f"server on {self.busy[0]:.1f} cores", flush=True)
-            while not o.seconds and self.killed() < o.kills and number < o.kills and not self.broken:
+            while not o.seconds and not o.case.startswith("large") and self.killed() < o.kills and number < o.kills and not self.broken:
                 self.epoch(number, min(25, o.kills - self.killed()))
                 number += 1
                 if len({p["round"] for p in self.problems}) >= o.enough:
@@ -1279,7 +1370,7 @@ class Main:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True)
-    parser.add_argument("--case", choices=["plain", "login", "replica", "power", "big", "big-power"], default="plain")
+    parser.add_argument("--case", choices=["plain", "login", "replica", "power", "big", "big-power", "large", "large-power"], default="plain")
     parser.add_argument("--kills", type=int, default=100)
     parser.add_argument("--seed", type=int, default=random.SystemRandom().randrange(1 << 31))
     parser.add_argument("--dir", default="crash-safety")
