@@ -45,7 +45,11 @@ def turn(number, name, red, extra):
         late = [(int(a), int(b)) for a, b in re.findall(r"written_ms=(\d+) cut_ms=(\d+)", text)]; copies = len(re.findall("whole collection", text))
         cuts = [(int(r), int(o), int(k), round(float(m), 1), int(h), int(t)) for r, o, k, m, h, t in re.findall(r"rows=(\d+) left_out=(\d+) slices=(\d+) held_max_ms=([\d.]+) held_total_ms=(\d+) took_ms=(\d+)", text)]; early = re.findall(r"the slices of a delta end early.*|a reader ends the slices.*", text); phases = re.findall(r"checkpoint held writers.*", text)
         print(chr(10).join(l[:400] for l in early[:3] + phases[-2:]), flush=True)
-        p.kill(); p.wait(); p, w, again = start(red, extra, D); after = total(w)
+        p.kill(); p.wait(); killed = os.path.getsize(D + "/log"); files = {f: os.path.getsize(D + "/" + f) >> 10 for f in os.listdir(D) if f != "log" and os.path.isfile(D + "/" + f)}
+        p, w, again = start(red, extra, D); after = total(w)
+        print("START", name, round(again, 1), "s, files KiB", files, flush=True)
+        if again > 1:
+            with open(D + "/log", errors="replace") as f: f.seek(killed); print(chr(10).join("  " + re.sub(r"\x1b\[[0-9;]*m", "", l.rstrip())[11:300] for l in f.readlines()[:45]), flush=True)
         print("TRIAL", json.dumps(dict(turn=number, program=name, updates_per_s=round(n / SECONDS), wait_p50_ms=round(lat[n // 2] * 1e3, 2), wait_p99_ms=round(lat[n * 99 // 100] * 1e3, 1), wait_p999_ms=round(lat[n * 999 // 1000] * 1e3, 1), wait_max_ms=round(lat[-1] * 1e3), over_20_ms=sum(x > .02 for x in lat), over_100_ms=sum(x > .1 for x in lat), all_checkpoints=len(late), kb_per_update=round(wrote / n / 1024, 1), cpu_us=round(used * 1e6 / n), checkpoints=len(held), held_ms_mean=round(sum(held) / max(1, len(held))), held_ms_max=max(held, default=0), late=late[:4], copies=copies, slices=cuts[-6:], slice_max_ms=max((c[3] for c in cuts), default=0), early=len(early), rss_mib=rss, peak_mib=top, load_s=round(loaded, 1), first_save_s=round(saved, 1), restart_s=round(again, 1), right=before == n and after == n)), flush=True)
         if number == 1: print("\n".join(l[:260] for l in open(D + "/log", errors="replace") if "TRIAL" in l), flush=True)
         return before == n and after == n
