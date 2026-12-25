@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  old:
-    name: Older index trees, 60 times
+  log:
+    name: End of the log, definitions in one file
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 1a2daab52c76bcc504e3841ae0aa9e2b8c96502d
+          ref: f48d4f7c15a0c8450db18b2c32402ca891feb64b
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,11 +37,17 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Sixty times
+      - name: Marks in the file format
         if: always()
-        run: "bad=0; for i in $(seq 60); do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(an_older_tree_answers_what_it_can)' > out.txt 2>&1 || { bad=$((bad+1)); grep -A3 panicked out.txt | head -8; }; done; echo \"failed $bad of 60\"; [ $bad = 0 ]"
-  base:
-    name: Older index trees before B-999, 60 times
+        run: cargo nextest run --locked --profile ci -p reddb-io-file
+      - name: Log and definitions
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --test log_after_a_power_cut --test wal_vfs -E 'test(storage::wal) | test(definitions_order_tests) | test(impl_registry) | test(embedded) | test(mutation_memory) | binary(log_after_a_power_cut) | binary(wal_vfs)'
+      - name: Without the repair
+        if: always()
+        run: echo cCA9ICdjcmF0ZXMvcmVkZGItc2VydmVyL3NyYy9zdG9yYWdlL3VuaWZpZWQvc3RvcmUvY29tbWl0LnJzJwpzID0gb3BlbihwKS5yZWFkKCkKYSA9ICdsZXQgX3VuaXQgPSBVbml0KERFRkVSUkVEX1NUT1JFX1dBTF9BQ1RJT05TLndpdGgofGNlbGx8IGNlbGwuYm9ycm93X211dCgpLnRha2UoKSkpOycKYXNzZXJ0IHMuY291bnQoYSkgPT0gMQpvcGVuKHAsICd3Jykud3JpdGUocy5yZXBsYWNlKGEsICcnKSkK | base64 -d > undo.py && python3 undo.py && cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(definitions_order_tests)' 2>&1 | tee out.txt; grep -E 'FAIL|PASS|is gone|definition$|panicked' out.txt; grep -q ' failed' out.txt
+  trees:
+    name: Tree commands on the group
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -49,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 0271c7317d4d22c95ae3d8705e327b2f756b8764
+          ref: 072dc407067276188251597f6171adf2b438c41d
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -67,6 +73,64 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Sixty times
+      - name: Trees, graphs and transactions
         if: always()
-        run: "bad=0; for i in $(seq 60); do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(an_older_tree_answers_what_it_can)' > out.txt 2>&1 || { bad=$((bad+1)); grep -A3 panicked out.txt | head -8; }; done; echo \"failed $bad of 60\"; [ $bad = 0 ]"
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(impl_tree) | test(tree_writer) | test(definitions_order) | test(lock_order) | test(graph) | test(transaction) | test(replica)'
+  treesclippy:
+    name: Tree commands on the group, Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 072dc407067276188251597f6171adf2b438c41d
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - name: Clippy
+        if: always()
+        run: cargo clippy --locked --all -- -D warnings
+  notnull:
+    name: SET NOT NULL and older indexes
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 494539037d6c3f1093e89491a7916b2c3533ca98
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Tests
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(not_null_rows) | test(old_index_entries)'
