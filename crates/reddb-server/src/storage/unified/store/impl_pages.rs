@@ -3646,7 +3646,12 @@ impl UnifiedStore {
                 let budget =
                     usize::try_from((limit / 16).min(32 * 1024 * 1024)).unwrap_or(32 * 1024 * 1024);
                 if budget >= 1024 * 1024 {
-                    self.prepare_paced_primary(budget)?
+                    let read_all_along = if self.may_defer_for_reader(deferral) {
+                        self.changed_collections_read_for(std::time::Duration::ZERO)
+                    } else {
+                        Default::default()
+                    };
+                    self.prepare_paced_primary(budget, &read_all_along)?
                 } else {
                     None
                 }

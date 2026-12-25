@@ -29,11 +29,16 @@ fn checkpoint_phase(started: std::time::Instant, phase: &'static str) {
 /// table is published again. A checkpoint that may defer a table a scan
 /// holds waits at most `DEFERRING_READER_PATIENCE` (see
 /// `checkpoint_deferring_read_collections`).
-const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+/// The same for the last checkpoint of a planned stop, which has a deadline.
+const STOP_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 /// What a checkpoint that may defer waits for scans, before it holds writers,
 /// once the WAL has stayed uncut for long enough: well inside the 30 s an HTTP
 /// handler gets by default.
 const DEFERRING_READER_PATIENCE_DUE: std::time::Duration = std::time::Duration::from_secs(20);
+/// A checkpoint that waited for scans for longer than this looks again which
+/// tables it has to copy.
+const PREPARED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
 /// The wait never exceeds this, whatever the read limit is.
 const CHECKPOINT_READER_PATIENCE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -208,10 +213,11 @@ impl RedDBRuntime {
                 crate::storage::unified::store::DEFERRING_READER_PATIENCE,
             )
         } else {
-            (Default::default(), CHECKPOINT_READER_PATIENCE)
+            (Default::default(), STOP_READER_PATIENCE)
         };
         let db = self.db();
-        db.store().await_readers_of_changed_collections(patience);
+        db.store()
+            .await_readers_of_changed_collections(patience, None)?;
         let _admission = self.index_store_ref().admit_checkpoint();
         db.flush_local_only_with(deferral)?;
         let deferred = db.store().checkpoint_deferred_collections();
@@ -244,6 +250,38 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         fn noop() {}
         self.checkpoint_local_with_options(deferral, repack_collection, false, noop as fn())
+    }
+
+    /// How long a checkpoint waits for the scans of the tables it will write,
+    /// before it holds the writers.
+    fn reader_patience(
+        &self,
+        store: &crate::storage::UnifiedStore,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+    ) -> std::time::Duration {
+        // A read is stopped at the store's limit on its duration: a wait
+        // a little longer than that outlasts every scan there is.
+        let patience = self
+            .resource_limits()
+            .max_query_duration
+            .filter(|limit| !limit.is_zero())
+            .map_or(CHECKPOINT_READER_PATIENCE, |limit| {
+                (limit + std::time::Duration::from_secs(2))
+                    .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
+            });
+        // A checkpoint that can leave a scanned table for later waits for
+        // a short scan, which costs nothing, and defers a long one, until
+        // the WAL has stayed uncut for long enough.
+        if store.checkpoint_may_defer_without_waiting(deferral) {
+            patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE)
+        } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
+            // Asked for over HTTP, whose handlers are cut at 30 s by
+            // default: past that the request answers 503 and the store
+            // reports itself not ready until the checkpoint ends.
+            patience.min(DEFERRING_READER_PATIENCE_DUE)
+        } else {
+            patience
+        }
     }
 
     /// `deferral`: see `checkpoint_deferring_read_collections`.
@@ -285,48 +323,74 @@ impl RedDBRuntime {
         // writer of the store for minutes, at about nine fsyncs per 512 rows,
         // and began again after each restart. The checkpoint's own copy is
         // the same wait and many times shorter.
+        let mut waited_for_readers = std::time::Duration::ZERO;
+        let mut read_all_along = std::collections::HashSet::new();
         let staged = if repack_collection.is_some()
             || store.vault_publication_lock.is_owned_by_current_thread()
         {
             None
         } else {
-            self.try_reserve_query_buffer(staging_budget)
+            // A checkpoint that may leave a scanned table for later does not
+            // copy it either. One that may not has to write the table in any
+            // case, and does it beside the writers whoever reads (B-1044).
+            if store.may_defer_for_reader(deferral) {
+                checkpoint_phase(started, "wait_for_readers_to_copy");
+                let waiting = std::time::Instant::now();
+                read_all_along =
+                    store.changed_collections_read_for(self.reader_patience(&store, deferral));
+                waited_for_readers = waiting.elapsed();
+            }
+            let staged = self.try_reserve_query_buffer(staging_budget);
+            if staged.is_none() {
+                let limit = accounting.budget().resolved_bytes;
+                tracing::info!(
+                    asked_bytes = staging_budget,
+                    free_bytes = limit.saturating_sub(accounting.total_used_bytes()),
+                    limit_bytes = limit,
+                    "checkpoint copies no collection beside the writers: not enough free memory"
+                );
+            }
+            staged
         };
         checkpoint_phase(started, "prepare_primary");
-        let (prepared, _reservation) = match staged {
-            Some(guard) => match store.prepare_paced_primary(staging_budget)? {
-                Some(prepared) => (Some(prepared), Some(guard)),
-                None => (None, None),
-            },
+        let (mut prepared, mut reservation) = match staged {
+            Some(guard) => (
+                store.prepare_paced_primary(staging_budget, &read_all_along)?,
+                Some(guard),
+            ),
             None => (None, None),
         };
         // Scans of the tables this checkpoint will write are waited for here,
         // while nobody waits on the checkpoint. A caller that already holds
         // the publication lock has others waiting on it and does not wait.
         if !store.vault_publication_lock.is_owned_by_current_thread() {
-            // A read is stopped at the store's limit on its duration: a wait
-            // a little longer than that outlasts every scan there is.
-            let mut patience = self
-                .resource_limits()
-                .max_query_duration
-                .filter(|limit| !limit.is_zero())
-                .map_or(CHECKPOINT_READER_PATIENCE, |limit| {
-                    (limit + std::time::Duration::from_secs(2))
-                        .clamp(CHECKPOINT_READER_PATIENCE, CHECKPOINT_READER_PATIENCE_MAX)
-                });
-            // A checkpoint that can leave a scanned table for later waits for
-            // a short scan, which costs nothing, and defers a long one, until
-            // the WAL has stayed uncut for long enough.
-            if store.checkpoint_may_defer_without_waiting(deferral) {
-                patience = patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE);
-            } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
-                // Asked for over HTTP, whose handlers are cut at 30 s by
-                // default: past that the request answers 503 and the store
-                // reports itself not ready until the checkpoint ends.
-                patience = patience.min(DEFERRING_READER_PATIENCE_DUE);
+            let patience = self.reader_patience(&store, deferral);
+            loop {
+                checkpoint_phase(started, "wait_for_readers");
+                let waiting = std::time::Instant::now();
+                store.await_readers_of_changed_collections(
+                    patience.saturating_sub(waited_for_readers),
+                    prepared.as_mut(),
+                )?;
+                let waited = waiting.elapsed();
+                waited_for_readers += waited;
+                // The changes to a table fitted a delta before this wait and
+                // may not any more. Its copy is made here then, not with the
+                // writers waiting. An existing copy was kept up to date.
+                if waited < PREPARED_AGAIN_AFTER
+                    || reservation.is_none()
+                    || prepared
+                        .as_ref()
+                        .is_some_and(|prepared| prepared.has_copies())
+                {
+                    break;
+                }
+                checkpoint_phase(started, "prepare_primary_again");
+                prepared = store.prepare_paced_primary(staging_budget, &read_all_along)?;
             }
-            checkpoint_phase(started, "wait_for_readers");
-            store.await_readers_of_changed_collections(patience);
+        }
+        if prepared.is_none() {
+            drop(reservation.take());
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.

@@ -156,9 +156,54 @@ pub(super) struct PreparedCollection {
 pub(crate) struct PreparedPrimary {
     collections: HashMap<String, PreparedCollection>,
     sparse_deltas: HashMap<String, super::super::checkpoint_cold_append::PreparedSparseDelta>,
+    limits: CatchUpLimits,
+}
+
+#[derive(Clone, Copy)]
+struct CatchUpLimits {
+    batch_rows: usize,
+    batch_bytes: usize,
+    read_bytes: usize,
 }
 
 impl PreparedPrimary {
+    /// Add the rows that changed since to the copies, beside the writers. A
+    /// copy that can't take them is given up.
+    pub(crate) fn catch_up(&mut self, store: &UnifiedStore) -> Result<(), StoreError> {
+        let limits = self.limits;
+        let mut given_up = Vec::new();
+        for (name, copy) in &mut self.collections {
+            let current = match copy.manager.upgrade() {
+                Some(manager) => copy.catch_up_off_lock_bounded(
+                    store,
+                    &manager,
+                    limits.batch_rows,
+                    limits.batch_bytes,
+                    limits.read_bytes,
+                )?,
+                None => false,
+            };
+            if !current {
+                store.report_copy_given_up(name);
+                given_up.push(name.clone());
+            }
+        }
+        for name in given_up {
+            self.collections.remove(&name);
+        }
+        Ok(())
+    }
+
+    /// Whether any collection was copied whole.
+    pub(crate) fn has_copies(&self) -> bool {
+        !self.collections.is_empty()
+    }
+
+    /// Whether `collection` was copied whole.
+    pub(crate) fn has_copy(&self, collection: &str) -> bool {
+        self.collections.contains_key(collection)
+    }
+
     pub(super) fn get(&self, collection: &str) -> Option<&PreparedCollection> {
         self.collections.get(collection)
     }
@@ -1364,9 +1409,13 @@ impl UnifiedStore {
     /// freely between batches — even to the same collection being staged — and
     /// `persist_checkpoint_scoped` catches up only the bounded post-cutoff delta
     /// under the final lock.
+    ///
+    /// The collections of `read_all_along` stay out: the checkpoint will leave
+    /// them for later, so their copy would be thrown away.
     pub(crate) fn prepare_paced_primary(
         &self,
         budget: usize,
+        read_all_along: &HashSet<String>,
     ) -> Result<Option<PreparedPrimary>, StoreError> {
         if self.is_read_only()
             || self.config.resident_memory_bytes_max.is_none()
@@ -1461,9 +1510,12 @@ impl UnifiedStore {
                 {
                     continue;
                 }
-                // Skip collections whose base is actively held by a scan: a
-                // deferring checkpoint will leave them unpublished anyway.
-                if manager.has_backing() && !manager.backing_is_free() {
+                if read_all_along.contains(&name) {
+                    tracing::info!(
+                        collection = %name,
+                        rows = manager.count(),
+                        "checkpoint doesn't copy a collection beside the writers: a reader holds it"
+                    );
                     continue;
                 }
                 let before = versions
@@ -1567,6 +1619,7 @@ impl UnifiedStore {
         // 16,384 changed-ID final cut window (`M-14` Stage 1).
         let mut prepared_collections = HashMap::with_capacity(candidates.len());
         for candidate in candidates {
+            let name = candidate.collection.clone();
             if let Some(staged) = self.stage_candidate_off_lock(
                 pager,
                 candidate,
@@ -1582,6 +1635,8 @@ impl UnifiedStore {
             )? {
                 self.paced_primary_telemetry.lock().staged_collections += 1;
                 prepared_collections.insert(staged.collection.clone(), staged);
+            } else {
+                self.report_copy_given_up(&name);
             }
         }
 
@@ -1600,8 +1655,22 @@ impl UnifiedStore {
             Ok(Some(PreparedPrimary {
                 collections: prepared_collections,
                 sparse_deltas: prepared_sparse_deltas,
+                limits: CatchUpLimits {
+                    batch_rows: primary_batch_rows,
+                    batch_bytes: batch_byte_limit,
+                    read_bytes: read_limit,
+                },
             }))
         }
+    }
+
+    fn report_copy_given_up(&self, collection: &str) {
+        let reason = self.paced_primary_telemetry.lock().last_fallback_reason;
+        tracing::info!(
+            collection = %collection,
+            reason = reason.unwrap_or("its rows or indexes could not be read"),
+            "checkpoint gave up a copy beside the writers"
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2340,7 +2409,7 @@ mod tests {
             let mut step = |now: usize| {
                 if now == prepare {
                     prepared = store
-                        .prepare_paced_primary(16 * 1024 * 1024)
+                        .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
                         .expect("prepare");
                     let prepared = prepared.as_ref().expect("prepared work");
                     assert!(prepared.sparse_delta("logged").is_some(), "{case}");
@@ -2441,7 +2510,7 @@ mod tests {
 
             let store = rt.db().store();
             let prepared = store
-                .prepare_paced_primary(16 * 1024 * 1024)
+                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
                 .expect("prepare")
                 .expect("prepared work");
             assert!(prepared.sparse_delta("kept").is_some(), "no delta");
@@ -2573,7 +2642,7 @@ mod tests {
             run(2, "UPDATE late SET val = 'committed late' WHERE id = 2");
 
             let prepared = store
-                .prepare_paced_primary(16 * 1024 * 1024)
+                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
                 .expect("prepare")
                 .expect("a prepared delta");
             assert!(prepared.get("late").is_none(), "the table was copied");
@@ -2626,6 +2695,196 @@ mod tests {
         });
     }
 
+    /// Clients that read a table without a pause must neither make a checkpoint
+    /// copy it with the writers waiting, nor keep it from being saved (B-1044).
+    #[test]
+    fn a_table_is_copied_beside_the_writers_while_somebody_reads_it() {
+        run_with_server_stack(|| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rt = open_disk_runtime(&dir.path().join("busy.rdb"));
+            rt.execute_query("CREATE TABLE busy (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)")
+                .expect("create table");
+            insert_rows(&rt, "busy", 0..36_000);
+            rt.checkpoint().expect("first copy");
+            let store = rt.db().store();
+            // No statement takes a checkpoint by volume: it would leave the
+            // checkpoints below fewer changes than a copy needs.
+            store
+                .delta_sampled_ms
+                .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+            let manager = store.get_collection("busy").expect("table");
+            // Reads the saved copy, and stays in it for so long.
+            let read_for = |time: Duration| {
+                let read = manager.try_for_each_entity_observed(
+                    usize::MAX,
+                    Some(&mut Default::default()),
+                    None,
+                    |_| {
+                        std::thread::sleep(time);
+                        false
+                    },
+                );
+                read.expect("read");
+            };
+            let look_up = || {
+                let read = manager.try_with_pinned_backing(|_| {
+                    std::thread::sleep(Duration::from_millis(2));
+                    Ok(())
+                });
+                read.expect("lookup").expect("a saved copy");
+            };
+            // More changes than a delta takes.
+            let changed_rows =
+                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 616;
+            let change = format!("UPDATE busy SET grp = grp + 1 WHERE id < {changed_rows}");
+            let copies = || store.paced_primary_telemetry().staged_collections;
+            // One checkpoint has to write the table, the other one may leave
+            // it for later.
+            let save = |deferring: bool| {
+                super::super::take_republished_collections();
+                if deferring {
+                    let left = rt.checkpoint_deferring_read_collections();
+                    assert_eq!(left.expect("checkpoint"), Some(Vec::new()));
+                } else {
+                    rt.checkpoint().expect("checkpoint");
+                }
+                let mut whole = super::super::take_republished_collections();
+                // Batches are what is copied beside the writers.
+                whole.retain(|copied| {
+                    copied.starts_with("busy:") && !copied.ends_with("copied in staged batches")
+                });
+                whole
+            };
+            use reddb_types::Value;
+            let mut expected = (0..36_000i64).map(|id| id % 16).sum::<i64>();
+            let sum = || {
+                let found = rt.execute_query("SELECT SUM(grp) AS total FROM busy");
+                let found = found.expect("sum").result.records[0].get("total").cloned();
+                match found {
+                    Some(Value::Integer(total)) => total,
+                    Some(Value::Float(total)) => total as i64,
+                    other => panic!("{other:?}"),
+                }
+            };
+            assert_eq!(sum(), expected);
+
+            for (readers, scan) in [(1, true), (4, false)] {
+                for deferring in [false, true] {
+                    let case = format!("scan: {scan}, deferring: {deferring}");
+                    rt.execute_query(&change).expect("update");
+                    expected += changed_rows;
+                    let before = copies();
+                    let over = std::sync::atomic::AtomicBool::new(false);
+                    let changed = std::thread::scope(|scope| {
+                        for reader in 0..readers {
+                            let (read_for, look_up, over) = (&read_for, &look_up, &over);
+                            scope.spawn(move || {
+                                if scan {
+                                    return read_for(Duration::from_millis(500));
+                                }
+                                std::thread::sleep(Duration::from_micros(reader * 500));
+                                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                                    look_up();
+                                }
+                            });
+                        }
+                        let writer = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+                        let writer = writer.spawn_scoped(scope, || {
+                            let mut changed = 0;
+                            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                                let row = changed * 7 % 36_000;
+                                rt.execute_query(&format!(
+                                    "UPDATE busy SET grp = grp + 1 WHERE id = {row}"
+                                ))
+                                .expect("change beside the checkpoint");
+                                changed += 1;
+                            }
+                            changed
+                        });
+                        let writer = writer.expect("spawn writer");
+                        std::thread::sleep(Duration::from_millis(50));
+                        let started = std::time::Instant::now();
+                        let mut read = Default::default();
+                        if !scan {
+                            // Lookups without a pause are not waited for.
+                            let patience = Duration::from_secs(60);
+                            read = store.changed_collections_read_for(patience);
+                            store
+                                .await_readers_of_changed_collections(patience, None)
+                                .expect("wait");
+                        }
+                        let waited = started.elapsed();
+                        let whole = save(deferring);
+                        over.store(true, std::sync::atomic::Ordering::Relaxed);
+                        assert!(read.is_empty(), "{case}: {read:?}");
+                        assert!(waited < Duration::from_secs(30), "{case}: {waited:?}");
+                        assert_eq!(whole, Vec::<String>::new(), "{case}");
+                        writer.join().expect("writer")
+                    });
+                    assert_eq!(copies() - before, 1, "{case}");
+                    assert!(changed > 0, "{case}");
+                    expected += changed;
+                    assert_eq!(sum(), expected, "{case}");
+                }
+            }
+
+            // A long scan: the changes made until it ends go into the copy
+            // too. All of them at once are more than the last step takes.
+            rt.execute_query(&change).expect("update");
+            let before = copies();
+            let over = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    manager.try_for_each_entity_observed(
+                        usize::MAX,
+                        Some(&mut Default::default()),
+                        None,
+                        |_| {
+                            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            false
+                        },
+                    )
+                });
+                let writer = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+                let writer = writer.spawn_scoped(scope, || {
+                    while copies() == before {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    for part in 0..4 {
+                        let (from, to) = (part * 4_500, (part + 1) * 4_500);
+                        rt.execute_query(&format!(
+                            "UPDATE busy SET grp = grp + 1 WHERE id >= {from} AND id < {to}"
+                        ))
+                        .expect("change beside the checkpoint");
+                    }
+                    over.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                assert_eq!(save(false), Vec::<String>::new());
+                writer.expect("spawn writer").join().expect("writer");
+                reader.join().expect("reader").expect("read");
+            });
+            expected += changed_rows + 18_000;
+            assert_eq!(copies() - before, 1);
+            assert_eq!(sum(), expected);
+
+            // A scan that does not end keeps the table out of the copy.
+            rt.execute_query(&change).expect("update");
+            std::thread::scope(|scope| {
+                scope.spawn(|| read_for(Duration::from_secs(2)));
+                std::thread::sleep(Duration::from_millis(200));
+                let read = store.changed_collections_read_for(Duration::from_millis(20));
+                assert!(read.contains("busy"), "{read:?}");
+                let prepared = store
+                    .prepare_paced_primary(16 * 1024 * 1024, &read)
+                    .expect("prepare");
+                assert!(prepared.is_none_or(|prepared| prepared.get("busy").is_none()));
+            });
+        });
+    }
+
     #[test]
     fn paced_primary_stages_multiple_dirty_collections_off_lock_and_catches_up() {
         run_with_server_stack(|| {
@@ -2647,7 +2906,7 @@ mod tests {
 
                 let store = rt.db().store();
                 let prepared = store
-                    .prepare_paced_primary(32 * 1024 * 1024)
+                    .prepare_paced_primary(32 * 1024 * 1024, &Default::default())
                     .expect("prepare multi")
                     .expect("expected staged collections");
                 assert!(
@@ -2974,7 +3233,7 @@ mod tests {
                 // Stage off-lock while both Conn 1 and Conn 2 are uncommitted.
                 let store = rt.db().store();
                 let prepared = store
-                    .prepare_paced_primary(32 * 1024 * 1024)
+                    .prepare_paced_primary(32 * 1024 * 1024, &Default::default())
                     .expect("stage")
                     .expect("expected staged mvcc_t");
                 assert!(prepared.collections.contains_key("mvcc_t"));
@@ -3180,7 +3439,7 @@ mod tests {
 
                 let store = rt.db().store();
                 let prepared = store
-                    .prepare_paced_primary(32 * 1024 * 1024)
+                    .prepare_paced_primary(32 * 1024 * 1024, &Default::default())
                     .expect("prepare_paced_primary");
                 drop(hook);
                 let prepared = prepared.unwrap_or_else(|| {
@@ -3290,7 +3549,7 @@ mod tests {
 
                 let store = rt.db().store();
                 let prepared = store
-                    .prepare_paced_primary(32 * 1024 * 1024)
+                    .prepare_paced_primary(32 * 1024 * 1024, &Default::default())
                     .expect("prepare_paced_primary returns Ok(None) on single-interval overflow");
                 drop(hook);
                 assert!(
