@@ -218,6 +218,29 @@ fn the_rows_in_memory_are_never_taken_for_fewer() {
     }
 }
 
+/// The same with a count right before each row, so that nothing else that is
+/// booked hides a list that doubles.
+#[test]
+fn a_list_that_doubles_does_not_hide_the_limit() {
+    // 8 bytes for each row are then at most a sixteenth of the rows.
+    assert!(std::mem::size_of::<crate::storage::UnifiedEntity>() >= 128);
+    let runtime = runtime(GIB);
+    let rows = || runtime.db().store().segment_memory_bytes();
+    let mut hidden = 0;
+    for id in 2..1_200 {
+        runtime.refresh_memory_accounting();
+        let counting = runtime.hold_the_memory_count_for_test();
+        let insert = format!("INSERT INTO t (id, n) VALUES ({id}, 1)");
+        runtime.execute_query(&insert).expect("row");
+        let real = rows();
+        hidden += u64::from(runtime.segment_bytes_below(GIB, 0) < real);
+        assert_eq!(runtime.segment_bytes_below(real, 0), real, "row {id}");
+        drop(counting);
+    }
+    // Without such a row the test says nothing.
+    assert!(hidden > 0);
+}
+
 #[test]
 fn at_the_limit_every_admission_counts() {
     for budget in [GIB, GIB / 4] {

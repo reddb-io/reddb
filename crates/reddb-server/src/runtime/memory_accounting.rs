@@ -140,6 +140,10 @@ impl RedDBRuntime {
     /// Bytes of the rows in memory, for the decision to write them out before
     /// `limit` is reached. Counts every table only when the rows of the last
     /// count and all that is booked since could reach it.
+    ///
+    /// The list of row ids isn't booked (see [`Self::last_count_will_do`]). It
+    /// grows by 8 bytes for each row at once, and a row takes more than 128. So
+    /// a sixteenth of the limit covers it.
     pub(super) fn segment_bytes_below(&self, limit: u64, growth: u64) -> u64 {
         if self.last_count_will_do(growth) {
             let booked = self.inner.memory_reservations.lock().reserved_bytes;
@@ -147,7 +151,7 @@ impl RedDBRuntime {
                 .memory_accounting()
                 .used_bytes(MemoryPool::SegmentArena)
                 .saturating_add(booked);
-            if most.saturating_add(growth) < limit {
+            if most.saturating_add(growth) < limit - limit / 16 {
                 return most;
             }
         }
