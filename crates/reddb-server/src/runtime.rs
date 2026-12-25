@@ -2242,6 +2242,8 @@ mod having_exists;
 mod health_connection;
 mod identity_columns;
 #[cfg(test)]
+mod identity_load_tests;
+#[cfg(test)]
 mod identity_tests;
 pub(crate) use identity_columns::note_restore;
 mod impl_audit_control;

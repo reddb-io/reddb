@@ -1,9 +1,14 @@
-//! The counters behind `SERIAL` and identity columns.
+//! The counters behind `SERIAL` and identity columns. Every way to write rows
+//! takes its numbers from them (B-1187).
+
+use std::sync::Arc;
 
 use reddb_types::{ColumnDef, Value};
 
+use super::write_gate::WriteKind;
 use super::RedDBRuntime;
 use crate::api::{RedDBError, RedDBResult};
+use crate::application::entity::CreateRowInput;
 use crate::physical::CollectionContract;
 use crate::storage::unified::StoreError;
 use crate::storage::UnifiedStore;
@@ -274,5 +279,78 @@ impl RedDBRuntime {
             values.push((column.name.clone(), last));
         }
         Ok(values)
+    }
+
+    /// The identity columns that a load doesn't name get numbers. Values that
+    /// it brings stay, also for `GENERATED ALWAYS`, as with `COPY` in
+    /// PostgreSQL.
+    ///
+    /// The caller has checked the rights and holds no lock.
+    pub(crate) fn fill_identity_columns(
+        &self,
+        table: &str,
+        names: &mut Arc<Vec<String>>,
+        rows: &mut [Vec<Value>],
+    ) -> RedDBResult<()> {
+        let Some(contract) = self.db().collection_contract_arc(table) else {
+            return Ok(());
+        };
+        let missing: Vec<_> = identity_columns(&contract)
+            .map(|(column, _)| column)
+            .filter(|column| !names.contains(&column.name))
+            .collect();
+        if missing.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        // A row of another length is refused later, with a better text.
+        if rows.iter().any(|row| row.len() != names.len()) {
+            return Ok(());
+        }
+        self.check_write(WriteKind::Dml)?;
+        self.check_batch_size(rows.len())?;
+        // Rows in the order of the table are not sorted again.
+        let declared = &contract.declared_columns;
+        let place = |name: &str| declared.iter().position(|column| column.name == name);
+        let mut all = names.as_ref().clone();
+        for range in self.allocate_identity_ranges(table, &missing, rows.len())? {
+            let later = |name: &String| place(name) > place(&range.column);
+            let at = all.iter().position(later).unwrap_or(all.len());
+            for (number, row) in (range.first..).zip(rows.iter_mut()) {
+                row.reserve_exact(1);
+                row.insert(at, Value::Integer(number));
+            }
+            all.insert(at, range.column);
+        }
+        *names = Arc::new(all);
+        Ok(())
+    }
+
+    /// The same for rows that each have their own fields.
+    pub(crate) fn fill_identity_fields(
+        &self,
+        table: &str,
+        rows: &mut [CreateRowInput],
+    ) -> RedDBResult<()> {
+        let Some(contract) = self.db().collection_contract_arc(table) else {
+            return Ok(());
+        };
+        for (column, _) in identity_columns(&contract) {
+            let lacks =
+                |row: &CreateRowInput| !row.fields.iter().any(|(name, _)| *name == column.name);
+            let count = rows.iter().filter(|row| lacks(row)).count();
+            if count == 0 {
+                continue;
+            }
+            self.check_write(WriteKind::Dml)?;
+            self.check_batch_size(rows.len())?;
+            for range in self.allocate_identity_ranges(table, &[column], count)? {
+                let missing = rows.iter_mut().filter(|row| lacks(row));
+                for (number, row) in (range.first..).zip(missing) {
+                    let value = Value::Integer(number);
+                    row.fields.push((range.column.clone(), value));
+                }
+            }
+        }
+        Ok(())
     }
 }
