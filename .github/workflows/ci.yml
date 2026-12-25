@@ -47,7 +47,7 @@ jobs:
           for turn in old new new old; do
             for test in runtime::masking::subquery_rights_tests::a_delete_with_exists_removes_the_rows_that_its_select_shows_the_caller storage::unified::store::checkpoint_delta::tests::updates_of_a_table_with_many_indexes_never_copy_it; do
               begin=$(date +%s.%N)
-              timeout 1200 "$RUNNER_TEMP/tests-$turn" --exact "$test" > "$RUNNER_TEMP/out.txt" 2>&1; code=$?
+              code=0; timeout 1200 "$RUNNER_TEMP/tests-$turn" --exact "$test" > "$RUNNER_TEMP/out.txt" 2>&1 || code=$?
               echo "TIME $turn ${test##*::} $(echo "$(date +%s.%N) - $begin" | bc) s, exit $code: $(grep '^test result' "$RUNNER_TEMP/out.txt")"
             done
           done
