@@ -1,52 +1,21 @@
 name: CI
 on:
   push:
-    branches: [validate/write-cost]
+    branches: [validate/write-cost-parts]
 permissions:
   contents: read
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
-  PYTHONIOENCODING: utf8
+  actions: read
 jobs:
-  cost:
-    name: CPU of one write
+  look:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: The client, then the program like the official one, with names and without its training run
-        env:
-          CARGO_PROFILE_RELEASE_PGO_STRIP: none
-          CARGO_PROFILE_RELEASE_PGO_DEBUG: line-tables-only
-          RUSTFLAGS: -C link-arg=-fuse-ld=mold -C force-frame-pointers=yes
+      - env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          rustup show active-toolchain || rustup toolchain install
-          mkdir "$RUNNER_TEMP/w"; cp .github/write.py "$RUNNER_TEMP/w/"
-          rustc --edition 2021 -O -o "$RUNNER_TEMP/w/writes" .github/writes.rs
-          cargo build --locked --profile release-pgo -p reddb-io --bin red
-          cp target/release-pgo/red "$RUNNER_TEMP/w/"; sha256sum "$RUNNER_TEMP/w/red"
-      - name: perf
-        run: |
-          sudo apt-get update -qq; sudo apt-get install -y -qq llvm linux-tools-common linux-tools-azure "linux-tools-$(uname -r)" || true
-          perf version; command -v llvm-symbolizer
-      - run: |
-          cd "$RUNNER_TEMP/w"; { lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; df -T . | tail -1; } | tee machine.txt
-          set -o pipefail
-          python3 -u write.py ./red ./writes 2 2>&1 | tee result.txt
-          grep -q '^END' result.txt
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: write-cost
-          path: |
-            ${{ runner.temp }}/w/*.txt
-            ${{ runner.temp }}/w/*.txt.gz
-          retention-days: 30
+          mkdir "$RUNNER_TEMP/w"; cp .github/*.py "$RUNNER_TEMP/w/"; cd "$RUNNER_TEMP/w"
+          gh run download 51700721301 -R "$GITHUB_REPOSITORY" -n write-cost
+          python3 look.py insert-1 update-1 update-16-login
