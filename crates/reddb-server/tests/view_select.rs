@@ -36,6 +36,7 @@ const VIEWS: &[(&str, &str, &str, &str)] = &[
     ("scalar", "o_id INT, n INT", "(7, 11), (8, 11), (9, 11), (10, 11)", "SELECT o_id, (SELECT MAX(w) FROM s) AS n FROM base"),
     ("join", "o_id INT, n INT", "(7, 1), (9, 3)", "SELECT b.o_id AS o_id, b.n AS n FROM base b JOIN s ON s.w = b.o_id"),
     ("join_names", "o_id INT, n INT", "(7, 1), (9, 3)", "SELECT b.o_id, b.n FROM base b JOIN s ON s.w = b.o_id"),
+    ("join_filter", "o_id INT, n INT", "(9, 3)", "SELECT b.o_id, b.n FROM base b JOIN s ON s.w = b.o_id WHERE b.n IN (SELECT id FROM s WHERE id > 1)"),
     ("union", "o_id INT, n INT", "(7, 1), (10, 3)", "SELECT o_id, n FROM base WHERE o_id = 7 UNION ALL SELECT o_id, n FROM base WHERE o_id = 10"),
 ];
 
@@ -118,6 +119,33 @@ const JOINS: &[&str] = &[
     "SELECT * FROM s JOIN {} y ON s.id = y.n",
     "SELECT * FROM {} y JOIN s ON s.id = y.n",
 ];
+
+/// More joins for a SELECT that is written after JOIN (B-858).
+const MORE_JOINS: &[&str] = &[
+    "SELECT s.id, y.n FROM s RIGHT JOIN {} y ON s.id = y.n",
+    "SELECT s.id, y.n FROM s FULL JOIN {} y ON s.id = y.n",
+    "SELECT s.id, y.n FROM s JOIN {} y ON s.id = y.n AND y.n > 1",
+    "SELECT s.id, y.n FROM s JOIN {} AS y ON y.n > s.id",
+    "SELECT s.id, y.n + 1 AS x FROM s JOIN {} y ON s.id = y.n LIMIT 1",
+    "SELECT SUM(y.n) AS c, MAX(y.o_id) AS m FROM s JOIN {} y ON s.id = y.n",
+    "SELECT s.id, y.n, q.w FROM s JOIN {} y ON s.id = y.n JOIN s q ON q.id = y.n",
+    "SELECT s.id, y.n, z.o_id FROM s JOIN {} y ON s.id = y.n JOIN {} z ON z.o_id = y.o_id",
+    "SELECT n FROM (SELECT s.id, y.n FROM s JOIN {} y ON s.id = y.n) q WHERE n > 1",
+    "SELECT id FROM s WHERE id IN (SELECT y.n FROM s JOIN {} y ON s.id = y.n)",
+    "SELECT id FROM s WHERE id NOT IN (SELECT COALESCE(y.n, 0) FROM s LEFT JOIN {} y ON s.id = y.n)",
+    "SELECT id FROM s WHERE id IN (SELECT y.n FROM {} y JOIN s ON s.id = y.n)",
+];
+
+/// `select` over a join, with the SELECT of the view `name` in its place.
+fn written(select: &str, name: &str, view: &str) -> String {
+    let own = format!("d_{name}");
+    select
+        .replace("{} AS y", &format!("({view}) AS y"))
+        .replace("{} y", &format!("({view}) y"))
+        .replace("{} z", &format!("({view}) z"))
+        .replace("JOIN {} ON", &format!("JOIN ({view}) {own} ON"))
+        .replace("{}", &own)
+}
 
 fn runtime() -> RedDBRuntime {
     let runtime = views_of("TEXT", &format!("{ROWS}, {LAST_ROW}"));
@@ -302,7 +330,29 @@ fn a_select_over_a_view_gives_the_rows_of_the_view() {
 
 #[test]
 fn a_join_with_a_view_gives_the_rows_of_the_view() {
-    assert_none(differences(&runtime(), JOINS, &[]));
+    let runtime = runtime();
+    assert_none(differences(&runtime, JOINS, &[]));
+    assert_none(differences(&runtime, MORE_JOINS, &[]));
+}
+
+#[test]
+fn a_join_with_a_written_select_gives_its_rows() {
+    let runtime = runtime();
+    let mut wrong = Vec::new();
+    for (name, _, _, view) in VIEWS {
+        for select in JOINS.iter().chain(MORE_JOINS) {
+            let table = select.replace("{}", &format!("t_{name}"));
+            let table = answer(&runtime, select, &table, &[]);
+            let sql = written(select, name, view);
+            let got = answer(&runtime, select, &sql, &[]);
+            let same =
+                matches!((&table, &got), (Ok(table), Ok(got)) if same_rows(select, table, got));
+            if !same {
+                wrong.push(format!("{sql}\n    table  {table:?}\n    select {got:?}"));
+            }
+        }
+    }
+    assert_none(wrong);
 }
 
 #[test]
@@ -383,7 +433,15 @@ fn a_view_shows_only_the_rows_that_a_policy_allows() {
         run(&all, sql);
     }
     let mut wrong = Vec::new();
-    for (name, ..) in VIEWS {
+    for (name, _, _, view) in VIEWS {
+        for select in JOINS.iter().chain(MORE_JOINS) {
+            let sql = written(select, name, view);
+            let right = answer(&allowed, select, &sql, &[]).expect(&sql);
+            let got = reader(&all, select, &sql);
+            if !got.as_ref().is_ok_and(|got| same_rows(select, &right, got)) {
+                wrong.push(format!("{sql}\n    right {right:?}\n    got   {got:?}"));
+            }
+        }
         for select in SELECTS.iter().chain(JOINS) {
             // With a policy, a table gives an unknown column as missing and not
             // as NULL, and its LEFT JOIN loses the rows without a partner (B-814).
@@ -427,23 +485,29 @@ const GUESSES: &[&str] = &[
 
 /// `column` of `base` holds `values`, and `reader` must not learn them.
 fn assert_unreadable(runtime: &RedDBRuntime, column: &str, values: &[&str]) {
-    for (name, ..) in VIEWS {
-        for probe in PROBES {
-            let sql = probe
-                .replace("{}", &format!("v_{name}"))
-                .replace("{c}", column);
+    for (name, _, _, view) in VIEWS {
+        // Over the view, and in a join also over its SELECT.
+        let statements = |select: &&str| {
+            let over_view = select.replace("{}", &format!("v_{name}"));
+            let is_join = select.contains(" JOIN ");
+            let sources = [
+                Some(over_view),
+                is_join.then(|| written(select, name, view)),
+            ];
+            sources.map(|sql| sql.map(|sql| sql.replace("{c}", column)))
+        };
+        for sql in PROBES.iter().flat_map(statements).flatten() {
             let rows = reader(runtime, &sql, &sql).unwrap_or_default();
             let found = values
                 .iter()
                 .any(|value| rows.iter().any(|row| row.contains(&format!("'{value}'"))));
             assert!(!found, "{sql}: {rows:?}");
         }
-        for guess in GUESSES {
-            let sql = guess
-                .replace("{}", &format!("v_{name}"))
-                .replace("{c}", column);
+        for sql in GUESSES.iter().flat_map(statements).flatten() {
             let right = reader(runtime, &sql, &sql.replace("{g}", values[0]));
-            let wrong = reader(runtime, &sql, &sql.replace("{g}", "zz"));
+            // As long as the right one: an error can tell its place in the text.
+            let wrong = "z".repeat(values[0].len());
+            let wrong = reader(runtime, &sql, &sql.replace("{g}", &wrong));
             assert_eq!(right, wrong, "{sql}");
         }
     }
@@ -470,6 +534,28 @@ fn a_view_does_not_show_a_denied_column() {
             let sql = select.replace("{}", &format!("v_{name}"));
             let rows = reader(&runtime, &sql, &sql).expect(&sql);
             assert!(!rows.is_empty(), "{sql}");
+        }
+    }
+    // The SELECT may name every column that the reader has a right to.
+    for (name, _, _, view) in VIEWS {
+        if view.contains('*') && !view.contains("(*)") {
+            continue;
+        }
+        let sql = written("SELECT y.n FROM s JOIN {} y ON s.id = y.n", name, view);
+        reader(&runtime, &sql, &sql).expect(&sql);
+    }
+}
+
+#[test]
+fn a_join_with_a_select_needs_the_right_to_read_its_table() {
+    let runtime = views_of("TEXT", &format!("{ROWS}, {LAST_ROW}"));
+    add_reader(&runtime, "table:base");
+    for (name, _, _, view) in VIEWS {
+        for select in JOINS.iter().chain(MORE_JOINS) {
+            let sql = written(select, name, view);
+            let got = reader(&runtime, select, &sql);
+            let denied = got.as_ref().is_err_and(|error| error.contains("denied"));
+            assert!(denied, "{sql}: {got:?}");
         }
     }
 }

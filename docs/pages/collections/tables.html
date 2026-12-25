@@ -25,6 +25,14 @@ FROM services
 WHERE host =
   CAST('192.0.2.15' AS IPADDR);</code></pre>
 
+<h2 id="nullable-values">Update rows with missing values</h2>
+<p>Add one to each known value of <code>a</code> and store the result as text in <code>v</code>. Row 2 sets <code>a</code> to <code>NULL</code> explicitly. Row 3 leaves it out.</p>
+<pre><code class="language-sql">CREATE TABLE t (id INT, a INT, b INT, s TEXT, v TEXT);
+INSERT INTO t (id, a, b, s) VALUES (1, 7, 2, 'one'), (2, NULL, 2, NULL);
+INSERT INTO t (id) VALUES (3);
+UPDATE t SET v = a + 1 RETURNING id, v;</code></pre>
+<p>Row 1 stores <code>'8'</code>. Rows 2 and 3 store SQL <code>NULL</code>.</p>
+
 <h2 id="quoted-names">Column names that are SQL words</h2>
 <p>Some column names are also SQL words, such as <code>path</code>, <code>level</code>, <code>key</code>, <code>data</code> or <code>group</code>. <strong>Write such a column name in double quotes everywhere, in <code>CREATE TABLE</code> and in every <code>INSERT</code>.</strong></p>
 <pre><code class="language-sql">CREATE TABLE files (id INT PRIMARY KEY, "path" TEXT, "level" INT);

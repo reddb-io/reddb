@@ -107,12 +107,20 @@ Paths follow the JSONPath subset documented in the DSL reference:
 
 ## CSV Import / COPY
 
-> [!WARNING]
-> **Don't use `COPY ... FROM '<file>'` for now.** It can store wrong values, and it skips
-> `UNIQUE`, `PRIMARY KEY`, `NOT NULL` and `DEFAULT`. See the [known issue](../reference/limitations.md#known-issues).
+`COPY` reads a file on the server's disk:
 
-**Load a CSV file with [this script](../api/ingest.md#a-csv-file).** It sends the rows over HTTP,
-so it also works from another computer.
+```sql
+COPY users FROM '/srv/import/users.csv' WITH (FORMAT csv, HEADER true);
+```
+
+- It uses the types and the rules of the table, like `INSERT`.
+- Without a header, the values go to the columns of the table in their order.
+- If a row has too many or too few values, the whole file is refused and nothing is stored.
+- The rows are stored in batches of 2,000. If a batch is refused, for example because of a
+  duplicate, the error says how many rows are stored. Between `BEGIN` and `ROLLBACK`, none stay.
+
+**Is the file on another computer?** Load it with [this script](../api/ingest.md#a-csv-file). It
+sends the rows over HTTP.
 
 A PostgreSQL client can also send the file. This way uses the rules and the types of the table:
 

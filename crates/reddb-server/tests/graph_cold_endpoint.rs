@@ -1,7 +1,8 @@
 //! An edge may name its nodes by label. After a checkpoint a node may be only
 //! on disk, and its label must still find it.
 
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::storage::profile::StorageDeployPreset;
+use reddb_server::{RedDBOptions, RedDBRuntime, ReplicationConfig};
 
 const NODES: usize = 2_048;
 
@@ -12,6 +13,18 @@ fn open(path: &std::path::Path) -> RedDBRuntime {
             .with_memory_budget(1024 * 1024 * 1024),
     )
     .expect("open")
+}
+
+/// A primary keeps every row in memory, and reads them from the file when it
+/// starts.
+fn open_primary(path: &std::path::Path) -> RedDBRuntime {
+    RedDBRuntime::with_options(
+        RedDBOptions::persistent(path)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile")
+            .with_replication(ReplicationConfig::primary()),
+    )
+    .expect("open primary")
 }
 
 fn edge(runtime: &RedDBRuntime, from: &str, to: &str) -> Result<(), String> {
@@ -35,6 +48,14 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 
 /// Stores the graph, closes the server and opens it again.
 fn restart(runtime: RedDBRuntime, path: &std::path::Path) -> RedDBRuntime {
+    restart_with(runtime, path, open)
+}
+
+fn restart_with(
+    runtime: RedDBRuntime,
+    path: &std::path::Path,
+    open: fn(&std::path::Path) -> RedDBRuntime,
+) -> RedDBRuntime {
     runtime.graceful_shutdown(false).expect("shutdown");
     drop(runtime);
     open(path)
@@ -88,6 +109,17 @@ fn an_edge_finds_by_label_a_node_that_is_only_on_disk() {
 /// A label finds the same in memory, after a checkpoint and after a restart.
 #[test]
 fn a_label_gives_the_same_answer_from_the_file() {
+    label_gives_the_same_answer(open);
+}
+
+/// It said that no node had the label, for every node written before the
+/// restart (B-976).
+#[test]
+fn a_label_gives_the_same_answer_after_a_restart_of_a_primary() {
+    label_gives_the_same_answer(open_primary);
+}
+
+fn label_gives_the_same_answer(open: fn(&std::path::Path) -> RedDBRuntime) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("graph.rdb");
     let mut runtime = open(&path);
@@ -117,8 +149,18 @@ fn a_label_gives_the_same_answer_from_the_file() {
     check(&runtime, "in memory");
     runtime.checkpoint().expect("checkpoint");
     check(&runtime, "after a checkpoint");
-    runtime = restart(runtime, &path);
+    runtime = restart_with(runtime, &path, open);
     check(&runtime, "after a restart");
+    // A node written since, next to those of the file.
+    run(
+        &runtime,
+        "INSERT INTO g NODE (label, node_type) VALUES ('new', 'S')",
+    );
+    assert_eq!(edge(&runtime, "once", "new"), Ok(()));
+    runtime.checkpoint().expect("checkpoint");
+    runtime = restart_with(runtime, &path, open);
+    assert_eq!(edge(&runtime, "new", "once"), Ok(()));
+    check(&runtime, "after a second restart");
 }
 
 #[test]

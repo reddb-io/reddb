@@ -112,14 +112,28 @@ sudo red service install \
   --http-bind 127.0.0.1:5000
 ```
 
+To require a login on a new installation, add `--vault --require-auth --certificate-file /etc/reddb/certificate`
+to the command above. If the certificate file is missing or empty, follow the printed steps to
+create the first administrator, save the certificate and start the service. **Keep a separate copy
+of the certificate, but not with the database or its backups.** You need it to open the vault.
+
+Running [`red service install`](../api/cli.md#red-service) again restarts an active service and
+closes its connections. When enabling login, the database must already have a vault, and the
+service user must be able to read its certificate. A database without a vault cannot get one this
+way: create a new database with a login and
+[move the data](../operations/cli-logical-export.md#move-tables-to-a-new-database).
+
 ## Health Monitoring
 
 ```bash
 # Does the process answer? Use this to decide about a restart
-curl http://localhost:5000/health/live
+curl -i --max-time 3 http://localhost:5000/health/live
 
-# Can it take requests?
-curl http://localhost:5000/health/ready
+# Has local recovery finished?
+curl -i --max-time 3 http://localhost:5000/health/startup
+
+# Wait for HTTP 200 before sending queries
+curl -i --max-time 3 http://localhost:5000/health/ready
 
 # Statistics
 curl http://localhost:5000/stats

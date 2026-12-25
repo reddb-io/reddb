@@ -5622,6 +5622,18 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
         "opens <> 'soon'",
         "opens < 'soon'",
         "opens NOT IN ('soon', '11:00:00')",
+        // A computed value has a type too (B-958).
+        "COALESCE(n, 0) <> 'many'",
+        "NOT (COALESCE(n, 0) = 'many')",
+        "COALESCE(n, 0) NOT IN ('many')",
+        "COALESCE(n, 0) NOT IN (5, 'many')",
+        "'many' <> COALESCE(NULL, n)",
+        "NOT (COALESCE(NULL, n) > 'many')",
+        "COALESCE(created, '2025-01-01 00:00:00') <> 'soon'",
+        "n + 0 <> 'many'",
+        "ABS(n) <> 'many'",
+        "CAST(n AS INT) <> 'many'",
+        "CASE WHEN n > 5 THEN 1 ELSE 0 END <> 'many'",
     ] {
         for sql in [
             format!("DELETE FROM orders WHERE {condition}"),
@@ -5658,6 +5670,159 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
     // Nothing equals the text, and a read may say so.
     let result = run("SELECT id FROM orders WHERE created = 'yesterday'");
     assert!(result.result.records.is_empty());
+}
+
+/// With a second table, `NOT IN` changed every row (B-958).
+#[test]
+fn a_joined_write_refuses_text_that_is_no_value_of_the_type() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE orders (id INT, n INT)");
+    run("CREATE TABLE picked (ref INT, day DATE)");
+    run("INSERT INTO orders (id, n) VALUES (1, 5), (2, 6)");
+    run("INSERT INTO picked (ref, day) VALUES (1, '2025-01-01'), (2, '2025-01-01')");
+    let left = || {
+        uint_at(
+            &run("SELECT COUNT(*) AS c FROM orders WHERE n < 100"),
+            0,
+            "c",
+        )
+    };
+    for condition in [
+        "o.n NOT IN ('many')",
+        "n NOT IN (5, 'many')",
+        "NOT (o.n IN ('many'))",
+        "COALESCE(o.n, 0) NOT IN ('many')",
+        "p.day NOT IN ('soon')",
+        "day NOT IN ('soon')",
+    ] {
+        for sql in [
+            format!("DELETE FROM orders o USING picked p WHERE p.ref = o.id AND {condition}"),
+            format!("UPDATE orders o SET n = 100 FROM picked p WHERE p.ref = o.id AND {condition}"),
+            format!(
+                "MERGE INTO orders o USING picked p ON p.ref = o.id AND {condition} \
+                 WHEN MATCHED THEN UPDATE SET n = 100 \
+                 WHEN NOT MATCHED THEN INSERT (id, n) VALUES (p.ref, 1)"
+            ),
+        ] {
+            let error = rt.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("cannot be compared with"), "{sql}: {error}");
+            assert_eq!(left(), 2, "{sql}");
+        }
+    }
+    run("DELETE FROM orders o USING picked p WHERE p.ref = o.id AND o.n NOT IN ('5') AND p.day IN ('2025-01-01')");
+    assert_eq!(left(), 1);
+}
+
+/// `COALESCE` can give text of its own, and text can say a value of the type.
+#[test]
+fn a_write_can_compare_a_computed_value_with_text_that_fits() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    for (condition, deleted) in [
+        ("COALESCE(n, 'none') = 'none'", vec![2]),
+        ("COALESCE(n, 'none') <> 'none'", vec![1]),
+        ("COALESCE(n, 0) = '5'", vec![1]),
+        ("COALESCE(n, 0) <> '5'", vec![2]),
+        ("n + 0 <> 5 AND id = 1", vec![]),
+        ("n + 0 <> 6 AND id = 1", vec![1]),
+        ("n + 0 <> '6' AND id = 1", vec![1]),
+        ("COALESCE(n, note) = 'x'", vec![]),
+        ("COALESCE(note, 'none') <> 'many'", vec![1, 2]),
+        ("CAST(n AS TEXT) <> 'many' AND id = 1", vec![1]),
+        ("LOWER(note) <> 'many' AND id = 1", vec![1]),
+        ("COALESCE(day, '2025-01-01') = '2025-01-01'", vec![1, 2]),
+        ("COALESCE(day, '2025-01-01') <> '2025-01-01'", vec![]),
+        ("CASE WHEN n = 5 THEN 'five' ELSE 0 END = 'five'", vec![1]),
+    ] {
+        let _ = rt.execute_query("DROP TABLE t");
+        run("CREATE TABLE t (id INT, n INT, note TEXT, day DATE)");
+        run("INSERT INTO t (id, n, note, day) VALUES (1, 5, 'x', '2025-01-01'), (2, NULL, NULL, NULL)");
+        run(&format!("DELETE FROM t WHERE {condition}"));
+        let left = run("SELECT id FROM t ORDER BY id");
+        let left: Vec<i64> = (0..left.result.records.len())
+            .map(|row| int_at(&left, row, "id"))
+            .collect();
+        let expected: Vec<i64> = [1, 2]
+            .into_iter()
+            .filter(|id| !deleted.contains(id))
+            .collect();
+        assert_eq!(left, expected, "{condition}");
+    }
+    // A read still says that nothing equals the text.
+    let read = run("SELECT id FROM t WHERE COALESCE(n, 0) = 'many'");
+    assert!(read.result.records.is_empty());
+}
+
+/// Some drivers send every parameter as text.
+#[test]
+fn a_write_can_compare_a_computed_value_with_a_text_parameter() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let count = |condition: &str| {
+        let sql = format!("SELECT COUNT(*) AS c FROM t WHERE {condition}");
+        uint_at(&run(&sql), 0, "c")
+    };
+    for condition in ["n + 0 <> $1", "COALESCE(n, 0) <> $1", "ABS(n) NOT IN ($1)"] {
+        let _ = rt.execute_query("DROP TABLE t");
+        run("CREATE TABLE t (id INT, n INT)");
+        run("INSERT INTO t (id, n) VALUES (1, 5), (2, 6)");
+        let delete = format!("DELETE FROM t WHERE {condition}");
+        let update = format!("UPDATE t SET n = 7 WHERE {condition}");
+        for sql in [&delete, &update] {
+            let error = rt
+                .execute_query_with_params(sql, &[Value::text("many")])
+                .expect_err(sql)
+                .to_string();
+            assert!(error.contains("cannot be compared with"), "{sql}: {error}");
+            assert_eq!(count("n IN (5, 6)"), 2, "{sql}");
+        }
+        rt.execute_query_with_params(&update, &[Value::text("5")])
+            .unwrap_or_else(|error| panic!("{update}: {error}"));
+        assert_eq!((count("n = 5"), count("n = 7")), (1, 1), "{update}");
+        rt.execute_query_with_params(&delete, &[Value::text("5")])
+            .unwrap_or_else(|error| panic!("{delete}: {error}"));
+        assert_eq!((count("n = 5"), count("id > 0")), (1, 1), "{delete}");
+    }
+}
+
+#[test]
+fn a_refused_write_in_a_transaction_changes_no_row() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE t (id INT, n INT)");
+    run("INSERT INTO t (id, n) VALUES (1, 5), (2, 6)");
+    let rows = || {
+        let rows = run("SELECT id, n FROM t ORDER BY id");
+        (0..rows.result.records.len())
+            .map(|row| (int_at(&rows, row, "id"), int_at(&rows, row, "n")))
+            .collect::<Vec<_>>()
+    };
+    for sql in [
+        "DELETE FROM t WHERE n + 0 <> 'many'",
+        "DELETE FROM t WHERE COALESCE(n, 0) NOT IN ('many')",
+        "UPDATE t SET n = 7 WHERE n + 0 <> 'many'",
+        "UPDATE t SET n = 7 WHERE COALESCE(n, 0) <> 'many'",
+    ] {
+        run("BEGIN");
+        let error = rt.execute_query(sql).expect_err(sql).to_string();
+        assert!(error.contains("cannot be compared with"), "{sql}: {error}");
+        assert_eq!(rows(), [(1, 5), (2, 6)], "{sql}");
+        run("COMMIT");
+        assert_eq!(rows(), [(1, 5), (2, 6)], "{sql}");
+    }
 }
 
 /// `LIKE` read the backslash as text and `ILIKE` as an escape (B-421).

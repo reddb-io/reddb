@@ -2005,7 +2005,10 @@ impl RedDBRuntime {
                     }
                 }
                 let batch_result = batch
-                    .with_graph_xmin(self.current_xid().or_else(|| self.graph_insert_xid()))
+                    .with_graph_xmin(
+                        self.write_xid(&query.table)
+                            .or_else(|| self.graph_insert_xid()),
+                    )
                     .with_graph_branch(self.vcs_writer_epoch(&query.table)?)
                     .execute()
                     .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
@@ -2918,7 +2921,10 @@ impl RedDBRuntime {
         // MVCC #30: stamp xmin with the active tx xid (inside a tx)
         // or an autocommit xid (allocated and committed up-front so
         // future snapshots see the row as soon as it lands).
-        let writer_xid = match self.current_xid().or_else(|| self.graph_insert_xid()) {
+        let writer_xid = match self
+            .write_xid(collection)
+            .or_else(|| self.graph_insert_xid())
+        {
             Some(xid) => xid,
             None => {
                 let mgr = self.snapshot_manager();
@@ -3946,7 +3952,7 @@ impl RedDBRuntime {
             } else {
                 String::new()
             };
-            lock_entries.push((lock_key, logical_id, rmw_lock));
+            lock_entries.push((lock_key, logical_id, rmw_lock, *id));
         }
 
         let _row_reservations = self.reserve_table_rows(
@@ -3965,14 +3971,14 @@ impl RedDBRuntime {
         let stored = StoredRows::of(&self.db(), &query.table);
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
-        for (_, logical_id, _) in &lock_entries {
+        for (_, logical_id, _, selected) in &lock_entries {
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
                 &query.table,
                 super::index_store::MutationTestPhase::DmlPostImageCandidate,
             );
             super::query_budget::charge(1)?;
-            let Some(entity) = pre_images.read(*logical_id)? else {
+            let Some(entity) = pre_images.read(*logical_id, *selected)? else {
                 continue;
             };
             if let Some(filter) = effective_filter {
