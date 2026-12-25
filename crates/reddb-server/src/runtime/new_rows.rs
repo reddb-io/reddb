@@ -6,7 +6,7 @@ use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
-use crate::storage::unified::store::{StoreError, StoreWalAction, StoreWalCaptureGuard};
+use crate::storage::unified::store::{StoreError, StoreWalAction};
 use crate::storage::{EntityId, UnifiedStore};
 
 /// Rows that are read again at once for their records.
@@ -35,22 +35,16 @@ impl RedDBRuntime {
         let Some(mut statement) = self.records_of_rows(count) else {
             return Ok((add()?, None));
         };
-        let store = self.inner.db.snapshot().store();
-        let storage = store.vault_publication_lock.lock();
-        let capture = StoreWalCaptureGuard::begin(None);
-        let ids = add()?;
-        let rows = capture.finish();
-        let logged = self
-            .insertion_records(collection, kind, &ids, with_metadata)
-            .and_then(|records| self.log_rows_and_records(rows, records, 0));
-        drop(storage);
-        drop(fence);
-        match logged.and_then(|logged| self.finish_logged_records(logged)) {
+        let (ids, last_lsn) = self.change_rows_with_records(0, fence, add, |ids| {
+            self.insertion_records(collection, kind, ids, with_metadata)
+        })?;
+        match last_lsn {
             Ok(last_lsn) => {
                 statement.last_lsn = last_lsn;
                 Ok((ids, Some(statement)))
             }
             Err(error) => {
+                let store = self.inner.db.snapshot().store();
                 let _storage = store.vault_publication_lock.lock();
                 for id in ids {
                     let removal = StoreWalAction::DeleteEntityRecord {
@@ -132,17 +126,15 @@ impl RedDBRuntime {
             };
             return Ok((removed, None));
         };
-        let storage = store.vault_publication_lock.lock();
-        let capture = StoreWalCaptureGuard::begin(None);
-        let removed = store.delete_batch(collection, ids).map_err(failed)?;
-        let rows = capture.finish();
-        let mut records = self.deletion_records(collection, &removed, &HashMap::new());
-        for record in &mut records {
-            record.entity_kind = kind.to_string();
-        }
-        let logged = self.log_rows_and_records(rows, records, 0)?;
-        drop(storage);
-        statement.last_lsn = self.finish_logged_records(logged)?;
+        let remove = || store.delete_batch(collection, ids).map_err(failed);
+        let (removed, last_lsn) = self.change_rows_with_records(0, None, remove, |removed| {
+            let mut records = self.deletion_records(collection, removed, &HashMap::new());
+            for record in &mut records {
+                record.entity_kind = kind.to_string();
+            }
+            Ok(records)
+        })?;
+        statement.last_lsn = last_lsn?;
         let _storage = store.vault_publication_lock.lock();
         store.confirm_removals_logged_elsewhere(collection, &removed);
         Ok((removed, Some(statement)))

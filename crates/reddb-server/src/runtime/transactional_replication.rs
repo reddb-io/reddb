@@ -4,6 +4,7 @@
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::runtime::execution_context::current_connection_id;
+use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
 use crate::storage::unified::{DeferredStoreWalActions, EntityData, RowData};
 use reddb_engine::storage::store_wal::StoreWalAction;
 use std::sync::atomic::Ordering;
@@ -2029,7 +2030,8 @@ impl RedDBRuntime {
     /// behind. `records` makes the records from the changed rows. No checkpoint
     /// sees the rows without their records. The wait for the disk comes after
     /// the store lock, so other writers share it. `xid` is the transaction of
-    /// the rows, or 0 if they need none.
+    /// the rows, or 0 if they need none. `outer` is a hold of the store lock
+    /// that the caller has already: it ends together with the one in here.
     ///
     /// Returns what `change` did, and the position of the last record once it
     /// is on disk. If that is an error, the rows are changed in memory only,
@@ -2037,6 +2039,7 @@ impl RedDBRuntime {
     pub(super) fn change_rows_with_records<T>(
         &self,
         xid: u64,
+        outer: Option<PublicationFenceGuard<'_>>,
         change: impl FnOnce() -> RedDBResult<T>,
         records: impl FnOnce(&T) -> RedDBResult<Vec<ChangeRecord>>,
     ) -> RedDBResult<(T, RedDBResult<u64>)> {
@@ -2054,6 +2057,7 @@ impl RedDBRuntime {
                 }
             });
         drop(storage);
+        drop(outer);
         let last_lsn = logged.and_then(|logged| self.finish_logged_records(logged));
         Ok((changed, last_lsn))
     }
