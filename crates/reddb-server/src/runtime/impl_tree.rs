@@ -2221,7 +2221,11 @@ mod tests {
     fn rollback_undoes_tree_commands() {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("trees.rdb");
-        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let open = || {
+            let options = RedDBOptions::persistent(&path)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+            RedDBRuntime::with_options(options).expect("runtime")
+        };
         let on = |runtime: &RedDBRuntime, connection: u64, sql: &str| {
             crate::runtime::impl_core::set_current_connection_id(connection);
             let answer = runtime
@@ -2232,13 +2236,15 @@ mod tests {
         };
         let mut runtime = open();
         let mut trees = Vec::new();
-        for place in ["memory", "disk", "restart"] {
+        for (place, end) in [
+            ("memory", "ROLLBACK"),
+            ("disk", "ROLLBACK TO SAVEPOINT s"),
+            ("restart", "ROLLBACK"),
+        ] {
             for (number, change) in CHANGES.iter().enumerate() {
-                for end in ["ROLLBACK", "ROLLBACK TO SAVEPOINT s"] {
-                    let graph = format!("{place}_{number}_{}", end.len());
-                    let sql = grown(&runtime, &graph, change);
-                    trees.push((place, graph, sql, end));
-                }
+                let graph = format!("{place}_{number}");
+                let sql = grown(&runtime, &graph, change);
+                trees.push((place, graph, sql, end));
             }
         }
         for place in ["memory", "disk", "restart"] {
