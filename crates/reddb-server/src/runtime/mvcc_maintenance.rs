@@ -826,6 +826,8 @@ mod tests {
             result.result.records[0].get("n").unwrap().display_string(),
             total.to_string()
         );
+    }
+
     /// After a statement larger than the list of changed rows nobody knew how
     /// many rows had changed, and no later statement asked for a checkpoint:
     /// the log grew without end and the next start replayed all of it.
