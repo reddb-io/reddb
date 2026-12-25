@@ -2,10 +2,16 @@ name: Quick checks
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: ["main", "develop"]
   merge_group:
   workflow_dispatch:
+    inputs:
+      tests:
+        description: Run the unit and integration tests as well
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +25,8 @@ jobs:
     name: Quick checks
     runs-on: ubuntu-24.04
     timeout-minutes: 3
+    outputs:
+      tests: ${{ steps.rules.outputs.tests }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -32,6 +40,20 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
+      - name: Check that a change of the program has a changeset
+        id: rules
+        if: github.event_name == 'pull_request'
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          VERSION_PR: ${{ github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: python .github/scripts/pr_rules.py HEAD^ HEAD
+      - name: Check that the changesets can be read
+        run: node scripts/check-changeset-workspace.mjs
+      - name: Check the release and pull request rules
+        run: |
+          python -B -m unittest discover -s .github/scripts -p test_pr_rules.py
+          python -B scripts/test-changesets-tag-release.py
+          python -B scripts/test-release-next-version.py
       - name: Reject vulnerable browser build dependencies
         run: node --test scripts/vite-security.test.mjs
       - name: Test shared Rust primitives without workspace dependencies
@@ -133,3 +155,33 @@ jobs:
       - name: Compile the tests of every crate
         if: steps.changes.outputs.code == 'true'
         run: cargo check --locked --workspace --tests
+
+  test-suite:
+    # The unit and integration tests of the nightly run, once the PR is no draft.
+    name: Test suite
+    needs: quick-checks
+    if: inputs.tests || (needs.quick-checks.outputs.tests == 'true' && !github.event.pull_request.draft)
+    uses: ./.github/workflows/tests.yml
+
+  tests:
+    # The check that a merge requires. It also reports when no tests are needed.
+    # On a draft it has another name. It would still count when the draft is ready
+    # and its tests have not run yet. The same goes for a manual run without the
+    # tests, except for the version PR, which needs none.
+    name: >-
+      ${{ github.event.pull_request.draft && 'Tests (when ready)'
+      || github.event_name == 'workflow_dispatch' && !inputs.tests && github.ref_name != 'changeset-release/main' && 'Tests (not run)'
+      || 'Tests' }}
+    needs: [quick-checks, test-suite]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          QUICK: ${{ needs.quick-checks.result }}
+          NEEDED: ${{ inputs.tests || (needs.quick-checks.outputs.tests == 'true' && !github.event.pull_request.draft) }}
+          SUITE: ${{ needs.test-suite.result }}
+        run: |
+          echo "quick checks: $QUICK, tests needed: $NEEDED, tests: $SUITE"
+          test "$QUICK" = success
+          test "$NEEDED" = false || test "$SUITE" = success

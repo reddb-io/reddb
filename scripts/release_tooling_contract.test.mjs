@@ -58,7 +58,7 @@ test("the MCU package is versioned, qualified and published after its engine dep
   assert.match(sync, /'reddb-io-mcu'/);
   assert.match(read("scripts/check-versions.sh"), /Cargo\.lock reddb-io-mcu/);
   assert.match(
-    read(".github/workflows/ci.yml"),
+    read(".github/workflows/tests.yml"),
     /reddb-io-mcu --features host-flash-model/,
   );
   assert.doesNotMatch(read("crates/reddb-mcu/Cargo.toml"), /^publish = false$/m);
