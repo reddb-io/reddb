@@ -2091,6 +2091,61 @@ fn like_prefix_candidates(db: &RedDB, table: &str, filter: &Filter) -> Option<Fi
     })
 }
 
+/// The steps after WHERE for rows that no collection holds.
+fn finish_derived_rows(
+    db: &RedDB,
+    query: &TableQuery,
+    mut records: Vec<UnifiedRecord>,
+    projections: &[Projection],
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let alias = query.alias.as_deref();
+    // A window sees every row, so it runs before OFFSET and LIMIT.
+    crate::runtime::window_phase::apply(Some(db), &mut records, projections, alias, alias)?;
+    if !query.order_by.is_empty() {
+        // Issue #769 — the ORDER BY buffer is materialized in
+        // full before sorting; cap it.
+        crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+        let name = alias.unwrap_or(&query.table);
+        let order_by =
+            resolve_order_by_projection_aliases(&query.order_by, projections, name, name);
+        materialize_order_by_computed_keys(
+            db,
+            &mut records,
+            &order_by,
+            projections,
+            name,
+            name,
+            false,
+            false,
+        );
+        super::super::join_filter::try_sort_or_top_k_records_with_db(
+            Some(db),
+            &mut records,
+            &order_by,
+            query.offset,
+            query.limit,
+            alias,
+            alias,
+        )?;
+    }
+    records
+        .iter()
+        .skip(query.offset.unwrap_or(0) as usize)
+        .take(query.limit.map_or(usize::MAX, |limit| limit as usize))
+        .map(|record| {
+            project_runtime_record_with_db(
+                Some(db),
+                record,
+                projections,
+                alias,
+                alias,
+                false,
+                false,
+            )
+        })
+        .collect()
+}
+
 fn execute_runtime_canonical_table_query_inner(
     db: &RedDB,
     query: &TableQuery,
@@ -2148,33 +2203,7 @@ fn execute_runtime_canonical_table_query_inner(
             }
             records.push(record);
         }
-        if !query.order_by.is_empty() {
-            super::super::join_filter::try_sort_or_top_k_records_with_db(
-                Some(db),
-                &mut records,
-                &query.order_by,
-                query.offset,
-                query.limit,
-                alias,
-                alias,
-            )?;
-        }
-        return records
-            .iter()
-            .skip(query.offset.unwrap_or(0) as usize)
-            .take(query.limit.map_or(usize::MAX, |limit| limit as usize))
-            .map(|record| {
-                project_runtime_record_with_db(
-                    Some(db),
-                    record,
-                    &effective_projections,
-                    alias,
-                    alias,
-                    false,
-                    false,
-                )
-            })
-            .collect();
+        return finish_derived_rows(db, query, records, &effective_projections);
     }
 
     // Hypertable chunk pruning (PRD #850, Phase 0): when this table is a
@@ -2222,9 +2251,20 @@ fn execute_runtime_canonical_table_query_inner(
             reddb_rql::ast::QueryExpr::Table(inner_table) => {
                 // Run it like the same statement on its own: the table scan
                 // alone skips GROUP BY, aggregates and DISTINCT.
-                let mut records =
-                    super::execute_runtime_table_query_materialized(db, inner_table, index_store)?
-                        .records;
+                let result =
+                    super::execute_runtime_table_query_materialized(db, inner_table, index_store)?;
+                let mut records = result.records;
+                // A group also holds its key under the name of the table's column.
+                if !inner_table.group_by_exprs.is_empty() {
+                    let names = result.columns.iter().map(|name| name.as_str().into());
+                    let schema = std::sync::Arc::new(names.collect::<Vec<std::sync::Arc<str>>>());
+                    for record in &mut records {
+                        let value = |name: &String| record.get(name).cloned();
+                        let values = result.columns.iter().map(value);
+                        let values = values.map(|value| value.unwrap_or(Value::Null)).collect();
+                        *record = UnifiedRecord::with_schema(schema.clone(), values);
+                    }
+                }
 
                 // Outer WHERE: re-evaluate the legacy filter walker
                 // against each materialised record. The alias is the
@@ -2244,60 +2284,7 @@ fn execute_runtime_canonical_table_query_inner(
                     })?;
                 }
 
-                // Outer ORDER BY: sort the materialised records
-                // using the same comparator as the normal table
-                // path. Expression-shaped sort keys run through
-                // expr_eval, bare columns through resolve_field.
-                if !query.order_by.is_empty() {
-                    // Issue #769 — the ORDER BY buffer is materialized in
-                    // full before sorting; cap it.
-                    crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
-                    super::super::join_filter::try_sort_or_top_k_records_with_db(
-                        Some(db),
-                        &mut records,
-                        &query.order_by,
-                        query.offset,
-                        query.limit,
-                        outer_alias,
-                        outer_alias,
-                    )?;
-                }
-
-                // Outer OFFSET / LIMIT.
-                if let Some(offset) = query.offset {
-                    let offset = offset as usize;
-                    if offset >= records.len() {
-                        records.clear();
-                    } else {
-                        records.drain(..offset);
-                    }
-                }
-                if let Some(limit) = query.limit {
-                    records.truncate(limit as usize);
-                }
-
-                crate::runtime::window_phase::apply(
-                    Some(db),
-                    &mut records,
-                    &effective_projections,
-                    None,
-                    outer_alias,
-                )?;
-
-                return records
-                    .iter()
-                    .map(|record| {
-                        project_runtime_record_with_db(
-                            Some(db),
-                            record,
-                            &effective_projections,
-                            None,
-                            outer_alias,
-                            false,
-                            false,
-                        )
-                    })
-                    .collect();
+                return finish_derived_rows(db, query, records, &effective_projections);
             }
             other => {
                 return Err(RedDBError::Query(format!(
@@ -4474,11 +4461,16 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
                     .unwrap_or(usize::MAX);
 
-                // The canonical parent still evaluates WHERE and ORDER BY
-                // before applying aliases. Keep its source fields available.
+                // The canonical parent still evaluates WHERE, ORDER BY and window
+                // functions before applying aliases. Keep its source fields available.
                 let select_cols = if !context.query.order_by.is_empty()
                     || effective_projections.iter().any(|p| {
-                        matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_)))
+                        matches!(
+                            p,
+                            Projection::Alias(_, _)
+                                | Projection::Field(_, Some(_))
+                                | Projection::Window { .. }
+                        )
                     })
                 {
                     Vec::new()

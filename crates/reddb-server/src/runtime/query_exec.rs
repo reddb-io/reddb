@@ -239,6 +239,9 @@ fn execute_runtime_table_query_materialized_with_exists(
             ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
         })
         && !is_universal_query_source(&query.table)
+        // Only a collection can be read by `rid`. The rows of a subquery have
+        // the name of no collection.
+        && matches!(query.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
     {
         // `deep.rid = N` is a condition on a field of the document.
         if let Some(entity_id) = extract_point_entity_id(&effective_filter)
@@ -320,7 +323,12 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     // The table scan applies its own pagination. Feed DISTINCT the entire
     // ordered projection so duplicates do not consume LIMIT or OFFSET slots.
-    let unpaginated = if query.distinct
+    // A window function sees every row too.
+    let needs_all_rows = query.distinct
+        || effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::Window { .. }));
+    let unpaginated = if needs_all_rows
         && query.limit != Some(0)
         && (query.limit.is_some() || query.offset.is_some())
     {
@@ -368,6 +376,8 @@ fn execute_runtime_table_query_materialized_with_exists(
 
     if query.distinct {
         dedup_distinct_records(&mut records, &columns);
+    }
+    if needs_all_rows {
         if let Some(offset) = query.offset {
             let offset = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
@@ -940,7 +950,10 @@ pub(super) fn execute_runtime_canonical_expr_node(
             {
                 // HYBRID's structured lane and vector-source subqueries must
                 // not bypass the relational authorization entry point.
-                return Ok(runtime.execute_query_expr(expr.clone())?.result.records);
+                let mut side = table.clone();
+                super::view_select::name_columns(&mut side, true);
+                let side = QueryExpr::Table(side);
+                return Ok(runtime.execute_query_expr(side)?.result.records);
             }
             let table_name = table.table.as_str();
             let table_alias = table.alias.as_deref().unwrap_or(table_name);
