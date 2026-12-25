@@ -382,12 +382,75 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
     missed
 }
 
-/// `UPDATE … SET n = 5` with the value in its text stays out: a plan for every
-/// value would push the useful ones out of the cache. RedWire answers a prepared
-/// read of one table before it comes here (`wire::query_direct`).
+/// RedWire answers a prepared read of one table before it comes here
+/// (`wire::query_direct`).
 fn left_out(missed: &str) -> bool {
-    missed.contains(", text, SET n = 5: 0 of")
-        || missed.contains(", RedWire, prepared, $1, SELECT: 0 of")
+    missed.contains(", RedWire, prepared, $1, SELECT: 0 of")
+}
+
+/// The values in the text of an `UPDATE` share one plan, and the short way
+/// writes what the long one does. What it can't read, it leaves alone.
+#[test]
+fn an_update_with_its_values_in_the_text_takes_the_short_way() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    for table in ["short", "long"] {
+        for sql in [
+            format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)"),
+            format!("INSERT INTO {table} (id, n, note) VALUES (1, 0, 'a'), (2, 0, 'b')"),
+        ] {
+            runtime.execute_query(&sql).unwrap();
+        }
+    }
+    let plans = || runtime.inner.fast_param_update_cache.read().len();
+    let rows = |table: &str| {
+        let sql = format!("SELECT id, n, note FROM {table} ORDER BY id");
+        let answer = runtime.execute_query(&sql).unwrap();
+        let values =
+            answer.result.records.iter().map(|record| {
+                ["id", "n", "note"].map(|column| format!("{:?}", record.get(column)))
+            });
+        values.collect::<Vec<_>>()
+    };
+    for (set, short) in [
+        ("n = 5", true),
+        ("n = -7", true),
+        ("n=8,note='plain'", true),
+        ("note = 'with, = and WHERE id = 2', n = 9", true),
+        ("note = ''", true),
+        ("note = 'it''s'", false),
+        ("n = 5.0", false),
+        ("n = NULL", false),
+        ("n = '6'", false),
+        ("n = 1 + 1", false),
+        ("n = id", false),
+        ("n = 99999999999999999999", false),
+        ("nothing = 5", false),
+    ] {
+        let before = counted(&runtime)[0];
+        let changed = runtime.execute_query(&format!("UPDATE short SET {set} WHERE id = 1"));
+        assert_eq!(counted(&runtime)[0] - before, u64::from(short), "{set}");
+        // This condition keeps the long way.
+        let sql = format!("UPDATE long SET {set} WHERE id IN (1)");
+        let before = counted(&runtime)[0];
+        let expected = runtime.execute_query(&sql);
+        assert_eq!(counted(&runtime)[0], before, "{sql}");
+        assert_eq!(changed.is_ok(), expected.is_ok(), "{set}");
+        assert_eq!(rows("short"), rows("long"), "{set}");
+    }
+    let before = plans();
+    for n in 0..600 {
+        let note = format!("note {n}");
+        for table in ["short", "long"] {
+            let sql = format!("UPDATE {table} SET n = {n}, note = '{note}' WHERE id = 2");
+            runtime.execute_query(&sql).unwrap();
+        }
+    }
+    assert!(plans() <= before + 2, "a plan for every value");
+    assert_eq!(rows("short"), rows("long"));
+    assert_eq!(
+        rows("short")[1][1],
+        format!("{:?}", Some(Value::Integer(599)))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

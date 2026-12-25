@@ -431,6 +431,49 @@ fn split_trailing_int_eq_literal(query: &str) -> Option<(String, Value)> {
     Some((template, Value::Integer(n)))
 }
 
+/// `n = 5, note = 'x'` with the values taken out: `n = $2, note = $3`, and the
+/// values. `None` for everything but plain names with whole numbers or simple
+/// strings, which the parser has to read.
+fn split_set_literals(set_clause: &str) -> Option<(String, Vec<Value>)> {
+    let mut template = String::with_capacity(set_clause.len() + 8);
+    let mut values = Vec::new();
+    let mut rest = set_clause.trim_start();
+    loop {
+        let (column, after) = rest.split_once('=')?;
+        if !is_plain_rql_ident(column.trim_end()) {
+            return None;
+        }
+        let after = after.trim_start();
+        let (value, after) = if let Some(text) = after.strip_prefix('\'') {
+            let (text, after) = text.split_once('\'')?;
+            // `''` is a quote inside of the string.
+            if text.contains('\\') || after.starts_with('\'') {
+                return None;
+            }
+            (Value::text(text), after)
+        } else {
+            let end = after
+                .find(|c: char| c == ',' || c.is_ascii_whitespace())
+                .unwrap_or(after.len());
+            let (number, after) = after.split_at(end);
+            if number.starts_with('+') {
+                return None;
+            }
+            (Value::Integer(number.parse().ok()?), after)
+        };
+        values.push(value);
+        template.push_str(column.trim_end());
+        // `$1` is the key.
+        template.push_str(&format!(" = ${}", values.len() + 1));
+        let after = after.trim_start();
+        if after.is_empty() {
+            return Some((template, values));
+        }
+        rest = after.strip_prefix(',')?.trim_start();
+        template.push_str(", ");
+    }
+}
+
 /// Split an autocommit SQL literal `IN` lookup of the form
 /// `SELECT ... FROM ... WHERE <col> IN (<int>, <int>, ...)[;]` into
 /// `(template_with_= $1, Vec<i64>)` without parsing the query.
@@ -4284,14 +4327,26 @@ impl RedDBRuntime {
             )));
         }
         let (template, literal_val) = split_trailing_int_eq_literal(query)?;
-        // Only intercept ad-hoc literal updates whose SET RHS is a constant
-        // arithmetic delta (`col = col +/- k`, e.g. `balance = balance + 1`),
-        // so ad-hoc statements with varying SET literals (`SET balance = 7000
-        // WHERE id = 7`) don't thrash `fast_param_update_cache` and instead
-        // share one normalized entry in `query_cache`.
         let set_pos = template.to_ascii_uppercase().find(" SET ")?;
         let where_pos = template.to_ascii_uppercase().rfind(" WHERE ")?;
         let set_clause = template.get(set_pos + 5..where_pos)?;
+        // The plan belongs to the text, so the values leave it: one plan for
+        // `SET n = 5` and `SET n = 6`.
+        if let Some((assignments, values)) = split_set_literals(set_clause) {
+            let sql = format!(
+                "{}{assignments}{}",
+                &template[..set_pos + 5],
+                &template[where_pos..]
+            );
+            let plan = self.resolve_fast_param_update_plan(&sql)?;
+            let params: Vec<Value> = std::iter::once(literal_val).chain(values).collect();
+            if plan.expected_param_count != params.len() {
+                return None;
+            }
+            return self.execute_fast_param_update_plan(query, &plan, &params);
+        }
+        // Of the others only `col = col +/- k`. A plan for every other text
+        // would push the useful ones out of the cache.
         if !set_clause.contains('+') && !set_clause.contains('-') {
             return None;
         }
