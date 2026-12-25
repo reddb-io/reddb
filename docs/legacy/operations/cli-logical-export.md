@@ -167,9 +167,8 @@ Unlike ordinary keys, vaults don't move with `red dump` and `red restore`.
    `grep -c '^{"collection":"users"' rows.jsonl`.
 5. Start the new server. Set your changed settings again, and
    [set secrets and passwords again](#secrets-and-rights). Then create
-   the users and their rights, and then the views. Views must be created again
-   [after each restart](../query/views.md). If you used `WITH EVENTS` or `EMBED`, set them
-   again now.
+   the users and their rights, and then the [views](../query/views.md). If you used
+   `WITH EVENTS` or `EMBED`, set them again now.
 6. Log in as an ordinary user, with one user for each tenant. Check that each one sees
    the same rows and the same masked values as in the old database.
 7. Only then open the new database to your users.
