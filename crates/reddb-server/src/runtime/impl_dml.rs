@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::impl_core_outer_scope::{written_table, OuterScope};
+use super::record_search::StoredRows;
 use super::*;
 // Insert-support and value-conversion helpers were extracted to
 // `impl_dml_support` (issue #1632); import them so existing call sites keep
@@ -194,11 +195,12 @@ impl RedDBRuntime {
         let Some(manager) = self.inner.db.snapshot().store().get_collection(collection) else {
             return Ok(None);
         };
+        let stored = StoredRows::of(&self.db(), collection);
         let check_entity = |entity: UnifiedEntity,
                             columns: &[String],
                             proposed_key: &[Value]|
          -> RedDBResult<Option<EntityId>> {
-            let Some(record) = runtime_any_record_from_entity_ref(&entity) else {
+            let Some(record) = runtime_any_record_from_entity_ref(&stored.read(&entity)) else {
                 return Ok(None);
             };
             let existing_fields = record
@@ -2266,12 +2268,17 @@ impl RedDBRuntime {
                                 node_links: Vec::new(),
                                 vector_links: Vec::new(),
                             };
-                            let output = self.create_document_inner(input, true)?;
+                            let output =
+                                self.create_document_inner(input, true, query.suppress_events)?;
                             if query.returning.is_some() {
                                 let fields = output
                                     .entity
                                     .as_ref()
-                                    .map(entity_row_fields_snapshot)
+                                    .map(|entity| {
+                                        entity_row_fields_snapshot(
+                                            &StoredRows::of(&self.db(), &query.table).read(entity),
+                                        )
+                                    })
                                     .filter(|fields| !fields.is_empty())
                                     .unwrap_or(document_values);
                                 returning_field_snaps.push(fields);
@@ -2904,7 +2911,9 @@ impl RedDBRuntime {
         entity.set_xmin(writer_xid);
         self.stamp_vcs_creation(collection, &mut entity)?;
 
-        let store = self.inner.db.snapshot().store();
+        let db = self.inner.db.snapshot();
+        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, [&entity]);
+        let store = db.store();
         let id = store
             .insert_auto(collection, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -3181,10 +3190,10 @@ impl RedDBRuntime {
                 policy = reddb_rql::ast::Filter::And(Box::new(read_policy), Box::new(policy));
             }
             let mut augmented = query.clone();
-            augmented.filter = Some(match augmented.filter.take() {
-                Some(existing) => reddb_rql::ast::Filter::And(Box::new(existing), Box::new(policy)),
-                None => policy,
-            });
+            augmented.filter = Some(super::rls_injection::with_row_policy(
+                augmented.filter.take(),
+                policy,
+            ));
             augmented_query = augmented;
             &augmented_query
         } else {
@@ -3528,6 +3537,11 @@ impl RedDBRuntime {
             }
         }
         if needs_rmw_lock && _table_rmw_guard.is_none() {
+            #[cfg(test)]
+            self.index_store_ref().mutation_test_hook(
+                &query.table,
+                super::index_store::MutationTestPhase::BeforeUpdateTableLock,
+            );
             _table_rmw_guard = Some(
                 self.inner
                     .rmw_locks
@@ -3564,7 +3578,31 @@ impl RedDBRuntime {
                     && query.target == UpdateTarget::Rows
                     && crate::runtime::impl_core::capture_current_snapshot()
                         .is_none_or(|ctx| ctx.branch.is_none()));
-            if needs_rmw_lock && !refresh_rows {
+            // A computed document UPDATE already holds the exclusive lock.
+            // Only advance an ordinary autocommit view overtaken by a writer.
+            // Keep pinned views, claims and policy checks on their original path.
+            let refresh_documents = needs_rmw_lock
+                && query.target == UpdateTarget::Documents
+                && self.current_xid().is_none()
+                && query.claim_limit.is_none()
+                && query.order_by.is_empty()
+                && query.limit.is_none()
+                && !super::function_budget::stored_function_active()
+                && !self.is_rls_enabled(&query.table)
+                && !self
+                    .inner
+                    .db
+                    .snapshot()
+                    .collection_has_timed_visibility(&query.table)
+                && crate::runtime::impl_core::capture_current_snapshot().is_some_and(|ctx| {
+                    ctx.branch.is_none()
+                        && !ctx.requires_index_fallback
+                        && ctx
+                            .manager
+                            .real_writer_of_began_after(&ctx.snapshot, &query.table)
+                });
+            let refresh_targets = refresh_rows || refresh_documents;
+            if needs_rmw_lock && !refresh_targets {
                 target_scan = target_scan.with_live_table_rows();
             }
             let _topology_guard = topology_lock.read();
@@ -3573,7 +3611,7 @@ impl RedDBRuntime {
             // but never select an uncommitted physical tip. Historical
             // versions can be absent from current indexes while a writer is
             // active, so retain the snapshot-aware index fallback then.
-            let _fresh_snapshot = if refresh_rows {
+            let _fresh_snapshot = if refresh_targets {
                 let mut ctx =
                     crate::runtime::impl_core::capture_current_snapshot().unwrap_or_else(|| {
                         let manager = self.snapshot_manager();
@@ -3630,7 +3668,13 @@ impl RedDBRuntime {
         let ids_to_update = if query.order_by.is_empty() {
             ids_to_update
         } else {
-            ordered_update_target_ids(&manager, &ids_to_update, &query.order_by, order_limit)?
+            ordered_update_target_ids(
+                &manager,
+                &StoredRows::of(&self.db(), &query.table),
+                &ids_to_update,
+                &query.order_by,
+                order_limit,
+            )?
         };
         let mut ids_to_update = if query.claim_limit.is_some() || autocommit_table_update {
             self.filter_claim_locked_target_ids(&query.table, ids_to_update)?
@@ -3898,6 +3942,7 @@ impl RedDBRuntime {
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
         let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
 
+        let stored = StoredRows::of(&self.db(), &query.table);
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for (_, logical_id, _) in &lock_entries {
@@ -3913,7 +3958,7 @@ impl RedDBRuntime {
             if let Some(filter) = effective_filter {
                 if !crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
                     Some(self.inner.db.snapshot().as_ref()),
-                    &entity,
+                    &stored.read(&entity),
                     filter,
                     &query.table,
                     &query.table,
@@ -4201,8 +4246,8 @@ impl RedDBRuntime {
     }
 
     /// Whether `expr` has no value because one of its operands is `NULL`. It
-    /// also has none after an overflow, a division by zero or with a wrong
-    /// type, and a name that is no column is an error.
+    /// also has none after a division by zero or with a wrong type, and a name
+    /// that is no column is an error.
     fn has_null_operand(
         &self,
         table: &str,
@@ -4289,7 +4334,9 @@ impl RedDBRuntime {
                 )));
             }
             if record.is_none() {
-                record = runtime_any_record_from_entity_ref(entity);
+                record = runtime_any_record_from_entity_ref(
+                    &StoredRows::of(&self.db(), &query.table).read(entity),
+                );
             }
             let Some(record) = record.as_ref() else {
                 return Err(RedDBError::Query(format!(
@@ -4666,10 +4713,10 @@ impl RedDBRuntime {
             // filter from `query` via `effective_delete_filter`, which
             // respects the updated value.
             let mut augmented = query.clone();
-            augmented.filter = Some(match augmented.filter.take() {
-                Some(existing) => reddb_rql::ast::Filter::And(Box::new(existing), Box::new(policy)),
-                None => policy,
-            });
+            augmented.filter = Some(super::rls_injection::with_row_policy(
+                augmented.filter.take(),
+                policy,
+            ));
             return self.execute_delete_inner(raw_query, &augmented);
         }
         self.execute_delete_inner(raw_query, query)
@@ -4755,6 +4802,7 @@ impl RedDBRuntime {
         self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
         self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
         let mut returned = Vec::new();
+        let side_values = Default::default();
         let affected = self.delete_target_rows(
             &query.table,
             &ids_to_delete,
@@ -4764,6 +4812,7 @@ impl RedDBRuntime {
                 .map(|filter| super::having_exists::DeletePredicate {
                     filter,
                     exists: exists.as_ref(),
+                    side_values: &side_values,
                 }),
             needs_delete_events,
             query.returning.as_ref().map(|_| &mut returned),
@@ -6866,6 +6915,201 @@ mod tests {
         }
     }
 
+    fn b159_check_documents(rt: &RedDBRuntime) {
+        let query = |sql: &str| {
+            rt.execute_query(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+                .result
+                .records
+        };
+        let titles = |sql: &str| {
+            query(sql)
+                .iter()
+                .map(|row| row.get("title").cloned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles("SELECT title FROM docs ORDER BY title"),
+            [Some(Value::text("alpha")), Some(Value::text("zulu"))]
+        );
+        assert_eq!(
+            titles("SELECT title FROM docs WHERE title = 'zulu'"),
+            [Some(Value::text("zulu"))]
+        );
+        assert_eq!(
+            titles("SELECT title FROM docs WHERE info.tag = 'a'"),
+            [Some(Value::text("alpha"))]
+        );
+        let rows = query("SELECT info.tag AS tag, score, active FROM docs ORDER BY title");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("tag"), Some(&Value::text("a")));
+        assert_eq!(rows[1].get("tag"), Some(&Value::text("z")));
+        assert_eq!(rows[0].get("score"), Some(&Value::Integer(7)));
+        assert_eq!(rows[1].get("active"), Some(&Value::Boolean(false)));
+        let all = query("SELECT * FROM docs ORDER BY title");
+        assert_eq!(all[0].get("title"), Some(&Value::text("alpha")));
+        let Some(Value::Json(body)) = all[0].get("body") else {
+            panic!("missing document body")
+        };
+        let body = crate::json::from_slice::<crate::json::Value>(body).unwrap();
+        assert_eq!(body.get("title").and_then(|v| v.as_str()), Some("alpha"));
+    }
+
+    #[test]
+    fn b159_plain_and_binary_document_reads_and_returning() {
+        for binary in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("projection.rdb");
+            for memory in [true, false] {
+                let options = || {
+                    if memory {
+                        RedDBOptions::in_memory()
+                    } else {
+                        RedDBOptions::persistent(&path).with_bounded_disk_residency(true)
+                    }
+                };
+                let rt = RedDBRuntime::with_options(options()).unwrap();
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .unwrap();
+                rt.execute_query("CREATE DOCUMENT docs").unwrap();
+                rt.execute_query(&format!(
+                    "SET CONFIG storage.binary_document_body = {binary}"
+                ))
+                .unwrap();
+                let inserted = rt.execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"title":"zulu","info":{"tag":"z"},"active":false,"score":9}),({"title":"alpha","info":{"tag":"a"},"active":true,"score":7}) RETURNING title, score"#).unwrap();
+                assert_eq!(inserted.result.records.len(), 2);
+                assert_eq!(
+                    inserted.result.records[0].get("title"),
+                    Some(&Value::text("zulu"))
+                );
+                assert_eq!(
+                    inserted.result.records[1].get("score"),
+                    Some(&Value::Integer(7))
+                );
+                b159_check_documents(&rt);
+                if !memory {
+                    rt.checkpoint().unwrap();
+                    b159_check_documents(&rt);
+                    drop(rt);
+                    let reopened = RedDBRuntime::with_options(options()).unwrap();
+                    b159_check_documents(&reopened);
+                }
+            }
+        }
+    }
+
+    /// Documents kept as JSON text give the answers of the default form: the
+    /// same statements run on both, and all documents are compared after each.
+    #[test]
+    fn b512_writes_hit_the_same_text_and_binary_documents() {
+        const DOCUMENTS: &str = r#"({"code":1,"org":"x","n":5,"deep":{"org":"x"}}),
+            ({"code":2,"org":"y","n":7,"deep":{"org":"y"}}),
+            ({"code":3,"deep":{}}),
+            ({"code":4,"org":null,"n":-3}),
+            ({"code":5,"org":"x","n":9})"#;
+        const CONDITIONS: &[&str] = &[
+            "org = 'x'",
+            "org <> 'x'",
+            "org NOT IN ('x')",
+            "NOT (org = 'x')",
+            "org IS NULL",
+            "org IS NOT NULL",
+            "org LIKE 'x%'",
+            "UPPER(org) = 'X'",
+            "deep.org = 'x'",
+            "deep.org NOT IN ('x')",
+            "deep.org IS NULL",
+            "body.org = 'y'",
+            "n > 4",
+            "n NOT IN (5)",
+            "n + 1 = 6",
+            "code NOT IN (SELECT code FROM docs WHERE org = 'x')",
+        ];
+        let read = |rt: &RedDBRuntime, sql: &str| -> Vec<Vec<Option<Value>>> {
+            rt.execute_query(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+                .result
+                .records
+                .iter()
+                .map(|row| {
+                    ["code", "org", "n", "hit", "twin"]
+                        .iter()
+                        .map(|column| row.get(column).cloned())
+                        .collect()
+                })
+                .collect()
+        };
+        let all = "SELECT code, org, n, hit, twin FROM docs ORDER BY code";
+        let mut statements = Vec::new();
+        for condition in CONDITIONS {
+            statements.push(format!(
+                "SELECT code FROM docs WHERE {condition} ORDER BY code"
+            ));
+            statements.push(format!("UPDATE docs SET hit = 1 WHERE {condition}"));
+            // A `DELETE` with a subquery can't return its rows.
+            let returning = if condition.contains("SELECT") {
+                ""
+            } else {
+                "RETURNING code, org, n"
+            };
+            statements.push(format!("DELETE FROM docs WHERE {condition} {returning}"));
+        }
+        for (set, condition) in [
+            // Refused for a document without the field, in both forms.
+            ("n = n + 1", "WHERE n IS NOT NULL"),
+            ("twin = org", "WHERE code <> 3"),
+            ("twin = deep.org, n = NULL", "WHERE code < 3"),
+        ] {
+            statements.push(format!(
+                "UPDATE docs SET {set} {condition} RETURNING code, org, n, twin"
+            ));
+        }
+        statements.push("UPDATE docs SET hit = 1 ORDER BY n DESC LIMIT 1".into());
+
+        let mut hits = 0;
+        for index in ["", "CREATE INDEX docs_org ON docs (org) USING HASH"] {
+            for statement in &statements {
+                let mut answers = Vec::new();
+                for binary in [false, true] {
+                    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+                    rt.execute_query("CREATE DOCUMENT docs").unwrap();
+                    if !index.is_empty() {
+                        rt.execute_query(index).unwrap();
+                    }
+                    rt.execute_query(&format!(
+                        "SET CONFIG storage.binary_document_body = {binary}"
+                    ))
+                    .unwrap();
+                    rt.execute_query(&format!("INSERT INTO docs DOCUMENT VALUES {DOCUMENTS}"))
+                        .unwrap();
+                    let mut returned = read(&rt, statement);
+                    returned.sort_by_key(|row| format!("{row:?}"));
+                    answers.push((returned, read(&rt, all)));
+                }
+                assert_eq!(answers[0], answers[1], "{index} {statement}");
+                hits += answers[1].0.len() + 5 - answers[1].1.len();
+            }
+        }
+        assert!(hits > 100, "the statements have to find documents: {hits}");
+    }
+
+    #[test]
+    fn b159_table_json_body_does_not_promote_document_fields() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE TABLE ordinary (body JSON, title TEXT)")
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO ordinary (body, title) VALUES ({"title":"inside","nested":123}, 'outside')"#).unwrap();
+        let rows = rt
+            .execute_query("SELECT * FROM ordinary")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0].get("body"), Some(Value::Json(_))));
+        assert_eq!(rows[0].get("title"), Some(&Value::text("outside")));
+        assert!(rows[0].get("nested").is_none());
+    }
+
     #[test]
     fn b147e_document_returning_and_rollback_survive_reopen() {
         for binary in [false, true] {
@@ -6934,9 +7178,6 @@ mod tests {
                     crate::json::from_str::<crate::json::Value>(expected).unwrap()
                 );
             }
-            if !binary {
-                continue;
-            }
             let hits = rt
                 .execute_query("SELECT title FROM docs WHERE info.tag = 'b'")
                 .unwrap()
@@ -6965,6 +7206,7 @@ mod tests {
                     vector_links: vec![],
                 },
                 true,
+                false,
             )
         };
         for binary in [false, true] {

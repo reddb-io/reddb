@@ -540,6 +540,55 @@ mod tests {
         assert_eq!(count(&rt, others, 200), (0, 0));
     }
 
+    /// Each new row is also added to the list of time blocks. That must not end
+    /// the use of the finished ones.
+    #[test]
+    fn a_row_in_a_new_block_keeps_the_finished_blocks_usable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = filled(&dir.path().join("blocks.rdb"), 310);
+        rt.checkpoint().expect("checkpoint");
+        assert_eq!(count(&rt, FINISHED, 300), (0, 0));
+        for (saved, second) in [1000, 2000, 1500].into_iter().enumerate() {
+            insert(&rt, second..second + 1);
+            assert_eq!(count(&rt, FINISHED, 300), (1, 0), "{second}");
+            save_by_volume(&rt);
+            assert_eq!(count(&rt, FINISHED, 300), (0, 0), "{second}");
+            count(&rt, "ts >= 0", 311 + saved as i64);
+        }
+    }
+
+    /// The rows of a removed block stay in the table until they are deleted.
+    #[test]
+    fn a_sum_counts_the_rows_of_a_removed_block_after_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("blocks.rdb");
+        let check = |rt: &RedDBRuntime, when: &str| {
+            let ask = |filter: &str| {
+                let sql = format!("SELECT SUM(value) AS s, COUNT(*) AS n FROM cpu{filter}");
+                let result = rt.execute_query(&sql).expect(&sql).result;
+                ["s", "n"].map(|name| result.records[0].get(name).cloned())
+            };
+            // The second question can't use the blocks.
+            assert_eq!(ask(""), ask(" WHERE value >= 0"), "{when}");
+        };
+        let rt = filled(&path, 310);
+        rt.checkpoint().expect("checkpoint");
+        run(
+            &rt,
+            "SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('cpu', 100000000000) AS n",
+        );
+        check(&rt, "removed");
+        rt.checkpoint().expect("checkpoint");
+        check(&rt, "saved");
+        drop(rt);
+        for start in 1..4 {
+            let rt = open(&path);
+            check(&rt, &format!("start {start}"));
+            rt.checkpoint().expect("checkpoint");
+            check(&rt, &format!("start {start}, saved"));
+        }
+    }
+
     #[test]
     fn transactions_get_exact_counts_from_finished_blocks() {
         let dir = tempfile::tempdir().expect("tempdir");

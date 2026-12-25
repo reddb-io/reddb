@@ -13,8 +13,9 @@ use reddb_types::types::Value;
 
 pub(super) const JSON_ARRAY_TEXT_TABLE: &str = "__subq_json_array_elements_text";
 
-fn lower_json_array_text_projection(query: &mut TableQuery) {
-    if query.distinct
+/// Whether the statement has more than its select list and its source.
+fn has_other_clauses(query: &TableQuery) -> bool {
+    query.distinct
         || query.where_expr.is_some()
         || query.filter.is_some()
         || !query.group_by_exprs.is_empty()
@@ -29,7 +30,137 @@ fn lower_json_array_text_projection(query: &mut TableQuery) {
         || query.sessionize.is_some()
         || query.expand.is_some()
         || query.as_of.is_some()
-    {
+}
+
+/// Read `CURRENT_USER`, `SESSION_USER`, `CURRENT_ROLE` and `CURRENT_TENANT` as
+/// functions in a `SELECT` without `FROM`. As fields they made the statement
+/// read every collection, and return one row for each record.
+///
+/// `USER` is a common name for a field, so it counts only in an outermost
+/// `SELECT` that reads no field and has no other clause. A name in double
+/// quotes is always a field.
+fn lower_session_names(query: &mut TableQuery, source: &str, outermost: bool) {
+    const NAMES: [&str; 4] = [
+        "CURRENT_USER",
+        "SESSION_USER",
+        "CURRENT_ROLE",
+        "CURRENT_TENANT",
+    ];
+    let mut lowered = false;
+    let mut only_user = outermost && query.distinct_on.is_empty() && !has_other_clauses(query);
+    for item in &mut query.select_items {
+        let SelectItem::Expr { expr, alias } = item else {
+            return;
+        };
+        only_user &= !contains_nested_aggregate(expr);
+        let written = unquoted_name(expr, source);
+        for_each_column(expr, &mut |column| match unquoted_name(column, source) {
+            Some(name) if NAMES.iter().any(|known| name.eq_ignore_ascii_case(known)) => {
+                *column = session_function(name, column.span());
+                lowered = true;
+            }
+            Some(name) if name.eq_ignore_ascii_case("USER") => {}
+            _ => only_user = false,
+        });
+        // The answer keeps the name of the column as it was written.
+        if alias.is_none() && matches!(expr, Expr::FunctionCall { .. }) {
+            *alias = written;
+        }
+    }
+    if only_user {
+        for item in &mut query.select_items {
+            let SelectItem::Expr { expr, alias } = item else {
+                return;
+            };
+            if alias.is_none() {
+                *alias = unquoted_name(expr, source);
+            }
+            for_each_column(expr, &mut |column| {
+                *column = session_function("CURRENT_USER".into(), column.span());
+                lowered = true;
+            });
+        }
+    }
+    if lowered {
+        query.columns = query
+            .select_items
+            .iter()
+            .filter_map(select_item_to_projection)
+            .collect();
+    }
+}
+
+fn session_function(name: String, span: Span) -> Expr {
+    Expr::FunctionCall {
+        name,
+        args: Vec::new(),
+        span,
+    }
+}
+
+/// The name of a column that has no table and is written without quotes.
+fn unquoted_name(expr: &Expr, source: &str) -> Option<String> {
+    let Expr::Column {
+        field: FieldRef::TableColumn { table, column },
+        span,
+    } = expr
+    else {
+        return None;
+    };
+    let written = source.get(span.start.offset as usize..)?;
+    (table.is_empty() && written.starts_with(column.as_str())).then(|| column.clone())
+}
+
+/// Every column of `expr`, but not those of a subquery or a window function.
+fn for_each_column(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
+    match expr {
+        Expr::Column { .. } => visit(expr),
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            for_each_column(lhs, visit);
+            for_each_column(rhs, visit);
+        }
+        Expr::UnaryOp { operand, .. } | Expr::IsNull { operand, .. } => {
+            for_each_column(operand, visit);
+        }
+        Expr::Cast { inner, .. } => for_each_column(inner, visit),
+        Expr::FunctionCall { args, .. } => {
+            for arg in args {
+                for_each_column(arg, visit);
+            }
+        }
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            for (condition, value) in branches {
+                for_each_column(condition, visit);
+                for_each_column(value, visit);
+            }
+            if let Some(value) = else_ {
+                for_each_column(value, visit);
+            }
+        }
+        Expr::InList { target, values, .. } => {
+            for_each_column(target, visit);
+            for value in values {
+                for_each_column(value, visit);
+            }
+        }
+        Expr::Between {
+            target, low, high, ..
+        } => {
+            for_each_column(target, visit);
+            for_each_column(low, visit);
+            for_each_column(high, visit);
+        }
+        Expr::Literal { .. }
+        | Expr::Parameter { .. }
+        | Expr::Subquery { .. }
+        | Expr::WindowFunctionCall { .. } => {}
+    }
+}
+
+fn lower_json_array_text_projection(query: &mut TableQuery) {
+    if has_other_clauses(query) {
         return;
     }
     let [SelectItem::Expr {
@@ -190,7 +321,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_recursive_select_term(&mut self) -> Result<QueryExpr, ParseError> {
         self.enter_depth()?;
-        let result = self.parse_select_query_inner().and_then(|mut query| {
+        let result = self.parse_select_query_inner(false).and_then(|mut query| {
             self.bind_select_order(&mut query)?;
             Ok(query)
         });
@@ -200,7 +331,7 @@ impl<'a> Parser<'a> {
 
     fn parse_select_set_query(&mut self) -> Result<QueryExpr, ParseError> {
         let above = self.chained_joins;
-        let mut first = self.parse_select_query_inner()?;
+        let mut first = self.parse_select_query_inner(true)?;
         if self.select_set_operator().is_none() {
             self.bind_select_order(&mut first)?;
             return Ok(first);
@@ -287,7 +418,7 @@ impl<'a> Parser<'a> {
                 self.parse_select_output_clauses(&mut output)?;
                 right
             } else {
-                let mut right = self.parse_select_query_inner()?;
+                let mut right = self.parse_select_query_inner(false)?;
                 self.take_set_output_clauses(&mut right, &mut output)?;
                 right
             };
@@ -573,7 +704,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_select_query_inner(&mut self) -> Result<QueryExpr, ParseError> {
+    fn parse_select_query_inner(&mut self, first: bool) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Select)?;
 
         // `SELECT DISTINCT <projection>` — the projection-level quantifier
@@ -841,6 +972,11 @@ impl<'a> Parser<'a> {
             self.parse_table_clauses(&mut query)?;
         }
         if !has_from {
+            // One level for the statement and one for its `SELECT`. The parts
+            // of a `UNION` have to agree, so none of them counts.
+            let alone = first && self.select_set_operator().is_none();
+            let outermost = alone && self.depth.depth <= 2;
+            lower_session_names(&mut query, self.lexer.source(), outermost);
             lower_json_array_text_projection(&mut query);
         }
 
@@ -1786,6 +1922,64 @@ mod tests {
             panic!("expected table query");
         };
         table
+    }
+
+    #[test]
+    fn session_names_are_functions_only_without_a_source() {
+        let reads_a_field = |sql: &str| {
+            let mut found = false;
+            for item in &mut parse_table(sql).select_items {
+                if let SelectItem::Expr { expr, .. } = item {
+                    for_each_column(expr, &mut |_| found = true);
+                }
+            }
+            found
+        };
+        for sql in [
+            "SELECT CURRENT_USER",
+            "SELECT current_role AS r",
+            "SELECT SESSION_USER, CURRENT_TENANT",
+            "SELECT UPPER(CURRENT_USER) || '!' LIMIT 1",
+            "SELECT CASE WHEN CURRENT_TENANT IS NULL THEN 1 ELSE 2 END",
+            "SELECT USER",
+            "SELECT user, CURRENT_ROLE",
+        ] {
+            assert!(!reads_a_field(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT CURRENT_USER FROM t",
+            "SELECT user FROM t",
+            "SELECT user FROM any",
+            "SELECT \"current_user\"",
+            "SELECT \"user\"",
+            "SELECT t.current_user",
+            "SELECT user, name",
+            "SELECT user WHERE passport = 'x'",
+            "SELECT user LIMIT 10",
+            "SELECT COUNT(user)",
+        ] {
+            assert!(reads_a_field(sql), "{sql}");
+        }
+        // A subquery and the parts of a `UNION` keep the field.
+        for sql in [
+            "SELECT * FROM (SELECT user) AS s",
+            "SELECT user UNION ALL SELECT user",
+            "SELECT user EXCEPT SELECT user INTERSECT SELECT user",
+        ] {
+            let parsed = format!("{:?}", crate::parser::parse(sql).expect(sql).query);
+            assert!(!parsed.contains("CURRENT_USER"), "{sql}: {parsed}");
+        }
+
+        let table = parse_table("SELECT user");
+        let [SelectItem::Expr { expr, alias }] = table.select_items.as_slice() else {
+            panic!("one expression");
+        };
+        assert_eq!(alias.as_deref(), Some("user"));
+        assert!(matches!(expr, Expr::FunctionCall { name, .. } if name == "CURRENT_USER"));
+        assert_eq!(
+            table.columns,
+            [select_item_to_projection(&table.select_items[0]).expect("projection")]
+        );
     }
 
     fn col(name: &str) -> Expr {

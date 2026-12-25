@@ -92,6 +92,7 @@ pub(crate) enum RuntimeVcsCommand {
     Merge {
         branch: String,
     },
+    AbortMerge,
     CherryPick {
         commit: String,
     },
@@ -222,6 +223,11 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
             return None;
         }
         return Some((|| {
+            // A branch with this name needs quotes.
+            if let Some(rest) = strip_keyword_ci(rest, "ABORT") {
+                expect_vcs_end(rest)?;
+                return Ok(RuntimeVcsCommand::AbortMerge);
+            }
             let (branch, rest) = parse_vcs_atom(rest)?;
             expect_vcs_end(rest)?;
             Ok(RuntimeVcsCommand::Merge { branch })
@@ -472,6 +478,14 @@ impl RedDBRuntime {
                     "vcs_merge",
                 ))
             }
+            RuntimeVcsCommand::AbortMerge => {
+                self.vcs_merge_abort(conn_id)?;
+                Ok(RuntimeQueryResult::ok_message(
+                    query.to_string(),
+                    "merge aborted",
+                    "vcs_merge_abort",
+                ))
+            }
             RuntimeVcsCommand::CherryPick { commit } => {
                 let outcome = vcs.cherry_pick(conn_id, &commit, default_author())?;
                 Ok(RuntimeQueryResult::ok_message(
@@ -599,5 +613,10 @@ mod tests {
         assert!(parse_runtime_vcs_command("checkpoint 'msg'").is_some());
         assert!(parse_runtime_vcs_command("  CHECKOUT main").is_some());
         assert!(parse_runtime_vcs_command("SELECT 1").is_none());
+        for (sql, abort) in [("merge abort", true), ("MERGE 'abort'", false)] {
+            let command = parse_runtime_vcs_command(sql).expect(sql).expect(sql);
+            let is_abort = matches!(command, RuntimeVcsCommand::AbortMerge);
+            assert_eq!(is_abort, abort, "{sql}");
+        }
     }
 }

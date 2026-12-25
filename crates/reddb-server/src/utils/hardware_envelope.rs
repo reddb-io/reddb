@@ -63,9 +63,9 @@ pub fn autotuned_page_cache_budget_disabled() -> bool {
 /// Resolve the boot-time [`crate::storage::memory_pools::BudgetShares`] honoring
 /// [`DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV`].
 ///
-/// - Normal mode: calls `BudgetShares::resolve_adaptive` (identical to `resolve`
-///   on Serverless and `< 4 GiB`, scaling `PageCache` to `45%` on `4–16 GiB` and
-///   `65%` on `>= 16 GiB`).
+/// - Normal mode calls `BudgetShares::resolve_adaptive`. Serverless and budgets
+///   below 4 GiB keep their fixed shares. Page cache grows to at most 45% in
+///   the middle tier and 65% in the large tier after the arena floor is met.
 /// - Rollback mode (`REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`): calls
 ///   `BudgetShares::resolve` (`20%` default / `2.5%` serverless).
 pub fn resolve_boot_memory_shares(
@@ -787,11 +787,9 @@ mod tests {
             plan.replication_wal_buffer_bytes,
             ((16 * GIB) / 10) as usize
         );
-        assert_eq!(plan.page_cache_budget_bytes, ((16 * GIB) / 10_000) * 6_500);
-        assert_eq!(
-            plan.query_l2_cache_budget_bytes,
-            ((16 * GIB) / 10_000) * 1_500
-        );
+        // 65% and 15%, less the room that new rows keep from below 16 GiB.
+        assert_eq!(plan.page_cache_budget_bytes, 9_964_318_800);
+        assert_eq!(plan.query_l2_cache_budget_bytes, 1_717_986_000);
         assert_eq!(plan.cluster_shipper_concurrency, 16);
         assert_eq!(plan.readahead_distance, 24);
         assert_eq!(plan.combine_distance, 32);
@@ -877,7 +875,8 @@ mod tests {
         );
         assert_eq!(
             plan32.query_l2_cache_budget_bytes,
-            ((32 * GIB) / 10_000) * 1_500
+            // 15%, less the room that new rows keep from below 16 GiB.
+            4_466_765_900
         );
         assert_eq!(plan32.replication_wal_buffer_bytes, (2 * GIB) as usize);
         assert_eq!(
@@ -998,6 +997,60 @@ mod tests {
     fn background_thread_priority_helper_never_panics() {
         let handle = std::thread::spawn(apply_background_thread_priority);
         let _ = handle.join().expect("thread joined cleanly");
+    }
+
+    #[test]
+    fn adaptive_cache_and_arena_follow_boot_overrides_and_pressure() {
+        use crate::storage::memory_pools::{BudgetShares, MemoryAccounting, MemoryPool};
+
+        let profile = DeployProfile::Cluster;
+        for (gib, arena, slots) in [
+            (4, 1_717_984_000, 78_643),
+            (16, 3_435_972_000, 608_173),
+            (32, 3_435_972_000, 1_363_148),
+            (64, 5_497_557_600, 2_726_297),
+        ] {
+            let b = budget(gib * GIB);
+            let storage = StorageHardwareProbe {
+                fs: FsProfile::from_linux_magic(0xEF53, 4096),
+                tier: StorageTier::Nvme,
+                baseline_fsync_us: 150,
+                hw_queues: 16,
+                available_disk_bytes: 512 * GIB,
+            };
+            let env = HardwareEnvelope::from_parts(8.0, CpuQuotaSource::Host, 8, b, storage);
+            let plan = env.derive_tuning_plan(profile);
+            let capacity =
+                |pages, off| resolve_page_cache_construction_slots(b, profile, &plan, pages, off);
+            let shares = resolve_boot_memory_shares_with_flag(b, profile, false);
+            assert_eq!(shares.share_bytes(MemoryPool::SegmentArena), arena);
+            assert_eq!(shares.page_cache_slots(), slots);
+            assert_eq!(capacity(None, false), slots);
+            let legacy = BudgetShares::resolve(b, profile);
+            assert_eq!(
+                resolve_boot_memory_shares_with_flag(b, profile, true),
+                legacy
+            );
+            assert_eq!(capacity(None, true), legacy.page_cache_slots());
+            let max_pages = usize::try_from(shares.total_share_bytes() / 16_384).unwrap();
+            for off in [true, false] {
+                assert_eq!(capacity(Some(512), off), 512);
+                assert_eq!(capacity(Some(usize::MAX), off), max_pages);
+            }
+
+            let accounting = MemoryAccounting::from_shares(b, shares);
+            let usable = b.resolved_bytes - accounting.elastic_reserve_bytes();
+            assert!(usable <= shares.total_share_bytes());
+            assert!(!accounting.try_borrow_elastic(MemoryPool::SegmentArena, usable + 1));
+            accounting.apply_governor_posture(3_000, true);
+            assert!(!accounting.try_borrow_elastic(MemoryPool::SegmentArena, 1));
+            for quarters in [4, 3, 2, 1, 4] {
+                accounting.set_working_set_quarters(quarters);
+                assert_eq!(accounting.working_set_target(arena), arena * quarters / 4);
+                let pages = slots as u64;
+                assert_eq!(accounting.working_set_target(pages), pages * quarters / 4);
+            }
+        }
     }
 
     #[test]

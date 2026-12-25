@@ -1,7 +1,6 @@
 use super::*;
+use crate::storage::unified::store::PHYSICAL_METADATA_KEY;
 use crate::storage::unified::SegmentManager;
-
-const PHYSICAL_METADATA_KEY: &str = "physical";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CatalogPublication {
@@ -1858,6 +1857,87 @@ fn current_unix_ms() -> u64 {
 #[cfg(test)]
 mod catalog_observation_tests {
     use super::*;
+
+    /// The version that wrote a database must still open it after this version
+    /// refused it, also when a kill left changes only in the log.
+    #[test]
+    #[cfg(unix)]
+    fn unreadable_collection_models_are_refused_before_recovery_writes() {
+        let options = |path: &Path| {
+            RedDBOptions::persistent(path)
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("paged profile")
+        };
+        let files = |directory: &Path| {
+            std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file())
+                .map(|path| {
+                    let name = path.file_name().unwrap().to_os_string();
+                    (name, std::fs::read(path).unwrap())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        for (model, in_pages) in [
+            ("mixed", true),
+            ("mixed", false),
+            ("future", true),
+            ("future", false),
+        ] {
+            let live = tempfile::tempdir().unwrap();
+            let killed = tempfile::tempdir().unwrap();
+            let runtime = crate::RedDBRuntime::with_options(options(&live.path().join("data.rdb")))
+                .expect("runtime");
+            runtime
+                .execute_query("CREATE TABLE odd (id INTEGER)")
+                .expect("table");
+            let store = runtime.db().store();
+            let Some(Value::Text(document)) = store
+                .try_get_storage_metadata(PHYSICAL_METADATA_KEY)
+                .unwrap()
+            else {
+                panic!("no metadata record");
+            };
+            let changed = document.replace(
+                "\"declared_model\":\"table\"",
+                &format!("\"declared_model\":\"{model}\""),
+            );
+            assert_ne!(changed, *document);
+            store
+                .try_set_storage_metadata(
+                    PHYSICAL_METADATA_KEY,
+                    &crate::serde_json::Value::String(changed),
+                )
+                .unwrap();
+            if in_pages {
+                store.persist().unwrap();
+            }
+            store
+                .try_set_config_tree("later", &crate::json!({ "change": 1 }))
+                .unwrap();
+            for (name, bytes) in files(live.path()) {
+                std::fs::write(killed.path().join(name), bytes).unwrap();
+            }
+
+            let before = files(killed.path());
+            let error = crate::RedDBRuntime::with_options(options(&killed.path().join("data.rdb")))
+                .err()
+                .expect("unreadable model")
+                .to_string();
+            assert!(error.contains(model), "{error}");
+            assert!(model != "mixed" || error.contains("odd"), "{error}");
+            let after = files(killed.path());
+            for (name, bytes) in &before {
+                // Names the pages to load first. It holds no data.
+                if name.to_string_lossy().ends_with(".warmup") {
+                    continue;
+                }
+                assert!(after.get(name) == Some(bytes), "{model}: {name:?} changed");
+            }
+        }
+    }
 
     #[test]
     fn reopen_recovers_only_proven_stale_native_summaries() {

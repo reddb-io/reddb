@@ -59,79 +59,81 @@ impl RedDBRuntime {
         }
 
         // Audit emit (printed; structured emission is Agent #4's lane).
-        let mut applied = 0usize;
-        for obj in &stmt.objects {
-            let resource = match stmt.object_kind {
-                GrantObjectKind::Table => Resource::Table {
-                    schema: obj.schema.clone(),
-                    table: obj.name.clone(),
-                },
-                GrantObjectKind::Schema => Resource::Schema(obj.name.clone()),
-                GrantObjectKind::Database => Resource::Database,
-                GrantObjectKind::Function => Resource::Function {
-                    schema: obj.schema.clone(),
-                    name: obj.name.clone(),
-                },
-            };
-            for principal in &stmt.principals {
-                let p = match principal {
-                    GrantPrincipalRef::Public => GrantPrincipal::Public,
-                    GrantPrincipalRef::Group(g) => GrantPrincipal::Group(g.clone()),
-                    GrantPrincipalRef::User { tenant, name } => {
-                        GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
-                    }
-                };
-                // The grant lives in the session's tenant. `AuthStore::grant`
-                // checks the recipient and what the granter may pass on.
-                auth_store
-                    .grant_with_columns(
-                        &granter,
-                        granter_role,
-                        p.clone(),
-                        resource.clone(),
-                        actions.clone(),
-                        stmt.with_grant_option,
-                        tenant.clone(),
-                        stmt.columns.clone(),
-                    )
-                    .map_err(|e| RedDBError::Query(e.to_string()))?;
-
-                // IAM policy translation: every GRANT also lands as a
-                // synthetic `_grant_<id>` policy attached to the
-                // principal so the new evaluator sees it.
-                if let Some(policy) =
-                    grant_to_iam_policy(&p, &resource, &actions, tenant.as_deref())
-                {
-                    let pid = policy.id.clone();
-                    auth_store
-                        .put_policy_internal(policy)
-                        .map_err(|e| RedDBError::Query(e.to_string()))?;
-                    let attachment = match &p {
-                        GrantPrincipal::User(uid) => {
-                            crate::auth::store::PrincipalRef::User(uid.clone())
-                        }
-                        GrantPrincipal::Group(group) => {
-                            crate::auth::store::PrincipalRef::Group(group.clone())
-                        }
-                        GrantPrincipal::Public => crate::auth::store::PrincipalRef::Group(
-                            crate::auth::store::PUBLIC_IAM_GROUP.to_string(),
-                        ),
+        let applied = auth_store
+            .as_one_change(|| {
+                let mut applied = 0usize;
+                for obj in &stmt.objects {
+                    let resource = match stmt.object_kind {
+                        GrantObjectKind::Table => Resource::Table {
+                            schema: obj.schema.clone(),
+                            table: obj.name.clone(),
+                        },
+                        GrantObjectKind::Schema => Resource::Schema(obj.name.clone()),
+                        GrantObjectKind::Database => Resource::Database,
+                        GrantObjectKind::Function => Resource::Function {
+                            schema: obj.schema.clone(),
+                            name: obj.name.clone(),
+                        },
                     };
-                    auth_store
-                        .attach_policy(attachment, &pid)
-                        .map_err(|e| RedDBError::Query(e.to_string()))?;
-                }
-                applied += 1;
-                tracing::info!(
-                    target: "audit",
-                    principal = %granter,
-                    action = "grant",
-                    "GRANT applied"
-                );
-            }
-        }
+                    for principal in &stmt.principals {
+                        let p = match principal {
+                            GrantPrincipalRef::Public => GrantPrincipal::Public,
+                            GrantPrincipalRef::Group(g) => GrantPrincipal::Group(g.clone()),
+                            GrantPrincipalRef::User { tenant, name } => {
+                                GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
+                            }
+                        };
+                        // The grant lives in the session's tenant. `AuthStore::grant`
+                        // checks the recipient and what the granter may pass on.
+                        auth_store.grant_with_columns(
+                            &granter,
+                            granter_role,
+                            p.clone(),
+                            resource.clone(),
+                            actions.clone(),
+                            stmt.with_grant_option,
+                            tenant.clone(),
+                            stmt.columns.clone(),
+                        )?;
 
+                        // IAM policy translation: every GRANT also lands as a
+                        // synthetic `_grant_<id>` policy attached to the
+                        // principal so the new evaluator sees it.
+                        if let Some(policy) =
+                            grant_to_iam_policy(&p, &resource, &actions, tenant.as_deref())
+                        {
+                            let pid = policy.id.clone();
+                            auth_store.put_policy_internal(policy)?;
+                            let attachment = match &p {
+                                GrantPrincipal::User(uid) => {
+                                    crate::auth::store::PrincipalRef::User(uid.clone())
+                                }
+                                GrantPrincipal::Group(group) => {
+                                    crate::auth::store::PrincipalRef::Group(group.clone())
+                                }
+                                GrantPrincipal::Public => crate::auth::store::PrincipalRef::Group(
+                                    crate::auth::store::PUBLIC_IAM_GROUP.to_string(),
+                                ),
+                            };
+                            auth_store.attach_policy(attachment, &pid)?;
+                        }
+                        applied += 1;
+                    }
+                }
+                Ok(applied)
+            })
+            .map_err(|e| RedDBError::Query(e.to_string()));
+
+        // Also after a failure: a read can have used the right meanwhile.
         self.invalidate_result_cache();
+        let applied = applied?;
+        tracing::info!(
+            target: "audit",
+            principal = %granter,
+            action = "grant",
+            targets = applied,
+            "GRANT applied"
+        );
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("GRANT applied to {} target(s)", applied),
@@ -175,58 +177,65 @@ impl RedDBRuntime {
             parsed
         };
 
-        let mut total_removed = 0usize;
-        for obj in &stmt.objects {
-            let resource = match stmt.object_kind {
-                GrantObjectKind::Table => Resource::Table {
-                    schema: obj.schema.clone(),
-                    table: obj.name.clone(),
-                },
-                GrantObjectKind::Schema => Resource::Schema(obj.name.clone()),
-                GrantObjectKind::Database => Resource::Database,
-                GrantObjectKind::Function => Resource::Function {
-                    schema: obj.schema.clone(),
-                    name: obj.name.clone(),
-                },
-            };
-            for principal in &stmt.principals {
-                let p = match principal {
-                    GrantPrincipalRef::Public => GrantPrincipal::Public,
-                    GrantPrincipalRef::Group(g) => GrantPrincipal::Group(g.clone()),
-                    GrantPrincipalRef::User { tenant, name } => {
-                        GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
+        let total_removed = auth_store
+            .as_one_change(|| {
+                let mut total_removed = 0usize;
+                for obj in &stmt.objects {
+                    let resource = match stmt.object_kind {
+                        GrantObjectKind::Table => Resource::Table {
+                            schema: obj.schema.clone(),
+                            table: obj.name.clone(),
+                        },
+                        GrantObjectKind::Schema => Resource::Schema(obj.name.clone()),
+                        GrantObjectKind::Database => Resource::Database,
+                        GrantObjectKind::Function => Resource::Function {
+                            schema: obj.schema.clone(),
+                            name: obj.name.clone(),
+                        },
+                    };
+                    for principal in &stmt.principals {
+                        let p = match principal {
+                            GrantPrincipalRef::Public => GrantPrincipal::Public,
+                            GrantPrincipalRef::Group(g) => GrantPrincipal::Group(g.clone()),
+                            GrantPrincipalRef::User { tenant, name } => {
+                                GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
+                            }
+                        };
+                        let mut removed = auth_store.revoke_with_columns(
+                            &granter,
+                            granter_role,
+                            &p,
+                            &resource,
+                            &actions,
+                            stmt.columns.as_deref(),
+                        )?;
+                        // `Action::Unmask` never synthesizes an IAM policy (see `grant_to_iam_policy`),
+                        // so revoking `UNMASK` must not delete a wildcard `GRANT ALL` IAM policy.
+                        let iam_actions: Vec<Action> = actions
+                            .iter()
+                            .copied()
+                            .filter(|a| *a != Action::Unmask)
+                            .collect();
+                        if !iam_actions.is_empty() {
+                            let policies = auth_store.delete_synthetic_grant_policies(
+                                &p,
+                                &resource,
+                                &iam_actions,
+                                granter.tenant.as_deref(),
+                            )?;
+                            // An older REVOKE can have left the policy behind.
+                            removed = removed.max(policies);
+                        }
+                        total_removed += removed;
                     }
-                };
-                let removed = auth_store
-                    .revoke_with_columns(
-                        &granter,
-                        granter_role,
-                        &p,
-                        &resource,
-                        &actions,
-                        stmt.columns.as_deref(),
-                    )
-                    .map_err(|e| RedDBError::Query(e.to_string()))?;
-                // `Action::Unmask` never synthesizes an IAM policy (see `grant_to_iam_policy`),
-                // so revoking `UNMASK` must not delete a wildcard `GRANT ALL` IAM policy.
-                let iam_actions: Vec<Action> = actions
-                    .iter()
-                    .copied()
-                    .filter(|a| *a != Action::Unmask)
-                    .collect();
-                if !iam_actions.is_empty() {
-                    let _removed_policies = auth_store.delete_synthetic_grant_policies(
-                        &p,
-                        &resource,
-                        &iam_actions,
-                        granter.tenant.as_deref(),
-                    );
                 }
-                total_removed += removed;
-            }
-        }
+                auth_store.delete_unattached_grant_policies(granter.tenant.as_deref())?;
+                Ok(total_removed)
+            })
+            .map_err(|e| RedDBError::Query(e.to_string()));
 
         self.invalidate_result_cache();
+        let total_removed = total_removed?;
         Ok(RuntimeQueryResult::ok_message(
             query.to_string(),
             &format!("REVOKE removed {} grant(s)", total_removed),

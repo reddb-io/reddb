@@ -715,30 +715,40 @@ pub(super) fn publish_commit(
     )?;
     branches::stage_head(&store, &mut publication, connection, branch, commit, None)?;
     if let Some((_, _, Some(state))) = load_workset_state(&store, connection)? {
-        for collection in [vc::CONFLICTS, vc::MERGE_STATE] {
-            if let Some(manager) = store.get_collection(collection) {
-                manager.try_for_each_entity(usize::MAX, |entity| {
-                    if entity.data.as_row().is_some_and(|row| {
-                        row_text(
-                            row,
-                            if collection == vc::CONFLICTS {
-                                "merge_state_id"
-                            } else {
-                                "id"
-                            },
-                        )
-                        .as_deref()
-                            == Some(&state)
-                    }) {
-                        publication.deletes.push((collection.into(), entity.id));
-                    }
-                    true
-                })?;
-            }
-        }
+        stage_end(&store, &mut publication, &state)?;
     }
     store.publish_rows(publication)?;
     runtime.invalidate_result_cache();
+    Ok(())
+}
+
+/// Remove a waiting merge and its conflicts.
+pub(super) fn stage_end(
+    store: &UnifiedStore,
+    publication: &mut RowPublication,
+    state: &str,
+) -> RedDBResult<()> {
+    for collection in [vc::CONFLICTS, vc::MERGE_STATE] {
+        if let Some(manager) = store.get_collection(collection) {
+            manager.try_for_each_entity(usize::MAX, |entity| {
+                if entity.data.as_row().is_some_and(|row| {
+                    row_text(
+                        row,
+                        if collection == vc::CONFLICTS {
+                            "merge_state_id"
+                        } else {
+                            "id"
+                        },
+                    )
+                    .as_deref()
+                        == Some(state)
+                }) {
+                    publication.deletes.push((collection.into(), entity.id));
+                }
+                true
+            })?;
+        }
+    }
     Ok(())
 }
 

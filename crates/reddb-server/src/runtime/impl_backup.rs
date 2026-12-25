@@ -98,16 +98,10 @@ impl RedDBRuntime {
                     .unwrap_or(path);
                 let default_snapshot_prefix =
                     self.inner.db.snapshot().options().default_snapshot_prefix();
-                let default_wal_prefix = self
-                    .inner
-                    .db
-                    .snapshot()
-                    .options()
-                    .default_wal_archive_prefix();
                 let default_head_key = self.inner.db.snapshot().options().default_backup_head_key();
                 let snapshot_prefix =
                     self.config_string("backup.snapshot_prefix", &default_snapshot_prefix);
-                let wal_prefix = self.config_string("wal.archive.prefix", &default_wal_prefix);
+                let wal_prefix = self.wal_archive_prefix();
                 let head_key = self.config_string("backup.head_key", &default_head_key);
                 let timeline_id = self.config_string("timeline.id", "main");
                 let snapshot_key = crate::storage::wal::archive_snapshot(

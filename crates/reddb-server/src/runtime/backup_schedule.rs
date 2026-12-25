@@ -340,8 +340,22 @@ impl RedDBRuntime {
         let options = db.options();
         (
             self.config_string("backup.snapshot_prefix", &options.default_snapshot_prefix()),
-            self.config_string("wal.archive.prefix", &options.default_wal_archive_prefix()),
+            self.wal_archive_prefix(),
         )
+    }
+
+    /// Where backups store the log. Older versions wrote `wal/` into every new
+    /// database, so their log went to the folder where the server was started, or
+    /// to the top of the bucket, and no restore found it. It counts as not set.
+    pub(super) fn wal_archive_prefix(&self) -> String {
+        let db = self.inner.db.snapshot();
+        let default = db.options().default_wal_archive_prefix();
+        let prefix = self.config_string("wal.archive.prefix", &default);
+        if prefix == reddb_file::backup_wal_prefix("") {
+            default
+        } else {
+            prefix
+        }
     }
 
     /// How old the newest backup in the store is, whoever made it.

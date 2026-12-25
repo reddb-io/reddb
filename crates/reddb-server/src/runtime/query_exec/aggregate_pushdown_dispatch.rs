@@ -250,12 +250,15 @@ pub(super) fn try_execute_pushdown_aggregate(
     }
 
     if !elastic_handled {
+        let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
         crate::runtime::function_budget::try_scan_result(
             |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
             |entity| {
                 if !db.entity_visible_at_read(table_name, entity) {
                     return Ok(true);
                 }
+                let row = stored.read(entity);
+                let entity = row.as_ref();
                 if let Some(f) = compiled_filter.as_ref() {
                     if f.try_evaluate(entity)? != CompiledEntityFilterDecision::Match {
                         return Ok(true);

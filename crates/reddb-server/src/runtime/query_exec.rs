@@ -1,6 +1,8 @@
+use super::where_subquery::table_may_read;
 use super::*;
 use crate::storage::query::evaluator;
-use reddb_rql::ast::{BinOp, Expr, SelectItem};
+use reddb_engine::query::parameters::visit_expr;
+use reddb_rql::ast::{BinOp, Expr, SelectItem, EXISTS_EXPR};
 use reddb_rql::sql_lowering::{
     effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
     effective_table_projections,
@@ -34,12 +36,13 @@ mod vector;
 // reaches them via `crate::runtime::query_exec::X` (cross-module path,
 // not just super-path).
 pub(crate) use filter_compiled::{CompiledEntityFilter, CompiledEntityFilterDecision};
+#[cfg(test)]
+pub(crate) use helpers::evaluate_entity_filter;
 pub(crate) use helpers::{
-    bind_typed_filter, bound_table_filter, evaluate_entity_filter,
-    evaluate_entity_filter_result_with_db, evaluate_entity_filter_with_db,
-    extract_entity_id_from_filter, extract_select_column_names, extract_zone_predicates,
-    hash_in_lookup_by_key, hash_in_miss_answers_filter, hash_miss_answers_filter,
-    hide_nested_fields, try_hash_eq_lookup,
+    bind_typed_filter, bound_table_filter, evaluate_entity_filter_result_with_db,
+    evaluate_entity_filter_with_db, evaluate_vector_filter, extract_entity_id_from_filter,
+    extract_select_column_names, extract_zone_predicates, hash_in_lookup_by_key,
+    hash_in_miss_answers_filter, hash_miss_answers_filter, hide_nested_fields, try_hash_eq_lookup,
 };
 pub(super) use hybrid::execute_runtime_hybrid_query;
 pub(crate) use indexed_scan::{lookup_stopped_too_early, try_sorted_index_lookup};
@@ -137,6 +140,13 @@ fn execute_runtime_table_query_materialized_with_exists(
     let effective_filter = effective_table_filter(query);
     let effective_group_by = effective_table_group_by_exprs(query);
     let effective_having = effective_table_having_filter(query);
+    let grouped = has_aggregate_projections(&effective_projections)
+        || !effective_group_by.is_empty()
+        || effective_having.is_some()
+        || !query.grouping_sets.is_empty();
+    validate_sort_keys(&query.order_by, &query.select_items, |name| {
+        grouped || table_may_read(db, query, name)
+    })?;
 
     if !query.grouping_sets.is_empty() {
         return enhanced_select::execute_grouping_sets(db, query, index_store, exists);
@@ -489,6 +499,51 @@ fn keep_named_columns(query: &TableQuery, records: &mut [UnifiedRecord], columns
     }
 }
 
+/// The sort drops a key that it can't compute, without an error. Refuse the
+/// keys that it never can: a window function (B-464), EXISTS (B-458), and an
+/// expression with a name that only the select list has (B-471). Grouping sorts
+/// its own output, so it can read those names.
+fn validate_sort_keys(
+    order_by: &[OrderByClause],
+    items: &[SelectItem],
+    can_read: impl Fn(&str) -> bool,
+) -> RedDBResult<()> {
+    let is_output = |name: &str| {
+        items.iter().any(
+            |item| matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == name),
+        )
+    };
+    let mut refused = None;
+    for key in order_by.iter().filter_map(|clause| clause.expr.as_ref()) {
+        visit_expr(key, &mut |part| match part {
+            Expr::WindowFunctionCall { .. } => {
+                refused = Some(
+                    "a window function in ORDER BY; name it in FROM (SELECT ..., \
+                     ROW_NUMBER() OVER (...) AS r ...) and write ORDER BY r"
+                        .to_string(),
+                );
+            }
+            Expr::FunctionCall { name, .. } if name == EXISTS_EXPR => {
+                refused = Some("EXISTS in ORDER BY; sort by a column or a value".to_string());
+            }
+            Expr::Column {
+                field: FieldRef::TableColumn { table, column },
+                ..
+            } if table.is_empty() && is_output(column) && !can_read(column) => {
+                refused = Some(format!(
+                    "'{column}' from the select list inside an ORDER BY expression; write its \
+                     expression again, or name it in FROM (SELECT ...) and sort the outer SELECT"
+                ));
+            }
+            _ => {}
+        });
+    }
+    match refused {
+        Some(reason) => Err(RedDBError::Query(format!("NOT_YET_SUPPORTED: {reason}"))),
+        None => Ok(()),
+    }
+}
+
 fn validate_projection_functions(items: &[SelectItem]) -> RedDBResult<()> {
     for item in items {
         let SelectItem::Expr { expr, .. } = item else {
@@ -615,7 +670,9 @@ fn resolve_table_row_by_logical_id(
         crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::current_statement()
             .try_resolve_logical_id(&store, table, logical_id)?
     {
-        return Ok(db.entity_visible_at_read(table, &entity).then_some(entity));
+        return Ok(db
+            .entity_visible_at_read(table, &entity)
+            .then(|| super::record_search::StoredRows::of(db, table).read_owned(entity)));
     }
     // Non-TableRow entities (e.g. TimeSeries points, vectors, graph nodes)
     // carry their physical EntityId as `rid` and are skipped by the
@@ -625,7 +682,7 @@ fn resolve_table_row_by_logical_id(
             && db.entity_visible_at_read(table, &entity)
         {
             return Ok(Some(
-                crate::runtime::impl_timeseries::hydrate_timeseries_entity(store.as_ref(), &entity),
+                super::record_search::StoredRows::of(db, table).read_owned(entity),
             ));
         }
     }

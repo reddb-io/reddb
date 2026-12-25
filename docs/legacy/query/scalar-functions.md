@@ -65,13 +65,15 @@ SELECT name, LENGTH(description) AS desc_len FROM products
 | Function | Arguments | Returns | Description |
 |:---------|:----------|:--------|:------------|
 | `ABS(col)` | Integer or Float column | Same type | Absolute value |
-| `ROUND(col)` | Float column | Float | Round to nearest integer |
+| `ROUND(col)` | Float or Decimal column | Same type | Round to nearest integer |
+| `ROUND(col, places)` | Integer, Float or Decimal column; whole number | Same type | Round to that many decimal places; `-2` rounds to hundreds. Halves round away from zero |
 
 ### Examples
 
 ```sql
 SELECT name, ABS(balance) AS abs_balance FROM accounts
 SELECT item, ROUND(price) AS rounded_price FROM products
+SELECT category, ROUND(AVG(price), 2) AS average_price FROM products GROUP BY category
 ```
 
 ---

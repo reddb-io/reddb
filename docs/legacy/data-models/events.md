@@ -126,8 +126,7 @@ Consumers should order by `lsn` within a collection and deduplicate by
 ## Operations
 
 > [!WARNING]
-> **Some changes send no event yet:** an inserted document, an inserted graph node, and
-> `KV DELETE`. The change itself is stored. See the
+> **Some changes send no event yet:** an inserted graph node and `KV DELETE`. The change itself is stored. See the
 > [known issue](../reference/limitations.md#known-issues).
 
 | Operation | Event behavior |
@@ -178,6 +177,15 @@ CREATE TABLE orders (id INT, status TEXT, amount INT)
 CREATE TABLE orders (id INT, status TEXT, amount INT)
   WITH EVENTS TO paid_orders WHERE status = 'paid';
 ```
+
+The condition follows the rules of `WHERE` in a query. For a `DELETE`, it tests the
+row as it was before. It can't have a subquery or a parameter.
+
+If a condition can't be tested, the subscription sends nothing. `red.subscriptions` then shows the reason
+in `filter_error`, and the server log has it too. Drop the subscription and create it
+again.
+
+An event of an inserted document shows its fields next to `body`, as `SELECT *` does.
 
 A collection can have multiple named subscriptions:
 
