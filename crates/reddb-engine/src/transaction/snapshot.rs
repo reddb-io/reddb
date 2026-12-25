@@ -605,9 +605,10 @@ impl SnapshotManager {
         self.await_writers(wait, || self.is_active(xid))
     }
 
-    /// The deletion `xid` marks its rows and waits for the disk, or it has
-    /// ended. In between its rows are live for readers, and whoever wants to
-    /// write one of them waits for the result.
+    /// The deletion or update `xid` marks its rows and waits for the disk, or
+    /// it has ended. In between readers see its old rows, and whoever wants to
+    /// write one of them waits for the result. An update has ended when the
+    /// indexes have its new rows: until then a key looks free.
     pub fn set_confirming(&self, xid: Xid, confirming: bool) {
         let mut all = self.confirming.lock();
         if confirming {
@@ -618,7 +619,7 @@ impl SnapshotManager {
         self.confirming_count.store(all.len(), Ordering::Release);
     }
 
-    /// Waits until the deletion `xid` is on the disk or has failed. Returns at
+    /// Waits until the statement `xid` is on the disk or has failed. Returns at
     /// once for any other transaction. The caller must hold nothing that a
     /// flush of the log needs. Returns whether it had to wait.
     pub fn await_confirmed(&self, xid: Xid) -> bool {
@@ -628,6 +629,10 @@ impl SnapshotManager {
             && self.confirming.lock().contains(&xid)
         {
             waited = true;
+            if !self.is_active(xid) {
+                // Only the entries of its new rows in the indexes are missing.
+                std::thread::yield_now();
+            }
             self.await_finished(xid, std::time::Duration::from_millis(20));
         }
         waited
@@ -1115,6 +1120,7 @@ impl SnapshotManager {
     /// reader's snapshot. An invisible active/newly committed writer still
     /// reserves its key; an aborted creator or completed replacement does not.
     pub fn row_reserves_unique_key(&self, xmin: Xid, xmax: Xid, own_xids: &HashSet<Xid>) -> bool {
+        self.await_confirmed(xmin);
         self.await_confirmed(xmax);
         // Lock-free Dekker pair with `sync_fast_visibility_atomics` (`aborted_count`
         // stored `SeqCst` before `active_count` drops to `0`): if `active_count == 0`

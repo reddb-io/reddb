@@ -570,9 +570,16 @@ impl RedDBRuntime {
             );
         }
 
+        let refreshed = applied
+            .iter()
+            .try_for_each(|item| self.refresh_update_secondary_indexes(item));
         for item in applied {
-            self.refresh_update_secondary_indexes(item)?;
+            if let Some(update) = &item.autocommit_update {
+                update.end_confirming();
+            }
         }
+        self.flush_deferred_cache_invalidation();
+        refreshed?;
 
         drop(topology_guard);
         #[cfg(test)]
@@ -597,22 +604,34 @@ impl RedDBRuntime {
         Ok(lsns)
     }
 
+    /// `unlock_table` releases the row constraint lock of the table. It runs
+    /// before the wait for the disk, once the update is in the log. `None`:
+    /// the statement writes more chunks and keeps its locks for them.
     pub(super) fn persist_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
+        unlock_table: Option<&mut dyn FnMut()>,
     ) -> RedDBResult<()> {
         // A single update can share a WAL append with other callers. A
         // multi-row chunk uses the statement's own capture, preserving writes
         // completed before a later item fails.
         if let [item] = applied {
             if !self.try_publish_grouped_update(item)? {
-                self.persist_applied_entity_mutations(applied)?;
+                self.persist_applied_entity_mutations(applied, unlock_table)?;
             }
         } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
-            self.persist_applied_entity_mutations(applied)?;
+            self.persist_applied_entity_mutations(applied, None)?;
         } else {
-            self.with_deferred_store_wal_for_dml_chunk(|| {
-                self.persist_applied_entity_mutations(applied)
+            // The statement holds the locks of its rows until it has ended.
+            let locked_rows = unlock_table
+                .filter(|_| {
+                    applied.iter().all(|item| {
+                        item.replaced_entity.is_some() && item.autocommit_update.is_some()
+                    })
+                })
+                .map(|unlock_table| (applied[0].collection.as_str(), unlock_table));
+            self.with_deferred_store_wal_for_dml_chunk(locked_rows, || {
+                self.persist_applied_entity_mutations(applied, None)
             })?;
         }
         #[cfg(test)]

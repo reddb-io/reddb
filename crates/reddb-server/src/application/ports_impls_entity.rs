@@ -1491,9 +1491,11 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// `unlock_table`: see [`Self::persist_update_chunk`].
     pub(crate) fn persist_applied_entity_mutations(
         &self,
         applied: &[AppliedEntityMutation],
+        mut unlock_table: Option<&mut dyn FnMut()>,
     ) -> RedDBResult<()> {
         if applied.is_empty() {
             return Ok(());
@@ -1586,14 +1588,26 @@ impl RedDBRuntime {
                         Ok(Some((mut pending, actions))) => {
                             if let Some(update) = &item.autocommit_update {
                                 self.snapshot_manager().note_logged(update.xid);
+                                if unlock_table.is_some() {
+                                    update.begin_confirming();
+                                }
                             }
                             // Release `vault_publication_lock` before awaiting the
                             // embedded group-commit fsync so concurrent autocommit
                             // writers coalesce into one durable WAL publication.
                             drop(publication);
+                            if let Some(unlock_table) = unlock_table.take() {
+                                unlock_table();
+                            }
+                            #[cfg(test)]
+                            self.index_store_ref().mutation_test_hook(
+                                collection,
+                                crate::runtime::MutationTestPhase::WaitingForDisk,
+                            );
                             let res = store.complete_grouped_actions(&mut pending, &actions);
                             if let Err(error) = res {
                                 if let Some(update) = &item.autocommit_update {
+                                    update.end_confirming();
                                     let changed = manager.get_with(old_version.id, |old| {
                                         epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch))
                                             == update.xid
@@ -1933,7 +1947,7 @@ impl RedDBRuntime {
                 .map_or(applied.id, |entity| entity.id)],
         )?;
         let _reservation = self.admit_entity_mutation(&applied)?;
-        self.persist_applied_entity_mutations(std::slice::from_ref(&applied))?;
+        self.persist_applied_entity_mutations(std::slice::from_ref(&applied), None)?;
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             &applied.collection,

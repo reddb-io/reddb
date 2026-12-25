@@ -263,14 +263,20 @@ impl RedDBRuntime {
     /// the version an UPDATE replaces: it never conflicts with its successor.
     ///
     /// The caller holds the exclusive constraint lock until the row it admits
-    /// is in the index.
+    /// is in the index. An `UPDATE` or `DELETE` that waits for the disk has
+    /// released this lock. It keeps its keys, and the look below waits for it.
     fn unique_key_conflict(
         &self,
         index: &RegisteredIndex,
         key: &[u8],
         exclude: Option<EntityId>,
     ) -> RedDBResult<Option<EntityId>> {
-        let (conflict, stale) = self.unique_key_holder(index, key, exclude)?;
+        let (mut conflict, mut stale) = self.unique_key_holder(index, key, exclude)?;
+        if conflict.is_none() && !stale.is_empty() {
+            // One of these rows may have been live when the entries were read.
+            // The row that replaced it is in the index by now.
+            (conflict, stale) = self.unique_key_holder(index, key, exclude)?;
+        }
         // Aborted/obsolete physical entries must not reject a replacement.
         let pocket = index.hash_lookup_name();
         for id in stale {
@@ -410,24 +416,28 @@ impl RedDBRuntime {
             })
             .and_then(|index| Some((self.index_key(&index, fields)?, index)));
         if let Some((key, index)) = candidates {
-            let ids = self
-                .index_store_ref()
-                .hash_lookup(collection, &index.hash_lookup_name(), &key)
-                .map_err(RedDBError::Internal)?;
-            if ids.is_empty() {
-                return Ok(None);
-            }
-            // Only after the probe: it reserves its own workspace, and a scan
-            // allowance held across it would crowd that out under pressure.
-            let (_workspace, read_bytes_max) = self.reserve_index_scan(&manager)?;
-            for id in ids {
-                if let Some(entity) = store.try_get(collection, id, read_bytes_max)? {
-                    if reserves(&entity) {
-                        return Ok(Some(id));
+            // Twice, for a row that is replaced meanwhile: `unique_key_conflict`.
+            let mut seen = Vec::new();
+            loop {
+                let ids = self
+                    .index_store_ref()
+                    .hash_lookup(collection, &index.hash_lookup_name(), &key)
+                    .map_err(RedDBError::Internal)?;
+                if ids == seen {
+                    return Ok(None);
+                }
+                // Only after the probe: it reserves its own workspace, and a scan
+                // allowance held across it would crowd that out under pressure.
+                let (_workspace, read_bytes_max) = self.reserve_index_scan(&manager)?;
+                for &id in ids.iter() {
+                    if let Some(entity) = store.try_get(collection, id, read_bytes_max)? {
+                        if reserves(&entity) {
+                            return Ok(Some(id));
+                        }
                     }
                 }
+                seen = ids.to_vec();
             }
-            return Ok(None);
         }
         let (_workspace, read_bytes_max) = self.reserve_index_scan(&manager)?;
         let mut conflict = None;

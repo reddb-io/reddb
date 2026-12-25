@@ -14,6 +14,7 @@ pub(crate) struct AutocommitUpdate {
     manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
     pub(crate) xid: u64,
     finished: AtomicBool,
+    confirming: AtomicBool,
 }
 
 impl AutocommitUpdate {
@@ -27,12 +28,31 @@ impl AutocommitUpdate {
             manager,
             xid,
             finished: AtomicBool::new(false),
+            confirming: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn commit(&self) {
         if !self.finished.swap(true, Ordering::AcqRel) {
             self.manager.commit(self.xid);
+        }
+    }
+
+    /// Whoever wants to write one of these rows waits from now on. Before the
+    /// lock of the store is free: an `UPDATE` in a transaction holds no row
+    /// lock and must not take them.
+    pub(crate) fn begin_confirming(&self) {
+        if !self.confirming.swap(true, Ordering::AcqRel) {
+            self.manager.set_confirming(self.xid, true);
+        }
+    }
+
+    /// The indexes have the new rows, or the update failed and is undone next.
+    /// Whoever waits may hold the lock of the store: end this before asking
+    /// for it.
+    pub(crate) fn end_confirming(&self) {
+        if self.confirming.swap(false, Ordering::AcqRel) {
+            self.manager.set_confirming(self.xid, false);
         }
     }
 }
@@ -47,6 +67,7 @@ impl std::fmt::Debug for AutocommitUpdate {
 
 impl Drop for AutocommitUpdate {
     fn drop(&mut self) {
+        self.end_confirming();
         if !self.finished.load(Ordering::Acquire) {
             self.manager.rollback(self.xid);
         }

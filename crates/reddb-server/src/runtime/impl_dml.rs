@@ -3296,7 +3296,7 @@ impl RedDBRuntime {
                 }
             }
         }
-        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        let mut constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
 
         // RETURNING wraps the inner executor and uses the touched-id
         // list the inner reports so the post-image reflects exactly
@@ -3306,7 +3306,13 @@ impl RedDBRuntime {
             let mut inner_query = effective_query.clone();
             inner_query.returning = None;
             let (mut response, touched_ids) =
-                self.execute_update_inner_tracked(raw_query, &inner_query, post_image_policy)?;
+                // The rows are read once more below.
+                self.execute_update_inner_tracked(
+                    raw_query,
+                    &inner_query,
+                    post_image_policy,
+                    &mut || (),
+                )?;
 
             let mut snapshots = if matches!(
                 effective_query.target,
@@ -3335,8 +3341,19 @@ impl RedDBRuntime {
             return Ok(response);
         }
 
-        self.execute_update_inner_tracked(raw_query, effective_query, post_image_policy)
-            .map(|(response, _)| response)
+        let mut unlock_table = || {
+            // Under the lock of the store the others would wait all the same.
+            if _branch_publication.is_none() {
+                drop(constraint_guard.take());
+            }
+        };
+        self.execute_update_inner_tracked(
+            raw_query,
+            effective_query,
+            post_image_policy,
+            &mut unlock_table,
+        )
+        .map(|(response, _)| response)
     }
 
     fn try_execute_point_update(
@@ -3376,9 +3393,10 @@ impl RedDBRuntime {
         else {
             return Ok(None);
         };
-        let Some(_point_guard) = constraint_lock.lock_for_point_update() else {
+        let Some(point_guard) = constraint_lock.lock_for_point_update() else {
             return Ok(None);
         };
+        let mut point_guard = Some(point_guard);
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
@@ -3454,6 +3472,7 @@ impl RedDBRuntime {
             &ids,
             Some(&filter),
             topology_guard,
+            &mut || drop(point_guard.take()),
         )?;
         Ok(Some(result))
     }
@@ -3487,6 +3506,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &UpdateQuery,
         post_image_policy: Option<Filter>,
+        unlock_table: &mut dyn FnMut(),
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         self.enforce_claim_order_by_index_gate(query)?;
         let store = self.inner.db.snapshot().store();
@@ -3794,6 +3814,7 @@ impl RedDBRuntime {
                 &ids_to_update,
                 effective_filter.as_ref(),
                 topology_lock.read(),
+                unlock_table,
             )?;
             if query.claim_limit.is_some() {
                 self.record_pending_claim_locks_for_touched_ids(&query.table, &result.1);
@@ -3886,7 +3907,7 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                self.persist_update_chunk(chunk, None)?;
                 published += chunk.len();
             }
             Ok(())
@@ -3978,6 +3999,9 @@ impl RedDBRuntime {
         }
     }
 
+    /// `unlock_table` releases the row constraint lock of the table, see
+    /// [`Self::persist_update_chunk`].
+    #[allow(clippy::too_many_arguments)]
     fn execute_update_inner_tracked_locked(
         &self,
         raw_query: &str,
@@ -3986,6 +4010,7 @@ impl RedDBRuntime {
         ids_to_update: &[EntityId],
         effective_filter: Option<&Filter>,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        unlock_table: &mut dyn FnMut(),
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
@@ -4083,6 +4108,20 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>(),
         )?;
         let affected = applied_chunk.len() as u64;
+        // A new key is in no index before the update is visible. The others
+        // must not look for it until then.
+        let new_keys = compiled_plan.row_touches_unique_columns
+            || compiled_plan.touches_unique_index
+            || compiled_plan
+                .row_contract_plan
+                .as_ref()
+                .is_some_and(|plan| plan.has_expressions);
+        let mut keep_locked = || ();
+        let unlock_table: &mut dyn FnMut() = if new_keys {
+            &mut keep_locked
+        } else {
+            unlock_table
+        };
         let mut published = 0;
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
@@ -4132,7 +4171,12 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                let unlock_table: Option<&mut dyn FnMut()> = if applied_chunk.len() == chunk.len() {
+                    Some(&mut *unlock_table)
+                } else {
+                    None
+                };
+                self.persist_update_chunk(chunk, unlock_table)?;
                 published += chunk.len();
             }
             Ok(())
@@ -5302,6 +5346,7 @@ mod tests {
                 &ids,
                 filter.as_ref(),
                 topology.read(),
+                &mut || (),
             )
             .err()
             .expect("locked recheck must propagate its read failure");
@@ -5316,6 +5361,7 @@ mod tests {
                 &ids,
                 filter.as_ref(),
                 topology.read(),
+                &mut || (),
             )
             .expect("retry locked recheck");
         assert_eq!(retried.0.affected_rows, 2);

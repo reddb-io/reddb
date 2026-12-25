@@ -298,6 +298,22 @@ pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
 }
 
+impl DeferredStoreWalActions {
+    /// Whether these are only new versions of rows of `collection`. An event,
+    /// a queue message or a change of another table makes it false.
+    pub(crate) fn only_write_rows_of(&self, collection: &str) -> bool {
+        let collection = UnifiedStore::canonical_collection(collection);
+        !self.actions.is_empty()
+            && self.actions.iter().all(|action| match action {
+                StoreWalAction::UpsertEntityRecord { collection: of, .. }
+                | StoreWalAction::BulkUpsertEntityRecords { collection: of, .. } => {
+                    UnifiedStore::canonical_collection(of) == collection
+                }
+                _ => false,
+            })
+    }
+}
+
 pub(crate) struct StoreWalCaptureGuard<'a> {
     active: bool,
     session: Option<&'a crate::storage::embedded::EmbeddedCommitSession>,
@@ -5091,28 +5107,6 @@ impl UnifiedStore {
             commit.document_writers.fetch_add(1, Ordering::Relaxed);
             &commit.document_writers
         }))
-    }
-
-    /// Check the actual captured write set and live settings under the same
-    /// publication fence as enqueue. Complex statements keep the usual path.
-    pub(crate) fn can_group_document_insert(
-        &self,
-        table: &str,
-        actions: &DeferredStoreWalActions,
-    ) -> bool {
-        debug_assert!(self
-            .vault_publication_lock
-            .is_exclusively_owned_by_current_thread());
-        matches!(actions.actions.as_slice(),
-            [StoreWalAction::UpsertEntityRecord { collection, .. }]
-            if Self::canonical_collection(collection) == Self::canonical_collection(table))
-            && self.can_use_collection_publication_fence(table)
-            && matches!(
-                self.effective_durability_mode(),
-                DurabilityMode::WalDurableGrouped
-            )
-            && self.collection_async_window_ms(table).is_none()
-            && !DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some())
     }
 
     /// Whether a statement on `collection` may wait for the disk after it has

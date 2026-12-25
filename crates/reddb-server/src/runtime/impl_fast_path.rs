@@ -4700,7 +4700,7 @@ impl RedDBRuntime {
             crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(
                 &plan.manager,
             );
-        let _point_guard = constraint_lock.lock_for_point_update()?;
+        let mut point_guard = Some(constraint_lock.lock_for_point_update()?);
         let topology_lock = idx_store.collection_topology_lock(&plan.table);
         let topology_guard = topology_lock.read();
         if self.ddl_epoch() != plan.ddl_epoch
@@ -5041,9 +5041,18 @@ impl RedDBRuntime {
             ) {
                 Ok(logged) => {
                     snap_mgr.note_logged(xid);
+                    // From here on whoever wants this row or its key waits for
+                    // this update, not for the lock of the table.
+                    snap_mgr.set_confirming(xid, true);
                     drop(publication);
                     match logged {
                         Some((mut pending, actions)) => {
+                            drop(point_guard.take());
+                            #[cfg(test)]
+                            self.index_store_ref().mutation_test_hook(
+                                &plan.table,
+                                super::index_store::MutationTestPhase::WaitingForDisk,
+                            );
                             store.complete_grouped_actions(&mut pending, &actions)
                         }
                         None => Ok(()),
@@ -5053,6 +5062,7 @@ impl RedDBRuntime {
             }
         };
         if let Err(error) = persist_res {
+            snap_mgr.set_confirming(xid, false);
             let _ = self.revive_versioned_update(
                 &plan.table,
                 old_id,
@@ -5064,6 +5074,11 @@ impl RedDBRuntime {
             return Some(Err(RedDBError::Internal(error.to_string())));
         }
 
+        #[cfg(test)]
+        self.index_store_ref().mutation_test_hook(
+            &plan.table,
+            super::index_store::MutationTestPhase::LoggedBeforeCommit,
+        );
         #[cfg(test)]
         if let Some(pause) = FAST_UPDATE_LOGGED.take() {
             pause();
@@ -5098,6 +5113,7 @@ impl RedDBRuntime {
                 );
             }
         }
+        snap_mgr.set_confirming(xid, false);
         drop(topology_guard);
 
         if let Err(err) = self.cdc_emit_with_replaced_id(
