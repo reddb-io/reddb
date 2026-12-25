@@ -3,12 +3,15 @@ use super::*;
 use crate::storage::engine::BTreeCursor;
 use crate::storage::transaction::SnapshotManager;
 use crate::storage::unified::manager::PhysicalScanCursor;
-use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
 use reddb_engine::storage::secondary_index_read::{SecondaryRangeCursor, SECONDARY_KEY_BYTES_MAX};
 
 /// How many of a checkpoint's rows one hold of the publication fence looks at
 /// for versions to remove. About half of them are, after updates.
 const CHECKPOINT_ROWS_PER_SLICE: usize = 256;
+
+/// The same while a checkpoint holds every writer: enough rows for one log
+/// record, few enough to end in time.
+const STOPPED_WRITERS_ROWS_PER_SLICE: usize = 2_048;
 
 /// How long the removal waits for a read of the collection while a checkpoint
 /// holds every writer. Long enough for a read of one row, not for a scan.
@@ -671,13 +674,13 @@ impl UnifiedStore {
     /// the copy would write every replaced version of them, and only the slow
     /// walk of the background cleanup would find these again.
     ///
-    /// With `writers_stopped` the caller holds the publication lock and
-    /// everybody waits for it: as few log records as possible, and a scan
-    /// isn't waited for and keeps its versions.
+    /// With `until` the caller holds the publication lock and everybody waits
+    /// for it: few log records, a scan isn't waited for and keeps its versions,
+    /// and at that time the removal ends.
     pub(crate) fn remove_dead_versions_before_checkpoint(
         &self,
         collection: &str,
-        writers_stopped: bool,
+        until: Option<std::time::Instant>,
         snapshots: &SnapshotManager,
         mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
         mut never_committed: impl FnMut(&str, &[EntityId]),
@@ -693,14 +696,14 @@ impl UnifiedStore {
             .and_then(|version| manager.checkpoint_mutations_since(&version.segments));
         let mut whole = changed.is_none().then(|| manager.physical_scan_cursor());
         let changed = changed.unwrap_or_default();
-        let (slice, walk_wait) = if writers_stopped {
-            (CHECKPOINT_MUTATIONS_MAX, STOPPED_WRITERS_WALK_WAIT)
+        let (slice, walk_wait) = if until.is_some() {
+            (STOPPED_WRITERS_ROWS_PER_SLICE, STOPPED_WRITERS_WALK_WAIT)
         } else {
             (CHECKPOINT_ROWS_PER_SLICE, MAINTENANCE_WALK_WAIT)
         };
         let mut listed = changed.chunks(slice);
         let mut removed = 0;
-        loop {
+        while until.is_none_or(|until| std::time::Instant::now() < until) {
             let scanned;
             let ids = match &mut whole {
                 Some(scan) if scan.finished() => break,

@@ -257,6 +257,10 @@ mod tests {
 
     /// Tables `a` and `b` of 3,000 rows, saved once.
     fn two_saved_tables(directory: &std::path::Path) -> RedDBRuntime {
+        saved_tables(directory, 3_000)
+    }
+
+    fn saved_tables(directory: &std::path::Path, rows: usize) -> RedDBRuntime {
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.join("versions.rdb"))
                 .with_memory_budget(1024 * 1024 * 1024)
@@ -271,13 +275,15 @@ mod tests {
                     "CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"
                 ))
                 .expect("table");
-            let rows: Vec<String> = (0..3_000).map(|id| format!("({id}, 7)")).collect();
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO {table} (id, n) VALUES {}",
-                    rows.join(",")
-                ))
-                .expect("rows");
+            let rows: Vec<String> = (0..rows).map(|id| format!("({id}, 7)")).collect();
+            for rows in rows.chunks(3_000) {
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO {table} (id, n) VALUES {}",
+                        rows.join(",")
+                    ))
+                    .expect("rows");
+            }
         }
         runtime.checkpoint().expect("first save");
         runtime
@@ -389,12 +395,14 @@ mod tests {
     }
 
     /// Without the worker, and with it when memory is short, a statement
-    /// takes the save itself. These saves wrote every replaced version, and
-    /// the file grew with each `UPDATE`.
+    /// takes the save itself once a large table has changed enough. These saves
+    /// wrote every replaced version, and the file grew with each `UPDATE`.
     #[test]
     fn a_save_that_a_statement_takes_writes_no_replaced_version() {
+        // From 32,768 rows on a table asks for a save by itself.
+        const ROWS: usize = 34_000;
         let directory = tempfile::tempdir().expect("directory");
-        let runtime = two_saved_tables(directory.path());
+        let runtime = saved_tables(directory.path(), ROWS);
         for value in 1..=40 {
             change_both(&runtime, value);
         }
@@ -402,8 +410,8 @@ mod tests {
         // when a list of 16,384 changes is full.
         for table in ["a", "b"] {
             let left = versions(&runtime, table);
-            assert!(left < 3_000 + 16_384, "{left} versions of {table}");
-            assert_eq!(total(&runtime, table), "50700");
+            assert!(left < ROWS + 16_384, "{left} versions of {table}");
+            assert_eq!(total(&runtime, table), "267700");
         }
     }
 

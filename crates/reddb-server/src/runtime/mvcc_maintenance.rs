@@ -22,6 +22,27 @@ pub(super) struct MvccMaintenance {
 /// a small part of the time at most.
 const RECLAIM_CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
 
+/// The longest that a checkpoint removes dead versions while every writer
+/// waits for it, for all tables together. After a `DELETE` of a whole table
+/// nobody waits until each of its rows is removed: the rest is written with the
+/// mark of its end, and the background cleanup removes it.
+#[cfg(not(test))]
+fn stopped_writers_removal_max() -> Duration {
+    Duration::from_millis(500)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test build removes too slowly for the limit of a server.
+    static REMOVAL_MAX: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::from_secs(300)) };
+}
+
+#[cfg(test)]
+fn stopped_writers_removal_max() -> Duration {
+    REMOVAL_MAX.with(std::cell::Cell::get)
+}
+
 impl RedDBRuntime {
     /// Foreground pressure and the periodic worker share one paced cursor.
     /// Never wait behind another collector while a mutation holds row locks.
@@ -186,9 +207,10 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         let started = Instant::now();
+        let until = writers_stopped.then(|| started + stopped_writers_removal_max());
         let mut removed = 0;
         for collection in store.collections_changed_since_checkpoint() {
-            removed += self.remove_dead_versions_of(&store, &collection, writers_stopped);
+            removed += self.remove_dead_versions_of(&store, &collection, until);
         }
         tracing::debug!(
             target: "reddb::checkpoint",
@@ -203,11 +225,11 @@ impl RedDBRuntime {
         &self,
         store: &crate::storage::UnifiedStore,
         collection: &str,
-        writers_stopped: bool,
+        until: Option<Instant>,
     ) -> usize {
         match store.remove_dead_versions_before_checkpoint(
             collection,
-            writers_stopped,
+            until,
             &self.snapshot_manager(),
             |collection| {
                 self.mvcc_vacuum_cutoff_xid_for(collection)
@@ -346,6 +368,10 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
+        // A save removes dead rows too. This is about those that it leaves.
+        runtime
+            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
+            .unwrap();
         runtime
             .execute_query("CREATE TABLE paced_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
@@ -1160,6 +1186,60 @@ mod tests {
             result.result.records[0].get("n").unwrap().display_string(),
             statement.to_string()
         );
+    }
+
+    /// While the writers wait, the removal ends in time. What it leaves is
+    /// saved with the mark of its end, and a later pass removes it.
+    #[test]
+    fn a_save_does_not_hold_the_writers_for_every_dead_row() {
+        const ROWS: usize = 6_000;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("limit.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE gone (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let values = (0..ROWS)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!("INSERT INTO gone (id, n) VALUES {values}"))
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        runtime
+            .execute_query("DELETE FROM gone WHERE id >= 10")
+            .unwrap();
+        let rows = || {
+            let result = runtime
+                .execute_query("SELECT COUNT(*) AS n FROM gone")
+                .unwrap();
+            result.result.records[0].get("n").unwrap().display_string()
+        };
+        let stored = || {
+            let store = runtime.db().store();
+            store.get_collection("gone").unwrap().count()
+        };
+
+        super::REMOVAL_MAX.with(|max| max.set(std::time::Duration::ZERO));
+        runtime.checkpoint().unwrap();
+        assert_eq!(rows(), "10");
+        assert_eq!(stored(), ROWS, "the save did not end its removal in time");
+
+        super::REMOVAL_MAX.with(|max| max.set(std::time::Duration::from_secs(300)));
+        for _ in 0..10_000 {
+            if stored() == 10 {
+                break;
+            }
+            runtime.try_reclaim_history_tick();
+        }
+        assert_eq!(rows(), "10");
+        assert_eq!(stored(), 10);
     }
 
     /// The next save has a log record for every changed row, up to a limit for

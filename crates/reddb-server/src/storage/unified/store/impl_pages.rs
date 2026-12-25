@@ -7437,6 +7437,9 @@ mod checkpoint_work_tests {
             }
             if case == "overflow" {
                 snapshots.rollback(xid);
+                // Otherwise the save removes the rows of the ended transaction.
+                rt.execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
+                    .unwrap();
             }
             if case == "vault" {
                 store
