@@ -3960,6 +3960,7 @@ impl RedDBRuntime {
                 Ok(QueryExpr::Table(table))
             }
             QueryExpr::Join(mut join) => {
+                self.refuse_outer_names_in_joined_selects(&join)?;
                 super::where_subquery::name_join_sides(&mut join);
                 join.left = Box::new(self.resolve_select_expr_subqueries(*join.left, frame)?);
                 join.right = Box::new(self.resolve_select_expr_subqueries(*join.right, frame)?);
