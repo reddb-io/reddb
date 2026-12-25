@@ -6,7 +6,7 @@
 #[allow(dead_code)]
 mod support;
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -32,7 +32,10 @@ fn run_bootstrap(args: &[&str], password: Option<&str>) -> (i32, String, String)
     let mut child = cmd.spawn().expect("spawn red bootstrap");
     if let Some(pw) = password {
         let stdin = child.stdin.as_mut().expect("stdin");
-        writeln!(stdin, "{pw}").unwrap();
+        // A run that is refused ends without reading the password.
+        if let Err(error) = writeln!(stdin, "{pw}") {
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
+        }
     }
     drop(child.stdin.take());
     let out = child.wait_with_output().expect("wait red bootstrap");

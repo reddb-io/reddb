@@ -25,13 +25,14 @@
 //! fallback to the old heuristic path — so adding new stats is strictly
 //! additive.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::cost::{ColumnStats, TableStats};
 use super::histogram::{Histogram, MostCommonValues};
-use super::stats_catalog::load_persisted_stats;
+use super::stats_catalog::{load_table_stats, PersistedTableStats};
 use crate::storage::index::{IndexRegistry, IndexScope, IndexStats};
+use crate::storage::UnifiedStore;
 
 /// Read-only interface the planner uses to look up storage statistics.
 ///
@@ -209,96 +210,37 @@ impl StatsProvider for StaticProvider {
     }
 }
 
-/// [`StatsProvider`] backed by a [`crate::api::CatalogSnapshot`].
+/// [`StatsProvider`] backed by the database. It reads the statistics of a table
+/// when the planner asks for that table, and keeps them as long as it lives, so
+/// one statement sees one state. Other tables cost nothing.
 ///
-/// Provides real row counts to the cost estimator without requiring a
-/// live `RedDB` reference in the planner's inner loops. Build once per
-/// query from `db.catalog_snapshot()` and wrap in `Arc`.
+/// It knows no indexes: see [`RegistryProvider`].
 pub struct CatalogStatsProvider {
-    tables: HashMap<String, TableStats>,
-    histograms: HashMap<(String, String), Histogram>,
-    mcvs: HashMap<(String, String), MostCommonValues>,
+    store: Arc<UnifiedStore>,
+    tables: parking_lot::Mutex<HashMap<String, Arc<PersistedTableStats>>>,
 }
 
 impl CatalogStatsProvider {
-    /// Build a provider from a catalog snapshot.  Only `row_count` and a
-    /// minimal `page_count` estimate are populated — index stats still come
-    /// from [`RegistryProvider`] or remain `None`.
-    pub fn from_catalog(snapshot: &crate::api::CatalogSnapshot) -> Self {
-        const AVG_ROW_SIZE: u32 = 128;
-        const ROWS_PER_PAGE: u64 = 100;
-        let tables = snapshot
-            .stats_by_collection
-            .iter()
-            .map(|(name, cstats)| {
-                let row_count = cstats.entities as u64;
-                let stats = TableStats {
-                    row_count,
-                    avg_row_size: AVG_ROW_SIZE,
-                    page_count: (row_count / ROWS_PER_PAGE).max(1),
-                    columns: vec![],
-                };
-                (name.clone(), stats)
-            })
-            .collect();
-        Self {
-            tables,
-            histograms: HashMap::new(),
-            mcvs: HashMap::new(),
-        }
-    }
-
-    /// Build a provider from the live database, overlaying persisted
-    /// `red.query.stats_catalog` column statistics onto the catalog's fresh row counts.
     pub fn from_db(db: &crate::storage::RedDB) -> Self {
-        let mut provider = Self::from_catalog(&db.catalog_snapshot());
-        let persisted = load_persisted_stats(&db.store(), &db.catalog_snapshot());
-        for (table, stats) in persisted.tables {
-            provider
-                .tables
-                .entry(table)
-                .and_modify(|current| {
-                    current.avg_row_size = stats.avg_row_size;
-                    current.page_count = stats.page_count.max(current.page_count);
-                    current.columns = merge_persisted_columns(&current.columns, &stats.columns);
-                })
-                .or_insert(stats);
-        }
-        provider.histograms = persisted.histograms;
-        provider.mcvs = persisted.mcvs;
-        provider
-    }
-}
-
-fn merge_persisted_columns(current: &[ColumnStats], persisted: &[ColumnStats]) -> Vec<ColumnStats> {
-    let current_by_name: HashMap<&str, &ColumnStats> = current
-        .iter()
-        .map(|column| (column.name.as_str(), column))
-        .collect();
-    let mut merged = Vec::with_capacity(current.len().max(persisted.len()));
-    let mut seen = HashSet::new();
-
-    for column in persisted {
-        let mut merged_column = column.clone();
-        if let Some(current_column) = current_by_name.get(merged_column.name.as_str()) {
-            merged_column.has_index = current_column.has_index;
-        }
-        seen.insert(merged_column.name.clone());
-        merged.push(merged_column);
-    }
-
-    for column in current {
-        if seen.insert(column.name.clone()) {
-            merged.push(column.clone());
+        Self {
+            store: db.store(),
+            tables: Default::default(),
         }
     }
 
-    merged
+    fn table(&self, table: &str) -> Arc<PersistedTableStats> {
+        if let Some(stats) = self.tables.lock().get(table) {
+            return Arc::clone(stats);
+        }
+        let stats = Arc::new(load_table_stats(&self.store, table));
+        let mut tables = self.tables.lock();
+        Arc::clone(tables.entry(table.to_string()).or_insert(stats))
+    }
 }
 
 impl StatsProvider for CatalogStatsProvider {
     fn table_stats(&self, table: &str) -> Option<TableStats> {
-        self.tables.get(table).cloned()
+        self.table(table).table.clone()
     }
 
     fn index_stats(&self, _table: &str, _column: &str) -> Option<IndexStats> {
@@ -306,15 +248,11 @@ impl StatsProvider for CatalogStatsProvider {
     }
 
     fn column_histogram(&self, table: &str, column: &str) -> Option<Histogram> {
-        self.histograms
-            .get(&(table.to_string(), column.to_string()))
-            .cloned()
+        self.table(table).histograms.get(column).cloned()
     }
 
     fn column_mcv(&self, table: &str, column: &str) -> Option<MostCommonValues> {
-        self.mcvs
-            .get(&(table.to_string(), column.to_string()))
-            .cloned()
+        self.table(table).mcvs.get(column).cloned()
     }
 }
 

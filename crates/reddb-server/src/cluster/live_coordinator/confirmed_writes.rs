@@ -514,11 +514,10 @@ async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
             refused.first(),
             cluster.owner(),
         );
-        let owner = NODES.iter().position(|node| *node == owner).unwrap();
-        lost += usize::from(!missing[owner].is_empty());
+        lost += usize::from(!settled || missing.iter().any(|ids| !ids.is_empty()));
         cluster.stop().await;
     }
-    println!("SUM load: {lost} rounds with a new owner without a confirmed row");
+    println!("SUM load: {lost} rounds lost rows or ended with different copies");
     assert_eq!(lost, 0);
 }
 

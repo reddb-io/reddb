@@ -66,6 +66,7 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
+        self.check_policy_reads_no_dropped_column(&decoded)?;
         let mut definitions = stored_definitions(&store, &policy.table)?;
         definitions.insert(policy.name.clone(), sql.to_owned());
         self.require_application_rls_policy(&policy.table)?;

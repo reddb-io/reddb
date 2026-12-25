@@ -1,12 +1,9 @@
-use crate::catalog::{CatalogModelSnapshot, CollectionModel};
+use crate::catalog::CollectionModel;
+use crate::storage::RedDB;
 use crate::{RedDBError, RedDBResult};
 
-pub(crate) fn resolve(name: &str, snapshot: &CatalogModelSnapshot) -> RedDBResult<CollectionModel> {
-    snapshot
-        .collections
-        .iter()
-        .find(|collection| collection.name == name)
-        .map(|collection| collection.declared_model.unwrap_or(collection.model))
+pub(crate) fn resolve(name: &str, db: &RedDB) -> RedDBResult<CollectionModel> {
+    db.collection_model(name)
         .ok_or_else(|| RedDBError::NotFound(format!("collection '{name}' not found")))
 }
 

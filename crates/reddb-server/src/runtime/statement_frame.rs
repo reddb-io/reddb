@@ -442,7 +442,14 @@ pub(super) struct PreparedStatement {
 /// What a statement holds while it runs. The masks go before the lock.
 pub(super) struct DispatchGuards {
     _masking: Option<super::masking::ActiveMaskingGuard>,
-    _lock: Option<crate::runtime::locking::LockerGuard>,
+    lock: Option<crate::runtime::locking::LockerGuard>,
+}
+
+impl DispatchGuards {
+    /// The lock alone, for a statement that gives it back before its end.
+    pub(super) fn take_lock(&mut self) -> Option<crate::runtime::locking::LockerGuard> {
+        self.lock.take()
+    }
 }
 
 // Every statement returns one by value and matches on it at once, so the size
@@ -1053,7 +1060,7 @@ impl StatementExecutionFrame {
         };
         Ok(DispatchPreparation::Proceed(DispatchGuards {
             _masking: masking,
-            _lock: lock,
+            lock,
         }))
     }
 

@@ -1194,7 +1194,7 @@ impl RedDBRuntime {
         let query_audit_plan = query_audit_plan(&expr);
 
         let query_audit_started = std::time::Instant::now();
-        let _lock_guard = match frame.prepare_dispatch(self, query, &expr) {
+        let mut guards = match frame.prepare_dispatch(self, query, &expr) {
             Ok(super::statement_frame::DispatchPreparation::Proceed(guard)) => guard,
             Ok(super::statement_frame::DispatchPreparation::ShortCircuit(result)) => {
                 if let Some(plan) = &query_audit_plan {
@@ -1591,7 +1591,9 @@ impl RedDBRuntime {
                 self.execute_drop_collection(query, drop_collection)
             }
             QueryExpr::Truncate(ref truncate) => self.execute_truncate(query, truncate),
-            QueryExpr::AlterTable(ref alter) => self.execute_alter_table(query, alter),
+            QueryExpr::AlterTable(ref alter) => {
+                self.execute_alter_table(query, alter, guards.take_lock())
+            }
             QueryExpr::CreateVcsRef(ref create) => self.execute_create_vcs_ref(query, create),
             QueryExpr::DropVcsRef(ref drop_ref) => self.execute_drop_vcs_ref(query, drop_ref),
             QueryExpr::ForkStore(ref fork) => self.execute_fork_store(query, fork),
@@ -3419,12 +3421,10 @@ impl RedDBRuntime {
                 );
             }
         }
-        let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
-        let Some(found) = snapshot.collections.iter().find(|c| c.name == name) else {
+        let Some(mut actual_model) = self.inner.db.snapshot().collection_model(name) else {
             return Ok(());
         };
-        let mut actual_model = found.declared_model.unwrap_or(found.model);
-        if found.declared_model.is_none() && actual_model != expected_model {
+        if actual_model != expected_model {
             // Another client may just be creating it, with the store lock.
             let store = self.inner.db.snapshot().store();
             let _created = (!publication_fence::held_by_current_thread())

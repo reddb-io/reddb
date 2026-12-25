@@ -31,7 +31,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
+use super::entity::{
+    CrossRef, EntityData, EntityId, EntityKind, EntityKinds, RefType, UnifiedEntity,
+};
 use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataStorage};
 use super::segment_graph_index::SegmentGraphIndex;
 use super::segment_key_lookup::SegmentKeyLookup;
@@ -576,6 +578,15 @@ impl RowCount {
     }
 }
 
+/// What the entities in memory show of their collection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidentSummary {
+    pub kinds: EntityKinds,
+    pub cross_refs: usize,
+    /// How many entities had to be visited for it.
+    pub visited: usize,
+}
+
 /// The sealed part of a collection's count. The writable segment maintains its
 /// contribution under its existing writer lock. Sealing transfers it once.
 #[derive(Default)]
@@ -650,6 +661,10 @@ pub struct GrowingSegment {
     /// Conservative physical presence, independent of kind_index and MVCC.
     /// Bits only accumulate; unrestricted mutable access sets both bits.
     graph_kind_mask: u8,
+    /// The kinds, and whether there was a cross reference, of all entities that
+    /// have ever been here. A deletion takes nothing back.
+    kinds_seen: EntityKinds,
+    cross_ref_seen: bool,
     /// Retains every physical graph version until physical reclamation.
     graph_read_index: parking_lot::RwLock<Option<SegmentGraphIndex>>,
     graph_read_index_bytes: AtomicU64,
@@ -780,12 +795,36 @@ impl GrowingSegment {
         self.graph_kind_mask & kind.mask() != 0
     }
 
-    fn observe_graph_kind(&mut self, kind: &EntityKind) {
+    /// The entities are all of the same kind.
+    fn observe_kind(&mut self, entities: &[UnifiedEntity]) {
+        let kind = &entities[0].kind;
         self.graph_kind_mask |= match kind {
             EntityKind::GraphNode(_) => GraphEntityKind::Node.mask(),
             EntityKind::GraphEdge(_) => GraphEntityKind::Edge.mask(),
             _ => 0,
         };
+        self.kinds_seen.insert(EntityKinds::of(kind));
+        self.cross_ref_seen |= entities
+            .iter()
+            .any(|entity| !entity.cross_refs().is_empty());
+    }
+
+    /// Visits the live entities only if one of them may hold a cross reference,
+    /// or if there have been several kinds.
+    pub(crate) fn add_to_summary(&self, summary: &mut ResidentSummary) {
+        if self.live_entity_count() == 0 {
+            return;
+        }
+        if self.kinds_seen.is_one() && !self.cross_ref_seen {
+            summary.kinds.insert(self.kinds_seen);
+            return;
+        }
+        self.for_each_fast(|entity| {
+            summary.visited += 1;
+            summary.kinds.insert(EntityKinds::of(&entity.kind));
+            summary.cross_refs += entity.cross_refs().len();
+            true
+        });
     }
 
     pub fn scan_cursor(&self) -> SegmentScanCursor {
@@ -1007,6 +1046,8 @@ impl GrowingSegment {
             graph_read_index: parking_lot::RwLock::new(Some(SegmentGraphIndex::default())),
             graph_read_index_bytes: AtomicU64::new(0),
             graph_kind_mask: 0,
+            kinds_seen: EntityKinds::default(),
+            cross_ref_seen: false,
             cross_ref_forward: HashMap::new(),
             cross_ref_reverse: HashMap::new(),
             col_zones: HashMap::new(),
@@ -1235,7 +1276,7 @@ impl GrowingSegment {
         }
         // Record before replacement, including forced sealed updates. Failed
         // updates may leave a false positive, never a false negative.
-        self.observe_graph_kind(&entity.kind);
+        self.observe_kind(std::slice::from_ref(entity));
         let old_included = self.get(entity.id).map(RowCount::includes);
         if let Some(included) = old_included {
             if !self.row_count.unavailable {
@@ -1872,7 +1913,7 @@ impl GrowingSegment {
             entities.chunk_by(|left, right| left.kind.storage_type() == right.kind.storage_type())
         {
             let kind = run[0].kind.storage_type();
-            self.observe_graph_kind(&run[0].kind);
+            self.observe_kind(run);
             if matches!(
                 run[0].kind,
                 EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
@@ -2440,7 +2481,7 @@ impl GrowingSegment {
         if in_hash_map {
             self.hash_scan_ids.push(entity.id);
         }
-        self.observe_graph_kind(&entity.kind);
+        self.observe_kind(std::slice::from_ref(entity));
         if let Some(index) = self.graph_read_index.get_mut() {
             index.insert(entity);
             self.graph_read_index_bytes
@@ -3050,7 +3091,7 @@ impl GrowingSegment {
             entities.chunk_by(|left, right| left.kind.storage_type() == right.kind.storage_type())
         {
             let kind = run[0].kind.storage_type();
-            self.observe_graph_kind(&run[0].kind);
+            self.observe_kind(run);
             if matches!(
                 run[0].kind,
                 EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
@@ -3699,6 +3740,8 @@ impl UnifiedSegment for GrowingSegment {
         // The caller can replace the kind through this reference. Conservatively
         // disable both graph pruning passes until a new segment is rebuilt.
         self.graph_kind_mask = GraphEntityKind::Node.mask() | GraphEntityKind::Edge.mask();
+        self.kinds_seen = EntityKinds::ANY;
+        self.cross_ref_seen = true;
         if let Some(idx) = self.flat_index(id) {
             return self.flat_entities.get_mut(idx);
         }
