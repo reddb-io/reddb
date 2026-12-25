@@ -459,6 +459,9 @@ pub struct UnifiedStore {
     /// Stage 1 (`M-14`) off-lock staging and multi-pass catch-up telemetry.
     paced_primary_telemetry: parking_lot::Mutex<impl_pages::paced_primary::PacedPrimaryTelemetry>,
     checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
+    /// What a checkpoint replaced and has not freed yet, because its caller
+    /// still holds the writers: see `free_replaced_memory`.
+    replaced_memory: parking_lot::Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
     /// Collections checkpoints left unpublished because a reader held them,
     /// and the WAL kept for them: see `checkpoint_delta::ReaderDeferrals`.
     reader_deferrals: checkpoint_delta::ReaderDeferrals,

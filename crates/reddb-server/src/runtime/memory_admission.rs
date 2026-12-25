@@ -4250,6 +4250,19 @@ mod tests {
             "writer wait must return immediately once finish_cut completes"
         );
 
+        // Nor does a statement wait at the gate for the work after the cut, and
+        // the rows written out are freed by now.
+        assert!(!runtime.index_store_ref().checkpoint_closed_the_gate());
+        assert_eq!(store.replaced_memory_kept(), 0);
+        let statement_started = std::time::Instant::now();
+        runtime
+            .execute_query("UPDATE b78d_t SET v = 10 WHERE id = 1")
+            .expect("statement during the work after the cut");
+        assert!(
+            statement_started.elapsed() < std::time::Duration::from_secs(2),
+            "a statement waited for the work after the cut"
+        );
+
         cut_resume_tx.send(()).expect("resume worker");
         worker.join().expect("join volume delta worker");
 
