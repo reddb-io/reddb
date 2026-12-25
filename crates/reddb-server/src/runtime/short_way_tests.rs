@@ -479,10 +479,11 @@ async fn every_client_reaches_the_short_ways_of_a_primary() {
     assert!(missed.is_empty(), "{missed:#?}");
 }
 
-/// The short ways skip the checks of a login and of row policies, so such a
-/// statement must not take them, prepared or not.
+/// The short way for a read skips the checks of a login, and none of them knows
+/// row policies. Such a statement must not take them, prepared or not. A write
+/// asks for the rights of its caller itself.
 #[tokio::test]
-async fn a_login_or_a_row_policy_keeps_the_long_way() {
+async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
     let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
     for table in ["open", "guarded"] {
         for sql in [
@@ -505,11 +506,12 @@ async fn a_login_or_a_row_policy_keeps_the_long_way() {
         ("embedded", Client::Embedded(Arc::clone(&runtime))),
         ("prepared", Client::StdioPrepared(session())),
     ] {
+        // How many updates, inserts and reads take the short way.
         for (table, login, short) in [
-            ("open", false, 1),
-            ("open", true, 0),
-            ("guarded", false, 0),
-            ("guarded", true, 0),
+            ("open", false, [2, 1, 2]),
+            ("open", true, [2, 1, 0]),
+            ("guarded", false, [0; 3]),
+            ("guarded", true, [0; 3]),
         ] {
             if login {
                 super::impl_core::set_current_auth_identity(
@@ -538,11 +540,7 @@ async fn a_login_or_a_row_policy_keeps_the_long_way() {
             super::impl_core::clear_current_auth_identity();
             let after = counted(&runtime);
             let took = [0, 1, 2].map(|way| after[way] - before[way]);
-            assert_eq!(
-                took,
-                [2 * short, short, 2 * short],
-                "{name}, {table}, login: {login}"
-            );
+            assert_eq!(took, short, "{name}, {table}, login: {login}");
         }
     }
     runtime
