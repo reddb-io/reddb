@@ -23,7 +23,7 @@ and the next green night closes it.
 | Storage, log, recovery, replication | the same, and a kill test for the new case in the PR |
 
 [`pr_rules.py`](../scripts/pr_rules.py) tells them apart by the changed files.
-`Tests` includes the existing kill and power cut tests. It takes about 75 minutes
+`Tests` includes the existing kill and power cut tests. It takes about 40 minutes
 and starts when the PR is no draft. To run it on a branch before:
 
 ```sh

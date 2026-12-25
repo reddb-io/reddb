@@ -159,13 +159,15 @@ test("Test Suite shards on free runners and reports one failure-propagating requ
   assert.match(jobs.get("test-shards"), /^ {4}uses: \.\/\.github\/workflows\/tests\.yml$/m);
   assert.ok(shards, "tests.yml must define the matrix job");
   assert.ok(shards.includes(
-    "name: ${{ matrix.shard == 'unit' && 'unit' || format('shard ({0}/4)', matrix.shard) }}",
+    "name: ${{ startsWith(matrix.shard, 'unit') && matrix.shard || format('shard ({0}/4)', matrix.shard) }}",
   ));
   assert.match(shards, /^ {4}runs-on: ubuntu-24\.04$/m,
     "test shards must use free GitHub-hosted public runners");
-  assert.match(shards, /shard: \[unit, 1, 2, 3, 4\]/);
-  assert.match(shards, /name: Run non-integration test layer\n\s+if: matrix\.shard == 'unit'/);
-  assert.match(shards, /name: Run integration-test shard\n\s+if: matrix\.shard != 'unit'/);
+  assert.match(shards, /shard: \[unit-1, unit-2, unit-3, 1, 2, 3, 4\]/);
+  assert.match(shards, /name: Run non-integration test layer\n\s+if: startsWith\(matrix\.shard, 'unit'\)/);
+  assert.match(shards, /--partition "count:\$\{SHARD#unit-\}\/3"/);
+  assert.match(read(TESTS), /test_suite_report\.py test-results unit-1 unit-2 unit-3 1 2 3 4$/m);
+  assert.match(shards, /name: Run integration-test shard\n\s+if: \$\{\{ !startsWith\(matrix\.shard, 'unit'\) \}\}/);
   assert.match(shards, /scripts\/nextest-e2e-shard\.sh "\$\{\{ matrix\.shard \}\}" 4/);
 
   assert.ok(aggregate, "ci.yml must preserve a Test Suite aggregate job");
