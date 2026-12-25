@@ -14,11 +14,15 @@ const LONG: Duration = Duration::from_secs(30);
 type Answer = Result<Vec<String>, String>;
 
 fn open(directory: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(
+    let rt = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.join("data.rdb"))
             .with_durability_mode(DurabilityMode::WalDurableGrouped),
     )
-    .expect("runtime")
+    .expect("runtime");
+    // The first statement that could use the answer cache writes a row for it.
+    // No test here is about that write.
+    run(&rt, 1, "SELECT 1").expect("first statement");
+    rt
 }
 
 /// Runs a command. The answer has the delivery ids, if there are any.
