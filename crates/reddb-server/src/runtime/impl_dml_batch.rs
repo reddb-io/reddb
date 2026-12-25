@@ -24,6 +24,9 @@ thread_local! {
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
+    /// The deleted rows, each with its position in the change log. In a
+    /// transaction, that is the last position before the `DELETE`, and the
+    /// rows are only here for events.
     pub(super) changes: Vec<(EntityId, u64)>,
     pub(super) pre_images: HashMap<u64, UnifiedEntity>,
     pub(super) returned: Vec<UnifiedRecord>,
@@ -403,6 +406,12 @@ impl RedDBRuntime {
             let tombstoned_ids: Vec<_> = entities.into_iter().map(|entity| entity.id).collect();
             if active_xid.is_some() {
                 publication.finish_transaction(conn_id);
+                // The change log gets its entry with the COMMIT. An event is a
+                // message of this transaction, so it is queued now.
+                if capture_pre_images {
+                    let lsn = self.cdc_current_lsn();
+                    changes.extend(tombstoned_ids.iter().map(|id| (*id, lsn)));
+                }
                 for id in tombstoned_ids {
                     if let Some(key) = old_keys.remove(&id) {
                         self.stage_published_delete(collection, id, key)?;
