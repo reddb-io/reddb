@@ -10,6 +10,8 @@
 use super::*;
 
 const RUNTIME_INDEX_REGISTRY_COLLECTION: &str = "red.index.registry";
+/// Workspace to read rows that are in memory: one row's indexed fields at a time.
+const RESIDENT_SCAN_BYTES: usize = 64 * 1024;
 
 /// Borrow one source row, projecting only indexed fields and document bodies.
 /// Neither callback may re-enter storage: the visitor holds publication locks.
@@ -369,10 +371,13 @@ impl RedDBRuntime {
         &self,
         manager: &crate::storage::unified::SegmentManager,
     ) -> RedDBResult<(super::memory_admission::QueryBufferReservation, usize)> {
-        let read_bytes_max = usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
+        self.reserve_index_scan_with_limit(manager, self.index_read_bytes_max())
+    }
+
+    fn index_read_bytes_max(&self) -> usize {
+        usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
-            .max(1);
-        self.reserve_index_scan_with_limit(manager, read_bytes_max)
+            .max(1)
     }
 
     pub(super) fn reserve_index_scan_with_limit(
@@ -549,7 +554,19 @@ impl RedDBRuntime {
         manager: &crate::storage::unified::SegmentManager,
         registered: Vec<super::index_store::RegisteredIndex>,
     ) -> RedDBResult<()> {
-        let (_scratch, read_bytes_max) = self.reserve_index_scan(manager)?;
+        let store = self.db().store();
+        let (_scratch, read_bytes_max) =
+            if manager.has_backing() || store.config().resident_memory_bytes_max.is_some() {
+                self.reserve_index_scan(manager)?
+            } else {
+                // Every row is in memory and counted already, and the scan borrows
+                // it. A quarter of the budget for reading would only take the room
+                // of the index, and the server wouldn't start again.
+                let limit = self.index_read_bytes_max();
+                let (scratch, _) =
+                    self.reserve_index_workspace_with_limit(limit.min(RESIDENT_SCAN_BYTES), 0)?;
+                (scratch, limit)
+            };
         let _metadata = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::IndexMemory,
             "index restoration metadata",
@@ -624,11 +641,18 @@ impl RedDBRuntime {
         }
         let (growth, row_count) =
             prepared.estimate_collection_restore_growth(collection, manager, read_bytes_max)?;
-        let _entries = self.admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::IndexMemory,
-            "index restoration entries",
-            growth,
-        )?;
+        let _entries = match self.try_reserve_memory_growth(growth) {
+            Some(reservation) => reservation,
+            None => {
+                // The page cache holds copies of the file only.
+                store.empty_page_cache();
+                self.admit_non_evictable_growth(
+                    crate::storage::memory_pools::MemoryPool::IndexMemory,
+                    "index restoration entries",
+                    growth,
+                )?
+            }
+        };
         if !prepared.try_backfill_collection_restore_direct(
             collection,
             manager,
@@ -789,6 +813,46 @@ mod tests {
         let collections = runtime.db().store().list_collections();
         assert!(collections.iter().any(|name| name == "red.index.registry"));
         assert!(!collections.iter().any(|name| name == "red_index_registry"));
+    }
+
+    /// A restart of a server whose rows are all in memory: the scan must not
+    /// take the room of the index it is made for.
+    #[test]
+    fn the_scan_leaves_room_for_the_index_of_rows_in_memory() {
+        const MIB: u64 = 1024 * 1024;
+        let runtime = RedDBRuntime::with_options(
+            crate::api::RedDBOptions::in_memory().with_memory_budget(256 * MIB),
+        )
+        .unwrap();
+        runtime.execute_query("CREATE TABLE t (id INTEGER)").unwrap();
+        for part in 0..50 {
+            let rows: Vec<_> = (0..1000).map(|i| format!("({})", part * 1000 + i)).collect();
+            runtime
+                .execute_query(&format!("INSERT INTO t (id) VALUES {}", rows.join(",")))
+                .unwrap();
+        }
+        runtime
+            .execute_query("CREATE INDEX t_id ON t (id) USING BTREE")
+            .unwrap();
+        let manager = runtime.db().store().get_collection("t").unwrap();
+        let (growth, rows) = runtime
+            .inner
+            .index_store
+            .estimate_collection_restore_growth("t", &manager, MIB as usize)
+            .unwrap();
+        assert_eq!(rows, 50_000);
+        drop(runtime.try_reserve_query_buffer(0).unwrap());
+        let accounting = runtime.memory_accounting();
+        let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
+        let held = runtime
+            .try_reserve_query_buffer((available - growth - growth / 2) as usize)
+            .unwrap();
+        runtime.rehydrate_runtime_index_registry().unwrap();
+        drop(held);
+        let found = runtime
+            .execute_query("SELECT id FROM t WHERE id = 49999")
+            .unwrap();
+        assert_eq!(found.result.records.len(), 1);
     }
 
     #[test]
