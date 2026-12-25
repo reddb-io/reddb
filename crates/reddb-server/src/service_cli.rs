@@ -1672,7 +1672,8 @@ pub fn bind_listener_for_startup(
 ) -> Result<Option<TcpListener>, String> {
     match TcpListener::bind(bind_addr) {
         Ok(listener) => {
-            readiness.active(transport, bind_addr, explicit);
+            let bind_addr = bound_addr(bind_addr, listener.local_addr());
+            readiness.active(transport, &bind_addr, explicit);
             Ok(Some(listener))
         }
         Err(err) => {
@@ -1696,6 +1697,14 @@ pub fn bind_listener_for_startup(
                 Ok(None)
             }
         }
+    }
+}
+
+/// The address that a listener got. With port 0, the system picks the port.
+fn bound_addr(requested: &str, got: std::io::Result<std::net::SocketAddr>) -> String {
+    match (requested.strip_suffix(":0"), got) {
+        (Some(host), Ok(got)) => format!("{host}:{}", got.port()),
+        _ => requested.to_string(),
     }
 }
 
