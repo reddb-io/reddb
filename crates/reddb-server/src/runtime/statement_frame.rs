@@ -8,8 +8,8 @@ use super::impl_core::{
     collections_referenced, current_auth_identity, current_connection_id, current_tenant,
     has_with_prefix, intent_lock_modes_for, peek_top_level_as_of_with_table,
     query_has_volatile_builtin, query_is_ask_statement, query_reads_changing_state,
-    ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard, SnapshotContext,
-    TxLocalTenantGuard,
+    refuse_nested_as_of, ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard,
+    SnapshotContext, TxLocalTenantGuard,
 };
 use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
@@ -529,8 +529,11 @@ impl StatementExecutionFrame {
             | StatementIdentity::UncachedText(_)
             | StatementIdentity::Expr(_) => (None, 0),
         };
-        if let StatementIdentity::Expr(expr) = identity_source {
-            reject_unresolvable_as_of(expr)?;
+        match identity_source {
+            StatementIdentity::Expr(expr) => reject_unresolvable_as_of(expr)?,
+            StatementIdentity::Text(_) | StatementIdentity::UncachedText(_) => {
+                refuse_nested_as_of(query)?
+            }
         }
         let conn_id = current_connection_id();
         let tx_local_tenant = runtime.inner.transaction_state.local_tenant(conn_id);

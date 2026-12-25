@@ -87,22 +87,10 @@ DELETE FROM orders WHERE id IN (2, 3);
   If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset. Read these
   addresses with the login or an API key of an administrator without a tenant.
   [Example for Prometheus](../operations/monitoring.md#prometheus-with-a-login).
-- **`AS OF` is ignored inside a subquery or a `WITH` query, so a `DELETE` can remove
-  rows that it should keep.** The inner
-  query reads the current rows, and there is no error. This statement should delete only
-  rows that existed at the tag `v1`, but it also deletes rows that were added later:
-
-  ```sql
-  DELETE FROM users WHERE id IN (SELECT id FROM users AS OF TAG 'v1');
-  ```
-
-  With `NOT IN`, it deletes nothing. An `UPDATE` or `ON CONFLICT DO UPDATE ... WHERE` with
-  `AS OF` in a subquery is an error and changes nothing. In the same way,
-  `SELECT email FROM (SELECT email FROM users AS OF TAG 'v1') u` returns the current
-  values, and so does `AS OF` in a subquery in the select list.
-
-  **Use `AS OF` only in a query that reads one table directly.** To change or delete rows,
-  read the old values first, and write them into a second statement:
+- **`AS OF` works only in a `SELECT` that reads one table directly.** In a subquery, a `WITH`
+  query, a `UNION`, a view, `CREATE TABLE ... AS SELECT` or `INSERT INTO ... SELECT` it is an
+  error, and nothing changes. In a `JOIN` it is a syntax error. Read the old values first, and
+  write them into a second statement:
 
   ```sql
   SELECT id FROM users AS OF TAG 'v1';     -- returns 1 and 3
@@ -111,9 +99,6 @@ DELETE FROM orders WHERE id IN (2, 3);
 
   A long list can be [too long for one statement](#size-of-a-statement). Don't split a
   `NOT IN` list: each part would delete the rows of the other parts.
-
-  In a `JOIN`, `AS OF` is a syntax error. `INSERT INTO ... SELECT ... AS OF` gives an
-  error too, and inserts nothing.
 - **A whole number like `2.0` in a JSON document is stored as the integer 2, so a division
   with it can lose its fraction.** There is no error. With `n` = 5, `n / two` is 2 instead
   of 2.5, also in `WHERE` and `UPDATE ... SET`. Write `n / CAST(two AS FLOAT)`. A
