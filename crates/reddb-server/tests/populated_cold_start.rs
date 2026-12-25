@@ -138,6 +138,19 @@ fn allocated_bytes(path: &Path) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
+/// The count without the rows. There is none while the server works on the file
+/// in the background and holds the store lock, as it does after a start.
+fn saved_count(store: &UnifiedStore) -> Option<u64> {
+    for _ in 0..100 {
+        let count = store.try_count_from_index("rows", None).unwrap();
+        if count.is_some() {
+            return count;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
+}
+
 #[test]
 fn populated_startup_child() {
     let Some(path) = std::env::var_os(ENV_PATH) else {
@@ -274,10 +287,7 @@ fn populated_startup_child() {
                 max_read = max_read.max(read_started.elapsed());
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            assert_eq!(
-                store.try_count_from_index("rows", None).unwrap(),
-                Some(rows)
-            );
+            assert_eq!(saved_count(&store), Some(rows));
             eprintln!(
                 "projection_elapsed={:?} projection_prepared_during_migration={projection_prepared_during_migration} concurrent_samples={samples} max_write={max_write:?} max_read={max_read:?} max_projection_probe={max_projection_probe:?}", build_started.elapsed()
             );
@@ -291,7 +301,7 @@ fn populated_startup_child() {
         }
         if phase == "runtime-reopen" {
             assert_eq!(
-                store.try_count_from_index("rows", None).unwrap(),
+                saved_count(&store),
                 Some(rows),
                 "completed projection survives reopen"
             );
