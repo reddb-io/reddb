@@ -56,7 +56,14 @@ pub(super) fn select_from_view(
     if filtered && !has_own_steps(&outer) && !has_window_function(&outer) {
         move_window(&mut outer, &mut body);
     }
-    derived(outer, QueryExpr::Table(body))
+    let outer = QueryExpr::Table(outer);
+    if columns.reads_row_id(&outer) {
+        add_row_id(&mut body);
+    }
+    match outer {
+        QueryExpr::Table(outer) => derived(outer, QueryExpr::Table(body)),
+        other => other,
+    }
 }
 
 /// A view as one side of a join, which knows it by its alias or its name.
@@ -69,7 +76,8 @@ pub(super) fn join_view(
     from_around: NamesFromAround<'_>,
     may_have: &dyn Fn(&TableQuery, &str) -> bool,
 ) -> QueryExpr {
-    if let QueryExpr::Table(body) = &body {
+    let mut body = body;
+    if let QueryExpr::Table(body) = &mut body {
         // A policy on the table is a condition of the join, so LIMIT would
         // count rows that it hides.
         let mut same_rows = selects_all(&side)
@@ -99,6 +107,9 @@ pub(super) fn join_view(
                 body.alias = Some(side.alias.unwrap_or(side.table));
                 return QueryExpr::Table(body);
             }
+        }
+        if ViewColumns::new(&side, body, from_around).reads_row_id(statement) {
+            add_row_id(body);
         }
     }
     derived(side, body)
@@ -290,6 +301,22 @@ impl<'a> ViewColumns<'a> {
     fn row_id(&self, field: &FieldRef) -> Option<FieldRef> {
         let rid = FieldRef::column("", "rid");
         (!self.named.contains_key("rid") && self.unqualified(field) == rid).then_some(rid)
+    }
+
+    /// Whether `statement` reads the `rid` of the view's rows. In a join it
+    /// must say of which side.
+    fn reads_row_id(&self, statement: &QueryExpr) -> bool {
+        let is_join = matches!(statement, QueryExpr::Join(_));
+        let reads = SelectReads::of(statement);
+        reads
+            .fields
+            .iter()
+            .chain(&reads.fields_after_grouping)
+            .any(|field| {
+                let named = matches!(field, FieldRef::TableColumn { table, .. }
+                    if self.is_relation(table));
+                (named || !is_join) && self.row_id(field).is_some()
+            })
     }
 
     /// Whether `field` has the same name in the table. The `*` of `COUNT(*)`
@@ -579,6 +606,38 @@ fn drop_qualifier(body: &mut TableQuery, alias: &str) -> Option<()> {
         body.columns.clear();
     }
     Some(())
+}
+
+/// Lets each row of `body` keep its `rid`. A computed or renamed column makes a
+/// new row, which has only what the list names. A group is no row of a table.
+fn add_row_id(body: &mut TableQuery) -> bool {
+    if changes_rows(body) || table_query_is_storage_free(body) {
+        return false;
+    }
+    let has_rid = match &mut body.source {
+        None | Some(TableSource::Name(_)) => true,
+        Some(TableSource::Subquery(inner)) => match inner.as_mut() {
+            QueryExpr::Table(inner) => add_row_id(inner),
+            _ => false,
+        },
+        Some(_) => false,
+    };
+    let listed = |item: &SelectItem| match item {
+        SelectItem::Wildcard => false,
+        SelectItem::Expr { expr, alias } => match (alias, expr) {
+            (Some(alias), _) => alias == "rid",
+            (None, Expr::Column { field, .. }) => name_of(field) == "rid",
+            (None, _) => false,
+        },
+    };
+    if has_rid && !selects_all(body) && !body.select_items.iter().any(listed) {
+        body.select_items.push(SelectItem::Expr {
+            expr: Expr::col(FieldRef::column("", "rid")),
+            alias: None,
+        });
+        body.columns.clear();
+    }
+    has_rid
 }
 
 /// `SELECT ... FROM (body) AS view`.

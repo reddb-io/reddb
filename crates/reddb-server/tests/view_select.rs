@@ -28,6 +28,7 @@ const VIEWS: &[(&str, &str, &str, &str)] = &[
     ("having", "o_id INT, note TEXT, n INT", "(9, 'b', 2)", "SELECT MIN(b.o_id) AS o_id, b.note, COUNT(*) AS n FROM base b GROUP BY b.note HAVING COUNT(*) > 1"),
     ("distinct", "o_id INT, n INT", "(7, 1), (8, 2), (9, 3)", "SELECT DISTINCT n + 6 AS o_id, n FROM base"),
     ("limit", "o_id INT, n INT", "(10, 3), (9, 3), (8, 2)", "SELECT o_id, n FROM base ORDER BY o_id DESC LIMIT 3"),
+    ("offset", "o_id INT, n INT", "(9, 3), (8, 2)", "SELECT o_id, n FROM base ORDER BY o_id DESC LIMIT 2 OFFSET 1"),
     ("window", "o_id INT, n INT", "(7, 1), (8, 2), (9, 3), (10, 4)", "SELECT o_id, ROW_NUMBER() OVER (ORDER BY o_id) AS n FROM base"),
     ("nested", "o_id INT, n INT", "(9, 3), (10, 3)", "SELECT o_id, n FROM v_plain WHERE n > 2"),
     ("nested_group", "o_id INT, note TEXT, n INT", "(9, 'b', 2)", "SELECT o_id, note, n FROM v_group WHERE n > 1"),
@@ -498,57 +499,88 @@ fn a_write_reads_the_rows_of_the_view() {
     assert_eq!(kept, ["n=1"]);
 }
 
-/// Each row of `sql`, as its `rid` and one more column.
-fn row_ids(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<(u64, String)> {
-    let result = runtime.execute_query(sql).expect(sql).result;
-    let row = |record: &UnifiedRecord| match (record.get("rid"), record.get(column)) {
-        (Some(Value::UnsignedInteger(rid)), Some(value)) => (*rid, value.to_string()),
-        other => panic!("{sql}: {other:?}"),
+/// The `rid`, `o_id` and `n` of each row of `source`. Rows without a `rid`, such
+/// as groups, are left out.
+fn row_ids(runtime: &RedDBRuntime, start: &str, source: &str) -> Vec<(u64, String, String)> {
+    let sql = format!("{start}SELECT rid, o_id, n FROM {source}");
+    let Ok(found) = runtime.execute_query(&sql) else {
+        return Vec::new();
     };
-    result.records.iter().map(row).collect()
+    let row = |record: &UnifiedRecord| match record.get("rid") {
+        Some(Value::UnsignedInteger(rid)) => {
+            let value = |name| record.get(name).map_or("none".into(), Value::to_string);
+            Some((*rid, value("o_id"), value("n")))
+        }
+        _ => None,
+    };
+    found.result.records.iter().filter_map(row).collect()
 }
 
-#[test]
-fn a_view_finds_a_row_by_its_rid() {
-    let runtime = runtime();
+/// `docs` with the numbers of `base`, and a view that leaves out its row 7.
+fn add_documents(runtime: &RedDBRuntime) {
     for sql in [
         "CREATE DOCUMENT docs",
         "INSERT INTO docs DOCUMENT VALUES ({o_id: 7, n: 1}), ({o_id: 8, n: 2}), ({o_id: 9, n: 3})",
         "CREATE VIEW v_docs AS SELECT o_id, n FROM docs WHERE o_id > 7",
     ] {
-        run(&runtime, sql);
+        run(runtime, sql);
     }
-    let docs = "SELECT o_id, n FROM docs WHERE o_id > 7";
-    let of_base = [
-        "plain", "alias", "renamed", "computed", "sorted", "limit", "nested", "exists",
-    ];
+}
+
+/// A condition on `rid` gives the same row as a look at all rows of the view:
+/// it does not change what LIMIT, a window function or a group sees.
+#[test]
+fn a_view_finds_a_row_by_its_rid() {
+    let runtime = runtime();
+    add_documents(&runtime);
     let views = VIEWS
         .iter()
-        .filter(|(name, ..)| of_base.contains(name))
         .map(|(name, _, _, view)| (*name, *view, "base"))
-        .chain([("docs", docs, "docs")]);
+        .chain([("docs", "SELECT o_id, n FROM docs WHERE o_id > 7", "docs")]);
     let mut wrong = Vec::new();
     for (name, view, table) in views {
-        let rows = row_ids(&runtime, &format!("SELECT rid, o_id FROM v_{name}"), "o_id");
-        assert!(rows.len() > 1, "{name}: {rows:?}");
-        let every = row_ids(&runtime, &format!("SELECT rid, o_id FROM {table}"), "o_id");
-        for (rid, _) in every.iter().chain([&(1_000_000, String::new())]) {
-            let right: Vec<&String> = rows
-                .iter()
-                .filter(|(row, _)| row == rid)
-                .map(|(_, o_id)| o_id)
-                .collect();
-            for (source, start) in [
-                (format!("v_{name}"), String::new()),
-                (format!("({view})"), String::new()),
-                (format!("c_{name}"), format!("WITH c_{name} AS ({view}) ")),
-            ] {
-                for (column, select) in [
-                    ("o_id", "o_id"),
-                    ("o_id", "y.o_id"),
-                    ("x", "o_id AS x"),
-                    ("o_id", "o_id, rid"),
-                    ("o_id", "*"),
+        let has_rids = matches!(
+            name,
+            "plain"
+                | "star"
+                | "star_limit"
+                | "alias"
+                | "renamed"
+                | "computed"
+                | "sorted"
+                | "limit"
+                | "offset"
+                | "window"
+                | "nested"
+                | "exists"
+                | "docs"
+        );
+        if has_rids && row_ids(&runtime, "", &format!("v_{name}")).len() < 2 {
+            wrong.push(format!("v_{name}: its rows have no rid"));
+        }
+        let mut every: Vec<u64> = row_ids(&runtime, "", table)
+            .iter()
+            .map(|row| row.0)
+            .collect();
+        every.push(1_000_000);
+        for (source, start) in [
+            (format!("v_{name}"), String::new()),
+            (format!("({view})"), String::new()),
+            (format!("c_{name}"), format!("WITH c_{name} AS ({view}) ")),
+        ] {
+            // The rows that the same source shows without the condition.
+            let rows = row_ids(&runtime, &start, &format!("{source} y"));
+            for rid in &every {
+                let here = || rows.iter().filter(|row| row.0 == *rid);
+                let o_ids: Vec<&String> = here().map(|row| &row.1).collect();
+                let ns: Vec<&String> = here().map(|row| &row.2).collect();
+                for (column, select, right) in [
+                    ("o_id", "o_id", &o_ids),
+                    ("o_id", "y.o_id", &o_ids),
+                    ("x", "o_id AS x", &o_ids),
+                    ("o_id", "o_id, rid", &o_ids),
+                    ("o_id", "*", &o_ids),
+                    ("n", "n", &ns),
                 ] {
                     for rest in [
                         format!("rid = {rid}"),
@@ -567,7 +599,12 @@ fn a_view_finds_a_row_by_its_rid() {
                                 };
                                 found.result.records.iter().map(value).collect()
                             });
-                        if got.as_ref().map(|got| got.iter().collect()) != Ok(right.clone()) {
+                        let same = match &got {
+                            Ok(got) => got.iter().collect::<Vec<_>>() == *right,
+                            // A group has no `rid` to ask for.
+                            Err(_) => rows.is_empty(),
+                        };
+                        if !same {
                             wrong.push(format!("{sql}\n    {got:?}, not {right:?}"));
                         }
                     }
@@ -578,52 +615,77 @@ fn a_view_finds_a_row_by_its_rid() {
     assert_none(wrong);
 }
 
+#[test]
+fn a_join_reads_the_rid_of_a_view() {
+    let runtime = runtime();
+    let every = row_ids(&runtime, "", "base");
+    for name in ["plain", "star", "alias", "computed", "limit", "window"] {
+        let sql = format!(
+            "SELECT y.rid AS x, y.o_id AS c FROM s JOIN v_{name} y ON s.w = y.o_id WHERE s.w = 9"
+        );
+        let found = runtime.execute_query(&sql).expect(&sql).result.records;
+        let row = every.iter().find(|row| row.1 == "9").expect("row 9");
+        assert_eq!(found.len(), 1, "{sql}");
+        assert_eq!(
+            found[0].get("x"),
+            Some(&Value::UnsignedInteger(row.0)),
+            "{sql}"
+        );
+    }
+}
+
 /// An empty answer of the nested SELECT would lose the change without an error.
 #[test]
 fn a_write_finds_the_row_of_a_view_by_its_rid() {
     let runtime = runtime();
-    for sql in [
-        "CREATE DOCUMENT docs",
-        "INSERT INTO docs DOCUMENT VALUES ({o_id: 7, n: 1}), ({o_id: 8, n: 2}), ({o_id: 9, n: 3})",
-        "CREATE VIEW v_docs AS SELECT o_id, n FROM docs WHERE o_id > 7",
+    add_documents(&runtime);
+    for (view, table) in [
+        ("v_plain", "base"),
+        ("v_computed", "base"),
+        ("v_limit", "base"),
+        ("v_docs", "docs"),
     ] {
-        run(&runtime, sql);
-    }
-    for (view, table) in [("v_plain", "base"), ("v_limit", "base"), ("v_docs", "docs")] {
-        let every = format!("SELECT rid, n FROM {table} ORDER BY o_id");
-        let before = row_ids(&runtime, &every, "n");
-        // Row 7 is in no view, row 8 in all of them.
-        for (row, found) in [(0, false), (1, true)] {
+        let every = format!("{table} ORDER BY o_id");
+        let before = row_ids(&runtime, "", &every);
+        // Row 7 is not in most of the views, row 8 is in all of them.
+        for (row, found) in [(0, view == "v_computed"), (1, true)] {
             let rid = before[row].0;
             let nested = format!("rid IN (SELECT rid FROM {view} WHERE rid = {rid})");
             let mut right = before.clone();
+            if found {
+                right[row].2 = "50".into();
+            }
             run(
                 &runtime,
                 &format!("UPDATE {table} SET n = 50 WHERE {nested}"),
             );
-            if found {
-                right[row].1 = "50".into();
-            }
-            assert_eq!(row_ids(&runtime, &every, "n"), right, "UPDATE, {nested}");
-            run(&runtime, &format!("UPDATE {table} SET n = 2 WHERE n = 50"));
+            assert_eq!(row_ids(&runtime, "", &every), right, "UPDATE, {nested}");
+            let old = &before[row].2;
+            run(
+                &runtime,
+                &format!("UPDATE {table} SET n = {old} WHERE n = 50"),
+            );
         }
-        let rid = before[0].0;
-        let nested = |rid: u64| format!("rid IN (SELECT y.rid FROM {view} y WHERE y.rid = {rid})");
-        run(
-            &runtime,
-            &format!("DELETE FROM {table} WHERE {}", nested(rid)),
-        );
-        assert_eq!(row_ids(&runtime, &every, "n"), before, "DELETE, {view}");
         let last = before.len() - 1;
-        run(
-            &runtime,
-            &format!("DELETE FROM {table} WHERE {}", nested(before[last].0)),
-        );
-        assert_eq!(
-            row_ids(&runtime, &every, "n"),
-            before[..last],
-            "DELETE, {view}"
-        );
+        let kept = &before[usize::from(view == "v_computed")..last];
+        for row in [&before[0], &before[last]] {
+            let rid = row.0;
+            run(
+                &runtime,
+                &format!(
+                    "DELETE FROM {table} WHERE rid IN \
+                     (SELECT y.rid FROM {view} y WHERE y.rid = {rid})"
+                ),
+            );
+        }
+        assert_eq!(row_ids(&runtime, "", &every), kept, "DELETE, {view}");
+        if table == "base" {
+            run(&runtime, "DELETE FROM base");
+            run(
+                &runtime,
+                &format!("INSERT INTO base (o_id, note, n, hidden) VALUES {ROWS}, {LAST_ROW}"),
+            );
+        }
     }
 }
 
