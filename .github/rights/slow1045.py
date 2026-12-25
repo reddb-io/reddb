@@ -215,6 +215,13 @@ def why(since):
                 + ["left out for a reader"] * (at["deferred_tables"] != "0") + ["open rows"] * (at["open_tables"] != "0"))
             key = " + ".join(reasons) or "a base is busy"
             kinds.setdefault(key, []).append((int(at["open_tables"]), int(at["open_rows_max"])))
+    lines = [re.sub(r"\[[0-9;]*m", "", l) for l in open(WORK + "/log", errors="replace")]
+    totals = [[dict(re.findall(r"(trigger_\w+|wal_truncation_ms_last|publication_ms_last|collections_ms_last)=(\d+)", l)) for l in part if "off-lock volume delta checkpoint completed" in l]
+              for part in (lines[:since], lines[since:])]
+    if totals[1]:
+        before = totals[0][-1] if totals[0] else {}
+        print("WHY   triggers", {k: int(v) - int(before.get(k, 0)) for k, v in totals[1][-1].items() if k.startswith("trigger_")},
+              "median ms", {k: statistics.median(int(t[k]) for t in totals[1]) for k in totals[1][-1] if k.endswith("_last")}, flush=True)
     for key, n in sorted(begun.items(), key=lambda x: -x[1]):
         print(f"WHY   {n:4} saves begun: {key}", flush=True)
     for key, found in sorted(kinds.items(), key=lambda x: -len(x[1])):
