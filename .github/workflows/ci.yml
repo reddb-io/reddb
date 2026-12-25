@@ -47,7 +47,7 @@ jobs:
         with:
           tool: nextest
       - run: |
-          cargo nextest run -p reddb-io-server --locked --profile ci --no-fail-fast --test queue_transaction_recovery --test transactional_replication --test denied_columns --test grouped_subqueries --test join_subqueries --test result_cache_answers --test row_id_lookup --test runtime_query_behavior --test sql_result_parity --test statement_reuse
+          cargo nextest run -p reddb-io-server --locked --profile ci --no-fail-fast --test queue_transaction_recovery --test cron_type --test hotfix_and_wave_regressions --test index_integrity_recovery --test row_policy_messages --test hot_failover_and_swapdb_e2e --test event_filters --test transactional_replication --test denied_columns --test grouped_subqueries --test join_subqueries --test result_cache_answers --test row_id_lookup --test runtime_query_behavior --test sql_result_parity --test statement_reuse
   probe:
     name: Rolled back writes on a primary and its replica
     runs-on: ubuntu-24.04
@@ -66,7 +66,7 @@ jobs:
       - run: |
           cargo nextest run -p reddb-io-server --locked --profile ci --retries 0 --success-output final --failure-output final --test w1_probe
   old:
-    name: TRUNCATE without the fix
+    name: TRUNCATE and DROP without the fix
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -82,7 +82,7 @@ jobs:
           tool: nextest
       - run: |
           f=crates/reddb-server/src/runtime/impl_ddl.rs
-          perl -0pi -e '$n = s/if self\.current_xid\(\)\.is_some\(\) (\{\s*return Err\(RedDBError::InvalidOperation\(format!\(\s*"TRUNCATE)/if false $1/; die $n unless $n == 1' $f
+          perl -0pi -e '$n = s/if self\.current_xid\(\)\.is_some\(\) (\{\s*return Err\(RedDBError::InvalidOperation\(format!\(\s*"\{\}, or use DELETE)/if false $1/; die $n unless $n == 1; $n = s/self\.current_xid\(\)\?;\s*let model/None::<u8>?; let model/; die $n unless $n == 1' $f
           git diff --stat
-          cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 -E 'test(truncate_in_a_transaction_is_refused)' 2>&1 | tee old.txt || true
-          grep -q '1 test run: 0 passed, 1 failed' old.txt
+          cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 --no-fail-fast -E 'test(truncate_in_a_transaction_is_refused) + test(drop_in_a_transaction_is_refused)' 2>&1 | tee old.txt || true
+          grep -aE '2 tests run: 0 passed, 2 failed' old.txt
