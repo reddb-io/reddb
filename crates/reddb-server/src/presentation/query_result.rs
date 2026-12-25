@@ -420,16 +420,10 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
         JsonValue::Number(result.affected_rows as f64),
     );
 
-    let mut columns = Vec::new();
-    if let Some(first) = result.result.records.first() {
-        let mut keys: Vec<String> = first
-            .column_names()
-            .into_iter()
-            .map(|key| key.to_string())
-            .collect();
-        keys.sort();
-        columns = keys.into_iter().map(JsonValue::String).collect();
-    }
+    let columns = UnifiedRecord::names_of_all(&result.result.records)
+        .into_iter()
+        .map(JsonValue::String)
+        .collect();
     envelope.insert("columns".to_string(), JsonValue::Array(columns));
     envelope.insert(
         "rows".to_string(),

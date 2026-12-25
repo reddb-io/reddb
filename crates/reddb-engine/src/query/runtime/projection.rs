@@ -3,8 +3,6 @@ use super::field_resolution::{legacy_runtime_system_alias, resolve_runtime_field
 use crate::query::{evaluator::EvalError, unified::UnifiedRecord};
 use reddb_rql::ast::{Expr, FieldRef, Filter, Projection};
 use reddb_types::Value;
-use std::collections::HashSet;
-use std::sync::Arc;
 
 /// Hosts own expression effects, legacy fallback, literal decoding, error
 /// conversion/redaction and secret output policy. Visibility and authorization
@@ -234,42 +232,10 @@ pub fn projected_columns(records: &[UnifiedRecord], projections: &[Projection]) 
         .collect()
 }
 
-/// How many lists of names `collect_visible_columns` recognizes.
-const KNOWN_LISTS: usize = 8;
-
 /// The columns of `SELECT *`: every one that some record has.
 pub fn collect_visible_columns(records: &[UnifiedRecord]) -> Vec<String> {
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut known: Vec<&Arc<Vec<Arc<str>>>> = Vec::with_capacity(KNOWN_LISTS);
-    let mut oldest = 0;
-    for record in records {
-        // The records of a scan share a few lists of names, so most of them need
-        // no look at the single names.
-        if let Some(schema) = record.columnar_schema() {
-            if !known.iter().any(|list| Arc::ptr_eq(list, schema)) {
-                seen.extend(schema.iter().map(|name| &**name));
-                if known.len() < KNOWN_LISTS {
-                    known.push(schema);
-                } else {
-                    known[oldest] = schema;
-                    oldest = (oldest + 1) % KNOWN_LISTS;
-                }
-            }
-        }
-        seen.extend(
-            record
-                .overflow()
-                .iter()
-                .flat_map(|more| more.keys())
-                .map(|name| &**name),
-        );
-    }
-    let mut columns: Vec<String> = seen
-        .into_iter()
-        .filter(|name| !name.starts_with('_'))
-        .map(str::to_owned)
-        .collect();
-    columns.sort();
+    let mut columns = UnifiedRecord::names_of_all(records);
+    columns.retain(|name| !name.starts_with('_'));
     columns
 }
 

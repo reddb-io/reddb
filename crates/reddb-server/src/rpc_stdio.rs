@@ -768,23 +768,7 @@ fn dispatch_method(
                 .execute_query(sql)
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
 
-            // Extract the column list from the first record. Consistent
-            // with query_result_to_json which uses the first row's keys
-            // as schema.
-            let columns: Vec<String> = qr
-                .result
-                .records
-                .first()
-                .map(|first| {
-                    let mut keys: Vec<String> = first
-                        .column_names()
-                        .into_iter()
-                        .map(|k| k.to_string())
-                        .collect();
-                    keys.sort();
-                    keys
-                })
-                .unwrap_or_default();
+            let columns = UnifiedRecord::names_of_all(&qr.result.records);
 
             let cursor = Cursor::new(columns.clone(), qr.result.records);
             let total = cursor.total();
@@ -1862,6 +1846,30 @@ mod tests {
     fn handle(rt: &RedDBRuntime, line: &str) -> String {
         let mut session = Session::new();
         handle_line(&Backend::Local(rt), &mut session, line)
+    }
+
+    #[test]
+    fn a_column_that_one_row_has_is_listed() {
+        let rt = make_runtime();
+        for sql in [
+            "CREATE TABLE rare_columns (id INT)",
+            "INSERT INTO rare_columns (id) VALUES (1), (2)",
+            "INSERT INTO rare_columns (id, rare) VALUES (3, 7)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        for method in ["query", "query.open"] {
+            let answer = handle(
+                &rt,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"sql":"SELECT * FROM rare_columns ORDER BY id"}}}}"#
+                ),
+            );
+            let answer: serde_json::Value = serde_json::from_str(&answer).expect(&answer);
+            let columns = answer["result"]["columns"].as_array().expect("columns");
+            let times = columns.iter().filter(|name| *name == "rare").count();
+            assert_eq!(times, 1, "{method}: {answer}");
+        }
     }
 
     fn query_request(id: u64, sql: &str) -> String {
