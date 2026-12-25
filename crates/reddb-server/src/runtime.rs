@@ -2276,9 +2276,9 @@ mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
-mod index_intersection_memory;
-#[cfg(test)]
 mod index_columns_tests;
+#[cfg(test)]
+mod index_intersection_memory;
 #[cfg(test)]
 mod index_limit_tests;
 #[cfg(test)]
