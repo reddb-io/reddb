@@ -1,7 +1,9 @@
 //! A statement whose log write fails changes nothing that a query can see (B-933).
 
 use super::*;
+use crate::api::DurabilityMode;
 use crate::replication::ReplicationConfig;
+use crate::storage::profile::StorageDeployPreset;
 use crate::RedDBOptions;
 
 /// The setup of a collection `t`, and a statement that writes to it.
@@ -143,7 +145,11 @@ fn a_write_that_the_log_refuses_changes_nothing() {
     for role in ["single server", "primary"] {
         for (setup, statement) in STATEMENTS {
             let directory = tempfile::tempdir().expect("directory");
-            let mut options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+            // The log is a file of its own here, as in the server.
+            let mut options = RedDBOptions::persistent(directory.path().join("data.rdb"))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("profile")
+                .with_durability_mode(DurabilityMode::WalDurableGrouped);
             if role == "primary" {
                 options = options.with_replication(ReplicationConfig::primary());
             }
