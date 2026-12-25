@@ -738,7 +738,9 @@ pub fn pager_orchestration_allocation_fence() {
     let baseline = pager_state(&initial);
     // Each ownership fence writes a superblock and flushes it; the flush
     // covers the file, so there are four operations to fail at. Neither copy
-    // may still own the trunk when its pages are reused.
+    // may still own the trunk when its pages are reused. After such a failure
+    // the pager takes no more writes: only a new one knows what is on disk.
+    let mut reused = 0;
     for fail_at in 1..=4 {
         let pager = open_pager(MemoryFile::from_bytes(baseline.clone()), false);
         let trunk = pager.header().expect("header").freelist_head;
@@ -753,9 +755,16 @@ pub fn pager_orchestration_allocation_fence() {
         pager
             .with_file(|file| file.fail_at = None)
             .expect("restore file I/O");
-        pager
+        assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
+        let pager = open_pager(MemoryFile::from_bytes(pager_state(&pager)), false);
+        let page = pager
             .allocate_page(PageType::BTreeLeaf)
-            .expect("retry completes both fences before reuse");
+            .expect("a new pager completes both fences before reuse");
+        if page.page_id() != trunk {
+            // One copy was already published: it no longer names the trunk.
+            continue;
+        }
+        reused += 1;
         let bytes = pager_state(&pager);
         for copy in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
             let start = copy * reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE;
@@ -769,6 +778,7 @@ pub fn pager_orchestration_allocation_fence() {
             );
         }
     }
+    assert!(reused > 0, "no failure left the trunk to be reused");
 }
 
 #[path = "pager_eviction.rs"]
