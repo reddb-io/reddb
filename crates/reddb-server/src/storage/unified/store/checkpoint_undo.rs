@@ -230,7 +230,7 @@ mod tests {
     /// image of one written before the epoch began, and one that was taken and
     /// given back inside it.
     fn pages_past_the_count(pages: &[u8], epoch: u64) -> [(&'static str, Vec<u8>); 2] {
-        let counted = reddb_file::decode_database_header(&pages[..PAGE_SIZE])
+        let counted = reddb_file::decode_published_database_header(&pages[..PAGE_SIZE])
             .expect("header")
             .page_count;
         let next = counted.max((pages.len() / PAGE_SIZE) as u32);
