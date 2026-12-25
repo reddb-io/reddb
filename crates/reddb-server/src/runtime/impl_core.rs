@@ -4270,11 +4270,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    fn refuse_enum_lists(&self, expr: &QueryExpr) -> RedDBResult<()> {
-        let views = self.inner.views.read();
-        super::enum_lists::refuse(&self.db(), &views, expr).map_or(Ok(()), Err)
-    }
-
     fn dispatch_expr_inner(
         &self,
         expr: QueryExpr,

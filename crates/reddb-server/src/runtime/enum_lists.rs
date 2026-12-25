@@ -5,19 +5,18 @@
 //! or a copy from one to the other, gives a wrong answer. Such a statement is
 //! refused before it reads a row, as PostgreSQL does.
 
-use crate::physical::DeclaredColumnContract;
-use crate::{RedDB, RedDBError};
+use super::RedDBRuntime;
+use crate::physical::{CollectionContract, DeclaredColumnContract};
+use crate::{RedDBError, RedDBResult};
 use reddb_engine::query::parameters::visit_expr;
 use reddb_rql::ast::{
-    AlterOperation, BinOp, CreateColumnDef, CreateViewQuery, Expr, FieldRef, OnConflictAction,
-    QueryExpr, SelectItem, TableSource,
+    AlterOperation, BinOp, CreateColumnDef, CreateViewQuery, Expr, FieldRef, Filter,
+    OnConflictAction, QueryExpr, SelectItem, TableSource,
 };
 use reddb_rql::sql_lowering::filter_to_expr;
 use reddb_types::DataType;
-use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(super) type Views = HashMap<String, Arc<CreateViewQuery>>;
 type Names = Vec<String>;
 
 /// Views and subqueries inside each other. Deeper ones are not looked at.
@@ -59,12 +58,28 @@ impl<'q> Side<'q> {
 }
 
 struct Lists<'a> {
-    db: &'a RedDB,
-    views: &'a Views,
+    runtime: &'a RedDBRuntime,
 }
 
-pub(super) fn refuse(db: &RedDB, views: &Views, statement: &QueryExpr) -> Option<RedDBError> {
-    Lists { db, views }.statement(statement, &[], 0)
+impl RedDBRuntime {
+    /// Every statement comes here, so it looks up a table only for a value that
+    /// comes from a column and meets another one.
+    pub(super) fn refuse_enum_lists(&self, statement: &QueryExpr) -> RedDBResult<()> {
+        let lists = Lists { runtime: self };
+        lists.statement(statement, &[], 0).map_or(Ok(()), Err)
+    }
+}
+
+/// Whether `filter` compares two values that both can come from a column.
+fn compares_columns(filter: &Filter) -> bool {
+    match filter {
+        Filter::CompareFields { .. } | Filter::CompareExpr { .. } => true,
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            compares_columns(left) || compares_columns(right)
+        }
+        Filter::Not(inner) => compares_columns(inner),
+        _ => false,
+    }
 }
 
 fn sides<'q>(query: &'q QueryExpr, found: &mut Vec<Side<'q>>) {
@@ -148,19 +163,30 @@ fn returns_an_argument(name: &str) -> bool {
 }
 
 impl Lists<'_> {
+    fn contract(&self, table: &str) -> Option<Arc<CollectionContract>> {
+        self.runtime.db().collection_contract_arc(table)
+    }
+
+    /// Only for a name that is no table. The lock of the views is free again
+    /// when this returns: a table is looked up without it.
+    fn view(&self, name: &str) -> Option<Arc<CreateViewQuery>> {
+        let views = self.runtime.inner.views.read();
+        views.get(name).cloned()
+    }
+
     /// The list of a column, and `Some(None)` for a column that has none.
     fn column(&self, side: Side<'_>, column: &str, depth: usize) -> Option<Option<Names>> {
         if depth > MAX_DEPTH {
             return None;
         }
         match side.from {
-            From::Table(table) => match self.db.collection_contract_arc(table) {
+            From::Table(table) => match self.contract(table) {
                 Some(contract) => contract
                     .declared_columns
                     .iter()
                     .find(|declared| declared.name == column)
                     .map(names_of),
-                None => self.output(&self.views.get(table)?.query, column, depth + 1),
+                None => self.output(&self.view(table)?.query, column, depth + 1),
             },
             From::Query(query) => self.output(query, column, depth + 1),
             From::Columns(columns) => columns
@@ -219,9 +245,9 @@ impl Lists<'_> {
             return None;
         };
         match side.from {
-            From::Table(table) => match self.db.collection_contract_arc(table) {
+            From::Table(table) => match self.contract(table) {
                 Some(contract) => names_of(contract.declared_columns.get(place)?),
-                None => self.nth_output(&self.views.get(table)?.query, place, depth + 1),
+                None => self.nth_output(&self.view(table)?.query, place, depth + 1),
             },
             From::Query(query) => self.nth_output(query, place, depth + 1),
             From::Columns(_) | From::Unknown => None,
@@ -240,11 +266,10 @@ impl Lists<'_> {
             [Side {
                 from: From::Table(table),
                 ..
-            }] => match self.db.collection_contract_arc(table) {
+            }] => match self.contract(table) {
                 Some(contract) => contract.declared_columns.len(),
                 None => self
-                    .views
-                    .get(*table)
+                    .view(table)
                     .map_or(0, |view| self.width(&view.query, depth + 1)),
             },
             [Side {
@@ -446,13 +471,16 @@ impl Lists<'_> {
                 SelectItem::Expr { expr, .. } => self.expression(expr, scope, depth),
             })
         };
-        let condition = |condition: Option<&Expr>,
-                         filter: Option<&reddb_rql::ast::Filter>,
-                         scope: &[Side<'_>]| match (condition, filter) {
-            (Some(condition), _) => self.expression(condition, scope, depth),
-            (None, Some(filter)) => self.expression(&filter_to_expr(filter), scope, depth),
-            (None, None) => None,
-        };
+        let condition =
+            |condition: Option<&Expr>, filter: Option<&Filter>, scope: &[Side<'_>]| match (
+                condition, filter,
+            ) {
+                (Some(condition), _) => self.expression(condition, scope, depth),
+                (None, Some(filter)) if compares_columns(filter) => {
+                    self.expression(&filter_to_expr(filter), scope, depth)
+                }
+                (None, _) => None,
+            };
         match statement {
             QueryExpr::Table(table) => {
                 sides(statement, &mut scope);
@@ -526,7 +554,7 @@ impl Lists<'_> {
             }),
             QueryExpr::Insert(insert) => {
                 let from_source = insert.source.as_deref().and_then(|source| {
-                    let contract = self.db.collection_contract_arc(&insert.table);
+                    let contract = self.contract(&insert.table);
                     let declared: Vec<_> = contract
                         .iter()
                         .flat_map(|contract| &contract.declared_columns)
