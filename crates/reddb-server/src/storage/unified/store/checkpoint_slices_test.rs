@@ -334,6 +334,113 @@ fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// Run `between` on another thread in the gap after slice `at`.
+fn in_gap(at: usize, between: impl Fn() + Sync + 'static) {
+    let mut gap = 0;
+    let hook = move || {
+        if gap == at {
+            std::thread::scope(|scope| {
+                scope.spawn(&between);
+            });
+        }
+        gap += 1;
+    };
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// A definition ends the pass or goes by it. The table is what it says.
+#[test]
+fn definitions_between_the_slices_of_a_checkpoint_hold() {
+    const CREATE: &str =
+        "CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)";
+    for definition in [
+        &["ALTER TABLE scores ADD COLUMN extra INTEGER"][..],
+        &["CREATE INDEX scores_payload ON scores (payload)"],
+        &["DROP INDEX scores_score ON scores"],
+        &["TRUNCATE TABLE scores"],
+        &["DROP TABLE scores", CREATE],
+    ] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("slices.rdb");
+        let store = open(&path);
+        let mut workload = Workload {
+            store: Some(store.clone()),
+            rows: BTreeMap::new(),
+        };
+        workload.sql(CREATE);
+        workload.sql("CREATE INDEX scores_score ON scores (score)");
+        workload.insert(0..6_000);
+        store.checkpoint().expect("first checkpoint");
+        workload.add(0..3_000, 100);
+        let workload = Arc::new(Mutex::new(workload));
+        {
+            let workload = Arc::clone(&workload);
+            in_gap(3, move || {
+                let mut workload = workload.lock().expect("workload");
+                for sql in definition {
+                    workload.sql(sql);
+                    if sql.starts_with("TRUNCATE") || sql.starts_with("DROP TABLE") {
+                        workload.rows.clear();
+                    }
+                }
+                workload.insert(6_000..6_100);
+                workload.add(6_000..6_010, 100);
+            });
+        }
+        store.checkpoint().expect("checkpoint in slices");
+        super::checkpoint_slices::BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
+        let rows = workload.lock().expect("workload").rows.clone();
+        assert!(rows.contains_key(&6_001), "{definition:?} was not reached");
+        check(&store, &rows, &format!("{definition:?}"));
+        store.graceful_shutdown(false).expect("shutdown");
+        drop((store, workload));
+        assert_file_is_clean(&path);
+        let store = open(&path);
+        check(&store, &rows, &format!("{definition:?}, after a restart"));
+        store.graceful_shutdown(false).expect("shutdown");
+    }
+}
+
+/// A backup reads the file without its log. A checkpoint asked for during the
+/// slices of another one leaves every row in the file.
+#[test]
+fn a_checkpoint_during_the_slices_of_another_one_is_complete() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("slices.rdb");
+    let store = open(&path);
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.insert(0..6_000);
+    store.checkpoint().expect("first checkpoint");
+    workload.add(0..3_000, 100);
+    let workload = Arc::new(Mutex::new(workload));
+    let second = Arc::new(Mutex::new(None));
+    {
+        let (store, workload, second) = (store.clone(), Arc::clone(&workload), Arc::clone(&second));
+        in_gap(2, move || {
+            workload.lock().expect("workload").add(100..200, 1_000);
+            let store = store.clone();
+            *second.lock().expect("thread") = Some(std::thread::spawn(move || {
+                store.checkpoint().expect("the second checkpoint");
+                let store = store.db().store();
+                store.mutations_since_checkpoint("scores")
+            }));
+        });
+    }
+    take_republished_collections();
+    store.checkpoint().expect("checkpoint in slices");
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
+    let second = second.lock().expect("thread").take().expect("the gap");
+    assert_eq!(second.join().expect("second checkpoint"), 0);
+    assert_eq!(take_republished_collections(), Vec::<String>::new());
+    let rows = workload.lock().expect("workload").rows.clone();
+    check(&store, &rows, "after both checkpoints");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
 const KILL: &str = "REDDB_TEST_KILL_IN_SLICES";
 const STORE: &str = "REDDB_TEST_KILL_IN_SLICES_STORE";
 

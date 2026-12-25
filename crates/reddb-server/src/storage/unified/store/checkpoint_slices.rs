@@ -123,6 +123,7 @@ impl UnifiedStore {
         if self.vault_publication_lock.is_owned_by_current_thread() {
             return Ok(());
         }
+        let _alone = self.volume_deltas.one_writes_slices.lock();
         let mut names = self.list_collections();
         names.sort_unstable();
         for _ in 0..ROUNDS_MAX {

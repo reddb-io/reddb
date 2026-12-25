@@ -685,6 +685,9 @@ pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
     staging_in_flight_count: std::sync::atomic::AtomicUsize,
     state: parking_lot::Mutex<VolumeDeltaTracker>,
     changed: parking_lot::Condvar,
+    /// Held by the checkpoint that writes slices. Another one waits, and finds
+    /// little left.
+    pub(super) one_writes_slices: parking_lot::Mutex<()>,
 }
 
 impl VolumeDeltaCoordinator {
