@@ -251,6 +251,11 @@ hydration, boot fails and must restart from the newer head. An old writer can
 finish uploading a payload after takeover, but cannot replace a head claimed by
 its successor.
 
+When a request to the remote store fails, the server keeps its lease and accepts
+writes. The remote copy stays as it was until the next checkpoint publishes a new
+one. Only a head that another server has claimed, or the end of the lease, stops
+the writes.
+
 **Local files or remote copy.** The remote copy is as new as the last checkpoint,
 flush or clean stop, or a few seconds old with `RED_SERVERLESS_WAL_ARCHIVE=true`.
 So the local disk can hold newer confirmed rows. Every claim has a random id, stored in `HEAD.json` and in

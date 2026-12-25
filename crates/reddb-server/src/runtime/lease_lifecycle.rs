@@ -27,7 +27,9 @@ use crate::replication::lease::{LeaseError, LeaseStore, WriterLease};
 use crate::runtime::audit_log::{
     AuditAuthSource, AuditEvent, AuditFieldEscaper, AuditLogger, Outcome,
 };
+use crate::runtime::serverless_snapshot_publication::SnapshotPublicationError;
 use crate::runtime::write_gate::{LeaseGateState, WriteGate};
+use crate::storage::backend::try_again;
 
 /// Pauses between the tries of one refresh. Each is twice the one before.
 const FIRST_REFRESH_PAUSE: Duration = Duration::from_millis(50);
@@ -143,22 +145,26 @@ impl LeaseLifecycle {
     pub fn try_acquire(&self) -> RedDBResult<()> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
-        let deadline = self.request_deadline()?;
+        // Refuse a TTL that can't work before the store has the lease.
+        self.request_deadline()?;
         let term = (self.current_term)();
-        match self.store.try_acquire_for_term(
-            &self.database_key,
-            &self.holder_id,
-            self.ttl_ms,
-            term,
-        ) {
-            Ok(lease) => {
+        // If a failed try arrived, the next one finds this holder.
+        let acquired = try_again(is_backend_error, || {
+            let asked_at = Instant::now();
+            self.store
+                .try_acquire_for_term(&self.database_key, &self.holder_id, self.ttl_ms, term)
+                .map(|lease| (lease, asked_at))
+        });
+        match acquired {
+            Ok((lease, asked_at)) => {
+                let deadline = self.deadline_from(asked_at)?;
                 let claim = if let Some(hook) = &self.claim_hook {
                     hook(&lease)
                 } else {
                     Ok(())
                 };
                 if let Err(err) = claim {
-                    let _ = self.store.release(&lease);
+                    let _ = release_in_store(&self.store, &lease);
                     self.audit_log.record_event(
                         AuditEvent::builder("lease/acquire")
                             .principal(self.holder_id.clone())
@@ -181,7 +187,7 @@ impl LeaseLifecycle {
                             )
                         })?;
                     if let Err(err) = publication.claim(&lease, local_snapshot) {
-                        let _ = self.store.release(&lease);
+                        let _ = release_in_store(&self.store, &lease);
                         self.audit_log.record_event(
                             AuditEvent::builder("lease/acquire")
                                 .principal(self.holder_id.clone())
@@ -251,14 +257,26 @@ impl LeaseLifecycle {
         // head CAS inside `publish` is the fence against a successor.
         let lease = self.held_lease_for_publication()?;
         let local_snapshot = prepare_snapshot()?;
-        if let Err(err) = publication.publish(&lease, local_snapshot.path()) {
-            let _transition = self.transition.lock().expect("poisoned lease transition");
-            self.on_refresh_lost(&err);
-            return Err(RedDBError::ReadOnly(format!(
-                "writer snapshot publication lost its fence: {err}"
-            )));
+        match publication.publish(&lease, local_snapshot.path()) {
+            Ok(()) => Ok(true),
+            Err(err @ SnapshotPublicationError::Fenced(_)) => {
+                self.mark_publication_fenced(&err.to_string());
+                Err(RedDBError::ReadOnly(format!(
+                    "writer snapshot publication lost its fence: {err}"
+                )))
+            }
+            // Nobody else has the head. The remote copy stays as old as it
+            // was, and the next checkpoint publishes again.
+            Err(err) => {
+                tracing::warn!(
+                    target: "reddb::serverless::lease",
+                    error = %err,
+                    database_key = %self.database_key,
+                    "snapshot publication failed; the server keeps its lease"
+                );
+                Err(RedDBError::Internal(err.to_string()))
+            }
         }
-        Ok(true)
     }
 
     /// Snapshot of the held lease for a publication, or `ReadOnly` when the
@@ -391,7 +409,7 @@ impl LeaseLifecycle {
                 return Ok(());
             }
         };
-        let result = self.store.release(&snapshot);
+        let result = release_in_store(&self.store, &snapshot);
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
         match result {
             Ok(()) => {
@@ -426,6 +444,11 @@ impl LeaseLifecycle {
     }
 
     fn request_deadline(&self) -> RedDBResult<Instant> {
+        self.deadline_from(Instant::now())
+    }
+
+    /// End of a lease whose request was sent at `asked_at`.
+    fn deadline_from(&self, asked_at: Instant) -> RedDBResult<Instant> {
         // Charge all backend latency against the lease, including a delayed
         // response; using response time would incorrectly extend ownership.
         // The backend expiry is truncated to whole wall-clock milliseconds.
@@ -437,7 +460,7 @@ impl LeaseLifecycle {
             .ok_or_else(|| {
                 RedDBError::InvalidOperation("writer lease TTL must exceed 1 ms".into())
             })?;
-        Instant::now()
+        asked_at
             .checked_add(Duration::from_millis(ttl))
             .ok_or_else(|| RedDBError::InvalidOperation("writer lease TTL is too large".into()))
     }
@@ -465,6 +488,26 @@ impl LeaseLifecycle {
     }
 }
 
+fn is_backend_error(err: &LeaseError) -> bool {
+    matches!(err, LeaseError::Backend(_))
+}
+
+/// Until the lease is gone, no other server can start.
+fn release_in_store(store: &LeaseStore, lease: &WriterLease) -> Result<(), LeaseError> {
+    let mut asked = false;
+    try_again(is_backend_error, || {
+        let result = store.release(lease);
+        let arrived_before =
+            asked && matches!(&result, Err(LeaseError::Stale { observed: None, .. }));
+        asked = true;
+        if arrived_before {
+            Ok(())
+        } else {
+            result
+        }
+    })
+}
+
 /// Admin-driven failover promotion: acquire the writer lease as a
 /// stand-alone action without flipping the local gate. The instance
 /// stays a `Replica` until the operator restarts it as primary; the
@@ -480,7 +523,10 @@ pub fn admin_promote_lease(
     ttl_ms: u64,
     term: u64,
 ) -> Result<WriterLease, LeaseError> {
-    match store.try_acquire_for_term(database_key, holder_id, ttl_ms, term) {
+    let acquired = try_again(is_backend_error, || {
+        store.try_acquire_for_term(database_key, holder_id, ttl_ms, term)
+    });
+    match acquired {
         Ok(lease) => {
             audit_log.record_event(
                 AuditEvent::builder("admin/failover/promote")
@@ -621,6 +667,8 @@ mod tests {
         failing_reads: AtomicUsize,
         reads: AtomicUsize,
         writes: Mutex<VecDeque<Write>>,
+        /// Deletes that arrive, but whose answer doesn't.
+        unanswered_deletes: AtomicUsize,
         late: Mutex<Option<(Vec<u8>, ConditionalPut)>>,
     }
 
@@ -708,7 +756,17 @@ mod tests {
             key: &str,
             condition: ConditionalDelete,
         ) -> Result<(), BackendError> {
-            LocalBackend.delete_conditional(key, condition)
+            LocalBackend.delete_conditional(key, condition)?;
+            let unanswered = self
+                .unanswered_deletes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if unanswered {
+                return no_answer();
+            }
+            Ok(())
         }
     }
 
@@ -962,6 +1020,95 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(server.gate.lease_state(), LeaseGateState::NotHeld);
         assert_eq!(server.drained.load(Ordering::SeqCst), 0, "it was no loss");
+    }
+
+    #[test]
+    fn one_failed_request_does_not_stop_a_start_or_a_release() {
+        let server = on_bad_line("start-and-stop", 60_000);
+        server.lifecycle.release().expect("release");
+        assert_eq!(server.lifecycle.store.current("main").expect("read"), None);
+
+        for write in [Write::Lost, Write::AnswerLost] {
+            server.line.writes.lock().unwrap().push_back(write);
+            server.lifecycle.try_acquire().expect("acquire");
+            server.assert_kept();
+
+            server.line.unanswered_deletes.store(1, Ordering::SeqCst);
+            assert!(release_in_store(
+                &server.lifecycle.store,
+                &server.lifecycle.current_lease().expect("lease")
+            )
+            .is_ok());
+            assert_eq!(server.line.unanswered_deletes.load(Ordering::SeqCst), 0);
+            assert_eq!(server.lifecycle.store.current("main").expect("read"), None);
+        }
+    }
+
+    #[test]
+    fn a_release_after_a_takeover_is_still_refused() {
+        let server = on_bad_line("late-release", 60_000);
+        let ours = server.lifecycle.current_lease().expect("lease");
+        server.lifecycle.store.release(&ours).expect("release");
+        let theirs = server
+            .lifecycle
+            .store
+            .try_acquire("main", "writer-2", 60_000)
+            .expect("takeover");
+        assert!(release_in_store(&server.lifecycle.store, &ours).is_err());
+        assert_eq!(
+            server.lifecycle.store.current("main").expect("read"),
+            Some(theirs)
+        );
+    }
+
+    #[test]
+    fn only_a_lost_fence_ends_the_lease_after_a_failed_publication() {
+        let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("failed-publication");
+        let remote = prefix.join("remote").join("main.rdb");
+        let remote = remote.to_string_lossy().to_string();
+        let line = Arc::new(BadLine::default());
+        let publication = Arc::new(
+            crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore::new(
+                Arc::clone(&line) as Arc<dyn AtomicRemoteBackend>,
+                remote.clone(),
+            ),
+        );
+        publication.observe_for_boot().expect("observe empty head");
+        let initial = prefix.join("initial.rdb");
+        std::fs::write(&initial, b"initial").unwrap();
+        {
+            let owned = Arc::get_mut(&mut lifecycle).expect("test owns the lifecycle");
+            owned.snapshot_publication = Some(publication);
+            owned.initial_snapshot_path = Some(initial.clone());
+        }
+        lifecycle.try_acquire().expect("acquire");
+        let snapshot = || {
+            let payload = reddb_file::ServerlessWriterLeaseTempFile::new("publication");
+            payload.write_bytes(b"new").expect("write snapshot");
+            Ok(payload)
+        };
+
+        line.failing_reads.store(usize::MAX, Ordering::SeqCst);
+        assert!(lifecycle.publish_snapshot(snapshot).is_err());
+        assert_eq!(gate.lease_state(), LeaseGateState::Held);
+        assert_eq!(drain.load(Ordering::SeqCst), 0);
+
+        line.failing_reads.store(0, Ordering::SeqCst);
+        assert!(lifecycle.publish_snapshot(snapshot).expect("publish"));
+
+        let successor =
+            crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore::new(
+                Arc::new(LocalBackend),
+                remote,
+            );
+        successor.observe_for_boot().expect("observe the head");
+        let mut theirs = lifecycle.current_lease().expect("lease");
+        theirs.holder_id = "writer-2".to_string();
+        successor.claim(&theirs, &initial).expect("takeover");
+        assert!(lifecycle.publish_snapshot(snapshot).is_err());
+        assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
+        assert_eq!(drain.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&prefix);
     }
 
     /// A publication must allow lease renewals throughout capture and upload.

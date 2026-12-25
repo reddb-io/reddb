@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::replication::lease::WriterLease;
 use crate::storage::backend::{
-    AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalPut,
+    try_again, AtomicRemoteBackend, BackendError, BackendObjectVersion, ConditionalPut,
 };
 
 #[derive(Debug)]
 pub enum SnapshotPublicationError {
+    /// The store failed. That says nothing about the owner of the head: the
+    /// next publication may succeed.
     Backend(BackendError),
     InvalidState(String),
+    /// Another claim owns the head. This is final.
     Fenced(String),
 }
 
@@ -70,6 +73,18 @@ fn prune_wal_epochs(generation: &mut reddb_file::ServerlessGenerationRef) {
     }
 }
 
+fn sequence_exhausted() -> SnapshotPublicationError {
+    SnapshotPublicationError::InvalidState("snapshot sequence exhausted".to_string())
+}
+
+fn next_sequence(
+    head: &reddb_file::ServerlessSnapshotHead,
+) -> Result<u64, SnapshotPublicationError> {
+    head.publication_sequence
+        .checked_add(1)
+        .ok_or_else(sequence_exhausted)
+}
+
 #[derive(Clone)]
 struct VersionedHead {
     head: reddb_file::ServerlessSnapshotHead,
@@ -81,6 +96,13 @@ enum PublicationState {
     Observed(Option<VersionedHead>),
     Claimed(VersionedHead),
     Fenced,
+}
+
+enum HeadWrite {
+    Written(BackendObjectVersion),
+    /// The head is an earlier publication of the same claim. It arrived, but
+    /// its answer didn't. The new one has to follow it.
+    OwnEarlier(VersionedHead),
 }
 
 /// Claim ids kept while none of them is known to have succeeded.
@@ -261,7 +283,8 @@ impl SnapshotPublicationStore {
             }
         };
 
-        let (mut next, condition) = match observed {
+        let before = observed.as_ref().map(|head| head.version.clone());
+        let mut next = match observed {
             Some(current) => {
                 if current.head.database_key != self.database_key {
                     return Err(SnapshotPublicationError::InvalidState(format!(
@@ -273,46 +296,31 @@ impl SnapshotPublicationStore {
                 // Release deletes the lease object, so generations may repeat.
                 // Reserve a sequence on every claim to avoid both payload-key
                 // reuse and identical HEAD bytes (ABA) across clean restarts.
-                next.publication_sequence =
-                    next.publication_sequence.checked_add(1).ok_or_else(|| {
-                        SnapshotPublicationError::InvalidState("snapshot sequence exhausted".into())
-                    })?;
+                next.publication_sequence = next_sequence(&next)?;
                 next.holder_id = lease.holder_id.clone();
                 next.term = lease.term;
                 next.lease_generation = lease.generation;
-                (next, ConditionalPut::IfVersion(current.version))
+                next
             }
             None => {
-                let publication_sequence = 1;
-                let snapshot_key = reddb_file::serverless_snapshot_key(
-                    &self.database_key,
-                    lease.generation,
+                let (publication_sequence, snapshot_key) =
+                    self.upload_snapshot(lease, 1, local_snapshot)?;
+                reddb_file::ServerlessSnapshotHead {
+                    database_key: self.database_key.clone(),
+                    holder_id: lease.holder_id.clone(),
+                    term: lease.term,
+                    lease_generation: lease.generation,
                     publication_sequence,
-                );
-                self.backend.upload_conditional(
-                    local_snapshot,
-                    &snapshot_key,
-                    ConditionalPut::IfAbsent,
-                )?;
-                (
-                    reddb_file::ServerlessSnapshotHead {
-                        database_key: self.database_key.clone(),
-                        holder_id: lease.holder_id.clone(),
-                        term: lease.term,
-                        lease_generation: lease.generation,
-                        publication_sequence,
-                        snapshot_key,
-                        generation: None,
-                        claim_id: None,
-                    },
-                    ConditionalPut::IfAbsent,
-                )
+                    snapshot_key,
+                    generation: None,
+                    claim_id: None,
+                }
             }
         };
 
         self.start_claim(&mut next)?;
-        match self.publish_head(&next, condition) {
-            Ok(version) => {
+        match self.write_head(&next, before.as_ref()) {
+            Ok(HeadWrite::Written(version)) => {
                 self.finish_claim(&next)?;
                 *state = PublicationState::Claimed(VersionedHead {
                     head: next,
@@ -320,11 +328,16 @@ impl SnapshotPublicationStore {
                 });
                 Ok(())
             }
-            Err(SnapshotPublicationError::Backend(BackendError::PreconditionFailed(message))) => {
-                *state = PublicationState::Fenced;
-                Err(SnapshotPublicationError::Fenced(message))
+            // Nothing else carries the id of a claim that is just being made.
+            Ok(HeadWrite::OwnEarlier(_)) => Err(SnapshotPublicationError::InvalidState(
+                "the new claim id is already in use".to_string(),
+            )),
+            Err(err) => {
+                if matches!(err, SnapshotPublicationError::Fenced(_)) {
+                    *state = PublicationState::Fenced;
+                }
+                Err(err)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -337,7 +350,25 @@ impl SnapshotPublicationStore {
             .state
             .lock()
             .expect("poisoned snapshot publication state");
-        let current = match &*state {
+        let current = Self::claimed_by(&mut state, lease)?;
+        let first_sequence = next_sequence(&current.head)?;
+        let (uploaded_as, snapshot_key) =
+            self.upload_snapshot(lease, first_sequence, local_snapshot)?;
+        self.advance(&mut state, current, |head| {
+            let mut next = head.clone();
+            next.publication_sequence = next_sequence(head)?.max(uploaded_as);
+            next.snapshot_key.clone_from(&snapshot_key);
+            Ok(next)
+        })
+        .map(|_| ())
+    }
+
+    /// The claimed head, if `lease` is the one that claimed it.
+    fn claimed_by(
+        state: &mut PublicationState,
+        lease: &WriterLease,
+    ) -> Result<VersionedHead, SnapshotPublicationError> {
+        let current = match state {
             PublicationState::Claimed(current) => current.clone(),
             PublicationState::Fenced => {
                 return Err(SnapshotPublicationError::Fenced(
@@ -359,39 +390,67 @@ impl SnapshotPublicationStore {
                 lease.holder_id, lease.generation, current.head.lease_generation
             )));
         }
+        Ok(current)
+    }
 
-        let publication_sequence = current
-            .head
-            .publication_sequence
-            .checked_add(1)
-            .ok_or_else(|| {
-                SnapshotPublicationError::InvalidState("snapshot sequence exhausted".into())
-            })?;
-        let snapshot_key = reddb_file::serverless_snapshot_key(
-            &self.database_key,
-            lease.generation,
-            publication_sequence,
-        );
-        self.backend
-            .upload_conditional(local_snapshot, &snapshot_key, ConditionalPut::IfAbsent)?;
-
-        let mut next = current.head;
-        next.publication_sequence = publication_sequence;
-        next.snapshot_key = snapshot_key;
-        match self.publish_head(&next, ConditionalPut::IfVersion(current.version)) {
-            Ok(version) => {
-                *state = PublicationState::Claimed(VersionedHead {
-                    head: next,
-                    version,
-                });
-                Ok(())
+    /// Write the head that `next` makes from the claimed one. Returns the head
+    /// that it replaced.
+    fn advance(
+        &self,
+        state: &mut PublicationState,
+        mut current: VersionedHead,
+        next: impl Fn(
+            &reddb_file::ServerlessSnapshotHead,
+        ) -> Result<reddb_file::ServerlessSnapshotHead, SnapshotPublicationError>,
+    ) -> Result<reddb_file::ServerlessSnapshotHead, SnapshotPublicationError> {
+        loop {
+            let head = next(&current.head)?;
+            match self.write_head(&head, Some(&current.version)) {
+                Ok(HeadWrite::Written(version)) => {
+                    *state = PublicationState::Claimed(VersionedHead { head, version });
+                    return Ok(current.head);
+                }
+                // Each time, one more of the own writes has arrived.
+                Ok(HeadWrite::OwnEarlier(earlier)) => {
+                    *state = PublicationState::Claimed(earlier.clone());
+                    current = earlier;
+                }
+                Err(err) => {
+                    if matches!(err, SnapshotPublicationError::Fenced(_)) {
+                        *state = PublicationState::Fenced;
+                    }
+                    return Err(err);
+                }
             }
-            Err(SnapshotPublicationError::Backend(BackendError::PreconditionFailed(message))) => {
-                *state = PublicationState::Fenced;
-                Err(SnapshotPublicationError::Fenced(message))
-            }
-            Err(err) => Err(err),
         }
+    }
+
+    /// Upload a snapshot under the first free key from `sequence` on. A key can
+    /// be taken by an upload whose head was never written.
+    fn upload_snapshot(
+        &self,
+        lease: &WriterLease,
+        sequence: u64,
+        local_snapshot: &Path,
+    ) -> Result<(u64, String), SnapshotPublicationError> {
+        try_again(
+            |err| matches!(err, SnapshotPublicationError::Backend(_)),
+            || {
+                let mut sequence = sequence;
+                loop {
+                    let key = reddb_file::serverless_snapshot_key(
+                        &self.database_key,
+                        lease.generation,
+                        sequence,
+                    );
+                    if self.backend.object_version(&key)?.is_none() {
+                        self.backend.upload_if_absent(local_snapshot, &key)?;
+                        return Ok((sequence, key));
+                    }
+                    sequence = sequence.checked_add(1).ok_or_else(sequence_exhausted)?;
+                }
+            },
+        )
     }
 
     /// Head observed at boot (or claimed since). Generation restore reads the
@@ -481,7 +540,8 @@ impl SnapshotPublicationStore {
                 ));
             }
         };
-        let (mut next, condition) = match observed {
+        let before = observed.as_ref().map(|head| head.version.clone());
+        let mut next = match observed {
             Some(current) => {
                 if current.head.database_key != self.database_key {
                     return Err(SnapshotPublicationError::InvalidState(format!(
@@ -490,10 +550,7 @@ impl SnapshotPublicationStore {
                     )));
                 }
                 let mut next = current.head;
-                next.publication_sequence =
-                    next.publication_sequence.checked_add(1).ok_or_else(|| {
-                        SnapshotPublicationError::InvalidState("snapshot sequence exhausted".into())
-                    })?;
+                next.publication_sequence = next_sequence(&next)?;
                 next.holder_id = lease.holder_id.clone();
                 next.term = lease.term;
                 next.lease_generation = lease.generation;
@@ -516,7 +573,7 @@ impl SnapshotPublicationStore {
                         ));
                     }
                 }
-                (next, ConditionalPut::IfVersion(current.version))
+                next
             }
             None => {
                 let pointer = initial.ok_or_else(|| {
@@ -524,25 +581,22 @@ impl SnapshotPublicationStore {
                         "first generation-mode boot needs an initial generation".into(),
                     )
                 })?;
-                (
-                    reddb_file::ServerlessSnapshotHead {
-                        database_key: self.database_key.clone(),
-                        holder_id: lease.holder_id.clone(),
-                        term: lease.term,
-                        lease_generation: lease.generation,
-                        publication_sequence: 1,
-                        snapshot_key: pointer.data_key.clone(),
-                        generation: Some(pointer.as_ref_for_new_stream(1)),
-                        claim_id: None,
-                    },
-                    ConditionalPut::IfAbsent,
-                )
+                reddb_file::ServerlessSnapshotHead {
+                    database_key: self.database_key.clone(),
+                    holder_id: lease.holder_id.clone(),
+                    term: lease.term,
+                    lease_generation: lease.generation,
+                    publication_sequence: 1,
+                    snapshot_key: pointer.data_key.clone(),
+                    generation: Some(pointer.as_ref_for_new_stream(1)),
+                    claim_id: None,
+                }
             }
         };
         let epoch = next.publication_sequence;
         self.start_claim(&mut next)?;
-        match self.publish_head(&next, condition) {
-            Ok(version) => {
+        match self.write_head(&next, before.as_ref()) {
+            Ok(HeadWrite::Written(version)) => {
                 self.finish_claim(&next)?;
                 *state = PublicationState::Claimed(VersionedHead {
                     head: next,
@@ -550,11 +604,16 @@ impl SnapshotPublicationStore {
                 });
                 Ok(epoch)
             }
-            Err(SnapshotPublicationError::Backend(BackendError::PreconditionFailed(message))) => {
-                *state = PublicationState::Fenced;
-                Err(SnapshotPublicationError::Fenced(message))
+            // Nothing else carries the id of a claim that is just being made.
+            Ok(HeadWrite::OwnEarlier(_)) => Err(SnapshotPublicationError::InvalidState(
+                "the new claim id is already in use".to_string(),
+            )),
+            Err(err) => {
+                if matches!(err, SnapshotPublicationError::Fenced(_)) {
+                    *state = PublicationState::Fenced;
+                }
+                Err(err)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -570,59 +629,25 @@ impl SnapshotPublicationStore {
             .state
             .lock()
             .expect("poisoned snapshot publication state");
-        let current = match &*state {
-            PublicationState::Claimed(current) => current.clone(),
-            PublicationState::Fenced => {
-                return Err(SnapshotPublicationError::Fenced(
-                    "publication head was superseded".to_string(),
-                ));
+        let current = Self::claimed_by(&mut state, lease)?;
+        self.advance(&mut state, current, |head| {
+            let mut next = head.clone();
+            next.publication_sequence = next_sequence(head)?;
+            next.snapshot_key.clone_from(&pointer.data_key);
+            let generation = next.generation.as_mut().ok_or_else(|| {
+                SnapshotPublicationError::InvalidState("claimed head has no generation".into())
+            })?;
+            if pointer.wal_lsn < generation.wal_lsn {
+                return Err(SnapshotPublicationError::InvalidState(format!(
+                    "generation at stream LSN {} would move the head back from {}",
+                    pointer.wal_lsn, generation.wal_lsn
+                )));
             }
-            _ => {
-                return Err(SnapshotPublicationError::InvalidState(
-                    "publication requires a claimed head".to_string(),
-                ));
-            }
-        };
-        if current.head.fencing_token() != lease.fencing_token()
-            || current.head.holder_id != lease.holder_id
-        {
-            *state = PublicationState::Fenced;
-            return Err(SnapshotPublicationError::Fenced(format!(
-                "lease {} generation {} does not own head generation {}",
-                lease.holder_id, lease.generation, current.head.lease_generation
-            )));
-        }
-        let mut next = current.head.clone();
-        next.publication_sequence = next.publication_sequence.checked_add(1).ok_or_else(|| {
-            SnapshotPublicationError::InvalidState("snapshot sequence exhausted".into())
-        })?;
-        next.snapshot_key = pointer.data_key.clone();
-        let generation = next.generation.as_mut().ok_or_else(|| {
-            SnapshotPublicationError::InvalidState("claimed head has no generation".into())
-        })?;
-        if pointer.wal_lsn < generation.wal_lsn {
-            return Err(SnapshotPublicationError::InvalidState(format!(
-                "generation at stream LSN {} would move the head back from {}",
-                pointer.wal_lsn, generation.wal_lsn
-            )));
-        }
-        generation.manifest_key = pointer.manifest_key.clone();
-        generation.wal_lsn = pointer.wal_lsn;
-        prune_wal_epochs(generation);
-        match self.publish_head(&next, ConditionalPut::IfVersion(current.version)) {
-            Ok(version) => {
-                *state = PublicationState::Claimed(VersionedHead {
-                    head: next,
-                    version,
-                });
-                Ok(current.head)
-            }
-            Err(SnapshotPublicationError::Backend(BackendError::PreconditionFailed(message))) => {
-                *state = PublicationState::Fenced;
-                Err(SnapshotPublicationError::Fenced(message))
-            }
-            Err(err) => Err(err),
-        }
+            generation.manifest_key.clone_from(&pointer.manifest_key);
+            generation.wal_lsn = pointer.wal_lsn;
+            prune_wal_epochs(generation);
+            Ok(next)
+        })
     }
 
     pub fn database_key(&self) -> &str {
@@ -656,7 +681,49 @@ impl SnapshotPublicationStore {
         }))
     }
 
-    fn publish_head(
+    /// Replace the head `before`, or write the first one. An error alone
+    /// doesn't tell whether the write arrived, and a refused one can be refused
+    /// because of an own earlier write. So the head is read back, and only its
+    /// claim id decides whether another server owns it.
+    fn write_head(
+        &self,
+        next: &reddb_file::ServerlessSnapshotHead,
+        before: Option<&BackendObjectVersion>,
+    ) -> Result<HeadWrite, SnapshotPublicationError> {
+        try_again(
+            |err| matches!(err, SnapshotPublicationError::Backend(_)),
+            || {
+                let condition = before.map_or(ConditionalPut::IfAbsent, |version| {
+                    ConditionalPut::IfVersion(version.clone())
+                });
+                let error = match self.put_head(next, condition) {
+                    Ok(version) => return Ok(HeadWrite::Written(version)),
+                    Err(error) => error,
+                };
+                let Ok(found) = self.read_versioned_head() else {
+                    return Err(error);
+                };
+                match found {
+                    Some(found) if found.head == *next => Ok(HeadWrite::Written(found.version)),
+                    found if found.as_ref().map(|head| &head.version) == before => Err(error),
+                    Some(found)
+                        if next.claim_id.is_some() && found.head.claim_id == next.claim_id =>
+                    {
+                        Ok(HeadWrite::OwnEarlier(found))
+                    }
+                    Some(found) => Err(SnapshotPublicationError::Fenced(format!(
+                        "'{}' (generation {}) owns the head",
+                        found.head.holder_id, found.head.lease_generation
+                    ))),
+                    None => Err(SnapshotPublicationError::Fenced(
+                        "the head is gone".to_string(),
+                    )),
+                }
+            },
+        )
+    }
+
+    fn put_head(
         &self,
         head: &reddb_file::ServerlessSnapshotHead,
         condition: ConditionalPut,
@@ -675,7 +742,258 @@ impl SnapshotPublicationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::backend::LocalBackend;
+    use crate::storage::backend::{ConditionalDelete, LocalBackend, RemoteBackend};
+    use std::collections::VecDeque;
+
+    /// What happens to one write of the head.
+    #[derive(Clone, Copy)]
+    enum Write {
+        /// It doesn't arrive.
+        Lost,
+        /// It arrives, its answer doesn't.
+        AnswerLost,
+        /// It arrives, and then the store can't be reached any more.
+        ArrivedThenAway,
+    }
+
+    /// A folder as a store that can be reached badly.
+    #[derive(Default)]
+    struct BadLine {
+        head_writes: Mutex<VecDeque<Write>>,
+        away: std::sync::atomic::AtomicBool,
+    }
+
+    impl BadLine {
+        fn next_head_writes(&self, writes: &[Write]) {
+            self.head_writes.lock().unwrap().extend(writes);
+        }
+
+        fn go_away(&self, away: bool) {
+            self.away.store(away, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn reach(&self) -> Result<(), BackendError> {
+            if self.away.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(BackendError::Transport("no connection".into()));
+            }
+            Ok(())
+        }
+    }
+
+    impl RemoteBackend for BadLine {
+        fn name(&self) -> &str {
+            "bad-line"
+        }
+        fn download(&self, key: &str, path: &Path) -> Result<bool, BackendError> {
+            self.reach()?;
+            LocalBackend.download(key, path)
+        }
+        fn upload(&self, path: &Path, key: &str) -> Result<(), BackendError> {
+            self.reach()?;
+            LocalBackend.upload(path, key)
+        }
+        fn exists(&self, key: &str) -> Result<bool, BackendError> {
+            self.reach()?;
+            LocalBackend.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<(), BackendError> {
+            self.reach()?;
+            LocalBackend.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
+            self.reach()?;
+            LocalBackend.list(prefix)
+        }
+    }
+
+    impl AtomicRemoteBackend for BadLine {
+        fn object_version(&self, key: &str) -> Result<Option<BackendObjectVersion>, BackendError> {
+            self.reach()?;
+            LocalBackend.object_version(key)
+        }
+        fn upload_conditional(
+            &self,
+            path: &Path,
+            key: &str,
+            condition: ConditionalPut,
+        ) -> Result<BackendObjectVersion, BackendError> {
+            self.reach()?;
+            let write = if key.ends_with("HEAD.json") {
+                self.head_writes.lock().unwrap().pop_front()
+            } else {
+                None
+            };
+            if !matches!(write, Some(Write::Lost)) {
+                let version = LocalBackend.upload_conditional(path, key, condition)?;
+                if write.is_none() {
+                    return Ok(version);
+                }
+            }
+            self.go_away(matches!(write, Some(Write::ArrivedThenAway)));
+            Err(BackendError::Transport("no answer".into()))
+        }
+        fn delete_conditional(
+            &self,
+            key: &str,
+            condition: ConditionalDelete,
+        ) -> Result<(), BackendError> {
+            self.reach()?;
+            LocalBackend.delete_conditional(key, condition)
+        }
+    }
+
+    struct Publisher {
+        root: tempfile::TempDir,
+        line: Arc<BadLine>,
+        store: SnapshotPublicationStore,
+        database_key: String,
+    }
+
+    /// A server before its claim.
+    fn publisher() -> Publisher {
+        let root = tempfile::tempdir().expect("publication directory");
+        let database_key = root.path().join("remote").join("main.rdb");
+        let database_key = database_key.to_string_lossy().to_string();
+        let line = Arc::new(BadLine::default());
+        let store = SnapshotPublicationStore::new(
+            Arc::clone(&line) as Arc<dyn AtomicRemoteBackend>,
+            database_key.clone(),
+        );
+        store.observe_for_boot().expect("observe empty head");
+        Publisher {
+            root,
+            line,
+            store,
+            database_key,
+        }
+    }
+
+    impl Publisher {
+        fn snapshot(&self, content: &str) -> PathBuf {
+            let path = self.root.path().join("local.rdb");
+            std::fs::write(&path, content).expect("write local snapshot");
+            path
+        }
+
+        fn publish(&self, content: &str) -> Result<(), SnapshotPublicationError> {
+            self.store.publish(&lease("a", 1), &self.snapshot(content))
+        }
+
+        fn current(&self) -> String {
+            String::from_utf8(read_current_snapshot(&self.database_key)).expect("text")
+        }
+
+        fn other(&self) -> SnapshotPublicationStore {
+            let other =
+                SnapshotPublicationStore::new(Arc::new(LocalBackend), self.database_key.clone());
+            other.observe_for_boot().expect("observe the head");
+            other
+        }
+    }
+
+    fn failed_backend<T>(result: Result<T, SnapshotPublicationError>) -> bool {
+        matches!(result, Err(SnapshotPublicationError::Backend(_)))
+    }
+
+    #[test]
+    fn one_failed_head_write_is_no_failure() {
+        for write in [Write::Lost, Write::AnswerLost] {
+            let a = publisher();
+            a.line.next_head_writes(&[write]);
+            a.store
+                .claim(&lease("a", 1), &a.snapshot("one"))
+                .expect("claim");
+            a.line.next_head_writes(&[write]);
+            a.publish("two").expect("publish");
+            assert_eq!(a.current(), "two");
+            a.publish("three").expect("publish again");
+            assert_eq!(a.current(), "three");
+        }
+    }
+
+    #[test]
+    fn a_publication_goes_on_after_a_store_was_away() {
+        // The write arrived or not, the server doesn't know which.
+        for writes in [&[Write::ArrivedThenAway][..], &[Write::Lost; 3][..]] {
+            let a = publisher();
+            a.store
+                .claim(&lease("a", 1), &a.snapshot("one"))
+                .expect("claim");
+            a.line.next_head_writes(writes);
+            assert!(failed_backend(a.publish("two")));
+            a.line.go_away(true);
+            assert!(failed_backend(a.publish("three")));
+            a.line.go_away(false);
+            a.publish("four").expect("publish after the store is back");
+            assert_eq!(a.current(), "four");
+            a.publish("five").expect("publish again");
+            assert_eq!(a.current(), "five");
+        }
+    }
+
+    #[test]
+    fn a_claim_after_an_unanswered_publication_is_final() {
+        let a = publisher();
+        a.store
+            .claim(&lease("a", 1), &a.snapshot("one"))
+            .expect("claim");
+        a.line.next_head_writes(&[Write::ArrivedThenAway]);
+        assert!(failed_backend(a.publish("two")));
+        a.line.go_away(false);
+        // The same holder and generation, so only the claim id tells them apart.
+        a.other()
+            .claim(&lease("a", 1), &a.snapshot("unused"))
+            .expect("takeover");
+        for _ in 0..2 {
+            assert!(matches!(
+                a.publish("three"),
+                Err(SnapshotPublicationError::Fenced(_))
+            ));
+        }
+        assert_eq!(a.current(), "two");
+    }
+
+    #[test]
+    fn a_first_start_works_after_one_that_failed() {
+        let a = publisher();
+        a.line.next_head_writes(&[Write::Lost; 3]);
+        assert!(failed_backend(
+            a.store.claim(&lease("a", 1), &a.snapshot("one"))
+        ));
+        // The release removed the lease, so the generation starts again.
+        a.other()
+            .claim(&lease("a", 1), &a.snapshot("two"))
+            .expect("the next start claims the store");
+        assert_eq!(a.current(), "two");
+    }
+
+    #[test]
+    fn a_generation_follows_an_unanswered_one() {
+        let a = publisher();
+        a.line.next_head_writes(&[Write::AnswerLost]);
+        a.store
+            .claim_generation_stream(&lease("a", 1), 1, Some(&pointer("a1", 0)))
+            .expect("claim");
+        a.line.next_head_writes(&[Write::ArrivedThenAway]);
+        assert!(failed_backend(
+            a.store
+                .publish_generation(&lease("a", 1), &pointer("a2", 40))
+        ));
+        a.line.go_away(false);
+        let replaced = a
+            .store
+            .publish_generation(&lease("a", 1), &pointer("a3", 60))
+            .expect("publish");
+        // Its files must not count as older than the replaced generation.
+        assert_eq!(
+            replaced.generation.expect("generation").manifest_key,
+            pointer("a2", 40).manifest_key
+        );
+        let head = a.store.observed_head().expect("head");
+        assert_eq!(head.publication_sequence, replaced.publication_sequence + 1);
+        assert_eq!(head.generation.expect("generation").wal_lsn, 60);
+        assert_eq!(a.other().observed_head(), a.store.observed_head());
+    }
 
     fn lease(holder: &str, generation: u64) -> WriterLease {
         WriterLease {

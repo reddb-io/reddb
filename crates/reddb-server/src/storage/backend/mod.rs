@@ -235,6 +235,29 @@ pub trait AtomicRemoteBackend: RemoteBackend {
     ) -> Result<(), BackendError>;
 }
 
+/// Send a small request again when it failed quickly, at most twice. A line
+/// that fails for a moment then costs nothing, and a store that is away
+/// doesn't hold the caller.
+///
+/// `request` must be safe to repeat after an answer that got lost.
+pub(crate) fn try_again<T, E>(
+    may_repeat: impl Fn(&E) -> bool,
+    mut request: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let started = std::time::Instant::now();
+    let mut pause = Duration::from_millis(50);
+    for _ in 0..2 {
+        match request() {
+            Err(err) if may_repeat(&err) && started.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(pause);
+                pause *= 4;
+            }
+            result => return result,
+        }
+    }
+    request()
+}
+
 #[cfg(feature = "backend-d1")]
 pub use d1::{D1Backend, D1Config};
 pub use http::{AtomicHttpBackend, HttpBackend, HttpBackendConfig};
