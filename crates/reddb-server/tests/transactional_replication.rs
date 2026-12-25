@@ -413,6 +413,31 @@ const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
         &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
         "DELETE FROM changed WHERE id <= 3",
     ),
+    (
+        "a new counter",
+        &["CREATE KV changed"],
+        "KV INCR changed.new",
+    ),
+    (
+        "a known counter",
+        &["CREATE KV changed"],
+        "KV INCR changed.k7",
+    ),
+    (
+        "a known counter that expires",
+        &["CREATE KV changed"],
+        "KV INCR changed.k7 EXPIRE 1 h",
+    ),
+    (
+        "new keys",
+        &["CREATE KV changed"],
+        "INSERT INTO changed KV (key, value) VALUES ('a', 1), ('b', 1)",
+    ),
+    (
+        "new and known keys",
+        &["CREATE KV changed"],
+        "INSERT INTO changed KV (key, value) VALUES ('k7', 1), ('b', 1)",
+    ),
 ];
 
 /// A primary that stops at any moment of a statement must not keep a change
@@ -425,17 +450,20 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             .execute_query(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
     };
-    let rows = |runtime: &RedDBRuntime| -> Vec<String> {
-        run(runtime, "SELECT id, n FROM changed ORDER BY id")
-            .result
-            .records
-            .iter()
-            .map(|row| {
-                ["id", "n"]
-                    .map(|name| row.get(name).expect(name).display_string())
-                    .join("=")
-            })
-            .collect()
+    let rows_of = |runtime: &RedDBRuntime, [id, n]: [&str; 2]| -> Vec<String> {
+        run(
+            runtime,
+            &format!("SELECT {id}, {n} FROM changed ORDER BY {id}"),
+        )
+        .result
+        .records
+        .iter()
+        .map(|row| {
+            [id, n]
+                .map(|name| row.get(name).expect(name).display_string())
+                .join("=")
+        })
+        .collect()
     };
     // The numbers of the change events, as a subscriber reads them.
     let events = |runtime: &RedDBRuntime| -> Vec<u64> {
@@ -461,16 +489,21 @@ fn a_statement_and_its_records_survive_a_crash_together() {
             let options =
                 RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
             let with_events = setup[0].contains("EVENTS");
+            let keys = setup[0].contains("CREATE KV");
+            let columns = if keys { ["key", "value"] } else { ["id", "n"] };
+            let rows = |runtime: &RedDBRuntime| rows_of(runtime, columns);
             let (before, events_before) = {
                 let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
                 for sql in *setup {
                     run(&primary, sql);
                 }
                 for id in 1..=60 {
-                    run(
-                        &primary,
-                        &format!("INSERT INTO changed (id, n) VALUES ({id}, 0)"),
-                    );
+                    let sql = if keys {
+                        format!("KV PUT changed.k{id} = 0")
+                    } else {
+                        format!("INSERT INTO changed (id, n) VALUES ({id}, 0)")
+                    };
+                    run(&primary, &sql);
                 }
                 let events = if with_events {
                     events(&primary)
