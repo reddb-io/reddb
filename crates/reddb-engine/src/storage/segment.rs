@@ -3843,7 +3843,19 @@ impl UnifiedSegment for GrowingSegment {
         // - HNSW/IVF for vectors (future)
         // - B-tree for sorted access (future)
         // - Inverted index for text search (future)
-        self.rebuild_sealed_col_zones();
+        let probe = std::env::var("PROBE").unwrap_or_default();
+        if !probe.contains("nozones") {
+            self.rebuild_sealed_col_zones();
+        }
+        if probe.contains("exact") {
+            fn exact<T>(list: &mut Vec<T>) {
+                let mut rows = Vec::with_capacity(list.len());
+                rows.append(list);
+                *list = rows;
+            }
+            exact(&mut self.flat_entities);
+            exact(&mut self.flat_headers);
+        }
 
         self.state = SegmentState::Sealed;
         Ok(())
