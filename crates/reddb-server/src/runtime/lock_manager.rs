@@ -1013,7 +1013,7 @@ mod tests {
                         *longest = asked.elapsed().max(*longest);
                         drop(longest);
                         std::thread::sleep(Duration::from_millis(20));
-                        lm.release_all(id);
+                        lm.release(id, b"table");
                         reads.fetch_add(1, Ordering::AcqRel);
                     }
                 });
@@ -1039,7 +1039,7 @@ mod tests {
                     Duration::from_secs(5),
                 );
                 waits.push((result, asked.elapsed()));
-                lm.release_all(change);
+                lm.release(change, b"table");
                 std::thread::sleep(Duration::from_millis(50));
             }
             stop.store(1, Ordering::Release);
@@ -1070,7 +1070,7 @@ mod tests {
             // Without the change there would be about 140.
             assert!(reads > 40, "{reads} reads in 3 s, longest wait {longest:?}");
             assert_eq!(lm.holds_lock(2, b"table"), None, "the long read still runs");
-            lm.release_all(1);
+            lm.release(1, b"table");
             assert_eq!(change.join().expect("change"), LockResult::Granted);
         });
     }
