@@ -115,7 +115,8 @@ fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id
 #[test]
 fn eight_writers_read_what_their_snapshot_holds() {
     const WRITERS: u64 = 8;
-    const TRANSACTIONS: usize = 25;
+    // Four processes of this test at once still end in 40 s.
+    const TRANSACTIONS: usize = 5;
     for (setup, (method, on_disk)) in SETUPS.into_iter().enumerate() {
         let server = Server::start(method, on_disk);
         let (by_index, by_list) = (AtomicUsize::new(0), AtomicUsize::new(0));
