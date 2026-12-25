@@ -442,6 +442,8 @@ pub(super) enum CheckpointBoundary {
 /// How long a statement waits for checkpoints by volume before it goes on.
 const VOLUME_CHECKPOINT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_PRESSURE_TICKS: usize = 64;
+/// An UPDATE of more rows gives its memory back to the system when it ends.
+const MEMORY_GIVEN_BACK_FROM_ROWS: u64 = 16_384;
 const FIELD_BASE_BYTES: u64 = 64;
 const INDEX_ENTRY_BYTES: u64 = 96;
 
@@ -763,6 +765,15 @@ impl crate::RedDBRuntime {
     /// statement asks for it by volume, because the list of changed rows has
     /// overflowed: it would come by memory pressure or by time.
     pub(super) fn save_after_large_update(&self, collection: &str, rows: u64) {
+        // The rows it had in memory are free, but the allocator keeps their
+        // pages for this thread. A save needs memory on another one.
+        if rows > MEMORY_GIVEN_BACK_FROM_ROWS {
+            let accounting = self.memory_accounting();
+            super::allocator_pressure::release_unused_pages_now(
+                accounting.total_used_bytes(),
+                accounting.budget().resolved_bytes,
+            );
+        }
         let store = self.inner.db.snapshot().store();
         if self.current_xid().is_some()
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
