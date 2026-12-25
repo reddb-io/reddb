@@ -39,13 +39,13 @@ fn only(runtime: &RedDBRuntime, table: &str, field: &str) -> String {
         .plain_text()
 }
 
-/// The id of the only row that is stored for `table`.
+/// The id of the only current row of `table`. A change leaves the old version.
 fn id(runtime: &RedDBRuntime, table: &str) -> EntityId {
     let store = runtime.db().store();
     let rows = store
         .get_collection(table)
         .expect("table")
-        .query_all(|_| true);
+        .query_all(|row| row.xmax == 0);
     assert_eq!(rows.len(), 1, "{table}");
     rows[0].logical_id()
 }
