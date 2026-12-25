@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  clippy:
-    name: Definitions Clippy
+  long:
+    name: Long read beside definitions
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,49 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: d2105b0e0185c130ddaaba22e2598a4736e7f259
+          ref: e37ac925c8b82abe11461a0a701ca408debd0947
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: More time
+        if: always()
+        run: sed -i '/^\[profile.ci\]/,/^retries/ s/terminate-after = 2/terminate-after = 4/' .config/nextest.toml; git diff --stat | cat
+      - name: Fences and names
+        if: always()
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(fence_tests) | test(named_tables) | test(lock_manager) | test(known_functions)' 2>&1 | grep -aE 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert' | cut -c1-600
+      - name: Functions
+        if: always()
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-rql --lib -E 'test(known_functions)' 2>&1 | grep -aE 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert' | cut -c1-600
+      - name: Three times
+        if: always()
+        run: set -o pipefail; bad=0; for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_long_read_does_not_stop)' 2>&1 | grep -aE 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert' | cut -c1-600 || bad=1; done; exit $bad
+      - name: A minute, three times
+        if: always()
+        run: set -o pipefail; bad=0; for i in 1 2 3; do REDDB_DEFINITIONS_SECONDS=60 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test definitions_beside_statements --no-capture 2>&1 | grep -aE 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert' | cut -c1-600 || bad=1; done; exit $bad
+  clippy:
+    name: Long read Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: e37ac925c8b82abe11461a0a701ca408debd0947
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
@@ -38,3 +80,33 @@ jobs:
       - name: Clippy
         if: always()
         run: cargo clippy --locked --all -- -D warnings
+  cost:
+    name: What the lock costs
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: e37ac925c8b82abe11461a0a701ca408debd0947
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Both builds in turn
+        if: always()
+        run: echo IyBsb2NrX2Nvc3Quc2ggTkVXIE9MRCAgIHRoZSBzaG9ydCBzdGF0ZW1lbnRzIG9mIGRlZmluaXRpb25zX2Jlc2lkZV9zdGF0ZW1lbnRzLnJzIG9uIHR3byBidWlsZHMsIGluIHR1cm4sIG9uIG9uZSBtYWNoaW5lCnNldCAtZW8gcGlwZWZhaWwKVD1jcmF0ZXMvcmVkZGItc2VydmVyL3Rlc3RzL2RlZmluaXRpb25zX2Jlc2lkZV9zdGF0ZW1lbnRzLnJzCmJ1aWxkKCkgeyAoY2QgJDE7IENBUkdPX1RBUkdFVF9ESVI9JDIgY2FyZ28gdGVzdCAtLXJlbGVhc2UgLS1sb2NrZWQgLXAgcmVkZGItaW8tc2VydmVyIC0tdGVzdCBkZWZpbml0aW9uc19iZXNpZGVfc3RhdGVtZW50cyAtLW5vLXJ1biAtLW1lc3NhZ2UtZm9ybWF0PWpzb24gfCBqcSAtciAnc2VsZWN0KC5leGVjdXRhYmxlICE9IG51bGwgYW5kIC50YXJnZXQubmFtZSA9PSAiZGVmaW5pdGlvbnNfYmVzaWRlX3N0YXRlbWVudHMiKSB8IC5leGVjdXRhYmxlJyB8IHRhaWwgLTEpOyB9CmdpdCBmZXRjaCAtcSBvcmlnaW4gJDI7IGdpdCB3b3JrdHJlZSBhZGQgLXEgLS1kZXRhY2ggLi4vb2xkICQyOyBjcCAkVCAuLi9vbGQvJFQKTkVXQj0kKGJ1aWxkIC4gL3RtcC9uZXcpOyBlY2hvICJuZXcgJE5FV0IiOyBjcCAkTkVXQiAvdG1wL25ldy10ZXN0OyBybSAtcmYgL3RtcC9uZXcKT0xEQj0kKGJ1aWxkIC4uL29sZCAvdG1wL29sZCk7IGVjaG8gIm9sZCAkT0xEQiI7IGNwICRPTERCIC90bXAvb2xkLXRlc3Q7IHJtIC1yZiAvdG1wL29sZApucHJvYzsgZm9yIGkgaW4gMSAyIDMgNCA1IDY7IGRvCiAgaWYgWyAkKChpICUgMikpID0gMSBdOyB0aGVuIG89Im9sZCBuZXciOyBlbHNlIG89Im5ldyBvbGQiOyBmaQogIGZvciBiIGluICRvOyBkbyAvdG1wLyRiLXRlc3QgLS1pZ25vcmVkIC0tbm9jYXB0dXJlIGNvc3Rfb2Zfc2hvcnRfc3RhdGVtZW50cyB8IGdyZXAgQ09TVCB8IHNlZCAicy9eLyRpIHwgJGIgfCAvIiB8IHRlZSAtYSByZXN1bHQudHh0OyBkb25lCmRvbmUKcHl0aG9uMyAtIDw8J1BZJwppbXBvcnQgY29sbGVjdGlvbnMsIHN0YXRpc3RpY3MKZCA9IGNvbGxlY3Rpb25zLmRlZmF1bHRkaWN0KGxpc3QpCmZvciBsIGluIG9wZW4oInJlc3VsdC50eHQiKToKICAgIGksIGIsIGssIGMsIG8sIHIgPSBbeC5zdHJpcCgpIGZvciB4IGluIGwuc3BsaXQoInwiKV0KICAgIGRbKGsucmVwbGFjZSgiQ09TVCAiLCAiIiksIGMsIG8pLCBiXS5hcHBlbmQoZmxvYXQocikpCmZvciBrIGluIGRpY3QuZnJvbWtleXMoayBmb3IgaywgXyBpbiBkKToKICAgIG9sZCwgbmV3ID0gZFtrLCAib2xkIl0sIGRbaywgIm5ldyJdOyBhLCBiID0gc3RhdGlzdGljcy5tZWRpYW4ob2xkKSwgc3RhdGlzdGljcy5tZWRpYW4obmV3KQogICAgcHJpbnQoIk1FRElBTiIsICprLCBmIm9sZCB7YTouMGZ9ICh7bWluKG9sZCk6LjBmfS17bWF4KG9sZCk6LjBmfSkgbmV3IHtiOi4wZn0gKHttaW4obmV3KTouMGZ9LXttYXgobmV3KTouMGZ9KSB7MTAwKihiL2EtMSk6Ky4xZn0gJSIpClBZCg== | base64 -d > ../cost.sh; bash ../cost.sh e37ac925c8b82abe11461a0a701ca408debd0947 70735427b27ce4ded04d346e8541cc27db27a1c2
