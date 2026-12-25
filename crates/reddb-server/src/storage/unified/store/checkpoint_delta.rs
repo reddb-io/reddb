@@ -2924,7 +2924,7 @@ impl UnifiedStore {
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
-                self.wait_for_delta_room(&name, &manager, max_wait);
+                self.wait_for_delta_room(&name, &manager, None, max_wait);
             }
         }
         if self.volume_deltas.has_in_flight_staging() {
@@ -2935,12 +2935,35 @@ impl UnifiedStore {
         }
     }
 
+    /// Wait until an `UPDATE` of `rows` rows leaves a quarter of the room beside
+    /// a checkpoint to others. A few such statements used all of it, and then
+    /// every `UPDATE` of one row waited for the checkpoint as well.
+    pub(crate) fn wait_for_room_of_large(
+        &self,
+        collection: &str,
+        rows: usize,
+        max_wait: std::time::Duration,
+    ) {
+        if !self.volume_deltas.has_in_flight() && !self.volume_deltas.has_slices() {
+            return;
+        }
+        let paced = self.volume_deltas.paced_collections();
+        if !paced.iter().any(|name| name == collection) {
+            return;
+        }
+        if let Some(manager) = self.get_collection(collection) {
+            self.wait_for_delta_room(collection, &manager, Some(rows), max_wait);
+        }
+    }
+
     /// Wait while the changes of a collection that a checkpoint is writing
-    /// have no room left.
+    /// have no room left; for a statement of `large` rows, no room for them in
+    /// the first three quarters of it.
     fn wait_for_delta_room(
         &self,
         name: &str,
         manager: &Arc<SegmentManager>,
+        large: Option<usize>,
         max_wait: std::time::Duration,
     ) {
         let deadline = std::time::Instant::now() + max_wait;
@@ -2953,6 +2976,16 @@ impl UnifiedStore {
             }
             looked = true;
             let writers_wait = self.delta_room(name).writers_wait;
+            // Each updated row is two changed ones, the old version and the
+            // new one. A statement that is larger than its share still gets
+            // its turn after a list.
+            let (writers_wait, eighths) = match large {
+                Some(rows) => {
+                    let most = writers_wait / 4 * 3;
+                    (most - rows.saturating_mul(2).min(most / 2), 5)
+                }
+                None => (writers_wait, 6),
+            };
             let references = || {
                 self.checkpoint_durable_rows
                     .read()
@@ -2965,14 +2998,15 @@ impl UnifiedStore {
             {
                 // The log references of both deltas are kept until the
                 // checkpoint ends. Past their limit all of them are dropped.
-                if rows < writers_wait && references() < (self.row_references_limit() / 4) * 3 {
+                if rows < writers_wait && references() < (self.row_references_limit() / 8) * eighths
+                {
                     return;
                 }
                 self.volume_deltas.wait_for_list(name, list, left);
                 continue;
             }
             let full = self.checkpoint_mutations(name, manager) >= writers_wait as u64
-                && (references() >= (self.row_references_planned() / 4) * 3
+                && (references() >= (self.row_references_planned() / 8) * eighths
                     || self
                         .checkpoint_row_bound_with(name, manager, |segments| {
                             manager.checkpoint_row_bound_beside_base(segments)
