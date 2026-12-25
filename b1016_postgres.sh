@@ -22,7 +22,7 @@ for LARGE in 0 1 4; do
   taskset -c "$C" pgbench -h 127.0.0.1 -p $PORT -U lab -n -M simple -c 4 -j 4 -T 60 -f one.sql -l --log-prefix=one postgres > one.txt
   [ -z "$many" ] || wait $many
   for kind in one many; do
-    { cat $kind.[0-9]* 2>/dev/null || true; } | awk '{print $3 / 1000}' | sort -n | awk -v kind=$kind -v large=$LARGE '{v[NR] = $1} END {if (NR) printf "PG large_clients=%s %s count=%d per_s=%.0f p50_ms=%.2f p99_ms=%.1f most_ms=%.1f\n", large, kind, NR, NR / 60, v[int(NR / 2) + 1], v[int(NR * .99) + 1 > NR ? NR : int(NR * .99) + 1], v[NR]}'
+    { cat $kind.[0-9]* 2>/dev/null || true; } | awk '{print $3 / 1000}' | sort -n | awk -v kind=$kind -v large=$LARGE '{v[NR] = $1} END {if (NR) printf "PG large_clients=%s %s count=%d per_s=%.0f p50_ms=%.2f p99_ms=%.1f most_ms=%.1f\n", large, kind, NR, NR / 60, v[int((NR + 1) / 2)], v[int((NR * 99 + 99) / 100)], v[NR]}'
   done
   # The sum has to be what the answers say.
   ones=$(cat one.[0-9]* | wc -l); large=$(cat many.[0-9]* 2>/dev/null | wc -l || true); popd >/dev/null
