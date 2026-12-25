@@ -13,9 +13,10 @@ spec.loader.exec_module(crash)
 
 
 class Options:
-    binary, env, preload = o.binary, [], None
+    binary, env, preload = str(pathlib.Path(o.binary).resolve()), [], None
 
 
+failed = []
 work = pathlib.Path("work").resolve()
 work.mkdir(exist_ok=True)
 
@@ -95,7 +96,7 @@ for base in sorted({path.parent for path in o.folder.rglob("primary") if path.is
             measure(primary, line, f"primary after VACUUM and another start, {which} the repair")
             primary.end()
         except Exception as error:  # noqa: BLE001
-            print("   STOPPED:", type(error).__name__, str(error)[:1500], flush=True)
+            failed.append(1); print("   STOPPED:", type(error).__name__, str(error)[:1500], flush=True)
             for name in ("primary", "replica"):
                 if name in locals() and locals()[name] is not None:
                     try:
@@ -109,6 +110,8 @@ for base in sorted({path.parent for path in o.folder.rglob("primary") if path.is
         measure(single, line, "single server 30 s later, before the repair")
         single.end()
     except Exception as error:  # noqa: BLE001
-        print("   STOPPED:", type(error).__name__, str(error)[:1500], flush=True)
-    same = [answers.get("before" + kind) == answers.get("after" + kind) for kind in ("", " replica", " vacuum")]
+        failed.append(1); print("   STOPPED:", type(error).__name__, str(error)[:1500], flush=True)
+    same = ["before" + kind in answers and answers["before" + kind] == answers.get("after" + kind) for kind in ("", " replica", " vacuum")]
     print(f"\n   same rows before and after the repair (primary, replica, after VACUUM): {same}", flush=True)
+    failed += [1] * (not all(same))
+sys.exit(bool(failed))
