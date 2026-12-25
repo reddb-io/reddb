@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::storage::unified::bitmap_index::BitmapIndexManager;
 use crate::storage::unified::entity::EntityId;
 use crate::storage::unified::hash_index::{CompactPostings, HashIndexConfig, HashIndexManager};
+use crate::storage::unified::store::publication_fence;
 use reddb_types::{value_to_canonical_key, CanonicalKey, CanonicalKeyFamily, Value};
 
 pub(crate) mod candidates;
@@ -2744,6 +2745,10 @@ thread_local! {
 /// checkpoint first lets the statements already inside finish. Both waits are
 /// bounded, and when either runs out its side goes ahead as it did without the
 /// gate: the mark alone decides what a reader may trust.
+///
+/// The gate comes before the publication fence. Whoever holds the fence
+/// already does not wait here, on either side: the other side may need the
+/// fence to go on, and both would wait until their time runs out.
 #[derive(Default)]
 struct CheckpointGate {
     state: parking_lot::Mutex<CheckpointGateState>,
@@ -2758,10 +2763,12 @@ struct CheckpointGateState {
 
 impl CheckpointGate {
     fn admit_mutation(self: &std::sync::Arc<Self>, wait: std::time::Duration) -> MutationAdmission {
-        // A statement already inside, and the checkpoint itself, never wait:
-        // the checkpoint would be waiting for them.
+        // A statement already inside and the checkpoint itself never wait: the
+        // checkpoint would be waiting for them. Writes of a table with a
+        // foreign key or with versions hold the fence when they come here.
         let waits = MUTATION_ADMISSIONS.with(|held| held.get() == 0)
-            && !HOLDS_CHECKPOINT_GATE.with(std::cell::Cell::get);
+            && !HOLDS_CHECKPOINT_GATE.with(std::cell::Cell::get)
+            && !publication_fence::any_held_by_this_thread();
         let mut state = self.state.lock();
         if waits && state.checkpoint {
             let deadline = std::time::Instant::now() + wait;
@@ -2787,6 +2794,12 @@ impl CheckpointGate {
         if MUTATION_ADMISSIONS.with(|held| held.get() != 0) {
             return None;
         }
+        // The checkpoint of a statement may hold the fence when it comes here.
+        let wait = if publication_fence::any_held_by_this_thread() {
+            std::time::Duration::ZERO
+        } else {
+            wait
+        };
         let mut state = self.state.lock();
         if state.checkpoint {
             return None;
@@ -3037,6 +3050,11 @@ impl IndexStore {
     pub(crate) fn admit_checkpoint(&self) -> Option<CheckpointAdmission> {
         self.checkpoint_gate
             .admit_checkpoint(CHECKPOINT_ADMISSION_WAIT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint_closed_the_gate(&self) -> bool {
+        self.checkpoint_gate.state.lock().checkpoint
     }
 
     pub(crate) fn begin_indexed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
@@ -7882,6 +7900,25 @@ mod checkpoint_gate_tests {
         thread::sleep(Duration::from_millis(30));
         drop(inside);
         assert!(checkpoint.join().unwrap(), "the statement finished in time");
+    }
+
+    /// A statement inside may need the fence to leave.
+    #[test]
+    fn a_checkpoint_that_holds_the_fence_does_not_wait_for_the_statements_inside() {
+        let gate = Arc::new(CheckpointGate::default());
+        let inside = gate.admit_mutation(LONG);
+        let other = Arc::clone(&gate);
+        let (admitted, waited) = thread::spawn(move || {
+            let fence = publication_fence::PublicationFence::new();
+            let _held = fence.lock();
+            let began = Instant::now();
+            (other.admit_checkpoint(LONG).is_some(), began.elapsed())
+        })
+        .join()
+        .unwrap();
+        assert!(!admitted, "a statement was still inside");
+        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+        drop(inside);
     }
 
     #[test]
