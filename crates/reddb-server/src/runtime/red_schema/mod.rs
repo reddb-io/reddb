@@ -1246,7 +1246,7 @@ pub(super) fn red_query(
     }
 
     if let Some(steps) = steps {
-        return run_steps(&db, steps, virtual_kind, &records);
+        return run_steps(runtime, &db, steps, virtual_kind, &records);
     }
 
     if !control_events && !query.order_by.is_empty() {
@@ -1322,6 +1322,7 @@ pub(super) fn red_query(
 
 /// Run `query` on the rows of a list. They are filtered already.
 fn run_steps(
+    runtime: &RedDBRuntime,
     db: &crate::RedDB,
     query: &TableQuery,
     kind: VirtualTableKind,
@@ -1330,6 +1331,29 @@ fn run_steps(
     super::materialization_limit::guard(db, "system view", records.len())?;
     super::query_budget::charge(u64::try_from(records.len()).unwrap_or(u64::MAX))?;
     let names = kind.columns();
+    // The steps work on a copy of the rows.
+    let bytes = records
+        .iter()
+        .flat_map(|record| names.iter().filter_map(move |name| record.get(name)))
+        .map(crate::storage::unified::memory_size::value_heap_bytes)
+        .fold(
+            records.len() * names.len() * std::mem::size_of::<Expr>(),
+            usize::saturating_add,
+        );
+    let _copy = runtime
+        .try_reserve_query_buffer_for_result(bytes)
+        .ok_or_else(|| {
+            let used = runtime.memory_accounting();
+            used.record_admission_denied();
+            RedDBError::MaterializationLimitExceeded {
+                executor: "system view",
+                limit: usize::try_from(runtime.memory_budget().resolved_bytes)
+                    .unwrap_or(usize::MAX),
+                current: usize::try_from(used.total_used_bytes())
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1),
+            }
+        })?;
     let value = |record: &UnifiedRecord, name: &str| {
         Expr::lit(record.get(name).cloned().unwrap_or(Value::Null))
     };
