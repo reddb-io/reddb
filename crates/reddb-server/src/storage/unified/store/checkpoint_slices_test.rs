@@ -831,6 +831,181 @@ fn lookups_without_a_pause_beside_the_pages_of_checkpoints_find_every_row() {
     check(&open(&path), &workload.rows, "after a restart");
 }
 
+/// Entries of rows that nobody changes are in their index, every time, while
+/// slices split and merge its pages. The readers come without a lock and stay
+/// for one descent, as a lookup by an index does.
+#[test]
+fn no_index_entry_is_missing_while_slices_merge_its_pages() {
+    const ROWS: i64 = 12_000;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("slices.rdb"));
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.sql("CREATE INDEX scores_payload ON scores (payload)");
+    workload.insert(0..ROWS);
+    store.checkpoint().expect("first checkpoint");
+    let entries = |tree: &crate::storage::engine::BTree| {
+        let mut keys = std::collections::BTreeSet::new();
+        let mut cursor = tree.cursor_first().expect("cursor");
+        while let Some((key, _)) = cursor.next().expect("an entry") {
+            keys.insert(key);
+        }
+        keys
+    };
+    let paged = store.db().store();
+    let find = {
+        let paged = Arc::clone(&paged);
+        let (name, identity) = {
+            let keys = paged.key_indices.read();
+            let (name, index) = keys["scores"]
+                .secondary
+                .iter()
+                .find(|(name, _)| !name.contains("reddb/"))
+                .expect("an index");
+            (name.clone(), index.identity.clone())
+        };
+        move || {
+            paged
+                .resolve_secondary_index_unfenced_handles("scores", &name, &identity)
+                .map(|(tree, _, _)| tree)
+        }
+    };
+    let find = Arc::new(find);
+    // Which entries stay is what the first round of changes leaves.
+    let before = entries(&find().expect("the index"));
+    let change = |workload: &mut Workload, turn: i64| {
+        for block in 0..ROWS / 1_000 {
+            let (first, end) = (block * 1_000 + 50, block * 1_000 + 1_000);
+            if (block + turn) % 2 == 0 {
+                workload.delete(first..end);
+            } else if turn > 0 {
+                workload.insert(first..end);
+            }
+        }
+        store.checkpoint().expect("checkpoint");
+    };
+    change(&mut workload, 0);
+    let first = entries(&find().expect("the index"));
+    change(&mut workload, 1);
+    let second = entries(&find().expect("the index"));
+    let stay: Arc<Vec<Vec<u8>>> = Arc::new(
+        before
+            .intersection(&first)
+            .filter(|key| second.contains(*key))
+            .cloned()
+            .collect(),
+    );
+    assert!(stay.len() >= 600, "{} entries stay", stay.len());
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers = (0..3_usize)
+        .map(|k| {
+            let (find, stay, stop) = (Arc::clone(&find), Arc::clone(&stay), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut lookups = 0_usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let key = &stay[(lookups * 7 + k) % stay.len()];
+                    if let Some(tree) = find() {
+                        let found = tree.get(key).expect("a lookup beside slices");
+                        assert!(found.is_some(), "lookup {lookups}: an entry is missing");
+                    }
+                    lookups += 1;
+                    // A slice needs a moment without a reader.
+                    let resumed = std::time::Instant::now();
+                    while resumed.elapsed() < std::time::Duration::from_micros(8) {
+                        std::hint::spin_loop();
+                    }
+                }
+                lookups
+            })
+        })
+        .collect::<Vec<_>>();
+    super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.set(0));
+    for turn in 2..10 {
+        change(&mut workload, turn);
+        assert!(
+            readers.iter().all(|reader| !reader.is_finished()),
+            "a lookup failed in turn {turn}"
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    for reader in readers {
+        assert!(reader.join().expect("lookups") > 1_000);
+    }
+    assert!(super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.get()) > 8);
+    check(&store, &workload.rows, "after the last checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
+/// A lookup that had the way to an index before the delta began can come for the
+/// tree after its readers were counted. It keeps the tree as it was.
+#[test]
+fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
+    // In slices, and by the checkpoint itself.
+    for changed in [3_000, 100] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = open(&directory.path().join("slices.rdb"));
+        let mut workload = Workload {
+            store: Some(store.clone()),
+            rows: BTreeMap::new(),
+        };
+        workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+        workload.sql("CREATE INDEX scores_score ON scores (score)");
+        workload.insert(0..6_000);
+        store.checkpoint().expect("first checkpoint");
+        workload.add(0..changed, 100);
+
+        let lookup = Arc::new(Mutex::new(None));
+        let trees: Vec<_> = store.db().store().key_indices.read()["scores"]
+            .secondary
+            .values()
+            .map(|index| Arc::downgrade(&index.tree))
+            .collect();
+        let hook = {
+            let lookup = Arc::clone(&lookup);
+            move || {
+                let (took, waiting) = std::sync::mpsc::channel();
+                let reader = std::thread::spawn(move || {
+                    let trees: Vec<_> = trees
+                        .iter()
+                        .map(|tree| tree.upgrade().expect("a published index"))
+                        .collect();
+                    took.send(()).expect("the delta waits");
+                    let entries = || {
+                        let mut entries = Vec::new();
+                        for tree in &trees {
+                            let mut cursor = tree.cursor_first().expect("cursor");
+                            while let Some((key, _)) = cursor.next().expect("an entry") {
+                                entries.push(key);
+                            }
+                        }
+                        entries
+                    };
+                    let first = entries();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    first == entries()
+                });
+                waiting.recv().expect("the lookup has the trees");
+                *lookup.lock().expect("lookup") = Some(reader);
+            }
+        };
+        super::checkpoint_cold_append::BEFORE_THE_TREES_CHANGE.set(Some(Box::new(hook)));
+        store.checkpoint().expect("checkpoint beside a lookup");
+        let reader = lookup.lock().expect("lookup").take().expect("a delta");
+        assert!(
+            reader.join().expect("lookup"),
+            "{changed} rows: an index changed under its reader"
+        );
+        check(&store, &workload.rows, "after the checkpoint");
+        store.checkpoint().expect("checkpoint without a reader");
+        check(&store, &workload.rows, "after the next checkpoint");
+        store.graceful_shutdown(false).expect("shutdown");
+    }
+}
+
 /// A lookup of an index holds no lock that a slice waits for. It waits itself
 /// while the slice changes the trees: on its way down it could come to a page
 /// that was merged into another one.
