@@ -91,6 +91,9 @@ jobs:
             definitions*)     # definitions, definitions-v1.62.27 for a published version
               case "$CASE" in *-v*) gh release download "${CASE#definitions-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
               exec python3 -u scripts/check-definitions-after-kill.py --binary bin/red --kills "$KILLS" --dir out ;;
+            beside*)     # beside1: definitions beside repeated reads, without kills; beside-v1.62.23 for a published version
+              case "$CASE" in *-v*) gh release download "${CASE#beside-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red --clobber; chmod +x bin/red; bin/red --version ;; esac
+              exec python3 -u scripts/check-definitions-beside-reads.py --binary bin/red --turns "$KILLS" --dir out ${SEED:+--seed "$SEED"} ;;
             index-v*)     # index-v1.62.27: a folder goes back and forth. index-v1.52.0: only forward
               gh release download "${CASE#index-}" -R reddb-io/reddb -p 'red-linux-x86_64' -O bin/red-old && chmod +x bin/red-old && bin/red-old --version
               more=()
