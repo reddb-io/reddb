@@ -1545,6 +1545,9 @@ impl RedDBRuntime {
                     .ok_or_else(|| crate::RedDBError::NotFound(old_version.id.to_string()))?;
                 let previous_xmax =
                     epoch.map_or(old_version.xmax, |epoch| old_version.branch_xmax(epoch));
+                // An `UPDATE` in a transaction holds no row lock. The row of a
+                // deletion that waits for the disk is not its row to replace.
+                self.snapshot_manager().await_confirmed(previous_xmax);
                 // A stale transaction can stage its replacement for conflict detection,
                 // but changing a committed xmax would expose history to fresh readers.
                 if previous_xmax != 0 && previous_xmax != item.entity.xmin {
@@ -3027,6 +3030,33 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// [`Self::mutation_target`] and the snapshot that read it. A statement
+    /// that changes the row and waits for the disk holds no lock that this
+    /// caller asks for, so wait for its result and look again.
+    fn confirmed_mutation_target(
+        &self,
+        collection: &str,
+        id: crate::storage::EntityId,
+        action: reddb_rql::ast::PolicyAction,
+        reviewed: Option<&crate::storage::UnifiedEntity>,
+    ) -> RedDBResult<(
+        crate::storage::transaction::snapshot::SnapshotRetentionGuard,
+        crate::runtime::impl_core::CurrentSnapshotGuard,
+        Option<crate::storage::UnifiedEntity>,
+    )> {
+        loop {
+            let (snapshot, retention) = self.native_read_snapshot()?;
+            let installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
+            let entity = self.mutation_target(collection, id, action, reviewed)?;
+            let waited = entity
+                .as_ref()
+                .is_some_and(|row| self.snapshot_manager().await_confirmed(row.xmax));
+            if !waited {
+                return Ok((retention, installed, entity));
+            }
+        }
+    }
+
     fn mutation_target(
         &self,
         collection: &str,
@@ -3106,15 +3136,13 @@ impl RedDBRuntime {
                 "collection not found: {collection}"
             )));
         };
-        let (snapshot, _retention) = self.native_read_snapshot()?;
-        let _snapshot = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
-        let Some(entity) = self.mutation_target(
+        let (_retention, _snapshot, entity) = self.confirmed_mutation_target(
             &collection,
             id,
             reddb_rql::ast::PolicyAction::Update,
             reviewed,
-        )?
-        else {
+        )?;
+        let Some(entity) = entity else {
             return Err(crate::RedDBError::NotFound(format!(
                 "entity not found: {}",
                 id.raw()
@@ -3165,15 +3193,13 @@ impl RedDBRuntime {
         // Snapshot row fields before delete so we can mirror the removal
         // into every secondary index. The fetch is best-effort: if the
         // entity is already gone, the delete below is a no-op anyway.
-        let (snapshot, _retention) = self.native_read_snapshot()?;
-        let _snapshot = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
-        let Some(entity) = self.mutation_target(
+        let (_retention, _snapshot, entity) = self.confirmed_mutation_target(
             &input.collection,
             input.id,
             reddb_rql::ast::PolicyAction::Delete,
             reviewed,
-        )?
-        else {
+        )?;
+        let Some(entity) = entity else {
             return Ok(DeleteEntityOutput {
                 deleted: false,
                 id: input.id,
@@ -3210,6 +3236,7 @@ impl RedDBRuntime {
                 None,
                 false,
                 false,
+                &mut || (),
             )?;
             if deleted.affected > 0 {
                 self.invalidate_result_cache();

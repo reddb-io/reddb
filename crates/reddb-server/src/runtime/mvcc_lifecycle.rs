@@ -582,7 +582,7 @@ impl RedDBRuntime {
                         }
                     });
                     append
-                        .complete_document_insert(|| writer.commit())
+                        .complete_before_visible(|| writer.commit())
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 }
                 Ok(())
@@ -803,6 +803,49 @@ impl RedDBRuntime {
             store.append_deferred_store_wal_actions(capture.finish().actions)?;
         }
         Ok(())
+    }
+
+    /// Whether a statement on `collection` may release the lock of the store,
+    /// which it holds once, before it waits for the disk. Keys and queues
+    /// change their rows without the row locks that others would wait for.
+    /// Replicas and branches need the changes in the order of the log.
+    pub(super) fn may_wait_unlocked(&self, collection: &str) -> bool {
+        self.db()
+            .collection_contract_arc(collection)
+            .is_some_and(|contract| {
+                matches!(
+                    contract.declared_model,
+                    crate::catalog::CollectionModel::Table(_)
+                        | crate::catalog::CollectionModel::Document
+                )
+            })
+            && matches!(self.vcs_is_versioned(collection), Ok(false))
+            && !self.needs_constraint_publication(collection)
+            && self.primary_replication().is_none()
+            && matches!(
+                self.replication_role(),
+                crate::replication::ReplicationRole::Standalone
+            )
+            && !self.has_cluster_coordinator()
+            && self.db().store().can_wait_unlocked(collection)
+    }
+
+    /// [`Self::persist_delete_postimages`] without the wait for the disk: puts
+    /// the whole deletion in the log as one batch. `None`: it is already on
+    /// the disk.
+    pub(super) fn queue_delete_postimages(
+        &self,
+        collection: &str,
+        entities: &[UnifiedEntity],
+    ) -> RedDBResult<Option<crate::storage::unified::PendingResultCacheAppend>> {
+        let capture = DmlWalCapture::begin(self, false);
+        self.persist_delete_postimages(collection, entities)?;
+        let pending = self
+            .db()
+            .store()
+            .enqueue_deferred_store_wal_actions(capture.finish().actions)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        Ok(pending.map(|(pending, _)| pending))
     }
 
     pub(crate) fn with_deferred_store_wal_for_dml<T>(

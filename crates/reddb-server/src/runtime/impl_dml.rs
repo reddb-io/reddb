@@ -224,6 +224,15 @@ impl RedDBRuntime {
                         "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
                     )));
                 }
+                // The entry of a deleted row stays until its deletion is
+                // confirmed, and after a kill.
+                if !self.snapshot_manager().row_reserves_unique_key(
+                    conflicting_xid,
+                    entity.xmax,
+                    &self.own_transaction_xids(),
+                ) {
+                    return Ok(None);
+                }
                 return Ok(Some(entity.logical_id()));
             }
             Ok(None)
@@ -4600,7 +4609,8 @@ impl RedDBRuntime {
             self,
             &query.table,
         );
-        let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        let mut constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        let mut unlock_table = || drop(constraint_guard.take());
         // Issue #523 — blockchain collections are immutable; see
         // execute_update for the same gate.
         if crate::runtime::blockchain_kind::try_is_chain_for_db(
@@ -4795,15 +4805,16 @@ impl RedDBRuntime {
                 augmented.filter.take(),
                 policy,
             ));
-            return self.execute_delete_inner(raw_query, &augmented);
+            return self.execute_delete_inner(raw_query, &augmented, &mut unlock_table);
         }
-        self.execute_delete_inner(raw_query, query)
+        self.execute_delete_inner(raw_query, query, &mut unlock_table)
     }
 
     fn execute_delete_inner(
         &self,
         raw_query: &str,
         query: &DeleteQuery,
+        unlock_table: &mut dyn FnMut(),
     ) -> RedDBResult<RuntimeQueryResult> {
         let maintenance_limit = super::retention_sweeper::take_delete_limit();
         let topology_lock = self
@@ -4894,6 +4905,7 @@ impl RedDBRuntime {
                 }),
             needs_delete_events,
             query.returning.as_ref().map(|_| &mut returned),
+            unlock_table,
         )?;
         let mut response = RuntimeQueryResult::dml_result(
             raw_query.to_string(),
@@ -4920,6 +4932,10 @@ impl RedDBRuntime {
         Ok(response)
     }
 
+    /// `unlock_table` releases the row constraint lock of the table. It runs
+    /// before the last wait for the disk, once the deletion is in the log.
+    /// Whoever wants one of the rows or its key waits for this deletion alone.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn delete_target_rows(
         &self,
         table: &str,
@@ -4928,10 +4944,14 @@ impl RedDBRuntime {
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         needs_delete_events: bool,
         mut returning: Option<&mut Vec<UnifiedRecord>>,
+        unlock_table: &mut dyn FnMut(),
     ) -> RedDBResult<u64> {
         let topology_lock = self.index_store_ref().collection_topology_lock(table);
         let mut affected = 0;
-        for chunk in ids.chunks(batch_size.max(1)) {
+        let mut keep_locked = || ();
+        let mut chunks = ids.chunks(batch_size.max(1)).peekable();
+        while let Some(chunk) = chunks.next() {
+            let is_last = chunks.peek().is_none();
             let deleted = self.delete_entities_batch(
                 table,
                 chunk,
@@ -4939,6 +4959,11 @@ impl RedDBRuntime {
                 filter,
                 needs_delete_events,
                 returning.is_some(),
+                if is_last {
+                    &mut *unlock_table
+                } else {
+                    &mut keep_locked
+                },
             )?;
             #[cfg(test)]
             self.index_store_ref()
