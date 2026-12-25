@@ -879,11 +879,11 @@ impl crate::RedDBRuntime {
             // Check every statement, including those between volume samples.
             store.pace_in_flight_volume_deltas(touches, left());
         }
-        let threshold = store
+        let working_set = store
             .config()
             .resident_memory_bytes_max
-            .map(|limit| self.memory_accounting().working_set_target(limit))
-            .map(|limit| limit.saturating_sub(limit / 4));
+            .map(|limit| self.memory_accounting().working_set_target(limit));
+        let threshold = working_set.map(|limit| limit.saturating_sub(limit / 4));
         let segment_used = if boundary == CheckpointBoundary::PostCommit {
             // Explicit transactions skip per-statement checkpoints while
             // `current_xid().is_some()`, so cached `SegmentArena` accounting
@@ -899,6 +899,19 @@ impl crate::RedDBRuntime {
         };
         let projected_segment = segment_used.saturating_add(growth_bytes);
         let memory = threshold.is_some_and(|threshold| projected_segment >= threshold);
+        // A copy on its way makes room soon. A checkpoint beside it would copy
+        // the same rows with every writer waiting, so there is one only when
+        // the memory is used up and the copy still does not end.
+        if memory && store.copy_in_progress() {
+            let used_up = working_set.is_some_and(|limit| projected_segment >= limit);
+            let may_wait = matches!(
+                boundary,
+                CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+            );
+            if !used_up || (may_wait && store.wait_for_copies(left())) {
+                return Ok(());
+            }
+        }
         // Under tight memory budgets (e.g. `256 MiB`) with large rows (`8 KiB`),
         // handing off an asynchronous off-lock volume checkpoint once `SegmentArena`
         // already exceeds 1/3 of the memory-pressure threshold lets concurrent
