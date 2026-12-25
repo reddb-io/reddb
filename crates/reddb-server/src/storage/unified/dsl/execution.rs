@@ -22,7 +22,10 @@ use super::cross_modal::{
     cross_modal_lookup_graph_nodes_by_ref, cross_modal_ref_matches_edge_label,
     cross_modal_value_matches_entity, merge_cross_modal_match,
 };
-use super::helpers::{apply_filters, calculate_entity_similarity, extract_searchable_text};
+use super::helpers::{
+    apply_filters, calculate_entity_similarity, extract_field_text, extract_searchable_text,
+    is_similar_word,
+};
 use super::types::{MatchComponents, QueryResult, ScoredMatch};
 
 fn normalize_query_matches(matches: &mut Vec<ScoredMatch>, limit: Option<usize>) {
@@ -427,6 +430,10 @@ pub fn execute_text_query(
     execute_text_query_filtered(query, store, None, None, |_| true)
 }
 
+/// What a word with wrong letters counts for, when a word that is written
+/// exactly like the search counts for 1.
+const SIMILAR_WORD_SCORE: f32 = 0.9;
+
 pub(crate) fn execute_text_query_filtered(
     query: TextSearchBuilder,
     store: &Arc<UnifiedStore>,
@@ -444,9 +451,11 @@ pub(crate) fn execute_text_query_filtered(
     let collections = query
         .collections
         .unwrap_or_else(|| store.list_collections());
+    let fields = query.fields.as_deref().filter(|fields| !fields.is_empty());
 
     for col_name in &collections {
         if let Some(manager) = store.get_collection(col_name) {
+            let columns = fields.and_then(|_| manager.column_schema());
             RedDBRuntime::visit_search_rows(store, &manager, snapshot, |entity| {
                 scanned += 1;
 
@@ -460,18 +469,35 @@ pub(crate) fn execute_text_query_filtered(
                     }
 
                     // Extract searchable text from entity
-                    extract_searchable_text(row)
+                    match fields {
+                        Some(fields) => {
+                            extract_field_text(row, columns.as_deref().map(Vec::as_slice), fields)
+                        }
+                        None => extract_searchable_text(row),
+                    }
                 };
                 let text_lower = text.to_lowercase();
 
                 // Calculate match score
-                let match_count = query_terms
-                    .iter()
-                    .filter(|term| text_lower.contains(*term))
-                    .count();
+                let mut words: Option<Vec<&str>> = None;
+                let mut found = 0.0;
+                for term in &query_terms {
+                    if text_lower.contains(term) {
+                        found += 1.0;
+                    } else if query.fuzzy {
+                        let words = words.get_or_insert_with(|| {
+                            text_lower
+                                .split(|letter: char| !letter.is_alphanumeric())
+                                .collect()
+                        });
+                        if words.iter().any(|word| is_similar_word(word, term)) {
+                            found += SIMILAR_WORD_SCORE;
+                        }
+                    }
+                }
 
-                if match_count > 0 {
-                    let score = match_count as f32 / query_terms.len() as f32;
+                if found > 0.0 {
+                    let score = found / query_terms.len() as f32;
                     matches.push(ScoredMatch {
                         entity,
                         score,

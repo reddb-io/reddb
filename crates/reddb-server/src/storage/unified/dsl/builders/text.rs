@@ -39,13 +39,14 @@ impl TextSearchBuilder {
         self
     }
 
-    /// Search specific fields
+    /// Search the text of this field only: a column, a property or a path in a
+    /// document. Several fields add up.
     pub fn in_field(mut self, field: impl Into<String>) -> Self {
         self.fields.get_or_insert_with(Vec::new).push(field.into());
         self
     }
 
-    /// Enable fuzzy matching
+    /// Also find words with a few wrong letters, after the exact ones
     pub fn fuzzy(mut self) -> Self {
         self.fuzzy = true;
         self
