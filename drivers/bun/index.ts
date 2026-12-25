@@ -406,7 +406,7 @@ export class RedDBConnection {
   async queryParsed(sql: string, params: QueryParam[]): Promise<any>
   async queryParsed(sql: string, ...params: QueryParam[]): Promise<any>
   async queryParsed(sql: string, ...params: unknown[]): Promise<any> {
-    return JSON.parse(await this.query(sql, ...(params as QueryParam[])))
+    return withExactNumbers(JSON.parse(await this.query(sql, ...(params as QueryParam[]))))
   }
 
   async queryRaw(sql: string, params: QueryParam[]): Promise<number>
@@ -738,6 +738,28 @@ function jsonOf(bytes: Buffer): any {
   } catch {
     return null
   }
+}
+
+const DECIMAL_DIGITS = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/
+
+/**
+ * The numbers that the server writes as an object of one text, because a JSON
+ * number can't hold them. It does so only when it has to: `{"$int":"5"}` is a
+ * document of the user. A decimal comes as its digits.
+ */
+function withExactNumbers(value: any): any {
+  if (Array.isArray(value)) return value.map(withExactNumbers)
+  if (value === null || typeof value !== 'object') return value
+  const entries = Object.entries(value)
+  if (entries.length === 1 && typeof entries[0][1] === 'string') {
+    const [form, text] = entries[0] as [string, string]
+    if ((form === '$int' || form === '$uint') && /^-?\d+$/.test(text) && !Number.isSafeInteger(Number(text))) {
+      return BigInt(text)
+    }
+    if (form === '$decimal' && DECIMAL_DIGITS.test(text)) return text
+    if (form === '$float' && ['NaN', 'Infinity', '-Infinity'].includes(text)) return Number(text)
+  }
+  return Object.fromEntries(entries.map(([key, item]) => [key, withExactNumbers(item)]))
 }
 
 function numberOr(value: unknown, fallback: number): number {

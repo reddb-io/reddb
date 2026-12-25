@@ -1,0 +1,20 @@
+{
+  "about": "Numbers in an answer, the same for every client. A row holds them as text here: a client returns whole numbers and decimals with exactly these digits, and the document unchanged.",
+  "setup": [
+    "CREATE TABLE client_numbers (id INT, big BIGINT, least BIGINT, price DECIMAL, loss DECIMAL, doc JSON)",
+    "INSERT INTO client_numbers (id, big, least, price, loss, doc) VALUES (1, 9007199254740993, -9007199254740993, 123.4567, -123.4567, {\"$int\":\"5\"})",
+    "INSERT INTO client_numbers (id, big, least, price, loss, doc) VALUES (2, 7, -7, NULL, NULL, NULL)"
+  ],
+  "select": "SELECT id, big, least, price, loss, doc FROM client_numbers ORDER BY id",
+  "rows": [
+    {
+      "id": "1",
+      "big": "9007199254740993",
+      "least": "-9007199254740993",
+      "price": "123.4567",
+      "loss": "-123.4567",
+      "doc": { "$int": "5" }
+    },
+    { "id": "2", "big": "7", "least": "-7", "price": null, "loss": null, "doc": null }
+  ]
+}
