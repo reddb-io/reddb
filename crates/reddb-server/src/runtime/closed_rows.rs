@@ -94,18 +94,26 @@ pub(super) fn candidates(
     {
         return None;
     }
+    let fault = std::env::var("FAULT").unwrap_or_default();
+    let list = || {
+        context.manager.closed_since(
+            &context.snapshot,
+            &context.own_xids,
+            table,
+            (rows / 8).max(64),
+        )
+    };
+    let early = if fault == "order" { Some(list()?) } else { None };
     let found = {
         let _reads_list = ReadsList::enter(&context.manager);
         // The read of the table reports an error, if there is one.
         lookup().ok().flatten()?
     };
     // Each of these costs a separate read of its row.
-    let closed = context.manager.closed_since(
-        &context.snapshot,
-        &context.own_xids,
-        table,
-        (rows / 8).max(64),
-    )?;
+    let closed = match early {
+        Some(closed) => closed,
+        None => list()?,
+    };
     if indexes.unlisted_mutation_generation(table) != Some(generation)
         || !indexes.collection_indexes_queryable(table)
     {
@@ -113,7 +121,9 @@ pub(super) fn candidates(
     }
     let mut ids = Vec::with_capacity(found.len() + closed.len());
     ids.extend_from_slice(&found);
-    ids.extend(closed.into_iter().map(|version| version.id));
+    if fault != "list" {
+        ids.extend(closed.into_iter().map(|version| version.id));
+    }
     ids.sort_unstable();
     ids.dedup();
     #[cfg(test)]
