@@ -207,6 +207,7 @@ fn checkpoint_in_slices(path: &Path, kill: Option<&str>) -> BTreeMap<i64, i64> {
         _ => None,
     };
     let exchange = kill == Some("exchange");
+    let build = kill == Some("build");
     let store = open(path);
     let mut workload = Workload {
         store: Some(store.clone()),
@@ -246,6 +247,14 @@ fn checkpoint_in_slices(path: &Path, kill: Option<&str>) -> BTreeMap<i64, i64> {
         }
     };
     super::checkpoint_slices::BETWEEN_SLICES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    if build {
+        let gaps = Arc::clone(&gaps);
+        while_a_piece_is_built(move || {
+            if gaps.load(Ordering::Acquire) == EXCHANGE_AFTER + 1 {
+                std::process::abort();
+            }
+        });
+    }
     super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.set(0));
     arm_checkpoint_kill(kill_point);
     store.checkpoint().expect("checkpoint in slices");
@@ -1055,6 +1064,84 @@ fn no_lookup_enters_an_index_while_a_slice_changes_it() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+fn while_a_piece_is_built(hook: impl FnMut() + 'static) {
+    super::checkpoint_exchange::WHILE_A_PIECE_IS_BUILT
+        .with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// A definition needs the page ownership epoch. It doesn't wait for the end of
+/// the piece, and the rows of the piece are written by the next one.
+#[test]
+fn a_definition_takes_the_pages_of_a_piece_that_is_being_built() {
+    const DEFINITIONS: usize = 3;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("slices.rdb");
+    let store = open(&path);
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.sql("CREATE INDEX scores_score ON scores (score)");
+    workload.insert(0..8_000);
+    store.checkpoint().expect("first checkpoint");
+    workload.add(0..3_000, 100);
+    let definitions = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (store, definitions) = (store.clone(), Arc::clone(&definitions));
+        let mut looks = 0;
+        while_a_piece_is_built(move || {
+            looks += 1;
+            let mut definitions = definitions.lock().expect("definitions");
+            if looks % 3 != 0 || definitions.len() == DEFINITIONS {
+                return;
+            }
+            let number = definitions.len();
+            let entities = store.db().store();
+            let epoch = entities.ownership_active_epoch.load(Ordering::Acquire);
+            let store = store.clone();
+            definitions.push(std::thread::spawn(move || {
+                store
+                    .execute_query(&format!("CREATE TABLE beside{number} (id INTEGER)"))
+                    .expect("define a table");
+                store
+                    .db()
+                    .store()
+                    .flush_paged_registry()
+                    .expect("publish the registry");
+            }));
+            let waited = std::time::Instant::now();
+            while !entities.volume_deltas.is_prewrite_cancel_requested(epoch) {
+                assert!(
+                    waited.elapsed() < std::time::Duration::from_secs(30),
+                    "nobody asked for the epoch"
+                );
+                std::thread::yield_now();
+            }
+        });
+    }
+    super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.set(0));
+    take_republished_collections();
+    store.checkpoint().expect("checkpoint in pieces");
+    super::checkpoint_exchange::WHILE_A_PIECE_IS_BUILT.with(|slot| slot.borrow_mut().take());
+    let definitions = std::mem::take(&mut *definitions.lock().expect("definitions"));
+    assert_eq!(definitions.len(), DEFINITIONS);
+    for definition in definitions {
+        definition.join().expect("definition");
+    }
+    let pieces = super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.get());
+    assert!(pieces >= 3_000 / 256, "{pieces} pieces");
+    assert_eq!(take_republished_collections(), Vec::<String>::new());
+    check(&store, &workload.rows, "after the checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+    let rows = std::mem::take(&mut workload.rows);
+    drop((store, workload));
+    assert_file_is_clean(&path);
+    let store = open(&path);
+    check(&store, &rows, "after a restart");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
 /// Run `between` on another thread in the gap after slice `at`.
 fn in_gap(at: usize, between: impl Fn() + Sync + 'static) {
     let mut gap = 0;
@@ -1237,6 +1324,7 @@ fn a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit() {
         ("2", false),
         ("4", false),
         ("9", false),
+        ("build", false),
         ("exchange", false),
         ("collections", false),
         ("published", false),
@@ -1270,7 +1358,7 @@ fn a_kill_between_the_slices_of_a_checkpoint_keeps_every_commit() {
         };
         committed.before_the_checkpoint();
         let gaps = match kill {
-            "exchange" => EXCHANGE_AFTER + 1,
+            "exchange" | "build" => EXCHANGE_AFTER + 1,
             _ => kill.parse::<usize>().map_or(GAPS, |gap| gap + 1),
         };
         for gap in 0..gaps {

@@ -43,8 +43,17 @@ const PIECE_ROWS: usize = 256;
 /// A published row above this is left to the checkpoint.
 const OLD_ROW_BYTES_MAX: usize = 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// Run after some rows of a piece, with nothing held but the epoch.
+    pub(super) static WHILE_A_PIECE_IS_BUILT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Why a piece was not built.
 enum Halt {
+    /// Another checkpoint wants the epoch: build it again.
+    Lost,
     /// The checkpoint has to do the rest its own way.
     Stopped(&'static str),
     Failed(StoreError),
@@ -194,6 +203,8 @@ pub(super) struct Piece {
 
 pub(super) enum Build {
     Finished(Piece),
+    /// Another checkpoint took the epoch.
+    Lost,
     Stopped(&'static str),
 }
 
@@ -342,6 +353,7 @@ impl UnifiedStore {
             }
             streaming.interrupted = false;
             return match halt {
+                Halt::Lost => Ok(Build::Lost),
                 Halt::Stopped(reason) => Ok(Build::Stopped(reason)),
                 Halt::Failed(error) => Err(error),
             };
@@ -421,7 +433,7 @@ impl UnifiedStore {
         let begin = piece.end;
         while piece.end < delta.rows.len() && piece.end - begin < PIECE_ROWS {
             if self.volume_deltas.is_prewrite_cancel_requested(piece.epoch) {
-                return Err(Halt::Stopped("another checkpoint wants the epoch"));
+                return Err(Halt::Lost);
             }
             let end = delta.rows.len().min(piece.end + CHUNK_ROWS);
             let ids: Vec<EntityId> = delta.rows[piece.end..end]
@@ -602,6 +614,12 @@ impl UnifiedStore {
             let (pages, bytes) = staged.all().fold((0, 0), |(pages, bytes), tree| {
                 (pages + tree.changed_pages(), bytes + tree.bytes())
             });
+            #[cfg(test)]
+            WHILE_A_PIECE_IS_BUILT.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
             if pages >= pages_max || bytes >= PIECE_BYTES {
                 break;
             }
@@ -717,7 +735,7 @@ impl UnifiedStore {
             return Ok(SliceOutcome::Stopped("a projection is being built"));
         }
         let Some((epoch, mut pages)) = self.volume_deltas.take_ready_prewrite_waiting()? else {
-            return Ok(SliceOutcome::Stopped("another checkpoint took the epoch"));
+            return Ok(SliceOutcome::Lost);
         };
         let _ownership = pager.lock_ownership_mutations();
         let mut interrupted = InterruptedOwnership {
@@ -732,7 +750,7 @@ impl UnifiedStore {
         let outcome = if epoch == piece.epoch {
             self.exchange_trees(name, manager, delta, piece, &pending_vault)?
         } else {
-            SliceOutcome::Stopped("another checkpoint took the epoch")
+            SliceOutcome::Lost
         };
         if matches!(outcome, SliceOutcome::Written(_)) {
             pages.retain(|page| !piece.new_pages.contains(page));
