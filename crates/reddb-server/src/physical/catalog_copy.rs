@@ -220,17 +220,22 @@ mod tests {
         assert_same(&copy, &fresh);
     }
 
-    /// Names the lines that differ: the whole catalog is too long to read.
+    /// Names the lines that differ: the whole catalog is too long to read. Some
+    /// maps have no fixed order, so the lines are compared sorted.
     pub(super) fn assert_same(kept: &PhysicalMetadataFile, read: &PhysicalMetadataFile) {
         let (kept, read) = (format!("{kept:#?}"), format!("{read:#?}"));
-        let differ: Vec<_> = kept
-            .lines()
-            .zip(read.lines())
-            .enumerate()
-            .filter(|(_, (kept, read))| kept != read)
-            .take(8)
-            .collect();
-        assert!(kept == read, "kept and read differ: {differ:#?}");
+        let sorted = |text: &str| -> Vec<String> {
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            lines.sort_unstable();
+            lines
+        };
+        let (kept, read) = (sorted(&kept), sorted(&read));
+        let differ: Vec<_> = kept.iter().zip(&read).filter(|(a, b)| a != b).collect();
+        assert!(
+            kept == read,
+            "kept and read differ: {:#?}",
+            &differ[..differ.len().min(8)]
+        );
     }
 
     fn work(db: &RedDB) -> u64 {
