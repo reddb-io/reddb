@@ -556,23 +556,6 @@ impl RedDBServer {
             Err(err) => return patch_error_response(400, &err),
         };
 
-        let current = match self.entity_use_cases().get_kv(collection, key) {
-            Ok(Some((value, _id))) => value,
-            Ok(None) => {
-                let err =
-                    PatchValidationError::new("KV_KEY_NOT_FOUND", format!("key not found: {key}"));
-                return patch_error_response(404, &err);
-            }
-            Err(err) => {
-                return patch_apply_error_response(400, &parsed.operations, err.to_string());
-            }
-        };
-
-        let mut json_value = match kv_value_to_json_value(&current) {
-            Ok(value) => value,
-            Err(err) => return patch_error_response(400, &err),
-        };
-
         let entity_operations: Vec<PatchEntityOperation> = parsed
             .operations
             .iter()
@@ -587,25 +570,38 @@ impl RedDBServer {
             })
             .collect();
 
-        if let Err(message) = crate::application::entity::apply_patch_operations_to_json_public(
-            &mut json_value,
-            &entity_operations,
-        ) {
-            return patch_apply_error_response(400, &parsed.operations, message);
-        }
-
-        if parsed.dry_run {
-            return patch_dry_run_response(parsed.operations.len());
-        }
-
-        let new_value = Value::Json(crate::json::to_vec(&json_value).unwrap_or_default());
-        let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        match self
-            .runtime
-            .check_direct_write()
-            .and_then(|()| ops.set_with_tags(collection, key, new_value, None, &[], false))
-        {
-            Ok((_created, id)) => {
+        let mut json_value = JsonValue::Null;
+        let mut apply = |current: &Value| -> Result<Value, HttpResponse> {
+            json_value =
+                kv_value_to_json_value(current).map_err(|err| patch_error_response(400, &err))?;
+            crate::application::entity::apply_patch_operations_to_json_public(
+                &mut json_value,
+                &entity_operations,
+            )
+            .map_err(|message| patch_apply_error_response(400, &parsed.operations, message))?;
+            Ok(Value::Json(
+                crate::json::to_vec(&json_value).unwrap_or_default(),
+            ))
+        };
+        let changed = if parsed.dry_run {
+            self.entity_use_cases()
+                .get_kv(collection, key)
+                .map(|found| found.map(|(value, id)| apply(&value).map(|_| id)))
+        } else {
+            let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
+            self.runtime
+                .check_direct_write()
+                .and_then(|()| ops.change(collection, key, apply))
+        };
+        match changed {
+            Ok(None) => {
+                let err =
+                    PatchValidationError::new("KV_KEY_NOT_FOUND", format!("key not found: {key}"));
+                patch_error_response(404, &err)
+            }
+            Ok(Some(Err(refused))) => refused,
+            Ok(Some(Ok(_))) if parsed.dry_run => patch_dry_run_response(parsed.operations.len()),
+            Ok(Some(Ok(id))) => {
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
                 object.insert(
@@ -1762,6 +1758,146 @@ mod tests {
         let store = server.runtime.db().store();
         let stored = store.get_collection("net").expect("graph").count();
         assert_eq!(stored, 1);
+    }
+
+    /// One field of a key is changed through `PATCH`.
+    fn patch_key(server: &RedDBServer, field: usize, value: usize) -> HttpResponse {
+        let body = format!(
+            r#"{{"operations": [{{"op": "set", "path": "/f{field}", "value": {value}}}]}}"#
+        );
+        server.handle_patch_kv("keys", "a", body.into_bytes())
+    }
+
+    /// Keys in memory, on disk, and with a history.
+    fn servers_with_keys(test: impl Fn(&RedDBServer, &str)) {
+        let folder = tempfile::tempdir().expect("folder");
+        for (name, options, versioned) in [
+            ("in memory", RedDBOptions::in_memory(), false),
+            ("with a history", RedDBOptions::in_memory(), true),
+            (
+                "on disk",
+                RedDBOptions::persistent(folder.path().join("data.rdb")),
+                false,
+            ),
+        ] {
+            let server = RedDBServer::new(RedDBRuntime::with_options(options).expect("runtime"));
+            server
+                .runtime
+                .execute_query("CREATE KV keys")
+                .expect("keys");
+            if versioned {
+                crate::application::VcsUseCases::new(&server.runtime)
+                    .set_versioned("keys", true)
+                    .expect("versioning");
+            }
+            test(&server, name);
+        }
+    }
+
+    #[test]
+    fn a_patch_of_a_key_keeps_its_tags_and_the_end_of_its_lifetime() {
+        servers_with_keys(|server, name| {
+            server
+                .runtime
+                .execute_query(
+                    r#"KV PUT keys.a = {"f0": 0, "x": 1} EXPIRE 60000 ms TAGS [red, blue]"#,
+                )
+                .expect("key");
+            let kept = || {
+                let ops = crate::runtime::impl_kv::KvAtomicOps::new(&server.runtime);
+                let mut tags = ops.tags_for_key("keys", "a");
+                tags.sort();
+                let (_, id) = server
+                    .entity_use_cases()
+                    .get_kv("keys", "a")
+                    .expect("read")
+                    .expect("the key");
+                let store = server.runtime.db().store();
+                let metadata = store.get_metadata("keys", id).expect("metadata");
+                let end = metadata.get("_expires_at").cloned();
+                (tags, end.expect("a lifetime"))
+            };
+            let before = kept();
+            assert_eq!(before.0, ["blue", "red"], "{name}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let field = |name: &str| {
+                let read = kv_response(server, "keys", "a");
+                let read = read.get("value").and_then(|value| value.get(name));
+                read.and_then(JsonValue::as_f64)
+            };
+            for value in 1..=2 {
+                let answer = patch_key(server, 0, value);
+                assert_eq!(answer.status, 200, "{name}: {:?}", answer.body);
+                assert_eq!(kept(), before, "{name}");
+                assert_eq!(field("f0"), Some(value as f64), "{name}");
+                assert_eq!(field("x"), Some(1.0), "{name}");
+            }
+
+            // A patch that is only tried changes nothing.
+            let tried = br#"{"dry_run": true,
+                "operations": [{"op": "set", "path": "/f0", "value": 9}]}"#;
+            let tried = server.handle_patch_kv("keys", "a", tried.to_vec());
+            assert_eq!(tried.status, 200, "{name}");
+            assert_eq!(kept(), before, "{name}");
+            assert_eq!(field("f0"), Some(2.0), "{name}");
+
+            // Nor does one that can't be done: a list has no field.
+            let list = "KV PUT keys.b = [1, 2]";
+            server.runtime.execute_query(list).expect(list);
+            let read = kv_response(server, "keys", "b");
+            let change = br#"{"operations": [{"op": "set", "path": "/f0", "value": 9}]}"#;
+            let refused = server.handle_patch_kv("keys", "b", change.to_vec());
+            assert_eq!(refused.status, 400, "{name}");
+            assert_eq!(kv_response(server, "keys", "b"), read, "{name}");
+            let missing = server.handle_patch_kv("keys", "none", b"{}".to_vec());
+            assert_eq!(missing.status, 404, "{name}");
+        });
+    }
+
+    #[test]
+    fn many_patches_of_one_key_at_once_are_all_there() {
+        const CLIENTS: usize = 8;
+        servers_with_keys(|server, name| {
+            server
+                .runtime
+                .execute_query(r#"KV PUT keys.a = {"start": 0}"#)
+                .expect("key");
+            let mut wrong = Vec::new();
+            for value in 1..=25 {
+                let start = std::sync::Barrier::new(CLIENTS);
+                let answers: Vec<u16> = std::thread::scope(|scope| {
+                    let clients: Vec<_> = (0..CLIENTS)
+                        .map(|field| {
+                            let start = &start;
+                            scope.spawn(move || {
+                                start.wait();
+                                patch_key(server, field, value).status
+                            })
+                        })
+                        .collect();
+                    clients
+                        .into_iter()
+                        .map(|client| client.join().expect("client"))
+                        .collect()
+                });
+                if answers.iter().any(|status| *status != 200) {
+                    wrong.push(format!("round {value}: answers {answers:?}"));
+                }
+                let read = kv_response(server, "keys", "a");
+                let read = read.get("value").expect("value");
+                for field in 0..CLIENTS {
+                    let found = read.get(&format!("f{field}")).and_then(JsonValue::as_f64);
+                    if found != Some(value as f64) {
+                        wrong.push(format!("round {value}: f{field} is {found:?}"));
+                    }
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "{name}: {} wrong, {wrong:#?}",
+                wrong.len()
+            );
+        });
     }
 
     fn post_bulk_rows(server: &RedDBServer, collection: &str, body: &str) -> HttpResponse {

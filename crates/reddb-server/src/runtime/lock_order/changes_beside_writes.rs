@@ -68,12 +68,18 @@ fn document(runtime: &RedDBRuntime, n: u64) {
 
 fn key(runtime: &RedDBRuntime, n: u64) {
     let k = n % 40;
-    let statement = match n % 6 {
+    let statement = match n % 7 {
         0 => format!("DELETE FROM d WHERE key = 'k{k}'"),
         1 => format!("UPDATE d SET value = 'u' WHERE key = 'k{k}'"),
         2 => format!("BEGIN;KV PUT d.k{k} = 't';KV PUT d.k{} = 't';COMMIT", k + 1),
         3 => format!("KV INCR d.n{k}"),
         4 => format!("KV DELETE d.k{k}"),
+        // What a PATCH over HTTP does.
+        5 => {
+            let changed = |_: &Value| Ok::<_, ()>(Value::text("p"));
+            let _ = KvAtomicOps::new(runtime).change("d", &format!("k{k}"), changed);
+            return;
+        }
         _ => format!("KV PUT d.k{k} = 'x'"),
     };
     sql(runtime, &statement);
