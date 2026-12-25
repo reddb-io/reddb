@@ -240,6 +240,7 @@ impl UnifiedStore {
                     return Ok(None);
                 }
                 SliceOutcome::Stopped(reason) => {
+                    eprintln!("DIAG stopped at {next}: {reason}");
                     tracing::info!(collection = %name, next, reason, "the slices of a delta end early");
                     return Ok(None);
                 }
@@ -283,14 +284,19 @@ impl UnifiedStore {
     fn list_delta(&self, name: &str, manager: &Arc<SegmentManager>) -> Option<ListedDelta> {
         // An upper bound but for the removals from the base, without stopping
         // the writers of a quiet collection.
-        if self.checkpoint_mutations(name, manager) + (manager.backing_removed_count() as u64)
-            < SLICED_FROM_ROWS as u64
-            && self
-                .checkpoint_versions
-                .read()
-                .get(name)
-                .and_then(|version| version.deferred_rows.as_ref())
-                .is_none_or(|rows| rows.len() < SLICED_FROM_ROWS)
+        if self.checkpoint_mutations(name, manager) + (manager.backing_removed_count() as u64) < {
+            eprintln!(
+                "DIAG list: mutations {} removed {}",
+                self.checkpoint_mutations(name, manager),
+                manager.backing_removed_count()
+            );
+            SLICED_FROM_ROWS as u64
+        } && self
+            .checkpoint_versions
+            .read()
+            .get(name)
+            .and_then(|version| version.deferred_rows.as_ref())
+            .is_none_or(|rows| rows.len() < SLICED_FROM_ROWS)
         {
             return None;
         }
@@ -320,6 +326,13 @@ impl UnifiedStore {
         let last = trees.get(name)?.last_key().ok()??;
         drop(trees);
         let changed = rows.partition_point(|id| id.raw().to_be_bytes()[..] <= last[..]);
+        eprintln!(
+            "DIAG list: rows {} in the base {} deferred before {} not ready {:?}",
+            rows.len(),
+            changed,
+            previous_deferred.len(),
+            self.delta_not_ready(name, manager, &rows)
+        );
         if changed < SLICED_FROM_ROWS || self.delta_not_ready(name, manager, &rows).is_some() {
             return None;
         }
@@ -517,10 +530,22 @@ impl UnifiedStore {
             // under this lock.
             let _publication = self.lock_publication_for_pages();
             let Some(newer) = manager.checkpoint_mutations_since(&changed.revisions) else {
+                eprintln!("DIAG forget: the journal starts anew");
                 return;
             };
             changed.rows.extend(newer);
             changed.revisions = manager.checkpoint_revisions();
+            eprintln!(
+                "DIAG forget: {} rows, {} changed, {} kept, first {:?} last {:?}, {} would go",
+                rows.len(),
+                changed.rows.len(),
+                kept.len(),
+                rows.first(),
+                rows.last(),
+                rows.iter()
+                    .filter(|id| !kept.contains(id) && !changed.rows.contains(id))
+                    .count()
+            );
             self.forget_row_references(
                 name,
                 rows.iter()
