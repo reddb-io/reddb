@@ -1,94 +1,42 @@
 name: CI
 on:
-  workflow_dispatch:
-    inputs:
-      commit:
-        description: The commit to check
-        required: true
-      built_in:
-        description: A run of this workflow that has built the same commit
-        default: ''
-      kills:
-        default: '100'
-      rows:
-        description: Rows of 1 KB in the large INSERT
-        default: ''
-      seed:
-        default: ''
-      cases:
-        default: '["plain","login","replica","power","control-async","control-no-fsync"]'
+  push:
+    branches: [validate/range-read-times]
 permissions:
   contents: read
   actions: read
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
 jobs:
-  build:
-    name: Build ${{ inputs.commit }}
-    if: ${{ inputs.built_in == '' }}
+  times:
+    name: Times of range reads
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.commit }}
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: cargo build --locked --release --bin red
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: red
-          path: target/release/red
-  check:
-    name: ${{ matrix.case }}
-    needs: build
-    if: ${{ !cancelled() && needs.build.result != 'failure' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        case: ${{ fromJSON(inputs.cases) }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: red
-          path: bin
-          run-id: ${{ inputs.built_in || github.run_id }}
+          path: main
+          run-id: 51707813788
           github-token: ${{ github.token }}
-      - name: Kill it
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: red
+          path: head
+          run-id: 51719602865
+          github-token: ${{ github.token }}
+      - name: Measure
         env:
-          CASE: ${{ matrix.case }}
-          KILLS: ${{ inputs.kills }}
-          SEED: ${{ inputs.seed }}
-          ROWS: ${{ inputs.rows }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x bin/red && bin/red --version; nproc; free -g | head -2; df -h . | tail -1
-          options=(--binary bin/red --kills "$KILLS" --dir out)
-          [ -z "$SEED" ] || options+=(--seed "$SEED")
-          case "$CASE" in
-            *power*|*pages*|*no-fsync) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
-          esac
-          case "$CASE" in
-            load-*) options+=(--case "${CASE#load-}" --seconds 30) ;;
-            large*) options+=(--case "${CASE%[0-9]}" --rows "${ROWS:-270000}") ;;
-            control-async) options+=(--case plain --env REDDB_DURABILITY=async --must-find --enough 1) ;;
-            control-no-fsync)
-              printf '#include <unistd.h>\nint fsync(int f){return 0;}\nint fdatasync(int f){return 0;}\nint sync_file_range(int f,long a,long b,unsigned c){return 0;}\n' > no.c
-              gcc -shared -fPIC -o no-fsync.so no.c
-              options+=(--case power --preload no-fsync.so --must-find --enough 1) ;;
-            *) options+=(--case "${CASE%[0-9]}") ;;
-          esac
-          python3 -u scripts/check-crash-safety.py "${options[@]}"
-      - name: Pack what a problem left
-        if: ${{ !cancelled() }}
-        run: tar -C out --exclude=disk.img --exclude=disk -czf out.tgz . && ls -l out.tgz
+          gh release download v1.62.26 -R "$GITHUB_REPOSITORY" -p red-linux-x86_64
+          command -v gdb || { sudo apt-get update -q && sudo apt-get install -yq gdb; } > /dev/null
+          chmod +x red-linux-x86_64 main/red head/red
+          for p in ./red-linux-x86_64 main/red head/red; do $p --version; sha256sum $p; done
+          python3 -u scripts/time-range-reads.py v1.62.26=./red-linux-x86_64 main=main/red head=head/red
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
-          name: result-${{ matrix.case }}
-          path: out.tgz
+          name: times
+          path: |
+            out/*/server.log
+            out/times.json
