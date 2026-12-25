@@ -938,10 +938,7 @@ impl RedDBRuntime {
                 query.name
             )));
         }
-        let actual = polymorphic_resolver::resolve(
-            &query.name,
-            &self.inner.db.snapshot().catalog_model_snapshot(),
-        )?;
+        let actual = polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot())?;
         polymorphic_resolver::ensure_model_match(CollectionModel::TABLE, actual)?;
 
         // Emit 1 collection_dropped event before storage is wiped.
@@ -1155,10 +1152,7 @@ impl RedDBRuntime {
             )));
         }
 
-        let actual = polymorphic_resolver::resolve(
-            &query.name,
-            &self.inner.db.snapshot().catalog_model_snapshot(),
-        )?;
+        let actual = polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot())?;
         if let Some(expected) = query.model {
             polymorphic_resolver::ensure_model_match(expected, actual)?;
         }
@@ -3109,12 +3103,7 @@ impl RedDBRuntime {
             .collection_contract(name)
             .map(|contract| contract.declared_model)
             .map(Ok)
-            .unwrap_or_else(|| {
-                polymorphic_resolver::resolve(
-                    name,
-                    &self.inner.db.snapshot().catalog_model_snapshot(),
-                )
-            })?;
+            .unwrap_or_else(|| polymorphic_resolver::resolve(name, &self.inner.db.snapshot()))?;
         polymorphic_resolver::ensure_model_match(expected_model, actual)?;
         if expected_model == CollectionModel::METRICS {
             self.clear_sealed_timeseries(name)?;
@@ -3199,10 +3188,7 @@ impl RedDBRuntime {
             )));
         }
 
-        let actual = polymorphic_resolver::resolve(
-            &query.name,
-            &self.inner.db.snapshot().catalog_model_snapshot(),
-        )?;
+        let actual = polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot())?;
         if let Some(expected) = query.model {
             polymorphic_resolver::ensure_model_match(expected, actual)?;
         }

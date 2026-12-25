@@ -1183,6 +1183,7 @@ impl RedDB {
             vector_indexes: RwLock::new(HashMap::new()),
             collection_ttl_defaults_ms: RwLock::new(HashMap::new()),
             collection_contract_cache: super::contract_cache::CollectionContractCache::default(),
+            index_view_cache: super::index_view::IndexViewCache::default(),
             remote_backend: options.remote_backend.clone(),
             remote_backend_atomic: options.remote_backend_atomic.clone(),
             remote_key,
@@ -2017,6 +2018,8 @@ impl RedDB {
                 let manager_stats = manager.stats();
                 let mut cross_refs = 0;
                 manager.for_each_entity(|entity| {
+                    #[cfg(test)]
+                    crate::catalog::note_observed_entity_for_test();
                     cross_refs += entity.cross_refs().len();
                     true
                 });
