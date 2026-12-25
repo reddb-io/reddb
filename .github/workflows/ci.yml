@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  on:
-    name: Tests switched on again
+  forms:
+    name: Numbers of the clients
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 59d8546bec9f0f2797ff19e4e6d588481c1382e6
+          ref: 75832a9d7415d3516067a809651d917d50a44de1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,18 +37,18 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: By day
+      - name: Server
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast --workspace --success-output final -E 'kind(test) & (package(reddb-io-client) | test(cross_binary_smoke) | test(cross_transport_result_equivalence) | test(redwire_smoke) | test(redwire_oauth_smoke) | test(e2e_issue_547) | test(reddb_client_embedded) | test(e2e_cli_primary_replica) | test(queue_wait))'
-      - name: Reads of a copy, many times
+        run: git fetch -q --depth 4 origin 75832a9d7415d3516067a809651d917d50a44de1; cargo build --locked --bin red
+      - name: Bun
         if: always()
-        run: cargo nextest run --locked --profile ci --workspace --stress-count 100 -E 'test(query_options_route) | test(b68_kv_get_and_list_route)'
-      - name: Client units
+        run: npm i -g bun@1.4.1; corepack enable; pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/client-bun...; cd drivers/bun; bun run test
+      - name: Bun before
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast --workspace --lib -E 'package(reddb-io-client)'
-      - name: Lease example
+        run: git checkout 75832a9d7415d3516067a809651d917d50a44de1~2 -- drivers/bun/index.ts; cd drivers/bun; (bun run wire.test.ts 2>&1 || true) | tee ../../../bun.txt | tail -40; git checkout 75832a9d7415d3516067a809651d917d50a44de1 -- index.ts; grep -q AssertionError ../../../bun.txt
+      - name: Python
         if: always()
-        run: cargo test --locked -p reddb-io-server --doc lease
-      - name: Without the repair of the numbers it must fail
+        run: python3 -m venv ../venv; source ../venv/bin/activate; python -m pip install -q 'maturin>=1,<2' pytest; cd drivers/python; maturin build --locked --compatibility linux --out ../../../wheel; python -m pip install --force-reinstall ../../../wheel/*.whl; python -m pytest -q tests/test_numbers.py tests/test_smoke.py
+      - name: Python before
         if: always()
-        run: git fetch -q --depth 6 origin 59d8546bec9f0f2797ff19e4e6d588481c1382e6; git checkout 59d8546bec9f0f2797ff19e4e6d588481c1382e6~3 -- crates/reddb-client/src; (cargo nextest run --locked --profile ci --no-fail-fast --workspace -E 'kind(test) & (test(cross_binary_smoke) | test(cross_transport_result_equivalence))' 2>&1 || true) | tee ../red.txt | tail -60; git checkout 59d8546bec9f0f2797ff19e4e6d588481c1382e6 -- crates; grep -E 'FAIL .*bigint' ../red.txt; test $(grep -cE '^ +FAIL .*red_client' ../red.txt) -ge 3
+        run: git checkout 75832a9d7415d3516067a809651d917d50a44de1~1 -- drivers/python/src; source ../venv/bin/activate; (cd drivers/python; maturin build --locked --compatibility linux --out ../../../wheel; python -m pip install --force-reinstall ../../../wheel/*.whl; python -m pytest -q tests/test_numbers.py 2>&1 || true) | tee ../python.txt | tail -60; grep -q '4 failed' ../python.txt
