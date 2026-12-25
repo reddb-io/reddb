@@ -2410,7 +2410,7 @@ impl RedDBRuntime {
                             "create_schema",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "schema {} already exists",
                         q.name
                     )));
@@ -2428,7 +2428,7 @@ impl RedDBRuntime {
                 let stored = store.try_get_config(&key)?;
                 let existed = stored.is_some_and(|value| value != Value::Null);
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "schema {} does not exist",
                         q.name
                     )));
@@ -2458,7 +2458,7 @@ impl RedDBRuntime {
                             "create_sequence",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "sequence {} already exists",
                         q.name
                     )));
@@ -2488,7 +2488,7 @@ impl RedDBRuntime {
                 let base = format!("sequence.{}", q.name);
                 let existed = store.get_config(&format!("{base}.start")).is_some();
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "sequence {} does not exist",
                         q.name
                     )));
@@ -2535,10 +2535,7 @@ impl RedDBRuntime {
                             "create_view",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
-                        "view {} already exists",
-                        q.name
-                    )));
+                    return Err(RedDBError::Query(format!("view {} already exists", q.name)));
                 }
                 if !q.materialized && !views.contains_key(&q.name) {
                     self.refuse_taken_view_name(&q.name)?;
@@ -2646,7 +2643,7 @@ impl RedDBRuntime {
                 self.invalidate_plan_cache();
                 self.invalidate_result_cache();
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "view {} does not exist",
                         q.name
                     )));
@@ -2665,14 +2662,14 @@ impl RedDBRuntime {
                 let view = match view {
                     Some(v) => v,
                     None => {
-                        return Err(RedDBError::Internal(format!(
+                        return Err(RedDBError::NotFound(format!(
                             "view {} does not exist",
                             q.name
                         )))
                     }
                 };
                 if !view.materialized {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "view {} is not materialized — REFRESH requires \
                          CREATE MATERIALIZED VIEW",
                         q.name
@@ -2840,7 +2837,7 @@ impl RedDBRuntime {
                 }
                 let removed = self.remove_rls_policy(&q.table, &q.name)?;
                 if !removed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "policy {} on {} does not exist",
                         q.name, q.table
                     )));
@@ -2882,7 +2879,7 @@ impl RedDBRuntime {
                             "create_server",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "server {} already exists",
                         q.name
                     )));
@@ -2893,7 +2890,7 @@ impl RedDBRuntime {
                 }
                 registry
                     .create_server(&q.name, &q.wrapper, opts)
-                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                    .map_err(RedDBError::from)?;
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!("server {} created (wrapper {})", q.name, q.wrapper),
@@ -2903,7 +2900,7 @@ impl RedDBRuntime {
             QueryExpr::DropServer(ref q) => {
                 let existed = self.inner.foreign_tables.drop_server(&q.name);
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "server {} does not exist",
                         q.name
                     )));
@@ -2929,7 +2926,7 @@ impl RedDBRuntime {
                             "create_foreign_table",
                         ));
                     }
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::Query(format!(
                         "foreign table {} already exists",
                         q.name
                     )));
@@ -2954,7 +2951,7 @@ impl RedDBRuntime {
                         columns,
                         options: opts,
                     })
-                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                    .map_err(RedDBError::from)?;
                 self.invalidate_plan_cache();
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
@@ -2965,7 +2962,7 @@ impl RedDBRuntime {
             QueryExpr::DropForeignTable(ref q) => {
                 let existed = self.inner.foreign_tables.drop_foreign_table(&q.name);
                 if !existed && !q.if_exists {
-                    return Err(RedDBError::Internal(format!(
+                    return Err(RedDBError::NotFound(format!(
                         "foreign table {} does not exist",
                         q.name
                     )));
