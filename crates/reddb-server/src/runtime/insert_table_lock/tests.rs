@@ -362,6 +362,64 @@ fn what_an_insert_refuses_stays_the_same() {
     assert_eq!(run(&runtime, "SELECT id FROM s").result.records.len(), 1);
 }
 
+/// Another client changes or deletes a row right after the `INSERT` let go of
+/// its key. `RETURNING` still answers with the row as it was stored.
+#[test]
+fn returning_answers_with_the_rows_as_they_were_stored() {
+    // Several rows of each table are stored by another writer.
+    const TABLES: [&str; 4] = [
+        "one (id BIGINT PRIMARY KEY, v TEXT, state TEXT DEFAULT 'new')",
+        "two (id BIGINT PRIMARY KEY, v TEXT UNIQUE, state TEXT DEFAULT 'new')",
+        "checked (id BIGINT PRIMARY KEY, v TEXT CHECK (v <> ''), state TEXT DEFAULT 'new')",
+        "computed (id BIGINT PRIMARY KEY, v TEXT, state TEXT DEFAULT 'new', \
+         twice BIGINT GENERATED ALWAYS AS (id * 2) VIRTUAL)",
+    ];
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = open(&directory);
+    let mut id = 0;
+    for table in TABLES {
+        run(&runtime, &format!("CREATE TABLE {table}"));
+        let table = table.split(' ').next().expect("name");
+        for rows in [1, 3] {
+            for change in ["UPDATE {} SET state = 'later'", "DELETE FROM {}"] {
+                let ids: Vec<i64> = (id + 1..=id + rows).collect();
+                id += rows;
+                let what = format!("{table}, {rows} rows, {change}");
+                let change = format!("{} WHERE id = {id}", change.replace("{}", table));
+                let other = runtime.clone();
+                let (to_test, from_pause) = std::sync::mpsc::channel();
+                crate::runtime::ROWS_UNLOCKED.set(Some(Box::new(move || {
+                    let (finished, is_finished) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let changed = other.execute_query(&change);
+                        let _ = finished.send(changed.map(|changed| changed.affected_rows));
+                    });
+                    let changed = is_finished.recv_timeout(std::time::Duration::from_secs(60));
+                    to_test.send(changed).expect("test waits");
+                })));
+                let values: Vec<_> = ids.iter().map(|id| format!("({id}, 'v{id}')")).collect();
+                let sql = format!("INSERT INTO {table} (id, v) VALUES {}", values.join(", "));
+                let answer = run(&runtime, &format!("{sql} RETURNING *"));
+                let changed = from_pause.try_recv();
+                let changed = changed.unwrap_or_else(|_| panic!("{what}: it did not stop"));
+                let changed = changed.unwrap_or_else(|_| panic!("{what}: the change waited"));
+                assert_eq!(changed.expect("change"), 1, "{what}");
+
+                assert_eq!(answer.result.records.len(), ids.len(), "{what}");
+                for (id, row) in ids.iter().zip(&answer.result.records) {
+                    let value = |column| row.get(column).map(|value| value.display_string());
+                    assert_eq!(value("id"), Some(id.to_string()), "{what}");
+                    assert_eq!(value("v"), Some(format!("v{id}")), "{what}");
+                    assert_eq!(value("state").as_deref(), Some("new"), "{what}, {id}");
+                    assert!(value("rid").is_some(), "{what}, {id}");
+                }
+                let sql = format!("SELECT id FROM {table} WHERE id = {id} AND state = 'new'");
+                assert_eq!(run(&runtime, &sql).result.records.len(), 0, "{what}");
+            }
+        }
+    }
+}
+
 /// Two clients store the same key at once, each in one of these forms.
 #[test]
 fn one_of_two_inserts_of_a_key_wins_in_every_pair_of_forms() {

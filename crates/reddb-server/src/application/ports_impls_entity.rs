@@ -34,6 +34,31 @@ fn refresh_context_index(
     Ok(())
 }
 
+/// The rows as an `INSERT` stored them, for its answer. Read them while their
+/// keys are locked: no `UPDATE` or `DELETE` reaches them before that ends.
+fn rows_as_stored(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+    ids: &[crate::storage::EntityId],
+) -> Vec<CreateEntityOutput> {
+    ids.iter()
+        .map(|&id| CreateEntityOutput {
+            id,
+            entity: store.get(collection, id),
+        })
+        .collect()
+}
+
+/// Where a test lets another client change rows that are stored and unlocked,
+/// but not yet answered.
+#[inline]
+fn rows_are_unlocked() {
+    #[cfg(test)]
+    if let Some(pause) = crate::runtime::ROWS_UNLOCKED.take() {
+        pause();
+    }
+}
+
 pub(crate) fn ensure_insert_entity_rls(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -2416,19 +2441,18 @@ impl RuntimeEntityPort for RedDBRuntime {
             )
         };
         let id = result.ids[0];
+        // Perf: `db.get(id)` does a *cross-collection* scan (get_any)
+        // that also takes a write lock on the entity cache. We know
+        // the collection — hit the manager directly. Cuts
+        // create_row() p50 roughly in half on the hot path.
+        let entity = db.store().get(&collection, id);
         drop(_constraint_guard);
         drop(_branch_publication);
         if let Some(pending) = pending_wal {
             self.complete_pending_single_row_commit(pending)?;
         }
-        // Perf: `db.get(id)` does a *cross-collection* scan (get_any)
-        // that also takes a write lock on the entity cache. We know
-        // the collection — hit the manager directly. Cuts
-        // create_row() p50 roughly in half on the hot path.
-        Ok(CreateEntityOutput {
-            id,
-            entity: db.store().get(&collection, id),
-        })
+        rows_are_unlocked();
+        Ok(CreateEntityOutput { id, entity })
     }
 
     fn create_rows_batch(
@@ -3311,17 +3335,19 @@ impl RedDBRuntime {
         rows: Vec<Vec<reddb_types::Value>>,
         suppress_events: bool,
     ) -> RedDBResult<usize> {
-        self.create_rows_batch_columnar_ids(collection, column_names, rows, suppress_events)
+        self.create_rows_batch_columnar_ids(collection, column_names, rows, suppress_events, None)
             .map(|ids| ids.len())
     }
 
-    /// The same, and which rows it stored, in the order of `rows`.
+    /// The same, and which rows it stored, in the order of `rows`. They are in
+    /// `stored` as well, if the statement answers with them.
     pub(crate) fn create_rows_batch_columnar_ids(
         &self,
         collection: String,
         column_names: std::sync::Arc<Vec<String>>,
         rows: Vec<Vec<reddb_types::Value>>,
         suppress_events: bool,
+        mut stored: Option<&mut Vec<CreateEntityOutput>>,
     ) -> RedDBResult<Vec<crate::storage::EntityId>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -3372,8 +3398,12 @@ impl RedDBRuntime {
                     &left_out,
                     taken_rows,
                     suppress_events,
+                    stored.as_deref_mut(),
                 )? {
-                    ParallelColumnarBatchResult::Inserted(ids) => return Ok(ids),
+                    ParallelColumnarBatchResult::Inserted(ids) => {
+                        rows_are_unlocked();
+                        return Ok(ids);
+                    }
                     ParallelColumnarBatchResult::Fallback(recovered) => {
                         rows_slot = Some(recovered);
                     }
@@ -3431,6 +3461,9 @@ impl RedDBRuntime {
                         defer,
                         _constraint_guard.is_some(),
                     )?;
+                    if let Some(stored) = stored.as_deref_mut() {
+                        *stored = rows_as_stored(&branch_store, &collection, &result.ids);
+                    }
                     (Some(result.ids), pending)
                 } else {
                     (None, None)
@@ -3441,6 +3474,7 @@ impl RedDBRuntime {
                 self.complete_pending_single_row_commit(pending)?;
             }
             if let Some(ids) = inserted {
+                rows_are_unlocked();
                 return Ok(ids);
             }
         }
@@ -3468,9 +3502,14 @@ impl RedDBRuntime {
             rows: inputs,
             suppress_events,
         };
-        let (_, outputs, pending) = self.create_rows_batch_internal(batch, false, false)?;
+        let (_, outputs, pending) =
+            self.create_rows_batch_internal(batch, stored.is_some(), false)?;
         debug_assert!(pending.is_none());
-        Ok(outputs.into_iter().map(|output| output.id).collect())
+        let ids = outputs.iter().map(|output| output.id).collect();
+        if let Some(stored) = stored {
+            *stored = outputs;
+        }
+        Ok(ids)
     }
 
     /// Parallel lock-free-prep multi-row columnar batch insert (`M-14` Pillar 1A).
@@ -3491,6 +3530,7 @@ impl RedDBRuntime {
         left_out: &[String],
         rows: Vec<Vec<reddb_types::Value>>,
         suppress_events: bool,
+        stored: Option<&mut Vec<CreateEntityOutput>>,
     ) -> RedDBResult<ParallelColumnarBatchResult> {
         use reddb_types::Value;
         use std::sync::Arc;
@@ -4053,6 +4093,9 @@ impl RedDBRuntime {
                 }
                 return Err(err);
             }
+            if let Some(stored) = stored {
+                *stored = rows_as_stored(&store, collection, &ids);
+            }
             (ids, pending_wal, staged_primary)
         };
 
@@ -4296,6 +4339,7 @@ impl RedDBRuntime {
                         self.complete_pending_single_row_commit(pending)?;
                     }
                     if let Some(count) = inserted_count {
+                        rows_are_unlocked();
                         return Ok((count, output));
                     }
                     row = row_slot.expect("row retained on fallback");
@@ -4318,20 +4362,15 @@ impl RedDBRuntime {
                 })
                 .collect();
         }
+        let mut stored = Vec::new();
         let ids = self.create_rows_batch_columnar_ids(
             plan.table.clone(),
             std::sync::Arc::clone(&plan.given_columns),
             vec![row],
             plan.suppress_events,
+            returning.then_some(&mut stored),
         )?;
-        let output = ids
-            .first()
-            .filter(|_| returning)
-            .map(|&id| CreateEntityOutput {
-                id,
-                entity: self.db().store().get(&plan.table, id),
-            });
-        Ok((ids.len(), output))
+        Ok((ids.len(), stored.pop()))
     }
 
     /// Insert a batch of table rows with full contract normalization and
@@ -4428,6 +4467,12 @@ impl RedDBRuntime {
             (engine.apply(collection.clone(), mutation_rows)?, None)
         };
         let count = result.ids.len();
+        let outputs = if fetch_entities {
+            rows_as_stored(&db.store(), &collection, &result.ids)
+        } else {
+            let without = |&id| CreateEntityOutput { id, entity: None };
+            result.ids.iter().map(without).collect()
+        };
         // Release `row_constraint_lock` before awaiting the coalesced
         // `WalDurableGrouped` fsync so concurrent writers on PRIMARY KEY /
         // UNIQUE tables overlap into a single durable WAL flush.
@@ -4439,16 +4484,7 @@ impl RedDBRuntime {
         if let Some(pending) = pending_wal {
             self.complete_pending_single_row_commit(pending)?;
         }
-
-        let store = db.store();
-        let outputs = result
-            .ids
-            .into_iter()
-            .map(|id| CreateEntityOutput {
-                id,
-                entity: fetch_entities.then(|| store.get(&collection, id)).flatten(),
-            })
-            .collect();
+        rows_are_unlocked();
         Ok((count, outputs, None))
     }
 

@@ -2412,7 +2412,7 @@ pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
 mod unique_index_admission;
 #[cfg(test)]
-pub(crate) use unique_index_admission::{KEY_IS_FREE, SAVED_KEYS_READ};
+pub(crate) use unique_index_admission::{KEY_IS_FREE, ROWS_UNLOCKED, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;

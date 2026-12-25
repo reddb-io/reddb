@@ -47,6 +47,10 @@ thread_local! {
     /// in the saved index and before it locks them.
     pub(crate) static SAVED_KEYS_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Called once in an `INSERT` by this thread, after it stored its rows and
+    /// let go of their keys, and before it answers.
+    pub(crate) static ROWS_UNLOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl RedDBRuntime {

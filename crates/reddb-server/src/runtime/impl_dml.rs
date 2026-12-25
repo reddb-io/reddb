@@ -1237,21 +1237,16 @@ impl RedDBRuntime {
                     .returning
                     .as_ref()
                     .map(|_| effective_rows.iter().map(given).collect::<Vec<_>>());
+                let mut outputs = Vec::new();
                 let ids = self.create_rows_batch_columnar_ids(
                     query.table.clone(),
                     Arc::new(query.columns.clone()),
                     effective_rows,
                     query.suppress_events,
+                    given.is_some().then_some(&mut outputs),
                 )?;
                 inserted_count += ids.len() as u64;
                 if let (Some(items), Some(given)) = (query.returning.as_deref(), given) {
-                    let outputs: Vec<_> = ids
-                        .into_iter()
-                        .map(|id| CreateEntityOutput {
-                            id,
-                            entity: store.get(&query.table, id),
-                        })
-                        .collect();
                     let rows = row_insert_returning_snapshots(&outputs, given);
                     returning_result = Some(build_returning_result(items, &rows, Some(&outputs)));
                 }
