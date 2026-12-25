@@ -1373,12 +1373,21 @@ impl RedDBRuntime {
                                                 .into(),
                                         ));
                                     }
+                                    let mut proposed = [fields];
+                                    super::virtual_columns::add_virtual_values(
+                                        self,
+                                        &query.table,
+                                        &[ReturningItem::All],
+                                        &mut proposed,
+                                        Err,
+                                    )?;
+                                    let [proposed] = proposed;
                                     let assignment_exprs = assignments
                                         .iter()
                                         .map(|(column, expr)| {
                                             Ok((
                                                 column.clone(),
-                                                resolve_excluded_assignment(expr, &fields)?,
+                                                resolve_excluded_assignment(expr, &proposed)?,
                                             ))
                                         })
                                         .collect::<RedDBResult<Vec<_>>>()?;
@@ -1405,7 +1414,7 @@ impl RedDBRuntime {
                                         Some(predicate) => Filter::And(
                                             Box::new(identity),
                                             Box::new(reddb_rql::sql_lowering::expr_to_filter(
-                                                &resolve_excluded_assignment(predicate, &fields)?,
+                                                &resolve_excluded_assignment(predicate, &proposed)?,
                                             )),
                                         ),
                                         None => identity,
@@ -1820,18 +1829,13 @@ impl RedDBRuntime {
                     (returning, returning_snapshots.take(), outputs.as_ref())
                 {
                     let mut snaps = row_insert_returning_snapshots(outputs, snaps);
-                    if let Some(contract) = contract.as_ref() {
-                        if super::virtual_columns::contract_has_virtual_generated_columns(contract)
-                        {
-                            for snap in &mut snaps {
-                                let virtuals = reddb_engine::catalog::enforcement::evaluate_virtual_generated_columns(
-                                    contract, snap,
-                                )
-                                .map_err(|err| RedDBError::Query(err.to_string()))?;
-                                snap.extend(virtuals);
-                            }
-                        }
-                    }
+                    super::virtual_columns::add_virtual_values(
+                        self,
+                        &query.table,
+                        items,
+                        &mut snaps,
+                        super::virtual_columns::null_if_failed,
+                    )?;
                     let mut result = build_returning_result(items, &snaps, Some(outputs));
                     result
                         .records
@@ -2851,14 +2855,15 @@ impl RedDBRuntime {
             )));
         }
 
-        let fields = entity_row_fields_snapshot(&entity);
+        let mut rows = [entity_row_fields_snapshot(&entity)];
+        super::virtual_columns::add_virtual_values(self, &query.table, returning, &mut rows, Err)?;
         let outputs = [CreateEntityOutput {
             id: rid,
             entity: Some(entity),
         }];
         let mut result =
             RuntimeQueryResult::dml_result(raw_query.to_string(), 1, "insert", "runtime-dml");
-        result.result = build_returning_result(returning, &[fields], Some(&outputs));
+        result.result = build_returning_result(returning, &rows, Some(&outputs));
         super::masking::mask_records_for_table(&query.table, &mut result.result.records);
         Ok(result)
     }
@@ -3203,6 +3208,8 @@ impl RedDBRuntime {
             }
             None => query,
         };
+        let expanded = super::virtual_columns::expand_virtual_columns_in_update(self, query)?;
+        let query = expanded.as_ref().unwrap_or(query);
         let _row_policies = self.prepare_row_policies(
             &query.table,
             if query.claim_limit.is_some() {
@@ -3407,6 +3414,13 @@ impl RedDBRuntime {
                 );
             }
 
+            super::virtual_columns::add_virtual_values(
+                self,
+                &effective_query.table,
+                &items,
+                &mut snapshots,
+                super::virtual_columns::null_if_failed,
+            )?;
             response.result = build_returning_result(&items, &snapshots, None);
             crate::runtime::masking::mask_records_for_table(
                 &effective_query.table,
@@ -4879,6 +4893,9 @@ impl RedDBRuntime {
             response.result = result;
             return Ok(response);
         }
+        // After the checks above, which count the names of the statement.
+        let expanded = super::virtual_columns::expand_virtual_columns_in_delete(self, query)?;
+        let query = expanded.as_ref().unwrap_or(query);
         // Row-Level Security enforcement (Phase 2.5.2 PG parity).
         //
         // When the table has RLS enabled, gate the DELETE by the
@@ -5001,6 +5018,14 @@ impl RedDBRuntime {
         };
 
         self.check_memory_for_delete(&query.table, ids_to_delete.len())?;
+        if let Some(items) = &query.returning {
+            super::virtual_columns::check_rows_to_return(
+                self,
+                &query.table,
+                items,
+                &ids_to_delete,
+            )?;
+        }
         let needs_delete_events =
             !query.suppress_events && self.collection_has_delete_subscriptions(&query.table);
         // Final cooperative checkpoint before DELETE begins publishing its
@@ -5041,7 +5066,7 @@ impl RedDBRuntime {
             "runtime-dml",
         );
         if let Some(items) = &query.returning {
-            let snapshots: Vec<_> = returned
+            let mut snapshots: Vec<_> = returned
                 .iter()
                 .map(|row| {
                     row.iter_fields()
@@ -5049,6 +5074,13 @@ impl RedDBRuntime {
                         .collect()
                 })
                 .collect();
+            super::virtual_columns::add_virtual_values(
+                self,
+                &query.table,
+                items,
+                &mut snapshots,
+                super::virtual_columns::null_if_failed,
+            )?;
             response.engine = "runtime-dml-returning";
             response.result = build_returning_result(items, &snapshots, None);
             crate::runtime::masking::mask_records_for_table(
