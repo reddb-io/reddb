@@ -152,9 +152,55 @@ pub(super) struct BackingRead {
     pub max_entity_id: Option<u64>,
     pub format_version: u32,
     pub read_bytes_max: usize,
-    pub removed: HashSet<EntityId>,
+    /// Shared with the walks in progress, so a removal copies the set once
+    /// for them instead of changing what they see.
+    pub removed: Arc<HashSet<EntityId>>,
     // Bounded subset of tombstones whose physical delete was appended to the WAL.
     logged_removals: HashSet<EntityId>,
+    /// Held by every [`BaseWalk`]; tells a save whether a pin of `source` is a
+    /// walk, which ends, or a handle that somebody keeps.
+    walks: Arc<()>,
+}
+
+/// What a walk of a collection reads, taken at one moment under the base's
+/// lock and used without it: the base, the rows removed from it, and the rows
+/// in memory with the segments that hold them.
+///
+/// Nothing here changes while the walk runs. A save can't change the base in
+/// place while `source` is pinned. A save that installs a new base replaces
+/// the segments and leaves the old ones, with their rows, to the walk. A row
+/// that is removed meanwhile stays known by its ID in `resident`, so its older
+/// copy in the base is never taken for the row.
+pub(super) struct BaseWalk {
+    // Dropped before `_walk`: without walks, no walk pins the source.
+    source: Arc<dyn CollectionRead + Send + Sync>,
+    format_version: u32,
+    read_bytes_max: usize,
+    removed: Arc<HashSet<EntityId>>,
+    segments: Vec<Arc<ShardedRwLock<GrowingSegment>>>,
+    /// The rows in memory, once each and by ID after `in_id_order`.
+    resident: Vec<EntityId>,
+    _walk: Arc<()>,
+}
+
+impl BaseWalk {
+    /// Apart from taking the walk, so the sorting doesn't hold the base's lock.
+    fn in_id_order(mut self) -> Self {
+        self.resident.sort_unstable();
+        self.resident.dedup();
+        self
+    }
+
+    /// `SegmentManager::get_with` for the segments of this walk.
+    fn get_with<T>(&self, id: EntityId, visit: impl FnOnce(&UnifiedEntity) -> T) -> Option<T> {
+        for segment in &self.segments {
+            let segment = segment.read();
+            if let Some(entity) = segment.get(id) {
+                return Some(visit(entity));
+            }
+        }
+        None
+    }
 }
 
 /// Borrowed view of a collection's pinned immutable backing generation and
@@ -552,6 +598,29 @@ impl SegmentManager {
             key: key.map(str::to_owned),
             finished: false,
         }))
+    }
+
+    /// Everything a walk of the collection reads. The caller holds the base's
+    /// lock, so no row is between memory and `removed` at this moment.
+    fn base_walk(&self, backing: &BackingRead) -> BaseWalk {
+        let (growing, sealed) = self.segments_at_once();
+        let segments: Vec<_> = growing.into_iter().chain(sealed).collect();
+        let mut resident = Vec::new();
+        for segment in &segments {
+            segment.read().for_each_fast(|entity| {
+                resident.push(entity.id);
+                true
+            });
+        }
+        BaseWalk {
+            source: Arc::clone(&backing.source),
+            format_version: backing.format_version,
+            read_bytes_max: backing.read_bytes_max,
+            removed: Arc::clone(&backing.removed),
+            segments,
+            resident,
+            _walk: Arc::clone(&backing.walks),
+        }
     }
 
     pub fn has_backing(&self) -> bool {
@@ -1043,8 +1112,9 @@ impl SegmentManager {
             max_entity_id,
             format_version,
             read_bytes_max,
-            removed: HashSet::new(),
+            removed: Arc::default(),
             logged_removals: HashSet::new(),
+            walks: Arc::default(),
         });
         self.backing_revision.fetch_add(1, Ordering::Relaxed);
         self.unconfirmed_removals.lock().clear();
@@ -1122,15 +1192,28 @@ impl SegmentManager {
         update: impl FnOnce(&dyn CollectionRead, &HashSet<EntityId>) -> (T, Option<(u32, u64)>),
     ) -> Option<T> {
         let wait = self.backing_delta_wait(wait_max);
+        let deadline = std::time::Instant::now() + wait;
         let mut backing = self.backing.try_write_for(wait)?;
         let backing = backing.as_mut()?;
         self.fold_unconfirmed_removals(backing);
         if backing.root_page != root_page
             || backing.removed.len() > max_removals
             || backing.removed.len() != backing.logged_removals.len()
-            || Arc::get_mut(&mut backing.source).is_none()
         {
             return None;
+        }
+        // Walks pin the source without the lock. No new one can start now, so
+        // those in progress are waited for like any reader of the base. Another
+        // handle can stay for long and is declined at once.
+        loop {
+            let walking = Arc::strong_count(&backing.walks) > 1;
+            if Arc::get_mut(&mut backing.source).is_some() {
+                break;
+            }
+            if !walking || std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
         }
         self.backing_revision.fetch_add(1, Ordering::Relaxed);
         let (result, published) = update(backing.source.as_ref(), &backing.removed);
@@ -1138,7 +1221,7 @@ impl SegmentManager {
             backing.root_page = root_page;
             backing.total_entities = total_entities;
             backing.max_entity_id = backing.source.max_entity_id().map(|id| id.raw());
-            backing.removed.clear();
+            backing.removed = Arc::default();
             backing.logged_removals.clear();
             self.unconfirmed_removals.lock().clear();
         }
@@ -1494,10 +1577,13 @@ impl SegmentManager {
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let backing_guard = self.backing.read();
-        let Some(backing) = backing_guard.as_ref() else {
+        let Some(base) = backing_guard.as_ref() else {
             self.for_each_entity(callback);
             return Ok(());
         };
+        let walk = self.base_walk(base);
+        drop(backing_guard);
+        let backing = &walk.in_id_order();
         self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |entity| {
             callback(&entity)
         })
@@ -1531,7 +1617,7 @@ impl SegmentManager {
         ) -> bool,
     ) -> Result<(), StoreError> {
         let guard = self.backing.read();
-        let Some(backing) = guard.as_ref() else {
+        let Some(base) = guard.as_ref() else {
             self.for_each_entity(|entity| {
                 visit(
                     entity.id,
@@ -1541,6 +1627,9 @@ impl SegmentManager {
             });
             return Ok(());
         };
+        let walk = self.base_walk(base);
+        drop(guard);
+        let backing = &walk.in_id_order();
         self.try_for_each_backed_entity_with_projection(
             backing,
             limit_bytes,
@@ -1566,21 +1655,20 @@ impl SegmentManager {
         mut visit: impl FnMut(ProjectedGroupScanItem<'_>) -> bool,
     ) -> Result<(), StoreError> {
         let backing_guard = self.backing.read();
-        let Some(backing) = backing_guard.as_ref() else {
+        let Some(base) = backing_guard.as_ref() else {
             self.scan_for_each(snapshot, |entity| {
                 visit(ProjectedGroupScanItem::Entity(entity))
             });
             return Ok(());
         };
+        let walk = self.base_walk(base);
+        drop(backing_guard);
+        let backing = &walk.in_id_order();
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let format_version = backing.format_version;
         let table_name = self.collection.as_str();
 
-        let mut identities = Vec::new();
-        self.for_each_entity(|entity| {
-            identities.push(entity.id);
-            true
-        });
+        let identities = backing.resident.as_slice();
 
         let mut vocab_cache = LeafVocabCache::default();
         let mut sealed_cache = Some(SealedBlockCache::default());
@@ -1668,10 +1756,8 @@ impl SegmentManager {
                 }
             }
             if !identities.is_empty() {
-                identities.sort_unstable();
-                identities.dedup();
-                for id in identities {
-                    let result = self.get_with(id, |entity| {
+                for &id in identities {
+                    let result = backing.get_with(id, |entity| {
                         if !Self::scan_entity_visible(snapshot, entity) {
                             return Ok(true);
                         }
@@ -1724,9 +1810,7 @@ impl SegmentManager {
             return Ok(());
         }
 
-        identities.sort_unstable();
-        identities.dedup();
-        let mut identities = identities.into_iter().peekable();
+        let mut identities = identities.iter().copied().peekable();
 
         while !stopped {
             let base = cursor.peek_id()?;
@@ -1736,7 +1820,7 @@ impl SegmentManager {
                     cursor.skip_record()?;
                 }
                 identities.next();
-                let result = self.get_with(id, |entity| {
+                let result = backing.get_with(id, |entity| {
                     if !Self::scan_entity_visible(snapshot, entity) {
                         return Ok(true);
                     }
@@ -1908,7 +1992,7 @@ impl SegmentManager {
         };
 
         let backing_guard = self.backing.read();
-        let Some(backing) = backing_guard.as_ref() else {
+        let Some(base) = backing_guard.as_ref() else {
             self.scan_for_each(snapshot, |entity| {
                 metrics.overlay_rows += 1;
                 visit(BorrowedDocumentScanItem::Entity(entity))
@@ -1925,15 +2009,14 @@ impl SegmentManager {
             return Ok(metrics);
         };
 
+        let walk = self.base_walk(base);
+        drop(backing_guard);
+        let backing = &walk.in_id_order();
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let format_version = backing.format_version;
         let table_name = self.collection.as_str();
 
-        let mut identities = Vec::new();
-        self.for_each_entity(|entity| {
-            identities.push(entity.id);
-            true
-        });
+        let identities = backing.resident.as_slice();
         let overlay_set: HashSet<EntityId> = if identities.is_empty() {
             HashSet::new()
         } else {
@@ -2014,10 +2097,8 @@ impl SegmentManager {
                     }
                 }
                 if !stopped && !identities.is_empty() {
-                    identities.sort_unstable();
-                    identities.dedup();
-                    for id in identities {
-                        let result = self.get_with(id, |entity| {
+                    for &id in identities {
+                        let result = backing.get_with(id, |entity| {
                             if !Self::scan_entity_visible(snapshot, entity) {
                                 metrics.invisible_rows += 1;
                                 return Ok(true);
@@ -2118,10 +2199,8 @@ impl SegmentManager {
                 }
             }
             if !stopped && !identities.is_empty() {
-                identities.sort_unstable();
-                identities.dedup();
-                for id in identities {
-                    let result = self.get_with(id, |entity| {
+                for &id in identities {
+                    let result = backing.get_with(id, |entity| {
                         if !Self::scan_entity_visible(snapshot, entity) {
                             metrics.invisible_rows += 1;
                             return Ok(true);
@@ -2199,10 +2278,13 @@ impl SegmentManager {
         let clones_before = crate::storage::page_cache::owned_page_clone_hits_total();
         let borrowed_before = crate::storage::page_cache::borrowed_page_stats_snapshot();
 
+        // Taken once, so the leaves and the rows in memory belong together.
         let backing_guard = self.backing.read();
+        let walk = backing_guard.as_ref().map(|base| self.base_walk(base));
+        drop(backing_guard);
         let ssi_active = snapshot.is_some_and(|ctx| ctx.serializable_reader.is_some());
         let leaf_ids = if workers > 1 && !ssi_active {
-            if let Some(backing) = backing_guard.as_ref() {
+            if let Some(backing) = walk.as_ref() {
                 backing.source.collect_borrowed_leaf_page_ids()?
             } else {
                 None
@@ -2217,7 +2299,7 @@ impl SegmentManager {
             .is_some_and(|ids| ids.len() >= morsel_size.saturating_mul(2));
 
         if !can_parallel {
-            drop(backing_guard);
+            drop(walk);
             let mut acc = init_acc();
             let metrics = self.try_scan_borrowed_documents(snapshot, limit_bytes, |item| {
                 visit_item(&mut acc, 0, item)
@@ -2225,7 +2307,7 @@ impl SegmentManager {
             return Ok((vec![acc], metrics));
         }
 
-        let backing = backing_guard.as_ref().expect("checked backing");
+        let backing = &walk.expect("checked backing").in_id_order();
         let leaf_ids = leaf_ids.expect("checked leaf_ids");
         let total_chunks = leaf_ids.len().div_ceil(morsel_size);
         let active_workers = workers.min(total_chunks).max(1);
@@ -2233,11 +2315,7 @@ impl SegmentManager {
         let format_version = backing.format_version;
         let table_name = self.collection.as_str();
 
-        let mut identities = Vec::new();
-        self.for_each_entity(|entity| {
-            identities.push(entity.id);
-            true
-        });
+        let identities = backing.resident.as_slice();
         let overlay_set: HashSet<EntityId> = if identities.is_empty() {
             HashSet::new()
         } else {
@@ -2406,12 +2484,10 @@ impl SegmentManager {
 
         // Visit resident overlay rows cleanly after base leaf morsels complete.
         if !stop_all.load(Ordering::Acquire) && !identities.is_empty() {
-            identities.sort_unstable();
-            identities.dedup();
             let mut overlay_acc = init_acc();
             let overlay_chunk = total_chunks;
-            for id in identities {
-                let result = self.get_with(id, |entity| {
+            for &id in identities {
+                let result = backing.get_with(id, |entity| {
                     if !Self::scan_entity_visible(snapshot, entity) {
                         metrics.invisible_rows += 1;
                         return Ok(true);
@@ -2465,13 +2541,16 @@ impl SegmentManager {
             return self.try_for_each_entity_with_time(limit_bytes, time_filter, visit);
         };
         let guard = self.backing.read();
-        let Some(backing) = guard.as_ref() else {
+        let Some(base) = guard.as_ref() else {
             self.for_each_entity(|entity| {
                 counters.resident += 1;
                 visit(entity)
             });
             return Ok(());
         };
+        let walk = self.base_walk(base);
+        drop(guard);
+        let backing = &walk.in_id_order();
         self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |row| {
             match &row {
                 std::borrow::Cow::Borrowed(_) => counters.resident += 1,
@@ -2483,7 +2562,7 @@ impl SegmentManager {
 
     fn try_for_each_backed_entity(
         &self,
-        backing: &BackingRead,
+        backing: &BaseWalk,
         limit_bytes: usize,
         skip: usize,
         time_filter: Option<SealedTimeFilter<'_>>,
@@ -2501,7 +2580,7 @@ impl SegmentManager {
 
     fn try_for_each_backed_entity_with_projection(
         &self,
-        backing: &BackingRead,
+        backing: &BaseWalk,
         limit_bytes: usize,
         mut skip: usize,
         time_filter: Option<SealedTimeFilter<'_>>,
@@ -2513,14 +2592,8 @@ impl SegmentManager {
         ) -> bool,
     ) -> Result<(), StoreError> {
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
-        let mut identities = Vec::new();
-        self.for_each_entity(|entity| {
-            identities.push(entity.id);
-            true
-        });
-        identities.sort_unstable();
-        identities.dedup();
-        let mut identities = identities.into_iter().peekable();
+        let identities = backing.resident.as_slice();
+        let mut identities = identities.iter().copied().peekable();
         let mut cursor = backing.source.cursor()?;
         // Always reuse a single bounded decoded block across adjacent selectors
         // in the same scan — not only when a time_filter is active — so full
@@ -2534,7 +2607,7 @@ impl SegmentManager {
                     cursor.skip_record()?;
                 }
                 identities.next();
-                let result = self.get_with(id, |entity| {
+                let result = backing.get_with(id, |entity| {
                     if skip > 0 {
                         skip -= 1;
                         return Ok(true);
@@ -2633,7 +2706,8 @@ impl SegmentManager {
             items.push(entity.into_owned());
             items.len() < limit
         };
-        if let Some(backing) = backing_guard.as_ref() {
+        if let Some(base) = backing_guard.as_ref() {
+            let backing = &self.base_walk(base).in_id_order();
             self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
         } else {
             let mut skip = offset;
@@ -2708,7 +2782,8 @@ impl SegmentManager {
             items.push(entity.into_owned());
             true
         };
-        if let Some(backing) = backing_guard.as_ref() {
+        if let Some(base) = backing_guard.as_ref() {
+            let backing = &self.base_walk(base).in_id_order();
             self.try_for_each_backed_entity(backing, limit_bytes, 0, None, &mut capture)?;
         } else {
             self.for_each_entity_in_id_order(|entity| capture(std::borrow::Cow::Borrowed(entity)));
@@ -3172,7 +3247,7 @@ impl SegmentManager {
         id: EntityId,
     ) {
         if let Some(backing) = backing.as_mut() {
-            backing.removed.insert(id);
+            Arc::make_mut(&mut backing.removed).insert(id);
             backing.logged_removals.remove(&id);
             // A confirmation still waiting belongs to an earlier removal of this row.
             self.unconfirmed_removals
