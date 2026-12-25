@@ -101,6 +101,7 @@ pub mod vector_value_codec;
 pub mod vfs;
 pub mod wal_header;
 pub mod wal_record;
+pub mod wal_waves;
 pub mod write_governor;
 pub mod zone_map;
 
@@ -519,10 +520,11 @@ pub use vault_export_envelope::{
     VAULT_LOGICAL_EXPORT_AAD, VAULT_LOGICAL_EXPORT_MAGIC, VAULT_LOGICAL_EXPORT_VERSION,
 };
 pub use wal_header::{
-    decode_wal_file_header, encode_wal_file_header, encode_wal_file_header_v4,
-    next_main_wal_segment_boundary, next_prealloc_wal_size, next_prealloc_wal_size_with_cap,
-    WalFileHeader, MAIN_WAL_SEGMENT_BYTES, PREALLOC_WAL_INITIAL_BYTES, WAL_FILE_HEADER_BYTES,
-    WAL_FILE_MAGIC, WAL_FILE_VERSION, WAL_FILE_VERSION_V2, WAL_FILE_VERSION_V4,
+    decode_wal_file_header, encode_marked_wal_file_header, encode_wal_file_header,
+    encode_wal_file_header_v4, next_main_wal_segment_boundary, next_prealloc_wal_size,
+    next_prealloc_wal_size_with_cap, read_wal_file_header, WalFileHeader, MAIN_WAL_SEGMENT_BYTES,
+    PREALLOC_WAL_INITIAL_BYTES, WAL_FILE_HEADER_BYTES, WAL_FILE_MAGIC, WAL_FILE_VERSION,
+    WAL_FILE_VERSION_V2, WAL_FILE_VERSION_V4,
 };
 pub use wal_record::{
     decode_main_wal_record_frame, decode_main_wal_record_frame_with_authority,
@@ -533,6 +535,7 @@ pub use wal_record::{
     MainWalRecordFrame, MainWalRecordFrameRef, MainWalRecordType, PreframedCommitAction,
     MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD,
 };
+pub use wal_waves::{complete_wal_wave_mark, is_wal_wave_mark, WalFrames, WAL_WAVE_MARK_BYTES};
 pub use write_governor::{
     compute_dirty_ceiling, global_write_governor, write_governor_disabled_by_env, WriteGovernor,
     WriteGovernorAction, WriteGovernorSnapshot, DEFAULT_KICK_WINDOW_BYTES,
