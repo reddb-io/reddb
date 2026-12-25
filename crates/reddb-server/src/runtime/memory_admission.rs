@@ -909,16 +909,31 @@ impl crate::RedDBRuntime {
         // Memory-critical, WAL-limit, tight-headroom, explicit durability,
         // shutdown, archive, remote-backend, and cluster-repair paths stay
         // authoritative inline.
+        //
+        // A copy of a whole collection goes there also with a long WAL or
+        // little memory: taken here it would hold every writer to its end.
+        let copies = outgrowing.as_ref().is_some_and(|trigger| trigger.copies);
         let eligible_off_lock_volume = !memory
-            && !tight_memory_headroom
+            && (copies || !tight_memory_headroom)
             && matches!(
                 boundary,
                 CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
             )
             && self.reader_deferral_available()
-            && store.wal_bytes() < store.reader_deferral_wal_bytes_max()
+            && (copies || store.wal_bytes() < store.reader_deferral_wal_bytes_max())
             && !self.cluster_repair_active()
             && !self.cluster_degraded_or_installing_active();
+        // Without the worker it waits until the WAL is at its limit.
+        let has_worker = self
+            .background_tasks
+            .as_ref()
+            .is_some_and(|bg| !bg.is_stopped());
+        if copies
+            && !(eligible_off_lock_volume && has_worker)
+            && store.wal_bytes() < store.wal_bytes_before_copy_max()
+        {
+            return Ok(());
+        }
         if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
             if let Some(bg) = self.background_tasks.as_ref().filter(|bg| !bg.is_stopped()) {
                 if let Some(trigger) = outgrowing.take() {

@@ -129,6 +129,13 @@ const UNCUT_AGE_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 6
 /// deferred: the collection is copied as before deferral existed and the
 /// checkpoint waits for its reader to install the copy.
 const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+/// No WAL grows past this, or a quarter of the store's resident memory,
+/// because of a collection that has to be copied: the next start reads all of
+/// it.
+const WAL_BYTES_BEFORE_COPY_MAX: u64 = 500 * 1024 * 1024;
+/// Below that size a collection is copied when at least one row in this many
+/// has changed.
+const COPY_WORTH_ONE_CHANGE_IN: u64 = 16;
 /// What a deferring checkpoint waits, before it holds the writers, for the
 /// scans of the large collections it is about to write: a short scan is
 /// cheaper to wait for than to keep a WAL for. Longer ones are deferred.
@@ -592,6 +599,8 @@ enum PrewriteEpochState {
 #[derive(Default)]
 pub(in crate::storage::unified) struct VolumeDeltaTracker {
     in_flight: std::collections::HashSet<String>,
+    /// Those of them that are copied whole.
+    copied: std::collections::HashSet<String>,
     /// Rows that running statements will add to a collection and that are not
     /// in its mutation journal yet.
     announced_rows: HashMap<String, usize>,
@@ -883,6 +892,14 @@ impl VolumeDeltaCoordinator {
         self.state.lock().in_flight.contains(collection)
     }
 
+    fn note_copied(&self, collection: &str) {
+        self.state.lock().copied.insert(collection.to_owned());
+    }
+
+    fn is_copied(&self, collection: &str) -> bool {
+        self.state.lock().copied.contains(collection)
+    }
+
     pub(super) fn note_entry_bytes(&self, collection: &str, entry_bytes: Option<usize>) {
         let Some(bytes) = entry_bytes else {
             return;
@@ -1155,6 +1172,7 @@ impl VolumeDeltaCoordinator {
     pub(super) fn release(&self, collection: &str, completed: bool) {
         let mut state = self.state.lock();
         state.in_flight.remove(collection);
+        state.copied.remove(collection);
         self.in_flight_count
             .store(state.in_flight.len(), std::sync::atomic::Ordering::Release);
         if completed {
@@ -1554,6 +1572,8 @@ pub(crate) struct VolumeCheckpointTrigger<'a> {
     pub first_publication: bool,
     pub pending_rows: usize,
     pub headroom_critical: bool,
+    /// No delta can write the changes: the checkpoint copies the collection.
+    pub copies: bool,
     started: bool,
     handed_off: bool,
 }
@@ -1584,6 +1604,9 @@ impl VolumeCheckpointTrigger<'_> {
         }
         if !store.volume_deltas.try_claim(&self.collection) {
             return Err(self);
+        }
+        if self.copies {
+            store.volume_deltas.note_copied(&self.collection);
         }
         self.handed_off = true;
         let collection = std::mem::take(&mut self.collection);
@@ -1923,6 +1946,7 @@ impl UnifiedStore {
                         first_publication: true,
                         pending_rows: 0,
                         headroom_critical: false,
+                        copies: false,
                         started: false,
                         handed_off: false,
                     });
@@ -2035,13 +2059,29 @@ impl UnifiedStore {
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            let pending_rows = self
-                .checkpoint_pending_rows(&name, &manager)
-                .filter(|&rows| rows >= due)?;
-            if !manager.backing_is_free() {
+            //
+            // Unknown rows: more changed than the journal holds. Only a copy of
+            // the collection saves them, and nothing else would ask for it: the
+            // WAL grew until memory ended it. The background worker copies it
+            // beside the writers, so it is never critical. It cannot do that
+            // in a store that keeps all rows in memory.
+            let known_rows = self.checkpoint_pending_rows(&name, &manager);
+            let copies = known_rows.is_none();
+            let is_due = match known_rows {
+                Some(rows) => rows >= due,
+                None => {
+                    resident_limit.is_some()
+                        && (wal_bytes >= self.wal_bytes_before_copy_max()
+                            || (wal_bytes >= wal_deferral_half
+                                && mutations.saturating_mul(COPY_WORTH_ONE_CHANGE_IN) >= count))
+                }
+            };
+            if !is_due || !manager.backing_is_free() {
                 return None;
             }
-            let headroom_critical = references_critical || pending_rows >= room.writers_wait;
+            let pending_rows = known_rows.unwrap_or(0);
+            let headroom_critical =
+                !copies && (references_critical || pending_rows >= room.writers_wait);
             if self.volume_deltas.is_in_flight(&name) && !headroom_critical {
                 self.volume_deltas.note_coalesced();
                 return None;
@@ -2054,6 +2094,7 @@ impl UnifiedStore {
                 first_publication: false,
                 pending_rows,
                 headroom_critical,
+                copies,
                 started: false,
                 handed_off: false,
             })
@@ -2519,6 +2560,11 @@ impl UnifiedStore {
             for name in self.volume_deltas.in_flight_collections() {
                 if !touches(&name) {
                     self.volume_deltas.note_pace_skipped_unrelated();
+                    continue;
+                }
+                // A copy has no room that could run out: it collects the
+                // changes itself, below.
+                if self.volume_deltas.is_copied(&name) {
                     continue;
                 }
                 let Some(manager) = self.get_collection(&name) else {
@@ -3282,6 +3328,16 @@ impl UnifiedStore {
             .resident_memory_bytes_max
             .map_or(READER_DEFERRAL_WAL_BYTES_MAX, |limit| {
                 READER_DEFERRAL_WAL_BYTES_MAX.min(limit / 4)
+            })
+    }
+
+    /// The WAL size at which a collection is copied however few rows changed;
+    /// see `WAL_BYTES_BEFORE_COPY_MAX`.
+    pub(crate) fn wal_bytes_before_copy_max(&self) -> u64 {
+        self.config
+            .resident_memory_bytes_max
+            .map_or(WAL_BYTES_BEFORE_COPY_MAX, |limit| {
+                WAL_BYTES_BEFORE_COPY_MAX.min(limit / 4)
             })
     }
 
