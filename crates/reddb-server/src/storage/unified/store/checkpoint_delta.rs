@@ -170,17 +170,6 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-thread_local! {
-    static DELTAS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// For the statements of this thread: no table waits for a copy.
-#[cfg(test)]
-pub(crate) fn save_by_deltas_only_for_test(only: bool) {
-    DELTAS_ONLY.with(|slot| slot.set(only));
-}
-
 /// For the checkpoints of this thread; zero restores the default. Also the
 /// size at which a collection is copied.
 #[cfg(test)]
@@ -726,6 +715,8 @@ pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
     /// What statements that asked for room did, for a test that fails.
     #[cfg(test)]
     room_events: parking_lot::Mutex<Vec<String>>,
+    #[cfg(test)]
+    deltas_only: std::sync::atomic::AtomicBool,
 }
 
 impl VolumeDeltaTelemetry {
@@ -1030,6 +1021,18 @@ impl VolumeDeltaCoordinator {
             return false;
         }
         self.state.lock().in_flight.contains(collection)
+    }
+
+    /// Which of these to copy next: one that a statement asked for, or else the
+    /// first. The writers of that one have the least room left.
+    pub(super) fn next_to_copy<'a>(&self, mut names: impl Iterator<Item = &'a str>) -> usize {
+        if !self.has_in_flight() {
+            return 0;
+        }
+        let state = self.state.lock();
+        names
+            .position(|name| state.in_flight.contains(name))
+            .unwrap_or(0)
     }
 
     fn note_copied(&self, collection: &str) {
@@ -2320,7 +2323,11 @@ impl UnifiedStore {
     /// those checkpoints would copy the others.
     fn changes_wait_for_a_copy(&self) -> bool {
         #[cfg(test)]
-        if DELTAS_ONLY.with(std::cell::Cell::get) {
+        if self
+            .volume_deltas
+            .deltas_only
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return false;
         }
         if self.config.resident_memory_bytes_max.is_none() {
@@ -2662,6 +2669,14 @@ impl UnifiedStore {
             completed: false,
             checkpoints: self.volume_deltas.checkpoints(),
         })
+    }
+
+    /// No table waits for a copy: small ones are saved as large ones are.
+    #[cfg(test)]
+    pub(crate) fn save_by_deltas_only_for_test(&self) {
+        self.volume_deltas
+            .deltas_only
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(test)]
@@ -4645,6 +4660,7 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
         rt.stop_background_tasks_for_test();
+        rt.db().store().save_by_deltas_only_for_test();
         let text = |id: usize| format!("{id:0>width$}", width = text_bytes);
         let columns: Vec<_> = (0..indexes).map(|n| format!("c{n}")).collect();
         let marks: Vec<_> = (0..sparse).map(|n| format!("m{n}")).collect();
@@ -4809,6 +4825,7 @@ mod tests {
             .with_auto_checkpoint(0);
         let mut rt = crate::RedDBRuntime::with_options(options).unwrap();
         rt.stop_background_tasks_for_test();
+        rt.db().store().save_by_deltas_only_for_test();
         let run = |sql: &str| rt.execute_query(sql).map(|_| ()).unwrap();
         run("CREATE TABLE counted (id INTEGER PRIMARY KEY, n INTEGER)");
         let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_000;
@@ -4867,6 +4884,7 @@ mod tests {
             let mut rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
             rt.stop_background_tasks_for_test();
             let store = rt.db().store();
+            store.save_by_deltas_only_for_test();
             store.create_collection(name).unwrap();
             for start in (0..BASE).step_by(512) {
                 let rows = (start..(start + 512).min(BASE))

@@ -824,6 +824,7 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
+        runtime.db().store().save_by_deltas_only_for_test();
         runtime
             .execute_query("CREATE TABLE loaded (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
@@ -1309,6 +1310,7 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
+        runtime.db().store().save_by_deltas_only_for_test();
         runtime
             .execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
@@ -1432,6 +1434,7 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
+        runtime.db().store().save_by_deltas_only_for_test();
         runtime
             .execute_query("CREATE TABLE scanned (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
@@ -1518,6 +1521,7 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
+        runtime.db().store().save_by_deltas_only_for_test();
         runtime
             .execute_query("CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)")
             .unwrap();
