@@ -1,5 +1,8 @@
 use super::*;
 
+/// Expired points that leave with one write to the log.
+const RETENTION_ROWS_PER_WRITE: usize = 1024;
+
 #[derive(Debug, Clone)]
 struct MetricsRetentionRollupPolicy {
     target: String,
@@ -421,19 +424,13 @@ impl RedDBRuntime {
                 _ => false,
             });
             self.materialize_metrics_rollups_for_retention(&contract, &expired)?;
-            for entity in expired {
-                let deleted = store
-                    .delete(&contract.name, entity.id)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                if deleted {
-                    store.context_index().remove_entity(entity.id);
-                    self.cdc_emit(
-                        crate::replication::cdc::ChangeOperation::Delete,
-                        &contract.name,
-                        entity.id.raw(),
-                        "entity",
-                    )?;
+            let expired: Vec<_> = expired.iter().map(|entity| entity.id).collect();
+            for ids in expired.chunks(RETENTION_ROWS_PER_WRITE) {
+                let (removed, records) = self.remove_rows(&contract.name, "entity", ids)?;
+                for id in &removed {
+                    store.context_index().remove_entity(*id);
                 }
+                self.announce_removed_rows(&contract.name, "entity", &removed, records)?;
             }
             // Also retry projection cleanup if a prior sweep already removed the rows.
             self.prune_expired_sealed_timeseries(&contract.name, cutoff_ns)?;

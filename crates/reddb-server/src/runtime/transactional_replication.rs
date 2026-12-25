@@ -685,13 +685,18 @@ impl RedDBRuntime {
         Ok(staged)
     }
 
-    pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
-        let defer = COMMIT_RECEIPTS.with(|frames| {
-            frames.borrow().last().is_some_and(|(owner, _, defer)| {
-                *defer && *owner == Arc::as_ptr(&self.inner) as usize
+    /// Whether this statement leaves its records, once they are on disk, to
+    /// the last of the waiting `KV INCR`s of its key, which sends them all.
+    fn sends_records_later(&self) -> bool {
+        COMMIT_RECEIPTS.with(|frames| {
+            frames.borrow().last().is_some_and(|(owner, _, later)| {
+                *later && *owner == Arc::as_ptr(&self.inner) as usize
             })
-        });
-        self.stage_logical_record(record, defer)
+        })
+    }
+
+    pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
+        self.stage_logical_record(record, self.sends_records_later())
     }
 
     #[cfg(target_family = "wasm")]
@@ -983,12 +988,7 @@ impl RedDBRuntime {
         };
 
         self.invalidate_result_cache_for_table(collection);
-        let defer = COMMIT_RECEIPTS.with(|frames| {
-            frames.borrow().last().is_some_and(|(owner, _, defer)| {
-                *defer && *owner == Arc::as_ptr(&self.inner) as usize
-            })
-        });
-        if !defer {
+        if !self.sends_records_later() {
             self.recover_transactional_replication()
                 .map_err(|error| self.stored_but_not_replicated(error))?;
         }
@@ -1074,12 +1074,7 @@ impl RedDBRuntime {
         }
 
         self.invalidate_result_cache_for_table(collection);
-        let defer = COMMIT_RECEIPTS.with(|frames| {
-            frames.borrow().last().is_some_and(|(owner, _, defer)| {
-                *defer && *owner == Arc::as_ptr(&self.inner) as usize
-            })
-        });
-        if !defer {
+        if !self.sends_records_later() {
             self.recover_transactional_replication()
                 .map_err(|error| self.stored_but_not_replicated(error))?;
         }
@@ -1171,18 +1166,9 @@ impl RedDBRuntime {
     /// can fuse its user data row and `RBO1` replication outbox row into ONE
     /// atomic `.rdb` WAL `TxCommitBatch` and ONE coalesced `fdatasync`.
     pub(crate) fn can_fuse_autocommit_primary_insert(&self) -> bool {
-        if self.primary_replication().is_none()
-            || self.current_xid().is_some()
-            || UnifiedStore::deferred_store_wal_capture_active()
-        {
-            return false;
-        }
-        let deferred_receipt = COMMIT_RECEIPTS.with(|frames| {
-            frames.borrow().last().is_some_and(|(owner, _, defer)| {
-                *defer && *owner == Arc::as_ptr(&self.inner) as usize
-            })
-        });
-        !deferred_receipt
+        self.primary_replication().is_some()
+            && self.current_xid().is_none()
+            && !UnifiedStore::deferred_store_wal_capture_active()
     }
 
     /// Enqueue a single autocommit Primary `INSERT` row action together with
@@ -1850,6 +1836,9 @@ impl RedDBRuntime {
             .remove(&outbox.last_lsn);
         self.inner.pending_outbox_cv.notify_all();
         replication_crash_point("after_wal");
+        if self.sends_records_later() {
+            return Ok(outbox.cdc_lsn);
+        }
         if let Some((lane_id, wal_generation, _)) = outbox.wal_coords {
             if let Some(durable_wal_lsn) = store.paged_wal_durable_lsn(lane_id, wal_generation) {
                 self.wait_for_same_wave_siblings(lane_id, wal_generation, durable_wal_lsn);
@@ -1941,6 +1930,9 @@ impl RedDBRuntime {
         &self,
         target_lsn: u64,
     ) -> RedDBResult<()> {
+        if self.sends_records_later() {
+            return Ok(());
+        }
         self.wait_for_prior_outboxes_durable(target_lsn);
         self.publish_ready_outboxes_fast()
             .map_err(|error| self.stored_but_not_replicated(error))
