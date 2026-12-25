@@ -493,7 +493,7 @@ async fn a_login_or_a_row_policy_keeps_the_long_way() {
         }
     }
     for sql in [
-        "CREATE POLICY first ON guarded USING (id <> 2)",
+        "CREATE POLICY one_row ON guarded USING (id <> 2)",
         "ALTER TABLE guarded ENABLE ROW LEVEL SECURITY",
     ] {
         runtime.execute_query(sql).unwrap();
