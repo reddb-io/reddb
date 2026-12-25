@@ -137,6 +137,10 @@ impl<'a> RowIndexTopologyGuard<'a> {
     }
 }
 
+/// What [`MutationEngine::apply_columnar_with_hints`] stored, or the rows that
+/// it gives back.
+type StoredOrGivenBack = Result<(MutationResult, Option<PendingSingleRowCommit>), Vec<Vec<Value>>>;
+
 /// Internal hints for [`MutationEngine::apply_columnar_with_hints`] allowing
 /// callers that already hold the collection/PK-stripe constraint lock and
 /// resolved DDL-epoch-pinned metadata to skip redundant allocations and locks.
@@ -339,14 +343,33 @@ impl<'rt> MutationEngine<'rt> {
 
     /// Fast-path columnar insert with pre-resolved DDL-epoch-pinned metadata
     /// and caller-held constraint lock (exclusive or PK-striped).
+    ///
+    /// Gives the rows back, and stores none, when a definition has changed since
+    /// `ddl_epoch`: a new uniqueness rule needs more than the lock of the key
+    /// (B-1042).
     pub(crate) fn apply_columnar_with_hints(
         &self,
         collection: String,
         schema: Arc<Vec<String>>,
         rows: Vec<Vec<Value>>,
-        hints: ColumnarApplyHints<'_>,
-    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
-        self.apply_columnar_inner(collection, schema, rows, hints)
+        ddl_epoch: u64,
+        mut hints: ColumnarApplyHints<'_>,
+    ) -> RedDBResult<StoredOrGivenBack> {
+        let has_fk = self.runtime.participates_in_foreign_key(&collection);
+        self.runtime.admit_row_insert(&collection)?;
+        let topology_lock = self
+            .runtime
+            .index_store_ref()
+            .collection_topology_lock(&collection);
+        let topology_guard = RowIndexTopologyGuard::for_insert(&topology_lock, || {
+            self.needs_auto_id_index(&collection, &schema)
+        });
+        if self.runtime.ddl_epoch() != ddl_epoch {
+            return Ok(Err(rows));
+        }
+        hints.defer_wal_wait &= !has_fk;
+        self.apply_columnar_with_topology(collection, schema, rows, has_fk, topology_guard, hints)
+            .map(Ok)
     }
 
     fn apply_columnar_inner(

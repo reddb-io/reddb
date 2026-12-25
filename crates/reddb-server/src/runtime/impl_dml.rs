@@ -3137,6 +3137,23 @@ impl RedDBRuntime {
         if let Some(source) = &query.source {
             return self.execute_joined_update(raw_query, query, source);
         }
+        loop {
+            if let Some(result) = self.update_under_its_rules(raw_query, query)? {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// One attempt of an `UPDATE`. `None`, and nothing is changed, when a
+    /// uniqueness rule for one of its columns came after it had chosen its lock
+    /// (B-1042). The next attempt knows the rule.
+    fn update_under_its_rules(
+        &self,
+        raw_query: &str,
+        query: &UpdateQuery,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        // Read before the rules: whoever adds one counts up after it.
+        let ddl_epoch = self.ddl_epoch();
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let resolved_subqueries;
         let query = match self.resolve_update_subqueries(query)? {
@@ -3184,7 +3201,7 @@ impl RedDBRuntime {
         // queue's declared model) so QueueLifecycle stays the sole authority
         // for delivery state.
         if query.claim_limit.is_some() && self.is_queue_collection(&query.table) {
-            return self.execute_queue_shaped_claim(raw_query, query);
+            return self.execute_queue_shaped_claim(raw_query, query).map(Some);
         }
         // ADR 0067 (#1711): the DOCUMENTS / ROWS / KV UPDATE markers were
         // removed. Resolve the model of an unmarked UPDATE from the catalog so
@@ -3277,7 +3294,7 @@ impl RedDBRuntime {
                 if let Some(items) = query.returning.clone() {
                     response.result = build_returning_result(&items, &[], None);
                 }
-                return Ok(response);
+                return Ok(Some(response));
             };
             post_image_policy = Some(policy.clone());
             if query.claim_limit.is_some() {
@@ -3296,7 +3313,7 @@ impl RedDBRuntime {
                     if let Some(items) = query.returning.clone() {
                         response.result = build_returning_result(&items, &[], None);
                     }
-                    return Ok(response);
+                    return Ok(Some(response));
                 };
                 policy = reddb_rql::ast::Filter::And(Box::new(read_policy), Box::new(policy));
             }
@@ -3316,7 +3333,7 @@ impl RedDBRuntime {
                 if let Some(result) =
                     self.try_execute_point_update(raw_query, effective_query, lock)?
                 {
-                    return Ok(result);
+                    return Ok(Some(result));
                 }
             }
         }
@@ -3329,8 +3346,16 @@ impl RedDBRuntime {
         if let Some(items) = effective_query.returning.clone() {
             let mut inner_query = effective_query.clone();
             inner_query.returning = None;
-            let (mut response, touched_ids) =
-                self.execute_update_inner_tracked(raw_query, &inner_query, post_image_policy)?;
+            let Some((mut response, touched_ids)) = self.execute_update_inner_tracked(
+                raw_query,
+                &inner_query,
+                post_image_policy,
+                ddl_epoch,
+                _constraint_guard.is_some(),
+            )?
+            else {
+                return Ok(None);
+            };
 
             let mut snapshots = if matches!(
                 effective_query.target,
@@ -3356,11 +3381,38 @@ impl RedDBRuntime {
                 &mut response.result.records,
             );
             response.engine = "runtime-dml-returning";
-            return Ok(response);
+            return Ok(Some(response));
         }
 
-        self.execute_update_inner_tracked(raw_query, effective_query, post_image_policy)
-            .map(|(response, _)| response)
+        let updated = self.execute_update_inner_tracked(
+            raw_query,
+            effective_query,
+            post_image_policy,
+            ddl_epoch,
+            _constraint_guard.is_some(),
+        )?;
+        Ok(updated.map(|(response, _)| response))
+    }
+
+    /// Whether a uniqueness rule for a column of this `UPDATE` came after it had
+    /// chosen its lock and made its plan. Ask with the topology in hand: the
+    /// rules stay as they are from then on. Without a new definition since
+    /// `ddl_epoch` it costs one number.
+    fn has_rule_unknown_to(
+        &self,
+        plan: &CompiledUpdatePlan,
+        query: &UpdateQuery,
+        ddl_epoch: u64,
+        table_locked: bool,
+    ) -> RedDBResult<bool> {
+        if self.ddl_epoch() == ddl_epoch {
+            return Ok(false);
+        }
+        let now = self.compile_update_plan(query)?;
+        let known = table_locked
+            && (plan.row_touches_unique_columns || !now.row_touches_unique_columns)
+            && (plan.touches_unique_index || !now.touches_unique_index);
+        Ok((now.row_touches_unique_columns || now.touches_unique_index) && !known)
     }
 
     fn try_execute_point_update(
@@ -3511,7 +3563,9 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &UpdateQuery,
         post_image_policy: Option<Filter>,
-    ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
+        ddl_epoch: u64,
+        table_locked: bool,
+    ) -> RedDBResult<Option<(RuntimeQueryResult, Vec<EntityId>)>> {
         self.enforce_claim_order_by_index_gate(query)?;
         let store = self.inner.db.snapshot().store();
         let topology_lock = self
@@ -3563,7 +3617,7 @@ impl RedDBRuntime {
                     skipped_locked,
                     "concurrent claim skipped locked candidates"
                 );
-                return Ok((
+                return Ok(Some((
                     RuntimeQueryResult::dml_result(
                         raw_query.to_string(),
                         0,
@@ -3571,7 +3625,7 @@ impl RedDBRuntime {
                         "runtime-dml",
                     ),
                     Vec::new(),
-                ));
+                )));
             };
             Some(guard)
         } else {
@@ -3811,15 +3865,19 @@ impl RedDBRuntime {
             self.inner
                 .claim_telemetry
                 .record_miss(&query.table, claim_model);
-            return Ok((
+            return Ok(Some((
                 RuntimeQueryResult::dml_result(raw_query.to_string(), 0, "update", "runtime-dml"),
                 Vec::new(),
-            ));
+            )));
         }
 
         // Cover the interval from post-image preparation through storage and
         // secondary-index publication. Target selection above remains indexed.
         let _indexed_mutation = self.begin_row_mutation(&query.table);
+        let topology_guard = topology_lock.read();
+        if self.has_rule_unknown_to(&compiled_plan, query, ddl_epoch, table_locked)? {
+            return Ok(None);
+        }
         if needs_rmw_lock {
             let result = self.execute_update_inner_tracked_locked(
                 raw_query,
@@ -3827,7 +3885,7 @@ impl RedDBRuntime {
                 &compiled_plan,
                 &ids_to_update,
                 effective_filter.as_ref(),
-                topology_lock.read(),
+                topology_guard,
             )?;
             if query.claim_limit.is_some() {
                 self.record_pending_claim_locks_for_touched_ids(&query.table, &result.1);
@@ -3839,13 +3897,12 @@ impl RedDBRuntime {
                 claim_model,
                 result.0.affected_rows,
             );
-            return Ok(result);
+            return Ok(Some(result));
         }
 
         // Keep topology fixed while reserving every post-image. No chunk is
         // published until all targets fit; a later denial cannot leave earlier
         // autocommit chunks visible. Prepared payload is bounded by admission.
-        let topology_guard = topology_lock.read();
         // Another client can have locked the rows with `FOR UPDATE`.
         let _row_reservations = if query.target == UpdateTarget::Rows {
             let rows = self.logical_ids(&query.table, &ids_to_update)?;
@@ -3965,7 +4022,7 @@ impl RedDBRuntime {
             affected,
         );
 
-        Ok((
+        Ok(Some((
             RuntimeQueryResult::dml_result(
                 raw_query.to_string(),
                 affected,
@@ -3973,7 +4030,7 @@ impl RedDBRuntime {
                 "runtime-dml",
             ),
             touched_ids,
-        ))
+        )))
     }
 
     fn filter_claim_locked_target_ids(

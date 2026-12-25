@@ -3216,7 +3216,21 @@ impl RedDBRuntime {
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&input.collection);
-        let topology_guard = topology_lock.read();
+        let mut topology_guard = topology_lock.read();
+        // The first uniqueness rule of the table may have come in between.
+        let new_rule = (constraint_lock.is_none()
+            && self.index_store_ref().has_unique_index(&input.collection))
+        .then(|| self.db().store().get_collection(&input.collection))
+        .flatten()
+        .map(|rows| {
+            crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(&rows)
+        });
+        let _new_rule_guard;
+        if let Some(lock) = &new_rule {
+            drop(topology_guard);
+            _new_rule_guard = lock.lock();
+            topology_guard = topology_lock.read();
+        }
         let PatchEntityInput {
             collection,
             id,
@@ -4320,10 +4334,11 @@ impl RedDBRuntime {
                                         }
                                     };
                                     let taken = row_slot.take().expect("row present");
-                                    let (result, pending) = engine.apply_columnar_with_hints(
+                                    let stored = engine.apply_columnar_with_hints(
                                         plan.table.clone(),
                                         std::sync::Arc::clone(&plan.column_names),
                                         vec![taken],
+                                        plan.ddl_epoch,
                                         crate::runtime::mutation::ColumnarApplyHints {
                                             skip_contract_unique: true,
                                             skip_standalone_unique: true,
@@ -4338,7 +4353,13 @@ impl RedDBRuntime {
                                                 )),
                                         },
                                     )?;
-                                    (Some(result.ids.len()), pending)
+                                    match stored {
+                                        Ok((result, pending)) => (Some(result.ids.len()), pending),
+                                        Err(mut rows) => {
+                                            row_slot = rows.pop();
+                                            (None, None)
+                                        }
+                                    }
                                 }
                                 None => (None, None),
                             }

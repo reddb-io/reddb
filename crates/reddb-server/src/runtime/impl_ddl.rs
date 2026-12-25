@@ -2806,6 +2806,9 @@ impl RedDBRuntime {
                 tracing::warn!(index = %index.name, %error, "a failed index may return after a restart");
             }
         }
+        // After the index is known, and before the topology is given back: a
+        // statement that made its plan without it sees the new number (B-1042).
+        self.invalidate_plan_cache();
         persisted
     }
 
@@ -2817,8 +2820,6 @@ impl RedDBRuntime {
         indexed_count: usize,
         total_count: usize,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.invalidate_plan_cache();
-
         let descriptor = super::index_store::RegisteredIndex {
             name: query.name.clone(),
             collection: query.table.clone(),
