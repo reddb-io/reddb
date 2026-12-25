@@ -875,6 +875,14 @@ impl<'a> Parser<'a> {
             }
             return self.lift_to_window_call(start, call);
         }
+        if let Expr::FunctionCall { name, args, .. } = &call {
+            if let Some(refusal) = crate::known_functions::refusal(name, args.len()) {
+                if !self.stored {
+                    return Err(ParseError::function_call(refusal, start));
+                }
+                self.refused_call.get_or_insert(refusal);
+            }
+        }
         Ok(call)
     }
 
@@ -2486,8 +2494,8 @@ mod tests {
                 field
             );
         }
-        assert!(matches!(parse("pg_catalog.lower(name)"),
-            Expr::FunctionCall { name, .. } if name == "pg_catalog.lower"));
+        assert!(matches!(parse("red.lca(name, name)"),
+            Expr::FunctionCall { name, .. } if name == "red.lca"));
         for invalid in ["a.", "a..b", "a.b.", r#"a."b.c""#] {
             assert!(
                 crate::parse(&format!("SELECT {invalid}")).is_err(),

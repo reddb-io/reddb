@@ -924,7 +924,7 @@ async fn pg_send_query_raw(stream: &mut tokio::net::TcpStream, sql: &str) {
 /// - survive cold reopen from V4 WAL.
 #[test]
 fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
-    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
@@ -969,11 +969,10 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
         )
         .expect("create checked_items");
 
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind probe");
-        let addr = probe.local_addr().expect("local addr");
-        drop(probe);
+            .expect("bind PG wire");
+        let addr = listener.local_addr().expect("local addr");
 
         let cfg = PgWireConfig {
             bind_addr: addr.to_string(),
@@ -981,9 +980,10 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
         };
         let rt_srv = Arc::clone(&rt);
         let server_task = tokio::spawn(async move {
-            let _ = start_pg_wire_listener(cfg, rt_srv).await;
+            start_pg_wire_listener_on(listener, cfg, rt_srv)
+                .await
+                .expect("PG wire server");
         });
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         let mut stream = tokio::net::TcpStream::connect(addr)
             .await
@@ -1398,7 +1398,7 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
 #[test]
 fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_order() {
     use reddb_server::runtime::lock_manager::{LockManager, LockMode, LockResult};
-    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
@@ -1444,11 +1444,10 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         .build()
         .expect("tokio runtime");
     tokio_rt.block_on(async {
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind probe");
-        let addr = probe.local_addr().expect("local addr");
-        drop(probe);
+            .expect("bind PG wire");
+        let addr = listener.local_addr().expect("local addr");
 
         let cfg = PgWireConfig {
             bind_addr: addr.to_string(),
@@ -1456,9 +1455,10 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         };
         let rt_srv = Arc::clone(&rt);
         let server_task = tokio::spawn(async move {
-            let _ = start_pg_wire_listener(cfg, rt_srv).await;
+            start_pg_wire_listener_on(listener, cfg, rt_srv)
+                .await
+                .expect("PG wire server");
         });
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         let mut stream = tokio::net::TcpStream::connect(addr)
             .await
@@ -2019,7 +2019,7 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
 /// metadata-mirror compact) shrinking cleanly and surviving cold reopen.
 #[test]
 fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
-    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
@@ -2053,11 +2053,10 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
             .build()
             .expect("tokio rt");
         tokio_rt.block_on(async {
-            let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
-                .expect("bind probe");
-            let addr = probe.local_addr().expect("local addr");
-            drop(probe);
+                .expect("bind PG wire");
+            let addr = listener.local_addr().expect("local addr");
 
             let cfg = PgWireConfig {
                 bind_addr: addr.to_string(),
@@ -2065,9 +2064,10 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
             };
             let rt_srv = Arc::clone(&rt);
             let server_task = tokio::spawn(async move {
-                let _ = start_pg_wire_listener(cfg, rt_srv).await;
+                start_pg_wire_listener_on(listener, cfg, rt_srv)
+                    .await
+                    .expect("PG wire server");
             });
-            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
             let mut stream = tokio::net::TcpStream::connect(addr)
                 .await
@@ -2222,7 +2222,7 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
 /// indexing directly inside `index_entity_insert_columnar_batch`.
 #[test]
 fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
-    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
@@ -2249,11 +2249,10 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
         .build()
         .expect("tokio rt");
     tokio_rt.block_on(async {
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind probe");
-        let addr = probe.local_addr().expect("local addr");
-        drop(probe);
+            .expect("bind PG wire");
+        let addr = listener.local_addr().expect("local addr");
 
         let cfg = PgWireConfig {
             bind_addr: addr.to_string(),
@@ -2261,9 +2260,10 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
         };
         let rt_srv = Arc::clone(&rt);
         let server_task = tokio::spawn(async move {
-            let _ = start_pg_wire_listener(cfg, rt_srv).await;
+            start_pg_wire_listener_on(listener, cfg, rt_srv)
+                .await
+                .expect("PG wire server");
         });
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         let mut stream = tokio::net::TcpStream::connect(addr)
             .await
@@ -2362,7 +2362,7 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
         .with_auto_checkpoint(0);
 
     {
-        use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+        use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
         use tokio::io::AsyncWriteExt;
 
         let rt = std::sync::Arc::new(RedDBRuntime::with_options(opts.clone()).expect("open paged"));
@@ -2398,11 +2398,10 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
             .build()
             .expect("tokio rt");
         tokio_rt.block_on(async {
-            let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
-                .expect("bind probe");
-            let addr = probe.local_addr().expect("local addr");
-            drop(probe);
+                .expect("bind PG wire");
+            let addr = listener.local_addr().expect("local addr");
 
             let cfg = PgWireConfig {
                 bind_addr: addr.to_string(),
@@ -2410,9 +2409,10 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
             };
             let rt_srv = std::sync::Arc::clone(&rt);
             let server_task = tokio::spawn(async move {
-                let _ = start_pg_wire_listener(cfg, rt_srv).await;
+                start_pg_wire_listener_on(listener, cfg, rt_srv)
+                    .await
+                    .expect("PG wire server");
             });
-            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
             let mut stream = tokio::net::TcpStream::connect(addr)
                 .await
@@ -2621,7 +2621,7 @@ fn wave6_context_index_fast_gate_and_blob_l2_synopsis() {
 /// only inspected in-memory `entries` and skipped `paged` keys).
 #[test]
 fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
-    use reddb_server::wire::postgres::{start_pg_wire_listener, PgWireConfig};
+    use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
@@ -2669,11 +2669,10 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
         .build()
         .expect("tokio rt");
     tokio_rt.block_on(async {
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind probe");
-        let addr = probe.local_addr().expect("local addr");
-        drop(probe);
+            .expect("bind PG wire");
+        let addr = listener.local_addr().expect("local addr");
 
         let cfg = PgWireConfig {
             bind_addr: addr.to_string(),
@@ -2681,9 +2680,10 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
         };
         let rt_srv = Arc::clone(&rt);
         let server_task = tokio::spawn(async move {
-            let _ = start_pg_wire_listener(cfg, rt_srv).await;
+            start_pg_wire_listener_on(listener, cfg, rt_srv)
+                .await
+                .expect("PG wire server");
         });
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         let mut stream = tokio::net::TcpStream::connect(addr)
             .await

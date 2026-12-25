@@ -1281,7 +1281,7 @@ impl PrimaryQueueStore {
         let ids_owned = message_ids.to_vec();
         let records = self.runtime.queue_records(false);
         let log_with_rows = QueueRecords::log_with_rows(&records);
-        let published = store.prepare_and_publish_rows(move |store, previous| {
+        let published = store.prepare_rows_with_discard(move |store, previous, discard| {
             let mut rows = crate::storage::unified::store::RowPublication {
                 records: log_with_rows,
                 ..Default::default()
@@ -1305,6 +1305,14 @@ impl PrimaryQueueStore {
             }
             adapter.apply_fanout_hot_plan(&queue_owned, &group_owned, plan);
             let meta_cdc = adapter.capture_meta_cdc(&rows);
+            // Discard speculative offsets and ACKs before the next preparation.
+            // Live delivery handles belong to the volatile registry.
+            *discard = Some(Box::new(move || {
+                adapter
+                    .runtime
+                    .queue_hot_index()
+                    .reload_pending(&queue_owned)
+            }));
             Ok((rows, Ok(meta_cdc)))
         });
         match published {
@@ -1313,10 +1321,7 @@ impl PrimaryQueueStore {
                 self.send_rows(&records, &meta_cdc)
             }
             Ok(Err(error)) => Err(error),
-            Err(error) => {
-                self.runtime.queue_hot_index().invalidate_queue(queue);
-                Err(QueueStoreError::UnknownQueue(error.to_string()))
-            }
+            Err(error) => Err(QueueStoreError::UnknownQueue(error.to_string())),
         }
     }
 
@@ -2726,24 +2731,6 @@ impl PrimaryQueueStore {
         let from_attempts = self.read_attempts_row_only(queue, message_id, group);
         let from_pending = self
             .subject_rows(KIND_PENDING_LC, queue, Some(group), Some(message_id))
-            .into_iter()
-            .filter_map(|(_, row)| row_u64(&row, "attempts").map(|v| v as u32))
-            .max()
-            .unwrap_or(0);
-        from_attempts.max(from_pending)
-    }
-
-    /// Maximum attempt count recorded across any group for `message_id`
-    /// (used by `SELECT ... FROM queue` views).
-    pub(crate) fn read_max_recorded_attempts(&self, queue: &str, message_id: MessageId) -> u32 {
-        let from_attempts = self
-            .subject_rows(KIND_ATTEMPTS_LC, queue, None, Some(message_id))
-            .into_iter()
-            .filter_map(|(_, row)| row_u64(&row, "attempts").map(|v| v as u32))
-            .max()
-            .unwrap_or(0);
-        let from_pending = self
-            .subject_rows(KIND_PENDING_LC, queue, None, Some(message_id))
             .into_iter()
             .filter_map(|(_, row)| row_u64(&row, "attempts").map(|v| v as u32))
             .max()
@@ -6708,6 +6695,102 @@ mod tests {
         assert_eq!(
             after_latest.result.records[0].get("payload"),
             Some(&Value::text("s-20"))
+        );
+    }
+
+    #[test]
+    fn failed_volatile_fanout_ack_preserves_live_handles_and_the_gap() {
+        const Q: &str = "fanout_failure";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("fanout_failure.rdb"));
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        rt.execute_query(
+            "CREATE QUEUE fanout_failure FANOUT LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000",
+        )
+        .expect("create");
+        for group in ["g1", "g2"] {
+            rt.execute_query(&format!("QUEUE GROUP CREATE {Q} {group}"))
+                .expect("group");
+        }
+        rt.execute_query("QUEUE PUSH fanout_failure BATCH ('one','two','three')")
+            .expect("push");
+        let ps = PrimaryQueueStore::new(rt.clone());
+        let read = |group: &str| {
+            let result = rt
+                .execute_query(&format!("QUEUE READ {Q} GROUP {group} CONSUMER c COUNT 3"))
+                .expect("read");
+            assert_eq!(result.result.records.len(), 3);
+            result
+                .result
+                .records
+                .iter()
+                .map(|row| {
+                    let Some(Value::Text(id)) = row.get("delivery_id") else {
+                        panic!("missing delivery id")
+                    };
+                    rt.queue_hot_index()
+                        .volatile()
+                        .fanout_resolve_delivery(Q, id.as_ref(), now_unix_ns())
+                        .expect("live delivery")
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = read("g1");
+        let other = read("g2");
+        for handles in [&first, &other] {
+            ps.ack_volatile_fanout_delivery(Q, &handles[0].delivery_id)
+                .expect("commit first")
+                .expect("first lease");
+        }
+        rt.db()
+            .store()
+            .test_fail_deferred_wal_append
+            .store(true, std::sync::atomic::Ordering::Release);
+        let error = ps
+            .ack_volatile_fanout_delivery(Q, &first[1].delivery_id)
+            .expect_err("injected failure");
+        assert!(error
+            .to_string()
+            .contains("injected row publication failure"));
+        for handles in [&first, &other] {
+            let volatile = rt.queue_hot_index().volatile();
+            assert!(volatile
+                .fanout_resolve_delivery(Q, &handles[0].delivery_id, now_unix_ns())
+                .is_none());
+            for original in &handles[1..] {
+                let live = volatile
+                    .fanout_resolve_delivery(Q, &original.delivery_id, now_unix_ns())
+                    .expect("original lease");
+                assert_eq!(live.group, original.group);
+                assert_eq!(live.message_id, original.message_id);
+                assert_eq!(live.consumer, original.consumer);
+                assert_eq!(live.lock_deadline_ns, original.lock_deadline_ns);
+                assert_eq!(live.attempts, original.attempts);
+            }
+            assert!(batch_ids(&rt, Q, &handles[0].group, 3).is_empty());
+        }
+        rt.execute_query(&format!(
+            "QUEUE EXTEND {Q} WITH delivery_id = '{}'",
+            other[1].delivery_id
+        ))
+        .expect("extend original lease");
+        // A different delivery may commit without closing the gap left by the failed ACK.
+        for lease in [&other[1], &first[2]] {
+            ps.ack_volatile_fanout_delivery(Q, &lease.delivery_id)
+                .expect("independent ack")
+                .expect("original handle");
+        }
+        drop(ps);
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(
+            batch_ids(&reopened, Q, "g1", 3),
+            [format!("'{}'", first[1].message_id)]
+        );
+        assert_eq!(
+            batch_ids(&reopened, Q, "g2", 3),
+            [format!("'{}'", other[2].message_id)]
         );
     }
 

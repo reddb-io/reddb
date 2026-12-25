@@ -514,6 +514,12 @@ pub enum CompiledEntityOp {
     IsNotNull {
         kind: EntityFieldKind,
     },
+    /// `GEO_DISTANCE(column, lat, lon) < number` and the like, on the point in
+    /// the column. A value that is no point is left to the full evaluation.
+    Geo {
+        kind: EntityFieldKind,
+        test: GeoTest,
+    },
     /// Pop top 2 bools, push lhs && rhs.
     And,
     /// Pop top 2 bools, push lhs || rhs.
@@ -524,6 +530,85 @@ pub enum CompiledEntityOp {
     /// fast classification yet — falls back to the legacy walker
     /// for that subtree. Box keeps the variant size small.
     Fallback(Box<Filter>),
+}
+
+impl CompiledEntityOp {
+    /// Whether a row can need the full evaluation of the filter.
+    fn can_be_undecided(&self) -> bool {
+        matches!(self, Self::Fallback(_) | Self::Geo { .. })
+    }
+}
+
+/// A comparison that needs nothing of a row but the point in one column.
+#[derive(Debug, Clone)]
+pub enum GeoTest {
+    Distance {
+        lat: f64,
+        lon: f64,
+        op: CompareOp,
+        limit: Value,
+    },
+    Within(Vec<(f64, f64)>),
+}
+
+impl GeoTest {
+    /// The column and the test of `lhs op rhs`, when all else is literal.
+    pub(super) fn recognize<'a>(
+        lhs: &'a Expr,
+        op: CompareOp,
+        rhs: &'a Expr,
+    ) -> Option<(&'a FieldRef, Self)> {
+        use crate::storage::doc_bitmap_cache::{flip_compare_op, literal_expr_f64};
+        use reddb_rql::ast::geo_predicate::geo_within_truth_test;
+
+        let ordered = |call: &'a Expr, op: CompareOp, other: &'a Expr| {
+            let Expr::FunctionCall { name, args, .. } = call else {
+                return None;
+            };
+            let Some(Expr::Column { field, .. }) = args.first() else {
+                return None;
+            };
+            if let Some(within) = geo_within_truth_test(call, op, other) {
+                return Some((field, Self::Within(within.vertices)));
+            }
+            if !name.eq_ignore_ascii_case("GEO_DISTANCE") && !name.eq_ignore_ascii_case("HAVERSINE")
+            {
+                return None;
+            }
+            let ([_, lat, lon], Expr::Literal { value: limit, .. }) = (args.as_slice(), other)
+            else {
+                return None;
+            };
+            matches!(
+                limit,
+                Value::Float(_) | Value::Integer(_) | Value::UnsignedInteger(_)
+            )
+            .then_some(())?;
+            let test = Self::Distance {
+                lat: literal_expr_f64(lat)?,
+                lon: literal_expr_f64(lon)?,
+                op,
+                limit: limit.clone(),
+            };
+            Some((field, test))
+        };
+        ordered(lhs, op, rhs).or_else(|| ordered(rhs, flip_compare_op(op), lhs))
+    }
+
+    fn matches(&self, (lat, lon): (f64, f64)) -> RedDBResult<bool> {
+        match self {
+            Self::Distance {
+                lat: center_lat,
+                lon: center_lon,
+                op,
+                limit,
+            } => {
+                let distance = crate::geo::haversine_km(lat, lon, *center_lat, *center_lon);
+                try_compare_runtime_values(&Value::Float(distance), limit, *op)
+            }
+            Self::Within(vertices) => Ok(crate::geo::point_in_polygon_even_odd(lat, lon, vertices)),
+        }
+    }
 }
 
 /// A compiled entity filter: flat opcode list + the table context
@@ -676,9 +761,7 @@ impl CompiledEntityFilter {
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Self {
         let mut ops = Vec::new();
         compile_into(filter, table_name, table_alias, None, &mut ops);
-        let has_fallback = ops
-            .iter()
-            .any(|op| matches!(op, CompiledEntityOp::Fallback(_)));
+        let has_fallback = ops.iter().any(CompiledEntityOp::can_be_undecided);
         let required_bloom = collect_required_bloom(filter);
         Self {
             ops,
@@ -704,9 +787,7 @@ impl CompiledEntityFilter {
     ) -> Self {
         let mut ops = Vec::new();
         compile_into(filter, table_name, table_alias, Some(schema_cols), &mut ops);
-        let has_fallback = ops
-            .iter()
-            .any(|op| matches!(op, CompiledEntityOp::Fallback(_)));
+        let has_fallback = ops.iter().any(CompiledEntityOp::can_be_undecided);
         let required_bloom = collect_required_bloom(filter);
         Self {
             ops,
@@ -724,7 +805,7 @@ impl CompiledEntityFilter {
     }
 
     /// Whether evaluation must be rechecked with the generic filter walker to
-    /// preserve semantics for subtrees that still compile as `Fallback`.
+    /// preserve semantics for subtrees that can stay undecided.
     pub fn has_fallback(&self) -> bool {
         self.has_fallback
     }
@@ -914,6 +995,11 @@ impl CompiledEntityFilter {
                         .unwrap_or(false);
                     push!(result);
                 }
+                CompiledEntityOp::Geo { kind, test } => {
+                    let point = resolve_filter_kind(kind, entity)?
+                        .and_then(|value| crate::geo::recognize_geo_value(value.as_ref()));
+                    push_opt!(point.map(|point| test.matches(point)).transpose()?);
+                }
                 CompiledEntityOp::And => {
                     let r = pop!(Some(true));
                     let l = pop!(Some(true));
@@ -1097,8 +1183,14 @@ fn compile_into(
         Filter::CompareFields { .. } => {
             ops.push(CompiledEntityOp::Fallback(Box::new(filter.clone())));
         }
-        Filter::CompareExpr { .. } => {
-            ops.push(CompiledEntityOp::Fallback(Box::new(filter.clone())));
+        Filter::CompareExpr { lhs, op, rhs } => {
+            let geo = GeoTest::recognize(lhs, *op, rhs)
+                .map(|(field, test)| (classify(field), test))
+                .filter(|(kind, _)| !needs_fallback(kind));
+            ops.push(match geo {
+                Some((kind, test)) => CompiledEntityOp::Geo { kind, test },
+                None => CompiledEntityOp::Fallback(Box::new(filter.clone())),
+            });
         }
         Filter::Between { field, low, high } => {
             let kind = classify(field);

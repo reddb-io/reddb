@@ -96,7 +96,8 @@ SELECT * FROM hosts ORDER BY ip ASC LIMIT $1 OFFSET $2
 | `AND` | `a > 1 AND b < 10` | Logical AND |
 | `OR` | `a = 1 OR b = 2` | Logical OR |
 | `NOT` | `NOT active` | Logical NOT |
-| `LIKE` | `name LIKE '%alice%'` | Pattern matching |
+| `LIKE` | `name LIKE '%alice%'` | Pattern matching: `%` is any text, `_` one character. `\%` and `\_` are the characters themselves. For a backslash write `\\\\` in SQL text, or `\\` in a parameter |
+| `ILIKE` | `name ILIKE '%alice%'` | The same, but ignores upper and lower case |
 | `IN` | `status IN ('active', 'pending')` | Set membership |
 | `IS NULL` | `email IS NULL` | Null check |
 | `IS NOT NULL` | `email IS NOT NULL` | Non-null check |

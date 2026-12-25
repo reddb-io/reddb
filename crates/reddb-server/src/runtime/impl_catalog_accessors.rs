@@ -194,6 +194,37 @@ impl RedDBRuntime {
             && self.lease_lifecycle().is_none()
     }
 
+    /// The last checkpoint of a planned stop. Clients are still connected, so
+    /// a statement can hold a large table. The stop waits for it for a moment,
+    /// before it holds the writers. A table that is still read then stays where
+    /// the previous checkpoint published it, with its changes in the WAL, and
+    /// the next start replays them. Copying the whole table instead kept a stop
+    /// waiting for minutes (B-810). With a snapshot of the data file to follow,
+    /// every change must be in that file, and the table is copied as before.
+    pub(super) fn flush_local_for_shutdown(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let (deferral, patience) = if self.reader_deferral_available() {
+            (
+                crate::storage::unified::store::ReaderDeferral::Allowed,
+                crate::storage::unified::store::DEFERRING_READER_PATIENCE,
+            )
+        } else {
+            (Default::default(), CHECKPOINT_READER_PATIENCE)
+        };
+        let db = self.db();
+        db.store().await_readers_of_changed_collections(patience);
+        let _admission = self.index_store_ref().admit_checkpoint();
+        db.flush_local_only_with(deferral)?;
+        let deferred = db.store().checkpoint_deferred_collections();
+        if !deferred.is_empty() {
+            tracing::info!(
+                target: "reddb::lifecycle",
+                collections = ?deferred,
+                "the stop left the changes of tables that are still read in the WAL; the next start replays them"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn checkpoint_local(&self) -> RedDBResult<()> {
         self.checkpoint_local_with(Default::default(), None)
     }

@@ -40,6 +40,18 @@ pub trait FallibleRuntimeExpressionHost {
     ) -> Result<Option<Value>, Self::Error>;
     /// The answer when the result of `operation` doesn't fit into its type.
     fn numeric_overflow(&self, operation: &str) -> Result<Option<Value>, Self::Error>;
+    /// Called when something can't be evaluated although none of its inputs is
+    /// NULL: a wrong type, an overflow, a failed CAST. Without an error it has
+    /// no value. A condition must return one: there "no value" would count as
+    /// "not true", and NOT around it would accept the row. `by_value` is false
+    /// when no other stored value could help.
+    fn unevaluated(
+        &self,
+        _by_value: bool,
+        _what: std::fmt::Arguments<'_>,
+    ) -> Result<Option<Value>, Self::Error> {
+        Ok(None)
+    }
 }
 
 struct OptionalExpressionHost<'a, H>(&'a H);
@@ -99,7 +111,7 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
     depth: u32,
 ) -> Result<Option<Value>, H::Error> {
     if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
-        return Ok(None);
+        return host.unevaluated(false, format_args!("the expression is nested too deeply"));
     }
     macro_rules! resolved {
         ($value:expr) => {
@@ -116,18 +128,20 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             let value = resolved!(host.resolve_field(field)?);
             host.secret_query_input(value)
         }
-        Expr::Parameter { .. } => Ok(None),
+        Expr::Parameter { .. } => host.unevaluated(false, format_args!("a parameter has no value")),
         Expr::UnaryOp { op, operand, .. } => {
             let value = resolved!(evaluate(operand)?);
-            match op {
-                UnaryOp::Neg => {
-                    negate_value(&value).or_else(|NumericOverflow| host.numeric_overflow("Neg"))
+            let result = match (op, &value) {
+                (UnaryOp::Neg, value) => {
+                    negate_value(value).or_else(|NumericOverflow| host.numeric_overflow("Neg"))?
                 }
-                UnaryOp::Not => Ok(match value {
-                    Value::Boolean(value) => Some(Value::Boolean(!value)),
-                    _ => None,
-                }),
+                (UnaryOp::Not, Value::Boolean(value)) => Some(Value::Boolean(!value)),
+                (UnaryOp::Not, _) => None,
+            };
+            if result.is_some() || value.is_null() {
+                return Ok(result);
             }
+            host.unevaluated(true, format_args!("{op:?} of {:?}", value.data_type()))
         }
         Expr::BinaryOp { op, lhs, rhs, .. } => {
             let left = resolved!(evaluate(lhs)?);
@@ -147,8 +161,10 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                 return Ok(Some(Value::Boolean(true)));
             }
             let right = resolved!(evaluate(rhs)?);
-            match op {
-                BinOp::And | BinOp::Or => Ok(match (left, right) {
+            let types = (left.data_type(), right.data_type());
+            let has_null = left.is_null() || right.is_null();
+            let result = match op {
+                BinOp::And | BinOp::Or => match (left, right) {
                     (Value::Boolean(left), Value::Boolean(right)) => {
                         Some(Value::Boolean(if *op == BinOp::And {
                             left && right
@@ -157,13 +173,20 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                         }))
                     }
                     _ => None,
-                }),
-                _ => apply_binop(host, *op, left, right),
+                },
+                _ => apply_binop(host, *op, left, right)?,
+            };
+            if result.is_some() || has_null {
+                return Ok(result);
             }
+            host.unevaluated(
+                true,
+                format_args!("{op:?} of {:?} and {:?}", types.0, types.1),
+            )
         }
         Expr::Cast { inner, target, .. } => {
             let value = resolved!(evaluate(inner)?);
-            cast(host, &value, *target)
+            cast_or_unevaluated(host, &value, *target)
         }
         Expr::FunctionCall { name, args, .. } => {
             let upper = name.to_uppercase();
@@ -171,28 +194,57 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                 upper.as_str(),
                 "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF"
             ) {
-                return host.evaluate_special_function(&upper, args, &evaluate);
+                return match host.evaluate_special_function(&upper, args, &evaluate)? {
+                    None => host.unevaluated(true, format_args!("{upper} with these arguments")),
+                    value => Ok(value),
+                };
             }
             // Aggregate and window arguments are lowered to projections, which
             // keep arithmetic and CAST as calls with these names.
             if let (Some(op), [lhs, rhs]) = (lowered_arithmetic(&upper), args.as_slice()) {
                 let left = evaluate(lhs)?.unwrap_or(Value::Null);
                 let right = evaluate(rhs)?.unwrap_or(Value::Null);
-                return Ok(Some(
-                    calculate(host, op, left, right)?.unwrap_or(Value::Null),
-                ));
+                let types = (left.data_type(), right.data_type());
+                let has_null = left.is_null() || right.is_null();
+                let mut result = calculate(host, op, left, right)?;
+                if result.is_none() && !has_null {
+                    result = host.unevaluated(
+                        true,
+                        format_args!("{op:?} of {:?} and {:?}", types.0, types.1),
+                    )?;
+                }
+                return Ok(result.or(Some(Value::Null)));
             }
             if let Some((inner, target)) = lowered_cast(&upper, args) {
                 return match evaluate(inner)? {
                     None | Some(Value::Null) => Ok(Some(Value::Null)),
-                    Some(value) => cast(host, &value, target),
+                    Some(value) => cast_or_unevaluated(host, &value, target),
                 };
             }
             let mut values = Vec::with_capacity(args.len());
             for argument in args {
                 values.push(evaluate(argument)?.unwrap_or(Value::Null));
             }
-            host.evaluate_function(&upper, &values)
+            let types: Vec<_> = values.iter().map(Value::data_type).collect();
+            // Before the call, because some of these change something.
+            if reddb_rql::known_functions::has_wrong_argument(&upper, &types) {
+                host.unevaluated(true, format_args!("{upper} of {types:?}"))?;
+            }
+            let value = host.evaluate_function(&upper, &values)?;
+            let failed = match &value {
+                None => true,
+                Some(Value::Null) => {
+                    !reddb_rql::known_functions::may_be_null(&upper)
+                        || null_is_a_wrong_type(&upper, &values, &types)
+                }
+                Some(_) => false,
+            };
+            if !failed || values.iter().any(Value::is_null) {
+                return Ok(value);
+            }
+            Ok(host
+                .unevaluated(true, format_args!("{upper} of {types:?}"))?
+                .or(value))
         }
         Expr::Case {
             branches, else_, ..
@@ -262,8 +314,122 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                 in_range
             })))
         }
-        Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => Ok(None),
+        Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => host.unevaluated(
+            false,
+            format_args!("a subquery or a window function in this place"),
+        ),
     }
+}
+
+/// A failed CAST gives NULL, where that isn't an error.
+fn cast_or_unevaluated<H: FallibleRuntimeExpressionHost>(
+    host: &H,
+    value: &Value,
+    target: reddb_types::DataType,
+) -> Result<Option<Value>, H::Error> {
+    let result = cast(host, value, target)?;
+    if value.is_null() || result != Some(Value::Null) {
+        return Ok(result);
+    }
+    let failed = host.unevaluated(
+        true,
+        format_args!("CAST of {:?} to {target:?}", value.data_type()),
+    )?;
+    Ok(failed.or(result))
+}
+
+/// Whether some stored value could make `expression` work. A constant of a
+/// wrong type never does.
+pub fn constants_can_fit(expression: &Expr) -> bool {
+    use crate::query::evaluator::{evaluate, EvalError};
+    let mut fit = true;
+    crate::query::parameters::visit_expr(expression, &mut |part| {
+        fit &= match part {
+            Expr::FunctionCall { name, args, .. } => {
+                constant_arguments_can_fit(&name.to_ascii_uppercase(), args)
+            }
+            Expr::Cast { inner, .. } if matches!(**inner, Expr::Literal { .. }) => !matches!(
+                evaluate(part, &|_: &FieldRef| None::<Value>),
+                Err(EvalError::CastFailed { .. })
+            ),
+            _ => true,
+        };
+    });
+    fit
+}
+
+fn constant_arguments_can_fit(name: &str, arguments: &[Expr]) -> bool {
+    use reddb_types::DataType;
+    let constants: Vec<Option<DataType>> = arguments
+        .iter()
+        .map(|argument| match argument {
+            Expr::Literal { value, .. } if !value.is_null() => Some(value.data_type()),
+            _ => None,
+        })
+        .collect();
+    let any_or = |anything: DataType| -> Vec<DataType> {
+        constants
+            .iter()
+            .map(|constant| constant.unwrap_or(anything))
+            .collect()
+    };
+    if reddb_rql::known_functions::has_wrong_argument(name, &any_or(DataType::Nullable)) {
+        return false;
+    }
+    let mut overloads = reddb_types::function_catalog::FUNCTION_CATALOG
+        .iter()
+        .filter(|entry| {
+            entry.name == name && (entry.variadic || entry.arg_types.len() == constants.len())
+        })
+        .peekable();
+    overloads.peek().is_none()
+        || overloads.any(|entry| {
+            let types: Vec<DataType> = if entry.variadic {
+                any_or(entry.arg_types[0])
+            } else {
+                constants
+                    .iter()
+                    .zip(entry.arg_types)
+                    .map(|(constant, taken)| constant.unwrap_or(*taken))
+                    .collect()
+            };
+            takes(name, &types)
+        })
+}
+
+/// Whether the function has a form for these types. `Unknown` in the catalog
+/// stands for every type.
+fn takes(name: &str, types: &[reddb_types::DataType]) -> bool {
+    use reddb_types::DataType::Unknown;
+    reddb_types::function_catalog::FUNCTION_CATALOG
+        .iter()
+        .filter(|entry| entry.name == name)
+        .any(|entry| {
+            let types: Vec<_> = types
+                .iter()
+                .enumerate()
+                .map(|(place, given)| {
+                    let place = if entry.variadic { 0 } else { place };
+                    match entry.arg_types.get(place) {
+                        Some(Unknown) => Unknown,
+                        _ => *given,
+                    }
+                })
+                .collect();
+            reddb_types::coercion_spine::resolve_function(name, &types).is_some()
+        })
+}
+
+/// Many functions return NULL for an argument of a type that they don't take,
+/// and also when there is nothing to find. Only the first is a failure.
+fn null_is_a_wrong_type(name: &str, arguments: &[Value], types: &[reddb_types::DataType]) -> bool {
+    if matches!(name, "HLL_COUNT" | "TDIGEST_QUANTILE") {
+        return !matches!(arguments.first(), Some(Value::Blob(_)));
+    }
+    reddb_types::function_catalog::FUNCTION_CATALOG
+        .iter()
+        .any(|entry| entry.name == name)
+        && !takes(name, types)
 }
 
 pub(super) fn lowered_arithmetic(name: &str) -> Option<BinOp> {

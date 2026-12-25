@@ -2761,7 +2761,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
-        crate::runtime::kv_write::create_checked(self, input)
+        crate::runtime::kv_write::create_or_replace(self, input)
     }
 
     fn create_timeseries_point(
@@ -3092,6 +3092,7 @@ impl RedDBRuntime {
             .index_store_ref()
             .begin_indexed_mutation(&input.collection);
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
+        self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
@@ -3159,6 +3160,7 @@ impl RedDBRuntime {
             .index_store_ref()
             .begin_indexed_mutation(&input.collection);
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
+        self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?

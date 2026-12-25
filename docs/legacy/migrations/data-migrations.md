@@ -39,7 +39,7 @@ yet.
 CREATE MIGRATION backfill_slug BATCH 2000 ROWS
 AS
   UPDATE posts
-  SET slug = lower(replace(title, ' ', '-'))
+  SET slug = lower(translate(title, ' ', '-'))
   WHERE slug IS NULL;
 ```
 
@@ -53,7 +53,7 @@ Given the example above with `BATCH 2000 ROWS`, each iteration executes:
 
 ```sql
 UPDATE posts
-SET slug = lower(replace(title, ' ', '-'))
+SET slug = lower(translate(title, ' ', '-'))
 WHERE slug IS NULL
 LIMIT 2000;
 ```
@@ -108,7 +108,7 @@ SELECT
   status,
   rows_processed,
   rows_total,
-  round(rows_processed::float / nullif(rows_total, 0) * 100, 1) AS pct_complete
+  round(rows_processed::float / nullif(rows_total, 0) * 1000) / 10 AS pct_complete
 FROM red_migrations
 WHERE name = 'backfill_slug';
 ```
@@ -222,8 +222,8 @@ rollback, and independent resume on failure.
 CREATE MIGRATION normalize_phone_numbers BATCH 2000 ROWS
 AS
   UPDATE contacts
-  SET phone = regexp_replace(phone, '[^0-9+]', '', 'g')
-  WHERE phone != regexp_replace(phone, '[^0-9+]', '', 'g');
+  SET phone = translate(phone, ' ()-.', '')
+  WHERE phone != translate(phone, ' ()-.', '');
 
 -- 2. Inspect before applying
 EXPLAIN MIGRATION normalize_phone_numbers;
@@ -241,6 +241,6 @@ APPLY MIGRATION normalize_phone_numbers;
 
 -- 6. After completion, verify
 SELECT count(*) FROM contacts
-WHERE phone != regexp_replace(phone, '[^0-9+]', '', 'g');
+WHERE phone != translate(phone, ' ()-.', '');
 -- Expected: 0
 ```

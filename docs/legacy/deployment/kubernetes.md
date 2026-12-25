@@ -113,9 +113,11 @@ config:
 ```
 
 The file mounts at `/etc/reddb/config.json`, and `REDDB_CONFIG_FILE` points to
-it. RedDB only writes settings that are not stored yet. A new database stores
-its own default for most settings, so **the file doesn't set most of them**.
-Don't use it for backups, the log or the durability:
+it. It sets the values of a new database at its first start. Later it only fills
+in settings that are not stored yet, and the log names the others.
+
+**Up to v1.62.26, the file doesn't set most settings.** Don't use it for backups
+or the log there:
 [see what to use instead](../reference/limitations.md#known-issues).
 
 Set the log level with `config.logLevel`, and the format with an option:

@@ -1,6 +1,8 @@
 //! Hybrid ranking and one-hop expansion share one authorized snapshot.
 use super::*;
-use crate::storage::unified::dsl::{calculate_entity_similarity, extract_searchable_text};
+use crate::storage::unified::dsl::{
+    calculate_entity_similarity, extract_searchable_text, match_filter,
+};
 
 struct Candidate {
     collection: String,
@@ -13,6 +15,29 @@ fn matches_node(entity: &UnifiedEntity, pattern: &RuntimeGraphPattern) -> bool {
     matches!(&entity.kind, EntityKind::GraphNode(node)
         if pattern.node_label.as_ref().is_none_or(|label| *label == node.label)
             && pattern.node_type.as_ref().is_none_or(|kind| *kind == node.node_type))
+}
+
+/// The value of a column, a property or a field of a document, as in `WHERE`.
+/// `columns` names the values of a row that is stored without names.
+pub(crate) fn search_field_value(
+    entity: &UnifiedEntity,
+    columns: Option<&[String]>,
+    name: &str,
+) -> Option<Value> {
+    if let EntityData::Row(row) = &entity.data {
+        let index = columns.and_then(|columns| columns.iter().position(|column| column == name));
+        if let Some(value) = row.get_field_at(index, name) {
+            return Some(value.clone());
+        }
+    }
+    let field = FieldRef::TableColumn {
+        table: String::new(),
+        column: name.to_string(),
+    };
+    super::query_exec::resolve_entity_document_path(entity, name).or_else(|| {
+        super::query_exec::resolve_entity_field(entity, &field, "", "")
+            .map(std::borrow::Cow::into_owned)
+    })
 }
 
 impl RedDBRuntime {
@@ -81,6 +106,7 @@ impl RedDBRuntime {
         self.refresh_memory_accounting();
         let store = self.db().store();
         let mut candidates = Vec::new();
+        let mut filtered_out = HashSet::new();
         let mut reservations = Vec::new();
         let mut policies = HashMap::new();
         let terms: Vec<_> = query
@@ -132,12 +158,25 @@ impl RedDBRuntime {
                     Ok(true)
                 },
             )?;
+            let columns = manager.column_schema();
+            let columns = columns.as_deref().map(Vec::as_slice);
+            let stored = super::record_search::StoredRows::of(&self.db(), &collection);
             // RLS may read metadata or query storage; evaluate outside segment locks.
             for entity in rows {
                 super::function_budget::charge(1)?;
                 if !self.search_entity_allowed(&collection, &entity, Some(&snapshot), &mut policies)
                 {
                     continue;
+                }
+                let accepted = {
+                    let row = stored.read(&entity);
+                    filters.iter().all(|filter| {
+                        let value = search_field_value(&row, columns, &filter.field);
+                        match_filter(&value, &filter.op, &filter.value)
+                    })
+                };
+                if !accepted {
+                    filtered_out.insert(entity.id);
                 }
                 let text = if terms.is_empty() {
                     0.0
@@ -207,7 +246,7 @@ impl RedDBRuntime {
                 .into_values()
                 .filter(|item| {
                     item.score >= min_score
-                        && apply_filters(&item.entity, &filters)
+                        && !filtered_out.contains(&item.entity.id)
                         && graph_pattern.as_ref().is_none_or(|pattern| {
                             // Legacy vector patterns boost nodes; relation patterns and
                             // text-only patterns constrain the returned node types.
@@ -324,4 +363,99 @@ fn expand_relations(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(
+        runtime: &RedDBRuntime,
+        collection: &str,
+        filters: &[(&str, &str, RuntimeFilterValue)],
+    ) -> usize {
+        let filters = filters
+            .iter()
+            .map(|(field, op, value)| RuntimeFilter {
+                field: field.to_string(),
+                op: op.to_string(),
+                value: Some(value.clone()),
+            })
+            .collect();
+        runtime
+            .search_hybrid(
+                None,
+                Some("zebra".into()),
+                Some(10),
+                Some(vec![collection.into()]),
+                None,
+                None,
+                None,
+                filters,
+                None,
+                None,
+                None,
+            )
+            .expect("hybrid search")
+            .matches
+            .len()
+    }
+
+    /// B-626: a filter found nothing, whatever it said, and documents were not
+    /// found even without one.
+    #[test]
+    fn hybrid_search_filters_rows_and_documents() {
+        use RuntimeFilterValue::{Bool, Float, Int, List, Range, String as Text};
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
+            directory.path().join("hybrid.rdb"),
+        ))
+        .expect("runtime");
+        for query in [
+            "CREATE TABLE cells (id INTEGER, team TEXT, note TEXT, score FLOAT, open BOOLEAN)",
+            "INSERT INTO cells (id, team, note, score, open) VALUES (1, 'red', 'zebra', 1.5, true), (2, 'blue', 'zebra', 2.5, false), (3, 'red', 'horse', 3.5, true)",
+            "CREATE DOCUMENT papers",
+            "INSERT INTO papers DOCUMENT VALUES ({\"id\":1,\"team\":\"red\",\"note\":\"zebra\",\"score\":1.5,\"open\":true,\"at\":{\"city\":\"Rio\"}})",
+            "INSERT INTO papers DOCUMENT VALUES ({\"id\":2,\"team\":\"blue\",\"note\":\"zebra\",\"score\":2.5,\"open\":false})",
+            "INSERT INTO papers DOCUMENT VALUES ({\"id\":3,\"team\":\"red\",\"note\":\"horse\",\"score\":3.5,\"open\":true})",
+            "SET CONFIG storage.binary_document_body = false",
+            "CREATE DOCUMENT texts",
+            "INSERT INTO texts DOCUMENT VALUES ({\"id\":1,\"team\":\"red\",\"note\":\"zebra\",\"score\":1.5,\"open\":true,\"at\":{\"city\":\"Rio\"}})",
+            "INSERT INTO texts DOCUMENT VALUES ({\"id\":2,\"team\":\"blue\",\"note\":\"zebra\",\"score\":2.5,\"open\":false})",
+            "INSERT INTO texts DOCUMENT VALUES ({\"id\":3,\"team\":\"red\",\"note\":\"horse\",\"score\":3.5,\"open\":true})",
+        ] {
+            runtime.execute_query(query).expect(query);
+        }
+        let text = |value: &str| Text(value.to_string());
+        for stage in ["in memory", "after a checkpoint"] {
+            for collection in ["cells", "papers", "texts"] {
+                let count = |field, op, value| found(&runtime, collection, &[(field, op, value)]);
+                let place = format!("{collection} {stage}");
+                assert_eq!(found(&runtime, collection, &[]), 2, "{place}");
+                assert_eq!(count("team", "eq", text("red")), 1, "{place}");
+                assert_eq!(count("team", "eq", text("green")), 0, "{place}");
+                assert_eq!(count("team", "ne", text("red")), 1, "{place}");
+                assert_eq!(count("team", "starts_with", text("bl")), 1, "{place}");
+                assert_eq!(count("id", "eq", Int(1)), 1, "{place}");
+                assert_eq!(count("id", "gte", Int(1)), 2, "{place}");
+                assert_eq!(count("id", "lt", Float(1.5)), 1, "{place}");
+                assert_eq!(count("score", "gt", Int(2)), 1, "{place}");
+                assert_eq!(count("open", "eq", Bool(true)), 1, "{place}");
+                assert_eq!(count("missing", "ne", Int(1)), 0, "{place}");
+                let both = List(vec![text("red"), text("blue")]);
+                assert_eq!(count("team", "in", both), 2, "{place}");
+                let range = Range(Box::new(Int(2)), Box::new(Int(9)));
+                assert_eq!(count("id", "between", range), 1, "{place}");
+            }
+            for collection in ["papers", "texts"] {
+                let city = [("at.city", "eq", text("Rio"))];
+                assert_eq!(
+                    found(&runtime, collection, &city),
+                    1,
+                    "{collection} {stage}"
+                );
+            }
+            runtime.checkpoint().expect("checkpoint");
+        }
+    }
 }

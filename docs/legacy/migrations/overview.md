@@ -105,7 +105,7 @@ times back-to-back and asserts the second and third are no-ops.
 CREATE MIGRATION backfill_scores BATCH 5000 ROWS
 AS
   UPDATE profiles
-  SET score = calculate_score(activity_count, join_date)
+  SET score = round(activity_count * 1.5)
   WHERE score IS NULL;
 ```
 

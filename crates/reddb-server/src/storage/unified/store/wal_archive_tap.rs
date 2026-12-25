@@ -353,6 +353,17 @@ impl WalArchiveTap {
         }
     }
 
+    /// The end of the stream, unless captured frames still wait for a segment.
+    pub(crate) fn sealed_end(&self) -> Option<reddb_file::ServerlessStreamPosition> {
+        let state = self.state.lock();
+        (state.discontinuity.is_none() && state.pending.frames == 0).then(|| {
+            reddb_file::ServerlessStreamPosition {
+                last_lsn: state.next_lsn - 1,
+                last_sha256: state.last_sealed_sha,
+            }
+        })
+    }
+
     pub(crate) fn discontinuity(&self) -> Option<String> {
         self.state.lock().discontinuity.clone()
     }

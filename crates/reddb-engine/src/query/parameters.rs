@@ -591,7 +591,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -675,7 +675,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -718,7 +718,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -763,7 +763,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -810,7 +810,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -855,7 +855,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -899,7 +899,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -940,7 +940,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -982,7 +982,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -1026,7 +1026,7 @@ fn bind_validated_parameters(
                 expected: idx + 1,
                 got: params.len(),
             })?;
-            match value {
+            match &whole_number(value) {
                 Value::Integer(n) if *n > 0 => *n as usize,
                 Value::UnsignedInteger(n) if *n > 0 => *n as usize,
                 Value::BigInt(n) if *n > 0 => *n as usize,
@@ -1210,7 +1210,7 @@ fn bind_validated_parameters(
                     expected: index + 1,
                     got: params.len(),
                 })?;
-                *slot = match value {
+                *slot = match &whole_number(value) {
                     Value::Null => None,
                     Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
                     Value::UnsignedInteger(n) => Some(*n),
@@ -1240,7 +1240,7 @@ fn bind_validated_parameters(
                     expected: idx + 1,
                     got: params.len(),
                 })?;
-                let n = match value {
+                let n = match &whole_number(value) {
                     Value::Null => None,
                     Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
                     Value::UnsignedInteger(n) => Some(*n),
@@ -1265,7 +1265,7 @@ fn bind_validated_parameters(
                     expected: idx + 1,
                     got: params.len(),
                 })?;
-                let n = match value {
+                let n = match &whole_number(value) {
                     Value::Null => None,
                     Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
                     Value::UnsignedInteger(n) => Some(*n),
@@ -1345,7 +1345,7 @@ fn fill_vector_parameters(
         };
     }
     if let Some(index) = slots.limit {
-        bound.k = match value(index)? {
+        bound.k = match &whole_number(value(index)?) {
             Value::Integer(n) | Value::BigInt(n) if *n > 0 => *n as usize,
             Value::UnsignedInteger(n) if *n > 0 => *n as usize,
             other => {
@@ -1470,6 +1470,16 @@ fn filter_parameter_value(value: &Value) -> Result<MetadataValue, UserParamError
 /// One-shot helper matching the parameter-contract ADR wording.
 pub fn bind_parameters(expr: &QueryExpr, params: &[Value]) -> Result<QueryExpr, BindError> {
     bind(expr, params)
+}
+
+/// JSON clients can write a count as `10.0`, which arrives as a float.
+fn whole_number(value: &Value) -> Value {
+    match value {
+        Value::Float(n) if n.fract() == 0.0 && n.abs() <= (1u64 << f64::MANTISSA_DIGITS) as f64 => {
+            Value::Integer(*n as i64)
+        }
+        other => other.clone(),
+    }
 }
 
 fn value_variant_name(value: &Value) -> &'static str {
@@ -2090,6 +2100,22 @@ mod tests {
         assert_eq!(limit, 25);
         assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
         assert_eq!(min_score_param, None);
+    }
+
+    #[test]
+    fn a_limit_takes_a_whole_float_only() {
+        let q = parse("SELECT * FROM t LIMIT $1 OFFSET $2");
+        let QueryExpr::Table(bound) = bind(&q, &[Value::Float(5.0), Value::Float(2.0)]).unwrap()
+        else {
+            panic!("expected a table query");
+        };
+        assert_eq!((bound.limit, bound.offset), (Some(5), Some(2)));
+        assert!(bind(&q, &[Value::Float(5.5), Value::Integer(0)]).is_err());
+        assert!(bind(&q, &[Value::Float(-5.0), Value::Integer(0)]).is_err());
+
+        let q = parse("SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings LIMIT $1");
+        assert!(bind(&q, &[Value::Float(5.0)]).is_ok());
+        assert!(bind(&q, &[Value::Float(0.5)]).is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@ mod support;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,17 +18,11 @@ fn red_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_red"))
 }
 
+#[path = "../../support/free_port.rs"]
+mod free_port;
+
 fn free_ports(count: usize) -> Vec<u16> {
-    let mut listeners = Vec::with_capacity(count);
-    for _ in 0..count {
-        listeners.push(TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"));
-    }
-    let ports = listeners
-        .iter()
-        .map(|listener| listener.local_addr().expect("local address").port())
-        .collect();
-    drop(listeners);
-    ports
+    (0..count).map(|_| free_port::free_port()).collect()
 }
 
 struct ServerChild {
