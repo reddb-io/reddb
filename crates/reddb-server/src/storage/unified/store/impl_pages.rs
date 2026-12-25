@@ -51,6 +51,16 @@ impl Drop for CheckpointPhase<'_> {
 /// A point read asks the map for one tree and leaves it again. Held for
 /// writing from the first collection to the end, the map made every such read
 /// wait for the whole save, on the network threads as well (B-1083).
+thread_local! {
+    static CLOSED_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CLOSED_FROM: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn trees_closed_ms() -> u64 {
+    let last = CLOSED_FROM.take().map_or(0, |from| from.elapsed().as_micros() as u64);
+    (CLOSED_US.replace(0) + last) / 1000
+}
+
 enum PublishedTrees<'a> {
     /// Reads look trees up while the save works. Nobody else can change the
     /// map, and the save shuts reads out where it changes a tree in place and
@@ -77,7 +87,12 @@ impl<'a> PublishedTrees<'a> {
     /// after that would read pages while they are written.
     fn without_reads<R>(&mut self, change: impl FnOnce(&HashMap<String, Arc<BTree>>) -> R) -> R {
         match self {
-            Self::OpenToReads(trees) => trees.with_upgraded(|trees| change(trees)),
+            Self::OpenToReads(trees) => {
+                let from = std::time::Instant::now();
+                let done = trees.with_upgraded(|trees| change(trees));
+                CLOSED_US.set(CLOSED_US.get() + from.elapsed().as_micros() as u64);
+                done
+            }
             Self::Closed(trees) => change(trees),
         }
     }
@@ -4511,6 +4526,7 @@ impl UnifiedStore {
                 }
             }
         }
+        CLOSED_FROM.set(Some(std::time::Instant::now()));
         let mut btree_indices = btree_indices.close();
         *btree_indices = rebuilt_indices;
         *self.key_indices.write() = rebuilt_keys;
@@ -4682,6 +4698,7 @@ impl UnifiedStore {
         let bases_ms = phase();
 
         let held_ms = held.elapsed().as_millis() as u64;
+        let trees_closed_ms = trees_closed_ms();
         self.volume_deltas.record_checkpoint_phases(
             held_ms,
             wal_sync_ms,
@@ -4697,6 +4714,7 @@ impl UnifiedStore {
         if held_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
             tracing::info!(
                 held_ms,
+                trees_closed_ms,
                 wal_sync_ms,
                 collections_ms,
                 catalog_ms,
@@ -4711,6 +4729,7 @@ impl UnifiedStore {
         } else {
             tracing::debug!(
                 held_ms,
+                trees_closed_ms,
                 wal_sync_ms,
                 collections_ms,
                 catalog_ms,
