@@ -2902,32 +2902,9 @@ impl RuntimeEntityPort for RedDBRuntime {
                 // own.
                 state.ensure_populated(&db.store(), &input.collection)?;
                 // Issue #694 — named crash boundaries for #673.
-                use crate::runtime::turbo_crash_inject::{fire, injected_io_error, InjectionPoint};
+                use crate::runtime::turbo_crash_inject::{fire, InjectionPoint};
                 fire(InjectionPoint::BeforeIndexCommit);
-                let mut index = state.index.write();
-                index.insert_slice(id, &dense);
-                // Mirror the encoded codes into the per-collection
-                // TurboExtent when one is available. The bytes are the
-                // 4-bit-packed code groups (`n_byte_groups`) plus the
-                // little-endian L2 norm — same shape `BlockedCodeStorage`
-                // appends in-memory. The extent is derived state: on an
-                // uncertain append, discard it and recover from the entity.
-                fire(InjectionPoint::BeforeExtentFsync);
-                let mut extent_guard = state.extent.lock();
-                if let Some(extent) = extent_guard.as_mut() {
-                    let packed = index.encode_for_extent(&dense);
-                    let extent_result = injected_io_error(InjectionPoint::BeforeExtentFsync)
-                        .map_or_else(|| extent.append(&packed), |error| Err(error.into()));
-                    if let Err(error) = extent_result {
-                        *extent_guard = None;
-                        return Err(match error {
-                            crate::storage::engine::pager::PagerError::Io(error) => error.into(),
-                            error => crate::RedDBError::Internal(format!(
-                                "vector.turbo extent append failed: {error}"
-                            )),
-                        });
-                    }
-                }
+                state.index.write().insert_slice(id, &dense);
             }
             self.announce_new_row(&input.collection, "vector", id, records)?;
             Ok(CreateEntityOutput {

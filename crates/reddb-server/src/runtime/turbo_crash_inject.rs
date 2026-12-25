@@ -4,7 +4,7 @@
 //! kill-point tests against. Production builds compile [`fire`] down
 //! to a no-op; test builds and the `turbo-crash-inject` feature build
 //! pull in the installable [`TurboCrashInjector`] trait so a test can
-//! observe — or panic at — any of the three named boundaries in the
+//! observe — or panic at — any of the two named boundaries in the
 //! durable-write sequence.
 //!
 //! Boundary semantics, in the INSERT write order:
@@ -13,12 +13,7 @@
 //!    with its vector, is in the WAL but before the in-memory
 //!    `TurboQuantIndex` observes the new vector. A crash here is
 //!    recovered on boot: the index is rebuilt from the entities.
-//! 2. [`InjectionPoint::BeforeExtentFsync`] — fired after the
-//!    in-memory index has been mutated but before the encoded codes
-//!    are appended to the persistent `TurboExtent`. A crash here is
-//!    recovered the same way (the deterministic codec seed reproduces
-//!    the identical extent bytes).
-//! 3. [`InjectionPoint::MidCheckpoint`] — fired from inside the
+//! 2. [`InjectionPoint::MidCheckpoint`] — fired from inside the
 //!    checkpoint accounting loop when it encounters a turbo
 //!    `VectorInsert` record. Versions up to v1.62.24 wrote one for each
 //!    vector. A crash here leaves the WAL intact and recovery resumes
@@ -29,7 +24,6 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InjectionPoint {
     BeforeIndexCommit,
-    BeforeExtentFsync,
     MidCheckpoint,
 }
 
@@ -38,10 +32,6 @@ pub enum InjectionPoint {
 #[cfg(any(test, feature = "turbo-crash-inject"))]
 pub trait TurboCrashInjector: Send + Sync {
     fn before(&self, point: InjectionPoint);
-
-    fn io_error(&self, _point: InjectionPoint) -> Option<std::io::Error> {
-        None
-    }
 }
 
 #[cfg(any(test, feature = "turbo-crash-inject"))]
@@ -68,20 +58,6 @@ mod test_only {
 
 #[cfg(any(test, feature = "turbo-crash-inject"))]
 pub use test_only::install;
-
-/// Return an injected I/O failure at a durable-write boundary.
-#[inline]
-pub fn injected_io_error(point: InjectionPoint) -> Option<std::io::Error> {
-    #[cfg(any(test, feature = "turbo-crash-inject"))]
-    {
-        test_only::current().and_then(|injector| injector.io_error(point))
-    }
-    #[cfg(not(any(test, feature = "turbo-crash-inject")))]
-    {
-        let _ = point;
-        None
-    }
-}
 
 /// Fire a named injection point. No-op in production builds.
 #[inline]
@@ -135,7 +111,6 @@ mod tests {
         let prev = install(Some(counter.clone()));
         fire(InjectionPoint::BeforeIndexCommit);
         fire(InjectionPoint::BeforeIndexCommit);
-        fire(InjectionPoint::BeforeExtentFsync);
         fire(InjectionPoint::MidCheckpoint);
         assert_eq!(counter.hits.load(Ordering::Relaxed), 2);
         let _ = install(prev);

@@ -1532,13 +1532,8 @@ impl RedDB {
         let metric = contract
             .vector_metric
             .unwrap_or(crate::storage::engine::distance::DistanceMetric::Cosine);
-        let state = Arc::new(
-            crate::runtime::vector_turbo_kind::TurboCollectionState::new(
-                dim,
-                metric,
-                self.store.pager(),
-            ),
-        );
+        let state =
+            Arc::new(crate::runtime::vector_turbo_kind::TurboCollectionState::new(dim, metric));
         // Native artifacts belong to the .rdb checkpoint. Leave the optional
         // standalone snapshot sink unset instead of creating a .tv sidecar.
         let mut guard = map.lock();
