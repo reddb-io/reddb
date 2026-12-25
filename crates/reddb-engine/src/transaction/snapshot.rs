@@ -591,6 +591,18 @@ impl SnapshotManager {
                     .is_none_or(|scope| &**scope == collection)
             })
         };
+        self.await_writers(wait, pending)
+    }
+
+    /// Waits, at most `wait`, until the transaction `xid` has committed or
+    /// rolled back. Returns whether that was reached.
+    pub fn await_finished(&self, xid: Xid, wait: std::time::Duration) -> bool {
+        self.await_writers(wait, || self.is_active(xid))
+    }
+
+    /// Waits, at most `wait`, until `pending` is false. It can only change
+    /// when an active transaction ends.
+    fn await_writers(&self, wait: std::time::Duration, pending: impl Fn() -> bool) -> bool {
         if !pending() {
             return true;
         }
