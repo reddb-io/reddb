@@ -295,10 +295,10 @@ fn statements_between_the_slices_of_a_checkpoint_see_what_was_committed() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
-/// A load only adds rows. The checkpoint prepares them while the load goes on,
-/// for less than their slices cost.
+/// A load only adds rows. Their pages are built while the load goes on, and so
+/// few rows are left that the checkpoint does not hold it for long.
 #[test]
-fn a_load_is_not_written_in_slices() {
+fn a_load_goes_into_its_base_beside_the_writers() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("slices.rdb");
     let store = open(&path);
@@ -314,11 +314,15 @@ fn a_load_is_not_written_in_slices() {
     let slices = || super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.get());
     super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.set(0));
     workload.insert(20_000..24_000);
-    // Fewer than the checkpoint writes with the writers stopped.
-    workload.add(100..200, 100);
     store.checkpoint().expect("checkpoint of a load");
-    assert_eq!(slices(), 0);
+    assert!(slices() > 0, "a load goes in pieces");
     check(&store, &workload.rows, "after the load");
+    // As few as the checkpoint writes with the writers stopped.
+    super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.set(0));
+    workload.insert(30_000..30_040);
+    store.checkpoint().expect("checkpoint of a few rows");
+    assert_eq!(slices(), 0);
+    check(&store, &workload.rows, "after a few rows");
     workload.insert(24_000..26_000);
     workload.add(1_000..3_000, 100);
     store.checkpoint().expect("checkpoint of changes");
