@@ -80,6 +80,25 @@ const UNCATALOGED: &[(&str, Again)] = {
     ]
 };
 
+/// The functions of [`UNCATALOGED`] that work with their arguments alone.
+const UNCATALOGED_WITHOUT_TABLES: &[&str] = &[
+    "ADD",
+    "SUB",
+    "MUL",
+    "DIV",
+    "MOD",
+    "CASE",
+    "CAST",
+    "CURRENT_TIME",
+    "USER",
+    "GEO_DISTANCE_VINCENTY",
+    "GEO_MIDPOINT",
+    "__COLLATE_C",
+    "LIKE",
+    "ILIKE",
+    "ENDS_WITH",
+];
+
 /// Functions that the catalog calls volatile because of the planner. For one
 /// caller and the same arguments they have one answer.
 const SAME_FOR_A_CALLER: &[&str] = &[
@@ -264,14 +283,41 @@ pub fn answers_anew(name: &str) -> bool {
             .flatten()
             .collect()
     });
-    // Longer than every name in the list.
+    in_capitals(name, |name| NAMES.contains(name))
+}
+
+/// Ask `check` for `name` in capitals, without an allocation.
+fn in_capitals(name: &str, check: impl FnOnce(&str) -> bool) -> bool {
+    // Longer than every name in the lists.
     let mut upper = [0; 48];
     let Some(upper) = upper.get_mut(..name.len()) else {
         return false;
     };
     upper.copy_from_slice(name.as_bytes());
     upper.make_ascii_uppercase();
-    std::str::from_utf8(upper).is_ok_and(|name| NAMES.contains(name))
+    std::str::from_utf8(upper).is_ok_and(check)
+}
+
+/// Whether `name` is known to read and change no table, no setting and no key:
+/// it works with its arguments, the clock or the session. `false` for every
+/// name that isn't known here.
+pub fn touches_no_table(name: &str) -> bool {
+    static NAMES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+        reddb_types::function_catalog::FUNCTION_CATALOG
+            .iter()
+            .map(|entry| entry.name)
+            .chain(UNCATALOGED_WITHOUT_TABLES.iter().copied())
+            .collect()
+    });
+    in_capitals(name, |name| {
+        NAMES.contains(name) || crate::parser::is_aggregate_function(name)
+    }) || matches!(
+        name,
+        sql_lowering::AGGREGATE_FILTER | sql_lowering::ARRAY_AGG_DISTINCT
+    ) || sql_lowering::array_agg_order(name).is_some()
+        || reddb_types::sql_array::is_array_function(name)
+        || sql_lowering::is_sql_json_function(name)
+        || sql_lowering::is_sql_temporal_function(name)
 }
 
 /// Whether a statement may call such a function, or reads a setting, a secret

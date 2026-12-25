@@ -14,8 +14,15 @@ use std::time::{Duration, Instant};
 
 thread_local! {
     /// Tracks nested fast-intent guard depth on the current thread so a nested
-    /// statement acquiring a non-intent lock never self-deadlocks on `ddl_fence`.
+    /// statement acquiring a non-intent lock never waits for its own fence.
     static FAST_INTENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fences that statements of this thread enter, while a test asks.
+    pub(crate) static ENTERED: std::cell::RefCell<Option<Vec<TableFences>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[inline]
@@ -23,16 +30,81 @@ fn is_intent_only_mode(mode: LockMode) -> bool {
     matches!(mode, LockMode::IntentShared | LockMode::IntentExclusive)
 }
 
+/// Fences for the tables, by a hash of the name. Two tables with one fence only
+/// wait for each other without need.
+const TABLE_FENCES: usize = 1024;
+/// The fence of the statements that may touch more than the tables they name.
+const RESERVED_FENCE: u16 = TABLE_FENCES as u16;
+
+/// How many statements are inside. On its own cache line, because every
+/// statement counts itself in and out.
+#[repr(align(64))]
+#[derive(Default)]
+struct Fence(AtomicUsize);
+
+/// The fences of up to four tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableFences {
+    fences: [u16; Self::MOST],
+    len: u8,
+}
+
+impl TableFences {
+    pub const MOST: usize = 4;
+    const RESERVED: Self = Self {
+        fences: [RESERVED_FENCE; Self::MOST],
+        len: 1,
+    };
+
+    /// `None` for more than four names, or for none.
+    pub fn of<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut found = Self {
+            fences: [0; Self::MOST],
+            len: 0,
+        };
+        for name in names {
+            *found.fences.get_mut(usize::from(found.len))? = Self::fence_of(name);
+            found.len += 1;
+        }
+        (found.len > 0).then_some(found)
+    }
+
+    /// Letter case and the name of a schema don't count: one table can be
+    /// written in more than one way.
+    fn fence_of(name: &str) -> u16 {
+        let table = name.rsplit_once('.').map_or(name, |(_, table)| table);
+        let hash = table.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
+        });
+        ((hash ^ (hash >> 32)) % TABLE_FENCES as u64) as u16
+    }
+
+    /// Whether definitions of `table` wait for a statement inside.
+    #[cfg(test)]
+    pub(crate) fn stop_definitions_of(&self, table: &str) -> bool {
+        let fence = Self::fence_of(table);
+        self.iter()
+            .any(|held| held == RESERVED_FENCE || held == fence)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        self.fences[..usize::from(self.len)].iter().copied()
+    }
+}
+
 /// Zero-allocation RAII guard for mutually-compatible intent locks (`IS`/`IX`)
 /// acquired while no DDL/Exclusive/Shared lock is active or waiting.
 pub struct FastIntentGuard {
     manager: Arc<LockManager>,
     count: u64,
-    _fence: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+    fences: TableFences,
+    /// The depth below belongs to the thread, so the guard stays on it.
+    _thread: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for FastIntentGuard {
     fn drop(&mut self) {
+        self.manager.leave_fences(self.fences);
         self.manager
             .fast_intent_active
             .fetch_sub(self.count, Ordering::Relaxed);
@@ -355,11 +427,17 @@ pub struct LockManager {
     waiter_mutex: Mutex<()>,
     /// Statistics
     stats: RwLock<LockStats>,
-    /// Shared/exclusive fence between zero-alloc intent-only DML statements
-    /// (`IS`/`IX`, mutually compatible) and DDL / `Shared` / `Exclusive` / `SIX`
-    /// acquisitions.
-    ddl_fence: Arc<parking_lot::RwLock<()>>,
-    /// In-flight non-intent acquisitions waiting to take or drain `ddl_fence`.
+    /// Between zero-alloc intent-only statements (`IS`/`IX`, mutually compatible)
+    /// and DDL / `Shared` / `Exclusive` / `SIX` acquisitions: one fence for each
+    /// hash of a table name, and [`RESERVED_FENCE`]. A statement stands inside
+    /// its fences until its end. A definition waits until those it needs are
+    /// empty.
+    fences: Box<[Fence]>,
+    /// For a definition that waits for a fence.
+    fence_mutex: Mutex<()>,
+    fence_cv: Condvar,
+    /// In-flight non-intent acquisitions. While there is one, nobody enters a
+    /// fence, so no statement overtakes a definition that waits.
     non_intent_pending: AtomicUsize,
     /// Currently granted non-intent `(txn_id, resource)` lock holds.
     non_intent_held: AtomicUsize,
@@ -380,7 +458,9 @@ impl LockManager {
             waiter_cv: Condvar::new(),
             waiter_mutex: Mutex::new(()),
             stats: RwLock::new(LockStats::default()),
-            ddl_fence: Arc::new(parking_lot::RwLock::new(())),
+            fences: (0..=TABLE_FENCES).map(|_| Fence::default()).collect(),
+            fence_mutex: Mutex::new(()),
+            fence_cv: Condvar::new(),
             non_intent_pending: AtomicUsize::new(0),
             non_intent_held: AtomicUsize::new(0),
             fast_intent_requests: AtomicU64::new(0),
@@ -398,18 +478,48 @@ impl LockManager {
     /// (`Shared`/`Exclusive`/`SIX`) lock is held or pending. Returns `None`
     /// when a DDL/non-intent lock is active so the caller falls back to the
     /// full lock table, where writes queue behind waiting DDL.
+    ///
+    /// Every definition waits for this guard, whatever table it is about.
     pub fn try_acquire_fast_intent(self: &Arc<Self>, count: u64) -> Option<FastIntentGuard> {
-        if self.non_intent_pending.load(Ordering::Acquire) != 0
-            || self.non_intent_held.load(Ordering::Acquire) != 0
-        {
+        self.try_enter(count, TableFences::RESERVED)
+    }
+
+    /// The same for a statement that touches nothing but `tables`. Definitions
+    /// of other tables don't wait for it.
+    pub(crate) fn try_acquire_fast_intent_on(
+        self: &Arc<Self>,
+        count: u64,
+        tables: TableFences,
+    ) -> Option<FastIntentGuard> {
+        self.try_enter(count, tables)
+    }
+
+    fn definition_active(&self) -> bool {
+        self.non_intent_pending.load(Ordering::SeqCst) != 0
+            || self.non_intent_held.load(Ordering::SeqCst) != 0
+    }
+
+    fn try_enter(self: &Arc<Self>, count: u64, fences: TableFences) -> Option<FastIntentGuard> {
+        if self.definition_active() {
             return None;
         }
-        let fence = self.ddl_fence.try_read_arc()?;
-        if self.non_intent_pending.load(Ordering::Acquire) != 0
-            || self.non_intent_held.load(Ordering::Acquire) != 0
-        {
+        // First inside, then the look for a definition. A definition does it the
+        // other way round, so at least one of the two sees the other.
+        for fence in fences.iter() {
+            self.fences[usize::from(fence)]
+                .0
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        if self.definition_active() {
+            self.leave_fences(fences);
             return None;
         }
+        #[cfg(test)]
+        ENTERED.with_borrow_mut(|entered| {
+            if let Some(entered) = entered {
+                entered.push(fences);
+            }
+        });
         self.fast_intent_requests
             .fetch_add(count, Ordering::Relaxed);
         self.fast_intent_active.fetch_add(count, Ordering::Relaxed);
@@ -417,8 +527,48 @@ impl LockManager {
         Some(FastIntentGuard {
             manager: Arc::clone(self),
             count,
-            _fence: fence,
+            fences,
+            _thread: std::marker::PhantomData,
         })
+    }
+
+    fn leave_fences(&self, fences: TableFences) {
+        let mut emptied = false;
+        for fence in fences.iter() {
+            let before = self.fences[usize::from(fence)]
+                .0
+                .fetch_sub(1, Ordering::SeqCst);
+            emptied |= before == 1;
+        }
+        if emptied && self.non_intent_pending.load(Ordering::SeqCst) != 0 {
+            // With the mutex, the definition either sees the empty fence or
+            // already waits for this call.
+            drop(mutex_unpoisoned(&self.fence_mutex));
+            self.fence_cv.notify_all();
+        }
+    }
+
+    /// Wait until every statement has left the fences of `tables` and the
+    /// reserved one, or all fences for `None`. The caller is counted in
+    /// `non_intent_pending`, so nobody enters any more. `false` after `timeout`.
+    fn wait_for_fences(&self, tables: Option<TableFences>, timeout: Duration) -> bool {
+        let is_empty = |fence: u16| self.fences[usize::from(fence)].0.load(Ordering::SeqCst) == 0;
+        let are_empty = || match tables {
+            Some(tables) => is_empty(RESERVED_FENCE) && tables.iter().all(is_empty),
+            None => (0..=RESERVED_FENCE).all(is_empty),
+        };
+        if are_empty() {
+            return true;
+        }
+        let began = Instant::now();
+        let mut turn = mutex_unpoisoned(&self.fence_mutex);
+        while !are_empty() {
+            let Some(left) = timeout.checked_sub(began.elapsed()) else {
+                return false;
+            };
+            turn = wait_timeout_unpoisoned(&self.fence_cv, turn, left).0;
+        }
+        true
     }
 
     /// Create with default config
@@ -439,7 +589,20 @@ impl LockManager {
         mode: LockMode,
         timeout: Duration,
     ) -> LockResult {
-        self.acquire_request(resource, LockWaiter::new(txn_id, mode, timeout))
+        self.acquire_request(resource, LockWaiter::new(txn_id, mode, timeout), None)
+    }
+
+    /// Acquire a lock for a definition that changes nothing but `tables`. It
+    /// doesn't wait for statements that touch only other tables.
+    pub(crate) fn acquire_on(
+        &self,
+        txn_id: TxnId,
+        resource: &[u8],
+        mode: LockMode,
+        tables: Option<TableFences>,
+    ) -> LockResult {
+        let request = LockWaiter::new(txn_id, mode, self.config.default_timeout);
+        self.acquire_request(resource, request, tables)
     }
 
     /// Acquire a lock without waiting behind requests that are still waiting.
@@ -455,22 +618,26 @@ impl LockManager {
             passes_queue: true,
             ..LockWaiter::new(txn_id, mode, self.config.default_timeout)
         };
-        self.acquire_request(resource, request)
+        self.acquire_request(resource, request, None)
     }
 
-    fn acquire_request(&self, resource: &[u8], mut request: LockWaiter) -> LockResult {
+    fn acquire_request(
+        &self,
+        resource: &[u8],
+        mut request: LockWaiter,
+        tables: Option<TableFences>,
+    ) -> LockResult {
         let (txn_id, mode, timeout) = (request.txn_id, request.mode, request.timeout);
 
         // When acquiring any non-intent mode (`Shared`, `Exclusive`, `SIX`),
-        // fence out new fast-intent readers and wait for in-flight fast-intent
-        // DML statements to drop their shared fence guard before entering the
-        // lock table.
+        // keep new statements out of the fences and wait for those inside
+        // before entering the lock table.
         let is_non_intent = !is_intent_only_mode(mode);
         let _pending_non_intent = if is_non_intent {
-            self.non_intent_pending.fetch_add(1, Ordering::AcqRel);
+            self.non_intent_pending.fetch_add(1, Ordering::SeqCst);
             let pending = PendingNonIntent(&self.non_intent_pending);
             let nested = Self::thread_holds_fast_intent();
-            if !nested && self.ddl_fence.try_write_for(timeout).is_none() {
+            if !nested && !self.wait_for_fences(tables, timeout) {
                 let mut stats = write_unpoisoned(&self.stats);
                 stats.requests += 1;
                 stats.timeouts += 1;
@@ -851,6 +1018,9 @@ impl Default for LockManager {
         Self::with_defaults()
     }
 }
+
+#[cfg(test)]
+mod fence_tests;
 
 #[cfg(test)]
 mod tests {
