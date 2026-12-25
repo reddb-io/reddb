@@ -2419,6 +2419,7 @@ impl RedDBRuntime {
             }
         }
 
+        self.snapshot_manager().index_built(&query.table);
         let method_kind = match query.method {
             IndexMethod::Cron => {
                 let count = self.build_cron_index(query, &manager)?;
@@ -2963,6 +2964,7 @@ impl RedDBRuntime {
         self.inner
             .index_store
             .bind_uuid_columns(&spec.table, &self.db());
+        self.snapshot_manager().index_built(&spec.table);
         if !uses_paged_provider {
             self.inner
                 .index_store
@@ -3292,6 +3294,7 @@ impl RedDBRuntime {
         }
 
         let deleted_ids = self.delete_all_rows(name, &ids)?;
+        self.snapshot_manager().forget_closed(name);
         for id in &deleted_ids {
             store.context_index().remove_entity(*id);
         }
@@ -3333,6 +3336,8 @@ impl RedDBRuntime {
         for index_name in &orphaned_indices {
             self.inner.index_store.drop_index(index_name, name);
         }
+        self.inner.index_store.forget_incomplete_collection(name);
+        self.snapshot_manager().forget_closed(name);
 
         self.clear_dropped_rls_definitions(name)?;
         if store

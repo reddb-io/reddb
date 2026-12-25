@@ -2305,7 +2305,9 @@ impl RuntimeBtreeIndex {
                     limit_bytes: read_bytes_max,
                 });
             }
-            if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
+            if matches!(entity.kind, EntityKind::TableRow { .. })
+                && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
+            {
                 return Ok(Unfenced::Fenced);
             }
             let Some(length) = self.projection.project(&entity, &mut key)? else {
@@ -2523,7 +2525,9 @@ impl RuntimeBtreeIndex {
             // WAL recovery may retire a row referenced by the last published
             // tree before its replacement is present in the runtime overlay.
             // Ignoring that posting would make an incomplete range authoritative.
-            if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
+            if matches!(entity.kind, EntityKind::TableRow { .. })
+                && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
+            {
                 needs_scan.set(true);
                 return Ok(());
             }
