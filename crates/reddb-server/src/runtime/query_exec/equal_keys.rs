@@ -1,0 +1,510 @@
+//! The index keys of all values that SQL calls equal to a literal.
+//!
+//! The comparison finds the number `5` and the text `'5'` equal, but an index
+//! has them under two keys. A field of a document can hold both, so a lookup
+//! by the key of the literal alone would leave rows out.
+
+use super::helpers::{hash_lookup_key, literal_has_declared_type, HashLookupKey};
+use super::*;
+use reddb_engine::catalog::CollectionContract;
+use reddb_types::catalog::CollectionModel;
+
+/// What a column can hold next to a literal it is compared with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnHolds {
+    /// Values of the literal's type only: the column is declared with it.
+    ItsType,
+    /// What JSON has: numbers, texts, booleans, lists.
+    WhatADocumentCan,
+    /// Not known. A lookup without a row says nothing then.
+    Anything,
+}
+
+impl ColumnHolds {
+    pub(crate) fn beside(
+        contract: Option<&CollectionContract>,
+        column: &str,
+        literal: &Value,
+    ) -> Self {
+        match contract {
+            Some(contract) if contract.declared_model == CollectionModel::Document => {
+                Self::WhatADocumentCan
+            }
+            Some(contract) if literal_has_declared_type(contract, column, literal) => Self::ItsType,
+            _ => Self::Anything,
+        }
+    }
+
+    /// The same for `column IN (values)`. `declared`: every value has the
+    /// declared type of the column.
+    pub(crate) fn beside_list(contract: Option<&CollectionContract>, declared: bool) -> Self {
+        match contract {
+            Some(contract) if contract.declared_model == CollectionModel::Document => {
+                Self::WhatADocumentCan
+            }
+            _ if declared => Self::ItsType,
+            _ => Self::Anything,
+        }
+    }
+}
+
+/// `'0'` has the most: the text, the number, `0.0` and `-0.0`.
+const KEYS_MAX: usize = 4;
+
+/// The keys of one value. On the stack: a list can have many values.
+#[derive(Clone, Default)]
+pub(crate) struct EqualKeys<'a>([Option<HashLookupKey<'a>>; KEYS_MAX]);
+
+impl<'a> IntoIterator for EqualKeys<'a> {
+    type Item = HashLookupKey<'a>;
+    type IntoIter = std::iter::Flatten<std::array::IntoIter<Option<HashLookupKey<'a>>, KEYS_MAX>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter().flatten()
+    }
+}
+
+impl<'a> EqualKeys<'a> {
+    /// The keys for `column = literal`. `None` when no index can answer it.
+    pub(crate) fn of(holds: ColumnHolds, literal: &'a Value) -> Option<Self> {
+        let mut keys = Self::default();
+        match (holds, literal) {
+            (ColumnHolds::ItsType, _) => keys.push(hash_lookup_key(literal)?),
+            (ColumnHolds::WhatADocumentCan, Value::Float(n)) if n.is_finite() => {
+                keys.push_float(*n);
+            }
+            _ => {
+                keys.push(hash_lookup_key(literal)?);
+                match literal {
+                    Value::Integer(n) | Value::BigInt(n) => keys.push_integer(*n),
+                    Value::UnsignedInteger(n) => keys.push_unsigned(*n),
+                    Value::Text(text) => keys.push_values_of_text(text),
+                    _ => {}
+                }
+            }
+        }
+        Some(keys)
+    }
+
+    /// Two values can have one key: `5` signed and unsigned.
+    fn push(&mut self, key: HashLookupKey<'a>) {
+        for place in &mut self.0 {
+            match place {
+                Some(there) if there.as_ref() == key.as_ref() => return,
+                Some(_) => {}
+                None => {
+                    *place = Some(key);
+                    return;
+                }
+            }
+        }
+        debug_assert!(false, "more keys than KEYS_MAX");
+    }
+
+    /// The values that are no text and compare equal to `text`: those written
+    /// exactly like it. `'05'` and `'5.0'` are equal to no number.
+    fn push_values_of_text(&mut self, text: &str) {
+        match text.as_bytes().first() {
+            Some(b'-' | b'0'..=b'9') => {
+                if let Some(n) = text.parse().ok().filter(|n: &i64| n.to_string() == text) {
+                    self.push_integer(n);
+                } else if let Some(n) = text.parse().ok().filter(|n: &u64| n.to_string() == text) {
+                    self.push_unsigned(n);
+                } else if let Some(n) = text.parse().ok().filter(|n: &f64| n.to_string() == text) {
+                    self.push_float(n);
+                }
+            }
+            Some(b't') if text == "true" => self.push_stored(&Value::Boolean(true)),
+            Some(b'f') if text == "false" => self.push_stored(&Value::Boolean(false)),
+            Some(b'[' | b'{') => self.push_stored(&Value::Json(text.as_bytes().to_vec())),
+            _ => {}
+        }
+    }
+
+    fn push_stored(&mut self, value: &Value) {
+        self.push(HashLookupKey::Owned(
+            crate::runtime::index_store::value_to_bytes(value),
+        ));
+    }
+
+    fn push_integer(&mut self, n: i64) {
+        self.push(HashLookupKey::Inline(n.to_le_bytes()));
+        self.push(HashLookupKey::Owned(n.to_string().into_bytes()));
+        let float = n as f64;
+        if float as i128 == i128::from(n) {
+            self.push_float_bits(float);
+        }
+    }
+
+    fn push_unsigned(&mut self, n: u64) {
+        if let Ok(signed) = i64::try_from(n) {
+            return self.push_integer(signed);
+        }
+        self.push(HashLookupKey::Inline(n.to_le_bytes()));
+        self.push(HashLookupKey::Owned(n.to_string().into_bytes()));
+        let float = n as f64;
+        if float as i128 == i128::from(n) {
+            self.push_float_bits(float);
+        }
+    }
+
+    fn push_float(&mut self, n: f64) {
+        self.push_float_bits(n);
+        self.push(HashLookupKey::Owned(n.to_string().into_bytes()));
+        // Every whole number below fits into the wider type.
+        if n.fract() == 0.0 && n.abs() < 1e20 {
+            let whole = n as i128;
+            if let Ok(whole) = i64::try_from(whole) {
+                self.push(HashLookupKey::Inline(whole.to_le_bytes()));
+            } else if let Ok(whole) = u64::try_from(whole) {
+                self.push(HashLookupKey::Inline(whole.to_le_bytes()));
+            }
+        }
+    }
+
+    /// `0.0` and `-0.0` are equal and have different bits. Those of `0.0` are
+    /// the ones of the number `0` too.
+    fn push_float_bits(&mut self, n: f64) {
+        self.push(HashLookupKey::Inline(n.to_le_bytes()));
+        if n == 0.0 {
+            self.push(HashLookupKey::Inline((-n).to_le_bytes()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::RedDBOptions;
+    use crate::RedDBRuntime;
+
+    /// What a document can hold, each with its partner of another type.
+    const VALUES: [&str; 30] = [
+        "5",
+        "\"5\"",
+        "5.5",
+        "\"5.5\"",
+        "6",
+        "\"6\"",
+        "7",
+        "\"7\"",
+        "\"five\"",
+        "\"05\"",
+        "\" 5\"",
+        "\"5.0\"",
+        "-3",
+        "\"-3\"",
+        "0",
+        "\"0\"",
+        "\"-0\"",
+        "null",
+        "true",
+        "\"true\"",
+        "false",
+        "\"false\"",
+        "\"\"",
+        "9007199254740993",
+        "\"9007199254740993\"",
+        "18446744073709551615",
+        "\"18446744073709551615\"",
+        "[1,2]",
+        "\"[1,2]\"",
+        "\"{\"",
+    ];
+
+    const CONDITIONS: [&str; 32] = [
+        "n = 5",
+        "n = '5'",
+        "n = 5.0",
+        "n = '5.0'",
+        "n = 5.5",
+        "n = '5.5'",
+        "n = -3",
+        "n = '-3'",
+        "n = 0",
+        "n = '0'",
+        "n = 9007199254740993",
+        "n = '18446744073709551615'",
+        "n = 'true'",
+        "n = true",
+        "n = '[1,2]'",
+        "n = '{'",
+        "n = 'five'",
+        "n = 77",
+        "n IN (5, 6)",
+        "n IN ('5', '6')",
+        "n IN (5, '6', 5.5)",
+        "n = 5 OR n = '6'",
+        "n = 5 AND name = 'x'",
+        "name = 'x' AND n = '5'",
+        "n IN (5, 6) AND name = 'x'",
+        "n IN (SELECT w FROM side)",
+        "n > 4 AND n < 7",
+        "n >= 5",
+        "n BETWEEN 5 AND 7",
+        "n = 5 AND name = 'x' AND nr < 10",
+        "n IN (5, 6) ORDER BY n, nr LIMIT 3",
+        "name = 'x' AND n = 5 ORDER BY nr LIMIT 1",
+    ];
+
+    fn open(directory: &tempfile::TempDir) -> RedDBRuntime {
+        let options = RedDBOptions::persistent(directory.path().join("equal.rdb"))
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        RedDBRuntime::with_options(options).expect("open")
+    }
+
+    fn exec(runtime: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
+        runtime
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
+    fn numbers(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
+        let mut numbers: Vec<_> = exec(runtime, sql)
+            .result
+            .records
+            .iter()
+            .map(|record| format!("{:?}", record.get("nr")))
+            .collect();
+        numbers.sort();
+        numbers
+    }
+
+    fn fill(runtime: &RedDBRuntime, name: &str, indexes: &[(&str, &str)]) {
+        exec(runtime, &format!("CREATE DOCUMENT {name}"));
+        for (at, (column, method)) in indexes.iter().enumerate() {
+            exec(
+                runtime,
+                &format!("CREATE INDEX {name}_{at} ON {name} ({column}) USING {method}"),
+            );
+        }
+        let rows: Vec<_> = VALUES
+            .iter()
+            .enumerate()
+            .map(|(nr, value)| {
+                let name = if nr.is_multiple_of(2) { "x" } else { "y" };
+                format!(r#"({{"nr":{nr},"n":{value},"name":"{name}"}})"#)
+            })
+            .collect();
+        exec(
+            runtime,
+            &format!("INSERT INTO {name} DOCUMENT VALUES {}", rows.join(", ")),
+        );
+    }
+
+    /// The four kinds of statements, each against the same collection without
+    /// an index, with the rows in memory, on disk and after a restart.
+    #[test]
+    fn an_index_does_not_change_what_equals_a_number_or_a_text() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut runtime = open(&directory);
+        let sets: [(&str, &[(&str, &str)]); 8] = [
+            ("plain", &[]),
+            ("hash", &[("n", "HASH")]),
+            ("btree", &[("n", "BTREE")]),
+            ("both", &[("n", "HASH"), ("name", "HASH")]),
+            ("mixed", &[("n", "BTREE"), ("name", "HASH")]),
+            ("pair", &[("n, name", "HASH")]),
+            ("ordered_pair", &[("name, n", "BTREE")]),
+            ("other_pair", &[("n, name", "BTREE"), ("name", "HASH")]),
+        ];
+        for (name, indexes) in sets {
+            fill(&runtime, name, indexes);
+        }
+        exec(&runtime, "CREATE TABLE side (w BIGINT)");
+        exec(&runtime, "INSERT INTO side (w) VALUES (5), (6), (8)");
+        let mut differ = Vec::new();
+        for state in ["new", "saved", "opened again"] {
+            match state {
+                "saved" => runtime.checkpoint().expect("checkpoint"),
+                "opened again" => {
+                    drop(runtime);
+                    runtime = open(&directory);
+                }
+                _ => {}
+            }
+            for condition in CONDITIONS {
+                let answers = |name: &str| {
+                    let rows = numbers(
+                        &runtime,
+                        &format!("SELECT nr FROM {name} WHERE {condition}"),
+                    );
+                    if condition.contains("ORDER BY") {
+                        return (rows, String::new(), 0, 0);
+                    }
+                    let counted = exec(
+                        &runtime,
+                        &format!("SELECT COUNT(*) AS c FROM {name} WHERE {condition}"),
+                    );
+                    let counted = format!("{:?}", counted.result.records[0].get("c"));
+                    let updated = exec(
+                        &runtime,
+                        &format!("UPDATE {name} SET seen = 1 WHERE {condition}"),
+                    );
+                    exec(&runtime, "BEGIN");
+                    let deleted = exec(&runtime, &format!("DELETE FROM {name} WHERE {condition}"));
+                    exec(&runtime, "ROLLBACK");
+                    (rows, counted, updated.affected_rows, deleted.affected_rows)
+                };
+                let right = answers("plain");
+                for (name, _) in &sets[1..] {
+                    let found = answers(name);
+                    if found != right {
+                        differ.push(format!(
+                            "{state}, {name}, {condition}: {found:?} instead of {right:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        for (name, _) in sets {
+            let sql = format!("SELECT d.nr FROM {name} d JOIN side s ON d.n = s.w");
+            let joined = exec(&runtime, &sql).result.records.len();
+            if joined != 4 {
+                differ.push(format!("{name}: a JOIN has {joined} rows instead of 4"));
+            }
+        }
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+
+    /// A column that is declared as text and asked for a number.
+    #[test]
+    fn a_text_column_is_asked_for_a_number() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = open(&directory);
+        for (table, method) in [("plain", ""), ("hash", "HASH"), ("btree", "BTREE")] {
+            exec(
+                &runtime,
+                &format!("CREATE TABLE {table} (nr BIGINT, n TEXT)"),
+            );
+            if !method.is_empty() {
+                exec(
+                    &runtime,
+                    &format!("CREATE INDEX {table}_n ON {table} (n) USING {method}"),
+                );
+            }
+            exec(
+                &runtime,
+                &format!(
+                    "INSERT INTO {table} (nr, n) VALUES \
+                     (1, '5'), (2, '5.0'), (3, '05'), (4, '6'), (5, 'x'), (6, '5'), (7, NULL)"
+                ),
+            );
+        }
+        for state in ["new", "saved"] {
+            if state == "saved" {
+                runtime.checkpoint().expect("checkpoint");
+            }
+            for condition in [
+                "n = 5",
+                "n = '5'",
+                "n = 5.0",
+                "n = '5.0'",
+                "n IN (5, 6)",
+                "n IN ('5', 6)",
+                "n = 5 AND nr > 1",
+            ] {
+                let rows = |table: &str| {
+                    let updated = exec(
+                        &runtime,
+                        &format!("UPDATE {table} SET nr = nr WHERE {condition}"),
+                    );
+                    let sql = format!("SELECT nr FROM {table} WHERE {condition}");
+                    (numbers(&runtime, &sql), updated.affected_rows)
+                };
+                let right = rows("plain");
+                assert_eq!(rows("hash"), right, "{state}, HASH: {condition}");
+                assert_eq!(rows("btree"), right, "{state}, BTREE: {condition}");
+            }
+        }
+    }
+
+    /// A unique index takes `5` and `"5"` for different keys. Both are found.
+    #[test]
+    fn a_unique_index_finds_the_number_and_the_text() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = open(&directory);
+        exec(&runtime, "CREATE DOCUMENT d");
+        exec(&runtime, "CREATE UNIQUE INDEX d_n ON d (n) USING HASH");
+        for body in [r#"{"nr":1,"n":5}"#, r#"{"nr":2,"n":"5"}"#] {
+            exec(&runtime, &format!("INSERT INTO d DOCUMENT VALUES ({body})"));
+        }
+        for state in ["new", "saved"] {
+            if state == "saved" {
+                runtime.checkpoint().expect("checkpoint");
+            }
+            for condition in ["n = 5", "n = '5'", "n IN (5, 6)"] {
+                let sql = format!("SELECT nr FROM d WHERE {condition}");
+                assert_eq!(numbers(&runtime, &sql).len(), 2, "{state}: {sql}");
+            }
+        }
+    }
+
+    /// A `DELETE` on its own, which takes another way than one in `BEGIN`.
+    #[test]
+    fn a_delete_by_index_leaves_no_equal_document_behind() {
+        for method in ["HASH", "BTREE"] {
+            for condition in ["n = 5", "n = '5'", "n IN (5, 6)", "name = 'x' AND n = 5"] {
+                let runtime = RedDBRuntime::in_memory().expect("runtime");
+                fill(&runtime, "plain", &[]);
+                fill(&runtime, "indexed", &[("n", method)]);
+                let left = |name: &str| {
+                    exec(&runtime, &format!("DELETE FROM {name} WHERE {condition}"));
+                    numbers(&runtime, &format!("SELECT nr FROM {name}"))
+                };
+                assert_eq!(left("indexed"), left("plain"), "{method}: {condition}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_are_those_of_the_values_that_compare_equal() {
+        let values = [
+            Value::Integer(5),
+            Value::UnsignedInteger(5),
+            Value::Float(5.0),
+            Value::text("5"),
+            Value::text("5.0"),
+            Value::text("05"),
+            Value::Float(5.5),
+            Value::text("5.5"),
+            Value::Integer(0),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::text("0"),
+            Value::text("-0"),
+            Value::Integer(-3),
+            Value::text("-3"),
+            Value::Integer(9_007_199_254_740_993),
+            Value::Float(9_007_199_254_740_992.0),
+            Value::text("9007199254740993"),
+            Value::text("9007199254740992"),
+            Value::UnsignedInteger(u64::MAX),
+            Value::text("18446744073709551615"),
+            Value::Integer(i64::MIN),
+            Value::Float(i64::MIN as f64),
+            Value::Float(1e300),
+            Value::Boolean(true),
+            Value::text("true"),
+            Value::text("five"),
+            Value::text(""),
+        ];
+        for literal in values.iter().filter(|v| !matches!(v, Value::Boolean(_))) {
+            let keys = EqualKeys::of(ColumnHolds::WhatADocumentCan, literal).expect("keys");
+            let keys: Vec<_> = keys.into_iter().collect();
+            for stored in &values {
+                let equal = crate::runtime::join_filter::compare_runtime_values(
+                    stored,
+                    literal,
+                    CompareOp::Eq,
+                );
+                let key = crate::runtime::index_store::value_to_bytes(stored);
+                let named = keys.iter().any(|one| one.as_ref() == key.as_slice());
+                assert!(named || !equal, "{literal:?} misses {stored:?}");
+            }
+        }
+    }
+}
