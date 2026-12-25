@@ -18,9 +18,54 @@ pub fn register_allocator_trim_hook(hook: fn()) {
     let _ = ALLOCATOR_TRIM_HOOK.set(hook);
 }
 
+/// Memory of this process and its limit, without the file pages that the kernel
+/// can drop or write to disk when it needs memory. `None`: this system doesn't
+/// tell.
+#[cfg(target_os = "linux")]
+pub(super) fn memory_in_use() -> Option<(u64, u64)> {
+    let physical = super::SystemInfo::read_total_memory();
+    let or_physical = |limit: u64| {
+        if physical > 0 {
+            limit.min(physical)
+        } else {
+            limit
+        }
+    };
+    let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    if let Some((used, limit)) = usage_at(root, &membership, FilePages::NoneCounts) {
+        return Some((used, or_physical(limit)));
+    }
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let (_, old_controller) = crate::utils::cgroup_memory::limits();
+    let limit = or_physical(old_controller.unwrap_or(u64::MAX));
+    (limit < u64::MAX).then_some((anonymous_memory(&status)?, limit))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn memory_in_use() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn anonymous_memory(status: &str) -> Option<u64> {
+    let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:"))?;
+    let kib = line.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(kib * 1024)
+}
+
+/// Which file pages count as memory in use.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq)]
+enum FilePages {
+    /// Those that are not on disk yet.
+    UnwrittenCount,
+    NoneCounts,
+}
+
 /// Immediately nudge the active allocator to release unused pages after a
 /// memory-pressure checkpoint freed resident segments (`B-46b`).
-pub(super) fn release_unused_pages_now(used: u64, limit: u64) {
+pub(crate) fn release_unused_pages_now(used: u64, limit: u64) {
     release_unused_pages(used, limit);
 }
 
@@ -392,11 +437,15 @@ fn host_usage() -> Option<(u64, u64)> {
 #[cfg(target_os = "linux")]
 fn cgroup_usage() -> Option<(u64, u64)> {
     let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    usage_at(std::path::Path::new("/sys/fs/cgroup"), &membership)
+    usage_at(
+        std::path::Path::new("/sys/fs/cgroup"),
+        &membership,
+        FilePages::UnwrittenCount,
+    )
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn usage_at(root: &std::path::Path, membership: &str) -> Option<(u64, u64)> {
+fn usage_at(root: &std::path::Path, membership: &str, pages: FilePages) -> Option<(u64, u64)> {
     let relative = membership
         .lines()
         .find_map(|line| line.strip_prefix("0::"))?;
@@ -412,14 +461,14 @@ fn usage_at(root: &std::path::Path, membership: &str) -> Option<(u64, u64)> {
     root.join(relative)
         .ancestors()
         .take_while(|directory| directory.starts_with(root))
-        .filter_map(read_usage)
+        .filter_map(|directory| read_usage(directory, pages))
         .max_by(|&(a, limit_a), &(b, limit_b)| {
             (u128::from(a) * u128::from(limit_b)).cmp(&(u128::from(b) * u128::from(limit_a)))
         })
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn read_usage(directory: &std::path::Path) -> Option<(u64, u64)> {
+fn read_usage(directory: &std::path::Path, pages: FilePages) -> Option<(u64, u64)> {
     let limit = std::fs::read_to_string(directory.join("memory.max"))
         .ok()?
         .trim()
@@ -446,7 +495,10 @@ fn read_usage(directory: &std::path::Path) -> Option<(u64, u64)> {
             })
             .unwrap_or(0)
     };
-    let unwritten = stat("file_dirty").saturating_add(stat("file_writeback"));
+    let unwritten = match pages {
+        FilePages::UnwrittenCount => stat("file_dirty").saturating_add(stat("file_writeback")),
+        FilePages::NoneCounts => 0,
+    };
     let reclaimable = stat("active_file")
         .saturating_add(stat("inactive_file"))
         .saturating_sub(unwritten);
@@ -628,6 +680,7 @@ mod tests {
 
     #[test]
     fn reads_the_process_controller_and_the_container_namespace_fallback() {
+        let usage = |root, membership| usage_at(root, membership, FilePages::UnwrittenCount);
         let temp = tempfile::tempdir().expect("controller fixture");
         let root = temp.path();
         let own = root.join("user.slice/engine.service");
@@ -636,7 +689,7 @@ mod tests {
         fs::write(own.join("memory.max"), "400\n").expect("process limit");
         fs::write(own.join("memory.current"), "350\n").expect("process usage");
         assert_eq!(
-            usage_at(root, "0::/user.slice/engine.service\n"),
+            usage(root, "0::/user.slice/engine.service\n"),
             Some((350, 400))
         );
         fs::write(
@@ -645,20 +698,37 @@ mod tests {
         )
         .expect("file cache");
         assert_eq!(
-            usage_at(root, "0::/user.slice/engine.service\n"),
+            usage(root, "0::/user.slice/engine.service\n"),
             Some((150, 400))
+        );
+        assert_eq!(
+            usage_at(
+                root,
+                "0::/user.slice/engine.service
+",
+                FilePages::NoneCounts
+            ),
+            Some((100, 400))
+        );
+        assert_eq!(
+            anonymous_memory(
+                "VmRSS:	 9 kB
+RssAnon:	       3 kB
+"
+            ),
+            Some(3072)
         );
         fs::write(root.join("memory.max"), "400\n").expect("namespace limit");
         fs::write(root.join("memory.current"), "300\n").expect("namespace usage");
         fs::write(root.join("user.slice/memory.max"), "500").expect("parent limit");
         fs::write(root.join("user.slice/memory.current"), "490").expect("parent usage");
         assert_eq!(
-            usage_at(root, "0::/user.slice/engine.service\n"),
+            usage(root, "0::/user.slice/engine.service\n"),
             Some((490, 500))
         );
-        assert_eq!(usage_at(root, "0::/missing/host/path\n"), Some((300, 400)));
-        assert_eq!(usage_at(root, "0::/\n"), Some((300, 400)));
-        assert_eq!(usage_at(root, "0::/../../outside\n"), None);
+        assert_eq!(usage(root, "0::/missing/host/path\n"), Some((300, 400)));
+        assert_eq!(usage(root, "0::/\n"), Some((300, 400)));
+        assert_eq!(usage(root, "0::/../../outside\n"), None);
     }
 
     #[test]
