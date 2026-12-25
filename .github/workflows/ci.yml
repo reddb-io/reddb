@@ -4,156 +4,94 @@ on:
 permissions:
   contents: read
   actions: read
-env:
-  CARGO_INCREMENTAL: 0
-  CARGO_TERM_COLOR: never
-  RUST_MIN_STACK: 8388608
-  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+defaults:
+  run:
+    shell: bash
 jobs:
-  crash:
-    name: Slices, crash tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
-        run: |
-          set +e
-          cargo test --locked -p reddb-io-server --lib -- checkpoint_slices > new.txt 2>&1
-          grep -E -A8 "^test |panicked at|test result|^error" new.txt | grep -v duration_ms | cut -c1-500 | head -120
-          for i in 1 2 3; do cargo test --locked -p reddb-io-server --lib -- checkpoint_slices > again$i.txt 2>&1; grep "test result\|FAILED" again$i.txt | cut -c1-300 | sed "s/^/again $i: /"; done
-          cargo test --locked -p reddb-io-server --lib -- checkpoint_overlap killed_ small_tables_alone a_load_into undo a_statement_larger_than > late.txt 2>&1
-          grep -E -A8 "^test |panicked at|test result|^error" late.txt | grep -v duration_ms | cut -c1-500 | head -120
-          cargo test --locked -p reddb-io-engine --test portable > engine.txt 2>&1
-          grep -E -A8 "FAILED|panicked at|test result|^error" engine.txt | head -60
-          cargo test --locked -p reddb-io-server --lib -- storage::wal:: store::commit:: > log.txt 2>&1
-          grep -E -A8 "^test .*FAILED|panicked at|test result|^error" log.txt | cut -c1-500 | head -60
-          cargo test --locked -p reddb-io-server --lib -- --ignored --nocapture measure_the_validation 2>&1 | grep -E "VALIDATION|panicked at|test result|^error"
-          P=crates/reddb-server/src/storage/unified/store
-          sed -i 's/\.store(self\.wal_bytes(), Ordering::Release);/.store(0, Ordering::Release);/' $P/impl_pages.rs
-          sed -i 's/let changed = rows\.partition_point(.*$/let changed = rows.len();/' $P/checkpoint_slices.rs; git diff --stat -- $P
-          cargo test --locked -p reddb-io-server --lib -- a_long_log_asks a_load_is_not_written > old.txt 2>&1
-          grep -E -A4 "^test |panicked at|test result|^error" old.txt | cut -c1-300 | sed 's/^/without: /'
-          # Pages told apart by their first 64 bytes alone: the test with half-written pages must fail.
-          git checkout -q -- $P
-          sed -i 's/page\.as_bytes() != image\.as_bytes()/page.as_bytes()[..64] != image.as_bytes()[..64]/' crates/reddb-engine/src/storage/pager.rs; git diff --stat
-          cargo test --locked -p reddb-io-server --lib -- a_kill_between_the_slices > torn.txt 2>&1
-          grep -E -A4 "^test |panicked at|test result|^error" torn.txt | cut -c1-300 | sed 's/^/header only: /'
-          # The three repairs of the review, each taken out: its test must fail.
-          git checkout -q -- crates
-          sed -i '/fn create_named_export/,/copy_physical_export/{/lock_publication_for_pages/d}' crates/reddb-server/src/storage/unified/devx/reddb/impl_registry.rs
-          sed -i '/fn truncate_behind_writers/,/^    }/s/ == 2 {/ == 9 {/' $P/commit.rs
-          sed -i 's/if already_owned || !store\.writes_late_pages() {/if true {/; s/let publication = store\.vault_publication_lock\.lock();$/let publication = store.lock_publication_for_pages();/' crates/reddb-server/src/runtime/impl_catalog_accessors.rs; git diff --stat
-          cargo test --locked -p reddb-io-server --lib -- no_checkpoint_changes_the_file a_definition_before_the_cut comes_to_the_gate_too_late > review.txt 2>&1
-          grep -E -A4 "^test |panicked at|test result|^error" review.txt | cut -c1-300 | sed 's/^/without the review: /'
-          # A step that shows a failed test must not end green.
-          bad=0
-          for f in new again1 again2 again3 late engine log; do
-            if ! grep -qE "test result: ok. [1-9]" $f.txt || grep -qE "test result: FAILED|^error" $f.txt; then echo "NOT GREEN: $f"; bad=1; fi
-          done
-          grep -q "test result: FAILED. 0 passed; [2-9] failed" old.txt || { echo "NOT GREEN: a test passes without its repair"; bad=1; }
-          grep -q "test result: FAILED. 0 passed; 1 failed" torn.txt && grep -q "half-written pages: true" torn.txt || { echo "NOT GREEN: half-written pages are not noticed"; bad=1; }
-          grep -q "test result: FAILED. 0 passed; 3 failed" review.txt || { echo "NOT GREEN: a test passes without its repair of the review"; bad=1; }
-          exit $bad
-  wide:
-    name: Slices, checkpoint tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 170
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
-        run: |
-          set +e
-          cargo test --locked -p reddb-io-server --lib -- checkpoint memory_admission mvcc_maintenance control_events_retention backing index_store::tests::checkpoint paced_primary > wide.txt 2>&1
-          grep -E -A6 "^test .*FAILED|panicked at|test result|^error" wide.txt | grep -v duration_ms | cut -c1-500 | head -200
-          cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings 2>&1 | grep -E -A12 "^(error|warning)|Finished" | head -80
-          grep -q "test result: ok" wide.txt && ! grep -qE "test result: FAILED|^error" wide.txt && cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings > /dev/null 2>&1
   build:
-    name: Slices, build
+    name: Joined head, built like a release
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
+        with: { targets: x86_64-unknown-linux-gnu, components: llvm-tools-preview }
       - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
+        with: { version: '28.3' }
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
+      - name: Build
+        env:
+          CARGO_INCREMENTAL: 0
+          CARGO_BUILD_JOBS: 4
         run: |
-          CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --bin red
-          cp target/release/red ./red-slices; sha256sum red-slices
+          set -euo pipefail
+          PGO_DIR="$RUNNER_TEMP/pgo-data-linux-x86_64"
+          PGO_GEN_TARGET="$RUNNER_TEMP/pgo-gen-target-linux-x86_64"
+          rm -rf "$PGO_DIR" "$PGO_GEN_TARGET"
+          mkdir -p "$PGO_DIR"
+          rustup component add llvm-tools-preview
+          LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f -print -quit)"
+          test -x "$LLVM_PROFDATA"
+
+          echo "=== PGO Pass 1: instrumented build (x86_64-unknown-linux-gnu) ==="
+          CARGO_TARGET_DIR="$PGO_GEN_TARGET" \
+            CARGO_PROFILE_RELEASE_LTO=false \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
+            cargo build --locked --release --target x86_64-unknown-linux-gnu --bin red
+
+          echo "=== PGO Clean-Room Training (x86_64-unknown-linux-gnu) ==="
+          python3 scripts/ci/pgo-train.py \
+            "$PGO_GEN_TARGET/x86_64-unknown-linux-gnu/release/red" \
+            --profile-dir "$PGO_DIR" \
+            --require-profraw
+
+          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR"/*.profraw
+          test -s "$PGO_DIR/merged.profdata"
+          rm -rf "$PGO_GEN_TARGET"
+
+          echo "=== PGO Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, profile-use) ==="
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
+            cargo build --locked --profile release-pgo --target x86_64-unknown-linux-gnu --bin red
+          cp target/x86_64-unknown-linux-gnu/release-pgo/red red
+          strip --strip-all -R .comment -R '.note*' red
+          sha256sum red
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: red-slices, path: red-slices }
-  kill:
-    name: Slices, killed inside a pass
+        with: { name: red-joined-pgo, path: red, retention-days: 30 }
+  mix:
+    name: Goal of the joined head, ${{ matrix.name }}
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    needs: [build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: joined first, slug: a, order: "joined=./red-joined v28=./red-v28" }
+          - { name: v28 first, slug: b, order: "v28=./red-v28 joined=./red-joined" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}" }
+      - name: Measure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PERF: "true"
+          PYTHONIOENCODING: utf8
         run: |
           set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices
-          gh release download v1.62.26 -R reddb-io/reddb -p red-linux-x86_64; mv red-linux-x86_64 red-old; chmod +x red-old; ./red-old --version
-          python3 -u slices_kill.py ./red-slices ./red-old
-  speed:
-    name: Slices, updates (${{ matrix.clients }} clients)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    needs: [crash, build, kill]
-    strategy: { fail-fast: false, matrix: { clients: [8, 48] } }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "${{ matrix.clients }}" }
-        run: |
-          set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; gh run download 51766547688 -R reddb-io/reddb -n red-main; chmod +x red-slices red-main; sha256sum red-slices red-main; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
-          python3 -u slices_updates.py group=./red-main slices=./red-slices
-  long:
-    name: Slices, rows of 1 KB, starts after a kill
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    needs: [crash, build, kill]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "8", ROWS: "400000", NOTE_BYTES: "1024", TURNS: "2", KILLS: "8" }
-        run: |
-          set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; gh run download 51766547688 -R reddb-io/reddb -n red-main; chmod +x red-slices red-main; sha256sum red-slices red-main; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
-          python3 -u slices_updates.py group=./red-main slices=./red-slices
-  stall:
-    name: Slices, where writers stand still (${{ matrix.clients }} clients)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [crash, build]
-    strategy: { fail-fast: false, matrix: { clients: [48] } }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "${{ matrix.clients }}" }
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q > /dev/null; sudo apt-get install -y gdb > /dev/null
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices
-          python3 -u slices_stall.py slices=./red-slices
+          rustc --edition 2021 -O -o forms .github/rights/forms.rs
+          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-joined-pgo -D dj; mv dj/red red-joined
+          gh run download 51780050097 -R reddb-io/reddb -n linux-x86_64 -D d28
+          found=$(find d28 -type f -exec sha256sum {} + | awk '$1=="b78b7a1a7083ad9222f0d9179594a2c3b97fabcd25f3bbe59191a0882bf970a1"{print $2}' | head -1)
+          test -n "$found"
+          cp "$found" red-v28
+          chmod +x red-*; sha256sum red-*; ./red-v28 --version; ./red-joined --version
+          lscpu | grep "Model name"; df -T . | tail -1
+          python3 -u .github/rights/slow1045.py ./forms 2 ${{ matrix.order }} 2>&1 | tee result.txt
+          grep -q '^END' result.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "logs-goal-${{ matrix.slug }}", path: result.txt, retention-days: 30, if-no-files-found: ignore }
