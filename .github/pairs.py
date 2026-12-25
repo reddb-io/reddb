@@ -1,7 +1,7 @@
 """pairs.py CLIENT TURNS old=RED new=RED: what one write costs the whole server in CPU.
 
 A table with 200,000 rows is saved once. Then one-row INSERTs or UPDATEs by key,
-1 or 16 connections, without and with a login. The CPU of the server process is
+1, 16 or 48 connections, without and with a login. The CPU of the server process is
 divided by the writes of the same 15 seconds. Both programs in alternating order,
 a new server for every case. Loopback, made-up data."""
 import json, os, secrets, shutil, statistics, subprocess, sys, time, urllib.request
@@ -111,7 +111,7 @@ def case(program, red, turn, login, kind, connections):
     return result
 
 
-cases = [(login, kind, n) for login in (False, True) for kind in ("insert", "update") for n in (1, 16)]
+cases = [(login, kind, n) for login in (False, True) for kind in ("insert", "update") for n in (1, 16, 48)]
 found = {}
 for turn in range(int(sys.argv[2])):
     for which in cases:

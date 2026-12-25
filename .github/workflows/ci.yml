@@ -41,7 +41,7 @@ jobs:
       - run: |
           cd "$RUNNER_TEMP/w"; { lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; df -T . | tail -1; } | tee machine.txt
           set -o pipefail
-          python3 -u pairs.py ./writes 6 old=./red-old new=./red-new 2>&1 | tee result.txt
+          python3 -u pairs.py ./writes 4 old=./red-old new=./red-new 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
