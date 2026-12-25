@@ -13975,7 +13975,6 @@ impl LiveClusterCoordinator {
         collection: String,
         columns: Vec<String>,
         rows: Vec<Vec<WireValue>>,
-        prevalidated: bool,
         requested_commit_policy: Option<CommitPolicy>,
         incoming_hops: u8,
     ) -> RedDBResult<u64> {
@@ -14009,11 +14008,7 @@ impl LiveClusterCoordinator {
                     val_rows.push(vals);
                 }
                 let _guard = LocalExecGuard::enter();
-                let count = if prevalidated {
-                    runtime.create_rows_batch_prevalidated_columnar(collection, schema, val_rows)?
-                } else {
-                    runtime.create_rows_batch_columnar(collection, schema, val_rows)?
-                };
+                let count = runtime.create_rows_batch_columnar(collection, schema, val_rows)?;
                 return Ok(count as u64);
             }
         }
@@ -14103,7 +14098,6 @@ impl LiveClusterCoordinator {
                 &coll_id,
                 local_groups,
                 schema_arc,
-                prevalidated,
                 requested_commit_policy,
             );
         }
@@ -14133,7 +14127,6 @@ impl LiveClusterCoordinator {
                             &cid,
                             local_groups,
                             schema,
-                            prevalidated,
                             requested_commit_policy,
                         )
                     })
@@ -14157,7 +14150,8 @@ impl LiveClusterCoordinator {
                             ClusterBulkForwardRequest {
                                 collection: coll,
                                 bulk_binary_payload: payload,
-                                prevalidated,
+                                // Another node checks the rules of the table too.
+                                prevalidated: false,
                                 commit_policy: cp,
                                 hop: u32::from(incoming_hops.saturating_add(1)),
                                 metrics: None,
@@ -14201,7 +14195,6 @@ impl LiveClusterCoordinator {
         coll_id: &CollectionId,
         local_groups: BTreeMap<(RangeId, OwnershipEpoch), (Vec<u8>, Vec<Vec<Value>>)>,
         schema: Arc<Vec<String>>,
-        prevalidated: bool,
         requested_commit_policy: Option<CommitPolicy>,
     ) -> RedDBResult<u64> {
         if local_groups.is_empty() {
@@ -14316,15 +14309,7 @@ impl LiveClusterCoordinator {
             let before_cdc_lsn = runtime.cdc_current_lsn();
             let inserted = {
                 let _guard = LocalExecGuard::enter();
-                if prevalidated {
-                    runtime.create_rows_batch_prevalidated_columnar(
-                        coll_name.clone(),
-                        schema,
-                        combined_rows,
-                    )?
-                } else {
-                    runtime.create_rows_batch_columnar(coll_name.clone(), schema, combined_rows)?
-                }
+                runtime.create_rows_batch_columnar(coll_name.clone(), schema, combined_rows)?
             };
             let events = runtime.cdc_poll(before_cdc_lsn, inserted.saturating_add(4096));
             let db_snap = runtime.db();
@@ -14638,7 +14623,6 @@ impl LiveClusterCoordinator {
             decoded.collection,
             decoded.columns,
             decoded.rows,
-            req.prevalidated,
             commit_policy,
             req.hop.min(u32::from(u8::MAX)) as u8,
         ))
