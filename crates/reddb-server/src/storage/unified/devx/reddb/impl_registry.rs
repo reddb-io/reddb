@@ -1,9 +1,60 @@
 use super::*;
 
 impl RedDB {
+    /// Write several blocks. The free pages for them leave the free list in
+    /// one step: one by one, that was half of the disk flushes of the first
+    /// checkpoint after a load (B-982). After an error none of the pages is
+    /// in use.
+    pub(crate) fn write_column_block_pages(
+        &self,
+        blocks: &[Vec<u8>],
+    ) -> Result<Vec<crate::storage::engine::PageLocation>, Box<dyn std::error::Error>> {
+        let content_size = crate::storage::engine::page::CONTENT_SIZE;
+        let store = self.store();
+        let Some(pager) = store.pager() else {
+            return blocks
+                .iter()
+                .map(|bytes| self.write_column_block_page(bytes))
+                .collect();
+        };
+        let _ownership = pager.lock_ownership_mutations();
+        let single = |bytes: &[u8]| bytes.len() <= content_size;
+        let singles = blocks.iter().filter(|bytes| single(bytes)).count();
+        let mut free = pager.take_free_pages(singles)?;
+        let mut written = Vec::with_capacity(blocks.len());
+        for bytes in blocks {
+            let free_page = single(bytes).then(|| free.pop()).flatten();
+            match self.write_column_block(bytes, free_page) {
+                Ok(location) => written.push(location),
+                Err(error) => {
+                    free.extend(free_page);
+                    for location in &written {
+                        let pages = u32::try_from(
+                            (location.length as usize).max(1).div_ceil(content_size),
+                        )?;
+                        free.extend(location.page_id..location.page_id + pages);
+                    }
+                    for page_id in free {
+                        let _ = pager.free_page(page_id);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(written)
+    }
+
     pub(crate) fn write_column_block_page(
         &self,
         bytes: &[u8],
+    ) -> Result<crate::storage::engine::PageLocation, Box<dyn std::error::Error>> {
+        self.write_column_block(bytes, None)
+    }
+
+    fn write_column_block(
+        &self,
+        bytes: &[u8],
+        free_page: Option<u32>,
     ) -> Result<crate::storage::engine::PageLocation, Box<dyn std::error::Error>> {
         use crate::storage::engine::{Page, PageType};
         let length = u32::try_from(bytes.len())?;
@@ -17,7 +68,10 @@ impl RedDB {
         // A PageLocation records a single extent. Individual allocations
         // from a fragmented freelist need not be adjacent.
         let first_page_id = if page_count == 1 {
-            pager.allocate_page(PageType::ColumnBlock)?.page_id()
+            match free_page {
+                Some(page_id) => page_id,
+                None => pager.allocate_page(PageType::ColumnBlock)?.page_id(),
+            }
         } else {
             pager
                 .reserve_contig_extent(u32::try_from(page_count)?)?
