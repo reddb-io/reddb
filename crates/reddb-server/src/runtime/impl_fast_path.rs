@@ -4215,7 +4215,10 @@ impl RedDBRuntime {
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         let (head, table_name, entity_id) = parse_entity_lookup(query)?;
-        if !selects_all_columns(head) || !self.entity_lookup_needs_no_check(table_name) {
+        if !selects_all_columns(head)
+            || !self.entity_lookup_needs_no_check(table_name)
+            || self.has_entity_id_column(table_name)
+        {
             return None;
         }
 
@@ -4274,8 +4277,9 @@ impl RedDBRuntime {
     /// all the checks and reads the select list, but knows the row ID only as `rid`.
     pub(super) fn checked_entity_lookup(&self, query: &str) -> Option<String> {
         let (head, table, entity_id) = parse_entity_lookup(query)?;
-        (!selects_all_columns(head) || !self.entity_lookup_needs_no_check(table))
-            .then(|| format!("{head}WHERE rid = {entity_id}"))
+        ((!selects_all_columns(head) || !self.entity_lookup_needs_no_check(table))
+            && !self.has_entity_id_column(table))
+        .then(|| format!("{head}WHERE rid = {entity_id}"))
     }
 
     fn entity_lookup_needs_no_check(&self, table: &str) -> bool {

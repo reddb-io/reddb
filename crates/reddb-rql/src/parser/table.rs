@@ -112,7 +112,7 @@ fn unquoted_name(expr: &Expr, source: &str) -> Option<String> {
 }
 
 /// Every column of `expr`, but not those of a subquery or a window function.
-fn for_each_column(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
+pub fn for_each_column(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
     match expr {
         Expr::Column { .. } => visit(expr),
         Expr::BinaryOp { lhs, rhs, .. } => {

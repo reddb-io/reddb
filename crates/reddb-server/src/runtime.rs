@@ -2456,6 +2456,7 @@ mod retention_sweep_recovery;
 pub(crate) mod retention_sweeper;
 mod rls_catalog;
 pub(crate) mod rls_injection;
+mod row_id_name;
 mod rule_columns;
 pub mod schema_diff;
 pub mod schema_vocabulary;
