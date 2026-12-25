@@ -3,36 +3,83 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: never
   RUST_MIN_STACK: 8388608
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 jobs:
-  cut:
-    name: Long cut, all lanes ahead
+  crash:
+    name: Slices, crash tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with: { components: clippy }
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Measure
-        shell: bash
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - shell: bash
         run: |
-          set -o pipefail
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          lscpu | grep "Model name"; df -hT /tmp | tail -1
-          cargo test --locked --profile release-fast -p reddb-io-server --lib --no-run 2>&1 | grep -E "^(error|warning: unused)|Executable|-->" | head -40
-          for turn in 1 2 3; do
-            echo "turn $turn"
-            cargo test --locked --profile release-fast -p reddb-io-server --lib -- --ignored --nocapture measure_a_cut_with_a_long_log 2>&1 | grep -E "CUT|panicked|test result|^error|assert|left|right"
-          done
-      - name: Tests of the log
-        shell: bash
+          set +e
+          cargo test --locked -p reddb-io-server --lib -- checkpoint_slices > new.txt 2>&1
+          grep -E -A8 "^test |panicked at|test result|^error" new.txt | grep -v duration_ms | cut -c1-500 | head -120
+          for i in 1 2 3; do cargo test --locked -p reddb-io-server --lib -- checkpoint_slices 2>&1 | grep "test result\|FAILED" | cut -c1-300 | sed "s/^/again $i: /"; done
+          grep -q "test result: ok" new.txt
+  wide:
+    name: Slices, checkpoint tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with: { components: clippy }
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - shell: bash
         run: |
-          cargo test --locked --profile release-fast -p reddb-io-server --lib -- store::commit::tests checkpoint_wal wal_lane lanes 2>&1 | tee all.txt | grep -E "^test .*FAILED|panicked at|test result|^error" | cut -c1-300
-          grep -q "test result: ok" all.txt
+          set +e
+          cargo test --locked -p reddb-io-server --lib -- checkpoint memory_admission control_events_retention backing > wide.txt 2>&1
+          grep -E -A6 "^test .*FAILED|panicked at|test result|^error" wide.txt | grep -v duration_ms | cut -c1-500 | head -200
+          cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings 2>&1 | grep -E -A12 "^(error|warning)|Finished" | head -80
+          grep -q "test result: ok" wide.txt
+  build:
+    name: Slices, build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with: { components: clippy }
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - shell: bash
+        run: |
+          CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --bin red
+          cp target/release/red ./red-slices; sha256sum red-slices
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: red-slices, path: red-slices }
+  speed:
+    name: Slices, updates (${{ matrix.clients }} clients)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    needs: [crash, build]
+    strategy: { fail-fast: false, matrix: { clients: [8, 48] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - shell: bash
+        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "${{ matrix.clients }}" }
+        run: |
+          set -euo pipefail
+          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
+          python3 -u slices_updates.py p16late=./red-slices,REDDB_TRIAL_SLICES=0,REDDB_TRIAL_CHECKPOINT_ROWS=16384 p16slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=16384 p64late=./red-slices,REDDB_TRIAL_SLICES=0,REDDB_TRIAL_CHECKPOINT_ROWS=65536 p64slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=65536
