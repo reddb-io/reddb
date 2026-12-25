@@ -42,7 +42,7 @@ jobs:
         run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(dropped_beside_writes)'
       - name: Without the repair they must fail
         if: always()
-        run: sed -i '/fn is_still/,/^    }/ s/^        store$/        if true { return true; } &/' crates/reddb-server/src/runtime/lock_order.rs; sed -i 's/_ => return Err(RedDBError::NotFound/None => 0, _ if true => 0, &/; s/if stored > 0 .. now != truncations/if false/' crates/reddb-server/src/runtime/copy_from.rs; git diff crates | cat; test $(git diff crates | grep -c '^+ ') = 3; cargo test --locked -p reddb-io-server --lib dropped_beside_writes 2>&1 | tee ../red.txt | tail -60; git checkout crates; grep -q '2 passed; 5 failed' ../red.txt
+        run: sed -i '/fn is_still/,/^    }/ s/^        store$/        if true { return true; } &/' crates/reddb-server/src/runtime/lock_order.rs; sed -i 's/^                _ => {$/                None => 0, _ if true => 0, _ => {/; s/if stored > 0 .. now != truncations/if false/' crates/reddb-server/src/runtime/copy_from.rs; git diff crates | cat; test $(git diff crates | grep -c '^+ ') = 3; cargo test --locked -p reddb-io-server --lib dropped_beside_writes 2>&1 | tee ../red.txt | tail -60; git checkout crates; grep -q '2 passed; 5 failed' ../red.txt
       - name: Queues, COPY and locks
         if: always()
         run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(queue) | test(copy) | test(lock) | test(truncate) | test(drop) | binary(copy_from_file) | binary(administrator_work)'
