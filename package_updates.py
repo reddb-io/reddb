@@ -1,7 +1,7 @@
 """package_updates.py KIND CLIENTS TURNS NAME=PROGRAM[,ENV=VALUE...]...   One-row UPDATEs on 1 million rows, server on 2 CPUs, 8 GiB.
 KIND saved: load, finished checkpoint, UPDATEs, kill, start. loaded: the same without the checkpoint. killed: load, kill, start.
 Loopback, made-up data, one fresh server per turn. Checks count and sum before and after the kill."""
-import collections, json, multiprocessing as mp, os, random, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import bisect, collections, datetime, json, multiprocessing as mp, os, random, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 KIND, USERS, TURNS = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); assert KIND in ("saved", "loaded", "killed")
 sides = [(a.split("=", 1)[0], a.split("=", 1)[1].split(",")) for a in sys.argv[4:]]
 ROWS, SECONDS, CLIENTS, WIRE, HTTP = 1000000, 60, 8, 45798, 45796
@@ -28,6 +28,21 @@ def start(red, extra, D, first=None):
         try: w = Wire(); w.s.settimeout(300); first and w.query(frame(first)); return p, w, time.time() - t
         except (OSError, EOFError, RuntimeError): time.sleep(.02)
     raise RuntimeError("no start: " + open(D + "/log", errors="replace").read()[-600:])
+def beside(text, seen):
+    """The slowest 1% of the UPDATEs that ran beside a checkpoint, and of the others."""
+    spans = []
+    for l in text.splitlines():
+        kind = r"\belapsed_ms" if "background checkpoint completed" in l else r"\bheld_ms" if "checkpoint held writers" in l else None
+        at, ms = re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?", l), kind and re.search(kind + r'"?[=:] *(\d+)', l)
+        if at and ms: end = datetime.datetime.fromisoformat((at[0] + ".0")[:26] if "." not in at[0] else at[0][:26].ljust(26, "0")).replace(tzinfo=datetime.timezone.utc).timestamp(); spans.append((end - int(ms[1]) / 1000, end))
+    joined = []
+    for a, b in sorted(spans):
+        if joined and a <= joined[-1][1]: joined[-1][1] = max(b, joined[-1][1])
+        else: joined.append([a, b])
+    starts = [a for a, _ in joined]; sides = {True: [], False: []}
+    for at, x in seen: k = bisect.bisect_right(starts, at + x) - 1; sides[k >= 0 and joined[k][1] >= at].append(x)
+    p = lambda v, q: round(sorted(v)[len(v) * q // 100] * 1e3, 1) if v else None
+    return dict(checkpoint_s=round(sum(b - a for a, b in joined), 1), checkpoint_spans=len(joined), beside_n=len(sides[True]), beside_p50_ms=p(sides[True], 50), beside_p99_ms=p(sides[True], 99), else_n=len(sides[False]), else_p50_ms=p(sides[False], 50), else_p99_ms=p(sides[False], 99))
 def total(w): m = re.search(rb'"total":\s*(\d+)', w.query(frame("SELECT SUM(n) AS total FROM t"))); c = re.search(rb'"counted":\s*(\d+)', w.query(frame("SELECT COUNT(*) AS counted FROM t"))); return int(c[1]) if c else None, int(m[1]) if m else None
 def turn(number, name, red, extra):
     D = tempfile.mkdtemp(prefix="trial-", dir="/tmp"); p = None; many = []
@@ -47,7 +62,7 @@ def turn(number, name, red, extra):
         text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read()[mark:]); held = [int(x) for x in re.findall(r"checkpoint held writers.*?held_ms=(\d+)", text)]; copies = len(re.findall("whole collection", text)); wal = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(D) for f in fs if "wal" in f.lower()) >> 20
         p.kill(); p.wait(); p, w, again = start(red, extra, D, "SELECT n FROM t WHERE id = 7"); after = total(w)
         good = before == after == (ROWS, n)
-        print("PACKAGE", json.dumps(dict(kind=KIND, clients=users, turn=number, program=name, updates_per_s=round(n / SECONDS), per_10_s=[tens[k] // 10 for k in range(SECONDS // 10)], wait_p50_ms=round(lat[len(lat) // 2] * 1e3, 2), wait_p99_ms=round(lat[len(lat) * 99 // 100] * 1e3, 1), longest=[(round(x * 1e3), round(at - end + SECONDS, 1)) for x, at in worst], checkpoints=len(held), held_ms_mean=round(sum(held) / max(1, len(held))), held_ms_max=max(held, default=0), copies=copies, kb_per_update=round(wrote / max(1, n) / 1024, 1), cpu_us=round(used * 1e6 / max(1, n)), rss_mib=rss, peak_mib=top, load_s=round(loaded, 1), first_save_s=round(saved, 1), log_mib=wal, start_after_kill_s=round(again, 2), before=before, after=after, right=good)), flush=True)
+        print("PACKAGE", json.dumps(dict(kind=KIND, clients=users, turn=number, program=name, updates_per_s=round(n / SECONDS), per_10_s=[tens[k] // 10 for k in range(SECONDS // 10)], wait_p50_ms=round(lat[len(lat) // 2] * 1e3, 2), wait_p99_ms=round(lat[len(lat) * 99 // 100] * 1e3, 1), longest=[(round(x * 1e3), round(at - end + SECONDS, 1)) for x, at in worst], checkpoints=len(held), held_ms_mean=round(sum(held) / max(1, len(held))), held_ms_max=max(held, default=0), copies=copies, kb_per_update=round(wrote / max(1, n) / 1024, 1), cpu_us=round(used * 1e6 / max(1, n)), rss_mib=rss, peak_mib=top, load_s=round(loaded, 1), first_save_s=round(saved, 1), log_mib=wal, start_after_kill_s=round(again, 2), **beside(text, seen), before=before, after=after, right=good)), flush=True)
         return good
     except Exception as e:
         print("PACKAGEFAIL", number, name, repr(e)[:700], flush=True); return False
