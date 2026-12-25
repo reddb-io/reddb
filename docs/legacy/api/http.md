@@ -242,6 +242,8 @@ is the source collection, and `kind` is one of `row`, `document`, `kv`, `node`,
 `edge`, or `vector`. Older public identifier names such as `_entity_id`
 and `entity_id` are not part of the public response shape.
 
+The bulk endpoints store every item of the list or, if one is refused, none.
+
 ### Bulk Insert Performance
 
 The `/collections/{name}/bulk/rows` endpoint uses a fast path with single-lock batching when the paged storage engine is active. For maximum throughput from non-Rust clients, prefer bulk endpoints over individual row inserts.
