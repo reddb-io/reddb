@@ -445,10 +445,12 @@ impl<'rt> MutationEngine<'rt> {
                 &rows,
                 self.store.config().auto_index_id,
             );
+        let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
+        self.runtime.check_memory_line(&collection, growth_bytes)?;
         let _reservation = self.runtime.admit_non_evictable_growth_lazy(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             || format!("insert into {collection}"),
-            growth_bytes.saturating_add(index_growth_bytes),
+            growth_bytes,
         )?;
 
         self.maybe_auto_index_id_for_schema(&collection, &schema);
@@ -955,12 +957,14 @@ impl<'rt> MutationEngine<'rt> {
             rows.iter().map(|row| row.fields.as_slice()),
             self.store.config().auto_index_id,
         );
+        let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
+        self.runtime.check_memory_line(&collection, growth_bytes)?;
         // Reserve rows and every affected index together before either the
         // single-row or batch kernel can publish data or create idx_id.
         let _reservation = self.runtime.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             &format!("insert into {collection}"),
-            growth_bytes.saturating_add(index_growth_bytes),
+            growth_bytes,
         )?;
 
         #[cfg(test)]
