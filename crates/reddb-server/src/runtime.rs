@@ -2196,6 +2196,7 @@ mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
 pub(crate) mod chunk_list;
+pub(crate) mod closed_rows;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;
@@ -2240,6 +2241,7 @@ mod impl_core_result_cache_scopes;
 mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
+pub(crate) mod insert_table_lock;
 mod row_reservation;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
@@ -2333,6 +2335,7 @@ mod index_rights;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
+pub(crate) mod lock_order;
 #[cfg(test)]
 mod repair_secrets_tests;
 #[cfg(test)]
@@ -2351,6 +2354,8 @@ mod startup_io_budget;
 pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
 #[cfg(test)]
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
+#[cfg(test)]
+mod closed_rows_tests;
 #[cfg(test)]
 mod cold_keyed_models;
 #[cfg(test)]
@@ -2398,6 +2403,10 @@ mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
+#[cfg(test)]
+mod transaction_index_tests;
+#[cfg(test)]
+mod transaction_writers_tests;
 pub use mvcc_lifecycle::OpenXid;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
@@ -2480,7 +2489,7 @@ pub mod turbo_crash_inject;
 mod undone_writers_tests;
 mod unique_index_admission;
 #[cfg(test)]
-pub(crate) use unique_index_admission::{KEY_IS_FREE, SAVED_KEYS_READ};
+pub(crate) use unique_index_admission::{KEY_IS_FREE, ROWS_UNLOCKED, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;

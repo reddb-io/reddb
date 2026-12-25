@@ -17,12 +17,15 @@ pub(crate) struct AutocommitUpdate {
 }
 
 impl AutocommitUpdate {
-    /// An autocommit update of rows of `collection` and of nothing else.
+    /// An autocommit update of the row version `closes` of `collection` and of
+    /// nothing else.
     pub(crate) fn new(
         manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
         collection: &str,
+        closes: Option<EntityId>,
     ) -> Arc<Self> {
-        let xid = manager.begin_cache_coherent_update_in(collection);
+        let xid = manager.begin_cache_coherent_listed_in(collection);
+        manager.will_close(xid, collection, closes);
         Arc::new(Self {
             manager,
             xid,

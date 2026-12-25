@@ -1838,6 +1838,7 @@ impl RedDBRuntime {
         }
         // At boot only the maximum advances the allocator and retires reserved slots.
         snapshot_manager.observe_committed_xid(high_water_mark);
+        snapshot_manager.opened();
         if base_high_water_mark.is_none() {
             store.remember_startup_xid_high_water_mark(
                 snapshot_manager.peek_next_xid().saturating_sub(1),
@@ -1891,8 +1892,9 @@ impl RedDBRuntime {
     /// the collection was never created (e.g. a `DROP MATERIALIZED
     /// VIEW IF EXISTS v` against an unknown name).
     pub(crate) fn drop_materialized_view_backing(&self, name: &str) -> RedDBResult<()> {
+        let locks = self.locks_to_change(name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         if store.get_collection(name).is_none() {
             return Ok(());
         }

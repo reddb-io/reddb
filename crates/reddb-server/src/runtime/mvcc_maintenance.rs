@@ -1508,8 +1508,11 @@ mod tests {
         };
 
         // Four hundred rows of one table and a hundred of another, updated
-        // and deleted: the commit looks for other versions of those rows with
-        // one walk of each table, not one for each row.
+        // and deleted. Meanwhile somebody else changes other rows of one of
+        // them, and an index is built on the other, which counts as a change
+        // that nobody listed: the commit looks for other versions of its rows
+        // with one walk of that table, not one for each row, and with none of
+        // the first.
         set_current_connection_id(41);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1521,9 +1524,20 @@ mod tests {
         runtime
             .execute_query("UPDATE audit SET grp = 1 WHERE id < 100")
             .unwrap();
+        set_current_connection_id(42);
+        for change in [
+            "UPDATE ledger SET grp = 0 WHERE id = 400",
+            "UPDATE ledger SET grp = 0 WHERE id > 400 AND id < 420",
+            "DELETE FROM ledger WHERE id = 499",
+            "INSERT INTO ledger (id, grp) VALUES (600, 0)",
+        ] {
+            runtime.execute_query(change).unwrap();
+        }
+        runtime.snapshot_manager().index_built("audit");
+        set_current_connection_id(41);
         let before = walks();
         runtime.execute_query("COMMIT").unwrap();
-        assert_eq!(walks() - before, 2, "one walk for each written table");
+        assert_eq!(walks() - before, 1, "one walk of `audit`");
         set_current_connection_id(42);
         assert_eq!(
             count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 1"),
@@ -1564,6 +1578,136 @@ mod tests {
         set_current_connection_id(42);
         assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 7"), "1");
         assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 8"), "0");
+    }
+
+    /// Two transactions change the same row, each finding it in another way.
+    /// The second one is refused, whether or not the list of closed versions
+    /// can tell its commit about the first and whether or not the versions are
+    /// still in memory.
+    #[test]
+    fn the_second_writer_of_a_row_is_refused_whatever_way_it_found_it() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
+        const FIRST: u64 = 51;
+        const SECOND: u64 = 52;
+        const OTHER: u64 = 53;
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("writers.rdb"))
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        runtime.stop_background_tasks_for_test();
+        let on = |connection: u64, query: &str| {
+            set_current_connection_id(connection);
+            runtime.execute_query(query)
+        };
+        on(
+            OTHER,
+            "CREATE TABLE pairs (id INTEGER PRIMARY KEY, code INTEGER, name TEXT, n INTEGER)",
+        )
+        .unwrap();
+        on(OTHER, "CREATE INDEX pairs_code ON pairs (code) USING BTREE").unwrap();
+        let values = (0..600)
+            .map(|id| format!("({id}, {id}, 'row {id}', 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        on(
+            OTHER,
+            &format!("INSERT INTO pairs (id, code, name, n) VALUES {values}"),
+        )
+        .unwrap();
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Between {
+            Nothing,
+            /// Counts as a change that nobody listed.
+            IndexBuilt,
+            Checkpoint,
+        }
+        // The primary key, another index, and a read of the whole table.
+        let ways = |row: usize| {
+            [
+                format!("id = {row}"),
+                format!("code = {row}"),
+                format!("name = 'row {row}'"),
+            ]
+        };
+        let walks = || COMMIT_CONFLICT_WALKS.with(|walks| walks.get());
+        let (mut row, mut commits) = (0, 0);
+        for between in [Between::Nothing, Between::IndexBuilt, Between::Checkpoint] {
+            for first_way in 0..3 {
+                for second_way in 0..3 {
+                    // The first writer is a statement without a transaction, a
+                    // transaction that ends before the second one writes, or
+                    // one that ends after it.
+                    for first in ["statement", "delete", "ended", "open"] {
+                        row += 1;
+                        let case = format!(
+                            "row {row}, {between:?}, first {first} by way {first_way}, \
+                             second by way {second_way}"
+                        );
+                        let mut change =
+                            format!("UPDATE pairs SET n = 1 WHERE {}", ways(row)[first_way]);
+                        if first == "delete" {
+                            change = format!("DELETE FROM pairs WHERE {}", ways(row)[first_way]);
+                        }
+                        on(SECOND, "BEGIN").unwrap();
+                        let in_transaction = matches!(first, "ended" | "open");
+                        if in_transaction {
+                            on(FIRST, "BEGIN").unwrap();
+                        }
+                        on(FIRST, &change).unwrap_or_else(|error| panic!("{case}: {error}"));
+                        if first == "ended" {
+                            on(FIRST, "COMMIT").unwrap();
+                        }
+                        match between {
+                            Between::Nothing => {}
+                            Between::IndexBuilt => runtime.snapshot_manager().index_built("pairs"),
+                            Between::Checkpoint => {
+                                set_current_connection_id(OTHER);
+                                runtime.checkpoint().unwrap();
+                            }
+                        }
+                        let second = on(
+                            SECOND,
+                            &format!("UPDATE pairs SET n = 2 WHERE {}", ways(row)[second_way]),
+                        );
+                        if first == "open" {
+                            on(FIRST, "COMMIT").unwrap();
+                        }
+                        let refused = match second {
+                            Err(error) => error.to_string(),
+                            Ok(_) => {
+                                let before = walks();
+                                let end = on(SECOND, "COMMIT");
+                                commits += 1;
+                                assert_eq!(walks() - before, 1, "{case}: no walk");
+                                match end {
+                                    Err(error) => error.to_string(),
+                                    Ok(_) => panic!("{case}: both changes were stored"),
+                                }
+                            }
+                        };
+                        assert!(refused.contains("conflict"), "{case}: {refused}");
+                        let _ = on(SECOND, "ROLLBACK");
+                        for way in ways(row) {
+                            let found = on(OTHER, &format!("SELECT n FROM pairs WHERE {way}"))
+                                .unwrap()
+                                .result
+                                .records
+                                .iter()
+                                .map(|record| record.get("n").unwrap().display_string())
+                                .collect::<Vec<_>>();
+                            let expected: &[&str] = if first == "delete" { &[] } else { &["1"] };
+                            assert_eq!(found, expected, "{case}, read by {way}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(row, 108);
+        assert!(commits > 0, "no second writer came as far as its COMMIT");
     }
 
     #[test]

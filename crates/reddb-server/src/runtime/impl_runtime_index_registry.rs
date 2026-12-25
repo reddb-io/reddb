@@ -222,6 +222,7 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(table) else {
             return Ok(());
         };
+        self.snapshot_manager().index_built(table);
         self.restore_index_collection(table, &manager, registered)?;
         self.invalidate_plan_cache();
         Ok(())
