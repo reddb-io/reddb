@@ -229,6 +229,11 @@ pub(crate) struct PreparedPrimary {
 }
 
 impl PreparedPrimary {
+    /// Whether it copied collections, which others may wait for.
+    pub(crate) fn has_copies(&self) -> bool {
+        !self.collections.is_empty()
+    }
+
     pub(super) fn get(&self, collection: &str) -> Option<&PreparedCollection> {
         self.collections.get(collection)
     }
@@ -3993,6 +3998,67 @@ mod tests {
             );
             run_with_server_stack(move || assert_later_rows(&path, stop));
         }
+    }
+
+    /// A transaction that used up the memory took the checkpoint itself at its
+    /// COMMIT, and copied the whole table with every writer waiting: 34 and 57
+    /// seconds with 3,900,000 and 6,800,000 rows.
+    #[test]
+    fn a_commit_that_uses_up_the_memory_leaves_the_copy_to_the_worker() {
+        run_with_server_stack(|| {
+            const ROWS: i64 = 80_000;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("memory.rdb");
+            let options = RedDBOptions::persistent(path.clone())
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_auto_checkpoint(0);
+            {
+                let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+                table_with_rows(&rt, "t", 1_000);
+                rt.checkpoint().expect("first copy");
+                let store = rt.db().store();
+                let limit = store.config().resident_memory_bytes_max.expect("a limit");
+                let staged = store.paced_primary_telemetry().staged_collections;
+                let text = "x".repeat(300);
+                rt.execute_query("BEGIN").expect("begin");
+                for first in (1_000..ROWS).step_by(1_000) {
+                    let rows: Vec<String> = (first..first + 1_000)
+                        .map(|id| format!("({id}, 1, '{text}')"))
+                        .collect();
+                    rt.execute_query(&format!(
+                        "INSERT INTO t (id, grp, val) VALUES {}",
+                        rows.join(",")
+                    ))
+                    .expect("insert");
+                }
+                assert!(
+                    store.segment_memory_bytes() >= limit / 4 * 3,
+                    "{} of {limit} bytes: no checkpoint is due by memory",
+                    store.segment_memory_bytes()
+                );
+                copied_in_hold();
+                rt.execute_query("COMMIT").expect("commit");
+                assert_eq!(
+                    copied_in_hold(),
+                    Vec::<String>::new(),
+                    "the COMMIT copied the table itself"
+                );
+                assert!(store.wait_for_expected_copies(Duration::from_secs(120)));
+                assert!(store.paced_primary_telemetry().staged_collections > staged);
+                assert!(
+                    store.segment_memory_bytes() < limit / 4 * 3,
+                    "the copy made no room"
+                );
+                assert_rows(&rt, "t", ROWS);
+                rt.graceful_shutdown(false).expect("shutdown");
+            }
+            let rt = open_disk_runtime(&path);
+            assert_rows(&rt, "t", ROWS);
+            rt.checkpoint().expect("checkpoint reopened");
+            drop(rt);
+            assert_scrub_clean(&path, "a copy for a COMMIT without memory");
+        });
     }
 
     #[test]
