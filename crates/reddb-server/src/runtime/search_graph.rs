@@ -2455,6 +2455,26 @@ mod tests {
             format!("INSERT INTO g EDGE (label, from, to, weight) VALUES ('{label}', 'seed', '{to}', 1.0)")
         };
         execute(&runtime, &edge("cut", "again"));
+        let shown = |runtime: &RedDBRuntime, sql: &str, column: &str| -> Vec<String> {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .result
+                .records
+                .iter()
+                .map(|row| match row.get(column).expect(column) {
+                    Value::Text(text) => text.to_string(),
+                    other => other.display_string(),
+                })
+                .collect()
+        };
+        let rows_with = |runtime: &RedDBRuntime, label: &str| {
+            let rows = shown(runtime, "SELECT label FROM g", "label");
+            rows.iter().filter(|row| *row == label).count()
+        };
+        for label in ["seed", "near", "gone", "again", "cut"] {
+            assert_eq!(rows_with(&runtime, label), 1, "{label} at the start");
+        }
         for (changes, end) in [
             (
                 [
@@ -2481,39 +2501,34 @@ mod tests {
             execute(&runtime, end);
             clear_current_connection_id();
         }
+        let check_hidden = |runtime: &RedDBRuntime, labels: &[&str], when: &str| {
+            for &hidden in labels {
+                assert_eq!(rows_with(runtime, hidden), 0, "{hidden} {when}");
+                let error = match runtime.execute_query(&edge("never", hidden)) {
+                    Ok(_) => panic!("an edge leads to {hidden} {when}"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    error.contains("no graph node with label"),
+                    "{hidden} {when}: {error}"
+                );
+            }
+        };
+        let ended = ["gone", "undone", "cut", "open"];
+        check_hidden(&runtime, &ended, "after the transactions");
+        check_hidden(&runtime, &["again"], "after the transactions");
         // The label is free again, and leads to the new node only.
         insert_nodes(&runtime, "g", &["again"]);
         execute(&runtime, &edge("step", "again"));
 
         let check = |runtime: &RedDBRuntime, when: &str| {
-            let shown = |sql: &str, column: &str| {
-                let mut shown: Vec<_> = runtime
-                    .execute_query(sql)
-                    .unwrap_or_else(|error| panic!("{when}, {sql}: {error}"))
-                    .result
-                    .records
-                    .iter()
-                    .map(|row| row.get(column).expect(column).display_string())
-                    .collect();
-                shown.sort();
-                shown
-            };
-            let rows = shown("SELECT label FROM g", "label");
-            for hidden in ["gone", "undone", "cut", "open"] {
-                assert!(!rows.iter().any(|row| row == hidden), "{when}: {rows:?}");
-                let answer = runtime.execute_query(&edge("never", hidden));
-                let error = answer.expect_err(hidden).to_string();
-                assert!(
-                    error.contains("no graph node with label"),
-                    "{when}: {error}"
-                );
-            }
+            check_hidden(runtime, &ended, when);
             for seen in ["seed", "near", "again"] {
-                let count = rows.iter().filter(|row| *row == seen).count();
-                assert_eq!(count, 1, "{when}: {rows:?}");
+                assert_eq!(rows_with(runtime, seen), 1, "{seen} {when}");
             }
-            let count = shown("SELECT COUNT(*) AS n FROM g", "n");
-            assert_eq!(count, [rows.len().to_string()], "{when}: {rows:?}");
+            let rows = shown(runtime, "SELECT label FROM g", "label").len();
+            let count = shown(runtime, "SELECT COUNT(*) AS n FROM g", "n");
+            assert_eq!(count, [rows.to_string()], "{when}");
             assert_eq!(expanded(runtime, 20), ["again", "near"], "{when}");
             execute(runtime, &edge("step", "again"));
             execute(runtime, &edge("step", "near"));
