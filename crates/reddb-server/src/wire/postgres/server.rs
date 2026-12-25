@@ -24,6 +24,7 @@ use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor, MAX_REPLANS,
     NEEDS_REPLAN,
 };
+use crate::runtime::session_isolation::{parse_isolation_command, parse_level, IsolationCommand};
 use crate::runtime::RedDBRuntime;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use reddb_rql::ast::QueryExpr;
@@ -727,6 +728,26 @@ where
     };
     let default_transaction_read_only =
         parse_pg_bool_setting(params.get("default_transaction_read_only"));
+    let default_isolation = match params
+        .get("default_transaction_isolation")
+        .map(parse_level)
+        .transpose()
+    {
+        Ok(level) => level,
+        Err(error) => {
+            let message = error.to_string();
+            write_frame(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".into(),
+                    code: classify_sqlstate(&message).into(),
+                    message,
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     let session = Session::register(
         sessions,
         version,
@@ -736,6 +757,7 @@ where
             .as_ref()
             .and_then(|context| context.tenant.clone()),
         default_transaction_read_only,
+        default_isolation,
     )?;
     send_startup_ready(&mut stream, &config, &params, &session).await?;
     use std::future::{poll_fn, Future};
@@ -1264,8 +1286,15 @@ fn plan_statement(
         .is_empty()
         .then(|| MetadataQuery::parse(query))
         .flatten();
+    let isolation = parse_isolation_command(&sql).map_err(|error| {
+        let message = error.to_string();
+        (classify_sqlstate(&message), message)
+    })?;
+    if isolation == Some(IsolationCommand::ResetAll) {
+        return Err(("0A000", "RESET ALL needs the simple query protocol".into()));
+    }
     let plan = (!sql.is_empty() && metadata.is_none()).then(|| {
-        let body = if sets_local_tenant(&sql) {
+        let body = if sets_local_tenant(&sql) || isolation.is_some() {
             // It has no plan of its own. Like this one it returns no rows.
             "BEGIN"
         } else {
@@ -1325,6 +1354,12 @@ fn plan_statement(
                     });
             })
         });
+    }
+    if let Some(name) = isolation.and_then(IsolationCommand::column) {
+        result_columns = Some(vec![super::returning::column_descriptor(
+            name,
+            PgOid::Text.as_u32(),
+        )]);
     }
     Ok(PgPreparedStatement {
         metadata,
@@ -2142,7 +2177,7 @@ fn execute_pg_query_result(
     if let Some(result) = execute_temporary(runtime, auth_context, sql, params) {
         return result.map_err(|error| error.to_string());
     }
-    if sets_local_tenant(sql) {
+    if sets_local_tenant(sql) || !matches!(parse_isolation_command(sql), Ok(None)) {
         return execute_with_pg_auth_context(auth_context, || {
             runtime
                 .execute_query(sql)
@@ -3264,7 +3299,26 @@ where
     if super::sql_session::notifications(stream, sql).await? {
         return Ok(());
     }
-    if super::sql_session::settings(stream, runtime, sql).await? {
+    if super::sql_session::settings(stream, runtime, auth_context, sql).await? {
+        return Ok(());
+    }
+    if is_discard_all(sql) {
+        if transaction_status() != TransactionStatus::Idle {
+            send_error(
+                stream,
+                "25001",
+                "DISCARD ALL cannot run inside a transaction block",
+            )
+            .await?;
+            return Ok(());
+        }
+        release_all_statements(prepared);
+        super::sql_session::discard_session(stream).await?;
+        write_frame(
+            stream,
+            &BackendMessage::CommandComplete("DISCARD ALL".into()),
+        )
+        .await?;
         return Ok(());
     }
     if let Some(tag) = pg_session_compat_command_tag(sql) {
@@ -3346,6 +3400,24 @@ where
     Ok(())
 }
 
+fn release_all_statements(prepared: &mut SimplePrepared<'_>) {
+    for statement in std::mem::take(prepared.statements).into_values() {
+        release_prepared_if_unreferenced(
+            prepared.registry,
+            statement.plan.prepared_id,
+            prepared.statements,
+            prepared.portals,
+        );
+    }
+}
+
+/// Connection pools send it before another client gets the connection.
+fn is_discard_all(sql: &str) -> bool {
+    let mut words = sql.trim_end_matches(';').split_ascii_whitespace();
+    let mut next = |word: &str| words.next().is_some_and(|w| w.eq_ignore_ascii_case(word));
+    next("DISCARD") && next("ALL") && words.next().is_none()
+}
+
 async fn sql_prepared_command<S: AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &RedDBRuntime,
@@ -3387,14 +3459,7 @@ async fn sql_prepared_command<S: AsyncWrite + Unpin>(
             Token::Ident(name) => name.to_ascii_lowercase(),
             Token::QuotedIdent(name) => name.clone(),
             Token::All if command == "DEALLOCATE" && rest.is_empty() => {
-                for statement in std::mem::take(prepared.statements).into_values() {
-                    release_prepared_if_unreferenced(
-                        prepared.registry,
-                        statement.plan.prepared_id,
-                        prepared.statements,
-                        prepared.portals,
-                    );
-                }
+                release_all_statements(prepared);
                 return Ok(None);
             }
             _ => return Err(invalid()),
@@ -3708,7 +3773,7 @@ fn insert_conflict_columns(
     })
 }
 
-async fn emit_success_result<S>(
+pub(super) async fn emit_success_result<S>(
     stream: &mut S,
     catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &crate::runtime::RuntimeQueryResult,
@@ -3775,6 +3840,7 @@ where
 #[derive(Debug, Clone, Copy)]
 enum RowPortalCommand {
     Select,
+    Show,
     Insert,
     Update,
     Delete,
@@ -3784,6 +3850,7 @@ impl RowPortalCommand {
     fn tag(self, rows: usize) -> String {
         match self {
             Self::Select => format!("SELECT {rows}"),
+            Self::Show => "SHOW".into(),
             Self::Insert => format!("INSERT 0 {rows}"),
             Self::Update => format!("UPDATE {rows}"),
             Self::Delete => format!("DELETE {rows}"),
@@ -3910,6 +3977,7 @@ where
             "insert" => RowPortalCommand::Insert,
             "update" => RowPortalCommand::Update,
             "delete" => RowPortalCommand::Delete,
+            _ if result.statement == "show_setting" => RowPortalCommand::Show,
             _ => RowPortalCommand::Select,
         };
         write_frame(
@@ -3952,6 +4020,7 @@ fn result_returns_rows(result: &crate::runtime::RuntimeQueryResult) -> bool {
 
 fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
     match result.statement_type {
+        "select" if result.statement == "show_setting" => "SHOW".into(),
         "select" => format!("SELECT {}", result.result.records.len()),
         "insert" => format!("INSERT 0 {}", result.affected_rows),
         "update" => format!("UPDATE {}", result.affected_rows),
@@ -3960,7 +4029,8 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
         "create table as populated" => format!("SELECT {}", result.affected_rows),
         "rollback_to_savepoint" => "ROLLBACK".into(),
         "release_savepoint" => "RELEASE".into(),
-        "set_local_tenant" | "set_config" | "set_secret" | "set_kv" => "SET".into(),
+        "set_local_tenant" | "set_config" | "set_secret" | "set_kv" | "set_setting" => "SET".into(),
+        "reset_settings" => "RESET".into(),
         other => other.to_uppercase(),
     }
 }
@@ -4334,6 +4404,12 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
         code
     } else if detail.starts_with("temporary tables do not support ") {
         "0A000"
+    } else if detail.starts_with("invalid value for parameter ") {
+        "22023"
+    } else if detail.starts_with("set local ")
+        && detail.ends_with(" requires an active transaction")
+    {
+        "25P01"
     } else if detail.starts_with("foreign key violation:") {
         "23503"
     } else if detail.starts_with("cannot insert a non-default value into identity column '")
@@ -4769,6 +4845,203 @@ mod tests {
         );
         write_frontend_frame(&mut client, b'X', Vec::new()).await;
         connection.await.expect("task").expect("connection");
+    }
+
+    #[tokio::test]
+    async fn pg_session_isolation_is_kept_until_the_session_is_reset() {
+        async fn connect(
+            runtime: &Arc<RedDBRuntime>,
+            params: &[(&str, &str)],
+        ) -> (
+            tokio::io::DuplexStream,
+            Vec<(u8, Vec<u8>)>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let (server, mut client) = tokio::io::duplex(64 * 1024);
+            let runtime = Arc::clone(runtime);
+            let handle = tokio::spawn(async move {
+                handle_connection(
+                    server,
+                    runtime,
+                    Arc::new(PgWireConfig::default()),
+                    None,
+                    Arc::new(Mutex::new(Sessions::default())),
+                )
+                .await
+                .unwrap();
+            });
+            write_startup_params(&mut client, params).await;
+            let mut frames = Vec::new();
+            while !matches!(frames.last(), Some((b'Z' | b'E', _))) {
+                frames.push(read_backend_frame(&mut client).await);
+            }
+            (client, frames, handle)
+        }
+        async fn query(client: &mut tokio::io::DuplexStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+            write_frontend_frame(client, b'Q', cstring_body(sql)).await;
+            read_until_ready(client).await
+        }
+        async fn done(client: &mut tokio::io::DuplexStream, sql: &str, tag: &str) {
+            let frames = query(client, sql).await;
+            assert!(
+                frames.contains(&(b'C', cstring_body(tag))),
+                "{sql}: {frames:?}"
+            );
+        }
+        async fn refused(client: &mut tokio::io::DuplexStream, sql: &str, code: &str) {
+            let frames = query(client, sql).await;
+            let error = frames.iter().find(|(tag, _)| *tag == b'E').expect(sql);
+            let text = String::from_utf8_lossy(&error.1).into_owned();
+            assert!(text.contains(&format!("C{code}")), "{sql}: {text}");
+        }
+        /// The one text value of the answer.
+        fn value(frames: &[(u8, Vec<u8>)]) -> String {
+            let row = frames.iter().find(|(tag, _)| *tag == b'D').expect("a row");
+            String::from_utf8(row.1[6..].to_vec()).unwrap()
+        }
+        async fn show(client: &mut tokio::io::DuplexStream, name: &str) -> String {
+            let frames = query(client, &format!("SHOW {name}")).await;
+            assert!(frames.contains(&(b'C', cstring_body("SHOW"))), "{frames:?}");
+            value(&frames)
+        }
+        /// The level of a transaction that a plain `BEGIN` starts.
+        async fn begins(client: &mut tokio::io::DuplexStream) -> String {
+            done(client, "BEGIN", "BEGIN").await;
+            let level = show(client, "transaction_isolation").await;
+            done(client, "ROLLBACK", "ROLLBACK").await;
+            level
+        }
+        async fn extended(client: &mut tokio::io::DuplexStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+            write_frontend_frame(client, b'P', parse_body("", sql, &[])).await;
+            write_frontend_frame(client, b'B', bind_body("", "", &[], &[], &[])).await;
+            write_frontend_frame(client, b'D', describe_body(b'P', "")).await;
+            write_frontend_frame(client, b'E', execute_body("", 0)).await;
+            write_frontend_frame(client, b'S', Vec::new()).await;
+            read_until_ready(client).await
+        }
+
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        let (mut client, _, task) = connect(&runtime, &[("user", "reddb")]).await;
+        let (mut other, _, other_task) = connect(
+            &runtime,
+            &[
+                ("user", "reddb"),
+                ("default_transaction_isolation", "serializable"),
+            ],
+        )
+        .await;
+        let c = &mut client;
+        assert_eq!(
+            show(c, "default_transaction_isolation").await,
+            "repeatable read"
+        );
+        assert_eq!(begins(c).await, "repeatable read");
+
+        done(
+            c,
+            "SET default_transaction_isolation = 'read committed'",
+            "SET",
+        )
+        .await;
+        assert_eq!(
+            show(c, "default_transaction_isolation").await,
+            "read committed"
+        );
+        assert_eq!(show(c, "transaction_isolation").await, "read committed");
+        assert_eq!(begins(c).await, "read committed");
+        assert_eq!(begins(&mut other).await, "serializable");
+        refused(c, "SET default_transaction_isolation = 'chaos'", "22023").await;
+        refused(
+            c,
+            "SET LOCAL default_transaction_isolation = 'serializable'",
+            "25P01",
+        )
+        .await;
+        assert_eq!(begins(c).await, "read committed");
+
+        // A rolled back change is no change, and a failed transaction makes none.
+        let serializable =
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE";
+        done(c, "BEGIN", "BEGIN").await;
+        done(c, serializable, "SET").await;
+        assert_eq!(show(c, "transaction_isolation").await, "read committed");
+        done(c, "ROLLBACK", "ROLLBACK").await;
+        assert_eq!(begins(c).await, "read committed");
+        done(c, "BEGIN", "BEGIN").await;
+        refused(c, "RESET ALL", "0A000").await;
+        refused(c, serializable, "25P02").await;
+        done(c, "ROLLBACK", "ROLLBACK").await;
+        done(c, serializable, "SET").await;
+        assert_eq!(begins(c).await, "serializable");
+        done(c, "RESET default_transaction_isolation", "RESET").await;
+        assert_eq!(begins(c).await, "repeatable read");
+
+        // The extended protocol, which most drivers use.
+        let frames = extended(c, "SET default_transaction_isolation TO 'read committed'").await;
+        assert!(frames.contains(&(b'n', Vec::new())), "{frames:?}");
+        assert!(frames.contains(&(b'C', cstring_body("SET"))), "{frames:?}");
+        let frames = extended(c, "SHOW default_transaction_isolation").await;
+        assert!(frames.iter().any(|(tag, _)| *tag == b'T'), "{frames:?}");
+        assert!(frames.contains(&(b'C', cstring_body("SHOW"))), "{frames:?}");
+        assert_eq!(value(&frames), "read committed");
+        assert_eq!(begins(c).await, "read committed");
+        let frames = extended(c, "SET default_transaction_isolation TO 'chaos'").await;
+        assert!(frames.iter().any(|(tag, _)| *tag == b'E'), "{frames:?}");
+
+        // A pool gives the connection to its next client: nothing is left.
+        done(c, "SET application_name = 'first'", "SET").await;
+        done(c, "PREPARE one AS SELECT 1", "PREPARE").await;
+        done(c, "CREATE TEMP TABLE scratch (n INT)", "CREATE TABLE").await;
+        done(c, "BEGIN", "BEGIN").await;
+        refused(c, "DISCARD ALL", "25001").await;
+        done(c, "ROLLBACK", "ROLLBACK").await;
+        let frames = query(c, "DISCARD ALL;").await;
+        assert!(
+            frames.contains(&(b'C', cstring_body("DISCARD ALL"))),
+            "{frames:?}"
+        );
+        assert!(
+            frames.contains(&(b'S', b"application_name\0\0".to_vec())),
+            "{frames:?}"
+        );
+        assert_eq!(begins(c).await, "repeatable read");
+        refused(c, "EXECUTE one", "26000").await;
+        done(c, "PREPARE one AS SELECT 1", "PREPARE").await;
+        let frames = query(c, "SELECT n FROM scratch").await;
+        assert!(frames.iter().any(|(tag, _)| *tag == b'E'), "{frames:?}");
+        done(
+            c,
+            "SET default_transaction_isolation = 'serializable'",
+            "SET",
+        )
+        .await;
+        done(c, "RESET ALL", "RESET").await;
+        assert_eq!(begins(c).await, "repeatable read");
+
+        // `RESET` goes back to what the client asked for when it connected.
+        let o = &mut other;
+        for reset in ["RESET ALL", "DISCARD ALL"] {
+            done(
+                o,
+                "SET default_transaction_isolation = 'read committed'",
+                "SET",
+            )
+            .await;
+            assert_eq!(begins(o).await, "read committed");
+            query(o, reset).await;
+            assert_eq!(begins(o).await, "serializable", "{reset}");
+        }
+        let wrong = [
+            ("user", "reddb"),
+            ("default_transaction_isolation", "chaos"),
+        ];
+        let (_, frames, wrong_task) = connect(&runtime, &wrong).await;
+        assert_eq!(frames.last().unwrap().0, b'E');
+        wrong_task.await.unwrap();
+        for (mut client, task) in [(client, task), (other, other_task)] {
+            write_frontend_frame(&mut client, b'X', Vec::new()).await;
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]

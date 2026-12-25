@@ -6,6 +6,7 @@ use super::protocol::{PgWireError, TransactionStatus, PG_PROTOCOL_V3_2};
 use crate::crypto::{const_time::constant_time_eq, os_random};
 use crate::runtime::query_budget::RequestCancellation;
 use crate::runtime::{execution_context, RedDBRuntime};
+use crate::storage::transaction::IsolationLevel;
 
 #[derive(Default)]
 pub(super) struct Sessions {
@@ -49,6 +50,7 @@ pub(super) struct Session {
     application_name: Mutex<String>,
     initial_read_only: bool,
     read_only: AtomicBool,
+    initial_isolation: Option<IsolationLevel>,
     pub temporary: std::sync::OnceLock<Mutex<crate::runtime::temporary_tables::TemporaryTables>>,
     pub cursors: Mutex<HashMap<String, super::sql_session::SqlCursor>>,
 }
@@ -75,6 +77,7 @@ impl Session {
         application_name: &str,
         tenant: Option<String>,
         default_transaction_read_only: bool,
+        default_isolation: Option<IsolationLevel>,
     ) -> Result<Self, PgWireError> {
         // Runtime transaction IDs are process-wide. Backend PIDs are listener-local.
         static NEXT_PG_CONNECTION: AtomicU64 = AtomicU64::new(0x5047_0000_0000_0000);
@@ -94,17 +97,20 @@ impl Session {
         };
         state.backends.insert(pid, Arc::clone(&backend));
         drop(state);
+        let connection_id = NEXT_PG_CONNECTION.fetch_add(1, Ordering::Relaxed);
+        runtime.begin_with_isolation(connection_id, default_isolation);
         Ok(Self {
             sessions,
             backend,
             pid,
             runtime,
             failed: AtomicBool::new(false),
-            connection_id: NEXT_PG_CONNECTION.fetch_add(1, Ordering::Relaxed),
+            connection_id,
             initial_application_name: application_name.to_owned(),
             application_name: Mutex::new(application_name.to_owned()),
             initial_read_only: default_transaction_read_only,
             read_only: AtomicBool::new(default_transaction_read_only),
+            initial_isolation: default_isolation,
             temporary: Default::default(),
             cursors: Mutex::default(),
         })
@@ -147,6 +153,18 @@ impl Session {
             *name = change.unwrap_or(&self.initial_application_name).to_owned();
         }
         name.clone()
+    }
+
+    /// Drop what the connection has collected, as if it had been closed.
+    pub fn discard(&self) {
+        self.unlisten(None);
+        if let Some(temporary) = self.temporary.get() {
+            *temporary.lock().expect("PG temporary tables") = Default::default();
+        }
+        execution_context::clear_current_tenant();
+        self.runtime.end_connection(self.connection_id);
+        self.runtime
+            .begin_with_isolation(self.connection_id, self.initial_isolation);
     }
 
     pub fn listen(&self, channel: String) -> bool {

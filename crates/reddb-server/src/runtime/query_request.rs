@@ -1085,6 +1085,13 @@ fn check_session_read_only_sql_with_params(
             "cannot switch to read-write mode in a read-only session".to_string(),
         ));
     }
+    // It changes no data. A wrong one gets its own error when it runs.
+    if !matches!(
+        super::session_isolation::parse_isolation_command(inner),
+        Ok(None)
+    ) {
+        return Ok(());
+    }
     if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
         return Ok(());
     }
