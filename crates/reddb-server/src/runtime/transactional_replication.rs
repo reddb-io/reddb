@@ -579,14 +579,16 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Sends the rows that one operation on a versioned queue stored and removed
-    /// as one replica transaction, so that no replica holds half of it.
-    pub(super) fn send_queue_changes(&self, changes: super::vcs_queue::Changes) -> RedDBResult<()> {
+    /// Stages the rows that one operation on a versioned queue stored and removed
+    /// as one replica transaction, so that no replica holds half of it. The
+    /// records are logged together with the rows.
+    pub(super) fn stage_queue_changes(
+        &self,
+        changes: super::vcs_queue::Changes,
+    ) -> RedDBResult<super::vcs_queue::StagedChanges<'_>> {
         use crate::application::entity::metadata_to_json;
         use crate::replication::cdc::server_json_to_wire_json;
-        if changes.is_empty() {
-            return Ok(());
-        }
+        let mut staged = Vec::new();
         let store = self.db().store();
         let replicated = self.primary_replication().is_some();
         let term = self.current_replication_term();
@@ -614,14 +616,13 @@ impl RedDBRuntime {
             } else {
                 (None, None)
             };
-            let lsn = self.inner.cdc.emit(operation, &collection, id.raw(), kind);
-            self.invalidate_result_cache_for_table(&collection);
+            staged.push((operation, collection.clone(), id, kind));
             if !replicated {
                 continue;
             }
             let mut record = ChangeRecord {
                 term,
-                lsn,
+                lsn: 0,
                 timestamp,
                 operation,
                 collection,
@@ -640,8 +641,16 @@ impl RedDBRuntime {
             self.capture_publication(&mut record);
             records.push(record);
         }
+        self.inner
+            .changes_to_announce
+            .fetch_add(staged.len() as u64, Ordering::AcqRel);
+        let staged = super::vcs_queue::StagedChanges {
+            runtime: self,
+            changes: staged,
+        };
         if self.current_xid().is_some() {
-            return self.stage_or_publish_logical_records(records);
+            self.stage_or_publish_logical_records(records)?;
+            return Ok(staged);
         }
         // The encoded transaction is at most twice as large as its records.
         let limit = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024) / 4;
@@ -668,7 +677,8 @@ impl RedDBRuntime {
                 _ => ChangeRecord::for_transaction(0, timestamp, part).with_term(term),
             })
             .collect();
-        self.stage_or_publish_logical_records(records)
+        self.stage_or_publish_logical_records(records)?;
+        Ok(staged)
     }
 
     pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
