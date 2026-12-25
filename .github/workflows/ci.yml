@@ -1,52 +1,34 @@
 name: CI
 on:
   push:
-    branches: [validate/idle-read-time]
+    branches: [validate/clippy-researcher1]
 permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
-  PYTHONIOENCODING: utf8
 jobs:
-  speed:
-    name: Before and after, ${{ matrix.kind }}
+  clippy:
+    name: Clippy, ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {kind: idle, turns: 12, old: "96f1109d46cf7ebeaaa6802c905cda987d6781f1", new: "3c6ed74c1c44e62c299ba0ea62dc6a3fb7f0733f"}
-          - {kind: beside, turns: 4, old: "96f1109d46cf7ebeaaa6802c905cda987d6781f1", new: "3c6ed74c1c44e62c299ba0ea62dc6a3fb7f0733f"}
+          - {name: b838, commit: "3c6ed74c1c44e62c299ba0ea62dc6a3fb7f0733f"}
+          - {name: b822, commit: "6ec2dbb8af9a049deb55e72d57e0197c31d984d7"}
+          - {name: b849, commit: "9ebd67b8ea99ff8416e8233caf4aca4037e73a1f"}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          ref: ${{ matrix.commit }}
+          persist-credentials: false
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           rustup show active-toolchain || rustup toolchain install
-          mkdir "$RUNNER_TEMP/pkg"; cp .github/large.py "$RUNNER_TEMP/pkg/"
-          for x in old=${{ matrix.old }} new=${{ matrix.new }}; do
-            git checkout -q --detach ${x#*=}
-            cargo build --locked --profile release-fast -p reddb-io --bin red
-            cp target/release-fast/red "$RUNNER_TEMP/pkg/red-${x%%=*}"; echo "$x" >> "$RUNNER_TEMP/pkg/source.txt"
-          done
-          cd "$RUNNER_TEMP/pkg" && sha256sum red-* | tee SHA256SUMS
-      - run: |
-          cd "$RUNNER_TEMP/pkg"
-          { lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; free -m | sed -n 2p; df -T . | tail -1; } | tee machine.txt
-          set -o pipefail
-          python3 -u large.py ${{ matrix.kind }} ${{ matrix.turns }} old=$PWD/red-old new=$PWD/red-new 2>&1 | tee result.txt
-          grep -q '^END' result.txt
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: large-${{ matrix.kind }}
-          path: |
-            ${{ runner.temp }}/pkg/*.txt
-            ${{ runner.temp }}/pkg/SHA256SUMS
-          retention-days: 14
+          rustup component add clippy
+          cargo clippy --locked --all -- -D warnings
