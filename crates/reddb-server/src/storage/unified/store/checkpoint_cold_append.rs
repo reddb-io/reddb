@@ -1657,6 +1657,23 @@ impl UnifiedStore {
                         postings.merge_preverified_added(&index.tree, sec_slot, &superseded);
                     }
                 }
+                // A lookup that began before this delta may have come for an
+                // index tree since they were counted. No other one can: the
+                // base has a new revision, and the map of the trees is locked.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if !super::checkpoint_delta::readers_leave(index_wait, || {
+                    keys.secondary.values().any(|index| {
+                        Arc::strong_count(&index.tree) != 1 || index.tree.has_retirement_readers()
+                    })
+                }) {
+                    return super::checkpoint_delta::declined_by_reader(
+                        "a reader holds an index tree",
+                    );
+                }
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_THE_TREES_CHANGE.take() {
+                    hook();
+                }
                 let projecting = std::time::Instant::now();
                 let applied = self.apply_sparse_checkpoint_tree_with(
                     collection,
@@ -1877,6 +1894,9 @@ mod lock_order_tests {
 
 #[cfg(test)]
 thread_local! {
+    /// Runs before this thread's next delta changes the first tree.
+    pub(super) static BEFORE_THE_TREES_CHANGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     /// Runs before this thread's next preparation writes its first pages.
     pub(super) static BEFORE_OVERFLOW_PAGES: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };

@@ -831,6 +831,55 @@ fn lookups_without_a_pause_beside_the_pages_of_checkpoints_find_every_row() {
     check(&open(&path), &workload.rows, "after a restart");
 }
 
+/// A lookup of an index holds no lock that a slice waits for. It waits itself
+/// while the slice changes the trees: on its way down it could come to a page
+/// that was merged into another one.
+#[test]
+fn no_lookup_enters_an_index_while_a_slice_changes_it() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("slices.rdb"));
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.sql("CREATE INDEX scores_payload ON scores (payload)");
+    workload.insert(0..6_000);
+    store.checkpoint().expect("first checkpoint");
+    workload.add(0..3_000, 100);
+
+    let lookup = Arc::new(Mutex::new(None));
+    let hook = {
+        let (paged, lookup) = (store.db().store(), Arc::clone(&lookup));
+        move || {
+            let (name, identity) = {
+                let keys = paged.key_indices.read();
+                let (name, index) = keys["scores"].secondary.iter().next().expect("an index");
+                (name.clone(), index.identity.clone())
+            };
+            let (began, waiting) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                began.send(()).expect("the slice waits");
+                paged
+                    .resolve_secondary_index_unfenced_handles("scores", &name, &identity)
+                    .is_some()
+            });
+            waiting.recv().expect("the lookup began");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!reader.is_finished(), "a lookup beside changing pages");
+            *lookup.lock().expect("lookup") = Some(reader);
+        }
+    };
+    super::checkpoint_cold_append::BEFORE_THE_TREES_CHANGE.set(Some(Box::new(hook)));
+    super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.set(0));
+    store.checkpoint().expect("checkpoint in slices");
+    assert!(super::checkpoint_slices::SLICES_WRITTEN.with(|written| written.get()) > 0);
+    let reader = lookup.lock().expect("lookup").take().expect("a slice");
+    assert!(reader.join().expect("lookup"), "the tree is there again");
+    check(&store, &workload.rows, "after the checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
 /// Run `between` on another thread in the gap after slice `at`.
 fn in_gap(at: usize, between: impl Fn() + Sync + 'static) {
     let mut gap = 0;
