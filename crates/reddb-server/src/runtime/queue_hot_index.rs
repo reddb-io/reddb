@@ -295,7 +295,8 @@ pub(crate) struct PendingSeed {
 /// hot ready index.
 #[derive(Debug)]
 pub(crate) struct ReadySelection {
-    pub ids: Vec<MessageId>,
+    /// `(position, message)` in the order of the queue.
+    pub entries: Vec<(u64, MessageId)>,
     pub has_delayed: bool,
     pub has_ordering_keys: bool,
     /// True when the ready cache had fewer eligible items than requested AND
@@ -853,13 +854,15 @@ impl QueueHotIndex {
 
     /// Select up to `limit` available candidate message IDs from the hot ready
     /// & pending caches in O(limit + skipped). Returns `None` if either cache
-    /// is unseeded.
+    /// is unseeded. `after` is the entry where the previous selection ended: a
+    /// caller that can't take the first messages goes on behind them.
     pub(crate) fn select_available_candidates(
         &self,
         queue: &str,
         side: QueueSide,
         fanout_group: Option<&str>,
         reserved: &HashSet<MessageId>,
+        after: Option<(u64, MessageId)>,
         limit: usize,
     ) -> Option<ReadySelection> {
         let slot = self.queues.read().get(queue).cloned()?;
@@ -867,7 +870,7 @@ impl QueueHotIndex {
         let ready = state.ready.as_ref()?;
         let pending = state.pending.as_ref()?;
 
-        let mut ids = Vec::with_capacity(limit);
+        let mut entries = Vec::with_capacity(limit);
         let is_excluded = |id: MessageId| -> bool {
             if reserved.contains(&id) {
                 return true;
@@ -887,13 +890,14 @@ impl QueueHotIndex {
             }
         };
 
-        let start_bound = match fanout_group.and_then(|g| {
+        let watermark = fanout_group.and_then(|g| {
             pending
                 .group_offsets
                 .get(g)
                 .and_then(|offset| offset.watermark)
-        }) {
-            Some(wm) => Bound::Excluded(wm),
+        });
+        let excluded = |entry: Option<(u64, MessageId)>| match entry {
+            Some(entry) => Bound::Excluded(entry),
             None => Bound::Unbounded,
         };
         let fanout_frontier = if fanout_group.is_some() {
@@ -906,15 +910,15 @@ impl QueueHotIndex {
             QueueSide::Left => {
                 for &(pos, id) in ready
                     .entries
-                    .range((start_bound, Bound::Unbounded))
+                    .range((excluded(watermark.max(after)), Bound::Unbounded))
                     .map(|(k, _)| k)
                 {
                     if fanout_frontier.is_some_and(|f| pos >= f) {
                         break;
                     }
                     if !is_excluded(id) {
-                        ids.push(id);
-                        if ids.len() >= limit {
+                        entries.push((pos, id));
+                        if entries.len() >= limit {
                             break;
                         }
                     }
@@ -923,7 +927,7 @@ impl QueueHotIndex {
             QueueSide::Right => {
                 for &(pos, id) in ready
                     .entries
-                    .range((start_bound, Bound::Unbounded))
+                    .range((excluded(watermark), excluded(after)))
                     .rev()
                     .map(|(k, _)| k)
                 {
@@ -931,8 +935,8 @@ impl QueueHotIndex {
                         continue;
                     }
                     if !is_excluded(id) {
-                        ids.push(id);
-                        if ids.len() >= limit {
+                        entries.push((pos, id));
+                        if entries.len() >= limit {
                             break;
                         }
                     }
@@ -940,9 +944,9 @@ impl QueueHotIndex {
             }
         }
 
-        let needs_refill = ids.len() < limit && !ready.complete;
+        let needs_refill = entries.len() < limit && !ready.complete;
         Some(ReadySelection {
-            ids,
+            entries,
             has_delayed: ready.has_delayed,
             has_ordering_keys: ready.has_ordering_keys,
             needs_refill,
@@ -1425,12 +1429,32 @@ mod tests {
 
         let reserved = HashSet::from([103u64]);
         let sel = hot
-            .select_available_candidates("orders", QueueSide::Left, None, &reserved, 2)
+            .select_available_candidates("orders", QueueSide::Left, None, &reserved, None, 2)
             .expect("seeded");
-        assert_eq!(sel.ids, vec![101, 104]);
+        assert_eq!(sel.entries, vec![(10, 101), (13, 104)]);
         assert!(!sel.has_delayed);
         assert!(!sel.has_ordering_keys);
         assert!(!sel.needs_refill);
+
+        // One by one, from both ends.
+        for (side, order) in [
+            (QueueSide::Left, [101, 103, 104]),
+            (QueueSide::Right, [104, 103, 101]),
+        ] {
+            let mut after = None;
+            let mut seen = Vec::new();
+            loop {
+                let next = hot
+                    .select_available_candidates("orders", side, None, &HashSet::new(), after, 1)
+                    .expect("seeded");
+                let Some(&entry) = next.entries.last() else {
+                    break;
+                };
+                seen.push(entry.1);
+                after = Some(entry);
+            }
+            assert_eq!(seen, order);
+        }
     }
 
     #[test]
@@ -1445,9 +1469,9 @@ mod tests {
         // Mark all 4,096 cached entries reserved to verify needs_refill fires.
         let reserved: HashSet<u64> = (1..=4_096).collect();
         let sel = hot
-            .select_available_candidates("bigq", QueueSide::Left, None, &reserved, 4)
+            .select_available_candidates("bigq", QueueSide::Left, None, &reserved, None, 4)
             .expect("seeded");
-        assert!(sel.ids.is_empty());
+        assert!(sel.entries.is_empty());
         assert!(sel.needs_refill);
     }
 
