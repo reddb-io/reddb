@@ -5,6 +5,9 @@ const CHECKPOINT_BATCH_BYTES: usize = 1024 * 1024;
 // Spread large tree writes over the build instead of pushing the entire
 // collection to the device just before publishing the catalog.
 const CHECKPOINT_WRITEBACK_BYTES: usize = 16 * CHECKPOINT_BATCH_BYTES;
+/// As many pages as one write back.
+const REPLAY_CACHE_PAGES: usize =
+    CHECKPOINT_WRITEBACK_BYTES / crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES as usize;
 pub(super) const CHECKPOINT_BATCH_ROWS: usize = 512;
 
 /// A checkpoint that held writers for at least this long logs where the time
@@ -1756,6 +1759,19 @@ impl UnifiedStore {
             .is_some_and(|pager| pager.is_read_only())
     }
 
+    /// Give back the memory of all pages that are saved. The next read loads them again.
+    pub(crate) fn empty_page_cache(&self) {
+        let Some(pager) = &self.pager else { return };
+        let target = pager.cache_target();
+        let mut before = u64::MAX;
+        // One call looks at a limited number of pages.
+        while self.page_cache_bytes_in_use() < before {
+            before = self.page_cache_bytes_in_use();
+            pager.retarget_cache(0);
+        }
+        pager.retarget_cache(target);
+    }
+
     /// Bytes of page-cache memory currently occupied by resident pages
     /// (ADR 0073 §2). Slots are fixed size, so occupancy times the page size
     /// *is* the footprint; a store without a pager occupies none.
@@ -2215,6 +2231,16 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
+        // Here all rows are in memory, and nobody reads the new pages back. Keep
+        // few of them: this is the moment a start needs the most memory.
+        struct SmallCache<'a>(&'a Pager, usize);
+        impl Drop for SmallCache<'_> {
+            fn drop(&mut self) {
+                self.0.retarget_cache(self.1);
+            }
+        }
+        let _small_cache = SmallCache(pager, pager.cache_target());
+        pager.retarget_cache(pager.cache_target().min(REPLAY_CACHE_PAGES));
         let collections = self.resident.collections.read();
         let mut indices = self.btree_indices.write();
         let previous_versions = self.checkpoint_versions.read();
