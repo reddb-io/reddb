@@ -1,6 +1,6 @@
 """mixed.py CLIENT TURNS SECONDS NAME=PROGRAM...   48 clients on 4 saved tables of 250,000 rows: reads, one-row UPDATEs, INSERTs. BUDGET in bytes. Linux; loopback, made-up data.
 Server on CPUs 1-3, client on CPU 0."""
-import json, os, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request
+import json, os, re, shutil, statistics, subprocess, sys, time, urllib.error, urllib.request
 client, turns, seconds = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]); programs = [a.split("=", 1) for a in sys.argv[4:]]
 P, W, T, ROWS = 17300, os.path.abspath("wmixed"), 4, 250000
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}
@@ -24,12 +24,12 @@ for turn in range(turns):
     for mix in ("75,15,10", "0,60,40"):
         for name, path in programs if turn % 2 == 0 else programs[::-1]:
             shutil.rmtree(W, True); os.makedirs(W); log = open(W + "/log", "ab")
-            p = subprocess.Popen(["taskset", "-c", "1-3", os.path.abspath(path), "server", "--no-auth", "--path", W + "/a.rdb", "--http-bind", f"127.0.0.1:{P}", "--grpc-bind", f"127.0.0.1:{P+1}", "--wire-bind", f"127.0.0.1:{P+2}"], env={**CLEAN, "REDDB_MEMORY_BUDGET": os.environ["BUDGET"]}, stdout=log, stderr=log)
+            p = subprocess.Popen(["taskset", "-c", "1-3", os.path.abspath(path), "server", "--no-auth", "--path", W + "/a.rdb", "--http-bind", f"127.0.0.1:{P}", "--grpc-bind", f"127.0.0.1:{P+1}", "--wire-bind", f"127.0.0.1:{P+2}"], env={**CLEAN, "REDDB_MEMORY_BUDGET": os.environ["BUDGET"], "RUST_LOG": "info"}, stdout=log, stderr=log)
             for _ in range(600):
                 try: http("/health"); break
                 except OSError: time.sleep(.1)
             if load("setup", T, ROWS).wait(): raise SystemExit("setup " + open(W + "/log").read()[-1500:])
-            save(); c = load("run", T, ROWS, 48, seconds, mix, 10000000)
+            save(); mark = os.path.getsize(W + "/log"); c = load("run", T, ROWS, 48, seconds, mix, 10000000)
             if c.stdout.readline() != "ON\n": raise SystemExit("client " + open(W + "/log").read()[-1500:])
             a = stat(p.pid); c.stdout.readline(); b = stat(p.pid); r = json.loads(c.stdout.read())
             if c.wait(): raise SystemExit("the client failed")
@@ -37,6 +37,11 @@ for turn in range(turns):
             text = open(W + "/log", errors="replace").read(); copies = text.count("republishes a whole collection") + text.count("whole collection is copied")
             f = lambda k: f"{r[k]['p50']} / {r[k]['p99']} / {r[k]['max']}"
             print(f"| {mix} | {name} | {r['per_s']} | {(b[0]-a[0])/seconds/r['per_s']*1e6:.1f} | {f('read')} | {f('update')} | {f('insert')} | {(b[2]-a[2])/seconds/2**20:.1f} | {b[1]} | {saved:.1f} | {copies} | {rows - T * ROWS == r['next'] - 10000000} |", flush=True)
+            seen = re.sub(r"\[[0-9;]*m", "", open(W + "/log", errors="replace").read()[mark:])
+            held = sorted((int(re.search(r"held_ms=(\d+)", l)[1]), l) for l in seen.splitlines() if "checkpoint held writers" in l and "held_ms=" in l)
+            print("   HELD", name, mix, [h for h, _ in held], "longest wait ms", max(r[k]["max"] for k in ("read", "update", "insert")), flush=True)
+            for _, l in held[-1:]: print("   ", l[:600], flush=True)
+            for l in [l for l in seen.splitlines() if re.search(r"elapsed_ms|waited|room|pressure|close together|inline", l) and "held writers" not in l][:6]: print("     LOG", l[:300], flush=True)
             got.setdefault((mix, name), []).append((r["per_s"], r["update"]["p99"], r["update"]["max"], r["insert"]["max"], b[1]))
             p.kill(); p.wait()
 print("\n| mix | program | median per s | update p99 ms | longest update ms | longest insert ms | peak MiB |\n|---|---|---|---|---|---|---|")
