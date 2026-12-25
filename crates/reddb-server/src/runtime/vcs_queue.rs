@@ -280,7 +280,10 @@ pub(super) fn stamp_entity(
     } else if let Some(epoch) = epoch {
         entity.set_branch_origin(epoch);
     }
-    if let Some(xid) = runtime.current_xid().or_else(|| runtime.graph_insert_xid()) {
+    if let Some(xid) = runtime
+        .write_xid(collection)
+        .or_else(|| runtime.graph_insert_xid())
+    {
         entity.set_xmin(xid);
     }
     entity.field_bloom = reddb_engine::storage::entity::compute_entity_field_bloom(&entity.data);
@@ -294,7 +297,7 @@ pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> Re
         return Ok(false);
     };
     let xid = runtime
-        .current_xid()
+        .write_xid(collection)
         .or_else(|| runtime.graph_insert_xid())
         .ok_or_else(|| {
             RedDBError::InvalidOperation("queue mutation requires a WAL writer".into())
