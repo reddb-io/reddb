@@ -14,10 +14,6 @@ const ROWS: [(i64, &str, i64); 4] = [
 /// PostgreSQL 18 gives the same answers. `{t}` is a table or documents. An
 /// answer in the order of its rows has an `ORDER BY`.
 const LIKE_POSTGRES: &[(&str, &[&str])] = &[
-    (
-        "SELECT 'x' AS name, COUNT(*) AS n FROM {t} GROUP BY name",
-        &["x 1", "x 1", "x 2"],
-    ),
     ("SELECT UPPER(name) AS name, COUNT(*) AS n FROM {t} GROUP BY name", &["ANA 1", "ANA 2", "BOB 1"]),
     ("SELECT UPPER(name) AS u, COUNT(*) AS n FROM {t} GROUP BY u", &["ANA 3", "BOB 1"]),
     ("SELECT UPPER(name) AS u, COUNT(*) AS n FROM {t} GROUP BY name", &["ANA 1", "ANA 2", "BOB 1"]),
@@ -45,6 +41,10 @@ const LIKE_POSTGRES: &[(&str, &[&str])] = &[
     ("SELECT UPPER(who) AS who, COUNT(*) AS n FROM (SELECT name AS who, v FROM {t}) q GROUP BY who", &["ANA 1", "ANA 2", "BOB 1"]),
     ("SELECT v % 20 AS x, COUNT(*) AS n FROM (SELECT v, name AS x FROM {t}) q GROUP BY v, x HAVING x = 'bob'", &["10 1"]),
 ];
+
+/// The SELECT list does not read `name` here. A table says that it has that
+/// column, so it counts, as in PostgreSQL. Documents don't say it.
+const NOT_READ: &str = "SELECT 'x' AS name, COUNT(*) AS n FROM {t} GROUP BY name";
 
 /// PostgreSQL 18 refuses these too, because the column is not grouped.
 const REFUSED: &[&str] = &[
@@ -132,7 +132,16 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<String>, String> {
 fn check(kind: &str) {
     let runtime = runtime(kind);
     let mut wrong = Vec::new();
-    for (sql, expected) in LIKE_POSTGRES.iter().chain(ONLY_HERE) {
+    let not_read: &[&str] = if kind == "table" {
+        &["x 1", "x 1", "x 2"]
+    } else {
+        &["x 4"]
+    };
+    for (sql, expected) in LIKE_POSTGRES
+        .iter()
+        .chain(ONLY_HERE)
+        .chain(&[(NOT_READ, not_read)])
+    {
         let sql = sql.replace("{t}", "people");
         let answer = rows(&runtime, &sql);
         if answer.as_ref().ok().is_none_or(|rows| rows != expected) {
