@@ -24,14 +24,17 @@ pub(super) fn posting(
 
 /// Whether the published indexes of this entity can be kept up to date from
 /// the entity alone. A row without column names could hide a `key`, and a
-/// queue message has entries of its own. Vectors, nodes and edges have no key.
+/// queue message has entries of its own. The other kinds have no key.
 pub(super) fn classified_row(entity: &UnifiedEntity) -> bool {
     let classified = match &entity.data {
         EntityData::Row(row) => {
             row.named.is_some() || row.schema.is_some() || row.columns.is_empty()
         }
-        EntityData::Vector(_) | EntityData::Node(_) | EntityData::Edge(_) => true,
-        EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => false,
+        EntityData::Vector(_)
+        | EntityData::Node(_)
+        | EntityData::Edge(_)
+        | EntityData::TimeSeries(_) => true,
+        EntityData::QueueMessage(_) => false,
     };
     classified && entity.branch_version().is_none()
 }

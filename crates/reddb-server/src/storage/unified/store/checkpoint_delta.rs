@@ -2938,7 +2938,50 @@ fn without_excluded_deletions(
     })
 }
 
+/// A record of a published tree, to compare it with the one a row has now.
+pub(super) fn saved_record(record: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, StoreError> {
+    record
+        .map(reddb_engine::storage::metadata_codec::unpacked_record)
+        .transpose()
+}
+
 impl UnifiedStore {
+    /// Pack the time series points among `records`, sorted by key, that go to
+    /// the end of `tree`, as a copy of the whole collection packs them. Points
+    /// that are in the tree already, or come late, stay as they are.
+    pub(super) fn pack_new_points(
+        &self,
+        tree: &BTree,
+        records: &mut [(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), StoreError> {
+        use reddb_engine::storage::metadata_codec::{
+            is_time_series_point, pack_checkpoint_records,
+        };
+        if records.len() < 2
+            || !records
+                .last()
+                .is_some_and(|(_, record)| is_time_series_point(record))
+        {
+            return Ok(());
+        }
+        let failed = |error: String| StoreError::Io(std::io::Error::other(error));
+        let last = tree
+            .last_key()
+            .map_err(|error| failed(error.to_string()))?
+            .unwrap_or_default();
+        let new = records.partition_point(|(key, _)| *key <= last);
+        let capabilities =
+            pack_checkpoint_records(&mut records[new..], self.format_version(), None)?;
+        if capabilities != 0 {
+            self.pager
+                .as_ref()
+                .expect("paged checkpoint")
+                .fence_required_capabilities(capabilities)
+                .map_err(|error| failed(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// Whether the incremental checkpoint is certain to have what it needs to
     /// apply these changes in place: a published tree to apply them to, a
     /// delta within its bounds, and a retained WAL image for every changed row
@@ -3043,7 +3086,9 @@ impl UnifiedStore {
             image.is_none_or(|image| {
                 published
                     .get(&id.raw().to_be_bytes(), usize::MAX)
-                    .is_ok_and(|existing| existing.as_ref() == Some(&image))
+                    .is_ok_and(|existing| {
+                        saved_record(existing).is_ok_and(|existing| existing == Some(image))
+                    })
             })
         })
     }
@@ -3618,9 +3663,10 @@ impl UnifiedStore {
                 None
             } else {
                 let key = id.raw().to_be_bytes();
-                published
+                let existing = published
                     .get(&key, usize::MAX)
-                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
+                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+                saved_record(existing)?
             };
             let metadata = manager.get_metadata(id);
             let cached = if has_cached_rows {
@@ -3865,6 +3911,12 @@ impl UnifiedStore {
         let mut batch_bytes = 0_usize;
         let mut preencoded_batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut preencoded_proofs: Vec<(u32, [u8; 32])> = Vec::new();
+        let write = |batch: &mut Vec<(Vec<u8>, Vec<u8>)>| -> Result<(), StoreError> {
+            self.pack_new_points(&tree, batch)?;
+            apply(batch)?;
+            batch.clear();
+            Ok(())
+        };
         for (id, source) in upserts {
             if let SparseCheckpointValue::VerifiedPreencoded {
                 key,
@@ -3873,8 +3925,7 @@ impl UnifiedStore {
             } = source
             {
                 if !batch.is_empty() {
-                    apply(&batch)?;
-                    batch.clear();
+                    write(&mut batch)?;
                     batch_bytes = 0;
                 }
                 if !preencoded_batch.is_empty() && preencoded_batch.len() >= batch_rows_cap {
@@ -3926,8 +3977,7 @@ impl UnifiedStore {
                 && (batch_bytes.saturating_add(bytes) > batch_bytes_cap
                     || batch.len() >= batch_rows_cap)
             {
-                apply(&batch)?;
-                batch.clear();
+                write(&mut batch)?;
                 batch_bytes = 0;
             }
             batch_bytes += bytes;
@@ -3941,7 +3991,7 @@ impl UnifiedStore {
             )?;
         }
         if !batch.is_empty() {
-            apply(&batch)?;
+            write(&mut batch)?;
         }
         drop(wal_reader);
         drop(retained);
@@ -3968,6 +4018,10 @@ impl UnifiedStore {
 #[cfg(test)]
 #[path = "checkpoint_reader_deferral_test.rs"]
 mod reader_deferral_tests;
+
+#[cfg(test)]
+#[path = "checkpoint_new_points_tests.rs"]
+mod new_points_tests;
 
 #[cfg(test)]
 mod tests {

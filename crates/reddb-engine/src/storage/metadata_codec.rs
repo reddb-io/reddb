@@ -8,8 +8,8 @@ use super::metadata::{Metadata, MetadataValue};
 use reddb_file::native_value::ReplicaCompression;
 pub(super) use sealed_series::SealedBlockCache;
 pub use sealed_series::{
-    pack_checkpoint_records, sealed_record_outside_time_range, AppendOnlyBlockPolicy,
-    SealedTimeFilter,
+    is_time_series_point, pack_checkpoint_records, sealed_record_outside_time_range,
+    unpacked_record, AppendOnlyBlockPolicy, SealedTimeFilter,
 };
 
 fn read_entity(data: &[u8], version: u32) -> Result<UnifiedEntity, String> {

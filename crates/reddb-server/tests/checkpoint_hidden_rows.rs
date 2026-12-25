@@ -89,18 +89,10 @@ fn insert_rows(runtime: &RedDBRuntime, connection: u64, ids: std::ops::Range<u64
     );
 }
 
-fn insert_samples(runtime: &RedDBRuntime, ids: std::ops::Range<u64>) {
-    let rows: Vec<String> = ids
-        .map(|id| format!("('idle', {id}, {})", 1_000 + id))
-        .collect();
-    run(
-        runtime,
-        1,
-        &format!(
-            "INSERT INTO c (metric, value, timestamp) VALUES {}",
-            rows.join(",")
-        ),
-    );
+fn push_messages(runtime: &RedDBRuntime, ids: std::ops::Range<u64>) {
+    for id in ids {
+        run(runtime, 1, &format!("QUEUE PUSH c 'message {id}'"));
+    }
 }
 
 /// Checkpoint, and return the log lines that report a copy of all of `c`.
@@ -293,23 +285,18 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), committed);
 }
 
-/// Time-series points keep no delta proof. The full copy packs them into
-/// blocks. They exercise the fallback even when vectors have a WAL proof.
+/// Queue messages keep no delta proof: a delta does not maintain their entries
+/// for the duplicate check. All other kinds have a WAL proof.
 #[test]
 fn committed_rows_without_a_proof_still_copy_the_collection() {
     let _turn = captured();
     let dir = tempfile::tempdir().expect("fixture directory");
     let path = dir.path().join("unproven.rdb");
     let runtime = open(&path);
-    run(&runtime, 1, "CREATE TIMESERIES c");
-    for batch in 0..PUBLISHED / 256 {
-        insert_samples(&runtime, batch * 256..batch * 256 + 256);
-    }
+    run(&runtime, 1, "CREATE QUEUE c");
+    push_messages(&runtime, 0..PUBLISHED);
     whole_copies(&runtime);
-    for batch in 0..CHANGED / 256 {
-        let first = PUBLISHED + batch * 256;
-        insert_samples(&runtime, first..first + 256);
-    }
+    push_messages(&runtime, PUBLISHED..PUBLISHED + CHANGED);
     let copies = whole_copies(&runtime);
     assert!(
         copies

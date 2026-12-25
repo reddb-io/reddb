@@ -660,6 +660,7 @@ impl PreparedCollection {
             let old_bytes = probe
                 .get(&key_bytes, read_limit)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let old_bytes = super::super::checkpoint_delta::saved_record(old_bytes)?;
 
             // Load current authoritative entity + metadata from the manager.
             let mut current_entity = manager.get_with(id, |entity| entity.clone());
@@ -845,6 +846,7 @@ impl PreparedCollection {
 
         // Apply post-cutoff data delta to the unpublished staged primary tree
         // inside the checkpoint's active ownership epoch.
+        store.pack_new_points(&self.tree, &mut upserts)?;
         let mut batch = Vec::new();
         let mut batch_bytes = 0usize;
         for (key, value) in upserts {
@@ -1087,6 +1089,7 @@ impl PreparedCollection {
                 let old_bytes = probe
                     .get(&key_bytes, read_limit)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let old_bytes = super::super::checkpoint_delta::saved_record(old_bytes)?;
 
                 let mut current_entity = manager.get_with(id, |entity| entity.clone());
                 let mut current_metadata = if current_entity.is_some() {
@@ -1282,6 +1285,7 @@ impl PreparedCollection {
                 drop(postings);
                 None
             };
+            store.pack_new_points(&self.tree, &mut upserts)?;
             store.apply_staged_catchup(
                 &self.tree,
                 &upserts,
