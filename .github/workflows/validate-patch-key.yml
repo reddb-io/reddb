@@ -1,0 +1,46 @@
+name: Validate the patch of a key
+on:
+  push:
+    branches: [validate/patch-key]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [branch]
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - name: Without the repair
+        if: matrix.name != 'branch'
+        shell: bash
+        run: |
+          cp .github/red/handlers_entity.rs crates/reddb-server/src/server/handlers_entity.rs
+          cargo test --locked -p reddb-io-server --lib --no-fail-fast -- patch
+      - name: Format
+        if: matrix.name == 'branch'
+        run: cargo fmt --all --check
+      - name: Library
+        if: matrix.name == 'branch'
+        shell: bash
+        run: cargo test --locked -p reddb-io-server --lib --no-fail-fast -- patch kv handlers_entity lock_order
+      - name: Clippy
+        if: matrix.name == 'branch'
+        shell: bash
+        run: cargo clippy --locked --all -- -D warnings
