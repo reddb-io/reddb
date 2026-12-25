@@ -669,6 +669,17 @@ pub(crate) fn handle_execute_prepared_or_moved(
         }
     }
 
+    // A read by key. The direct scan below gives up while any index changes,
+    // so beside writers this is the only short way.
+    if runtime.cluster_coordinator().is_none() {
+        if let Some(result) = stmts.registry.try_point_read(runtime, prepared_id, &params) {
+            return Ok(match result {
+                Ok(result) => encode_result(runtime, &result),
+                Err(err) => make_error(err.to_string().as_bytes()).into(),
+            });
+        }
+    }
+
     let executor = QueryRequestExecutor::new(runtime, &stmts.registry);
     let bound = match executor.bind(QueryRequest::prepared(prepared_id, params)) {
         Ok(bound) => bound,
@@ -1117,6 +1128,83 @@ mod tests {
         // for this trivial point lookup.
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
+    }
+
+    #[test]
+    fn b1020_a_prepared_read_by_key_keeps_its_short_way_beside_writers() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let runtime = create_runtime();
+        for sql in [
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)",
+            "CREATE TABLE locked (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO accounts (id, name, n) VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30)",
+            "INSERT INTO locked (id, n) VALUES (1, 1)",
+            "CREATE POLICY nobody ON locked USING (n = 0)",
+            "ALTER TABLE locked ENABLE ROW LEVEL SECURITY",
+        ] {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let mut stmts = PreparedStatements::default();
+        for (id, sql) in [
+            (1, "SELECT * FROM accounts WHERE id = $1"),
+            (2, "SELECT n, name FROM accounts WHERE id = $1"),
+            (3, "SELECT * FROM locked WHERE id = $1"),
+            (4, "SELECT * FROM accounts WHERE id = 1"),
+        ] {
+            let answer = handle_prepare(&runtime, &prepare_payload(id, sql), &mut stmts);
+            assert_eq!(answer.get(4), Some(&MSG_PREPARED_OK), "{sql}");
+        }
+        let answers = || {
+            let mut all = Vec::new();
+            for statement in [1, 2] {
+                for key in 1..=4 {
+                    let bound = execute_payload(statement, &[Value::Integer(key)]);
+                    all.push(handle_execute_prepared(&runtime, &bound, &stmts).to_vec());
+                }
+            }
+            all
+        };
+        let short = |statement: u32, key: i64| {
+            let (id, _) = stmts.wire_ids[&statement];
+            let params = [crate::runtime::query_request::ParamValue::Int64(key)];
+            stmts
+                .registry
+                .try_point_read(&runtime, id, &params)
+                .map(|answer| answer.expect("read").result.records.len())
+        };
+
+        // Inside a transaction every read goes the long way.
+        set_current_connection_id(7_031);
+        runtime.execute_query("BEGIN").expect("begin");
+        assert_eq!(short(1, 1), None);
+        let expected = answers();
+        runtime.execute_query("ROLLBACK").expect("rollback");
+        clear_current_connection_id();
+
+        assert_eq!(answers(), expected);
+        assert_eq!(short(3, 1), None, "a table with a row policy");
+        assert_eq!(short(4, 1), None, "its value is no placeholder");
+
+        let other = |sql: &'static str| {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                set_current_connection_id(7_032);
+                runtime.execute_query(sql).expect(sql);
+                clear_current_connection_id();
+            })
+            .join()
+            .expect("the other session");
+        };
+        other("BEGIN");
+        other("UPDATE accounts SET n = 21 WHERE id = 2");
+        assert_eq!(short(1, 1), Some(1));
+        assert_eq!(short(2, 3), Some(1));
+        assert_eq!(answers(), expected, "nobody sees the change yet");
+        other("COMMIT");
+        assert_ne!(answers(), expected);
+        assert_eq!(short(1, 2), Some(1));
     }
 
     /// The rows of a binary answer, and the values as in `SELECT`.
