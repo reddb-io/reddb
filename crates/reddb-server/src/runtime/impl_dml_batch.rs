@@ -168,7 +168,7 @@ impl RedDBRuntime {
             && !versioned_collection
             && !self.has_graph_contract(collection)
             && (store.config().embedded_wal_path.is_some()
-                || ids.len() > reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
+                || ids.len() > reddb_engine::storage::segment::CHECKPOINT_ROWS_PLANNED
                 || store.pager().is_none())
             && !recheck_expiry
             && (filter.is_none() || compiled_delete_filter.is_some());

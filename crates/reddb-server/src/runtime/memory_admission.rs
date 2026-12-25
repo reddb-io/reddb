@@ -10,19 +10,19 @@ use reddb_types::Value;
 // growing cluster checkpoint pauses when the standalone journal cap rises.
 pub(super) const CLUSTER_DELTA_ROWS: usize = 2_048;
 const _: () =
-    assert!(CLUSTER_DELTA_ROWS <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4);
+    assert!(CLUSTER_DELTA_ROWS <= crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 4);
 /// Steady-state burst row cap (`50%` of `CHECKPOINT_MUTATIONS_MAX = 8,192`) so
 /// continuous small-row bursts (`3-7 MiB` WAL) coalesce instead of triggering
 /// multi-second full publications every 2.5-5 s (`B-35b`).
 const CLUSTER_BURST_ROW_CAP_MAX: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
 /// Higher row safety ceiling during active cluster repair or post-checkpoint
 /// cooldown (`75%` of `CHECKPOINT_MUTATIONS_MAX = 12,288`): lets mirror repair
 /// finish unimpeded while keeping a 4,096-row safety buffer below
 /// `CHECKPOINT_MUTATIONS_MAX` so sparse delta publication never spills into
 /// full-table republish (`B-35b`).
 const CLUSTER_REPAIR_ROW_CAP_MAX: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 3 / 4;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED * 3 / 4;
 const CLUSTER_DELTA_WAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Adaptive post-checkpoint cooldown (`max(10s, elapsed * 5)`, capped at `30s`)
 /// bounds `vault_publication_lock` duty cycle (`<= ~17%`) under continuous

@@ -36,7 +36,7 @@ const OFF_LOCK_CONVERGED_ROWS: usize = 2_048;
 /// off-lock catch-up hits its time, byte, or non-decreasing pass budget instead
 /// of discarding the staged tree and forcing a full synchronous rebuild.
 const OFF_LOCK_FINAL_CUT_HANDOFF_MAX: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
 /// Cumulative wall-clock ceiling for off-lock multi-pass catch-up per
 /// collection so sustained write overload hands off or aborts promptly.
 /// Debug builds allow a wider ceiling so unoptimized test suites don't cut off
