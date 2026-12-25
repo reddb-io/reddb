@@ -3709,7 +3709,10 @@ fn execute_runtime_canonical_table_query_inner(
                                 snapshot.as_ref(),
                                 usize::MAX,
                                 explicit_limit.is_none(),
-                                !scatter_scoped && super::document_scan::borrowed_doc_scan_enabled(),
+                                !scatter_scoped
+                                    && super::document_scan::can_use_borrowed_document_scan(
+                                        db, &manager, query, table_name,
+                                    ),
                                 None,
                                 visit,
                             )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
