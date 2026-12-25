@@ -774,9 +774,9 @@ mod tests {
 
     /// Only table rows had a proof in the log, so every checkpoint copied a
     /// collection of vectors, nodes or edges again, whatever its size (B-772).
-    /// Points still are: only a whole copy packs them into blocks.
+    /// Points were copied until later: only a whole copy packed them (B-1080).
     #[test]
-    fn a_checkpoint_writes_only_the_changed_vectors_nodes_and_edges() {
+    fn a_checkpoint_writes_only_the_changed_vectors_nodes_edges_and_points() {
         use crate::storage::unified::store::take_republished_collections;
         // More than the rows below which a checkpoint always copies.
         const BATCH: usize = 700;
@@ -935,7 +935,7 @@ mod tests {
             }
             runtime.checkpoint().unwrap();
             let copied = copied();
-            assert_eq!(copied, ["samples"], "round {round}");
+            assert_eq!(copied, Vec::<String>::new(), "round {round}");
             check(&runtime, total, "before a restart");
         }
         drop(runtime);
@@ -953,7 +953,7 @@ mod tests {
         copied();
         runtime.checkpoint().unwrap();
         let copied = copied();
-        assert_eq!(copied, ["samples"], "after a restart");
+        assert_eq!(copied, Vec::<String>::new(), "after a restart");
         drop(runtime);
         check(&open(), total, "after the second restart");
     }

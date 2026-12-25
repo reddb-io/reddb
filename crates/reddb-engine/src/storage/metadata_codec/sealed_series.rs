@@ -249,9 +249,17 @@ impl SealedBlockCache {
 }
 
 pub(super) fn select_record(
-    mut block: &[u8],
+    block: &[u8],
     index: u8,
 ) -> Result<NativeEntityRecordFrame<'_>, StoreError> {
+    decode_native_entity_record_frame(record_bytes(block, index)?)
+        .map_err(decode_error)?
+        .filter(|inner| !is_sealed(inner))
+        .ok_or_else(invalid)
+}
+
+/// The record as it was before it was packed.
+fn record_bytes(mut block: &[u8], index: u8) -> Result<&[u8], StoreError> {
     for sample in 0..=index {
         let [low, high, body @ ..] = block else {
             return Err(invalid());
@@ -260,10 +268,7 @@ pub(super) fn select_record(
         let (record, tail) = body.split_at_checked(size).ok_or_else(invalid)?;
         block = tail;
         if sample == index {
-            return decode_native_entity_record_frame(record)
-                .map_err(decode_error)?
-                .filter(|inner| !is_sealed(inner))
-                .ok_or_else(invalid);
+            return Ok(record);
         }
     }
     Err(invalid())
@@ -310,6 +315,28 @@ fn entity_kind(frame: &NativeEntityRecordFrame<'_>) -> Option<u8> {
         6 => Some(0),
         kind => Some(kind),
     }
+}
+
+/// A saved record as it was before it was packed, or as it is if it was not.
+pub fn unpacked_record(record: Vec<u8>) -> Result<Vec<u8>, StoreError> {
+    let Some(frame) = decode_native_entity_record_frame(&record)
+        .map_err(decode_error)?
+        .filter(is_sealed)
+    else {
+        return Ok(record);
+    };
+    let block = decompress(frame, &mut DecodeBudget::new(MAX_DECODED_BYTES))?;
+    let selector = record_selector(&frame);
+    select_record(&block, selector)?;
+    Ok(record_bytes(&block, selector)?.to_vec())
+}
+
+/// Whether this is the record of a time series point, packed or not.
+pub fn is_time_series_point(record: &[u8]) -> bool {
+    decode_native_entity_record_frame(record)
+        .ok()
+        .flatten()
+        .is_some_and(|frame| entity_kind(&frame) == Some(4))
 }
 
 /// Pack a bounded checkpoint write batch without changing its keys or entity
@@ -484,11 +511,17 @@ mod tests {
             };
             records.push((id.to_be_bytes().to_vec(), bytes));
         }
+        let loose = records.clone();
         assert_ne!(
             pack_checkpoint_records(&mut records, 14, Some(&policy)).unwrap(),
             0
         );
         let packed = records.clone();
+        for ((_, loose), (_, packed)) in loose.into_iter().zip(&packed) {
+            assert_ne!(&loose, packed);
+            assert_eq!(unpacked_record(packed.clone()).unwrap(), loose);
+            assert_eq!(unpacked_record(loose.clone()).unwrap(), loose);
+        }
         pack_checkpoint_records(&mut records, 14, None).unwrap();
         assert_eq!(records, packed, "early recovery must preserve both formats");
         for (key, bytes) in records {
