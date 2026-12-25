@@ -1868,10 +1868,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   empty table is enough. Reads and writes still work, and `/health/ready` and `/health/live`
   still answer 200, but a load balancer may stop sending requests. Send `POST /checkpoint`
   after the rebuild, while no updates are running.
-- After `POST /export`, `/health` and `/ready` answer 503 until the next
-  `POST /checkpoint`, also after a restart (not new: measured in v1.62.23, not fixed in
-  v1.62.24). Reads and writes still work, and `/health/ready` and `/health/live` still answer
-  200. Send `POST /checkpoint` after every export, while no updates are running.
 - `POST /indexes/{name}/warmup` always fails for a graph or vector index, and
   marks it as `failed` (measured in v1.62.23). Searches still work. The next
   write followed by a checkpoint clears the mark.
