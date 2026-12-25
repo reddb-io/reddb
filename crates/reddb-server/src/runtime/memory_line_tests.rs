@@ -48,7 +48,7 @@ const SETUP: [&str; 8] = [
     "CREATE KV cache",
 ];
 
-const GROWTH: [&str; 9] = [
+const GROWTH: [&str; 10] = [
     "INSERT INTO t (id, n) VALUES (4, 4)",
     "INSERT INTO t (id, n) VALUES (4, 4), (5, 5)",
     "UPDATE t SET n = 9 WHERE id = 1",
@@ -58,6 +58,7 @@ const GROWTH: [&str; 9] = [
     "INSERT INTO net NODE (label, name) VALUES ('bob', 'Bob')",
     "QUEUE PUSH jobs 'one'",
     "KV PUT cache.a = 'b'",
+    "UPDATE t SET n = n + 1 WHERE id = 1",
 ];
 
 #[test]
