@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use super::*;
 use crate::storage::timeseries::chunk::{ts_clock_count_enabled, ClockScheduleProof};
-use crate::storage::timeseries::hypertable::{SealedColumnBlock, SqlProjection};
+use crate::storage::timeseries::hypertable::{
+    AddedRows, ExactSumBound, SealedColumnBlock, SqlProjection, UnpackedRows, ValueFacts,
+};
 use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
 use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes};
 
@@ -24,7 +26,7 @@ thread_local! {
 
 /// How many values wait in memory while the rows are sorted into time blocks,
 /// 16 bytes each. A single block may have more.
-const TIME_BLOCK_BUFFER_POINTS: usize = 1 << 20;
+pub(super) const TIME_BLOCK_BUFFER_POINTS: usize = 1 << 20;
 
 #[cfg(test)]
 pub(super) fn revalidate_sealed_projections_calls_for_test() -> u64 {
@@ -34,14 +36,6 @@ pub(super) fn revalidate_sealed_projections_calls_for_test() -> u64 {
 #[cfg(test)]
 pub(super) fn verified_projection_full_scans_for_test() -> u64 {
     VERIFIED_PROJECTION_FULL_SCANS.with(std::cell::Cell::get)
-}
-
-/// Sorting a block can reorder additions. Prove that every subset sum is
-/// exact by bounding the absolute sum in common power-of-two units.
-struct ExactSumBound {
-    scale: f64,
-    units: f64,
-    types: Option<SealedValueTypes>,
 }
 
 impl ExactSumBound {
@@ -69,7 +63,7 @@ impl ExactSumBound {
         };
     }
 
-    fn types(&self) -> SealedValueTypes {
+    pub(crate) fn types(&self) -> SealedValueTypes {
         self.types.unwrap_or(SealedValueTypes::Mixed)
     }
 
@@ -91,6 +85,60 @@ impl ExactSumBound {
             return false;
         }
         self.units += scaled;
+        true
+    }
+}
+
+impl ValueFacts {
+    fn new() -> Self {
+        Self {
+            sum: ExactSumBound::new(),
+            exact: true,
+        }
+    }
+
+    fn include(&mut self, value: Option<&Value>) {
+        // Also after a failure: the types count for every value.
+        self.exact = value.is_some_and(|value| self.sum.include(value)) && self.exact;
+    }
+}
+
+impl AddedRows {
+    fn after(values: Option<ValueFacts>) -> Self {
+        Self {
+            rows: 0,
+            blocks: Default::default(),
+            writers: None,
+            values,
+        }
+    }
+
+    /// Returns `false` for a row that a packed block can't describe.
+    fn add(
+        &mut self,
+        entity: &UnifiedEntity,
+        spec: &crate::storage::timeseries::HypertableSpec,
+    ) -> bool {
+        let Some(ts) = plain_row_time(entity, &spec.time_column) else {
+            return false;
+        };
+        if !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity) {
+            return false;
+        }
+        let row = UnpackedRows::one(entity.id.raw(), ts);
+        self.rows += 1;
+        self.blocks
+            .entry(spec.chunk_start(ts))
+            .and_modify(|known| known.join(&row))
+            .or_insert(row);
+        if entity.xmin != 0 {
+            let (min, max) = self.writers.get_or_insert((entity.xmin, entity.xmin));
+            *min = (*min).min(entity.xmin);
+            *max = (*max).max(entity.xmin);
+        }
+        if let (Some(values), EntityData::Row(row)) = (&mut self.values, &entity.data) {
+            values.include(row.get_field("value"));
+        }
         true
     }
 }
@@ -432,12 +480,15 @@ impl RedDBRuntime {
                 revisions: manager.checkpoint_revisions(),
                 backing_revision: None,
                 writer_range: None,
+                absent_writers: Default::default(),
                 time_column: time_col.clone(),
                 rows: 0,
                 sum_exact: true,
                 value_types: None,
                 blocks: Vec::with_capacity(chunks.len()),
                 unsealed_windows: Vec::new(),
+                unpacked: Default::default(),
+                values: None,
             });
         let mut sum = ExactSumBound::new();
         let mut outcome = SealHypertableChunksOutcome::default();
@@ -481,34 +532,8 @@ impl RedDBRuntime {
                     {
                         return Ok(None);
                     }
-                    let mut chunk = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
-                        collection.to_string(),
-                        HashMap::new(),
-                        points.len().max(1),
-                    );
-                    for (ts, value) in &points {
-                        chunk.append(*ts, *value);
-                    }
-                    let routed = crate::storage::timeseries::chunk::seal_chunk_with_config(
-                        &mut chunk,
-                        analytical.as_ref(),
-                        meta.id.start_ns,
-                        0,
-                    )
-                    .map_err(|err| {
-                        RedDBError::Internal(format!("columnar seal failed: {err:?}"))
-                    })?;
-                    let clock_proof = if columnar_enabled
-                        && ts_clock_count_enabled()
-                        && !registry.is_clock_proof_pressure_shed()
-                    {
-                        chunk
-                            .sorted_timestamps()
-                            .and_then(ClockScheduleProof::infer_from_sorted)
-                    } else {
-                        None
-                    };
-                    Ok(Some((routed, clock_proof)))
+                    seal_time_block(collection, analytical.as_ref(), registry, meta, &points)
+                        .map(Some)
                 },
             )?;
             if reads > 1 {
@@ -590,16 +615,19 @@ impl RedDBRuntime {
             let Some(manager) = db.store().get_collection(name) else {
                 continue;
             };
-            let backing = manager.has_backing().then(|| manager.backing_revision());
-            if registry.sql_projection(name).is_some_and(|p| {
-                p.source.ptr_eq(&Arc::downgrade(&manager))
-                    && p.backing_revision == backing
-                    && p.revisions == manager.checkpoint_revisions()
+            let chunks = registry.show_chunks(name);
+            if usable_projection(registry, name, &manager).is_some_and(|proof| {
+                if !holds_every_block(registry, &proof, &chunks) {
+                    return false;
+                }
+                proof.revisions == manager.checkpoint_revisions()
+                    || (proof.backing_revision.is_some()
+                        && (registry.projection_seal(name).is_some()
+                            || manager.clean_backing_cut().is_none()))
             }) {
                 hypertable_block_cache::note_projection_hit();
                 continue;
             }
-            let chunks = registry.show_chunks(name);
             let has_sealed_columnar = chunks.iter().any(|c| c.sealed && c.columnar_page.is_some());
             if chunks.is_empty()
                 || !has_sealed_columnar
@@ -611,17 +639,146 @@ impl RedDBRuntime {
             {
                 continue;
             }
-            if let Some((proof, seal)) =
-                verified_projection(self, registry, &spec, &chunks, &manager, &contract)
-            {
-                if let Some(seal) = seal {
-                    registry.remember_projection_seal(name, seal);
-                    changed = true;
-                }
-                registry.publish_sql_projection(name, proof);
-            }
+            changed |= self.check_time_blocks(&spec, &chunks, &manager, &contract, false);
         }
         changed
+    }
+
+    /// Compare the packed blocks with every row and let the queries use them.
+    /// `start` also accepts a table without blocks. Later passes then only read
+    /// the rows that were added. Returns whether there is a new seal to save.
+    pub(super) fn check_time_blocks(
+        &self,
+        spec: &crate::storage::timeseries::HypertableSpec,
+        chunks: &[crate::storage::timeseries::ChunkMeta],
+        manager: &Arc<crate::storage::unified::SegmentManager>,
+        contract: &Arc<crate::physical::CollectionContract>,
+        start: bool,
+    ) -> bool {
+        let db = self.db();
+        let registry = db.hypertables();
+        let Some((mut proof, seal, last_id)) =
+            verified_projection(self, registry, spec, chunks, manager, contract, start)
+        else {
+            return false;
+        };
+        let store = db.store();
+        let mut next_id = last_id.map(|id| id.saturating_add(1));
+        // Checkpoints can have added rows during the check. Read those too. The
+        // last look holds the lock that keeps the next checkpoint waiting.
+        for _ in 0..16 {
+            {
+                let _publication = store.vault_publication_lock.lock();
+                let base = manager.base_identity();
+                if base.map(|(revision, _, _)| revision) == proof.backing_revision {
+                    let same_rules = db
+                        .collection_contract_arc(&spec.name)
+                        .is_some_and(|now| Arc::ptr_eq(&now, contract));
+                    if !same_rules
+                        || (base.is_none() && manager.checkpoint_revisions() != proof.revisions)
+                    {
+                        return false;
+                    }
+                    let new_seal = seal.is_some();
+                    if let Some(seal) = seal {
+                        registry.remember_projection_seal(&spec.name, seal);
+                    }
+                    registry.publish_sql_projection(&spec.name, proof);
+                    return new_seal;
+                }
+            }
+            let Some(first) = next_id else {
+                return false;
+            };
+            let mut added = AddedRows::after(proof.values);
+            if !read_saved_rows(manager, first, u64::MAX, |entity| {
+                next_id = Some(entity.id.raw().saturating_add(1));
+                added.add(entity, spec)
+            }) {
+                return false;
+            }
+            let Some((revision, rows, _)) = manager.base_identity() else {
+                return false;
+            };
+            // With a difference, a checkpoint ran in between, or it saved a row
+            // with a lower ID. The first case ends with the next try.
+            let complete = proof.rows + added.rows == rows;
+            let revision = if complete { revision } else { u64::MAX };
+            proof = proof.with_added_rows(revision, added, &HashSet::new());
+        }
+        false
+    }
+
+    /// Collect the rows that a checkpoint is about to add to the base of each
+    /// proof. The caller holds the publication lock until `carry_projections`.
+    pub(super) fn projections_before_checkpoint(&self) -> Vec<SavedRows> {
+        let db = self.db();
+        let registry = db.hypertables();
+        let snapshots = self.snapshot_manager();
+        // The checkpoint leaves out the rows of unfinished transactions.
+        let left_out = Arc::new(snapshots.checkpoint_excluded_state().1);
+        let mut found = Vec::new();
+        for spec in registry.list() {
+            let Some(proof) = registry.sql_projection(&spec.name) else {
+                continue;
+            };
+            let (Some(revision), Some(manager)) = (proof.backing_revision, proof.source.upgrade())
+            else {
+                continue;
+            };
+            let mut added = AddedRows::after(proof.values);
+            let complete = manager.visit_rows_beside_base(revision, proof.rows, |entity| {
+                (entity.xmin != 0 && left_out.contains(&entity.xmin)) || added.add(entity, &spec)
+            });
+            // All collected rows must get into the base, or an equal number of
+            // rows would not mean the same rows. So drop the proof if one of
+            // its writers began during the visit and isn't finished.
+            let unfinished = added.writers.is_some_and(|(_, max)| {
+                let now = snapshots.checkpoint_excluded_state().1;
+                now.iter().any(|xid| *xid <= max && !left_out.contains(xid))
+            });
+            if complete && !unfinished {
+                found.push(SavedRows {
+                    name: spec.name,
+                    proof,
+                    added,
+                    left_out: Arc::clone(&left_out),
+                });
+            }
+        }
+        found
+    }
+
+    /// Keep the proofs whose base got exactly the collected rows. Without this,
+    /// each checkpoint by write volume would stop the use of every block.
+    pub(super) fn carry_projections(&self, saved: Vec<SavedRows>) {
+        let db = self.db();
+        let registry = db.hypertables();
+        for SavedRows {
+            name,
+            proof,
+            added,
+            left_out,
+        } in saved
+        {
+            let base = proof
+                .source
+                .upgrade()
+                .and_then(|manager| manager.base_identity());
+            let Some((revision, rows, _)) = base else {
+                continue;
+            };
+            if proof.backing_revision == Some(revision) || proof.rows + added.rows != rows {
+                continue;
+            }
+            registry.replace_sql_projection(&name, |now| {
+                // The background can have packed blocks since the collection.
+                (now.source.ptr_eq(&proof.source)
+                    && now.backing_revision == proof.backing_revision
+                    && now.rows == proof.rows)
+                    .then(|| now.with_added_rows(revision, added, &left_out))
+            });
+        }
     }
 
     /// The seal of an older version has no value types, so a SUM over whole
@@ -1819,6 +1976,142 @@ fn value_as_usize(value: &Value) -> Option<usize> {
 
 /// The timestamp, the row and the value of one stored point. `time_col` names
 /// the time axis; the value column follows the `value` convention.
+/// The proof about the current saved base, if every block of it still exists.
+pub(super) fn usable_projection(
+    registry: &crate::storage::timeseries::HypertableRegistry,
+    name: &str,
+    manager: &Arc<crate::storage::unified::SegmentManager>,
+) -> Option<Arc<SqlProjection>> {
+    let proof = registry.sql_projection(name)?;
+    let base = manager.base_identity().map(|(revision, _, _)| revision);
+    (proof.source.ptr_eq(&Arc::downgrade(manager))
+        && proof.backing_revision == base
+        && proof.blocks.iter().all(|block| block.strong_count() > 0))
+    .then_some(proof)
+}
+
+fn holds_every_block(
+    registry: &crate::storage::timeseries::HypertableRegistry,
+    proof: &SqlProjection,
+    chunks: &[crate::storage::timeseries::ChunkMeta],
+) -> bool {
+    let held: std::collections::HashSet<_> =
+        proof.blocks.iter().map(std::sync::Weak::as_ptr).collect();
+    chunks
+        .iter()
+        .filter(|chunk| chunk.sealed && chunk.columnar_page.is_some())
+        .all(|chunk| {
+            registry
+                .shared_block(&chunk.id)
+                .is_some_and(|block| held.contains(&Arc::as_ptr(&block)))
+        })
+}
+
+/// Rows that a checkpoint adds to the base of a proof.
+pub(super) struct SavedRows {
+    name: String,
+    proof: Arc<SqlProjection>,
+    added: AddedRows,
+    /// The transactions whose rows the checkpoint leaves out.
+    left_out: Arc<std::collections::HashSet<u64>>,
+}
+
+/// Visit the saved rows with IDs from `first` to `last`. A checkpoint can run
+/// between two of the short reads. Returns `false` if the visitor stopped or
+/// the rows can't be read.
+pub(super) fn read_saved_rows(
+    manager: &crate::storage::unified::SegmentManager,
+    first: u64,
+    last: u64,
+    mut visit: impl FnMut(&UnifiedEntity) -> bool,
+) -> bool {
+    const ROWS_PER_READ: usize = 2048;
+    let mut read = 0;
+    let mut next = Some(first);
+    let mut complete = true;
+    while let Some(first) = next {
+        let result = manager.visit_saved_rows(first, last, ROWS_PER_READ, |entity| {
+            read += 1;
+            visit(entity)
+        });
+        match result {
+            Ok(id) => next = id,
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    reddb_engine::storage::scan_metrics::record_projection_rows(read);
+    complete
+}
+
+/// Pack the sorted points of one time block.
+pub(super) fn seal_time_block(
+    collection: &str,
+    analytical: Option<&crate::catalog::AnalyticalStorageConfig>,
+    registry: &crate::storage::timeseries::HypertableRegistry,
+    meta: &crate::storage::timeseries::ChunkMeta,
+    points: &[(u64, f64)],
+) -> RedDBResult<(
+    crate::storage::timeseries::chunk::SealedChunkStorage,
+    Option<ClockScheduleProof>,
+)> {
+    let mut chunk = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
+        collection.to_string(),
+        HashMap::new(),
+        points.len().max(1),
+    );
+    for &(ts, value) in points {
+        chunk.append(ts, value);
+    }
+    let routed = crate::storage::timeseries::chunk::seal_chunk_with_config(
+        &mut chunk,
+        analytical,
+        meta.id.start_ns,
+        0,
+    )
+    .map_err(|err| RedDBError::Internal(format!("columnar seal failed: {err:?}")))?;
+    let clock_proof = if analytical.is_some_and(|cfg| cfg.columnar)
+        && ts_clock_count_enabled()
+        && !registry.is_clock_proof_pressure_shed()
+    {
+        chunk
+            .sorted_timestamps()
+            .and_then(ClockScheduleProof::infer_from_sorted)
+    } else {
+        None
+    };
+    Ok((routed, clock_proof))
+}
+
+/// The time of a row that a block can describe, and `None` for any other row.
+pub(crate) fn plain_row_time(entity: &UnifiedEntity, time_column: &str) -> Option<u64> {
+    let EntityData::Row(row) = &entity.data else {
+        return None;
+    };
+    if !matches!(entity.kind, EntityKind::TableRow { .. })
+        || entity.branch_version().is_some()
+        || matches!(row.get_field("body"), Some(Value::Json(_)))
+    {
+        return None;
+    }
+    match row.get_field(time_column) {
+        Some(Value::Integer(ts) | Value::BigInt(ts)) => u64::try_from(*ts).ok(),
+        _ => None,
+    }
+}
+
+/// The number that a block stores for this row.
+pub(super) fn plain_row_value(entity: &UnifiedEntity) -> f64 {
+    let EntityData::Row(row) = &entity.data else {
+        return 0.0;
+    };
+    row.get_field("value")
+        .and_then(field_as_f64)
+        .unwrap_or_default()
+}
+
 fn stored_point<'a>(
     entity: &'a UnifiedEntity,
     time_col: &str,
@@ -2034,8 +2327,9 @@ fn projection_seal(
     })
 }
 
-/// Pin the same source throughout validation. Only a full comparison can
-/// issue a new seal. Old databases and unverified trees take that path too.
+/// Only a full comparison can issue a new seal. Old databases and unverified
+/// trees take that path too. A block that doesn't match the rows is left out.
+/// The last result is the highest saved row ID that was read.
 fn verified_projection(
     runtime: &RedDBRuntime,
     registry: &crate::storage::timeseries::HypertableRegistry,
@@ -2043,13 +2337,18 @@ fn verified_projection(
     chunks: &[crate::storage::timeseries::ChunkMeta],
     manager: &Arc<crate::storage::unified::SegmentManager>,
     contract: &crate::physical::CollectionContract,
-) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
-    let backing_revision = manager.has_backing().then(|| manager.backing_revision());
-    let pin = if backing_revision.is_some() {
-        Some(manager.clean_backing_cut()?)
-    } else {
-        None
-    };
+    start: bool,
+) -> Option<(SqlProjection, Option<ProjectionSeal>, Option<u64>)> {
+    // With a saved base, the proof is about its rows only. Writers can go on.
+    let base = manager.base_identity();
+    if let Some((revision, rows, _)) = base {
+        if !manager.visit_rows_beside_base(revision, rows, |entity| {
+            plain_row_time(entity, &spec.time_column).is_some()
+        }) {
+            return None;
+        }
+    }
+    let pin = manager.clean_backing_cut();
     let mut sealed_chunks: Vec<&crate::storage::timeseries::ChunkMeta> =
         Vec::with_capacity(chunks.len());
     let mut unsealed_windows: Vec<(u64, u64)> = Vec::new();
@@ -2060,139 +2359,159 @@ fn verified_projection(
             unsealed_windows.push((chunk.id.start_ns, chunk.end_ns_exclusive));
         }
     }
-    if sealed_chunks.is_empty() {
+    if sealed_chunks.is_empty() && !start {
         return None;
     }
     let mut proof = SqlProjection {
         source: Arc::downgrade(manager),
         revisions: manager.checkpoint_revisions(),
-        backing_revision,
+        backing_revision: base.map(|(revision, _, _)| revision),
         writer_range: None,
+        absent_writers: Default::default(),
         time_column: spec.time_column.clone(),
-        rows: manager.count() as u64,
+        rows: base.map_or_else(|| manager.count() as u64, |(_, rows, _)| rows),
         sum_exact: true,
         value_types: None,
         blocks: Vec::with_capacity(sealed_chunks.len()),
         unsealed_windows,
+        unpacked: Default::default(),
+        values: None,
     };
-    let mut covered = 0u64;
-    for chunk in &sealed_chunks {
-        let block = registry.shared_block(&chunk.id)?;
-        let frame = reddb_file::decode_column_block_frame(&block.bytes).ok()?;
-        covered = covered.checked_add(frame.row_count)?;
-        proof.blocks.push(Arc::downgrade(&block));
-    }
-    if covered == 0
-        || (proof.unsealed_windows.is_empty() && covered != proof.rows)
-        || (!proof.unsealed_windows.is_empty() && covered > proof.rows)
+    let sealed_blocks: Vec<_> = sealed_chunks
+        .iter()
+        .map(|chunk| registry.shared_block(&chunk.id))
+        .collect();
+    let mut all_blocks = sealed_blocks.iter().all(Option::is_some);
+    proof.blocks = sealed_blocks.iter().flatten().map(Arc::downgrade).collect();
+    // Don't hold the base during the long read: checkpoints would wait for it.
+    let image = pin
+        .and_then(|cut| cut.sealed_primary_image())
+        .filter(|_| all_blocks);
+    if let (Some(image), Some(saved), false) = (image, registry.projection_seal(&spec.name), start)
     {
-        return None;
-    }
-    let image = pin.as_ref().and_then(|cut| cut.sealed_primary_image());
-    let current = |p: &SqlProjection| {
-        manager.checkpoint_revisions() == p.revisions
-            && manager.has_backing().then(|| manager.backing_revision()) == backing_revision
-    };
-    if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
         proof.writer_range = saved.writer_range;
         proof.sum_exact = saved.sum_exact;
         proof.value_types = saved.value_types;
         if projection_seal(image, spec, &sealed_chunks, contract, &proof)? == saved {
-            if current(&proof) {
-                hypertable_block_cache::note_projection_hit();
-                return Some((proof, None));
-            }
-            return None;
+            hypertable_block_cache::note_projection_hit();
+            return Some((proof, None, None));
         }
-        proof.writer_range = None;
-        proof.sum_exact = true;
     }
     // Only a miss needs scratch for the source pairs, chunk and codec buffers.
     #[cfg(test)]
     VERIFIED_PROJECTION_FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
     hypertable_block_cache::note_projection_rebuild();
     let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
-    let mut sum = ExactSumBound::new();
-    let mut points = Vec::with_capacity(manager.count());
-    manager
-        .try_for_each_entity(usize::MAX, |entity| {
-            let EntityData::Row(row) = &entity.data else {
-                return false;
-            };
-            let Some(time @ (Value::Integer(_) | Value::BigInt(_))) =
-                row.get_field(&spec.time_column)
-            else {
-                return false;
-            };
-            let Some(ts) = field_as_u64(time) else {
-                return false;
-            };
-            if points.len() as u64 >= proof.rows
-                || !matches!(entity.kind, EntityKind::TableRow { .. })
-                || entity.branch_version().is_some()
-                || !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity)
-                || matches!(row.get_field("body"), Some(Value::Json(_)))
-            {
-                return false;
-            }
-            if entity.xmin != 0 {
-                let (min, max) = proof.writer_range.get_or_insert((entity.xmin, entity.xmin));
-                *min = (*min).min(entity.xmin);
-                *max = (*max).max(entity.xmin);
-            }
-            let value = row.get_field("value");
-            proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
-            points.push((ts, value.and_then(field_as_f64).unwrap_or_default()));
-            true
-        })
-        .ok()?;
-    reddb_engine::storage::scan_metrics::record_projection_rows(points.len() as u64);
-    if points.is_empty() || points.len() as u64 != proof.rows {
-        return None;
-    }
-    proof.value_types = Some(sum.types());
-    points.sort_by_key(|p| p.0);
-    let mut remaining = points.as_slice();
-    let mut block_idx = 0usize;
-    for meta in chunks {
-        let n = remaining.partition_point(|p| p.0 < meta.end_ns_exclusive);
-        if n > 0 && remaining[0].0 < meta.id.start_ns {
-            return None;
-        }
-        if meta.sealed && meta.columnar_page.is_some() {
-            if n == 0 {
+    let mut all = AddedRows::after(Some(ValueFacts::new()));
+    let mut points: Vec<(u64, f64)> = Vec::with_capacity(manager.count());
+    let mut add = |entity: &UnifiedEntity| {
+        let Some(ts) = plain_row_time(entity, &spec.time_column) else {
+            return false;
+        };
+        points.push((ts, plain_row_value(entity)));
+        all.add(entity, spec)
+    };
+    let mut last_id = None;
+    if base.is_some() {
+        let mut next = 0;
+        loop {
+            if !read_saved_rows(manager, next, u64::MAX, |entity| {
+                last_id = Some(entity.id.raw());
+                add(entity)
+            }) {
                 return None;
             }
-            let block = proof.blocks.get(block_idx)?.upgrade()?;
-            block_idx += 1;
+            // A checkpoint can have added rows behind the last one.
+            let (revision, rows, max) = manager.base_identity()?;
+            next = last_id?.saturating_add(1);
+            if max.is_none_or(|max| max < next) {
+                proof.backing_revision = Some(revision);
+                proof.rows = rows;
+                break;
+            }
+        }
+    } else {
+        let mut read = 0;
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                read += 1;
+                read <= proof.rows && add(entity)
+            })
+            .ok()?;
+        reddb_engine::storage::scan_metrics::record_projection_rows(read);
+    }
+    if points.is_empty() || points.len() as u64 != proof.rows || all.rows != proof.rows {
+        return None;
+    }
+    let values = all.values?;
+    proof.writer_range = all.writers;
+    proof.sum_exact = values.exact;
+    proof.value_types = Some(values.sum.types());
+    proof.values = Some(values);
+    proof.blocks.clear();
+    points.sort_by_key(|p| p.0);
+    let mut remaining = points.as_slice();
+    let mut blocks = sealed_blocks.iter();
+    for meta in chunks {
+        remaining = &remaining[remaining.partition_point(|p| p.0 < meta.id.start_ns)..];
+        let n = remaining.partition_point(|p| p.0 < meta.end_ns_exclusive);
+        let (rows, later) = remaining.split_at(n);
+        remaining = later;
+        let sealed = meta.sealed && meta.columnar_page.is_some();
+        let block = if sealed {
+            blocks.next().and_then(Option::as_ref)
+        } else {
+            None
+        };
+        if let Some(block) = block.filter(|_| n > 0) {
             let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
                 spec.name.clone(),
                 HashMap::new(),
                 n,
             );
-            for &(ts, value) in &remaining[..n] {
+            for &(ts, value) in rows {
                 expected.append(ts, value);
             }
-            if expected.seal_columnar(meta.id.start_ns, 0).ok()? != block.bytes {
-                return None;
-            }
-            if block.should_try_lazy_clock_proof()
-                && ts_clock_count_enabled()
-                && !registry.is_clock_proof_pressure_shed()
-            {
-                let learned = expected
-                    .sorted_timestamps()
-                    .and_then(ClockScheduleProof::infer_from_sorted);
-                registry.install_block_clock_proof(&block, learned);
+            if expected.seal_columnar(meta.id.start_ns, 0).ok()? == block.bytes {
+                if block.should_try_lazy_clock_proof()
+                    && ts_clock_count_enabled()
+                    && !registry.is_clock_proof_pressure_shed()
+                {
+                    let learned = expected
+                        .sorted_timestamps()
+                        .and_then(ClockScheduleProof::infer_from_sorted);
+                    registry.install_block_clock_proof(block, learned);
+                }
+                proof.blocks.push(Arc::downgrade(block));
+                all.blocks
+                    .retain(|start, _| !(meta.id.start_ns..meta.end_ns_exclusive).contains(start));
+                continue;
             }
         }
-        remaining = &remaining[n..];
+        if sealed {
+            // The rows of this block changed after it was packed.
+            all_blocks = false;
+            proof
+                .unsealed_windows
+                .push((meta.id.start_ns, meta.end_ns_exclusive));
+        }
     }
-    if !remaining.is_empty() || block_idx != proof.blocks.len() || !current(&proof) {
+    if proof.blocks.is_empty() && !start {
         return None;
     }
-    let seal = image.and_then(|id| projection_seal(id, spec, &sealed_chunks, contract, &proof));
-    Some((proof, seal))
+    // Every row that isn't in a block is listed here.
+    proof.unpacked = all.blocks;
+    let same_base = proof.backing_revision == base.map(|(revision, _, _)| revision);
+    // A seal doesn't list these rows. It knows only the blocks without a pack,
+    // so a row of a block that was removed from the list would get lost.
+    let rows_have_blocks = proof.unpacked.keys().all(|start| {
+        let mut open = proof.unsealed_windows.iter();
+        open.any(|(first, end)| (first..end).contains(&start))
+    });
+    let seal = image
+        .filter(|_| all_blocks && same_base && rows_have_blocks)
+        .and_then(|id| projection_seal(id, spec, &sealed_chunks, contract, &proof));
+    Some((proof, seal, last_id))
 }
 
 /// Read a row field as a non-negative `u64` timestamp, accepting the

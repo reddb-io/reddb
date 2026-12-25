@@ -2322,6 +2322,7 @@ mod impl_search;
 mod impl_serverless;
 mod impl_timeseries;
 mod table_projection;
+mod time_block_maintenance;
 pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
     TimeseriesBatchInterner, TimeseriesSeriesCache,

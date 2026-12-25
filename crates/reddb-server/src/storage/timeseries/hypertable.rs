@@ -517,14 +517,34 @@ struct RegistryInner {
     rows_without_chunk: BTreeSet<String>,
 }
 
+impl RegistryInner {
+    /// A proof about the saved rows stays true when a row arrives in memory:
+    /// the query reads those rows itself.
+    fn forget_resident_projection(&mut self, hypertable: &str) {
+        if self
+            .sql_projections
+            .get(hypertable)
+            .is_some_and(|proof| proof.backing_revision.is_none())
+        {
+            self.sql_projections.remove(hypertable);
+        }
+    }
+}
+
 /// A process-local proof of which rows produced these exact immutable blocks.
 /// Never restore it from a page or infer it from a chunk's routing statistics.
+///
+/// With a `backing_revision` it describes the saved base alone. Rows that are
+/// only in memory are not part of it.
 #[derive(Clone)]
 pub(crate) struct SqlProjection {
     pub source: std::sync::Weak<crate::storage::unified::SegmentManager>,
     pub revisions: Vec<(u64, u64)>,
     pub backing_revision: Option<u64>,
     pub writer_range: Option<(u64, u64)>,
+    /// Transactions within `writer_range` that were open or rolled back at the
+    /// checkpoint: the base has no row of them.
+    pub absent_writers: std::collections::HashSet<u64>,
     pub time_column: String,
     pub rows: u64,
     pub sum_exact: bool,
@@ -535,6 +555,74 @@ pub(crate) struct SqlProjection {
     /// covered by `blocks` (such as an active open tail chunk left unsealed by
     /// `seal_hypertable_chunks_for_checkpoint`). Empty when all chunks are sealed.
     pub unsealed_windows: Vec<(u64, u64)>,
+    /// Rows of the base that `blocks` don't hold, by the start of their time
+    /// block. Complete only if `values` is known.
+    pub unpacked: BTreeMap<u64, UnpackedRows>,
+    /// About the values of all rows of the base. `None` if the rows were not
+    /// read: the proof is then from a digest saved with the file.
+    pub values: Option<ValueFacts>,
+}
+
+/// Rows of one time block that are saved but not packed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnpackedRows {
+    pub rows: u64,
+    /// The lowest and the highest row ID.
+    pub ids: (u64, u64),
+    /// The first and the last time.
+    pub times: (u64, u64),
+}
+
+impl UnpackedRows {
+    pub(crate) fn one(id: u64, ts: u64) -> Self {
+        Self {
+            rows: 1,
+            ids: (id, id),
+            times: (ts, ts),
+        }
+    }
+
+    pub(crate) fn join(&mut self, other: &Self) {
+        self.rows += other.rows;
+        self.ids = (self.ids.0.min(other.ids.0), self.ids.1.max(other.ids.1));
+        self.times = (
+            self.times.0.min(other.times.0),
+            self.times.1.max(other.times.1),
+        );
+    }
+}
+
+/// Rows that a checkpoint adds to the base of a proof.
+pub(crate) struct AddedRows {
+    pub rows: u64,
+    pub blocks: BTreeMap<u64, UnpackedRows>,
+    pub writers: Option<(u64, u64)>,
+    /// About the old and the added rows together.
+    pub values: Option<ValueFacts>,
+}
+
+/// Sorting a block can reorder additions. Prove that every subset sum is
+/// exact by bounding the absolute sum in common power-of-two units.
+#[derive(Clone, Copy)]
+pub(crate) struct ExactSumBound {
+    pub scale: f64,
+    pub units: f64,
+    pub types: Option<reddb_file::physical_metadata::SealedValueTypes>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ValueFacts {
+    pub sum: ExactSumBound,
+    /// The bound holds for every value so far.
+    pub exact: bool,
+}
+
+/// A finished time block that was just packed from exactly `rows`.
+pub(crate) struct NewBlock {
+    pub start_ns: u64,
+    pub rows: UnpackedRows,
+    pub page: PageLocation,
+    pub block: Arc<SealedColumnBlock>,
 }
 
 impl SqlProjection {
@@ -543,12 +631,51 @@ impl SqlProjection {
     /// immutable snapshot resides inside `self.blocks`.
     #[inline]
     pub(crate) fn range_covered_by_sealed_blocks(&self, start_ns: u64, end_ns: u64) -> bool {
-        if self.unsealed_windows.is_empty() || start_ns > end_ns {
+        if start_ns > end_ns {
             return true;
         }
         !self.unsealed_windows.iter().any(|&(u_start, u_end_excl)| {
             u_start < u_end_excl && start_ns < u_end_excl && end_ns >= u_start
-        })
+        }) && !self
+            .unpacked
+            .values()
+            .any(|rows| start_ns <= rows.times.1 && end_ns >= rows.times.0)
+    }
+
+    /// The same proof for a base that a checkpoint made from this one by adding
+    /// `added`. The checkpoint saved no row of the transactions in `left_out`.
+    pub(crate) fn with_added_rows(
+        &self,
+        backing_revision: u64,
+        added: AddedRows,
+        left_out: &std::collections::HashSet<u64>,
+    ) -> Self {
+        let mut next = self.clone();
+        next.backing_revision = Some(backing_revision);
+        next.rows += added.rows;
+        next.writer_range = match (self.writer_range, added.writers) {
+            (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+            (one, other) => one.or(other),
+        };
+        let within = |range: Option<(u64, u64)>, xid: u64| {
+            range.is_some_and(|(min, max)| (min..=max).contains(&xid))
+        };
+        // The old base can have rows of a transaction in its own range, unless
+        // that one was already absent.
+        next.absent_writers = left_out
+            .iter()
+            .copied()
+            .filter(|xid| within(next.writer_range, *xid))
+            .filter(|xid| !within(self.writer_range, *xid) || self.absent_writers.contains(xid))
+            .collect();
+        for (block, rows) in added.blocks {
+            next.unpacked
+                .entry(block)
+                .and_modify(|known| known.join(&rows))
+                .or_insert(rows);
+        }
+        next.values = added.values;
+        next
     }
 }
 
@@ -622,7 +749,7 @@ impl HypertableRegistry {
         };
         let spec = guard.specs.get(hypertable)?.clone();
         guard.projection_seals.remove(hypertable);
-        guard.sql_projections.remove(hypertable);
+        guard.forget_resident_projection(hypertable);
         let start = spec.chunk_start(timestamp_ns);
         let end = spec.chunk_end_exclusive(timestamp_ns);
         let id = ChunkId {
@@ -693,7 +820,9 @@ impl HypertableRegistry {
         }
         if changed {
             inner.projection_seals.remove(hypertable);
-            inner.sql_projections.remove(hypertable);
+            // The list says where rows are. It doesn't change what is known
+            // about the saved ones.
+            inner.forget_resident_projection(hypertable);
         }
     }
 
@@ -1064,9 +1193,74 @@ impl HypertableRegistry {
             .insert(name.to_owned(), Arc::new(projection));
     }
 
+    /// Put another proof in the place of the current one, in one step.
+    pub(crate) fn replace_sql_projection(
+        &self,
+        name: &str,
+        next: impl FnOnce(&SqlProjection) -> Option<SqlProjection>,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(proof) = guard.sql_projections.get_mut(name) {
+            if let Some(next) = next(proof) {
+                *proof = Arc::new(next);
+            }
+        }
+    }
+
     pub(crate) fn sql_projection(&self, name: &str) -> Option<Arc<SqlProjection>> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.sql_projections.get(name).cloned()
+    }
+
+    /// Add blocks that were packed from the unpacked rows of `used`. Returns
+    /// `false` and changes nothing if the table has other rows in one of those
+    /// blocks by now. A checkpoint can have added rows to other blocks.
+    pub(crate) fn publish_new_blocks(
+        &self,
+        name: &str,
+        used: &SqlProjection,
+        new: Vec<NewBlock>,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(proof) = guard.sql_projections.get(name) else {
+            return false;
+        };
+        let key = |block: &NewBlock| (name.to_owned(), block.start_ns);
+        if !proof.source.ptr_eq(&used.source)
+            || !new.iter().all(|block| {
+                proof.unpacked.get(&block.start_ns) == Some(&block.rows)
+                    && guard
+                        .chunks
+                        .get(&key(block))
+                        .is_some_and(|meta| !meta.sealed)
+            })
+        {
+            return false;
+        }
+        let mut next = SqlProjection::clone(proof);
+        if let Some(values) = &next.values {
+            next.sum_exact = values.exact;
+            next.value_types = Some(values.sum.types());
+        }
+        for block in new {
+            let key = key(&block);
+            next.unpacked.remove(&block.start_ns);
+            next.unsealed_windows
+                .retain(|&(start, _)| start != block.start_ns);
+            next.blocks.push(Arc::downgrade(&block.block));
+            if let Some(meta) = guard.chunks.get_mut(&key) {
+                meta.sealed = true;
+                meta.columnar_page = Some(block.page);
+            }
+            self.clock_proof_bytes
+                .fetch_add(block.block.clock_proof_bytes() as u64, Ordering::Relaxed);
+            guard.columnar_blocks.insert(key, block.block);
+        }
+        guard.projection_seals.remove(name);
+        guard
+            .sql_projections
+            .insert(name.to_owned(), Arc::new(next));
+        true
     }
 
     pub(crate) fn seal_shared_block(
@@ -1083,7 +1277,8 @@ impl HypertableRegistry {
         if let Some(meta) = guard.chunks.get_mut(&key) {
             meta.sealed = true;
             meta.columnar_page = Some(page);
-            guard.sql_projections.remove(&id.hypertable);
+            // A proof holds its blocks weakly: replacing one ends its use.
+            guard.forget_resident_projection(&id.hypertable);
             let added = block.clock_proof_bytes();
             if added > 0 {
                 self.clock_proof_bytes

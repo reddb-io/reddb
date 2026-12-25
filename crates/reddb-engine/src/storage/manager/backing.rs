@@ -622,6 +622,114 @@ impl SegmentManager {
         })
     }
 
+    /// The base's revision, its number of rows and its highest row ID.
+    pub fn base_identity(&self) -> Option<(u64, u64, Option<u64>)> {
+        let backing = self.backing.read();
+        let base = backing.as_ref()?;
+        Some((
+            self.backing_revision.load(Ordering::Relaxed),
+            base.total_entities,
+            base.max_entity_id,
+        ))
+    }
+
+    /// Visit every row that is in memory, for a host that already knows the
+    /// answer for the base at `revision`. The visitor checks visibility.
+    ///
+    /// Returns `false` when base and memory together aren't the collection: a
+    /// checkpoint installed another base, a row of the base was removed or has
+    /// a newer version in memory, or the visitor stopped. No base can be
+    /// installed during the visit, and sealing can't show a row twice.
+    pub fn visit_rows_beside_base(
+        &self,
+        revision: u64,
+        base_rows: u64,
+        mut visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> bool {
+        let backing = self.backing.read();
+        let Some(base) = backing.as_ref() else {
+            return false;
+        };
+        if self.backing_revision.load(Ordering::Relaxed) != revision
+            || base.total_entities != base_rows
+            || !base.removed.is_empty()
+            || !base.logged_removals.is_empty()
+            || !self.archived.read().is_empty()
+        {
+            return false;
+        }
+        let Some(max_entity_id) = base.max_entity_id else {
+            return false;
+        };
+        // A transaction that ends late leaves rows with lower IDs in memory.
+        // Those aren't in the base. A changed row of the base is.
+        let mut visit = |entity: &UnifiedEntity| {
+            let new = entity.id.raw() > max_entity_id
+                || matches!(
+                    base.source.get_record(entity.id, base.read_bytes_max),
+                    Ok(None)
+                );
+            new && visit(entity)
+        };
+        // The same lock order as sealing. Inserts can go on during the visit.
+        let segments: Vec<_> = {
+            let growing = self.growing.read();
+            let sealed = self.sealed.read();
+            growing.iter().chain(sealed.iter()).cloned().collect()
+        };
+        segments
+            .iter()
+            .all(|segment| segment.read().for_each_fast(&mut visit))
+    }
+
+    /// Visit up to `limit` rows of the current base with IDs from `first` to
+    /// `last`, in ID order. Returns the ID to go on with, or `None` at the end.
+    ///
+    /// It keeps a checkpoint from installing a base, so a long read must use
+    /// many short calls. Rows can be added between them.
+    pub fn visit_saved_rows(
+        &self,
+        first: u64,
+        last: u64,
+        limit: usize,
+        mut visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<Option<u64>, StoreError> {
+        let unavailable = |why: &str| StoreError::Io(std::io::Error::other(why.to_string()));
+        let backing = self.backing.read();
+        let base = backing
+            .as_ref()
+            .ok_or_else(|| unavailable("the collection has no saved base"))?;
+        if !base.removed.is_empty() {
+            return Err(unavailable("rows of the saved base were removed"));
+        }
+        let (mut cursor, limit) = match base.source.cursor_from_id(first) {
+            Some(cursor) => (cursor, limit),
+            None if first == 0 => (base.source.cursor()?, usize::MAX),
+            None => return Err(unavailable("the saved base can't be searched by ID")),
+        };
+        let mut sealed_cache = Some(SealedBlockCache::default());
+        let mut visited = 0;
+        while let Some(id) = cursor.peek_id()?.filter(|id| id.raw() <= last) {
+            if visited >= limit {
+                return Ok(Some(id.raw()));
+            }
+            let record = cursor
+                .next_record(base.read_bytes_max)?
+                .expect("invariant: peeked physical row exists");
+            let (mut entity, _) = record.decode_with_sealed_cache(
+                base.format_version,
+                base.read_bytes_max,
+                sealed_cache.as_mut(),
+            )?;
+            self.restore_owned_row_schemas(std::iter::once(&mut entity));
+            if !visit(&entity) {
+                return Err(unavailable("the visitor stopped"));
+            }
+            visited += 1;
+        }
+        Ok(None)
+    }
+
     /// Install the checkpoint projection under the host write fence. Return
     /// the installed segment revisions, or None when the captured base is still
     /// current and the caller must retain its original revision boundary.
