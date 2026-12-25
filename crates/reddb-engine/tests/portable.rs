@@ -351,6 +351,110 @@ fn unjournaled_trunk_rewrite_io_failures_preserve_remaining_ownership() {
     }
 }
 
+// B-982: one protected write takes a whole group, and a stop at any point of
+// it leaves every page either free or with the caller, never both.
+#[test]
+fn free_pages_taken_as_a_group_never_become_free_again_after_a_crash() {
+    use reddb_engine::storage::{
+        page::PageType,
+        pager::{NoWal, Pager, PagerConfig},
+    };
+    let open = |file, create| {
+        Pager::open_owned(
+            file,
+            "free-group.rdb".into(),
+            PagerConfig::default(),
+            NoWal,
+            create,
+        )
+        .expect("open allocator fixture")
+    };
+    let seed = open(pager::MemoryFile::default(), true);
+    let ids: std::collections::HashSet<u32> = (0..32)
+        .map(|_| {
+            seed.allocate_page(PageType::BTreeLeaf)
+                .expect("seed page")
+                .page_id()
+        })
+        .collect();
+    seed.sync().expect("publish allocations");
+    seed.free_retired_pages(&ids.iter().copied().collect::<Vec<_>>())
+        .expect("free seed pages");
+    seed.sync().expect("publish free trunk");
+    let baseline = seed.page_count().expect("page count");
+    let image = seed
+        .with_file(|file| file.durable.borrow().clone())
+        .expect("durable seed");
+    let syncs = |group: Option<usize>| {
+        let pager = open(pager::MemoryFile::from_bytes(image.clone()), false);
+        pager
+            .with_file(|file| file.operations.borrow_mut().clear())
+            .expect("reset operations");
+        if let Some(wanted) = group {
+            let taken = pager.take_free_pages(wanted).expect("a group");
+            assert_eq!(taken.len(), wanted);
+        } else {
+            pager.allocate_page(PageType::BTreeLeaf).expect("one page");
+        }
+        pager
+            .with_file(|file| {
+                file.operations
+                    .borrow()
+                    .iter()
+                    .filter(|operation| **operation == pager::Operation::Sync)
+                    .count()
+            })
+            .expect("count syncs")
+    };
+    assert!(syncs(None) > 0);
+    assert_eq!(
+        syncs(Some(20)),
+        syncs(None),
+        "a group costs one page's syncs"
+    );
+
+    for wanted in [1, 20, 31, 32, 40] {
+        for fail_at in 1..=24 {
+            let attempt = open(pager::MemoryFile::from_bytes(image.clone()), false);
+            attempt
+                .with_file(|file| {
+                    file.operations.borrow_mut().clear();
+                    file.fail_at = Some(fail_at);
+                })
+                .expect("inject I/O failure");
+            let taken = attempt.take_free_pages(wanted).ok();
+            if let Some(taken) = &taken {
+                assert_eq!(taken.len(), wanted.min(ids.len()));
+                assert!(taken.iter().all(|id| ids.contains(id)));
+            }
+            let crash = attempt
+                .with_file(|file| file.durable.borrow().clone())
+                .expect("crash image");
+            let recovered = open(pager::MemoryFile::from_bytes(crash), false);
+            let mut reused = std::collections::HashSet::new();
+            loop {
+                let id = recovered
+                    .allocate_page(PageType::BTreeLeaf)
+                    .expect("recovery allocation")
+                    .page_id();
+                if id >= baseline {
+                    break;
+                }
+                assert!(ids.contains(&id), "unexpected free page {id}");
+                assert!(
+                    !taken.as_ref().is_some_and(|taken| taken.contains(&id)),
+                    "page {id} is free again, {wanted} wanted, failure at {fail_at}"
+                );
+                assert!(reused.insert(id), "page {id} was handed out twice");
+            }
+            assert!(
+                reused.len() >= ids.len() - wanted.min(ids.len()),
+                "lost pages that nobody took, {wanted} wanted, failure at {fail_at}"
+            );
+        }
+    }
+}
+
 #[test]
 fn incremental_test_file_matches_full_image_durability() {
     use reddb_file::VfsFile;
