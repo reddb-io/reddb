@@ -522,12 +522,11 @@ impl crate::RedDBRuntime {
         collection: &str,
         version: &crate::storage::UnifiedEntity,
     ) -> Option<MemoryReservation<'_>> {
-        self.try_reserve_memory_growth(self.estimate_new_version_growth(
-            collection,
-            &[],
-            version,
-            true,
-        ))
+        let growth = self.estimate_new_version_growth(collection, &[], version, true);
+        if !self.is_below_memory_line(collection, growth) {
+            return None;
+        }
+        self.try_reserve_memory_growth(growth)
     }
 
     fn estimate_new_version_growth(
