@@ -318,6 +318,9 @@ const NO_AUTH_WARNING: &str =
 
 const LOGIN_NO_LONGER_REQUIRED_WARNING: &str =
     "This database was set up with a login, but login isn't required now. Start with `--vault --require-auth` to require it.";
+const ADMIN_NOT_CREATED_WARNING: &str =
+    "REDDB_USERNAME and REDDB_PASSWORD have no effect, because this database was started before without an administrator; create one with POST /auth/bootstrap";
+
 const OPTIONAL_LOGIN_WARNING: &str =
     "login is on but not required, so anyone who can reach this server can use every table without logging in, and only row policies and tenancy limit them; start it with --require-auth (or REDDB_REQUIRE_AUTH=true) if the data is private";
 
@@ -2322,6 +2325,12 @@ fn build_runtime_with_bootstrap(
     }
     // With login off the server may never have accounts, so only a change warns.
     if auth_store.is_enabled() {
+        if bootstrap_already_completed
+            && auth_store.needs_bootstrap()
+            && bootstrap.production_username().is_some()
+        {
+            tracing::warn!("{ADMIN_NOT_CREATED_WARNING}");
+        }
         if let Some(warning) = crate::auth::unsaved_accounts::unsaved_accounts_warning(&auth_store)
         {
             tracing::warn!("login is on, but {warning}");
@@ -2547,13 +2556,15 @@ fn apply_named_preset(
         return Ok(());
     }
 
-    // The simple preset does not create an administrator. With required auth,
-    // leave the completion marker absent until a durable vault user exists so
-    // a crash before the first HTTP/gRPC bootstrap does not turn into a
-    // permanent lockout. Older volatile-auth installs that already carry the
-    // marker still fail closed in `ensure_persisted_auth_state` above.
-    if preset == PRESET_SIMPLE && auth_store.config().require_auth && auth_store.needs_bootstrap() {
-        if !bootstrap_simple_admin(auth_store, bootstrap)? {
+    // The simple preset creates an administrator only from credentials that the
+    // operator gave. With auth on, leave the completion marker absent until a
+    // durable vault user exists so a crash before the first HTTP/gRPC bootstrap,
+    // or a later start with required auth, does not turn into a permanent
+    // lockout. Older volatile-auth installs that already carry the marker still
+    // fail closed in `ensure_persisted_auth_state` above.
+    let require_auth = auth_store.config().require_auth;
+    if preset == PRESET_SIMPLE && (require_auth || auth_store.is_enabled()) {
+        if !bootstrap_simple_admin(auth_store, bootstrap)? && require_auth {
             tracing::warn!(
                 "required-auth simple preset is awaiting first-admin bootstrap; without REDDB_BOOTSTRAP_TOKEN it is accepted from loopback only"
             );
@@ -4512,22 +4523,26 @@ mod tests {
     }
 
     #[test]
-    fn b140_simple_preset_with_required_auth_honours_operator_credentials() {
+    fn b140_b415_simple_preset_with_auth_honours_operator_credentials() {
         let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let required_auth_store = || {
+        let with_auth = |require_auth| {
             Arc::new(AuthStore::new(crate::auth::AuthConfig {
                 enabled: true,
-                require_auth: true,
+                require_auth,
                 ..crate::auth::AuthConfig::default()
             }))
         };
 
-        for (username, password, created) in [
-            (Some("ops"), Some("test-password"), true),
-            (Some("ops"), None, false),
-            (None, Some("test-password"), false),
-            (None, None, false),
-        ] {
+        for (require_auth, username, password, created) in
+            [true, false].into_iter().flat_map(|require_auth| {
+                [
+                    (require_auth, Some("ops"), Some("test-password"), true),
+                    (require_auth, Some("ops"), None, false),
+                    (require_auth, None, Some("test-password"), false),
+                    (require_auth, None, None, false),
+                ]
+            })
+        {
             clear_preset_env();
             // SAFETY: env serialised by `no_auth_env_lock`.
             unsafe {
@@ -4541,8 +4556,11 @@ mod tests {
             let (runtime, _) = fresh_runtime_and_store();
             // The second pass is a restart: a volatile store starts empty.
             for boot in ["first", "restart"] {
-                let auth_store = required_auth_store();
+                let auth_store = with_auth(require_auth);
                 apply_preset(&runtime, &auth_store).expect("simple preset applies");
+                // A later start can still require the login.
+                let store = runtime.db().store();
+                assert!(store.get_config(BOOTSTRAP_COMPLETED_KEY).is_none());
                 assert_eq!(!auth_store.needs_bootstrap(), created, "{boot}");
                 if created {
                     assert!(auth_store.authenticate("ops", "test-password").is_ok());
