@@ -952,6 +952,7 @@ impl PipelinedReplicaApplier {
                     for change in wave_changes {
                         sync_replicated_change_aux_state(&runtime, change);
                     }
+                    runtime.drop_own_sketch_rows(wave_changes);
                     *wm_guard = final_watermark;
                     drop(wm_guard);
                     drop(applier_guard);
@@ -5091,6 +5092,7 @@ impl RedDBRuntime {
                                                 applied_relay_records
                                                     .push((change.lsn, &record.data));
                                             }
+                                            self.drop_own_sketch_rows(&changes);
                                             batch_fast_applied = true;
                                         } else {
                                             progress_publication = None;
@@ -5167,6 +5169,7 @@ impl RedDBRuntime {
                                             &change.entity_kind,
                                             change.operation,
                                         );
+                                        self.drop_own_sketch_rows(std::slice::from_ref(&change));
                                         self.invalidate_result_cache_for_table(&change.collection);
                                         replayed_wal = Some(next_watermark);
                                     }

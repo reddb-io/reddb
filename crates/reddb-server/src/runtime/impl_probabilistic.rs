@@ -63,6 +63,18 @@ pub(crate) fn sketch_of_state_row(entity: &UnifiedEntity) -> Option<(u8, String)
     Some((prob_wal_kind_for_tag(tag)?, name.to_string()))
 }
 
+/// Of two stored rows of a sketch the one with the higher version counts.
+fn sketch_row_version(entity: &UnifiedEntity) -> u64 {
+    let EntityData::Row(row) = &entity.data else {
+        return 0;
+    };
+    match row.get_field(PROB_STATE_VERSION_FIELD) {
+        Some(Value::UnsignedInteger(version)) => *version,
+        Some(Value::Integer(version)) if *version > 0 => *version as u64,
+        _ => 0,
+    }
+}
+
 const PROB_ENCODING_RAW_V1: &str = "raw-v1";
 const PROB_WAL_KIND_HLL: u8 = 1;
 const PROB_WAL_KIND_SKETCH: u8 = 2;
@@ -269,11 +281,7 @@ impl RedDBRuntime {
                     Some(Value::Null) => None,
                     _ => return true,
                 };
-                let version = match row.get_field(PROB_STATE_VERSION_FIELD) {
-                    Some(Value::UnsignedInteger(v)) => *v,
-                    Some(Value::Integer(v)) if *v > 0 => *v as u64,
-                    _ => 0,
-                };
+                let version = sketch_row_version(entity);
                 let id = entity.id.raw();
                 let order_key = (version, id & ((1u64 << 48) - 1), id);
                 let entry = latest_by_name.entry(name.to_string());
@@ -791,6 +799,71 @@ impl RedDBRuntime {
         }
     }
 
+    /// Older versions of a replica stored a row of their own at a checkpoint,
+    /// with a higher version than the rows of the primary, and showed it again
+    /// after a restart. `changes` are applied, in their order; once they bring
+    /// a new row of a sketch, the replica's own one goes.
+    pub(crate) fn drop_own_sketch_rows(&self, changes: &[crate::replication::cdc::ChangeRecord]) {
+        use crate::replication::cdc::{ChangeOperation, ChangeRecord};
+        if !self.is_replica() {
+            return;
+        }
+        let mut received = Vec::new();
+        let mut note = |change: &ChangeRecord| {
+            if change.collection == SKETCHES_STATE_COLLECTION
+                && matches!(
+                    change.operation,
+                    ChangeOperation::Insert | ChangeOperation::Update
+                )
+            {
+                received.push(EntityId::new(change.entity_id));
+            }
+        };
+        for change in changes {
+            note(change);
+            for member in change.refresh_records.iter().flatten() {
+                if let Ok(member) = ChangeRecord::decode(member) {
+                    note(&member);
+                }
+            }
+        }
+        // Of several rows of one sketch the last one received counts.
+        let mut done = std::collections::HashSet::new();
+        for id in received.into_iter().rev() {
+            let store = self.inner.db.snapshot().store();
+            let Some(row) = store.get(SKETCHES_STATE_COLLECTION, id) else {
+                continue;
+            };
+            let Some((kind, name)) = sketch_of_state_row(&row) else {
+                continue;
+            };
+            if !done.insert(name.clone()) {
+                continue;
+            }
+            if let Some(tag) = prob_kind_tag_for_wal_kind(kind) {
+                self.mark_sketch_saved(tag, &name);
+            }
+            let removed = self.sketch_state_rows(&name).and_then(|(rows, _)| {
+                for other in rows.into_iter().filter(|other| *other != id) {
+                    let own = store
+                        .get(SKETCHES_STATE_COLLECTION, other)
+                        .is_some_and(|other| {
+                            sketch_row_version(&other) >= sketch_row_version(&row)
+                        });
+                    if own {
+                        store
+                            .delete(SKETCHES_STATE_COLLECTION, other)
+                            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = removed {
+                tracing::error!(%error, sketch = %name, "an old row of a sketch stays");
+            }
+        }
+    }
+
     /// The rows of one sketch and the highest version among them. More than
     /// one is left when a server is killed while it replaces a row.
     fn sketch_state_rows(&self, name: &str) -> RedDBResult<(Vec<EntityId>, u64)> {
@@ -805,12 +878,7 @@ impl RedDBRuntime {
                 if row.get_field(PROB_STATE_KIND_FIELD).is_some()
                     && matches!(row.get_field("key"), Some(Value::Text(k)) if k.as_ref() == name)
                 {
-                    let version = match row.get_field(PROB_STATE_VERSION_FIELD) {
-                        Some(Value::UnsignedInteger(v)) => *v,
-                        Some(Value::Integer(v)) if *v > 0 => *v as u64,
-                        _ => 0,
-                    };
-                    max_version = max_version.max(version);
+                    max_version = max_version.max(sketch_row_version(entity));
                     ids.push(entity.id);
                 }
             }
@@ -1071,24 +1139,7 @@ impl RedDBRuntime {
                     "invalid probabilistic WAL drop".into(),
                 ));
             }
-            let filter_add = (kind == PROB_WAL_KIND_FILTER && operation == PROB_WAL_OP_ADD)
-                .then(|| operands.first().cloned())
-                .flatten();
             self.apply_replayed_probabilistic_delta(kind, operation, &name, operands)?;
-            if let Some(element) = filter_add {
-                if !self
-                    .inner
-                    .probabilistic
-                    .filters
-                    .read()
-                    .get(&name)
-                    .is_some_and(|filter| filter.contains(&element))
-                {
-                    return Err(RedDBError::Internal(
-                        "probabilistic WAL filter insert failed".into(),
-                    ));
-                }
-            }
             self.inner.probabilistic.unsaved.lock().insert((kind, name));
         }
         Ok(())
@@ -1203,7 +1254,14 @@ impl RedDBRuntime {
                     "probabilistic filter store",
                 );
                 if let Some(filter) = filters.get_mut(name) {
-                    let _ = filter.insert(&element);
+                    // In older versions a refused element left the filter
+                    // changed, so their log can hold one element too many.
+                    if !filter.insert(&element) {
+                        tracing::error!(
+                            filter = %name,
+                            "the filter is full; an element in the log is left out"
+                        );
+                    }
                 }
             }
             (PROB_WAL_KIND_FILTER, PROB_WAL_OP_DELETE) => {
@@ -2608,6 +2666,120 @@ mod recovery_tests {
         assert!(runtime.execute_query("HLL COUNT visitors").is_err());
         run_all(&runtime, &["CREATE HLL visitors"]);
         assert_eq!(answers(&runtime), ["3", "0", "false"]);
+    }
+
+    /// A replica that ran an older version has a row of its own, with a higher
+    /// version than the rows it gets.
+    #[test]
+    fn a_replica_shows_the_sketch_of_its_primary_after_a_restart() {
+        use crate::replication::cdc::ChangeRecord;
+        use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
+        let directories = [(); 2].map(|_| tempfile::tempdir().expect("directory"));
+        let primary = options_in(&directories[0])
+            .with_replication(crate::replication::ReplicationConfig::primary());
+        let primary = RedDBRuntime::with_options(primary).expect("primary");
+        let open = || {
+            let options = options_in(&directories[1]).with_background_work(false);
+            let runtime = RedDBRuntime::with_options(options).expect("replica");
+            let primary_addr = "127.0.0.1:1".to_string();
+            let role = crate::replication::ReplicationRole::Replica { primary_addr };
+            runtime.write_gate().set_role(role);
+            runtime
+        };
+        let replica = open();
+        let applier = LogicalChangeApplier::new(0);
+        let follow = |replica: &RedDBRuntime, one_by_one: bool| {
+            let log = primary.primary_replication().expect("primary");
+            let records = log
+                .wal_buffer
+                .read_since(applier.last_applied_lsn(), usize::MAX);
+            let changes: Vec<_> = records
+                .iter()
+                .map(|(_, bytes)| ChangeRecord::decode(bytes).expect("record"))
+                .collect();
+            for change in &changes {
+                applier
+                    .apply(&replica.db(), change, ApplyMode::Replica)
+                    .expect("apply");
+                super::super::impl_replica_loop::sync_replicated_change_aux_state(replica, change);
+                if one_by_one {
+                    replica.drop_own_sketch_rows(std::slice::from_ref(change));
+                }
+            }
+            if !one_by_one {
+                replica.drop_own_sketch_rows(&changes);
+            }
+        };
+        run_all(&primary, CREATE_ALL);
+        run_all(&primary, &["FILTER ADD seen 'carol'"]);
+        follow(&replica, true);
+        for (one_by_one, count) in [(true, "3"), (false, "6")] {
+            // What a checkpoint of an older version leaves.
+            for (kind, name) in [("sketch", "frequencies"), ("hll", "visitors")] {
+                let state = &replica.inner.probabilistic;
+                let bytes = match kind {
+                    "sketch" => state.sketches.read()[name].as_bytes(),
+                    _ => state.hlls.read()[name].as_bytes().to_vec(),
+                };
+                for _ in 0..100 {
+                    replica
+                        .persist_probabilistic_collection_state(kind, name, &bytes)
+                        .expect("row");
+                }
+            }
+            run_all(
+                &primary,
+                &[
+                    "SKETCH ADD frequencies 'red' 1",
+                    "SKETCH ADD frequencies 'red' 2",
+                    "HLL ADD visitors 'alice' 'bob'",
+                ],
+            );
+            follow(&replica, one_by_one);
+            assert_eq!(answers(&replica), [count, "2", "true"]);
+            assert_eq!(answers(&primary), [count, "2", "true"]);
+        }
+        drop(replica);
+        let replica = open();
+        assert_eq!(answers(&replica), ["6", "2", "true"]);
+        run_all(&primary, &["DROP HLL visitors"]);
+        follow(&replica, true);
+        drop(replica);
+        let replica = open();
+        assert!(replica.execute_query("HLL COUNT visitors").is_err());
+    }
+
+    /// What older versions could leave: a filter without room, and an element
+    /// for it in the log.
+    #[test]
+    fn a_filter_without_room_does_not_stop_the_start() {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = options_in(&directory);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        run_all(&runtime, &["CREATE FILTER small CAPACITY 4"]);
+        let mut added = Vec::new();
+        let refused = (0..100)
+            .find(|number| {
+                let sql = format!("FILTER ADD small 'element {number}'");
+                let refused = runtime.execute_query(&sql).is_err();
+                if !refused {
+                    added.push(*number);
+                }
+                refused
+            })
+            .expect("a full filter");
+        let element = format!("element {refused}").into_bytes();
+        runtime
+            .append_probabilistic_add_delta(super::PROB_WAL_KIND_FILTER, "small", vec![element])
+            .expect("log");
+        drop(runtime);
+        let runtime = RedDBRuntime::with_options(options).expect("start");
+        for number in added {
+            let sql = format!("FILTER CHECK small 'element {number}'");
+            let found = runtime.execute_query(&sql).expect(&sql);
+            let found = found.result.records[0].get("exists").expect("exists");
+            assert_eq!(found.display_string(), "true", "{sql}");
+        }
     }
 
     #[test]
