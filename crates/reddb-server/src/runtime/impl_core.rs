@@ -3021,6 +3021,8 @@ impl RedDBRuntime {
                         };
                         let mut vacuum_stats =
                             crate::storage::unified::store::MvccVacuumStats::default();
+                        // Segments that a running query reads keep their deleted rows.
+                        let mut segments_left = 0;
                         for t in &targets {
                             let cutoff_xid = self.mvcc_vacuum_cutoff_xid_for(t)?;
                             let stats = if *full && store.pager().is_some() {
@@ -3033,14 +3035,17 @@ impl RedDBRuntime {
                                     "VACUUM MVCC history failed for {t}: {e}"
                                 ))
                             })?;
-                            if stats.reclaimed_versions > 0 {
-                                // Compact tombstones in place (preserving
-                                // checkpoint_dirty for the paged VACUUM FULL
-                                // pass below) so runtime index rebuild and
-                                // planner stats scan only live contiguous rows.
-                                if let Some(mgr) = store.get_collection(t) {
-                                    mgr.compact_resident_tombstones(false);
+                            // Compact tombstones in place (preserving
+                            // checkpoint_dirty for the paged VACUUM FULL
+                            // pass below) so runtime index rebuild and
+                            // planner stats scan only live contiguous rows.
+                            // An earlier VACUUM can have left some behind.
+                            if let Some(mgr) = store.get_collection(t) {
+                                if stats.reclaimed_versions > 0 || mgr.has_deleted_rows() {
+                                    segments_left += mgr.compact_resident_tombstones(false);
                                 }
+                            }
+                            if stats.reclaimed_versions > 0 {
                                 self.rebuild_runtime_indexes_for_table(t)?;
                             }
                             vacuum_stats.add(&stats);
@@ -3062,12 +3067,15 @@ impl RedDBRuntime {
                         // compact RER3 snapshot via `checkpoint()`; in-memory
                         // stores succeed cleanly after reclaiming MVCC versions.
                         let (persisted, reclaimed_pages) = if *full {
+                            // The passes below visit every segment again.
+                            segments_left = 0;
                             if store.pager().is_some() {
                                 match store.vacuum_full_compact(target.as_deref()) {
                                     Ok(pages) => {
                                         for t in &targets {
                                             if let Some(mgr) = store.get_collection(t) {
-                                                mgr.compact_resident_tombstones(true);
+                                                segments_left +=
+                                                    mgr.compact_resident_tombstones(true);
                                             }
                                         }
                                         (true, pages)
@@ -3081,7 +3089,7 @@ impl RedDBRuntime {
                             } else if self.inner.db.snapshot().path().is_some() {
                                 for t in &targets {
                                     if let Some(mgr) = store.get_collection(t) {
-                                        mgr.compact_resident_tombstones(true);
+                                        segments_left += mgr.compact_resident_tombstones(true);
                                     }
                                 }
                                 if !self.inner.db.snapshot().compact_embedded_snapshot()? {
@@ -3091,7 +3099,7 @@ impl RedDBRuntime {
                             } else {
                                 for t in &targets {
                                     if let Some(mgr) = store.get_collection(t) {
-                                        mgr.compact_resident_tombstones(true);
+                                        segments_left += mgr.compact_resident_tombstones(true);
                                     }
                                 }
                                 (false, 0)
@@ -3112,10 +3120,21 @@ impl RedDBRuntime {
                         } else {
                             String::new()
                         };
+                        let left_suffix = if segments_left > 0 {
+                            tracing::warn!(
+                                segments = segments_left,
+                                "VACUUM kept deleted rows because running queries read their segments: run it again after them"
+                            );
+                            format!(
+                                "; {segments_left} segment(s) keep deleted rows because running queries read them, run VACUUM again after them"
+                            )
+                        } else {
+                            String::new()
+                        };
                         (
                             "vacuum",
                             format!(
-                                "VACUUM{} processed {} table(s): scanned_versions={}, retained_versions={}, reclaimed_versions={}, retained_history_versions={}, reclaimed_history_versions={}, retained_tombstones={}, reclaimed_tombstones={}{}",
+                                "VACUUM{} processed {} table(s): scanned_versions={}, retained_versions={}, reclaimed_versions={}, retained_history_versions={}, reclaimed_history_versions={}, retained_tombstones={}, reclaimed_tombstones={}{}{}",
                                 if *full { " FULL" } else { "" },
                                 targets.len(),
                                 vacuum_stats.scanned_versions,
@@ -3125,7 +3144,8 @@ impl RedDBRuntime {
                                 vacuum_stats.reclaimed_history_versions,
                                 vacuum_stats.retained_tombstones,
                                 vacuum_stats.reclaimed_tombstones,
-                                disk_suffix
+                                disk_suffix,
+                                left_suffix
                             ),
                         )
                     }
