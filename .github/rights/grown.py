@@ -28,7 +28,7 @@ def ask(sql):
 
 def start(red, table):
     log = open(WORK + "/log", "ab")
-    process = subprocess.Popen(["taskset", "-c", "0-2", os.path.abspath(red), "server", f"--path={WORK}/a.rdb", "--no-auth", "--http-bind", f"127.0.0.1:{PORT}",
+    process = subprocess.Popen(["taskset", "-c", "0-2", os.path.abspath(red), "server", f"--path={WORK}/a.rdb", "--no-auth", "--http-handler-timeout-ms=600000", "--http-bind", f"127.0.0.1:{PORT}",
                                 "--grpc-bind", f"127.0.0.1:{PORT + 1}", "--wire-bind", f"127.0.0.1:{PORT + 2}"], env=ENV, stdout=log, stderr=log, cwd=WORK)
     for _ in range(3000):
         if process.poll() is not None:
@@ -109,7 +109,7 @@ def insert(first, rows):
 found = {}
 names = [n for n, _ in PROGRAMS]
 for turn, (name, red) in enumerate(PROGRAMS + PROGRAMS[::-1]):
-    for case in ("one-row", "large"):
+    for case in os.environ.get("CASES", "one-row,large").split(","):
         shutil.rmtree(WORK, True)
         os.makedirs(WORK)
         process = start(red, False)

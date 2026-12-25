@@ -1,6 +1,8 @@
 name: CI
 on:
   workflow_dispatch:
+    inputs:
+      programs: { required: true, type: string }
 permissions:
   contents: read
   actions: read
@@ -12,110 +14,15 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 jobs:
-  tests:
-    name: Tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with: { version: '28.3' }
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: taiki-e/install-action@v2
-        with: { tool: cargo-nextest }
-      - name: New tests, three times
-        run: |
-          set -euo pipefail
-          FILTER='test(a_statement_does_not_copy_many) + test(a_few_changed_rows_do_not_copy) + test(a_copy_catches_up_again) + test(a_table_that_grew_past_the_list) + test(a_later_copy_of_a_table_keeps_up) + test(a_kill_inside_a_later_copy) + test(bounded_cold_create_does_not_checkpoint)'
-          for i in 1 2 3; do cargo nextest run --locked -p reddb-io-server --lib --no-fail-fast --success-output final -E "$FILTER" 2>&1 | grep -aE "saved at|with the writers|PASS|FAIL|panicked|Summary|^error|no copy" | cut -c1-600; done
-      - name: The new tests on main
-        if: success() || failure()
-        run: |
-          set -uo pipefail
-          cp .github/rights/newtests.rs /tmp/newtests.rs
-          git checkout -q f65316c16d2df93a771d8035cbcdb5348c4a3185 -- crates Cargo.toml Cargo.lock
-          python3 - <<'PY'
-          P = "crates/reddb-server/src/storage/unified/store/paced_primary.rs"
-          s = open(P, newline="").read()
-          m = "    #[test]\n    fn m14_stage1_single_interval_overflow_aborts_safely_and_reclaims_pages() {\n"
-          assert s.count(m) == 1
-          open(P, "w", newline="").write(s.replace(m, open("/tmp/newtests.rs").read() + m))
-          PY
-          for i in 1 2 3; do
-            cargo nextest run --locked -p reddb-io-server --lib --no-fail-fast --success-output final -E 'test(a_statement_does_not_copy_many) + test(a_few_changed_rows_do_not_copy) + test(a_copy_catches_up_again)' > red$i.txt 2>&1
-            grep -aE "PASS|FAIL|panicked|with the writers|left:|right:|Summary|^error|no checkpoint" red$i.txt | cut -c1-900
-          done
-          git checkout -q HEAD -- crates Cargo.toml Cargo.lock
-          git status --short | head
-          grep -qE "FAIL.*a_statement_does_not_copy_many" red1.txt
-      - name: Server and engine
-        if: success() || failure()
-        run: |
-          set -euo pipefail
-          cargo nextest run --locked -p reddb-io-server -p reddb-io-engine --lib --no-fail-fast > all.txt 2>&1 && code=0 || code=$?
-          tail -60 all.txt
-          exit $code
-  build:
-    name: Both programs
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with: { version: '28.3' }
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - name: Build
-        run: |
-          set -euo pipefail
-          build() { cargo build --locked --profile release-fast --bin red > build.txt 2>&1 || { grep -E -A20 "^error" build.txt | head -150; exit 1; }; cp target/release-fast/red "$1"; sha256sum "$1"; }
-          build red-change
-          git checkout -q f65316c16d2df93a771d8035cbcdb5348c4a3185 -- crates Cargo.toml Cargo.lock
-          build red-base
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: programs, path: "red-*", retention-days: 14 }
-  together:
-    name: Tables together, ${{ matrix.name }}
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: base first, slug: a, order: "base=./red-base change=./red-change" }
-          - { name: change first, slug: b, order: "change=./red-change base=./red-base" }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Measure
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PYTHONIOENCODING: utf8
-        run: |
-          set -euo pipefail
-          rustc --edition 2021 -O -o forms .github/rights/forms.rs
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n programs
-          chmod +x red-*; sha256sum red-*
-          lscpu | grep "Model name"; df -T . | tail -1
-          python3 -u .github/rights/together.py ./forms ${{ matrix.order }} 2>&1 | tee result.txt
-          grep -q '^END' result.txt
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "together-${{ matrix.slug }}", path: "whole/*.log\nresult.txt", retention-days: 14, if-no-files-found: ignore }
   hold:
     name: Grown tables, ${{ matrix.name }}
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
+          - { name: change first again, slug: c, order: "change=./red-change base=./red-base" }
           - { name: change first, slug: a, order: "change=./red-change base=./red-base" }
           - { name: base first, slug: b, order: "base=./red-base change=./red-change" }
     steps:
@@ -123,12 +30,12 @@ jobs:
       - name: Measure
         env:
           GH_TOKEN: ${{ github.token }}
-          PERF: "true"
+          CASES: large
           PYTHONIOENCODING: utf8
         run: |
           set -euo pipefail
           rustc --edition 2021 -O -o forms .github/rights/forms.rs
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n programs
+          gh run download ${{ inputs.programs }} -R reddb-io/reddb -n programs
           chmod +x red-*; sha256sum red-*
           lscpu | grep "Model name"; df -T . | tail -1
           python3 -u .github/rights/grown.py ./forms ${{ matrix.order }} 2>&1 | tee result.txt
@@ -136,26 +43,3 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "whole-log-${{ matrix.slug }}", path: "whole/*.log\nresult.txt", retention-days: 14, if-no-files-found: ignore }
-  kills:
-    name: Kills inside the copy, ${{ matrix.seed }}
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix: { seed: [1, 2, 3] }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Kill and look
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PYTHONIOENCODING: utf8
-        run: |
-          set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n programs
-          chmod +x red-*
-          python3 -u .github/rights/killcopy.py ./red-change 20 ${{ matrix.seed }} 2>&1 | tee kills.txt
-          grep -q '^END' kills.txt
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "killed-${{ matrix.seed }}", path: killed, retention-days: 14, if-no-files-found: ignore }
