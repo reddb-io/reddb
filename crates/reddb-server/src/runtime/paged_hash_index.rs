@@ -1693,7 +1693,13 @@ impl RuntimeHashIndex {
                 None
             }
         }) {
-            return Some(SecondaryIndexRead::new(tree));
+            // Whoever changes the tree in place raises the revision and then
+            // counts its readers. Either it counts this one, or this one sees
+            // the revision and waits below for the map of the trees.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if manager.backing_revision() == backing_revision {
+                return Some(SecondaryIndexRead::new(tree));
+            }
         }
 
         let Some((tree, tree_weak, data_weak)) = store.resolve_secondary_index_unfenced_handles(
