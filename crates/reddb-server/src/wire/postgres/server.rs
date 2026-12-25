@@ -4283,8 +4283,18 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
     } else if detail.starts_with("batch insert violates uniqueness rule '")
         || ((detail.starts_with("primary key '") || detail.starts_with("unique constraint '"))
             && detail.contains("' violated on collection '"))
+        || detail.starts_with("duplicate key violates ")
+        || (detail.starts_with("cannot create unique index '")
+            && detail.contains(" share the same ("))
     {
-        "23505"
+        "23505" // unique_violation
+    } else if detail.starts_with("missing required column '")
+        || (detail.starts_with("column '") && detail.ends_with("' cannot be null"))
+        || (detail.starts_with("primary key '") && detail.contains("' requires non-null column '"))
+    {
+        "23502" // not_null_violation
+    } else if detail.starts_with("column '") && detail.ends_with(": check constraint violated") {
+        "23514" // check_violation
     } else if detail == "division by zero" {
         "22012" // division_by_zero
     } else if detail.starts_with("numeric overflow in ")
@@ -4364,6 +4374,77 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     mod redwire_parity;
+
+    /// Client libraries tell the broken rule by its code.
+    #[test]
+    fn a_broken_rule_has_the_code_of_postgresql() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE pk (id INTEGER PRIMARY KEY, v INTEGER)",
+            "CREATE TABLE con (id INTEGER UNIQUE, v INTEGER)",
+            "CREATE TABLE bt (id INTEGER, v INTEGER)",
+            "CREATE UNIQUE INDEX bt_id ON bt (id) USING BTREE",
+            "CREATE TABLE ha (id INTEGER, v INTEGER)",
+            "CREATE UNIQUE INDEX ha_id ON ha (id) USING HASH",
+            "CREATE TABLE twice (id INTEGER, v INTEGER)",
+            "INSERT INTO twice (id, v) VALUES (1, 1), (1, 2)",
+            "CREATE TABLE filled (id INTEGER, v INTEGER NOT NULL CHECK (v > 0))",
+            "INSERT INTO filled (id, v) VALUES (1, 1)",
+            "CREATE TABLE child (id INTEGER, p INTEGER, FOREIGN KEY (p) REFERENCES pk (id))",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let mut cases = vec![
+            (
+                "CREATE UNIQUE INDEX t ON twice (id) USING BTREE".to_string(),
+                "23505",
+            ),
+            (
+                "CREATE UNIQUE INDEX t ON twice (id) USING HASH".to_string(),
+                "23505",
+            ),
+            ("INSERT INTO filled (id) VALUES (2)".to_string(), "23502"),
+            (
+                "INSERT INTO filled (id, v) VALUES (2, NULL)".to_string(),
+                "23502",
+            ),
+            (
+                "UPDATE filled SET v = NULL WHERE id = 1".to_string(),
+                "23502",
+            ),
+            (
+                "INSERT INTO pk (id, v) VALUES (NULL, 1)".to_string(),
+                "23502",
+            ),
+            ("INSERT INTO pk (v) VALUES (1)".to_string(), "23502"),
+            (
+                "INSERT INTO child (id, p) VALUES (1, 77)".to_string(),
+                "23503",
+            ),
+            (
+                "INSERT INTO filled (id, v) VALUES (2, -1)".to_string(),
+                "23514",
+            ),
+            ("UPDATE filled SET v = -1 WHERE id = 1".to_string(), "23514"),
+        ];
+        for table in ["pk", "con", "bt", "ha"] {
+            let first = format!("INSERT INTO {table} (id, v) VALUES (1, 1), (2, 2)");
+            runtime.execute_query(&first).expect(&first);
+            for sql in [
+                format!("INSERT INTO {table} (id, v) VALUES (1, 5)"),
+                format!("INSERT INTO {table} (id, v) VALUES (5, 5), (1, 5)"),
+                format!("INSERT INTO {table} (id, v) VALUES (6, 5), (6, 5)"),
+                format!("INSERT INTO {table} (id, v) SELECT id, v FROM twice"),
+                format!("UPDATE {table} SET id = 1 WHERE id = 2"),
+            ] {
+                cases.push((sql, "23505"));
+            }
+        }
+        for (sql, code) in cases {
+            let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+            assert_eq!(classify_sqlstate(&error), code, "{sql}: {error}");
+        }
+    }
 
     #[test]
     fn stored_write_error_does_not_invite_a_repeat() {
