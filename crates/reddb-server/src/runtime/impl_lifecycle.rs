@@ -559,6 +559,8 @@ impl RedDBRuntime {
                 options.background_work,
             ))),
             inner: Arc::new(RuntimeInner {
+                #[cfg(test)]
+                short_ways: Default::default(),
                 legacy_uuid_conflicts: Default::default(),
                 functions: parking_lot::RwLock::new(
                     super::function_catalog::FunctionCatalog::load(&db)?,
