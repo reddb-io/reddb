@@ -102,19 +102,13 @@ impl RedDBRuntime {
         let mut pre_images = HashMap::new();
         let mut returned = Vec::new();
         let mut physical_returning = HashMap::new();
-        let snapshot = super::impl_core::capture_current_snapshot().map(|mut context| {
-            // A waited autocommit writer must recheck what its predecessor
-            // committed, rather than overwriting an older snapshot's xmax.
-            if active_xid.is_none() {
-                context.snapshot = context.manager.fresh_read_snapshot();
-                if let Some(view) = context.branch.as_mut() {
-                    let view = Arc::make_mut(view);
-                    view.epochs
-                        .insert(view.writer_epoch, context.snapshot.clone());
-                }
-            }
-            context
-        });
+        // A waited autocommit writer must recheck what its predecessor
+        // committed, rather than overwriting an older snapshot's xmax.
+        let snapshot = if active_xid.is_none() {
+            super::execution_context::fresh_current_snapshot()
+        } else {
+            super::impl_core::capture_current_snapshot()
+        };
         let resolver = super::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot);
         let versioned_collection = self.vcs_is_versioned(collection)?;
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
@@ -300,6 +294,7 @@ impl RedDBRuntime {
             }
             let versioned_graph = (versioned_collection
                 || active_xid.is_some()
+                || self.graph_insert_xid().is_some()
                 || self.has_graph_contract(collection))
                 && matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_));
             let versioned_vector =
