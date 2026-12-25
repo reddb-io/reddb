@@ -2154,7 +2154,10 @@ impl RedDBRuntime {
                             }
                         }
                         let store = self.inner.db.snapshot().store();
-                        let _publication = store.vault_publication_lock.lock();
+                        let publication = &store.vault_publication_lock;
+                        let _publication = publication
+                            .try_lock()
+                            .unwrap_or_else(|| super::direct_run::wait(|| publication.lock()));
                         if self.inner.transaction_state.in_transaction(conn_id) {
                             return Err(RedDBError::Query("transaction already active".into()));
                         }

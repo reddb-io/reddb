@@ -829,6 +829,21 @@ impl crate::RedDBRuntime {
         Ok(())
     }
 
+    /// Whether [`Self::take_checkpoint_when_due`] may wait. It does no more than
+    /// a few looks at counters otherwise.
+    fn checkpoint_may_be_due(&self, store: &crate::storage::UnifiedStore) -> bool {
+        let threshold = store.config().resident_memory_bytes_max.map(|limit| {
+            let limit = self.memory_accounting().working_set_target(limit);
+            limit.saturating_sub(limit / 4)
+        });
+        store.volume_checkpoint_may_be_due()
+            || threshold.is_some_and(|threshold| {
+                self.memory_accounting()
+                    .used_bytes(MemoryPool::SegmentArena)
+                    >= threshold
+            })
+    }
+
     /// `without_room` is a collection that has no room for the rows a
     /// statement is about to insert.
     fn take_checkpoint_when_due(
@@ -840,6 +855,18 @@ impl crate::RedDBRuntime {
         deadline: std::time::Instant,
         without_room: Option<(&str, usize, &crate::storage::unified::store::SavedPoint)>,
     ) -> RedDBResult<()> {
+        if super::direct_run::is_direct() && self.checkpoint_may_be_due(store) {
+            return super::direct_run::wait(|| {
+                self.take_checkpoint_when_due(
+                    store,
+                    growth_bytes,
+                    boundary,
+                    explicit_scope,
+                    deadline,
+                    without_room,
+                )
+            });
+        }
         let left = || deadline.saturating_duration_since(std::time::Instant::now());
         // Resolve the implicit SQL target only if a worker actually needs pacing.
         // A nested call on a different runtime must not inherit this target.

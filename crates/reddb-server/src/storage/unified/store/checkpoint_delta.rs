@@ -1837,6 +1837,17 @@ impl UnifiedStore {
         self.outgrowing_collection(None)
     }
 
+    /// Whether [`Self::collection_outgrowing_its_delta`] would look at the
+    /// collections now, or a delta that writers wait for is being written.
+    pub(crate) fn volume_checkpoint_may_be_due(&self) -> bool {
+        let last = self
+            .delta_sampled_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.volume_deltas.has_in_flight()
+            || self.pager.is_some()
+                && crate::utils::now_unix_millis().saturating_sub(last) >= DELTA_SAMPLE_MS
+    }
+
     /// The same for one collection, which has no room for the rows of a
     /// statement: a checkpoint is due however few rows changed.
     pub(crate) fn collection_without_room(

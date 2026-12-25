@@ -138,6 +138,14 @@ pub(super) fn run_runtime_blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Runs a short statement on this network thread. It gives the thread away
+/// itself if it has to wait.
+fn run_directly<T>(f: impl FnOnce() -> T) -> T {
+    let running = SESSION.try_with(Session::begin).ok();
+    let _scope = running.as_ref().map(|query| query.token.install());
+    crate::runtime::direct_run::run(f, |f| f())
+}
+
 fn pg_frame_requires_execution(frame: &FrontendMessage) -> bool {
     matches!(
         frame,
@@ -2224,13 +2232,18 @@ fn execute_pg_query_result(
     {
         let fast = if params.len() == 1 {
             let value = Value::from(params[0].clone());
-            run_runtime_blocking(|| {
+            let look_up = || {
                 execute_with_pg_auth_context(auth_context, || {
                     runtime
                         .try_fast_param_indexed_lookup(sql, std::slice::from_ref(&value))
                         .map(|res| res.and_then(|r| runtime.own_query_result(r)))
                 })
-            })
+            };
+            if runtime.looks_up_directly() {
+                run_directly(look_up)
+            } else {
+                run_runtime_blocking(look_up)
+            }
         } else {
             let values = [
                 Value::from(params[0].clone()),
@@ -2293,6 +2306,14 @@ fn execute_pg_query_result(
                     notice: None,
                 })
                 .map_err(|error| error.to_string()),
+            Ok(None) if runtime.begins_directly(sql) => run_directly(|| {
+                execute_with_pg_auth_context(auth_context, || {
+                    runtime
+                        .execute_client_query_under_commit_policy(sql)
+                        .and_then(|result| runtime.own_query_result(result))
+                })
+            })
+            .map_err(|err| err.to_string()),
             Ok(None) => run_runtime_blocking(|| {
                 execute_with_pg_auth_context(auth_context, || {
                     // Utility statements use the full dispatcher after registry validation.
@@ -3393,14 +3414,21 @@ where
             bookmark: None,
             notice: None,
         }),
-        Ok(None) => run_runtime_blocking(|| {
-            execute_with_pg_auth_context(auth_context, || {
-                crate::runtime::query_request::check_session_read_only_sql(sql, None)?;
-                runtime
-                    .execute_client_query_under_commit_policy(sql)
-                    .and_then(|result| runtime.own_query_result(result))
-            })
-        }),
+        Ok(None) => {
+            let execute = || {
+                execute_with_pg_auth_context(auth_context, || {
+                    crate::runtime::query_request::check_session_read_only_sql(sql, None)?;
+                    runtime
+                        .execute_client_query_under_commit_policy(sql)
+                        .and_then(|result| runtime.own_query_result(result))
+                })
+            };
+            if runtime.begins_directly(sql) {
+                run_directly(execute)
+            } else {
+                run_runtime_blocking(execute)
+            }
+        }
         Err(err) => Err(err),
     };
 

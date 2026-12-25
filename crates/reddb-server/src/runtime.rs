@@ -2296,6 +2296,7 @@ pub(crate) mod temporary_tables;
 mod transaction_changes;
 #[cfg(test)]
 mod transaction_events_tests;
+pub(crate) mod direct_run;
 mod transaction_text;
 pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
