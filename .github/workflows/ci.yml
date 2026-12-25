@@ -42,10 +42,10 @@ jobs:
         run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-file
       - name: Power cuts
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'binary(wal_vfs) | test(power_cut) | test(wal_) | test(torn)'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'binary(wal_vfs) | binary(log_after_a_power_cut) | test(power_cut) | test(wal_) | test(torn)'
       - name: The three grouped tests
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_mvcc_transactions -E 'test(torn_) | test(truncated_commit_batch) | test(txcommitbatch) | test(reservation_recipe)'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_mvcc_transactions --test grouped_sql_core -E 'test(torn_) | test(truncated_commit_batch) | test(txcommitbatch) | test(reservation_recipe)'
       - name: All grouped tests of transactions and kills
         if: always()
         run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_mvcc_transactions --test grouped_chaos_drill_persistence
@@ -81,10 +81,10 @@ jobs:
         run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-file
       - name: Power cuts
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'binary(wal_vfs) | test(power_cut) | test(wal_) | test(torn)'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'binary(wal_vfs) | binary(log_after_a_power_cut) | test(power_cut) | test(wal_) | test(torn)'
       - name: The three grouped tests
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_mvcc_transactions -E 'test(torn_) | test(truncated_commit_batch) | test(txcommitbatch) | test(reservation_recipe)'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io --test grouped_mvcc_transactions --test grouped_sql_core -E 'test(torn_) | test(truncated_commit_batch) | test(txcommitbatch) | test(reservation_recipe)'
   marksclippy:
     name: Marks, Clippy
     runs-on: ubuntu-latest
