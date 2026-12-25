@@ -722,14 +722,13 @@ impl UnifiedStore {
     }
 }
 
-/// Kinds whose rows can stay after a transaction deleted them, or was undone.
+/// Kinds whose ended versions the cleanup removes. Not nodes and edges: an
+/// edge or the label index can name a node by the number of an old version,
+/// and only that version tells which node it is.
 fn has_versions(kind: &EntityKind) -> bool {
     matches!(
         kind,
-        EntityKind::TableRow { .. }
-            | EntityKind::QueueMessage { .. }
-            | EntityKind::GraphNode(_)
-            | EntityKind::GraphEdge(_)
+        EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
     )
 }
 

@@ -2213,10 +2213,10 @@ impl SegmentManager {
         &self,
         id: EntityId,
         mut before_segment: impl FnMut() -> bool,
-    ) -> Result<Option<(EntityId, u64)>, crate::storage::error::StoreError> {
+    ) -> Result<Option<(EntityId, u64, u64)>, crate::storage::error::StoreError> {
         let identity = |entity: &UnifiedEntity| {
             matches!(entity.kind, EntityKind::GraphNode(_))
-                .then(|| (entity.logical_id(), entity.xmin))
+                .then(|| (entity.logical_id(), entity.xmin, entity.xmax))
         };
         if let Some(growing_arc) = self.growing.read().as_ref() {
             if !before_segment() {
