@@ -64,16 +64,24 @@ if os.environ["PART"] == "login": print("END"); sys.exit()
 # One connection reads rows from the disk while 47 read from memory. The same folder for every program: nothing here writes.
 shutil.rmtree(W, True); p = start(programs[0][1], "single"); setup("setup", 16, 5000); setup("fill", 4, BIG); http("/checkpoint", {}); p.terminate(); p.wait()
 print("\nfolder MB", sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(W) for f in fs) >> 20)
+def slow(limit):
+    """At most this many reads per second from the disk for the server, like a disk in a network."""
+    d = os.stat(W).st_dev; block = os.path.realpath(f"/sys/dev/block/{os.major(d)}:{os.minor(d)}")
+    if os.path.exists(block + "/partition"): block = os.path.dirname(block)
+    disk = open(block + "/dev").read().strip()
+    subprocess.run(["sudo", "sh", "-c", f"echo '{disk} riops={limit}' > {G}/io.max"], check=True)
+    if limit != "max" and f"riops={limit}" not in open(G + "/io.max").read(): raise SystemExit("the limit is not set")
 def reads(pid): return int(next(l.split()[1] for l in open(f"/proc/{pid}/io") if l.startswith("read_bytes")))
-print("| program | reader of the disk | memory reads per s | p50 ms | p99 ms | max ms | disk reads per s | p50 ms | p99 ms | MB read from the disk |\n|---|---|---|---|---|---|---|---|---|---|", flush=True)
-for turn in range(5):
-    for cold in (0, BIG):
+print("| disk reads allowed per s | program | reader of the disk | memory reads per s | p50 ms | p99 ms | max ms | disk reads per s | p50 ms | p99 ms | MB read from the disk |\n|---|---|---|---|---|---|---|---|---|---|---|", flush=True)
+subprocess.run(["sudo", "sh", "-c", "echo +io > /sys/fs/cgroup/cgroup.subtree_control"], check=True)
+for turn in range(4):
+    for limit, cold in ((200, BIG), (1000, BIG), (200, 0)):
         for name, path in programs if turn % 2 == 0 else programs[::-1]:
             subprocess.run(["sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
-            p = start(path, "single", memory="700M"); a = reads(p.pid)
+            p = start(path, "single", memory="700M"); slow(limit); a = reads(p.pid)
             try: r, _ = run(p, 48, COLD=cold, WARM=8)
             except ValueError:
-                print("FAILED", name, cold, "memory", http("/metrics").count(chr(10)), open(f"{G}/memory.peak").read().strip()); logs(name); end(p); continue
-            mb = (reads(p.pid) - a) >> 20; end(p)
-            m, d = r["read"], r["cold"]; print(f"| {name} | {'yes' if cold else 'no'} | {m['n'] // 8} | {m['p50']} | {m['p99']} | {m['max']} | {d['n'] // 8} | {d['p50']} | {d['p99']} | {mb} |", flush=True)
+                print("FAILED", name, cold, "memory", http("/metrics").count(chr(10)), open(f"{G}/memory.peak").read().strip()); logs(name); end(p); slow("max"); continue
+            mb = (reads(p.pid) - a) >> 20; end(p); slow("max")
+            m, d = r["read"], r["cold"]; print(f"| {limit} | {name} | {'yes' if cold else 'no'} | {m['n'] // 8} | {m['p50']} | {m['p99']} | {m['max']} | {d['n'] // 8} | {d['p50']} | {d['p99']} | {mb} |", flush=True)
 print("END")
