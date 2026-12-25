@@ -28,7 +28,7 @@ const RECLAIM_CHECKPOINT_EVERY: Duration = Duration::from_secs(5);
 /// mark of its end, and the background cleanup removes it.
 #[cfg(not(test))]
 fn stopped_writers_removal_max() -> Duration {
-    Duration::from_millis(500)
+    Duration::from_millis(200)
 }
 
 #[cfg(test)]
