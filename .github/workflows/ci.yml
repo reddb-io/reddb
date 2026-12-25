@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  new:
-    name: Two tests, new
+  kill:
+    name: Killed primary
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ab48f43f5a4c7870e1a1035117342a0be6bdf8a6
+          ref: 0207ccc9947743c8b516376741e0a8846f860489
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,155 +37,9 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Both alone
+      - name: Once
         if: always()
-        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen) | test(a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint)'
-      - name: b92 sixty times on a busy machine
+        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_killed_primary_sends_the_records_that_its_files_miss)'
+      - name: Again, five times
         if: always()
-        run: |
-          BIN=$(cargo nextest list --locked --profile ci -p reddb-io-server --lib --message-format json | jq -r '."rust-suites"[]["binary-path"]')
-          cd crates/reddb-server
-          for i in $(seq 12); do (while :; do :; done) & done
-          bad=0
-          for i in $(seq 60); do
-            if ! "$BIN" --exact runtime::impl_dml::tests::b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen > /tmp/o 2>&1; then bad=$((bad+1)); [ $bad -le 3 ] && grep -A1 panicked /tmp/o; fi
-          done
-          kill $(jobs -p) || true
-          tail -4 /tmp/o
-          echo "LOOP b92: $bad of 60 failed"
-
-      - name: Lock order and the neighbours
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(lock_order) | test(impl_fast_path) | test(b92_) | test(b93_)'
-  asked:
-    name: Two tests, asked
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 3032d19cf1bd83599fd42beae5c1e22ce4af5e68
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Both alone
-        if: always()
-        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen) | test(a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint)'
-      - name: b92 sixty times on a busy machine
-        if: always()
-        run: |
-          BIN=$(cargo nextest list --locked --profile ci -p reddb-io-server --lib --message-format json | jq -r '."rust-suites"[]["binary-path"]')
-          cd crates/reddb-server
-          for i in $(seq 12); do (while :; do :; done) & done
-          bad=0
-          for i in $(seq 60); do
-            if ! "$BIN" --exact runtime::impl_dml::tests::b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen > /tmp/o 2>&1; then bad=$((bad+1)); [ $bad -le 3 ] && grep -A1 panicked /tmp/o; fi
-          done
-          kill $(jobs -p) || true
-          tail -4 /tmp/o
-          echo "LOOP b92: $bad of 60 failed"
-
-  v28:
-    name: Two tests, v28
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 81d9ddfd86be48d7f97b2ca9c2b72bed54546b07
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Both alone
-        if: always()
-        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen) | test(a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint)'
-      - name: b92 sixty times on a busy machine
-        if: always()
-        run: |
-          BIN=$(cargo nextest list --locked --profile ci -p reddb-io-server --lib --message-format json | jq -r '."rust-suites"[]["binary-path"]')
-          cd crates/reddb-server
-          for i in $(seq 12); do (while :; do :; done) & done
-          bad=0
-          for i in $(seq 60); do
-            if ! "$BIN" --exact runtime::impl_dml::tests::b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen > /tmp/o 2>&1; then bad=$((bad+1)); [ $bad -le 3 ] && grep -A1 panicked /tmp/o; fi
-          done
-          kill $(jobs -p) || true
-          tail -4 /tmp/o
-          echo "LOOP b92: $bad of 60 failed"
-
-  before:
-    name: Two tests, before
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: a04900d852e715d3ab970c967d24b9742fdb2886
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Both alone
-        if: always()
-        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen) | test(a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint)'
-      - name: b92 sixty times on a busy machine
-        if: always()
-        run: |
-          BIN=$(cargo nextest list --locked --profile ci -p reddb-io-server --lib --message-format json | jq -r '."rust-suites"[]["binary-path"]')
-          cd crates/reddb-server
-          for i in $(seq 12); do (while :; do :; done) & done
-          bad=0
-          for i in $(seq 60); do
-            if ! "$BIN" --exact runtime::impl_dml::tests::b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen > /tmp/o 2>&1; then bad=$((bad+1)); [ $bad -le 3 ] && grep -A1 panicked /tmp/o; fi
-          done
-          kill $(jobs -p) || true
-          tail -4 /tmp/o
-          echo "LOOP b92: $bad of 60 failed"
-
+        run: for i in 1 2 3 4 5; do RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_killed_primary_sends_the_records_that_its_files_miss)' || exit 1; done
