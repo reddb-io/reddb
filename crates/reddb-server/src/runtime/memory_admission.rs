@@ -851,9 +851,11 @@ impl crate::RedDBRuntime {
                         return Ok(());
                     }
                     // The worker is about to end a checkpoint, and takes the
-                    // next one with the writers running for most of it.
+                    // next one with the writers running for most of it. It
+                    // takes a copy of the whole collection too: taken by a
+                    // statement, that would hold every writer.
                     let ending = store.checkpoint_ends_behind_writers();
-                    if ending || !trigger.headroom_critical {
+                    if ending || trigger.copies || !trigger.headroom_critical {
                         match trigger.try_into_volume_delta_handoff(std::sync::Arc::clone(&store)) {
                             Ok(handoff) => match bg.enqueue_volume_delta(&self.inner, handoff) {
                                 Ok(()) => {

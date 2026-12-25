@@ -836,13 +836,12 @@ mod tests {
         use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
         use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
         let directory = tempfile::tempdir().unwrap();
-        let mut runtime = RedDBRuntime::with_options(
+        let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("huge.rdb"))
                 .with_memory_budget(1024 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
         .unwrap();
-        drop(runtime.background_tasks.take());
         runtime
             .execute_query("CREATE TABLE huge (id INTEGER PRIMARY KEY, n INTEGER)")
             .unwrap();
@@ -863,13 +862,23 @@ mod tests {
         runtime.checkpoint().unwrap();
         insert(CHECKPOINT_MUTATIONS_MAX + 1_000);
         let uncut = store.wal_bytes();
-        // The first small statement takes the checkpoint that is due.
+        // The first small statement asks the worker for the checkpoint that
+        // is due: a copy taken by the statement would hold every writer.
         insert(10);
-        let cut = store.wal_bytes();
-        assert!(cut < uncut / 10, "the log had {uncut} bytes and has {cut}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while store.wal_bytes() >= uncut / 10 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the log had {uncut} bytes and has {}",
+                store.wal_bytes()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         // From here on the list is complete again.
+        let before = store.mutations_since_checkpoint("huge");
+        assert!(before <= 10, "{before} rows");
         insert(10);
-        assert_eq!(store.mutations_since_checkpoint("huge"), 20);
+        assert_eq!(store.mutations_since_checkpoint("huge"), before + 10);
         let result = runtime
             .execute_query("SELECT COUNT(*) AS n FROM huge")
             .unwrap();
