@@ -3222,7 +3222,7 @@ impl RedDBRuntime {
     )> {
         let epoch = self.vcs_writer_epoch(collection)?;
         let in_transaction = self.current_xid().is_some();
-        let mut waited = in_transaction;
+        let mut looked_again = in_transaction;
         loop {
             let (snapshot, retention) = self.native_read_snapshot()?;
             let guards = (
@@ -3237,11 +3237,10 @@ impl RedDBRuntime {
             let Some(writer) = writer else {
                 return Ok((target, guards));
             };
-            if writer != 0 && !waited {
-                // Its transaction may be on its way to the disk, or there by
-                // now. Then it has written the row this call is about.
-                waited = true;
-                self.snapshot_manager().await_confirmed(writer);
+            if writer != 0 && !looked_again {
+                // Its transaction may have ended by now. Then it has written the
+                // row this call is about.
+                looked_again = true;
                 continue;
             }
             // In a transaction, its COMMIT finds the conflict.
