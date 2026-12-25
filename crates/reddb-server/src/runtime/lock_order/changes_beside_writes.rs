@@ -565,24 +565,30 @@ fn a_waiting_definition_costs_short_reads_a_tenth() {
         while runtime.inner.lock_manager.stats().waiting == 0 && !define.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        // The definition gives up after 5 s.
-        let end = std::time::Instant::now() + Duration::from_secs(3);
-        let reads = ["p", "q"].map(|name| {
-            scope.spawn(move || {
-                let mut done = 0u64;
-                while std::time::Instant::now() < end {
-                    let read = format!("SELECT v FROM {name} WHERE id = {done}");
-                    runtime.execute_query(&read).expect("read");
-                    done += 1;
-                }
-                done
-            })
-        });
-        let [same, other] = reads.map(|thread| thread.join().expect("reads"));
+        // The definition gives up after 5 s. A read by key takes no lock of its
+        // table, one with a filter does.
+        let mut counted = Vec::new();
+        for column in ["id", "v"] {
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            let reads = ["p", "q"].map(|name| {
+                scope.spawn(move || {
+                    let mut done = 0u64;
+                    while std::time::Instant::now() < end {
+                        let read = format!("SELECT v FROM {name} WHERE {column} = {done}");
+                        runtime.execute_query(&read).expect("read");
+                        done += 1;
+                    }
+                    done
+                })
+            });
+            counted.push((column, reads.map(|thread| thread.join().expect("reads"))));
+        }
         assert!(!define.is_finished(), "the definition did not wait");
         drop(long_read);
         define.join().expect("definition").expect("definition");
-        println!("{same} reads of the same table, {other} of another one in 3 s");
-        assert!(same * 100 > other * 80, "{same} of {other} reads");
+        for (column, [same, other]) in counted {
+            println!("by {column}: {same} reads of the same table, {other} of another one in 2 s");
+            assert!(same * 100 > other * 80, "{column}: {same} of {other} reads");
+        }
     });
 }
