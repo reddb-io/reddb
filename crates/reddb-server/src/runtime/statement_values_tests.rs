@@ -15,12 +15,25 @@ const POLICY: [&str; 2] = [
     "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
 ];
 
-/// A table with the tokens 'a', 'b' and 'a', and a secret with the value 'a'.
+/// A table with the tokens 'a', 'b' and 'a', and a secret with the value 'a'. A
+/// server in memory has no vault, and only a user without rights can ask it.
 fn runtime(options: RedDBOptions) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    let auth = AuthStore::new(AuthConfig::default());
-    auth.vault_kv_set("my.attack".into(), "a".into());
-    runtime.set_auth_store(Arc::new(auth));
+    if let Some(pager) = runtime.db().store().pager() {
+        let auth = AuthStore::with_vault_certificate(
+            AuthConfig::default(),
+            Arc::clone(pager),
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        )
+        .expect("vault");
+        auth.ensure_vault_secret_key();
+        runtime.set_auth_store(Arc::new(auth));
+        runtime
+            .execute_query("SET SECRET my.attack = 'a'")
+            .expect("secret");
+    } else {
+        runtime.set_auth_store(Arc::new(AuthStore::new(AuthConfig::default())));
+    }
     for sql in [
         "CREATE TABLE t (id INTEGER, token TEXT)",
         "INSERT INTO t (id, token) VALUES (1, 'a'), (2, 'b'), (3, 'a')",
@@ -33,7 +46,14 @@ fn runtime(options: RedDBOptions) -> RedDBRuntime {
     runtime
 }
 
-/// Runs `sql` as a user whom the row policies limit.
+fn runtime_with_vault() -> (tempfile::TempDir, RedDBRuntime) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let runtime = runtime(RedDBOptions::persistent(directory.path().join("a.rdb")));
+    (directory, runtime)
+}
+
+/// Runs `sql` as a user whom the row policies limit. This user may not use the
+/// secret and gets NULL for it.
 fn as_clerk(runtime: &RedDBRuntime, sql: &str) -> RedDBResult<RuntimeQueryResult> {
     set_current_auth_identity("clerk".into(), Role::Write);
     let result = runtime.execute_query(sql);
@@ -115,7 +135,7 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
     let mut wrong = Vec::new();
     for (server, commands) in [
         ("memory", &commands[..]),
-        ("disk", &commands[..1]),
+        ("disk", &commands[..]),
         ("primary", &commands[..1]),
     ] {
         for (at, (setup, command)) in commands.iter().enumerate() {
@@ -125,6 +145,7 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
             for sql in *setup {
                 server_runtime.execute_query(sql).expect(sql);
             }
+            let limited = server == "memory" || !setup.is_empty();
             let (finished, wait) = channel();
             let (writer, write_finished) = (server_runtime.clone(), finished.clone());
             let (begun, wait_for_begin) = channel();
@@ -142,7 +163,12 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
             let command = command.to_string();
             let sql = command.clone();
             std::thread::spawn(move || {
-                let error = as_clerk(&server_runtime, &sql).err();
+                let result = if limited {
+                    as_clerk(&server_runtime, &sql)
+                } else {
+                    server_runtime.execute_query(&sql)
+                };
+                let error = result.err();
                 finished.send(error.map(|error| error.to_string())).unwrap();
             });
             for _ in 0..2 {
@@ -159,7 +185,7 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
 
 #[test]
 fn statements_with_a_secret_and_writes_do_not_block_each_other() {
-    let runtime = runtime(RedDBOptions::in_memory());
+    let (_directory, runtime) = runtime_with_vault();
     let (finished, wait) = channel();
     for client in 0..4 {
         let (runtime, finished) = (runtime.clone(), finished.clone());
@@ -192,7 +218,7 @@ fn a_statement_looks_a_secret_up_once() {
         assert_eq!(ids(runtime.execute_query(sql)), expected, "{sql}");
         assert_eq!(uses_of_the_secret(runtime) - before, 1, "{sql}");
     };
-    let database = runtime(RedDBOptions::in_memory());
+    let (_directory, database) = runtime_with_vault();
     for (sql, expected) in [
         (
             "SELECT id FROM t WHERE token = $secret.my.attack",
@@ -226,7 +252,7 @@ fn a_statement_looks_a_secret_up_once() {
     assert_eq!(ids(database.execute_query("SELECT id FROM t")), [2]);
 
     // A policy gives a user the rows that the same condition would.
-    let database = runtime(RedDBOptions::in_memory());
+    let (_directory, database) = runtime_with_vault();
     let own = ids(as_clerk(
         &database,
         "SELECT id FROM t WHERE token = $secret.my.attack",
@@ -282,33 +308,35 @@ fn a_failed_lookup_stops_the_statement_before_it_reads_a_row() {
 
 #[test]
 fn a_secret_that_a_statement_changes_is_looked_up_again() {
-    let runtime = runtime(RedDBOptions::in_memory());
+    let (_directory, runtime) = runtime_with_vault();
     let _statement = SecretStoreGuard::install(&runtime);
     let text = |value: &str| Some(Value::text(value.to_string()));
-    assert_eq!(current_secret_value("red.vault/my.attack"), text("a"));
-    let auth = runtime.inner.auth_store.read().clone().expect("auth store");
-    auth.vault_kv_set("my.attack".into(), "b".into());
-    assert_eq!(current_secret_value("red.vault/my.attack"), text("a"));
+    let secret = || current_secret_value("red.vault/my.attack");
+    assert_eq!(secret(), text("a"));
+    let before = uses_of_the_secret(&runtime);
     {
         // A part of the statement has its values, another user does not.
         let _part = SecretStoreGuard::install(&runtime);
-        assert_eq!(current_secret_value("red.vault/my.attack"), text("a"));
-        set_current_auth_identity("root".into(), Role::Admin);
+        assert_eq!(secret(), text("a"));
+        assert_eq!(uses_of_the_secret(&runtime), before);
+        set_current_auth_identity("clerk".into(), Role::Write);
         {
             let _other = SecretStoreGuard::install(&runtime);
-            assert_eq!(current_secret_value("red.vault/my.attack"), text("b"));
+            assert_eq!(secret(), None);
         }
         clear_current_auth_identity();
-        assert_eq!(current_secret_value("red.vault/my.attack"), text("a"));
-        super::execution_context::forget_current_secrets();
+        assert_eq!(secret(), text("a"));
     }
-    assert_eq!(current_secret_value("red.vault/my.attack"), text("b"));
+    runtime
+        .execute_query("SET SECRET my.attack = 'b'")
+        .expect("new value");
+    assert_eq!(secret(), text("b"));
 }
 
 #[test]
 fn a_table_that_is_scanned_in_parallel_knows_the_secret() {
     use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
-    let runtime = runtime(RedDBOptions::in_memory());
+    let (_directory, runtime) = runtime_with_vault();
     runtime
         .execute_query("CREATE TABLE many (id INTEGER, token TEXT)")
         .expect("table");

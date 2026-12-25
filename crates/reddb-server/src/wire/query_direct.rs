@@ -220,7 +220,7 @@ fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
     if tq
         .where_expr
         .as_ref()
-        .is_some_and(crate::runtime::where_subquery::expr_reads_as_caller)
+        .is_some_and(crate::runtime::where_subquery::expr_needs_statement)
     {
         return false;
     }

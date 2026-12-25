@@ -46,12 +46,21 @@ pub(super) fn reads_as_caller(filter: &Filter) -> bool {
     any_expr(filter, &expr_reads_as_caller)
 }
 
-pub(crate) fn expr_reads_as_caller(expr: &Expr) -> bool {
+fn expr_reads_as_caller(expr: &Expr) -> bool {
+    expr_needs_statement(expr)
+        || any_part(
+            expr,
+            |part| matches!(part, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("CONFIG")),
+        )
+}
+
+/// Whether `expr` can only be worked out inside of a statement. `CONFIG` has a
+/// value of its own outside of one: the default that the caller names.
+pub(crate) fn expr_needs_statement(expr: &Expr) -> bool {
     any_part(expr, |part| {
         matches!(part, Expr::FunctionCall { name, .. }
             if [
                 "KV",
-                "CONFIG",
                 "__KV_REF",
                 "__SECRET_REF",
                 "SEMANTIC_CACHE_GET",
