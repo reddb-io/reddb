@@ -563,8 +563,11 @@ pub struct LogicalWalSpool {
 /// Bytes that a cleanup copies before it syncs them and looks again whether
 /// the log is still open.
 const CLEANUP_STEP_BYTES: u64 = 64 * 1024 * 1024;
-/// Bytes that a cleanup may copy while writers wait.
+/// A cleanup copies beside the writers until no more than this is left.
 const CLEANUP_LAST_STEP_BYTES: u64 = 1024 * 1024;
+/// Bytes that a cleanup may copy while writers wait. If the writers are so fast
+/// that more is left, it gives up, and a later one tries again.
+const CLEANUP_HELD_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
 /// A finished copy of the records that a cleanup keeps, except for what was
 /// written since. The log is unchanged until [`LogicalWalSpool::finish_prune`].
@@ -919,13 +922,21 @@ impl LogicalWalSpool {
     }
 
     pub fn prune_through(&self, upto_lsn: u64) -> io::Result<()> {
-        let kept = self.copy_kept(upto_lsn)?;
-        self.finish_prune(kept)
+        if let Some(kept) = self.copy_kept(upto_lsn)? {
+            self.finish_prune(kept)?;
+        }
+        Ok(())
     }
 
-    /// The long part of a cleanup. Readers and writers go on meanwhile.
-    fn copy_kept(&self, upto_lsn: u64) -> io::Result<KeptRecords<'_>> {
-        let turn = self.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+    /// The long part of a cleanup. Readers and writers go on meanwhile. `None`
+    /// if another cleanup is running. Don't wait for that one: the caller can
+    /// hold a lock that it needs for its end.
+    fn copy_kept(&self, upto_lsn: u64) -> io::Result<Option<KeptRecords<'_>>> {
+        let turn = match self.cleanup.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        };
         let start_offset = self.open_state()?.seek_floor_offset(upto_lsn);
         let mut copy = reddb_file::LogicalWalCopy::begin(
             &self.path,
@@ -945,18 +956,22 @@ impl LogicalWalSpool {
                 drop(self.open_state()?);
             }
         }
-        Ok(KeptRecords {
+        Ok(Some(KeptRecords {
             copy,
             upto_lsn,
             _turn: turn,
-        })
+        }))
     }
 
-    fn finish_prune(&self, kept: KeptRecords<'_>) -> io::Result<()> {
+    /// Returns whether the short log took the place of the long one.
+    fn finish_prune(&self, kept: KeptRecords<'_>) -> io::Result<bool> {
         let KeptRecords {
             mut copy, upto_lsn, ..
         } = kept;
         let mut state = self.open_state()?;
+        if state.write_offset.saturating_sub(copy.copied_to()) > CLEANUP_HELD_BYTES_MAX {
+            return Ok(false);
+        }
         copy.copy_until(state.write_offset, u64::MAX, complete_legacy_entry)?;
         // Windows can't replace a file that is open.
         state.writer = None;
@@ -968,7 +983,7 @@ impl LogicalWalSpool {
         state.seek_index = index.checkpoints;
         state.write_offset = index.end_offset;
         state.record_count = index.record_count;
-        Ok(())
+        Ok(true)
     }
 
     fn open_state(&self) -> io::Result<std::sync::MutexGuard<'_, LogicalWalSpoolState>> {
@@ -2995,9 +3010,16 @@ impl PrimaryReplication {
             return Ok(0);
         }
         let kept = match &self.logical_wal_spool {
-            Some(spool) => Some((spool, spool.copy_kept(prune_lsn)?)),
+            Some(spool) => match spool.copy_kept(prune_lsn)? {
+                Some(kept) => Some((spool, kept)),
+                None => return Ok(0),
+            },
             None => None,
         };
+        #[cfg(test)]
+        if let Some(pause) = tests::KEPT_RECORDS_COPIED.take() {
+            pause(self);
+        }
         // A snapshot slot can claim an earlier retained position until the
         // records are gone, also while they were copied.
         let _publication = self
@@ -3008,7 +3030,9 @@ impl PrimaryReplication {
             return Ok(0);
         }
         if let Some((spool, kept)) = kept {
-            spool.finish_prune(kept)?;
+            if !spool.finish_prune(kept)? {
+                return Ok(0);
+            }
         }
         self.wal_buffer.prune_through(prune_lsn);
         Ok(prune_lsn)
