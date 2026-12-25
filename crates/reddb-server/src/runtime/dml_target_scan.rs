@@ -13,7 +13,7 @@ use super::{query_exec, RedDBRuntime};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::entity::EntityKind;
-use crate::storage::unified::hash_index::{bounded_integer_range_size, HashCandidates};
+use crate::storage::unified::hash_index::{integer_range_size, HashCandidates};
 use crate::storage::{EntityData, EntityId};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter, UpdateTarget};
 use reddb_types::{DataType, Value};
@@ -754,8 +754,8 @@ impl<'a> DmlTargetScan<'a> {
         filter: &Filter,
         row_count: usize,
     ) -> RedDBResult<Option<HashCandidates>> {
-        if !matches!(self.target, Some(UpdateTarget::Rows))
-            || !self.declared_table
+        // `None` is a DELETE. The model of its table is checked below.
+        if !matches!(self.target, None | Some(UpdateTarget::Rows))
             || self.limit.is_some()
             || self.runtime.current_xid().is_some()
         {
@@ -764,9 +764,9 @@ impl<'a> DmlTargetScan<'a> {
         let Some((column, keys)) = integer_range(filter, self.table) else {
             return Ok(None);
         };
-        // Prefer the sequential walk for small tables and broad ranges.
-        let Some(key_count) =
-            bounded_integer_range_size(&keys).filter(|count| *count <= row_count / 32)
+        // Prefer the sequential walk for small tables and broad ranges: a
+        // lookup costs more than a step of the walk.
+        let Some(key_count) = integer_range_size(&keys).filter(|count| *count <= row_count / 32)
         else {
             return Ok(None);
         };
@@ -777,6 +777,7 @@ impl<'a> DmlTargetScan<'a> {
         // Declared columns are normalized to their types on writes. ALTER can
         // change the catalog without rewriting old rows.
         if contract.origin != reddb_engine::catalog::ContractOrigin::Explicit
+            || contract.declared_model != crate::catalog::CollectionModel::TABLE
             || contract.version != 1
             || !contract.table_def.as_ref().is_some_and(|table| {
                 table.primary_key == [column]
