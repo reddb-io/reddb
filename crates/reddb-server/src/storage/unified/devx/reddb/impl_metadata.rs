@@ -640,12 +640,7 @@ impl RedDB {
         }
         // Default embedded options can reopen an existing paged file. Its
         // native headers and index artifacts still require publication.
-        if !self.paged_mode
-            && self.options.storage_profile.deploy_profile
-                == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
-        {
+        if self.is_one_file_without_pages() {
             return Ok(());
         }
         let Some(_) = self.path() else {
@@ -1625,19 +1620,53 @@ impl RedDB {
         // the store's reentrant publication lock, which `persist()` already
         // takes, so this adds no lock-order edge.
         let _publication = self.store.vault_publication_lock.lock();
-        let mut metadata = self.load_or_bootstrap_physical_metadata(true)?;
+        let one_file = self.is_one_file_without_pages();
+        let mut metadata = match one_file {
+            true => self.metadata_of_one_file()?,
+            false => self.load_or_bootstrap_physical_metadata(true)?,
+        };
 
-        if metadata.indexes.is_empty() {
-            metadata.indexes = self
-                .native_physical_state()
-                .map(|state| self.physical_index_state_from_native_state(&state, Some(&metadata)))
-                .unwrap_or_else(|| self.physical_index_state());
+        // One file without pages keeps no list of tables and indexes here.
+        if !one_file {
+            if metadata.indexes.is_empty() {
+                metadata.indexes = self
+                    .native_physical_state()
+                    .map(|state| {
+                        self.physical_index_state_from_native_state(&state, Some(&metadata))
+                    })
+                    .unwrap_or_else(|| self.physical_index_state());
+            }
+            metadata.superblock.collection_roots = self.physical_collection_roots();
         }
-        metadata.superblock.collection_roots = self.physical_collection_roots();
 
         let result = mutator(&mut metadata);
         self.persist_native_physical_header(&metadata)?;
         Ok(result)
+    }
+
+    /// A new database of a client library. Its definitions of tables are in
+    /// another record, and no checkpoint writes this one.
+    fn is_one_file_without_pages(&self) -> bool {
+        let profile = &self.options.storage_profile;
+        !self.paged_mode
+            && profile.deploy_profile == crate::storage::DeployProfile::Embedded
+            && profile.packaging == crate::storage::StoragePackaging::SingleFile
+    }
+
+    /// Begins the record if this is the first definition that needs it.
+    fn metadata_of_one_file(&self) -> Result<PhysicalMetadataFile, Box<dyn std::error::Error>> {
+        if self.load_internal_physical_metadata()?.is_some()
+            || self.has_legacy_metadata_sidecars()?
+        {
+            return self.load_or_bootstrap_physical_metadata(true);
+        }
+        Ok(PhysicalMetadataFile::from_state(
+            self.options.clone(),
+            self.catalog_snapshot(),
+            Default::default(),
+            Default::default(),
+            None,
+        ))
     }
 
     pub(crate) fn persist_native_physical_header(
