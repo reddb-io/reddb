@@ -329,6 +329,7 @@ class Main:
     def __init__(self, options):
         self.o, self.rng = options, random.Random(options.seed)
         self.problems, self.done, self.refused, self.missing = [], collections.Counter(), collections.Counter(), collections.Counter()
+        self.sketch_checks = collections.Counter()
         self.kills, self.round, self.late, self.doubts = collections.Counter(), 0, 0, collections.Counter()
         self.work = pathlib.Path(options.dir).resolve() / f"run-kinds-{options.seed}"
         self.work.mkdir(parents=True)
@@ -449,6 +450,38 @@ class Main:
                     self.missing["filter"] += 1
                     self.problem("replica differs", f"FILTER CHECK {value}: {answers}")
 
+    def sketches(self, server, replica, states):
+        """After a checkpoint of the primary, the replica has every sketch as the primary has it."""
+        def differences():
+            here, there = Line(server.http), Line(replica.http)
+            found = []
+            for state in states:
+                for table, key in state.counted:
+                    if table == "k_sketch":
+                        one, two = (self.counter(line, table, key) for line in (here, there))
+                        if one != two:
+                            found.append(f"{table}.{key} is {one} on the primary and {two} on the replica")
+                for value in state.rows["k_filter"]:
+                    one, two = (text_of(line.must(f"FILTER CHECK k_filter '{value}'")) for line in (here, there))
+                    if one != two:
+                        found.append(f"FILTER CHECK {value}: {one} and {two}")
+            one, two = (text_of(line.must("HLL COUNT k_hll")) for line in (here, there))
+            if one != two:
+                found.append(f"HLL COUNT: {one} and {two}")
+            return found
+
+        if not differences():
+            self.sketch_checks["the same at the start"] += 1
+            return
+        self.checkpoint(server.http)
+        started = time.monotonic()
+        while found := differences():
+            if time.monotonic() - started > 20:
+                self.problem("sketch stays old", f"after a checkpoint: {len(found)} differences, {found[:5]}")
+                return
+            time.sleep(0.2)
+        self.sketch_checks["the same after a checkpoint"] += 1
+
     def database(self, number, kills):
         o, folder, logs = self.o, self.work / f"db{number}", self.work / f"logs{number}"
         logs.mkdir()
@@ -495,6 +528,7 @@ class Main:
                     replica.launch()
                     replica.wait_ready().close()
                 self.compare(server, replica, states, known)
+                self.sketches(server, replica, states)
                 print(f"round {self.round}: {seconds:.1f} s, {sum(sum(c.done.values()) for c in clients)} confirmed, "
                       f"{sum(1 for c in clients if c.doubt)} without an answer, {len(self.problems)} problems", flush=True)
                 if len(self.problems) > 200:
@@ -526,7 +560,7 @@ class Main:
         result = {"seed": o.seed, "kills": dict(self.kills), "minutes": round((time.monotonic() - started) / 60, 1),
                   "confirmed": dict(self.done.most_common()), "without an answer at a kill": dict(self.doubts.most_common()),
                   "refused": dict(self.refused.most_common(30)), "differences on the replica, by kind": dict(self.missing.most_common()),
-                  "same only at a second look": self.late, "problems": dict(collections.Counter(p["kind"] for p in self.problems))}
+                  "same only at a second look": self.late, "sketches on the replica": dict(self.sketch_checks), "problems": dict(collections.Counter(p["kind"] for p in self.problems))}
         print(json.dumps(result, indent=1, ensure_ascii=False))
         (self.work / "result.json").write_text(json.dumps({**result, "all problems": self.problems}, indent=1, ensure_ascii=False), encoding="utf-8")
 
