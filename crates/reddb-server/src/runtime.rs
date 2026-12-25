@@ -2465,6 +2465,8 @@ mod table_row_mvcc_resolver;
 mod text_comparison;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
+#[cfg(test)]
+mod undone_writers_tests;
 mod unique_index_admission;
 mod vcs_command;
 mod vcs_queue;
