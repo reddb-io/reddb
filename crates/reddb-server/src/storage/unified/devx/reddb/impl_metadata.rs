@@ -625,7 +625,7 @@ impl RedDB {
         // (ADR 0020). The lifecycle lazily reclaims expired locks on delivery;
         // deleting every pending row here would redeliver still-owned work.
         if let Some(metadata) = &boot_metadata {
-            self.finish_metadata_publication(metadata)?;
+            self.finish_metadata_publication(metadata);
         }
         Ok(self)
     }
@@ -635,24 +635,42 @@ impl RedDB {
     /// the header is one checkpoint behind it. Nothing is lost, but the store
     /// reports itself as degraded until the next checkpoint, which may never
     /// come by itself. Write the header again from the metadata. A header
-    /// that is ahead of the metadata stays as it is.
-    fn finish_metadata_publication(
-        &self,
-        metadata: &PhysicalMetadataFile,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    /// that is ahead of the metadata stays as it is. A failure is no reason
+    /// not to start: the store then stays degraded, and says so.
+    fn finish_metadata_publication(&self, metadata: &PhysicalMetadataFile) {
         if self.options.read_only || !self.paged_mode {
-            return Ok(());
+            return;
         }
         let Some(header) = self.store.physical_file_header() else {
-            return Ok(());
+            return;
         };
         let inspection = Self::inspect_native_header_against_metadata(header, metadata);
         if Self::repair_policy_for_inspection(&inspection)
             != NativeHeaderRepairPolicy::RepairNativeFromMetadata
         {
-            return Ok(());
+            return;
         }
-        self.persist_native_physical_header(metadata)?;
+        #[cfg(test)]
+        if FAIL_HEADER_AT_START.take() {
+            crate::storage::engine::pager::test_fail_next_pager_write(None, 0);
+        }
+        if let Err(error) = self.persist_native_physical_header(metadata) {
+            let writes_refused = self.store.ensure_pager_writeback_available().is_err();
+            let _ = self.unwritten_header.set(error.to_string());
+            tracing::warn!(
+                %error,
+                header_sequence = header.sequence,
+                metadata_sequence = metadata.superblock.sequence,
+                "could not write the file header again after an interrupted checkpoint. \
+                 No rows are lost, but /health reports the store as degraded{}",
+                if writes_refused {
+                    ", and writes are refused until the server is started again"
+                } else {
+                    " until the next checkpoint"
+                }
+            );
+            return;
+        }
         let fields: Vec<&str> = inspection.mismatches.iter().map(|m| m.field).collect();
         tracing::info!(
             header_sequence = header.sequence,
@@ -660,7 +678,6 @@ impl RedDB {
             fields = %fields.join(", "),
             "wrote the file header again from its metadata: the last checkpoint was interrupted"
         );
-        Ok(())
     }
 
     pub(crate) fn persist_metadata(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -1896,8 +1913,76 @@ fn current_unix_ms() -> u64 {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The next start fails to write the header that a kill left behind.
+    static FAIL_HEADER_AT_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 mod catalog_observation_tests {
     use super::*;
+
+    /// B-1056. The start repairs a header that is one checkpoint behind. If it
+    /// cannot write it, the database opens all the same.
+    #[test]
+    #[cfg(unix)]
+    fn a_start_goes_on_when_it_cannot_write_the_header_again() {
+        let live = tempfile::tempdir().unwrap();
+        let killed = tempfile::tempdir().unwrap();
+        let open = |directory: &Path| {
+            crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.join("data.rdb"))
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                    .expect("paged profile"),
+            )
+            .expect("the database opens")
+        };
+        let rows = |runtime: &crate::RedDBRuntime| {
+            let result = runtime.execute_query("SELECT id FROM kept").expect("read");
+            result.result.records.len()
+        };
+        let runtime = open(live.path());
+        runtime
+            .execute_query("CREATE TABLE kept (id INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO kept (id) VALUES (1), (2), (3)")
+            .expect("rows");
+        runtime.checkpoint().expect("checkpoint");
+        let store = runtime.db().store();
+        let mut header = store.physical_file_header().expect("header");
+        header.sequence -= 1;
+        store.update_physical_file_header(header).unwrap();
+        store.pager().unwrap().sync().unwrap();
+        for entry in std::fs::read_dir(live.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::copy(&path, killed.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+
+        FAIL_HEADER_AT_START.set(true);
+        let degraded = open(killed.path());
+        assert!(!FAIL_HEADER_AT_START.get(), "the header was not behind");
+        let health = degraded.db().health();
+        assert!(!health.is_healthy());
+        assert!(
+            health
+                .issues
+                .iter()
+                .any(|issue| issue.component == "native_header"),
+            "{:?}",
+            health.issues
+        );
+        assert_eq!(rows(&degraded), 3);
+        drop(degraded);
+
+        let repaired = open(killed.path());
+        let health = repaired.db().health();
+        assert!(health.is_healthy(), "{:?}", health.issues);
+        assert_eq!(rows(&repaired), 3);
+    }
 
     /// The version that wrote a database must still open it after this version
     /// refused it, also when a kill left changes only in the log.

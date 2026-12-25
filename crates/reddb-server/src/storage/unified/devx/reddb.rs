@@ -66,6 +66,9 @@ pub struct RedDB {
     options: RedDBOptions,
     /// Whether the current persistence backend is page-based.
     paged_mode: bool,
+    /// Why the start could not write the header that an interrupted checkpoint
+    /// left behind.
+    unwritten_header: std::sync::OnceLock<String>,
     /// Per-collection HNSW vector index cache for fast approximate nearest neighbor search.
     /// Lazily built on first vector similarity query per collection.
     vector_indexes: RwLock<HashMap<String, CachedVectorIndex>>,
