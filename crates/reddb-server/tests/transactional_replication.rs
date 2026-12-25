@@ -734,6 +734,65 @@ fn a_statement_and_its_records_survive_a_crash_together() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A primary that stops during a `REFRESH` has the new rows of the view only
+/// if its replicas get them too (B-1084).
+#[test]
+#[cfg(debug_assertions)]
+fn a_refresh_and_its_record_survive_a_crash_together() {
+    use reddb_server::replication::cdc::ChangeOperation;
+
+    let run = |runtime: &RedDBRuntime, sql: &str| {
+        runtime
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    for (point, rows) in [("before_wal", 1), ("after_wal", 3), ("after_projection", 3)] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("primary.rdb");
+        let options =
+            RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
+        {
+            let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+            for sql in [
+                "CREATE TABLE changed (id INT)",
+                "INSERT INTO changed (id) VALUES (1)",
+                "CREATE MATERIALIZED VIEW seen AS SELECT id FROM changed",
+                "REFRESH MATERIALIZED VIEW seen",
+                "INSERT INTO changed (id) VALUES (2), (3)",
+            ] {
+                run(&primary, sql);
+            }
+        }
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "statement_crash_child", "--nocapture"])
+            .env("REDDB_STATEMENT_CRASH_PATH", &path)
+            .env(
+                "REDDB_STATEMENT_CRASH_SQL",
+                "REFRESH MATERIALIZED VIEW seen",
+            )
+            .env("REDDB_STATEMENT_CRASH_POINT", point)
+            .status()
+            .expect("crash child");
+        assert_eq!(status.code(), Some(173), "crash at {point}");
+        assert!(
+            path.with_extension("running").exists(),
+            "{point}: the process stopped before the statement"
+        );
+
+        let primary = RedDBRuntime::with_options(options).expect("recover");
+        let here = run(&primary, "SELECT id FROM seen").result.records.len();
+        let sent = every_logical_record(&primary)
+            .into_iter()
+            .filter(|record| {
+                record.operation == ChangeOperation::Refresh && record.collection == "seen"
+            })
+            .filter_map(|record| record.refresh_records)
+            .next_back()
+            .map_or(0, |rows| rows.len());
+        assert_eq!((here, sent), (rows, rows), "{point}: rows here, rows sent");
+    }
+}
+
 #[test]
 #[cfg(debug_assertions)]
 fn statement_crash_child() {

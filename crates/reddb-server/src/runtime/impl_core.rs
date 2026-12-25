@@ -2,7 +2,6 @@ use super::*;
 use crate::auth::column_policy_gate::ColumnAccessRequest;
 use crate::auth::UserId;
 use crate::catalog::CollectionModel;
-use crate::replication::cdc::ChangeRecord;
 use crate::storage::query::nesting;
 use crate::storage::unified::store::publication_fence;
 use crate::utils::contains_ascii_ci;
@@ -2724,31 +2723,13 @@ impl RedDBRuntime {
                         let entities =
                             view_records_to_entities(&q.name, &inner_result.result.records);
                         let row_count = entities.len() as u64;
-                        let store = self.inner.db.snapshot().store();
-                        // The rows belong to the definition that produced
-                        // them, not to one that replaced it meanwhile. `CREATE`
-                        // and `DROP VIEW` take the locks in this order too.
-                        let publication = store.vault_publication_lock.lock();
-                        let views = self.inner.views.read();
-                        let definition = match self.primary_replication() {
-                            Some(_) => super::continuous_materialized_view::load(&store, &q.name)?,
-                            None => None,
-                        };
-                        let refreshed = if views
-                            .get(&q.name)
-                            .is_some_and(|current| Arc::ptr_eq(current, &view))
-                        {
-                            store
-                                .refresh_collection(&q.name, entities)
-                                .map_err(|error| error.to_string())
-                        } else {
-                            Err("the view was replaced or dropped during the refresh".to_string())
-                        };
-                        drop(views);
-                        drop(publication);
-                        let serialized_records = match refreshed {
-                            Ok(records) => records,
-                            Err(msg) => {
+                        let rows = match self.replace_rows_of_a_view(&q.name, &view, entities) {
+                            Ok(rows) => rows,
+                            Err(error) => {
+                                let msg = match error {
+                                    RedDBError::Internal(msg) => msg,
+                                    error => error.to_string(),
+                                };
                                 let duration_ms = started.elapsed().as_millis() as u64;
                                 self.inner
                                     .materialized_views
@@ -2765,37 +2746,7 @@ impl RedDBRuntime {
                                 )));
                             }
                         };
-
-                        // Issue #596 slice 9d — emit a Refresh
-                        // ChangeRecord into the logical-WAL spool so
-                        // replicas deterministically replay the same
-                        // backing-collection contents via
-                        // `LogicalChangeApplier::apply_record`.
-                        if self.primary_replication().is_some() {
-                            let lsn = self.inner.cdc.emit(
-                                crate::replication::cdc::ChangeOperation::Refresh,
-                                &q.name,
-                                0,
-                                "refresh",
-                            );
-                            self.invalidate_result_cache_for_table(&q.name);
-                            let timestamp = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-                            let mut record = ChangeRecord::for_refresh(
-                                lsn,
-                                timestamp,
-                                q.name.clone(),
-                                serialized_records,
-                            )
-                            .with_term(self.current_replication_term());
-                            // The replica has to know which definition these
-                            // rows came from, and whose they are.
-                            record.metadata =
-                                definition.map(|view| ::serde_json::json!({ "view": view }));
-                            self.stage_or_publish_logical_record(record)?;
-                        }
+                        self.announce_refresh(&q.name, rows)?;
 
                         let duration_ms = started.elapsed().as_millis() as u64;
                         let serialized = format!("{:?}", inner_result.result);

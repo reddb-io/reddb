@@ -7,10 +7,21 @@ use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
 use crate::storage::unified::store::{StoreError, StoreWalAction};
-use crate::storage::{EntityId, UnifiedStore};
+use crate::storage::{EntityId, UnifiedEntity, UnifiedStore};
 
 /// Rows that are read again at once for their records.
 const ROWS_PER_READ: usize = 1024;
+
+/// What is left to do for the new rows of a view.
+#[must_use = "the replicas don't have the rows yet"]
+pub(super) enum RefreshedRows<'a> {
+    /// This server sends no records.
+    OnlyHere,
+    /// The rows and their record are in the log.
+    Logged(StatementRecords<'a>),
+    /// A transaction logs the rows and this record at its end.
+    ToSend(Box<ChangeRecord>),
+}
 
 impl RedDBRuntime {
     /// Runs `add`, which stores up to `count` new rows in `collection` and
@@ -162,6 +173,83 @@ impl RedDBRuntime {
         let ids = ids.iter().map(|id| id.raw());
         self.log_changes(operation, collection, kind, ids);
         records.send()
+    }
+
+    /// Puts the result of a refresh in the place of the rows of the view
+    /// `name`, if `view` is still its definition: the rows belong to the
+    /// definition that produced them, not to one that replaced it meanwhile.
+    ///
+    /// The caller passes what it gets to [`Self::announce_refresh`]. If the log
+    /// can't be written, the new rows stay in memory until the next refresh or
+    /// restart, and no replica gets them.
+    pub(super) fn replace_rows_of_a_view(
+        &self,
+        name: &str,
+        view: &Arc<reddb_rql::ast::CreateViewQuery>,
+        rows: Vec<UnifiedEntity>,
+    ) -> RedDBResult<RefreshedRows<'_>> {
+        let store = self.inner.db.snapshot().store();
+        // `CREATE` and `DROP VIEW` take the locks in this order too.
+        let publication = store.vault_publication_lock.lock();
+        let replace = || {
+            let views = self.inner.views.read();
+            let current = views.get(name);
+            if !current.is_some_and(|current| Arc::ptr_eq(current, view)) {
+                return Err(RedDBError::Internal(
+                    "the view was replaced or dropped during the refresh".to_string(),
+                ));
+            }
+            store
+                .refresh_collection(name, rows)
+                .map_err(|error| RedDBError::Internal(error.to_string()))
+        };
+        if self.primary_replication().is_none() {
+            replace()?;
+            return Ok(RefreshedRows::OnlyHere);
+        }
+        let record = |rows| -> RedDBResult<ChangeRecord> {
+            let now = crate::utils::now_unix_millis();
+            let mut record = ChangeRecord::for_refresh(0, now, name, rows)
+                .with_term(self.current_replication_term());
+            // The replica has to know which definition these rows came from,
+            // and whose they are.
+            record.metadata = super::continuous_materialized_view::load(&store, name)?
+                .map(|view| ::serde_json::json!({ "view": view }));
+            self.capture_publication(&mut record);
+            Ok(record)
+        };
+        let Some(mut statement) = self.records_of_rows(1) else {
+            return Ok(RefreshedRows::ToSend(Box::new(record(replace()?)?)));
+        };
+        let (_, last_lsn) = self.change_rows_with_records(
+            0,
+            Some(publication),
+            || replace().map(std::cell::Cell::new),
+            |rows| Ok(vec![record(rows.take())?]),
+        )?;
+        statement.last_lsn = last_lsn?;
+        Ok(RefreshedRows::Logged(statement))
+    }
+
+    /// The change event for rows from [`Self::replace_rows_of_a_view`], and
+    /// their record unless it is logged already.
+    pub(super) fn announce_refresh(&self, name: &str, rows: RefreshedRows<'_>) -> RedDBResult<()> {
+        if matches!(rows, RefreshedRows::OnlyHere) {
+            return Ok(());
+        }
+        let lsn = self
+            .inner
+            .cdc
+            .emit(ChangeOperation::Refresh, name, 0, "refresh");
+        self.invalidate_result_cache_for_table(name);
+        match rows {
+            RefreshedRows::OnlyHere => Ok(()),
+            RefreshedRows::Logged(statement) => statement.send(),
+            RefreshedRows::ToSend(mut record) => {
+                record.lsn = lsn;
+                self.stage_or_publish_logical_record(*record)
+            }
+        }
     }
 
     /// `None` if the rows log themselves: a statement that logs everything at
