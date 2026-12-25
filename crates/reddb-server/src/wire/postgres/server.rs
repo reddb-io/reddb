@@ -4005,19 +4005,30 @@ where
         &result.columns
     };
 
-    // A NULL cell carries no type. Use the first typed cell in each column so
-    // reordering a nullable result cannot turn a timestamp into text.
+    // A NULL cell carries no type. The type of a column fits all its other
+    // cells: a client reads each of them with the type that is announced here.
+    // The first cell tells it for a declared column of a table. In a short
+    // answer the others cost less than to find out which columns those are.
+    let declared = if result.records.len() > 64 {
+        super::returning::declared_labels(catalog.0, &response.query)
+    } else {
+        Vec::new()
+    };
     let mut descriptors: Vec<ColumnDescriptor> = columns
         .iter()
         .enumerate()
         .map(|(index, col)| {
-            let oid = result
+            let mut values = result
                 .records
                 .iter()
-                .filter_map(|row| result_column_value(row, index, col))
-                .find(|value| !matches!(value, Value::Null))
-                .map(PgOid::from_value)
-                .unwrap_or(PgOid::Text);
+                .filter_map(|row| result_column_value(row, index, col));
+            let oid = if declared.contains(col) {
+                values
+                    .find(|value| !matches!(value, Value::Null))
+                    .map_or(PgOid::Text, PgOid::from_value)
+            } else {
+                PgOid::of_column(values)
+            };
             ColumnDescriptor {
                 name: col.clone(),
                 table_oid: 0,
@@ -6841,6 +6852,63 @@ mod tests {
             );
             assert!(decode_data_row(frames[3 - null_index].1)[timestamp_column].is_some());
         }
+    }
+
+    /// B-1185: psycopg2 refused the whole answer, because the first value was a
+    /// whole number and the next one 5.5.
+    #[tokio::test]
+    async fn a_field_with_several_kinds_of_values_gets_a_type_for_all_of_them() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        for sql in [
+            "CREATE DOCUMENT d",
+            "INSERT INTO d DOCUMENT VALUES              ({\"k\": 1, \"n\": 5, \"t\": 5, \"b\": true, \"w\": 1, \"f\": 1.5}),              ({\"k\": 2, \"n\": null, \"t\": 5.5, \"b\": 1, \"w\": 2, \"f\": 2.5}),              ({\"k\": 3, \"n\": 5.5, \"t\": \"five\", \"b\": false, \"w\": null, \"f\": 3.5})",
+            "CREATE TABLE r (k INTEGER, n FLOAT, w BIGINT)",
+            "INSERT INTO r (k, n, w) VALUES (1, 5, 1), (2, 5.5, NULL)",
+        ] {
+            runtime.execute_query(sql).unwrap();
+        }
+        for (sql, expected) in [
+            (
+                "SELECT k, n, t, b, w, f FROM d ORDER BY k",
+                vec![
+                    ("k", PgOid::Int8),
+                    ("n", PgOid::Numeric),
+                    ("t", PgOid::Text),
+                    ("b", PgOid::Text),
+                    ("w", PgOid::Int8),
+                    ("f", PgOid::Float8),
+                ],
+            ),
+            (
+                "SELECT k, n FROM d WHERE k > 2",
+                vec![("k", PgOid::Int8), ("n", PgOid::Float8)],
+            ),
+            (
+                "SELECT k, n, w FROM r ORDER BY k",
+                vec![("k", PgOid::Int8), ("n", PgOid::Float8), ("w", PgOid::Int8)],
+            ),
+        ] {
+            let result = runtime.execute_query(sql).unwrap();
+            let mut out = Vec::new();
+            emit_success_result(&mut out, (&runtime, None), &result)
+                .await
+                .unwrap();
+            let frames = decode_frames(&out);
+            let columns = decode_row_description(frames[0].1);
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(name, oid)| (name.to_string(), oid.as_u32()))
+                .collect();
+            assert_eq!(columns, expected, "{sql}");
+        }
+        let declared = |sql| super::super::returning::declared_labels(&runtime, sql);
+        assert_eq!(declared("SELECT * FROM r"), ["k", "n", "w"]);
+        assert_eq!(
+            declared("SELECT x.k AS a, n + 1 AS b, w FROM r x"),
+            ["a", "w"]
+        );
+        assert_eq!(declared("SELECT k AS a, n + 1 AS a FROM r"), [""; 0]);
+        assert_eq!(declared("SELECT k, n FROM d"), [""; 0]);
     }
 
     #[tokio::test]

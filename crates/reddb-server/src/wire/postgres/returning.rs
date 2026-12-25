@@ -124,6 +124,50 @@ pub(super) fn describe_table_fields(
         .collect()
 }
 
+/// The labels of the result columns of `sql` that are declared columns of one
+/// table. All values of such a column have one type.
+pub(super) fn declared_labels(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
+    use reddb_rql::ast::{FieldRef, Projection, TableSource};
+    let Ok(QueryExpr::Table(query)) = reddb_rql::modes::parse_multi(sql) else {
+        return Vec::new();
+    };
+    if !matches!(query.source, None | Some(TableSource::Name(_))) {
+        return Vec::new();
+    }
+    let Some(contract) = runtime.db().collection_contract_arc(&query.table) else {
+        return Vec::new();
+    };
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE {
+        return Vec::new();
+    }
+    let declared = |name: &str| contract.declared_columns.iter().any(|c| c.name == name);
+    if matches!(
+        reddb_rql::sql_lowering::effective_table_projections(&query).as_slice(),
+        [Projection::All]
+    ) {
+        let columns = contract.declared_columns.iter();
+        return columns.map(|column| column.name.clone()).collect();
+    }
+    let relation = query.alias.as_ref().unwrap_or(&query.table);
+    let (mut labels, mut others) = (Vec::new(), Vec::new());
+    for item in &query.select_items {
+        let SelectItem::Expr { expr, alias } = item else {
+            return Vec::new();
+        };
+        match expr {
+            Expr::Column {
+                field: FieldRef::TableColumn { table, column },
+                ..
+            } if (table.is_empty() || table == relation) && declared(column) => {
+                labels.push(alias.as_ref().unwrap_or(column).clone());
+            }
+            _ => others.extend(alias.clone()),
+        }
+    }
+    labels.retain(|label| !others.contains(label));
+    labels
+}
+
 /// The declared parameter type also describes a bare parameter projection.
 pub(super) fn describe_parameter_projection(
     shape: &QueryExpr,
