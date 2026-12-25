@@ -542,6 +542,9 @@ pub(crate) struct SqlProjection {
     pub revisions: Vec<(u64, u64)>,
     pub backing_revision: Option<u64>,
     pub writer_range: Option<(u64, u64)>,
+    /// Transactions within `writer_range` that were open or rolled back at the
+    /// checkpoint: the base has no row of them.
+    pub absent_writers: std::collections::HashSet<u64>,
     pub time_column: String,
     pub rows: u64,
     pub sum_exact: bool,
@@ -757,8 +760,13 @@ impl SqlProjection {
     }
 
     /// The same proof for a base that a checkpoint made from this one by adding
-    /// `added`.
-    pub(crate) fn with_added_rows(&self, backing_revision: u64, added: AddedRows) -> Self {
+    /// `added`. The checkpoint saved no row of the transactions in `left_out`.
+    pub(crate) fn with_added_rows(
+        &self,
+        backing_revision: u64,
+        added: AddedRows,
+        left_out: &std::collections::HashSet<u64>,
+    ) -> Self {
         let mut next = self.clone();
         next.backing_revision = Some(backing_revision);
         next.rows += added.rows;
@@ -766,6 +774,17 @@ impl SqlProjection {
             (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
             (one, other) => one.or(other),
         };
+        let within = |range: Option<(u64, u64)>, xid: u64| {
+            range.is_some_and(|(min, max)| (min..=max).contains(&xid))
+        };
+        // The old base can have rows of a transaction in its own range, unless
+        // that one was already absent.
+        next.absent_writers = left_out
+            .iter()
+            .copied()
+            .filter(|xid| within(next.writer_range, *xid))
+            .filter(|xid| !within(self.writer_range, *xid) || self.absent_writers.contains(xid))
+            .collect();
         for (block, rows) in added.blocks {
             next.unpacked
                 .entry(block)

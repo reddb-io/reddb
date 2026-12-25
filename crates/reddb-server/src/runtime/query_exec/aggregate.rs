@@ -6422,7 +6422,12 @@ fn columnar_range_state(
                 || ctx.branch.is_some()
                 || !ctx.own_xids.is_empty()
                 || proof.writer_range.is_some_and(|(lo, hi)| {
-                    !ctx.manager.snapshot_covers_count(&ctx.snapshot, lo, hi)
+                    !ctx.manager.snapshot_covers_writers(
+                        &ctx.snapshot,
+                        lo,
+                        hi,
+                        &proof.absent_writers,
+                    )
                 })
         }) {
             return Ok(None);
