@@ -383,9 +383,11 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
 }
 
 /// `UPDATE … SET n = 5` with the value in its text stays out: a plan for every
-/// value would push the useful ones out of the cache.
+/// value would push the useful ones out of the cache. RedWire answers a prepared
+/// read of one table before it comes here (`wire::query_direct`).
 fn left_out(missed: &str) -> bool {
     missed.contains(", text, SET n = 5: 0 of")
+        || missed.contains(", RedWire, prepared, $1, SELECT: 0 of")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -412,4 +414,77 @@ async fn every_client_reaches_the_short_ways_of_a_primary() {
     let missed = missed("primary", runtime).await;
     let missed: Vec<_> = missed.into_iter().filter(|way| !left_out(way)).collect();
     assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// The short ways skip the checks of a login and of row policies, so such a
+/// statement must not take them, prepared or not.
+#[tokio::test]
+async fn a_login_or_a_row_policy_keeps_the_long_way() {
+    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    for table in ["open", "guarded"] {
+        for sql in [
+            format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"),
+            format!("INSERT INTO {table} (id, n) VALUES (1, 0), (2, 0)"),
+        ] {
+            runtime.execute_query(&sql).unwrap();
+        }
+    }
+    for sql in [
+        "CREATE POLICY first ON guarded USING (id <> 2)",
+        "ALTER TABLE guarded ENABLE ROW LEVEL SECURITY",
+    ] {
+        runtime.execute_query(sql).unwrap();
+    }
+    let session = || EmbeddedRpcSession::new(Arc::clone(&runtime));
+    let mut new_row = 100;
+    // Both clients work on this thread, where the login is.
+    for (name, mut client) in [
+        ("embedded", Client::Embedded(Arc::clone(&runtime))),
+        ("prepared", Client::StdioPrepared(session())),
+    ] {
+        for (table, login, short) in [
+            ("open", false, 1),
+            ("open", true, 0),
+            ("guarded", false, 0),
+            ("guarded", true, 0),
+        ] {
+            if login {
+                super::impl_core::set_current_auth_identity(
+                    "someone".to_string(),
+                    crate::auth::Role::Admin,
+                );
+            }
+            new_row += 1;
+            let before = counted(&runtime);
+            for (sql, values) in [
+                (format!("UPDATE {table} SET n = $1 WHERE id = $2"), [5, 1]),
+                (
+                    format!("INSERT INTO {table} (id, n) VALUES ($1, $2)"),
+                    [new_row, 0],
+                ),
+            ] {
+                client.run(&sql, &values).await;
+            }
+            for id in [1, 2] {
+                let sql = format!("SELECT n FROM {table} WHERE id = $1");
+                client.run(&sql, &[id]).await;
+            }
+            // The policy hides this row from the UPDATE too.
+            let sql = format!("UPDATE {table} SET n = $1 WHERE id = $2");
+            client.run(&sql, &[7, 2]).await;
+            super::impl_core::clear_current_auth_identity();
+            let after = counted(&runtime);
+            let took = [0, 1, 2].map(|way| after[way] - before[way]);
+            assert_eq!(
+                took,
+                [2 * short, short, 2 * short],
+                "{name}, {table}, login: {login}"
+            );
+        }
+    }
+    runtime
+        .execute_query("ALTER TABLE guarded DISABLE ROW LEVEL SECURITY")
+        .unwrap();
+    let hidden = number(&runtime, "SELECT n FROM guarded WHERE id = 2");
+    assert_eq!(hidden, Some(Value::Integer(0)));
 }
