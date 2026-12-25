@@ -933,8 +933,15 @@ impl SupervisorNode {
         self.tracker.lock().leader_addr.clone()
     }
 
+    /// A cluster of one server. Nobody else can own its ranges, and it has no
+    /// loop that would renew a lease.
+    fn is_alone(&self) -> bool {
+        let other = |peer: &SupervisorPeer| peer.id != self.config.node_id;
+        !self.config.peers.iter().any(other) && !self.dynamic_peers.lock().iter().any(other)
+    }
+
     pub fn has_valid_cluster_lease(&self) -> bool {
-        if self.config.peers.is_empty() || !self.config.self_fence_on_quorum_loss {
+        if !self.config.self_fence_on_quorum_loss || self.is_alone() {
             return true;
         }
         self.tracker
@@ -947,7 +954,7 @@ impl SupervisorNode {
     /// now. The lease of a later leader says nothing about it: in between,
     /// another node may have been the owner.
     pub(crate) fn may_confirm(&self, term: u64) -> bool {
-        if self.config.peers.is_empty() || !self.config.self_fence_on_quorum_loss {
+        if !self.config.self_fence_on_quorum_loss || self.is_alone() {
             return true;
         }
         let tracker = self.tracker.lock();

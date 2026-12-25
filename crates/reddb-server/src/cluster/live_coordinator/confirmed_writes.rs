@@ -21,6 +21,7 @@ const TABLE: &str = "kept";
 struct Link {
     url: String,
     open: watch::Sender<bool>,
+    resets: watch::Sender<()>,
 }
 
 impl Link {
@@ -28,6 +29,7 @@ impl Link {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (open, gate) = watch::channel(true);
+        let (resets, reset) = watch::channel(());
         tokio::spawn(async move {
             while let Ok((near, _)) = listener.accept().await {
                 let Ok(far) = tokio::net::TcpStream::connect(&target).await else {
@@ -37,11 +39,19 @@ impl Link {
                 let _ = far.set_nodelay(true);
                 let (near_read, near_write) = near.into_split();
                 let (far_read, far_write) = far.into_split();
-                tokio::spawn(pass(near_read, far_write, gate.clone()));
-                tokio::spawn(pass(far_read, near_write, gate.clone()));
+                for (from, to) in [(near_read, far_write), (far_read, near_write)] {
+                    let (gate, mut reset) = (gate.clone(), reset.clone());
+                    reset.mark_unchanged();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            () = pass(from, to, gate) => {}
+                            _ = reset.changed() => {}
+                        }
+                    });
+                }
             }
         });
-        Self { url, open }
+        Self { url, open, resets }
     }
 
     fn hold(&self) {
@@ -50,6 +60,12 @@ impl Link {
 
     fn release(&self) {
         self.open.send_replace(true);
+    }
+
+    /// The process at the other end is gone, with its connections and with the
+    /// bytes that a held link still has for it.
+    fn reset(&self) {
+        self.resets.send_replace(());
     }
 }
 
@@ -306,6 +322,18 @@ impl Cluster {
             }
             for link in [&self.heartbeats, &self.writes, &self.other_writes] {
                 sup.evict_peer_channel(&link.url);
+            }
+        }
+        let first_owner = self.first_owner;
+        let to_first_nodes = [
+            (0, &self.writes),
+            (1 % self.addrs.len(), &self.other_writes),
+            (first_owner, &self.heartbeats),
+        ];
+        let between = self.links.iter().map(|((_, to), link)| (*to, link));
+        for (to, link) in to_first_nodes.into_iter().chain(between) {
+            if nodes.contains(&to) {
+                link.reset();
             }
         }
         for &i in nodes {
@@ -907,6 +935,11 @@ async fn a_takeover_that_its_leader_left_open_is_finished() {
     leader.stop();
     cluster.servers[0].abort();
     cluster.start_loops();
+    // The owner may write until its lease ends. The takeover comes after that.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while cluster.owner_known_to(1).1 == 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let closed_ms = cluster
         .write_until_confirmed(1, 1_000, &mut confirmed)
         .await;
