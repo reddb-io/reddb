@@ -777,7 +777,7 @@ impl RedDBRuntime {
         let store = self.db().store();
         if entities.len() > 1
             && (store.config().embedded_wal_path.is_some()
-                || entities.len() > reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
+                || entities.len() > reddb_engine::storage::segment::CHECKPOINT_ROWS_PLANNED
                 || store.pager().is_none())
         {
             let stamp = entities[0].xmax;
