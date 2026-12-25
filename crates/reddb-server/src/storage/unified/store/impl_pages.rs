@@ -271,11 +271,23 @@ static CHECKPOINT_KILL_POINT: parking_lot::Mutex<Option<&'static str>> =
 /// Arm (or, with `None`, disarm) the kill at `point` of the next checkpoint:
 /// `collections` once every collection is written and before the catalog
 /// is published, `published` once it is and before the WAL is cut (or kept),
-/// `cut` after that. `exchange` is the next slice of a delta, with the writers
-/// stopped, its pages in the cache and a part of them in the file.
+/// `cut` after that. `compared:<collection>` comes before them, once a delta
+/// has compared the rows of the collection with the log and before it writes
+/// the first page. `exchange` is the next slice of a delta, with
+/// the writers stopped, its pages in the cache and a part of them in the file.
 #[cfg(test)]
 pub(crate) fn arm_checkpoint_kill(point: Option<&'static str>) {
     *CHECKPOINT_KILL_POINT.lock() = point;
+}
+
+#[cfg(test)]
+type AtCheckpointPoint = Box<dyn FnMut(&str)>;
+
+/// Call `watch` at every point of the checkpoints of this thread, before the
+/// kill there, until it is called with `None`.
+#[cfg(test)]
+pub(crate) fn at_checkpoint_points(watch: Option<AtCheckpointPoint>) {
+    AT_CHECKPOINT_POINT.with(|slot| *slot.borrow_mut() = watch);
 }
 
 #[cfg(test)]
@@ -285,7 +297,12 @@ pub(super) fn checkpoint_kill_is_armed(point: &str) -> bool {
 
 #[cfg(test)]
 pub(super) fn checkpoint_kill_point(point: &str) {
-    if *CHECKPOINT_KILL_POINT.lock() == Some(point) {
+    AT_CHECKPOINT_POINT.with(|slot| {
+        if let Some(watch) = slot.borrow_mut().as_mut() {
+            watch(point);
+        }
+    });
+    if checkpoint_kill_is_armed(point) {
         eprintln!("checkpoint killed at {point}");
         // SAFETY: sends a signal to this process; touches no memory.
         #[cfg(unix)]
@@ -301,6 +318,7 @@ pub(super) fn checkpoint_kill_point(point: &str) {
 // initiated on this test thread. Concurrent stores must not consume it.
 #[cfg(test)]
 thread_local! {
+    static AT_CHECKPOINT_POINT: std::cell::RefCell<Option<AtCheckpointPoint>> = const { std::cell::RefCell::new(None) };
     static CHECKPOINT_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static AFTER_REGISTRY_ROOTS: std::cell::Cell<Option<fn(&UnifiedStore)>> = const { std::cell::Cell::new(None) };
 }
@@ -5099,6 +5117,10 @@ impl UnifiedStore {
 #[cfg(test)]
 #[path = "checkpoint_hidden_refs_test.rs"]
 mod checkpoint_hidden_refs;
+
+#[cfg(test)]
+#[path = "checkpoint_open_rows_test.rs"]
+mod checkpoint_open_rows;
 
 #[cfg(test)]
 #[path = "checkpoint_overlap_test.rs"]
