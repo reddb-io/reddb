@@ -4,7 +4,6 @@ on:
 permissions:
   contents: read
 env:
-  FIRST: 9d39eb698
   OLD: 2300c1c09
   NEW: 68fe1a6f3
   CARGO_INCREMENTAL: 0
@@ -69,37 +68,3 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "whole-log-${{ matrix.slug }}", path: "whole2/*\nresult.txt", retention-days: 30, if-no-files-found: ignore }
-  door:
-    name: Ten minutes of reads that overlap
-    runs-on: ubuntu-24.04
-    timeout-minutes: 170
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: "clippy, rustfmt" }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - name: Build three
-        run: |
-          bash .github/rights/build1.sh "$OLD" red-old
-          bash .github/rights/build1.sh "$FIRST" red-first
-          bash .github/rights/build1.sh "$NEW" red-door
-          rm -rf target; chmod +x red-*; sha256sum red-*
-          lscpu | grep "Model name"; df -h . | tail -1
-      - name: Reads of the whole table beside writes and reads by key
-        run: |
-          set -euo pipefail
-          for one in door=./red-door old=./red-old first=./red-first door=./red-door; do
-            timeout 1800 python3 -u .github/rights/doorload.py $one > one.txt 2>&1 || { tail -40 one.txt | cut -c1-1500; exit 1; }
-            cat one.txt >> result.txt
-            cut -c1-1800 one.txt
-            grep -q '^END' one.txt
-          done
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "whole-log-door", path: "whole2/*
-result.txt", retention-days: 30, if-no-files-found: ignore }
