@@ -6,12 +6,16 @@
 //! their own old ones are removed.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+#[path = "../../support/free_port.rs"]
+mod free_port;
+use free_port::free_port;
 
 struct Server {
     child: Child,
@@ -51,10 +55,7 @@ fn start_with(
     folder: &Path,
     extra: &[(&str, &str)],
 ) -> Server {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("free port")
-        .port();
+    let port = free_port();
     let child = red(start_folder)
         .args(["server", "--storage-preset", "embedded", "--no-auth"])
         .args(["--http", "--http-bind", &format!("127.0.0.1:{port}")])
