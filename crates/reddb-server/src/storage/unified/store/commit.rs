@@ -6743,6 +6743,52 @@ mod tests {
         assert_eq!(coordinator.fsync_count(), 3);
     }
 
+    /// Writers of all kinds at once: no lost wake-up may leave one asleep.
+    #[test]
+    fn writers_and_barriers_at_once_all_return() {
+        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        for mode in [DurabilityMode::WalDurableGrouped, DurabilityMode::Async] {
+            for window_ms in [0, 1] {
+                let coordinator = Arc::new(
+                    StoreCommitCoordinator::open(
+                        &directory.path().join(format!("{mode:?}-{window_ms}.wal")),
+                        mode,
+                        GroupCommitOptions {
+                            window_ms,
+                            ..GroupCommitOptions::default()
+                        },
+                    )
+                    .expect("coordinator"),
+                );
+                let (ended, end) = std::sync::mpsc::channel();
+                for writer in 0..12u64 {
+                    let (coordinator, ended) = (Arc::clone(&coordinator), ended.clone());
+                    std::thread::spawn(move || {
+                        for index in 0..200 {
+                            coordinator
+                                .append_single_record(WalRecord::Commit {
+                                    tx_id: writer * 1000 + index + 1,
+                                })
+                                .expect("commit");
+                            match (writer, index % 50) {
+                                (0, 0) => coordinator.truncate().expect("checkpoint"),
+                                (1, 0) => coordinator.force_sync().expect("barrier"),
+                                _ => {}
+                            }
+                        }
+                        ended.send(()).expect("test waits");
+                    });
+                }
+                for _ in 0..12 {
+                    end.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| {
+                        let state = coordinator.primary().state.0.lock();
+                        panic!("a writer hangs: {mode:?}, {window_ms} ms: durable {} flushing {} to {} waiters {} next leaders {} pending {:?} error {:?}", state.durable_lsn, state.flushing, state.flushing_target_lsn, state.waiters, state.handoff_waiters, state.next_pending_at.is_some(), state.last_error)
+                    });
+                }
+            }
+        }
+    }
+
     #[test]
     fn failed_checkpoint_truncate_blocks_async_acknowledgements() {
         let directory = tempfile::tempdir().expect("temporary WAL directory");
