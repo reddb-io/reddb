@@ -4,118 +4,42 @@ on:
 permissions:
   contents: read
   actions: read
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
-  PYTHONIOENCODING: utf8
 defaults:
   run:
     shell: bash
 jobs:
-  tests:
-    name: Pages past the end, tests, ${{ matrix.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 170
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: main, ref: b7d3fc8a55aa28655c4e6f25dd9cb7af1735cd6a }
-          - { name: joined, ref: b9fd19a977d53333ca1253e18aed89b6c8a4b07e }
-    env:
-      RUST_MIN_STACK: 8388608
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: "clippy, rustfmt" }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - run: git checkout -q ${{ matrix.ref }} && cargo fmt --all -- --check
-      - name: The two tests, three times
-        if: ${{ !cancelled() }}
-        run: |
-          for i in 1 2 3; do
-            cargo test --locked -p reddb-io-file recovery_plan > a$i.txt 2>&1 || bad=1
-            cargo test --locked -p reddb-io-server --lib -- overflow_checkpoint_undo > b$i.txt 2>&1 || bad=1
-            grep -E -A12 "^test |panicked at|test result: .* [1-9][0-9]* passed|^error" a$i.txt b$i.txt | cut -c1-500 | head -60
-          done
-          [ -z "${bad:-}" ] && grep -q "test result: ok. 1 passed" a3.txt && grep -q "test result: ok. 1 passed" b3.txt
-      - name: Each half taken away must fail
-        if: ${{ !cancelled() }}
-        run: |
-          A=crates/reddb-file/src/page_ownership_journal.rs; B=crates/reddb-server/src/storage/unified/store/checkpoint_undo.rs
-          python3 - "$B" <<'P'
-          import sys
-          s = open(sys.argv[1], newline="").read(); old = "images.remove_range(header.page_count..);"
-          assert s.count(old) == 1
-          open(sys.argv[1], "w", newline="").write(s.replace(old, 'if images.max().is_some_and(|page| page >= header.page_count) { return Err(invalid("past the end")); }'))
-          P
-          cargo test --locked -p reddb-io-server --lib -- overflow_checkpoint_undo > c.txt 2>&1 || true
-          grep -E -A6 "panicked at|test result|^error" c.txt | cut -c1-400; git checkout -q -- $B
-          python3 - "$A" <<'P'
-          import sys
-          s = open(sys.argv[1], newline="").read()
-          i = s.index("for &page in &pending.retired_pages {"); j = s.index("if published {", i)
-          open(sys.argv[1], "w", newline="").write(s[:j] + "if published || page > 0 {" + s[j + len("if published {"):])
-          P
-          cargo test --locked -p reddb-io-server --lib -- overflow_checkpoint_undo > d.txt 2>&1 || true
-          cargo test --locked -p reddb-io-file recovery_plan > e.txt 2>&1 || true
-          grep -E -A6 "panicked at|test result: F|^error" d.txt e.txt | cut -c1-400; git checkout -q -- $A
-          grep -q "image: .*past the end" c.txt && grep -q "retired: .*invalid ownership recovery state" d.txt && grep -q "test result: FAILED" e.txt
-      - name: Recovery, checkpoints, log
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test --locked -p reddb-io-file > file.txt 2>&1 || bad=1
-          cargo test --locked -p reddb-io-engine > engine.txt 2>&1 || bad=1
-          cargo test --locked -p reddb-io-server --lib -- checkpoint recovery ownership pager commit:: catalog_publication legacy_generation compact read_only > wide.txt 2>&1 || bad=1
-          grep -E -A8 "^test .*FAILED|panicked at|test result: F|^error" file.txt engine.txt wide.txt | grep -v duration_ms | cut -c1-500 | head -150
-          tail -3 wide.txt
-          [ -z "${bad:-}" ]
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-file -p reddb-io-engine -p reddb-io-server -- -D warnings
-  build:
-    name: Build ${{ matrix.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: group, ref: cde47caca384a7d83e98191a35c284eb59bfe515 }
-          - { name: joined, ref: b9fd19a977d53333ca1253e18aed89b6c8a4b07e }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { ref: "${{ matrix.ref }}" }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - run: cargo build --locked --profile release-fast --bin red
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "red-${{ matrix.name }}", path: target/release-fast/red, retention-days: 14 }
   mix:
-    name: Mix after a restart (B-1049)
-    needs: build
+    name: Mix after writes, ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: v27 first, slug: a, order: "v27=./red-v27 v28=./red-v28" }
+          - { name: v28 first, slug: b, order: "v28=./red-v28 v27=./red-v27" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Measure
         env:
           GH_TOKEN: ${{ github.token }}
           PERF: "true"
+          PYTHONIOENCODING: utf8
         run: |
           set -euo pipefail
           rustc --edition 2021 -O -o forms .github/rights/forms.rs
-          for n in group joined; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$n -D d-$n; mv d-$n/red red-$n; done
-          chmod +x red-*; sha256sum red-*; lscpu | grep "Model name"; df -T . | tail -1
-          python3 -u .github/rights/slow1045.py ./forms 2 group=./red-group joined=./red-joined 2>&1 | tee result.txt
+          gh release download v1.62.27 -R reddb-io/reddb -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D d27
+          cat d27/*.sha256
+          mv d27/red-linux-x86_64 red-v27
+          gh run download 51780050097 -R reddb-io/reddb -n linux-x86_64 -D d28
+          find d28 -type f -exec sha256sum {} +
+          found=$(find d28 -type f -exec sha256sum {} + | awk '$1=="b78b7a1a7083ad9222f0d9179594a2c3b97fabcd25f3bbe59191a0882bf970a1"{print $2}' | head -1)
+          test -n "$found"
+          cp "$found" red-v28
+          chmod +x red-*; sha256sum red-*; ./red-v27 --version; ./red-v28 --version
+          lscpu | grep "Model name"; df -T . | tail -1
+          python3 -u .github/rights/slow1045.py ./forms 2 ${{ matrix.order }} 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: logs-mix, path: result.txt, retention-days: 30, if-no-files-found: ignore }
+        with: { name: "logs-mix-${{ matrix.slug }}", path: result.txt, retention-days: 30, if-no-files-found: ignore }
