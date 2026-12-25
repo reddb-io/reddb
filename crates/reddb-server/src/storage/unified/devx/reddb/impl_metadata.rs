@@ -31,11 +31,29 @@ impl RedDB {
         if self.options.read_only {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
-        let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
-        crate::storage::UnifiedStore::outside_deferred_capture(|| {
-            self.store
-                .try_set_storage_metadata(PHYSICAL_METADATA_KEY, &value)
-        })?;
+        self.store_catalog(metadata, |value| {
+            crate::storage::UnifiedStore::outside_deferred_capture(|| {
+                self.store
+                    .try_set_storage_metadata(PHYSICAL_METADATA_KEY, value)
+            })
+            .map(drop)
+        })
+    }
+
+    fn store_catalog(
+        &self,
+        metadata: &PhysicalMetadataFile,
+        store: impl FnOnce(
+            &crate::serde_json::Value,
+        ) -> Result<(), crate::storage::unified::store::StoreError>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut encoded = self.catalog_copy.encode(metadata)?;
+        let value = crate::serde_json::Value::String(std::mem::take(&mut encoded.text));
+        store(&value)?;
+        if let crate::serde_json::Value::String(text) = value {
+            encoded.text = text;
+            self.catalog_copy.written(encoded);
+        }
         Ok(())
     }
 
@@ -44,10 +62,10 @@ impl RedDB {
         metadata: &PhysicalMetadataFile,
         rows: crate::storage::unified::store::RowPublication,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
-        self.store
-            .publish_storage_metadata_and_rows(PHYSICAL_METADATA_KEY, &value, rows)?;
-        Ok(())
+        self.store_catalog(metadata, |value| {
+            self.store
+                .publish_storage_metadata_and_rows(PHYSICAL_METADATA_KEY, value, rows)
+        })
     }
 
     fn load_internal_physical_metadata(
@@ -63,7 +81,7 @@ impl RedDB {
             )
             .into());
         };
-        Ok(Some(PhysicalMetadataFile::from_document_json(
+        Ok(Some(self.catalog_copy.decode(
             &document,
             "invalid internal physical metadata record",
         )?))

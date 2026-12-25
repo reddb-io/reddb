@@ -82,6 +82,9 @@ pub struct RedDB {
     /// (ensure_model, enforce_uniqueness, normalize_fields) and dominated
     /// the insert hot path at ~30%.
     collection_contract_cache: contract_cache::CollectionContractCache,
+    /// The stored `PhysicalMetadataFile`, decoded. Used only while the store
+    /// holds the text it was made from.
+    pub(crate) catalog_copy: crate::physical::CatalogCopy,
     /// Optional remote storage backend for snapshot transport.
     pub(crate) remote_backend: Option<Arc<dyn crate::storage::backend::RemoteBackend>>,
     /// Optional CAS-capable handle for backends that implement

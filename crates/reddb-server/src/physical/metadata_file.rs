@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::REDDB_FORMAT_VERSION;
+use std::collections::HashMap;
 
 impl PhysicalMetadataFile {
     pub fn from_state(
@@ -267,22 +268,41 @@ impl PhysicalMetadataFile {
     }
 
     pub(crate) fn to_document_json(&self, pretty: bool) -> io::Result<String> {
-        reddb_file::encode_physical_metadata_document_root_json(
-            &self.to_document_envelope(),
-            pretty,
-        )
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+        let contracts = self
+            .collection_contracts
+            .iter()
+            .map(encode_collection_contract)
+            .collect();
+        Self::encode_envelope(&self.to_document_envelope(contracts), pretty)
+    }
+
+    pub(super) fn encode_envelope(
+        envelope: &reddb_file::PhysicalMetadataDocumentEnvelope,
+        pretty: bool,
+    ) -> io::Result<String> {
+        reddb_file::encode_physical_metadata_document_root_json(envelope, pretty)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
     }
 
     pub(crate) fn from_document_json(text: &str, context: &'static str) -> io::Result<Self> {
-        let envelope =
-            reddb_file::decode_physical_metadata_document_root_json(text).map_err(|err| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("{context}: {err}"))
-            })?;
-        Self::from_document_envelope(envelope)
+        let mut envelope = Self::decode_envelope(text, context)?;
+        let contracts = std::mem::take(&mut envelope.collection_contracts_json);
+        Self::from_document_parts(envelope, &contracts, &HashMap::new())
     }
 
-    fn to_document_envelope(&self) -> reddb_file::PhysicalMetadataDocumentEnvelope {
+    pub(super) fn decode_envelope(
+        text: &str,
+        context: &'static str,
+    ) -> io::Result<reddb_file::PhysicalMetadataDocumentEnvelope> {
+        reddb_file::decode_physical_metadata_document_root_json(text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{context}: {err}")))
+    }
+
+    /// `collection_contracts_json`: see [`encode_collection_contract`].
+    pub(super) fn to_document_envelope(
+        &self,
+        collection_contracts_json: Vec<String>,
+    ) -> reddb_file::PhysicalMetadataDocumentEnvelope {
         reddb_file::PhysicalMetadataDocumentEnvelope {
             protocol_version: self.protocol_version.clone(),
             generated_at_unix_ms: self.generated_at_unix_ms,
@@ -317,11 +337,7 @@ impl PhysicalMetadataFile {
                 .collect(),
             pg_publication_names: self.pg_publication_names.clone(),
             collection_ttl_defaults_ms: self.collection_ttl_defaults_ms.clone(),
-            collection_contracts_json: self
-                .collection_contracts
-                .iter()
-                .map(|contract| collection_contract_to_json(contract).to_string_compact())
-                .collect(),
+            collection_contracts_json,
             hypertables_json: self
                 .hypertables
                 .iter()
@@ -341,8 +357,12 @@ impl PhysicalMetadataFile {
         }
     }
 
-    fn from_document_envelope(
+    /// `contracts` are the texts of the definitions, `known` the ones that are
+    /// decoded already.
+    pub(super) fn from_document_parts(
         envelope: reddb_file::PhysicalMetadataDocumentEnvelope,
+        contracts: &[String],
+        known: &HashMap<&str, &CollectionContract>,
     ) -> io::Result<Self> {
         let mut metadata = Self {
             protocol_version: envelope.protocol_version,
@@ -384,7 +404,7 @@ impl PhysicalMetadataFile {
             )?,
             pg_publication_names: envelope.pg_publication_names,
             collection_ttl_defaults_ms: envelope.collection_ttl_defaults_ms,
-            collection_contracts: parse_collection_contracts(&envelope.collection_contracts_json)?,
+            collection_contracts: parse_collection_contracts(contracts, known)?,
             hypertables: parse_document_fragments(
                 &envelope.hypertables_json,
                 "hypertables",
@@ -492,12 +512,34 @@ fn parse_document_fragment(json: &str, field: &'static str) -> io::Result<JsonVa
         .map_err(|err| invalid_data(format!("invalid physical metadata field '{field}': {err}")))
 }
 
-fn parse_collection_contracts(fragments: &[String]) -> io::Result<Vec<CollectionContract>> {
-    let items = fragments
+pub(super) fn encode_collection_contract(contract: &CollectionContract) -> String {
+    collection_contract_to_json(contract).to_string_compact()
+}
+
+fn parse_collection_contracts(
+    fragments: &[String],
+    known: &HashMap<&str, &CollectionContract>,
+) -> io::Result<Vec<CollectionContract>> {
+    let decode = |fragments: &mut dyn Iterator<Item = &String>| {
+        let items = fragments
+            .map(|fragment| parse_document_fragment(fragment, "collection_contracts"))
+            .collect::<io::Result<Vec<_>>>()?;
+        reddb_engine::catalog::codec::collection_contracts_from_json(&items)
+    };
+    let is_new = |fragment: &&String| !known.contains_key(fragment.as_str());
+    let new = decode(&mut fragments.iter().filter(is_new))?;
+    if new.len() != fragments.iter().filter(is_new).count() {
+        // Some are left out: the new ones can't be put in their places.
+        return decode(&mut fragments.iter());
+    }
+    let mut new = new.into_iter();
+    Ok(fragments
         .iter()
-        .map(|fragment| parse_document_fragment(fragment, "collection_contracts"))
-        .collect::<io::Result<Vec<_>>>()?;
-    reddb_engine::catalog::codec::collection_contracts_from_json(&items)
+        .filter_map(|fragment| match known.get(fragment.as_str()) {
+            Some(contract) => Some((*contract).clone()),
+            None => new.next(),
+        })
+        .collect())
 }
 
 /// Refuse a database whose collections this version can't read. Recovery asks
@@ -508,7 +550,7 @@ pub(crate) fn check_collection_models(document: &str) -> io::Result<()> {
     let Ok(envelope) = reddb_file::decode_physical_metadata_document_root_json(document) else {
         return Ok(());
     };
-    parse_collection_contracts(&envelope.collection_contracts_json).map(drop)
+    parse_collection_contracts(&envelope.collection_contracts_json, &HashMap::new()).map(drop)
 }
 
 fn parse_document_fragments<T>(
