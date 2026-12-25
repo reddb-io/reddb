@@ -4167,6 +4167,9 @@ impl RedDBRuntime {
         }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
         let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
+        let of_transaction = (query.target == UpdateTarget::Rows)
+            .then(|| RowsOfTransaction::of(self, &query.table))
+            .flatten();
 
         let stored = StoredRows::of(&self.db(), &query.table);
         let mut applied_chunk = Vec::new();
@@ -4181,6 +4184,11 @@ impl RedDBRuntime {
             let Some(entity) = pre_images.read(*logical_id, *selected)? else {
                 continue;
             };
+            if let Some(rows) = &of_transaction {
+                if rows.came_later(&entity)? {
+                    continue;
+                }
+            }
             if let Some(filter) = effective_filter {
                 if !crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
                     Some(self.inner.db.snapshot().as_ref()),
