@@ -275,7 +275,8 @@ impl RedDBRuntime {
     }
 
     /// The row other than `exclude` that reserves `key` in `index`, and the
-    /// entries met before it whose versions reserve nothing any more.
+    /// entries met before it whose versions reserve nothing any more. A version
+    /// that this transaction closed is not among them: a ROLLBACK needs it.
     fn unique_key_holder(
         &self,
         index: &RegisteredIndex,
@@ -333,13 +334,15 @@ impl RedDBRuntime {
         let read_bytes_max = read_workspace
             .as_ref()
             .map_or(usize::MAX, |(_, limit)| *limit);
+        let mut passed = Vec::new();
         let mut stale = Vec::new();
         loop {
             let mut gone = false;
             for &id in candidates.iter() {
-                if exclude == Some(id) || stale.contains(&id) {
+                if exclude == Some(id) || passed.contains(&id) {
                     continue;
                 }
+                passed.push(id);
                 if let Some(entity) = store.try_get(&index.collection, id, read_bytes_max)? {
                     if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids) {
                         if snapshots.is_active(entity.xmin) && !own_xids.contains(&entity.xmin) {
@@ -349,6 +352,9 @@ impl RedDBRuntime {
                             )));
                         }
                         return Ok((Some(id), stale));
+                    }
+                    if own_xids.contains(&entity.xmax) {
+                        continue;
                     }
                 } else {
                     gone = true;
