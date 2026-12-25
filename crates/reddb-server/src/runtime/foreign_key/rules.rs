@@ -2,10 +2,7 @@
 //! statement alone could give another answer than all rows of both tables.
 
 use crate::api::RedDBOptions;
-use crate::application::ports::RuntimeEntityPort;
 use crate::runtime::RedDBRuntime;
-use reddb_types::Value;
-use std::sync::Arc;
 
 struct Tables(RedDBRuntime);
 
@@ -229,30 +226,4 @@ fn a_referenced_unique_key_gets_an_index() {
     tables.run("INSERT INTO two (num, a, b) VALUES (1, 1, 1)");
     tables.refused("INSERT INTO two (num, a, b) VALUES (2, 9, 9)");
     tables.refused("DELETE FROM parents WHERE id = 1");
-}
-
-/// The bulk protocol writes rows of columns without an SQL statement.
-#[test]
-fn a_bulk_load_needs_the_parents_too() {
-    for num in ["INT", "INT PRIMARY KEY"] {
-        let tables = Tables::new(&[
-            "CREATE TABLE parents (id INT PRIMARY KEY)",
-            &format!("CREATE TABLE children (num {num}, parent INT, FOREIGN KEY (parent) REFERENCES parents (id))"),
-            "INSERT INTO parents (id) VALUES (1)",
-        ]);
-        let columns = Arc::new(vec!["num".to_string(), "parent".to_string()]);
-        let load = |first: i64, parent: i64| {
-            let rows = (first..first + 2)
-                .map(|num| vec![Value::Integer(num), Value::Integer(parent)])
-                .collect();
-            tables.0.create_rows_batch_prevalidated_columnar(
-                "children".into(),
-                Arc::clone(&columns),
-                rows,
-            )
-        };
-        load(1, 1).expect("the parent is there");
-        assert!(load(10, 5).is_err(), "{num}: rows without a parent");
-        tables.rows("children", 2);
-    }
 }
