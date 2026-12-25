@@ -111,7 +111,7 @@ impl RedDBRuntime {
         added: &[&UnifiedEntity],
         removed: &[EntityId],
     ) -> RedDBResult<()> {
-        self.validate_foreign_key_changes(Some(collection), added, removed)?;
+        self.validate_foreign_key_changes(collection, added, removed)?;
         let Some(contract) = self.db().collection_contract_arc(collection) else {
             return Ok(());
         };
