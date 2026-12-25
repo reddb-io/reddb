@@ -360,6 +360,11 @@ impl CheckpointWalBatch {
     }
 }
 
+/// Memory of one row in [`WalRowReferences`]: a 40-byte entry and its control
+/// byte, in a hash table that is between 7/16 and 7/8 full. The name of the
+/// collection is stored once for all its rows.
+const ROW_REFERENCE_BYTES: usize = 96;
+
 #[derive(Default)]
 pub(super) struct WalRowReferences {
     collections: HashMap<String, HashMap<EntityId, WalRowReference>>,
@@ -390,32 +395,38 @@ impl WalRowReferences {
         }
         let mut all_retained = true;
         for row in batch.rows {
-            let cost = row.collection.len().saturating_add(192);
-            if cost > limit {
+            let name_bytes = row.collection.len();
+            if name_bytes.saturating_add(ROW_REFERENCE_BYTES) > limit {
                 if let Some(bucket) = self.collections.get_mut(row.collection.as_ref()) {
                     if bucket.remove(&row.id).is_some() {
                         self.total_rows = self.total_rows.saturating_sub(1);
-                        self.bytes = self.bytes.saturating_sub(cost);
+                        self.bytes = self.bytes.saturating_sub(ROW_REFERENCE_BYTES);
                         if bucket.is_empty() {
                             self.collections.remove(row.collection.as_ref());
+                            self.bytes = self.bytes.saturating_sub(name_bytes);
                         }
                     }
                 }
                 all_retained = false;
                 continue;
             }
-            let already_present = self
-                .collections
-                .get(row.collection.as_ref())
-                .is_some_and(|bucket| bucket.contains_key(&row.id));
-            if !already_present && self.bytes.saturating_add(cost) > limit {
+            let added = match self.collections.get(row.collection.as_ref()) {
+                Some(bucket) if bucket.contains_key(&row.id) => 0,
+                Some(_) => ROW_REFERENCE_BYTES,
+                None => name_bytes.saturating_add(ROW_REFERENCE_BYTES),
+            };
+            if added > 0 && self.bytes.saturating_add(added) > limit {
                 if let Some(evicted) = self.collections.remove(row.collection.as_ref()) {
                     self.total_rows = self.total_rows.saturating_sub(evicted.len());
                     self.bytes = self
                         .bytes
-                        .saturating_sub(evicted.len().saturating_mul(cost));
+                        .saturating_sub(bucket_bytes(row.collection.as_ref(), evicted.len()));
                 }
-                if self.bytes.saturating_add(cost) > limit {
+                if self
+                    .bytes
+                    .saturating_add(bucket_bytes(row.collection.as_ref(), 1))
+                    > limit
+                {
                     *self = Self::default();
                 }
                 all_retained = false;
@@ -424,6 +435,7 @@ impl WalRowReferences {
                 if let Some(existing_bucket) = self.collections.get_mut(row.collection.as_ref()) {
                     existing_bucket
                 } else {
+                    self.bytes = self.bytes.saturating_add(name_bytes);
                     self.collections
                         .entry(row.collection.to_string())
                         .or_default()
@@ -439,7 +451,7 @@ impl WalRowReferences {
             }
             if bucket.insert(row.id, row.reference).is_none() {
                 self.total_rows += 1;
-                self.bytes += cost;
+                self.bytes += ROW_REFERENCE_BYTES;
             }
         }
         all_retained
@@ -470,11 +482,17 @@ impl WalRowReferences {
         for (name, bucket) in &self.collections {
             let count = bucket.len();
             total_rows += count;
-            bytes += count.saturating_mul(name.len().saturating_add(192));
+            bytes += bucket_bytes(name, count);
         }
         self.total_rows = total_rows;
         self.bytes = bytes;
     }
+}
+
+/// Memory of the references of one collection.
+fn bucket_bytes(name: &str, rows: usize) -> usize {
+    rows.saturating_mul(ROW_REFERENCE_BYTES)
+        .saturating_add(name.len())
 }
 
 /// Reusable, buffered WAL reader for sparse checkpoint proof verification.
@@ -813,6 +831,68 @@ mod tests {
             },
             record,
         )
+    }
+
+    /// The budget for these references decides how often a store with many
+    /// tables is saved. A count above the memory they take costs saves.
+    #[test]
+    fn the_counted_memory_of_row_references_is_what_the_tables_take() {
+        let batch = |name: &str, id: u64| CheckpointWalBatch {
+            rows: vec![CheckpointWalRow {
+                collection: Arc::from(name),
+                id: EntityId::new(id),
+                reference: WalRowReference {
+                    generation: 1,
+                    lane: 0,
+                    offset: id,
+                    length: 1,
+                    checksum: 0,
+                    plain_record: false,
+                },
+            }],
+            bytes: 0,
+            incomplete: false,
+        };
+        let entry = std::mem::size_of::<(EntityId, WalRowReference)>() + 1;
+        let mut references = WalRowReferences::default();
+        for id in 0..20_000 {
+            assert!(references.remember(batch("first", id), usize::MAX));
+            assert!(references.remember(batch("second", id), usize::MAX));
+            // The same row again takes no more.
+            assert!(references.remember(batch("second", id), usize::MAX));
+            let counted = references.memory_bytes();
+            assert_eq!(
+                counted,
+                2 * (id as usize + 1) * ROW_REFERENCE_BYTES + "firstsecond".len()
+            );
+            if id >= 64 {
+                // `capacity` is 7/8 of the places of a table.
+                let taken: usize = references
+                    .collections
+                    .values()
+                    .map(|rows| rows.capacity() / 7 * 8 * entry)
+                    .sum();
+                assert!(taken <= counted, "{taken} bytes in use, {counted} counted");
+                assert!(
+                    counted <= taken * 5 / 2,
+                    "{counted} counted for {taken} bytes"
+                );
+            }
+        }
+
+        // A full budget gives up the rows of the table that grows, not others.
+        let limit = references.memory_bytes();
+        assert!(!references.remember(batch("second", 20_000), limit));
+        assert_eq!(references.row_count(), 20_001);
+        assert_eq!(
+            references.memory_bytes(),
+            20_001 * ROW_REFERENCE_BYTES + "firstsecond".len()
+        );
+        references.retain_collections(&["first"].into_iter().collect());
+        assert_eq!(
+            references.memory_bytes(),
+            20_000 * ROW_REFERENCE_BYTES + "first".len()
+        );
     }
 
     #[test]

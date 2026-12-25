@@ -19,6 +19,30 @@ struct FirstPublicationQueue {
     notify: parking_lot::Condvar,
 }
 
+impl FirstPublicationQueue {
+    /// After a save: the requests for a delta that came while it was prepared
+    /// are done if it wrote their rows. When the memory for changed rows is
+    /// full, one table after another asks, and each of these requests would
+    /// be a second save of what the first one has written.
+    fn finish_saved(&self) {
+        let waiting = std::mem::take(&mut *self.pending.lock());
+        let mut kept = Vec::with_capacity(waiting.len());
+        for job in waiting {
+            match job {
+                PublicationJob::VolumeDelta(mut handoff) if handoff.is_saved() => {
+                    handoff.mark_completed();
+                }
+                job => kept.push(job),
+            }
+        }
+        if !kept.is_empty() {
+            let mut pending = self.pending.lock();
+            kept.append(&mut pending);
+            *pending = kept;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RuntimeBackgroundTasks {
     stopped: Arc<AtomicBool>,
@@ -242,7 +266,9 @@ fn run_first_publication_worker(
             runtime.execute_off_lock_first_publication(first_pubs, &stopped);
         }
         if !volume_deltas.is_empty() {
-            runtime.execute_off_lock_volume_delta(volume_deltas, &stopped);
+            runtime.execute_off_lock_volume_delta_then(volume_deltas, &stopped, || {
+                queue.finish_saved();
+            });
         }
     }
 }
@@ -254,6 +280,120 @@ mod tests {
     use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// Tables `a` and `b`, saved once, with 900 changed rows each.
+    fn two_changed_tables(directory: &std::path::Path) -> RedDBRuntime {
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.join("waiting.rdb"))
+                .with_memory_budget(1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("runtime");
+        // Only the test saves.
+        drop(runtime.background_tasks.take());
+        for table in ["a", "b"] {
+            runtime
+                .execute_query(&format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"
+                ))
+                .expect("table");
+            let rows: Vec<String> = (0..3_000).map(|id| format!("({id}, 0)")).collect();
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO {table} (id, n) VALUES {}",
+                    rows.join(",")
+                ))
+                .expect("rows");
+        }
+        runtime.checkpoint().expect("first save");
+        for table in ["a", "b"] {
+            runtime
+                .execute_query(&format!("UPDATE {table} SET n = 1 WHERE id < 900"))
+                .expect("change");
+        }
+        runtime
+    }
+
+    fn request(runtime: &RedDBRuntime, table: &str) -> VolumeDeltaHandoff {
+        runtime
+            .db()
+            .store()
+            .claim_volume_delta_handoff_for_test(table)
+            .expect("no other save of the table")
+    }
+
+    /// Saves for `a` while a request for `b` waits. Returns the requests left.
+    fn save_a_while_b_waits(runtime: &RedDBRuntime) -> FirstPublicationQueue {
+        let queue = FirstPublicationQueue::default();
+        let first = request(runtime, "a");
+        queue
+            .pending
+            .lock()
+            .push(PublicationJob::VolumeDelta(request(runtime, "b")));
+        runtime.execute_off_lock_volume_delta_then(vec![first], &AtomicBool::new(false), || {
+            queue.finish_saved();
+        });
+        queue
+    }
+
+    #[test]
+    fn a_save_answers_the_requests_that_waited_for_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = two_changed_tables(directory.path());
+        let store = runtime.db().store();
+        let completed = store.volume_delta_telemetry().completed;
+
+        let queue = save_a_while_b_waits(&runtime);
+        assert!(
+            queue.pending.lock().is_empty(),
+            "a second save of the same rows"
+        );
+        assert!(!store.is_volume_delta_in_flight("b"));
+        assert_eq!(store.volume_delta_telemetry().completed, completed + 2);
+
+        // Rows that came after the save keep their request.
+        runtime
+            .execute_query("UPDATE b SET n = 2 WHERE id < 900")
+            .expect("change");
+        queue
+            .pending
+            .lock()
+            .push(PublicationJob::VolumeDelta(request(&runtime, "b")));
+        queue.finish_saved();
+        assert_eq!(queue.pending.lock().len(), 1);
+        assert!(store.is_volume_delta_in_flight("b"));
+    }
+
+    #[test]
+    fn a_request_for_a_table_that_a_save_left_for_later_stays() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = two_changed_tables(directory.path());
+        let store = runtime.db().store();
+        let manager = store.get_collection("b").expect("table");
+        let (entered, scan_runs) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let scan = std::thread::spawn(move || {
+            manager
+                .try_for_each_entity(usize::MAX, |_| {
+                    let _ = entered.send(());
+                    let _ = released.recv_timeout(Duration::from_secs(60));
+                    false
+                })
+                .expect("scan");
+        });
+        scan_runs.recv().expect("the scan began");
+
+        let queue = save_a_while_b_waits(&runtime);
+        assert_eq!(store.checkpoint_deferred_collections(), ["b"]);
+        assert_eq!(
+            queue.pending.lock().len(),
+            1,
+            "the rows of `b` are not saved"
+        );
+        assert!(store.is_volume_delta_in_flight("b"));
+        drop(release);
+        scan.join().expect("scan");
+    }
 
     #[test]
     fn last_foreground_handle_drains_a_worker_that_owns_the_storage_lock() {

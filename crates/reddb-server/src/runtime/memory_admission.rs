@@ -1236,10 +1236,13 @@ impl crate::RedDBRuntime {
     /// background worker in normal checkpoint lock order (NO outer
     /// `vault_publication_lock` held), allowing `prepare_paced_primary` to
     /// pre-verify WAL images and pre-sort/probe index postings off-lock (`M-14` `c3`).
-    pub(super) fn execute_off_lock_volume_delta(
+    ///
+    /// `after_cut` runs when the rows are saved and writers go on.
+    pub(super) fn execute_off_lock_volume_delta_then(
         &self,
         handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
         stopped: &std::sync::atomic::AtomicBool,
+        after_cut: impl FnOnce(),
     ) {
         use std::sync::atomic::Ordering;
         if stopped.load(Ordering::Acquire) || handoffs.is_empty() {
@@ -1282,6 +1285,7 @@ impl crate::RedDBRuntime {
                 }
                 drop(handoffs);
             }
+            after_cut();
         }) {
             tracing::warn!(
                 target: "reddb::checkpoint",
@@ -1340,6 +1344,15 @@ impl crate::RedDBRuntime {
                 "off-lock volume delta checkpoint completed"
             );
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn execute_off_lock_volume_delta(
+        &self,
+        handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) {
+        self.execute_off_lock_volume_delta_then(handoffs, stopped, || {});
     }
 
     /// Whether cluster membership/mirror repair is actively running on this node.
@@ -4573,7 +4586,7 @@ mod tests {
         let store = rt.db().store();
 
         // Hold the worker claim during loading so we can inspect the exact point
-        // at which real, distinct WAL references override short-table suppression.
+        // at which the changed rows override short-table suppression.
         let hold = store
             .claim_volume_delta_handoff_for_test("hot_tbl")
             .expect("hold");
@@ -4594,13 +4607,13 @@ mod tests {
         let before = store.volume_delta_telemetry();
         let trigger = store
             .collection_outgrowing_its_delta()
-            .expect("early reference handoff");
+            .expect("handoff before writers wait");
         assert_eq!(trigger.collection, "hot_tbl");
         assert_eq!(trigger.pending_rows, 14_000);
         assert!(!trigger.first_publication && !trigger.headroom_critical);
         assert_eq!(
-            store.volume_delta_telemetry().trigger_refs_handoff,
-            before.trigger_refs_handoff + 1
+            store.volume_delta_telemetry().trigger_rows_standard,
+            before.trigger_rows_standard + 1
         );
         let handoff = trigger
             .try_into_volume_delta_handoff(store.clone())

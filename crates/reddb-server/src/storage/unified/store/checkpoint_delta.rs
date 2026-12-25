@@ -441,12 +441,15 @@ const SHORT_COPY_ROWS: u64 = 2 * MAINTENANCE_PACED_FROM_ROWS;
 /// Rows a checkpoint copies in the time a delta takes to write one updated
 /// row, both versions: about 0.3 milliseconds. Rounded up, towards the copy.
 const COPIED_ROWS_PER_UPDATED_ROW: u64 = 12;
+/// A delta that was put off is handed to the background worker this many rows
+/// before the collection's writers would have to wait for it.
+const LATE_HANDOFF_ROWS: u64 = 512;
 /// How often a statement looks for such a collection.
 const DELTA_SAMPLE_MS: u64 = 5;
 /// A wait for scans before a checkpoint is worth a log line from here.
 const CHECKPOINT_READER_WAIT_REPORTED_FROM_MS: u64 = 100;
-/// WAL references always kept, whatever the page cache: those of one full
-/// delta, at a quarter of a kilobyte a row. The budget below it held about
+/// WAL references always kept, whatever the page cache: those of two full
+/// deltas, at 96 bytes a row. The budget below it held about
 /// 4,300 rows on a 256 MiB store, less than the delta they prove; a statement
 /// that arrived just under the volume trigger went past it, the collection's
 /// references were dropped and the next checkpoint copied the whole table.
@@ -1278,6 +1281,14 @@ pub(crate) struct VolumeDeltaHandoff {
 }
 
 impl VolumeDeltaHandoff {
+    /// Another save has written what this one was asked for: every save
+    /// writes all collections, except one it leaves for later because of a
+    /// reader. Rows that arrived since are too few to ask for a save.
+    pub(crate) fn is_saved(&self) -> bool {
+        self.store.mutations_since_checkpoint(&self.collection)
+            < super::impl_pages::CHECKPOINT_BATCH_ROWS as u64
+    }
+
     pub(crate) fn mark_completed(&mut self) {
         self.completed = true;
     }
@@ -1875,10 +1886,9 @@ impl UnifiedStore {
         if large.is_empty() {
             return None;
         }
-        // With a 4 MiB budget and 198 bytes per distinct key, waiting for
-        // 75% of the budget takes about 15,888 changes. Request background
-        // preparation at 21/32 (~13,902 keys), before the 14,336-row limit.
-        // Keep the existing 75% synchronous fallback for a missed handoff.
+        // All collections share this budget. With 4 MiB and 96 bytes a row,
+        // background preparation is requested at 21/32 (28,672 rows), and
+        // 75% (32,768 rows) is the synchronous fallback for a missed handoff.
         let ref_bytes = self
             .checkpoint_durable_rows
             .read()
@@ -1953,7 +1963,7 @@ impl UnifiedStore {
             let ample_server_headroom = server_off_lock_headroom
                 && !references_handoff_due
                 && !dirty_bytes_handoff_due
-                && mutations < room.writers_wait as u64
+                && mutations.saturating_add(LATE_HANDOFF_ROWS) < room.writers_wait as u64
                 && wal_bytes < wal_deferral_half
                 && resident_limit.is_some_and(|limit| segment_bytes < limit / 4);
             if ample_server_headroom && without_room.is_none() {
