@@ -487,9 +487,10 @@ mod tests {
             )
             .expect("profile");
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        seed.db()
-            .store()
-            .set_config_tree("probe", &crate::serde_json::json!({ "flag": "on" }));
+        seed.db().store().set_config_tree(
+            "probe",
+            &crate::serde_json::json!({ "flag": "on", "unread": "first" }),
+        );
         seed.flush().expect("publish config");
         drop(seed);
         let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
@@ -511,14 +512,17 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let _ = sender.send((
                 reader_store.get_config("probe.flag"),
-                reader_store.get_config("probe.flag"),
+                reader_store.get_config("probe.unread"),
+                reader_store.get_config("probe.missing"),
             ));
         });
         let read = receiver
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a cached config read must not wait for the publication fence");
+            .expect("a config read must not wait for the publication fence");
         assert_eq!(read.0, Some(Value::text("on")));
-        assert_eq!(read.1, read.0);
+        // The first read of a setting comes from the rows on disk.
+        assert_eq!(read.1, Some(Value::text("first")));
+        assert_eq!(read.2, None);
         drop(fence);
         reader.join().expect("reader");
 
