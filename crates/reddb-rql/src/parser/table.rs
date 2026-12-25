@@ -950,7 +950,7 @@ impl<'a> Parser<'a> {
                 join.return_items = return_items;
                 join.return_ = return_;
             }
-            return Ok(expr);
+            return self.with_checked_selects(expr);
         }
 
         // SESSIONIZE BY <ident> GAP <duration> [ORDER BY <ident>]
