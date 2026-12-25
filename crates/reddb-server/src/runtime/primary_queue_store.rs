@@ -4605,6 +4605,7 @@ impl QueueStore for PrimaryQueueStore {
             self.runtime.record_pending_queue_dedup(
                 current_connection_id(),
                 queue,
+                None,
                 dedup_key,
                 metadata_id,
             );
