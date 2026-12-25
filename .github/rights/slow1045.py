@@ -190,7 +190,7 @@ def size(process):
 
 
 found, programs = {}, dict(PROGRAMS)
-STEPS = [("reads, fresh", "0,0"), ("mix, fresh", "15,10"), ("UPDATE", "100,0"), ("INSERT", "0,100"), ("mix after both", "15,10"), ("mix after 60 s of rest", "15,10"), ("reads after the writes", "0,0"), ("mix after a restart", "15,10"), ("reads after that", "0,0")]
+STEPS = [("reads, fresh", "0,0"), ("mix, fresh", "15,10"), ("UPDATE", "100,0"), ("INSERT", "0,100"), ("mix after both", "15,10"), ("mix after 60 s of rest", "15,10"), ("INSERT, long", "0,100"), ("mix after the long INSERT", "15,10"), ("reads after the writes", "0,0"), ("mix after a restart", "15,10"), ("reads after that", "0,0")]
 names = list(programs)
 for turn, name in enumerate(names + names[::-1]):
     red = programs[name]
@@ -205,7 +205,7 @@ for turn, name in enumerate(names + names[::-1]):
             began = time.time()
             process = again(red, process)
             print("  started again in", round(time.time() - began, 1), "s", flush=True)
-        result, all_ = run(process, token, load, 48, 12, first, form="$1")
+        result, all_ = run(process, token, load, 48, 45 if "long" in step and load == "0,100" else 12, first, form="$1")
         first += all_
         found.setdefault((step, name), []).append(result)
         print("CASE", turn, name, step, json.dumps(result), size(process), flush=True)
@@ -217,10 +217,10 @@ print("SUMMARY: statements/s and CPU us for each statement; 3 cores, 48 connecti
 for step, _ in STEPS:
     for name in names:
         rs = found[step, name]
-        print(f"{step:24} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']}" for r in rs), flush=True)
+        print(f"{step:28} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']}" for r in rs), flush=True)
 print("PAIRS: v29 against v28, statements/s, neighbours in time; below -5% in every pair stops the version")
 if set(names) == {"v28", "v29"}:
     for step, _ in STEPS:
         pairs = [(b["per_s"] / a["per_s"] - 1) * 100 for a, b in zip(found[step, "v28"], found[step, "v29"])]
-        print(f"{step:24} " + "  ".join(f"{p:+6.1f}%" for p in pairs) + ("  SLOWER" if max(pairs) < -5 else ""), flush=True)
+        print(f"{step:28} " + "  ".join(f"{p:+6.1f}%" for p in pairs) + ("  SLOWER" if max(pairs) < -5 else ""), flush=True)
 print("END", flush=True)
