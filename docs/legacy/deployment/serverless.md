@@ -251,9 +251,9 @@ hydration, boot fails and must restart from the newer head. An old writer can
 finish uploading a payload after takeover, but cannot replace a head claimed by
 its successor.
 
-**Local files or remote copy (head format 1).** The remote copy is as new as the
-last checkpoint, flush or clean stop, so the local disk can hold newer confirmed
-rows. Every claim has a random id, stored in `HEAD.json` and in
+**Local files or remote copy.** The remote copy is as new as the last checkpoint,
+flush or clean stop, or a few seconds old with `RED_SERVERLESS_WAL_ARCHIVE=true`.
+So the local disk can hold newer confirmed rows. Every claim has a random id, stored in `HEAD.json` and in
 `<data>.lease.json` next to the data file. At a start:
 
 - **Nobody else has claimed the store since:** the server uses its local files.
@@ -271,7 +271,8 @@ folder can't be written:
 
 - **`embedded` or no preset:** the start stops and the local files stay as they
   are.
-- **`serverless`:** the server starts with the remote copy in a temporary folder.
+- **`serverless`, and every start with `RED_SERVERLESS_WAL_ARCHIVE=true`:** the
+  server starts with the remote copy in a temporary folder.
   Confirmed rows that were never published are then not shown, but they stay in
   the data folder. The line on standard error says so, and so do
   `newer_rows_not_shown` in `GET /admin/status` and
@@ -330,11 +331,18 @@ hour at 300 s. To save requests, set `RED_LEASE_TTL_SECS=300`. The trade-off: af
 crash (not a graceful shutdown), a successor waits up to the TTL before it can take
 over.
 
-**Restore.** A booting node reads `HEAD.json`, downloads the generation
-into an isolated cache, verifies every file's size and digest, lists the WAL
+**Restart on the same disk.** The local files are used if nobody else has claimed
+the store, as described above. After a clean stop the archive continues where it
+ended, and nothing is uploaded or downloaded. After a crash the local files can be
+newer than the archive, so the start first uploads them as a new generation. This
+takes as long as uploading the whole database. The line on standard error also
+says how old the remote copy is.
+
+**Restore.** Otherwise a booting node reads `HEAD.json`, downloads the generation
+to a folder next to the data file, verifies every file's size and digest, lists the WAL
 segments owned by each epoch after the generation's stream LSN, and appends
-their frames to the restored WAL in order. Normal crash recovery replays them
-when the store opens. Restore fails closed — the node refuses to boot — on a
+their frames to the restored WAL in order. Then it moves the files to their place.
+Normal crash recovery replays the frames when the store opens. Restore fails closed — the node refuses to boot — on a
 missing middle segment (gap), a checksum mismatch, a broken digest link, a
 segment from a foreign epoch, or a generation file that does not match its
 manifest. A segment missing from the very end of the stream cannot be told

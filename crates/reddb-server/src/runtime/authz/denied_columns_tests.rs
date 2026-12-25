@@ -577,6 +577,7 @@ fn runtime_with_joins() -> (RedDBRuntime, Arc<AuthStore>) {
         "INSERT INTO lacks (n) VALUES (1), (2)",
         "CREATE TABLE copies (n INT, email TEXT)",
         "CREATE VIEW has_view AS SELECT n, email FROM has",
+        "CREATE VIEW has_groups AS SELECT n, MAX(email) AS email FROM has GROUP BY n",
     ] {
         runtime.execute_query(sql).expect(sql);
     }
@@ -728,16 +729,44 @@ fn a_join_reads_the_column_of_the_relation_it_names() {
             assert!(result.result.records.is_empty(), "{sql}");
         }
     }
-    // A join loses the name of a view: `o.email` finds nothing or the wrong
-    // relation, for any user. Here it is refused.
-    for sql in [
-        "SELECT o.email FROM has_view o JOIN people p ON o.n = p.n",
-        "SELECT UPPER(o.email) AS x FROM people p LEFT JOIN has_view o ON o.n = p.n",
-        "WITH c AS (SELECT n, email FROM has) SELECT UPPER(c.email) AS x FROM people p JOIN c ON c.n = p.n",
+    // A view keeps its own columns in a join. A form that can't be read is
+    // refused; none of them shows the value of `people`.
+    for (with, from) in [
+        ("", "has_view o JOIN people p ON o.n = p.n"),
+        ("", "people p JOIN has_view o ON o.n = p.n"),
+        ("", "people p LEFT JOIN has_view o ON o.n = p.n"),
+        ("", "has_view o RIGHT JOIN people p ON o.n = p.n"),
+        ("", "has_groups o JOIN people p ON o.n = p.n"),
+        ("", "people p LEFT JOIN has_groups o ON o.n = p.n"),
+        (
+            "WITH o AS (SELECT n, email FROM has) ",
+            "people p JOIN o ON o.n = p.n",
+        ),
     ] {
-        let error = read(&runtime, "named", sql).expect_err(sql);
-        assert!(error.contains("denies you column `email`"), "{sql}: {error}");
+        for sql in [
+            format!("{with}SELECT o.email FROM {from}"),
+            format!("{with}SELECT p.n, o.email FROM {from}"),
+            format!("{with}SELECT UPPER(o.email) AS x FROM {from}"),
+            format!("{with}SELECT MAX(o.email) AS x FROM {from}"),
+            format!("{with}SELECT p.n FROM {from} WHERE o.email LIKE 'alice%'"),
+            format!("{with}SELECT o.email, COUNT(*) AS c FROM {from} GROUP BY o.email"),
+            format!("{with}SELECT p.n, o.email FROM {from} ORDER BY o.email"),
+        ] {
+            let shown = as_writer("named", || runtime.execute_query(&sql))
+                .map(|answer| {
+                    assert!(
+                        !sql.contains("WHERE") || answer.result.records.is_empty(),
+                        "{sql}"
+                    );
+                    crate::runtime::masking::tests::seen(&answer)
+                })
+                .unwrap_or_else(|error| error.to_string());
+            assert!(!shown.to_lowercase().contains("alice@"), "{sql}: {shown}");
+        }
     }
+    let sql = "SELECT o.email FROM has_view o JOIN people p ON o.n = p.n";
+    let shown = read(&runtime, "named", sql).expect(sql);
+    assert!(shown.contains(OWN), "{sql}: {shown}");
     let copy = "INSERT INTO copies (n, email) SELECT p.n, o.email FROM people p LEFT JOIN has o ON o.n = p.n";
     let _ = read(&runtime, "named", copy);
     let copies = runtime
@@ -915,5 +944,85 @@ fn a_join_with_a_shared_name_is_refused_for_a_denied_column() {
         ),
     ] {
         read(&runtime, user, sql).expect(sql);
+    }
+}
+
+/// Rows of one answer share their list of names. A mask, a denied column and
+/// a hidden tenant answer as they do for one row.
+#[test]
+fn rows_that_share_their_names_hide_the_same_values() {
+    let (runtime, auth) = runtime(true);
+    let hidden = [
+        statement("allow", &["*"]),
+        statement("deny", &["column:*.secret", "column:*.tenant_id"]),
+    ];
+    attach(&auth, "limited", &hidden);
+    let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+    run("CREATE TABLE staff (id INT PRIMARY KEY, b INT, email TEXT MASKED WITH EMAIL, secret TEXT, tenant_id TEXT)");
+    run("CREATE DOCUMENT files");
+    for id in 0..20 {
+        run(&format!(
+            "INSERT INTO staff (id, b, email, secret, tenant_id) VALUES ({id}, {id}, 'alice@example.com', 'hush', 'acme')"
+        ));
+        // Every fourth document lacks a field and has a layout of its own.
+        let b = if id % 4 == 3 { "" } else { r#""b":1,"# };
+        run(&format!(
+            r#"INSERT INTO files DOCUMENT VALUES ({{"id":{id},{b}"secret":"hush","tenant_id":"acme"}})"#
+        ));
+    }
+    let rows = |user: &str, sql: &str| -> Vec<String> {
+        let answer = as_writer(user, || runtime.execute_query(sql));
+        let answer = answer.unwrap_or_else(|error| panic!("{user}: {sql}: {error}"));
+        let shown = |record: &reddb_engine::query::unified::UnifiedRecord| {
+            let fields = record.iter_fields();
+            let mut fields: Vec<_> = fields
+                .map(|(name, value)| format!("{name}={value:?}"))
+                .collect();
+            fields.sort();
+            fields.join(" ")
+        };
+        answer.result.records.iter().map(shown).collect()
+    };
+    for (table, select) in [
+        ("staff", "id"),
+        ("staff", "id, b"),
+        ("files", "id"),
+        ("files", "id, b"),
+    ] {
+        let sql = format!("SELECT {select} FROM {table} WHERE id >= 0");
+        let limited = rows("limited", &sql);
+        assert_eq!(limited.len(), 20, "{sql}");
+        for row in limited {
+            for word in ["acme", "hush", "tenant"] {
+                assert!(!row.contains(word), "{sql}: {word} in {row}");
+            }
+        }
+        for row in rows("free", &sql) {
+            assert!(row.contains("rtenant="), "{sql}: {row}");
+            assert!(table == "files" || row.contains("acme"), "{sql}: {row}");
+            assert!(!row.contains("hush"), "{sql}: {row}");
+        }
+    }
+    for sql in [
+        "SELECT id, secret FROM staff",
+        "SELECT id, tenant_id FROM files",
+    ] {
+        assert!(
+            as_writer("limited", || runtime.execute_query(sql)).is_err(),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT id, email FROM staff WHERE b >= 0",
+        "SELECT id, b, email FROM staff",
+    ] {
+        for user in ["free", "limited"] {
+            for row in rows(user, sql) {
+                assert!(
+                    row.contains("a***@example.com") && !row.contains(RAW),
+                    "{user}: {row}"
+                );
+            }
+        }
     }
 }

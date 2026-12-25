@@ -2,6 +2,14 @@
 
 Scalar functions operate on individual values and can be used in SELECT projections. They evaluate once per row, unlike aggregate functions (COUNT, SUM, AVG) which operate across rows.
 
+A call of a function that does not exist is an error in every statement:
+`function <name> does not exist`. A wrong number of arguments is an error too:
+`function lower takes 1 argument, not 2`. The statement changes nothing.
+
+In a condition (`WHERE`, `ON`), an argument of a type that the function doesn't
+take is also an error. A document field has no declared type: a document with
+another type there matches neither the condition nor `NOT (…)` around it. In the `SELECT` list, many functions answer `NULL` for it.
+
 For persisted operations authored by applications, see [Stored RQL Functions](/query/stored-functions.md). Those definitions are invoked with `CALL`.
 
 ---

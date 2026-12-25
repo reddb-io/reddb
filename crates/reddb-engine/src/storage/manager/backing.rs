@@ -241,6 +241,26 @@ impl PinnedBackingView<'_> {
         result.transpose()
     }
 
+    /// Read only the columns of `spec` from one physical base record. The
+    /// caller decodes the whole record on `NeedFullDecode`.
+    pub fn project_base_record<'p>(
+        &self,
+        id: EntityId,
+        payload: &'p BorrowedRecordPayload<'p>,
+        limit_bytes: usize,
+        spec: &GroupAggProjectionSpec<'_>,
+        vocab_cache: &mut LeafVocabCache,
+    ) -> Result<ProjectedRowOutcome<'p>, StoreError> {
+        project_borrowed_entity_record(
+            payload,
+            id,
+            self.backing.format_version,
+            limit_bytes.min(self.backing.read_bytes_max),
+            spec,
+            vocab_cache,
+        )
+    }
+
     /// Decode one physical base record with budget enforcement and restore any
     /// collection-owned row schema, matching `try_for_each_backed_entity`.
     pub fn decode_base_record(

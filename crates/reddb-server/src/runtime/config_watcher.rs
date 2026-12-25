@@ -42,7 +42,7 @@ const STORED_FOR_NEXT_START: &[&str] = &[
 ];
 
 /// The variable to use for a setting that is only read from the environment.
-fn environment_variable(key: &str) -> Option<&'static str> {
+pub(super) fn environment_variable(key: &str) -> Option<&'static str> {
     match key {
         "slow_query.threshold_ms" | "slow_query_threshold_ms" => {
             Some("RED_SLOW_QUERY_THRESHOLD_MS")
@@ -290,15 +290,19 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String>
     non_hot
 }
 
-fn json_to_str(v: &JsonValue) -> String {
+pub(super) fn json_to_str(v: &JsonValue) -> String {
     match v {
         JsonValue::String(s) => s.clone(),
         other => other.to_string(),
     }
 }
 
-fn schema_value_to_str(v: &reddb_types::Value) -> String {
-    format!("{v}")
+pub(super) fn schema_value_to_str(v: &reddb_types::Value) -> String {
+    match v {
+        // Displayed in quotes, so it would never be the text of the file.
+        reddb_types::Value::Text(text) => text.to_string(),
+        other => format!("{other}"),
+    }
 }
 
 /// Flatten a JSON object to dotted key-value pairs (mirrors `config_overlay`).
@@ -409,8 +413,9 @@ mod tests {
     }
 
     #[test]
-    fn schema_value_to_str_uses_display() {
+    fn schema_value_to_str_matches_the_text_of_the_file() {
         use reddb_types::Value;
+        assert_eq!(schema_value_to_str(&Value::text("info")), "info");
         assert_eq!(schema_value_to_str(&Value::Integer(-1)), "-1");
         assert_eq!(schema_value_to_str(&Value::UnsignedInteger(42)), "42");
         assert_eq!(schema_value_to_str(&Value::Boolean(true)), "true");

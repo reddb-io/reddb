@@ -137,6 +137,7 @@ mod write_adapter {
             &self,
             requested_model: crate::catalog::CollectionModel,
         ) -> RedDBResult<()> {
+            self.runtime.refuse_write_to_a_view(self.collection)?;
             ensure_collection_model_contract(self.db, self.collection, requested_model)
         }
 

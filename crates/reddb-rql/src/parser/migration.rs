@@ -145,18 +145,17 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::ExplainMigration(ExplainMigrationQuery { name }))
     }
 
-    /// Collect all remaining tokens into a single string (joined with spaces).
-    /// Used to capture the raw SQL body of a migration.
+    /// The remaining input as it was written, for the SQL body of a migration.
+    /// The text of a token can differ from its source: `2.0` is `2`, and the
+    /// quote inside `'it''s'` stands alone.
     pub fn collect_remaining_input(&mut self) -> Result<String, ParseError> {
-        let mut parts: Vec<String> = Vec::new();
-        loop {
-            if self.check(&Token::Eof) {
-                break;
-            }
-            parts.push(self.current.token.to_string());
+        let start = self.position().offset as usize;
+        let mut end = start;
+        while !self.check(&Token::Eof) {
+            end = self.current.end.offset as usize;
             self.advance()?;
         }
-        Ok(parts.join(" "))
+        Ok(self.lexer.source()[start..end].to_string())
     }
 
     /// Try to consume a bare identifier or a single-quoted string literal.

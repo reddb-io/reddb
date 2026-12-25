@@ -199,6 +199,11 @@ impl RedDBRuntime {
                         primary.wal_buffer.read_since(last_archived_lsn, usize::MAX)
                     };
                     records.retain(|(lsn, _)| *lsn <= current_lsn);
+                    for (_, data) in &mut records {
+                        if let Some(completed) = self.completed_logical_record_bytes(data) {
+                            *data = completed;
+                        }
+                    }
                     if let Some(meta) = crate::storage::wal::archive_change_records(
                         backend.as_ref(),
                         &wal_prefix,

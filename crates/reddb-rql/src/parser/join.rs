@@ -103,11 +103,12 @@ impl<'a> Parser<'a> {
         }
 
         // Parse optional LIMIT/OFFSET
-        if self.consume(&Token::Limit)? {
-            table_query.limit = Some(self.parse_integer()? as u64);
+        if let Some((limit, limit_param)) = self.parse_limit_clause()? {
+            table_query.limit = limit;
+            table_query.limit_param = limit_param;
         }
         if self.consume(&Token::Offset)? {
-            table_query.offset = Some(self.parse_integer()? as u64);
+            (table_query.offset, table_query.offset_param) = self.parse_offset_rows()?;
         }
 
         // Check for RETURN (shorthand for column selection)

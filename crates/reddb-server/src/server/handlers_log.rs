@@ -2,6 +2,7 @@ use super::transport::{json_response, HttpResponse};
 use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
 use crate::log::id::LogId;
 use crate::log::store::{LogCollection, LogCollectionConfig, LogEntry, LogRetention};
+use crate::query_payload_render::storage_value_to_json;
 use crate::runtime::execution_context::CurrentSnapshotGuard;
 use crate::runtime::write_gate::WriteKind;
 use crate::runtime::RedDBRuntime;
@@ -125,7 +126,7 @@ fn log_entries_response(entries: &[LogEntry]) -> HttpResponse {
                 JsonValue::Number(entry.id.timestamp_ms() as f64),
             );
             for (k, v) in &entry.fields {
-                obj.insert(k.clone(), value_to_json(v));
+                obj.insert(k.clone(), storage_value_to_json(v));
             }
             JsonValue::Object(obj)
         })
@@ -178,27 +179,7 @@ fn json_to_value(v: &JsonValue) -> Value {
         JsonValue::Decimal(n) => Value::DecimalText(n.clone()),
         JsonValue::String(s) => Value::text(s.clone()),
         JsonValue::Array(arr) => Value::Array(arr.iter().map(json_to_value).collect()),
-        JsonValue::Object(_) => Value::text(format!("{:?}", v)),
-    }
-}
-
-fn value_to_json(v: &Value) -> JsonValue {
-    use crate::json_field::SerializedJsonField;
-    match v {
-        Value::Null => JsonValue::Null,
-        Value::Boolean(b) => JsonValue::Bool(*b),
-        Value::Integer(n) => JsonValue::Number(*n as f64),
-        Value::UnsignedInteger(n) => JsonValue::Number(*n as f64),
-        Value::Float(f) => JsonValue::Number(*f),
-        Value::Text(s) => SerializedJsonField::tainted(s),
-        // Fallback path: a non-canonical Value type debug-formatted
-        // into a string. Round-trip through the JSON guard so any
-        // delimiters in the Debug output cannot terminate the field
-        // early. ADR 0010 §3 / #178.
-        other => {
-            let text = format!("{:?}", other);
-            SerializedJsonField::tainted(&text)
-        }
+        JsonValue::Object(_) => Value::Json(v.to_string_compact().into_bytes()),
     }
 }
 
@@ -258,6 +239,27 @@ mod tests {
             entries[0].fields.get("message"),
             Some(&Value::text("hello"))
         );
+    }
+
+    /// B-641: an object came back as the text of a Rust structure, and so did
+    /// a list.
+    #[test]
+    fn objects_and_lists_come_back_as_they_were_sent() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let sent = r#"{"message":"paid","user":{"id":7,"tags":["a","b"]},"steps":[1,{"name":"x"}],"ok":true}"#;
+        let answer = handle_log_append(&runtime, "events", sent.as_bytes().to_vec());
+        assert_eq!(answer.status, 200);
+        let answer = handle_log_query(&runtime, "events", &Default::default());
+        assert_eq!(answer.status, 200);
+        let answer: JsonValue = json_from_slice(&answer.body).expect("JSON");
+        let entry = &answer
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .expect("entries")[0];
+        let sent: JsonValue = json_from_slice(sent.as_bytes()).expect("JSON");
+        for name in ["message", "user", "steps", "ok"] {
+            assert_eq!(entry.get(name), sent.get(name), "{name}");
+        }
     }
 
     /// The query read entries in memory only, so after a checkpoint or a

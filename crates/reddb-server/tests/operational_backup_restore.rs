@@ -619,3 +619,93 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
     let error = start("start-3").expect_err("no backup at all");
     assert!(error.contains("is missing"), "{error}");
 }
+
+/// A server that starts with an empty folder takes the newest state: the newest
+/// backup with its log, or the file of the last checkpoint.
+#[test]
+fn an_empty_folder_gets_the_newest_state() {
+    for (kind, replication) in [
+        ("single", ReplicationConfig::standalone()),
+        ("primary", ReplicationConfig::primary()),
+    ] {
+        let directory = tempfile::tempdir().expect("test directory");
+        let folder = |name: &str| {
+            let folder = directory.path().join(name);
+            std::fs::create_dir_all(&folder).expect("folder");
+            folder
+        };
+        let remote = folder("remote");
+        let last_copy = remote.join("head.rdb");
+        let open = |name: &str| {
+            let options = backup_options(&folder(name), &remote, replication.clone());
+            RedDBRuntime::with_options(options)
+        };
+        let orders = |name: &str| {
+            open(name)
+                .map(|server| {
+                    server
+                        .execute_query("SELECT id FROM orders")
+                        .expect("read")
+                        .result
+                        .len()
+                })
+                .map_err(|error| error.to_string())
+        };
+        let add = |server: &RedDBRuntime, id: u32| {
+            server
+                .execute_query(&format!("INSERT INTO orders (id) VALUES ({id})"))
+                .expect("order");
+        };
+
+        let server = open("source").expect("server");
+        server
+            .execute_query("CREATE TABLE orders (id INTEGER)")
+            .expect("table");
+        add(&server, 1);
+        assert!(server.trigger_backup().expect("first backup").uploaded);
+        add(&server, 2);
+        server.checkpoint().expect("checkpoint");
+        assert_eq!(orders("after-checkpoint"), Ok(2), "{kind}");
+
+        let old_copy = std::fs::read(&last_copy).expect("last copy");
+        add(&server, 3);
+        assert!(server.trigger_backup().expect("second backup").uploaded);
+        assert_eq!(orders("after-backup"), Ok(3), "{kind}");
+        let copy_at_backup = std::fs::read(&last_copy).expect("last copy");
+        std::fs::write(&last_copy, &old_copy).expect("older copy");
+        assert_eq!(orders("older-copy"), Ok(3), "{kind}");
+        std::fs::write(&last_copy, &copy_at_backup).expect("copy of the backup");
+
+        add(&server, 4);
+        server.checkpoint().expect("checkpoint");
+        assert_eq!(orders("after-second-checkpoint"), Ok(4), "{kind}");
+        drop(server);
+        let newest_copy = std::fs::read(&last_copy).expect("last copy");
+
+        // Another database wrote to the same place.
+        let other = folder("other-remote");
+        let options = backup_options(&folder("other"), &other, replication.clone());
+        let server = RedDBRuntime::with_options(options).expect("other server");
+        server.checkpoint().expect("checkpoint");
+        drop(server);
+        std::fs::copy(other.join("head.rdb"), &last_copy).expect("copy of another database");
+        let error = orders("another-database").expect_err("two databases");
+        assert!(error.contains("different databases"), "{kind}: {error}");
+        assert!(error.contains("head.rdb"), "{kind}: {error}");
+        assert!(error.contains("RED_AUTO_RESTORE=false"), "{kind}: {error}");
+        assert!(
+            error.contains("RED_RESTORE_TO_TIMESTAMP="),
+            "{kind}: {error}"
+        );
+        assert!(!folder("another-database").join("data.rdb").exists());
+
+        if kind == "primary" {
+            // The first backup and the log go up to the third order.
+            remove_newest_snapshot(&remote);
+            std::fs::write(&last_copy, &old_copy).expect("older copy");
+            assert_eq!(orders("log-and-older-copy"), Ok(3));
+            std::fs::write(&last_copy, &newest_copy).expect("newest copy");
+            assert_eq!(orders("log-and-newest-copy"), Ok(4));
+        }
+    }
+}

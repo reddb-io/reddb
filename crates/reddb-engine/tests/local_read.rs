@@ -145,9 +145,8 @@ fn admission_rejects_unsupported_shapes_even_on_empty_tables() {
         "SELECT name FROM empty LIMIT $1",
         "SELECT name FROM empty WHERE total = $1",
         "SELECT * FROM any",
-        "SELECT UNKNOWN_FN(name) FROM empty",
-        "SELECT name FROM empty WHERE UNKNOWN_FN(total) = 1",
-        "SELECT UPPER() FROM empty",
+        "SELECT PG_ADVISORY_LOCK(name) FROM empty",
+        "SELECT name FROM empty WHERE PG_ADVISORY_LOCK(total) = 1",
         "SELECT token FROM people",
         "SELECT name FROM people ORDER BY token",
     ] {
@@ -175,13 +174,13 @@ fn admission_rejects_unsupported_shapes_even_on_empty_tables() {
             .code(),
         "CATALOG_ERROR"
     );
-    assert_eq!(
-        database
-            .query("SELECT FROM WHERE")
-            .expect_err("parser")
-            .code(),
-        "QUERY_PARSE_ERROR"
-    );
+    for sql in ["SELECT FROM WHERE", "SELECT UPPER() FROM empty"] {
+        assert_eq!(
+            database.query(sql).expect_err(sql).code(),
+            "QUERY_PARSE_ERROR",
+            "{sql}"
+        );
+    }
 }
 
 #[test]

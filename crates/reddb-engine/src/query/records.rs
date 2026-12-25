@@ -76,6 +76,36 @@ fn sys_schema_with_row_columns(
     })
 }
 
+/// The layout that rows with all of `columns` share, so that a row costs one
+/// list of values and not a map. `None` if a name is one of the server's own
+/// or is there twice: then the order of the writes decides.
+fn shared_layout(columns: &[String]) -> Option<std::sync::Arc<Vec<std::sync::Arc<str>>>> {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    type Layout = (Vec<String>, Option<Arc<Vec<Arc<str>>>>);
+    thread_local! {
+        static CACHE: RefCell<Option<Layout>> = const { RefCell::new(None) };
+    }
+    CACHE.with(|cache| {
+        let mut cached = cache.borrow_mut();
+        if let Some((known, layout)) = cached.as_ref() {
+            if known == columns {
+                return layout.clone();
+            }
+        }
+        let plain = columns.len() <= u64::BITS as usize
+            && columns.iter().enumerate().all(|(index, name)| {
+                !matches!(
+                    name.as_str(),
+                    "rid" | "rcollection" | "rkind" | "rtenant" | "rcreated_at" | "rupdated_at"
+                ) && !columns[..index].contains(name)
+            });
+        let layout = plain.then(|| projected_row_schema(columns));
+        *cached = Some((columns.to_vec(), layout.clone()));
+        layout
+    })
+}
+
 /// Shared layout for scans and compiled index projections.
 pub fn projected_row_schema(schema: &[String]) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
     let mut out: Vec<std::sync::Arc<str>> = Vec::with_capacity(11 + schema.len());
@@ -728,6 +758,19 @@ pub fn runtime_table_record_with_col_indices(
     }) {
         return None;
     }
+    if idx_map.len() == columns.len() && idx_map.iter().enumerate().all(|(at, &(ci, _))| at == ci) {
+        if let Some(layout) = shared_layout(columns) {
+            let mut values = Vec::with_capacity(layout.len());
+            values.extend(
+                idx_map
+                    .iter()
+                    .map_while(|&(_, si)| row.columns.get(si).cloned()),
+            );
+            if values.len() == columns.len() {
+                return Some(projected_table_row(entity, row, layout, values));
+            }
+        }
+    }
     let mut record = UnifiedRecord::with_capacity(6 + idx_map.len());
     for &(ci, si) in idx_map {
         if let Some(value) = row.columns.get(si) {
@@ -776,14 +819,45 @@ pub fn runtime_document_record_from_entity_ref_projected(
     let Some(Value::Json(body)) = row.get_field("body") else {
         return None;
     };
-    let mut record = projected_row_fields(entity, row, columns);
+    let place = |name: &str| columns.binary_search_by(|column| column.as_str().cmp(name));
+    if let Some(layout) = shared_layout(columns) {
+        let mut values = Vec::with_capacity(layout.len());
+        values.resize(columns.len(), Value::Null);
+        let mut found = 0u64;
+        reddb_types::document_body_codec::visit_selected_fields(
+            body,
+            |name| place(name).is_ok(),
+            |name, value| {
+                if let Ok(index) = place(name) {
+                    values[index] = value;
+                    found |= 1 << index;
+                }
+            },
+        )
+        .ok()?;
+        // A field that is not in the document can be beside it.
+        let complete = columns.iter().enumerate().all(|(index, column)| {
+            found & (1 << index) != 0
+                || row
+                    .get_field(column)
+                    .map(|value| values[index] = value.clone())
+                    .is_some()
+        });
+        if complete {
+            return Some(projected_table_row(entity, row, layout, values));
+        }
+        let mut record = row_fields_by_name(entity, row, columns);
+        for (index, value) in values.into_iter().enumerate() {
+            if found & (1 << index) != 0 {
+                record.set(&columns[index], value);
+            }
+        }
+        return Some(record);
+    }
+    let mut record = row_fields_by_name(entity, row, columns);
     reddb_types::document_body_codec::visit_selected_fields(
         body,
-        |name| {
-            columns
-                .binary_search_by(|column| column.as_str().cmp(name))
-                .is_ok()
-        },
+        |name| place(name).is_ok(),
         |name, value| record.set(name, value),
     )
     .ok()?;
@@ -791,6 +865,28 @@ pub fn runtime_document_record_from_entity_ref_projected(
 }
 
 fn projected_row_fields(
+    entity: &UnifiedEntity,
+    row: &crate::storage::entity::RowData,
+    columns: &[String],
+) -> UnifiedRecord {
+    if row.named.is_some() || row.schema.is_some() {
+        if let Some(layout) = shared_layout(columns) {
+            let mut values = Vec::with_capacity(layout.len());
+            values.extend(
+                columns
+                    .iter()
+                    .map_while(|column| row.get_field(column).cloned()),
+            );
+            if values.len() == columns.len() {
+                return projected_table_row(entity, row, layout, values);
+            }
+        }
+    }
+    row_fields_by_name(entity, row, columns)
+}
+
+/// The same record for a row that lacks one of `columns`.
+fn row_fields_by_name(
     entity: &UnifiedEntity,
     row: &crate::storage::entity::RowData,
     columns: &[String],
@@ -1262,3 +1358,7 @@ pub fn apply_runtime_identity_hints(record: &mut UnifiedRecord, entity: &Unified
         }
     }
 }
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod tests;

@@ -324,6 +324,16 @@ pub(crate) fn extract_index_candidate(
     }
 }
 
+/// The equality of a filter that an index answers: its key and that index.
+pub(crate) fn find_equality_index(
+    filter: &reddb_rql::ast::Filter,
+    table: &str,
+    idx_store: &super::super::index_store::IndexStore,
+) -> Option<(Vec<u8>, super::super::index_store::RegisteredIndex)> {
+    let (column, key) = extract_index_candidate(filter)?;
+    Some((key, idx_store.find_hash_index_for_column(table, &column)?))
+}
+
 /// The literal [`extract_index_candidate`] picks, with its column.
 fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Value)> {
     use reddb_rql::ast::{CompareOp, FieldRef, Filter};
@@ -1006,17 +1016,6 @@ fn try_resolve_entity_filter_field<'a>(
     }
 }
 
-/// Whether a leaf is a function condition such as `ILIKE`, which can be unknown.
-fn has_function_condition(filter: &Filter) -> bool {
-    match filter {
-        Filter::And(left, right) | Filter::Or(left, right) => {
-            has_function_condition(left) || has_function_condition(right)
-        }
-        Filter::Not(inner) => has_function_condition(inner),
-        leaf => reddb_rql::sql_lowering::boolean_column_test(leaf).is_some(),
-    }
-}
-
 /// Whether `filter` reads the column `name` of `table` or a field inside it.
 fn reads_field(filter: &Filter, table: &str, name: &str) -> bool {
     // A rule can hold a keyword such as `metadata` in capitals.
@@ -1202,9 +1201,12 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
                 _ => false,
             }
         }
-        // NOT needs the unknown value: a write would change every row otherwise.
-        // Without a database there is no expression evaluator to ask.
-        Filter::Not(inner) if db.is_none() || !has_function_condition(inner) => {
+        // An expression can be unknown, and NOT needs to know that: a write would
+        // change every row otherwise. Without a database there is no expression
+        // evaluator to ask.
+        Filter::Not(inner)
+            if db.is_none() || !super::table::runtime_filter_contains_compare_expr(inner) =>
+        {
             !evaluate_entity_filter_result_with_db(db, entity, inner, table_name, table_alias)?
         }
         Filter::CompareExpr { .. } | Filter::Not(_) => {

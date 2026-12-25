@@ -172,8 +172,12 @@ impl BootedNode {
                 &descriptor.bind_addr,
                 descriptor.explicit,
             )?;
+            let mut descriptor = descriptor.clone();
+            if let Some(listener) = &listener {
+                descriptor.bind_addr = bound_addr(&descriptor.bind_addr, listener.local_addr());
+            }
             front.push(BoundTransport {
-                descriptor: descriptor.clone(),
+                descriptor,
                 listener,
                 prepared: PreparedTransport::Plain,
                 starting: None,
@@ -548,7 +552,7 @@ const fn bind_policy(descriptor: &TransportDescriptor) -> BindPolicy {
 fn bind_deferred_transport(
     config: &ServerCommandConfig,
     readiness: &mut TransportReadiness,
-    descriptor: TransportDescriptor,
+    mut descriptor: TransportDescriptor,
     http_tls_profile: HttpTlsProfile,
 ) -> Result<Option<BoundTransport>, String> {
     let transport = descriptor.kind.as_str();
@@ -639,6 +643,7 @@ fn bind_deferred_transport(
     let Some(listener) = listener else {
         return Ok(None);
     };
+    descriptor.bind_addr = bound_addr(&descriptor.bind_addr, listener.local_addr());
     Ok(Some(BoundTransport {
         descriptor,
         listener: Some(listener),
@@ -686,7 +691,8 @@ fn bind_degrading_listener(
     let transport = descriptor.kind.as_str();
     match TcpListener::bind(&descriptor.bind_addr) {
         Ok(listener) => {
-            readiness.active(transport, &descriptor.bind_addr, descriptor.explicit);
+            let bind_addr = bound_addr(&descriptor.bind_addr, listener.local_addr());
+            readiness.active(transport, &bind_addr, descriptor.explicit);
             Some(listener)
         }
         Err(err) => {
@@ -952,6 +958,7 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         crate::replication::supervisor::SupervisorNode::new_witness(&state_dir, sup_cfg)?;
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|err| format!("bind witness gRPC listener {bind_addr}: {err}"))?;
+    let bound_addr = bound_addr(&bind_addr, listener.local_addr());
     let witness_server = crate::grpc::WitnessGrpcServer::new(
         supervisor,
         GrpcServerOptions {
@@ -968,7 +975,7 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
 
     tracing::info!(
         target: "reddb::replication::witness",
-        bind = %bind_addr,
+        bind = %bound_addr,
         state_dir = %state_dir.display(),
         node_id = %witness_server.supervisor().node_id(),
         "witness supervisor online (no data plane)"
@@ -1026,8 +1033,8 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         tracing::info!(
             target: "reddb::cluster::stateless_router",
             node_id = %router.config().node_id,
-            http = %http_bind_addr,
-            wire = %wire_bind_addr,
+            http = %bound_addr(&http_bind_addr, http_listener.local_addr()),
+            wire = %bound_addr(&wire_bind_addr, wire_listener.local_addr()),
             "stateless cluster router online (zero local storage)"
         );
 
@@ -1224,8 +1231,6 @@ fn serve_transport(
         (TransportKind::Wire, listener, PreparedTransport::Plain) => {
             let wire_runtime = Arc::new(runtime.clone());
             Ok(Box::pin(async move {
-                // `start_redwire_listener_on` never logged itself online; the
-                // #545 readiness record is this transport's only signal.
                 #[cfg(unix)]
                 if listener.is_none() {
                     return crate::wire::redwire::listener::start_redwire_unix_listener(
@@ -1238,6 +1243,7 @@ fn serve_transport(
                 let listener = into_tokio_listener(
                     listener.expect("TCP wire descriptor carries a bound listener"),
                 )?;
+                tracing::info!(transport = "redwire", bind = %bind_addr, "listener online");
                 crate::wire::redwire::listener::start_redwire_listener_on(listener, wire_runtime)
                     .await
                     .map_err(|err| err.to_string())

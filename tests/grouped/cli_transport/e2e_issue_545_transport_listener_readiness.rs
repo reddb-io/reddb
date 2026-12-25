@@ -163,7 +163,8 @@ fn implicit_bind_failure_degrades_and_does_not_block_other_listeners() {
     assert_eq!(readiness.active.len(), 1, "{:?}", readiness.active);
     let active = &readiness.active[0];
     assert_eq!(active.transport, "grpc");
-    assert_eq!(active.bind_addr, "127.0.0.1:0");
+    // Port 0 asks for any free port; the state names the one that it got.
+    assert_eq!(active.bind_addr, local.to_string());
     assert!(!active.explicit);
     // Sanity: the recorded readiness coexists with the actual bound
     // socket, so the server can still accept connections on it.

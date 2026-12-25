@@ -315,6 +315,81 @@ fn a_view_and_a_collection_cannot_share_a_name() {
     });
 }
 
+/// An `INSERT` into a view used to answer that a row was stored, in a hidden
+/// collection with the name of the view.
+#[test]
+fn a_view_takes_no_writes() {
+    use crate::application::entity::{CreateRowInput, CreateRowsBatchInput, DeleteEntityInput};
+    use crate::application::ports::RuntimeEntityPort;
+
+    with_large_stack(|| {
+        let runtime = with_table_t();
+        ok(&runtime, "CREATE VIEW v AS SELECT * FROM t");
+        ok(&runtime, "CREATE MATERIALIZED VIEW m AS SELECT * FROM t");
+        ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+        for view in ["v", "m"] {
+            let reason = format!("{view} is a view and takes no writes");
+            for sql in [
+                "INSERT INTO {v} (id, note) VALUES (4, 'd')",
+                "INSERT INTO {v} (id, note) SELECT id, note FROM t",
+                "INSERT INTO {v} DOCUMENT VALUES ({\"id\": 4})",
+                "UPDATE {v} SET note = 'x' WHERE id = 1",
+                "UPDATE {v} SET note = 'x'",
+                "DELETE FROM {v} WHERE id = 1",
+                "DELETE FROM {v}",
+            ] {
+                refused(&runtime, &sql.replace("{v}", view), &reason);
+            }
+
+            // HTTP, gRPC and the bulk commands do not use SQL.
+            let row = || CreateRowInput {
+                collection: view.to_string(),
+                fields: vec![("id".to_string(), reddb_types::Value::Integer(4))],
+                metadata: Vec::new(),
+                node_links: Vec::new(),
+                vector_links: Vec::new(),
+            };
+            let one = runtime.create_row(row()).expect_err("one row");
+            assert!(one.to_string().contains(&reason), "{one}");
+            let batch = runtime
+                .create_rows_batch(CreateRowsBatchInput {
+                    collection: view.to_string(),
+                    rows: vec![row(), row()],
+                    suppress_events: false,
+                })
+                .expect_err("rows");
+            assert!(batch.to_string().contains(&reason), "{batch}");
+            let columns = runtime
+                .create_rows_batch_columnar(
+                    view.to_string(),
+                    Arc::new(vec!["id".to_string()]),
+                    vec![vec![reddb_types::Value::Integer(4)]],
+                )
+                .expect_err("columns");
+            assert!(columns.to_string().contains(&reason), "{columns}");
+            let delete = runtime
+                .delete_entity(DeleteEntityInput {
+                    collection: view.to_string(),
+                    id: crate::storage::EntityId::new(1),
+                })
+                .expect_err("delete");
+            assert!(delete.to_string().contains(&reason), "{delete}");
+            assert_eq!(count(&runtime, view), 3, "{view}");
+        }
+
+        // Nothing was made with the name of the view.
+        assert!(runtime.db().store().get_collection("v").is_none());
+        // The table takes writes, and the refresh still replaces the rows.
+        ok(&runtime, "INSERT INTO t (id, note) VALUES (4, 'd')");
+        ok(&runtime, "REFRESH MATERIALIZED VIEW m");
+        assert_eq!(count(&runtime, "v"), 4);
+        assert_eq!(count(&runtime, "m"), 4);
+        ok(&runtime, "DROP VIEW v");
+        ok(&runtime, "INSERT INTO v (id) VALUES (1)");
+        assert_eq!(count(&runtime, "v"), 1);
+    });
+}
+
 /// A stored view can have the name of an existing table. Neither a refresh nor
 /// `DROP` changes that table.
 #[test]

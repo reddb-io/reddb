@@ -1513,10 +1513,11 @@ fn test_search_text() {
         limit: Some(10),
         fuzzy: true,
     });
-    assert!(
-        fuzzy_result.is_ok(),
-        "fuzzy search_text should succeed: {:?}",
-        fuzzy_result.err()
+    let fuzzy_result = fuzzy_result.expect("fuzzy search_text");
+    assert_eq!(
+        fuzzy_result.matches.len(),
+        result.matches.len(),
+        "one missing letter finds the same rows"
     );
 }
 

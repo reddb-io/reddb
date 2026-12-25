@@ -240,3 +240,21 @@ FROM demo_flights;`,
     ],
   },
 ]
+
+// The statements that prove the tables above, for the browser test and for a server.
+export const functionSetup = [
+  ...demoFlights.split(';').filter(part => part.trim()),
+  'CREATE TABLE demo_logins (pw PASSWORD)',
+  'CREATE TABLE demo_points (position GEOPOINT)',
+]
+export const functionChecks = functionGroups.flatMap(({ table, window, run, sql, intro, functions }) => [
+  { query: run?.[1] ?? sql.split(';').filter(part => part.trim()).at(-1), includes: /<mark>(.*?)<\/mark>/.exec(intro)[1] },
+  ...functions.map(([call, , expected, , options]) => ({
+    call, expected,
+    query: window ? `SELECT ${call} AS v, id FROM demo_flights ORDER BY id`
+      : table ? `SELECT ${call} AS v FROM ${options?.from ?? 'demo_flights'}`
+      : call.startsWith('GEO_WITHIN') ? `SELECT position FROM demo_points WHERE ${call}`
+      : call.startsWith('VERIFY_PASSWORD') ? `SELECT ${call} AS v FROM demo_logins`
+      : `SELECT ${call} AS v`,
+  })),
+])
