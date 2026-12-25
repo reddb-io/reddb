@@ -215,6 +215,34 @@ fn an_update_refused_in_its_last_block_leaves_nothing_on_a_primary_with_events()
     refused_in_its_last_block(true, true);
 }
 
+/// A full disk, for example: the client reads the reason, and no row changed.
+#[test]
+fn an_update_that_the_log_refuses_names_the_reason() {
+    for is_primary in [false, true] {
+        let directory = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(directory.path().join("log.rdb"));
+        let runtime = if is_primary {
+            table(
+                options.with_replication(ReplicationConfig::primary()),
+                MANY,
+                &[],
+            )
+        } else {
+            table(options, MANY, &[])
+        };
+        let refuse = &runtime.db().store().test_fail_deferred_wal_append;
+        refuse.store(true, Ordering::SeqCst);
+        set_current_connection_id(1);
+        let error = runtime.execute_query(ADD_ONE).map(drop).expect_err("log");
+        let text = crate::api::client_facing_message(&error);
+        assert!(text.contains("injected"), "primary {is_primary}: {text}");
+        assert!(!refuse.load(Ordering::SeqCst), "primary {is_primary}");
+        let changed = numbers(&runtime, 2, "SELECT id FROM t WHERE v + 0 = 1", "id");
+        assert_eq!(changed, [0; 0], "primary {is_primary}");
+        assert_eq!(on(&runtime, 1, ADD_ONE), Ok(MANY as u64));
+    }
+}
+
 /// `other` is unique by an index, `id` by its key.
 #[test]
 fn a_unique_column_holds_over_all_blocks() {
