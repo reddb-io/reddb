@@ -46,6 +46,49 @@ const KINDS: [Kind; 4] = [
     Kind::Serverless,
     Kind::Archive,
 ];
+
+/// One test for each kind of server. Most of the time goes by while a start
+/// waits for the end of a killed server's lease, so all kinds in one test take
+/// too long on a busy machine.
+macro_rules! for_each_kind {
+    ($($test:ident),+ $(,)?) => {$(
+        mod $test {
+            use super::Kind;
+
+            #[test]
+            fn embedded() {
+                super::$test(Kind::Embedded);
+            }
+
+            #[test]
+            fn embedded_paged() {
+                super::$test(Kind::EmbeddedPaged);
+            }
+
+            #[test]
+            fn serverless() {
+                super::$test(Kind::Serverless);
+            }
+
+            #[test]
+            fn archive() {
+                super::$test(Kind::Archive);
+            }
+        }
+    )+};
+}
+
+for_each_kind!(
+    confirmed_rows_are_there_after_a_crash,
+    an_old_server_does_not_bring_its_rows_back_after_a_takeover,
+    without_room_only_a_serverless_server_starts_elsewhere,
+    a_kill_after_the_claim_is_noted_is_not_a_takeover,
+    a_kill_after_the_claim_is_not_a_takeover,
+    of_two_copies_of_a_data_folder_the_first_claim_wins,
+    two_running_servers_never_share_a_data_folder,
+    a_new_process_waits_for_the_end_of_the_old_one,
+);
+
 /// The server with this name calls its data file `main.rdb`.
 const OTHER_NAME: &str = "other-name";
 
@@ -369,54 +412,48 @@ fn lease_start_child() -> ExitCode {
     std::process::exit(0);
 }
 
-#[test]
-fn confirmed_rows_are_there_after_a_crash() {
-    for kind in KINDS {
-        let store = Store::new(kind);
-        store.killed_with_unpublished_rows();
-        let second = store
-            .run("a", &["rows", "INSERT INTO t (id, v) VALUES (6, 'A')"])
-            .ok();
-        assert_eq!(second.rows, [ROWS_OF_A], "{kind:?}: {}", second.log);
-        let third = store.run("a", &["rows"]).ok();
-        assert_eq!(third.rows, [format!("{ROWS_OF_A} 6=A")], "{kind:?}");
-        assert!(store.set_aside("a").is_empty(), "{kind:?}");
-        assert!(
-            third.log.contains("started with the local data"),
-            "{}",
-            third.log
-        );
-        // A new server still gets what was published.
-        store.run("a", &["checkpoint"]).ok();
-        let new = store.run("b", &["rows"]).ok();
-        assert_eq!(new.rows, [format!("{ROWS_OF_A} 6=A")], "{kind:?}");
-    }
+fn confirmed_rows_are_there_after_a_crash(kind: Kind) {
+    let store = Store::new(kind);
+    store.killed_with_unpublished_rows();
+    let second = store
+        .run("a", &["rows", "INSERT INTO t (id, v) VALUES (6, 'A')"])
+        .ok();
+    assert_eq!(second.rows, [ROWS_OF_A], "{kind:?}: {}", second.log);
+    let third = store.run("a", &["rows"]).ok();
+    assert_eq!(third.rows, [format!("{ROWS_OF_A} 6=A")], "{kind:?}");
+    assert!(store.set_aside("a").is_empty(), "{kind:?}");
+    assert!(
+        third.log.contains("started with the local data"),
+        "{}",
+        third.log
+    );
+    // A new server still gets what was published.
+    store.run("a", &["checkpoint"]).ok();
+    let new = store.run("b", &["rows"]).ok();
+    assert_eq!(new.rows, [format!("{ROWS_OF_A} 6=A")], "{kind:?}");
 }
 
-#[test]
-fn an_old_server_does_not_bring_its_rows_back_after_a_takeover() {
-    for kind in KINDS {
-        for end in ["stop", "checkpoint"] {
-            let store = Store::new(kind);
-            store.killed_with_unpublished_rows();
-            store.taken_over(end);
-            let back = store.run("a", &["rows"]).ok();
-            assert_eq!(back.rows, [ROWS_OF_B], "{kind:?} {end}: {}", back.log);
-            assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{kind:?} {end}");
-            let folder = store.set_aside("a")[0].display().to_string();
-            assert!(back.log.contains(&folder), "{}", back.log);
+fn an_old_server_does_not_bring_its_rows_back_after_a_takeover(kind: Kind) {
+    for end in ["stop", "checkpoint"] {
+        let store = Store::new(kind);
+        store.killed_with_unpublished_rows();
+        store.taken_over(end);
+        let back = store.run("a", &["rows"]).ok();
+        assert_eq!(back.rows, [ROWS_OF_B], "{kind:?} {end}: {}", back.log);
+        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{kind:?} {end}");
+        let folder = store.set_aside("a")[0].display().to_string();
+        assert!(back.log.contains(&folder), "{}", back.log);
 
-            let again = store
-                .run(
-                    "a",
-                    &["rows", "INSERT INTO t (id, v) VALUES (200, 'A')", "stop"],
-                )
-                .ok();
-            assert_eq!(again.rows, [ROWS_OF_B], "{kind:?} {end}");
-            assert_eq!(store.set_aside("a").len(), 1, "{kind:?} {end}");
-            let third = store.run("c", &["rows"]).ok();
-            assert_eq!(third.rows, [format!("{ROWS_OF_B} 200=A")], "{kind:?} {end}");
-        }
+        let again = store
+            .run(
+                "a",
+                &["rows", "INSERT INTO t (id, v) VALUES (200, 'A')", "stop"],
+            )
+            .ok();
+        assert_eq!(again.rows, [ROWS_OF_B], "{kind:?} {end}");
+        assert_eq!(store.set_aside("a").len(), 1, "{kind:?} {end}");
+        let third = store.run("c", &["rows"]).ok();
+        assert_eq!(third.rows, [format!("{ROWS_OF_B} 200=A")], "{kind:?} {end}");
     }
 }
 
@@ -799,205 +836,196 @@ fn a_primary_keeps_its_own_data() {
 }
 
 /// A folder in the place of the download stands for a full disk.
-#[test]
-fn without_room_only_a_serverless_server_starts_elsewhere() {
-    for kind in KINDS {
-        for takeover in [true, false] {
-            let case = format!("{kind:?} takeover={takeover}");
-            let store = Store::new(kind);
-            store.killed_with_unpublished_rows();
-            let published = if takeover {
-                store.taken_over("stop");
-                ROWS_OF_B
-            } else {
-                "1=start 2=start 3=start"
-            };
-            let before = fs::read(store.data("a")).expect("local data");
-            let blocked = store.root.path().join("a").join("data.rdb.lease-incoming");
-            fs::create_dir(&blocked).expect("block the download");
-            let blocked_files = store.root.path().join("a/data.rdb.lease-incoming-files");
-            fs::write(&blocked_files, "").expect("block a download of several files");
-            let start = store.run("a", &["rows", "health"]);
-            match (kind, takeover) {
-                (Kind::Serverless | Kind::Archive, _) => {
-                    let start = start.ok();
-                    let data = store.data("a").display().to_string();
-                    assert_eq!(start.rows, [published, &data], "{case}: {}", start.log);
-                    assert!(start.log.contains("NEWER CONFIRMED ROWS"), "{}", start.log);
-                    assert!(start.log.contains("in a temporary folder"), "{}", start.log);
-                }
-                (_, true) => {
-                    assert_eq!(start.code, Some(3), "{case}: {}", start.log);
-                    assert!(start.log.contains("were not changed"), "{}", start.log);
-                }
-                // Nothing has to be downloaded.
-                (_, false) => assert_eq!(start.ok().rows, [ROWS_OF_A, "nothing waits"], "{case}"),
+fn without_room_only_a_serverless_server_starts_elsewhere(kind: Kind) {
+    for takeover in [true, false] {
+        let case = format!("{kind:?} takeover={takeover}");
+        let store = Store::new(kind);
+        store.killed_with_unpublished_rows();
+        let published = if takeover {
+            store.taken_over("stop");
+            ROWS_OF_B
+        } else {
+            "1=start 2=start 3=start"
+        };
+        let before = fs::read(store.data("a")).expect("local data");
+        let blocked = store.root.path().join("a").join("data.rdb.lease-incoming");
+        fs::create_dir(&blocked).expect("block the download");
+        let blocked_files = store.root.path().join("a/data.rdb.lease-incoming-files");
+        fs::write(&blocked_files, "").expect("block a download of several files");
+        let start = store.run("a", &["rows", "health"]);
+        match (kind, takeover) {
+            (Kind::Serverless | Kind::Archive, _) => {
+                let start = start.ok();
+                let data = store.data("a").display().to_string();
+                assert_eq!(start.rows, [published, &data], "{case}: {}", start.log);
+                assert!(start.log.contains("NEWER CONFIRMED ROWS"), "{}", start.log);
+                assert!(start.log.contains("in a temporary folder"), "{}", start.log);
             }
-            assert!(store.set_aside("a").is_empty(), "{case}");
-            if takeover || matches!(kind, Kind::Serverless | Kind::Archive) {
-                assert_eq!(fs::read(store.data("a")).expect("local data"), before);
-                fs::remove_dir(&blocked).expect("make room");
-                fs::remove_file(&blocked_files).expect("make room");
-                let back = store.run("a", &["rows"]).ok();
-                assert_eq!(back.rows, [published], "{case}: {}", back.log);
-                assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
+            (_, true) => {
+                assert_eq!(start.code, Some(3), "{case}: {}", start.log);
+                assert!(start.log.contains("were not changed"), "{}", start.log);
             }
+            // Nothing has to be downloaded.
+            (_, false) => assert_eq!(start.ok().rows, [ROWS_OF_A, "nothing waits"], "{case}"),
         }
-    }
-}
-
-#[test]
-fn a_kill_during_a_claim_is_not_a_takeover() {
-    for kind in KINDS {
-        for point in ["claim_noted", "claimed"] {
-            let case = format!("{kind:?} {point}");
-            let store = Store::new(kind);
-            store.killed_with_unpublished_rows();
-            for _ in 0..3 {
-                let killed = store.run_with("a", &["rows"], &[(CRASH, point)]);
-                assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
-            }
+        assert!(store.set_aside("a").is_empty(), "{case}");
+        if takeover || matches!(kind, Kind::Serverless | Kind::Archive) {
+            assert_eq!(fs::read(store.data("a")).expect("local data"), before);
+            fs::remove_dir(&blocked).expect("make room");
+            fs::remove_file(&blocked_files).expect("make room");
             let back = store.run("a", &["rows"]).ok();
-            assert_eq!(back.rows, [ROWS_OF_A], "{case}: {}", back.log);
-            assert!(store.set_aside("a").is_empty(), "{case}");
-
-            // The same for a server that has just loaded the remote copy.
-            let killed = store.run_with("b", &["rows"], &[(CRASH, point)]);
-            assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
-            let new = store.run("b", &["rows"]).ok();
-            // With the archive, the start above has published every row.
-            let published = match kind {
-                Kind::Archive => ROWS_OF_A,
-                _ => "1=start 2=start 3=start",
-            };
-            assert_eq!(new.rows, [published], "{case}");
-            assert!(store.set_aside("b").is_empty(), "{case}");
-            // Now it has taken over from the first one.
-            store.run("a", &["rows"]).ok();
+            assert_eq!(back.rows, [published], "{case}: {}", back.log);
             assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
         }
     }
 }
 
-#[test]
-fn of_two_copies_of_a_data_folder_the_first_claim_wins() {
-    for kind in KINDS {
-        let store = Store::new(kind);
-        store.killed_with_unpublished_rows();
-        copy_tree(
-            &store.root.path().join("a"),
-            &store.root.path().join("copy"),
-        );
-        let first = store
-            .run(
-                "copy",
-                &[
-                    "rows",
-                    "INSERT INTO t (id, v) VALUES (300, 'C')",
-                    "checkpoint",
-                    "INSERT INTO t (id, v) VALUES (301, 'C')",
-                    "rows",
-                ],
-            )
-            .ok();
-        let published = format!("{ROWS_OF_A} 300=C");
-        let own = format!("{published} 301=C");
-        assert_eq!(first.rows, [ROWS_OF_A, own.as_str()], "{kind:?}");
-
-        let second = store.run("a", &["rows"]).ok();
-        assert_eq!(
-            second.rows,
-            [published.as_str()],
-            "{kind:?}: {}",
-            second.log
-        );
-        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{kind:?}");
-
-        let back = store.run("copy", &["rows"]).ok();
-        assert_eq!(back.rows, [published.as_str()], "{kind:?}: {}", back.log);
-        assert_eq!(store.rows_set_aside("copy"), [own.as_str()], "{kind:?}");
+fn a_kill_during_a_claim_is_not_a_takeover(kind: Kind, point: &str) {
+    let case = format!("{kind:?} {point}");
+    let store = Store::new(kind);
+    store.killed_with_unpublished_rows();
+    for _ in 0..3 {
+        let killed = store.run_with("a", &["rows"], &[(CRASH, point)]);
+        assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
     }
+    let back = store.run("a", &["rows"]).ok();
+    assert_eq!(back.rows, [ROWS_OF_A], "{case}: {}", back.log);
+    assert!(store.set_aside("a").is_empty(), "{case}");
+
+    // The same for a server that has just loaded the remote copy.
+    let killed = store.run_with("b", &["rows"], &[(CRASH, point)]);
+    assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
+    let new = store.run("b", &["rows"]).ok();
+    // With the archive, the start above has published every row.
+    let published = match kind {
+        Kind::Archive => ROWS_OF_A,
+        _ => "1=start 2=start 3=start",
+    };
+    assert_eq!(new.rows, [published], "{case}");
+    assert!(store.set_aside("b").is_empty(), "{case}");
+    // Now it has taken over from the first one.
+    store.run("a", &["rows"]).ok();
+    assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
+}
+
+fn a_kill_after_the_claim_is_noted_is_not_a_takeover(kind: Kind) {
+    a_kill_during_a_claim_is_not_a_takeover(kind, "claim_noted");
+}
+
+fn a_kill_after_the_claim_is_not_a_takeover(kind: Kind) {
+    a_kill_during_a_claim_is_not_a_takeover(kind, "claimed");
+}
+
+fn of_two_copies_of_a_data_folder_the_first_claim_wins(kind: Kind) {
+    let store = Store::new(kind);
+    store.killed_with_unpublished_rows();
+    copy_tree(
+        &store.root.path().join("a"),
+        &store.root.path().join("copy"),
+    );
+    let first = store
+        .run(
+            "copy",
+            &[
+                "rows",
+                "INSERT INTO t (id, v) VALUES (300, 'C')",
+                "checkpoint",
+                "INSERT INTO t (id, v) VALUES (301, 'C')",
+                "rows",
+            ],
+        )
+        .ok();
+    let published = format!("{ROWS_OF_A} 300=C");
+    let own = format!("{published} 301=C");
+    assert_eq!(first.rows, [ROWS_OF_A, own.as_str()], "{kind:?}");
+
+    let second = store.run("a", &["rows"]).ok();
+    assert_eq!(
+        second.rows,
+        [published.as_str()],
+        "{kind:?}: {}",
+        second.log
+    );
+    assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{kind:?}");
+
+    let back = store.run("copy", &["rows"]).ok();
+    assert_eq!(back.rows, [published.as_str()], "{kind:?}: {}", back.log);
+    assert_eq!(store.rows_set_aside("copy"), [own.as_str()], "{kind:?}");
 }
 
 /// The holder runs without a lease, as one whose lease ended while it hangs.
-#[test]
-fn two_running_servers_never_share_a_data_folder() {
-    for kind in KINDS {
-        for takeover in [false, true] {
-            let case = format!("{kind:?} takeover={takeover}");
-            let store = Store::new(kind);
-            store.killed_with_unpublished_rows();
-            if takeover {
-                store.taken_over("stop");
-            }
-            std::thread::scope(|scope| {
-                let holder = scope.spawn(|| {
-                    store.run_with(
-                        "a",
-                        &["INSERT INTO t (id, v) VALUES (7, 'H')", "hold", "rows"],
-                        &[("RED_LEASE_REQUIRED", "false")],
-                    )
-                });
-                let deadline = Instant::now() + Duration::from_secs(60);
-                while !store.root.path().join("holding").exists() {
-                    assert!(Instant::now() < deadline && !holder.is_finished(), "{case}");
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                let refused = store.run("a", &["rows", "rows"]);
-                fs::write(store.root.path().join("release"), "").expect("release");
-                assert_eq!(refused.code, Some(3), "{case}: {}", refused.log);
-                let held = holder.join().expect("holder").ok();
-                assert_eq!(held.rows, [format!("{ROWS_OF_A} 7=H")], "{case}");
+fn two_running_servers_never_share_a_data_folder(kind: Kind) {
+    for takeover in [false, true] {
+        let case = format!("{kind:?} takeover={takeover}");
+        let store = Store::new(kind);
+        store.killed_with_unpublished_rows();
+        if takeover {
+            store.taken_over("stop");
+        }
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                store.run_with(
+                    "a",
+                    &["INSERT INTO t (id, v) VALUES (7, 'H')", "hold", "rows"],
+                    &[("RED_LEASE_REQUIRED", "false")],
+                )
             });
-            assert!(store.set_aside("a").is_empty(), "{case}");
-            let after = store.run("a", &["rows"]).ok();
-            if takeover {
-                assert_eq!(after.rows, [ROWS_OF_B], "{case}: {}", after.log);
-                assert_eq!(store.rows_set_aside("a"), [format!("{ROWS_OF_A} 7=H")]);
-            } else {
-                assert_eq!(after.rows, [format!("{ROWS_OF_A} 7=H")], "{case}");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !store.root.path().join("holding").exists() {
+                assert!(Instant::now() < deadline && !holder.is_finished(), "{case}");
+                std::thread::sleep(Duration::from_millis(50));
             }
+            let refused = store.run("a", &["rows", "rows"]);
+            fs::write(store.root.path().join("release"), "").expect("release");
+            assert_eq!(refused.code, Some(3), "{case}: {}", refused.log);
+            let held = holder.join().expect("holder").ok();
+            assert_eq!(held.rows, [format!("{ROWS_OF_A} 7=H")], "{case}");
+        });
+        assert!(store.set_aside("a").is_empty(), "{case}");
+        let after = store.run("a", &["rows"]).ok();
+        if takeover {
+            assert_eq!(after.rows, [ROWS_OF_B], "{case}: {}", after.log);
+            assert_eq!(store.rows_set_aside("a"), [format!("{ROWS_OF_A} 7=H")]);
+        } else {
+            assert_eq!(after.rows, [format!("{ROWS_OF_A} 7=H")], "{case}");
         }
     }
 }
 
 /// A normal restart in which the new process starts before the old one ends.
-#[test]
-fn a_new_process_waits_for_the_end_of_the_old_one() {
-    for kind in KINDS {
-        for end in ["stop", "kill"] {
-            let case = format!("{kind:?} {end}");
-            let store = Store::new(kind);
-            store.killed_with_unpublished_rows();
-            let ttl = [("RED_LEASE_TTL_SECS", "6")];
-            std::thread::scope(|scope| {
-                let old = scope.spawn(|| {
-                    store.run_with(
-                        "a",
-                        &["INSERT INTO t (id, v) VALUES (6, 'A')", "hold", end],
-                        &ttl,
-                    )
-                });
-                let deadline = Instant::now() + Duration::from_secs(60);
-                while !store.root.path().join("holding").exists() {
-                    assert!(Instant::now() < deadline && !old.is_finished(), "{case}");
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                let new = scope.spawn(|| store.run_with("a", &["rows"], &ttl));
-                std::thread::sleep(Duration::from_secs(2));
-                assert!(!new.is_finished(), "{case}: it did not wait");
-                fs::write(store.root.path().join("release"), "").expect("release");
-                old.join().expect("old").ok();
-                let new = new.join().expect("new").ok();
-                assert_eq!(
-                    new.rows,
-                    [format!("{ROWS_OF_A} 6=A")],
-                    "{case}: {}",
-                    new.log
-                );
-                assert!(new.log.contains("Waiting for its end"), "{}", new.log);
+fn a_new_process_waits_for_the_end_of_the_old_one(kind: Kind) {
+    for end in ["stop", "kill"] {
+        let case = format!("{kind:?} {end}");
+        let store = Store::new(kind);
+        store.killed_with_unpublished_rows();
+        let ttl = [("RED_LEASE_TTL_SECS", "6")];
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| {
+                store.run_with(
+                    "a",
+                    &["INSERT INTO t (id, v) VALUES (6, 'A')", "hold", end],
+                    &ttl,
+                )
             });
-            assert!(store.set_aside("a").is_empty(), "{case}");
-        }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !store.root.path().join("holding").exists() {
+                assert!(Instant::now() < deadline && !old.is_finished(), "{case}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let new = scope.spawn(|| store.run_with("a", &["rows"], &ttl));
+            std::thread::sleep(Duration::from_secs(2));
+            assert!(!new.is_finished(), "{case}: it did not wait");
+            fs::write(store.root.path().join("release"), "").expect("release");
+            old.join().expect("old").ok();
+            let new = new.join().expect("new").ok();
+            assert_eq!(
+                new.rows,
+                [format!("{ROWS_OF_A} 6=A")],
+                "{case}: {}",
+                new.log
+            );
+            assert!(new.log.contains("Waiting for its end"), "{}", new.log);
+        });
+        assert!(store.set_aside("a").is_empty(), "{case}");
     }
 }
