@@ -2948,13 +2948,20 @@ impl PrimaryReplication {
     /// Last record that may leave `logical.wal` now, if a rewrite is worth it.
     fn spool_prune_target(&self, floor: u64) -> Option<u64> {
         let target = floor.saturating_sub(primary_wal_prune_keep_tail());
+        self.is_cleanup_worth_it(target).then_some(target)
+    }
+
+    fn is_cleanup_worth_it(&self, target: u64) -> bool {
+        let Some(spool) = &self.logical_wal_spool else {
+            return false;
+        };
         // A cleanup writes the kept part again. It never writes more than it
         // removes, also when a replica is far behind.
-        let (removable, kept) = self.logical_wal_spool.as_ref()?.split_at(target);
+        let (removable, kept) = spool.split_at(target);
         let least = self
             .cleanup_min_bytes
             .load(std::sync::atomic::Ordering::Acquire);
-        (removable >= least.max(kept).max(1)).then_some(target)
+        removable >= least.max(kept).max(1)
     }
 
     /// Bounded automatic pruning of `logical_wal_spool` + `wal_buffer` once
@@ -3034,6 +3041,20 @@ impl PrimaryReplication {
     pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
         self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
         self.prune_released_wal_through(archived_lsn)
+    }
+
+    /// The same after a backup has archived the records, but only when it makes
+    /// the log shorter by [`CLEANUP_MIN_BYTES`].
+    pub(crate) fn prune_archived_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
+        self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
+        self.sync_durable_projections()?;
+        let released = self
+            .retention_floor_lsn()
+            .map_or(archived_lsn, |floor| floor.min(archived_lsn));
+        if self.logical_wal_spool.is_some() && !self.is_cleanup_worth_it(released) {
+            return Ok(0);
+        }
+        self.prune_released_wal_through(released)
     }
 
     /// Removes only what every replica has. A replica that is far behind keeps

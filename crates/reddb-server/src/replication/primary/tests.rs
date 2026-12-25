@@ -1167,9 +1167,10 @@ fn a_cleanup_waits_until_it_removes_enough() {
     let clean_up_at = |lsn: u64| {
         append_short_records(&primary, primary.current_logical_lsn() + 1..=lsn);
         primary.ack_replica_lsn("fast", lsn, lsn);
+        // The log segments have their own turn; that one is not looked at here.
         let due = primary.begin_due_log_cleanup(lsn)?;
-        assert!(due.spool);
-        Some(primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup"))
+        due.spool
+            .then(|| primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup"))
     };
     assert_eq!(clean_up_at(20_000), Some(None), "64 MB are not reached");
     primary.set_cleanup_min_bytes_for_test(6_000_000);
@@ -1183,6 +1184,32 @@ fn a_cleanup_waits_until_it_removes_enough() {
     }
     assert!((2..=6).contains(&number), "{number} cleanups for 34 MB");
     assert!(spool.split_at(u64::MAX).0 < 8_000_000);
+
+    let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
+    let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
+    let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
+}
+
+/// A backup has archived everything, but a replica is far behind. The cleanup
+/// would write nearly the whole log again to remove a few records.
+#[test]
+fn a_cleanup_after_a_backup_waits_until_it_is_worth_it() {
+    let data_path = temp_data_path("cleanup_archived");
+    let config = crate::replication::ReplicationConfig::primary();
+    let primary = PrimaryReplication::new_with_config(Some(&data_path), &config);
+    primary.register_replica("late".to_string());
+    append_short_records(&primary, 1..=20_000);
+    primary.ack_replica_lsn("late", 5_000, 5_000);
+    let archive = || primary.prune_archived_wal_through(20_000).expect("cleanup");
+    primary.set_cleanup_min_bytes_for_test(0);
+    assert_eq!(archive(), 0, "5,000 records could go, 15,000 stay");
+    primary.ack_replica_lsn("late", 15_000, 15_000);
+    primary.set_cleanup_min_bytes_for_test(CLEANUP_MIN_BYTES);
+    assert_eq!(archive(), 0, "64 MB are not reached");
+    primary.set_cleanup_min_bytes_for_test(0);
+    assert_eq!(archive(), 15_000);
+    let spool = primary.logical_wal_spool.as_ref().expect("log file");
+    assert_eq!(spool.oldest_lsn().expect("oldest record"), Some(15_001));
 
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));

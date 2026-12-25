@@ -1838,7 +1838,7 @@ impl RedDBRuntime {
         };
         let forks = self.primary_replica_fork_lsns()?;
         let released = forks.into_iter().fold(archived_lsn, u64::min);
-        repl.prune_retained_wal_through(released)
+        repl.prune_archived_wal_through(released)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         Ok(())
     }
