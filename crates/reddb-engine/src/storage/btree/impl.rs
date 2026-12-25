@@ -61,6 +61,11 @@ impl<P: PageStore> BTree<P> {
         Some((self.root_page_id(), self.pager.sealed_digest()?))
     }
 
+    /// For every method that writes pages after it has read some.
+    fn change(&self) -> super::page_proofs::TreeChange<'_, P> {
+        super::page_proofs::TreeChange::begin(&self.pager, &self.writer)
+    }
+
     pub fn has_page_proofs(&self) -> bool {
         self.pager.has_page_proofs()
     }
@@ -243,7 +248,7 @@ impl<P: PageStore> BTree<P> {
     /// into an [`crate::storage::overflow::OverflowChain`].
     /// The encoded bytes are then committed through [`Self::insert_encoded`].
     pub fn insert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if key.len() > MAX_KEY_SIZE {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
@@ -259,7 +264,7 @@ impl<P: PageStore> BTree<P> {
     /// generic insert machinery for fallback. Public callers should go
     /// through [`Self::insert`] which encodes for them.
     pub(crate) fn insert_encoded(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         let root_id = self.root_page_id();
 
         // Dispatch before reserving the existing-tree page buffers. A bulk
@@ -381,7 +386,7 @@ impl<P: PageStore> BTree<P> {
     /// Insert or update a key with one write of its leaf, unless the leaf has
     /// no room for the new value and splits.
     pub fn upsert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if key.len() > MAX_KEY_SIZE {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
@@ -428,7 +433,7 @@ impl<P: PageStore> BTree<P> {
     /// Callers pass lex-sorted `(key, value)` pairs. For the entity
     /// UPDATE path, IDs are big-endian so u64 ordering = lex ordering.
     pub fn upsert_batch_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if let Some((key, _)) = items.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
@@ -498,7 +503,7 @@ impl<P: PageStore> BTree<P> {
         removed: &[&[u8]],
         added: &[(Vec<u8>, Vec<u8>)],
     ) -> BTreeResult<bool> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if let Some((key, _)) = added.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
@@ -591,7 +596,7 @@ impl<P: PageStore> BTree<P> {
     ///
     /// Falls back to per-entity `insert` on splits.
     pub fn bulk_insert_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if items.is_empty() {
             return Ok(());
         }
@@ -634,7 +639,7 @@ impl<P: PageStore> BTree<P> {
         &self,
         encoded_items: &[(&[u8], &[u8])],
     ) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if encoded_items.is_empty() {
             return Ok(());
         }
@@ -801,7 +806,7 @@ impl<P: PageStore> BTree<P> {
 
     /// Delete a key
     pub fn delete(&self, key: &[u8]) -> BTreeResult<bool> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         let root_id = self.root_page_id();
         if root_id == 0 {
             return Ok(false);
