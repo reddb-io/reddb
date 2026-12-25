@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  b886:
-    name: New rows
+  failed:
+    name: Failed writes
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: db7fae70821ec878dbcc0fd8c9d0077a5d2ca9c8
+          ref: 23cdda11989916f1061a5db2a111acdce633cb30
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,34 +37,6 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Rows and their records
+      - name: Writes that the log refuses
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(new_rows) | binary(transactional_replication) | test(insert) | test(events) | test(config) | test(tree) | test(probabilistic) | test(cuckoo) | test(sketch) | test(retention) | test(delete) | test(replication) | test(primary) | test(slot) | test(backup) | binary(offline_compaction) | binary(cross_model_crash_recovery)'
-  b886c:
-    name: New rows Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: db7fae70821ec878dbcc0fd8c9d0077a5d2ca9c8
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - name: Clippy
-        if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(failed_write_tests)'
