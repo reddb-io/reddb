@@ -5854,7 +5854,10 @@ fn joined_writes_read_the_fields_of_documents() {
         (0..result.result.records.len())
             .map(|row| {
                 let id = display_at(&result, row, "id");
-                format!("{id}{}", display_at(&result, row, column))
+                let Some(Value::Text(text)) = result.result.records[row].get(column) else {
+                    panic!("no text in {column} at row {row}");
+                };
+                format!("{id}{text}")
             })
             .collect()
     };
@@ -5948,7 +5951,7 @@ fn joined_writes_read_the_fields_of_documents() {
     let deleted = rt.execute_query(sql).expect(sql);
     assert_eq!(deleted.affected_rows, 1);
     assert_eq!(int_at(&deleted, 0, "id"), 1);
-    assert_eq!(display_at(&deleted, 0, "name"), "a");
+    assert_eq!(display_at(&deleted, 0, "name"), "'a'");
 
     // Two tables have lists of columns: a name that one of them has is clear.
     for sql in [
