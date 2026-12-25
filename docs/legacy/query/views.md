@@ -18,22 +18,27 @@ SELECT * FROM active_users;
 SELECT * FROM active_users WHERE last_seen > 1767225600;
 ```
 
-> [!WARNING]
-> **Don't use `COUNT(*)`, `GROUP BY`, `ORDER BY`, `DISTINCT` or a shorter column list
-> on a view yet.** The answer can be the rows of the view instead, without an error.
-> Run such a statement on the tables, or on a
-> [materialized view](#materialized-views), whose rows are as old as the last refresh.
-> **Don't join a view either:** the rows are wrong, and a `DELETE` that uses such a
-> `JOIN` can delete every row. Join the table itself or a materialized view. See the
-> [known issues](../reference/limitations.md#known-issues).
+Use a view like a table: with its own `WHERE`, `GROUP BY`, `ORDER BY` and `LIMIT`, in a
+`JOIN`, and in a subquery. This gives each active user the sum of their paid orders:
 
-Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
-body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`
-evaluates `status = 'active' AND last_seen > 1767225600` against
-the base table, not a two-pass scan.
+```sql
+CREATE VIEW order_totals AS
+  SELECT user_id, SUM(total) AS total
+  FROM orders
+  WHERE state = 'paid'
+  GROUP BY user_id;
 
-`CREATE OR REPLACE VIEW` updates an existing definition and flushes
-the plan / result caches so subsequent queries see the new body:
+SELECT u.email, t.total
+FROM active_users u
+LEFT JOIN order_totals t ON t.user_id = u.id
+ORDER BY u.id;
+```
+
+**The server forgets regular views when it stops.** Keep their `CREATE VIEW` statements and
+run them again after each start. Until then, a statement that reads the view fails with
+`404 not found`. Materialized views stay.
+
+`CREATE OR REPLACE VIEW` changes the definition. The next query uses the new one:
 
 ```sql
 CREATE OR REPLACE VIEW active_users AS
@@ -42,16 +47,40 @@ CREATE OR REPLACE VIEW active_users AS
   WHERE status = 'active' AND deleted_at IS NULL;
 ```
 
-Drop (also clears caches):
+A view can't have the name of a table or another collection. To rename its columns, use `AS`
+in the `SELECT`. `CREATE VIEW v (a, b) AS` is a syntax error.
+
+### Writes
+
+A view takes no writes, and neither does a materialized view. `INSERT`, `UPDATE` and `DELETE`
+fail with `active_users is a view and takes no writes; write to the collections it reads`.
+You can use a view in the condition of a write to a table:
+
+```sql
+DELETE FROM sessions WHERE user_id NOT IN (SELECT id FROM active_users);
+```
+
+### The `rid` of a row
+
+`SELECT *` on a view returns the columns of the view, without the `rid`. Ask for it by name.
+You can also search by it:
+
+```sql
+SELECT rid, email FROM active_users WHERE rid = $1;
+```
+
+When each row of the view is one row of a table, this is the `rid` of that row. When the view
+groups rows, `rid` is `NULL`.
+
+Remove a view:
 
 ```sql
 DROP VIEW IF EXISTS active_users;
 ```
 
-### Stacked views
+### Views that read other views
 
-Views can reference other views. The rewriter merges each outer
-predicate into the body recursively, so filters compose cleanly:
+A view can read another view. All conditions apply together:
 
 ```sql
 CREATE VIEW error_events AS
@@ -61,20 +90,7 @@ CREATE VIEW auth_errors AS
   SELECT * FROM error_events WHERE module = 'auth';
 
 SELECT * FROM auth_errors;
--- evaluates severity = 'error' AND module = 'auth' on events
-```
-
-### Nested views
-
-The rewriter descends `TableSource::Subquery` recursively, so views
-that reference other views work:
-
-```sql
-CREATE VIEW acme_users AS
-  SELECT * FROM active_users WHERE tenant_id = 'acme';
-
-SELECT * FROM acme_users;
--- rewrites to: SELECT * FROM (SELECT ... FROM (SELECT ... FROM users ...))
+-- the events with severity = 'error' AND module = 'auth'
 ```
 
 ## Materialized views
@@ -177,11 +193,9 @@ that.
 
 ## Limitations
 
-- View definitions live in memory — persist across restart is on the
-  roadmap (materialized-view cache already writes to `red.config`).
-- No indexable materialized views yet (read-only cache).
-- `WITH (security_barrier = true)` PG option not yet honoured —
-  predicates are always pushed through the rewrite.
+- Regular views are gone after a restart. Create them again.
+- A view can't have an index. Create it on the table that the view reads.
+- `CREATE VIEW v WITH (security_barrier = true)` is a syntax error.
 
 ## See also
 

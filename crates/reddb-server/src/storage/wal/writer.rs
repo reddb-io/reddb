@@ -446,20 +446,9 @@ impl<V: Vfs> WalWriter<V> {
             raw.read_exact(&mut header)?;
             let decoded = reddb_file::decode_wal_file_header(&header)?;
             if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
-                let logical_end = Self::scan_v4_logical_end(&mut raw, existing_len)?;
                 // Reopening after a small or interrupted checkpoint must not need
-                // free space. Sync a short extent before relying on write-through
-                // overwrites and defer growth until an append actually needs it.
-                if !fs_profile.is_volatile
-                    && existing_len
-                        < Self::capped_prealloc_size(
-                            &fs_profile,
-                            logical_end,
-                            prealloc_target_bytes,
-                        )
-                {
-                    raw.sync_all()?;
-                }
+                // free space: growth waits until an append actually needs it.
+                let logical_end = Self::scan_v4_logical_end(&mut raw, existing_len)?;
                 raw.seek(SeekFrom::Start(logical_end))?;
                 (logical_end, true, existing_len)
             } else {
@@ -470,6 +459,14 @@ impl<V: Vfs> WalWriter<V> {
             let end = raw.seek(SeekFrom::End(0))?;
             (end, false, end)
         };
+
+        // A process killed between a write and its flush leaves records that only
+        // the system's memory holds. Recovery reads them and `durable_lsn` counts
+        // them, but a write-through append flushes only its own range: a power cut
+        // would then leave a hole in front of records that were confirmed.
+        if existing_len > 0 && !fs_profile.is_volatile {
+            raw.sync_all()?;
+        }
 
         let sync_handle = Arc::new(raw.try_clone()?);
         let io_uring = if !fs_profile.is_volatile {

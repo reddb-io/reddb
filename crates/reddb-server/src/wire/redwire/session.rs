@@ -608,6 +608,33 @@ async fn redwire_transaction_permit(
     }
 }
 
+/// Whether this frame counts for the quota per caller. A stream counts once,
+/// when it starts, and so does a bulk load.
+fn redwire_frame_counts(frame: &Frame) -> bool {
+    match frame.kind {
+        MessageKind::Query => !std::str::from_utf8(&frame.payload)
+            .is_ok_and(crate::runtime::quota_bucket::ends_transaction),
+        MessageKind::QueryWithParams
+        | MessageKind::QueryBinary
+        | MessageKind::ExecutePrepared
+        | MessageKind::BulkInsert
+        | MessageKind::BulkInsertBinary
+        | MessageKind::BulkInsertPrevalidated
+        | MessageKind::BulkStreamStart
+        | MessageKind::TypedInsert
+        | MessageKind::Get
+        | MessageKind::Delete
+        | MessageKind::VectorSearch
+        | MessageKind::GraphTraverse
+        | MessageKind::OpenStream
+        | MessageKind::QueueWaitOpen
+        | MessageKind::QueueSubscribe
+        | MessageKind::QueuePush
+        | MessageKind::QueueAck => true,
+        _ => false,
+    }
+}
+
 fn redwire_frame_uses_transaction_gate(kind: MessageKind) -> bool {
     matches!(
         kind,
@@ -1177,6 +1204,11 @@ where
     let authorized_mask =
         RedWireAuthorizedMask::precompute(&base_op_ctx, &RedWireAuthenticatedSessionPolicy);
     let session_cancellation = crate::runtime::query_budget::RequestCancellation::new();
+    let caller = if session.authenticated {
+        crate::runtime::quota_bucket::user_caller(session.tenant.as_deref(), &session.username)
+    } else {
+        crate::runtime::quota_bucket::ANONYMOUS_CALLER.to_string()
+    };
     let mut account = session.lease.as_ref().map(|lease| lease.account());
 
     // Single-task direct socket fast path (zero extra reader/writer Tokio tasks,
@@ -1266,6 +1298,18 @@ where
                         &mut direct_send_buf,
                         runtime.as_ref(),
                         err_frame,
+                    )
+                    .await?;
+                    continue;
+                }
+            }
+            if redwire_frame_counts(&frame) {
+                if let Err(message) = runtime.quota_bucket().admit(&caller) {
+                    write_frame_direct(
+                        direct_stream.get_mut(),
+                        &mut direct_send_buf,
+                        runtime.as_ref(),
+                        build_error_frame_lossy(frame.correlation_id, &message),
                     )
                     .await?;
                     continue;
@@ -1599,7 +1643,10 @@ where
         // already-complete tasks are drained.
         while queue_wait_tasks.try_join_next().is_some() {}
 
+        // The loop above has counted the frame that it hands over.
+        let mut counted = false;
         let frame = if let Some(first) = pending_first_frame.take() {
+            counted = true;
             first
         } else {
             let incoming = tokio::select! {
@@ -1655,6 +1702,14 @@ where
             if let Some(reason) = redwire_frame_rejected_in_read_only(&frame) {
                 let err_frame = build_error_frame_lossy(frame.correlation_id, reason);
                 queue_send(&out_tx, err_frame).await?;
+                continue;
+            }
+        }
+
+        if !counted && redwire_frame_counts(&frame) {
+            if let Err(message) = runtime.quota_bucket().admit(&caller) {
+                let refused = build_error_frame_lossy(frame.correlation_id, &message);
+                queue_send(&out_tx, refused).await?;
                 continue;
             }
         }

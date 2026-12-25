@@ -26,21 +26,14 @@ CREATE INDEX idx_price ON products (price) USING BTREE
 index. [Add a lower limit](./make-queries-fast.md#the-newest-rows-of-a-table).
 **Complexity:** O(log n) lookup, insert, delete.
 
-> **v1.60.6 to v1.62.23:** restart the server after you create a `BTREE` or
-> `UNIQUE` index on one column. Until then, conditions on that column can miss
-> rows. See [Known Issues](/reference/limitations.md#known-issues).
-
 ### HASH
 
 Hash table index for exact matches (`=` and `IN`).
 
 ```sql
 CREATE INDEX idx_email ON users (email) USING HASH
-CREATE UNIQUE INDEX idx_api_key ON tokens ("key") USING HASH
+CREATE UNIQUE INDEX idx_api_key ON tokens (key) USING HASH
 ```
-
-Put names like `key` in quotes. Without them, the `UNIQUE` index
-[accepts duplicates](/reference/limitations.md#known-issues).
 
 **Best for:** `WHERE col = value` queries, primary key lookups, unique constraints.
 **Complexity:** O(1) average lookup.
@@ -97,6 +90,10 @@ Unique indexes reject duplicate values on insert. Works with HASH and BTREE meth
 CREATE INDEX IF NOT EXISTS idx_email ON users (email) USING HASH
 DROP INDEX IF EXISTS idx_email ON users
 ```
+
+**Use a new name for every index.** Without `IF NOT EXISTS`, `CREATE INDEX` replaces an index
+of the same name on the same table, without an error. When the old one was `UNIQUE`, the table
+accepts duplicates from then on.
 
 ## Indexes and transactions
 

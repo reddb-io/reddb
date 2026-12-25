@@ -403,10 +403,6 @@ database at its first start. Later it only fills in settings that are not stored
 names the settings of the file that don't count. To change a stored value, use `SET CONFIG`.
 The file can't set the durability: use `REDDB_DURABILITY`.
 
-**Up to v1.62.26, the file doesn't set most settings, not even for a new database.** Don't use
-it for backups or the log there:
-[see what to use instead](../reference/limitations.md#known-issues).
-
 ### AI & LLM (`ai.*` inside `red.config`)
 
 The AI namespace splits **inference** (generation, ASK) from **embeddings**
@@ -576,15 +572,15 @@ the way to change it.
 ### Backup & Recovery (`backup.*`, `wal.*`, `cdc.*`)
 
 Scheduled backups are [online backups](../operations/backup.md#online-backup).
-They only work for a database in a single file without a vault. Set `backup.enabled` and
-`backup.interval_secs` with `PUT /config`, then restart the server. See
+They only work for a database in a single file without a vault. The settings take effect at
+once. If `RED_BACKUP_INTERVAL_SECS` and `RED_BACKUP_RETENTION_COUNT` are set, these win. See
 [Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
 
 | Key | Default | Description |
 |:----|:--------|:------------|
 | `backup.enabled` | `false` | Enable scheduled backups |
-| `backup.interval_secs` | `3600` | Backup interval (1 hour) |
-| `backup.retention_count` | `24` | Not used yet. Old backups are never removed |
+| `backup.interval_secs` | `3600` | Seconds from one backup to the next, also across restarts |
+| `backup.retention_count` | not set | How many scheduled backups to keep. If not set, all are kept |
 | `backup.upload` | `false` | Not used. A backup is uploaded when a store is set |
 | `backup.backend` | `local` | Not used to choose the store. Set `RED_BACKEND` instead |
 | `wal.archive.enabled` | `false` | Not used |
@@ -593,8 +589,7 @@ They only work for a database in a single file without a vault. Set `backup.enab
 
 ### Settings without an effect
 
-The server stores the settings below and lists them in `SHOW CONFIG`, but nothing reads them
-(checked in the code of v1.62.26). `SET CONFIG` answers with success and changes nothing.
+The server stores the settings below and lists them in `SHOW CONFIG`, but nothing reads them. `SET CONFIG` answers with success and changes nothing.
 
 | Settings | What to use instead |
 |:----|:------------|

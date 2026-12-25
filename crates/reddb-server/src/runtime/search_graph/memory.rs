@@ -131,14 +131,6 @@ impl<'a> GraphMemory<'a> {
     }
 
     #[cfg(test)]
-    pub(super) fn net_admitted_bytes_for_test(&self) -> u64 {
-        let credits = self.credits.borrow();
-        credits
-            .reserved_bytes
-            .saturating_sub(credits.available_bytes)
-    }
-
-    #[cfg(test)]
     pub(super) fn entity(
         &mut self,
         store: &UnifiedStore,
