@@ -8,6 +8,9 @@
 //! 4. The store lock (`vault_publication_lock`), shared or exclusive.
 //! 5. The epoch of a log lane.
 //!
+//! Before all of them comes the wait for a row that a client has locked with
+//! `SELECT … FOR UPDATE`: see `row_reservation.rs`.
+//!
 //! Every place that takes two of them takes them in this order. A write holds
 //! the topology while it waits for the store lock, so whoever waits for the
 //! topology with the store lock in hand stops the whole server for good

@@ -484,7 +484,9 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.with_definitions(|| self.execute_query_inner(query));
+        let result = self.again_after_locked_rows(query, || {
+            self.with_definitions(|| self.execute_query_inner(query))
+        });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
 
@@ -531,9 +533,11 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.with_definitions(|| {
-            self.in_statement_scope(query, |query| {
-                self.execute_query_with_params_inner(query, params)
+        let result = self.again_after_locked_rows(query, || {
+            self.with_definitions(|| {
+                self.in_statement_scope(query, |query| {
+                    self.execute_query_with_params_inner(query, params)
+                })
             })
         });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
@@ -570,12 +574,25 @@ impl RedDBRuntime {
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
-        let result = self.with_definitions(|| {
-            self.in_statement_scope(query, |query| {
-                if let Some(result) = values.and_then(|values| self.take_short_way(query, values)) {
-                    return result;
-                }
-                self.execute_bound_query_expr_in_frame(query, expr)
+        // A second run binds the values to the text again. Without them it needs
+        // a copy of `expr`.
+        let copy = values.is_none() && super::row_reservation::changes_rows(query);
+        let mut expr = Some(expr);
+        let result = self.again_after_locked_rows(query, || {
+            let expr = if copy { expr.clone() } else { expr.take() };
+            self.with_definitions(|| {
+                self.in_statement_scope(query, |query| {
+                    let Some(expr) = expr else {
+                        let values = values.unwrap_or_default();
+                        return self.execute_query_with_params_inner(query, values);
+                    };
+                    if let Some(result) =
+                        values.and_then(|values| self.take_short_way(query, values))
+                    {
+                        return result;
+                    }
+                    self.execute_bound_query_expr_in_frame(query, expr)
+                })
             })
         });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())

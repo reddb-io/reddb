@@ -738,13 +738,12 @@ impl RedDBRuntime {
         } else {
             self.execute_query_inner(&format!("SAVEPOINT {savepoint}"))?;
         }
-        let mutation = self
-            .allocate_sql_identity_ranges(query)
-            .and_then(|identity| {
-                self.with_graph_insert_for_dml(query, || {
-                    self.execute_insert_inner(raw_query, query, batch_upsert, &identity)
-                })
-            });
+        let mutation = super::row_reservation::undone_on_error(|| {
+            let identity = self.allocate_sql_identity_ranges(query)?;
+            self.with_graph_insert_for_dml(query, || {
+                self.execute_insert_inner(raw_query, query, batch_upsert, &identity)
+            })
+        });
         match mutation {
             Ok(result) => {
                 if autocommit {
@@ -3868,6 +3867,13 @@ impl RedDBRuntime {
         // published until all targets fit; a later denial cannot leave earlier
         // autocommit chunks visible. Prepared payload is bounded by admission.
         let topology_guard = topology_lock.read();
+        // Another client can have locked the rows with `FOR UPDATE`.
+        let _row_reservations = if query.target == UpdateTarget::Rows {
+            let rows = self.logical_ids(&query.table, &ids_to_update)?;
+            Some(self.reserve_table_rows(&query.table, rows, false, false)?)
+        } else {
+            None
+        };
         let mut prepared = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for chunk in ids_to_update.chunks(UPDATE_APPLY_CHUNK_SIZE) {
@@ -4944,6 +4950,15 @@ impl RedDBRuntime {
         // prepared target set. A later timeout must not strand a partial
         // statement merely to stop sooner.
         let _durable_publication = super::query_budget::begin_durable_publication()?;
+        // The first batch is gone when a later one finds a row that somebody
+        // has locked. Only a transaction has several batches of table rows.
+        let _row_reservations = if ids_to_delete.len() > batch_size && self.current_xid().is_some()
+        {
+            let rows = self.logical_ids(&query.table, &ids_to_delete)?;
+            Some(self.reserve_table_rows(&query.table, rows, false, false)?)
+        } else {
+            None
+        };
         self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
         self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
         let mut returned = Vec::new();
@@ -5011,6 +5026,9 @@ impl RedDBRuntime {
             self.index_store_ref()
                 .mutation_test_hook(table, super::index_store::MutationTestPhase::BeforeEvents);
             affected += deleted.affected;
+            if deleted.affected > 0 {
+                super::row_reservation::statement_has_changed();
+            }
             if let Some(rows) = returning.as_deref_mut() {
                 rows.append(&mut deleted.returned);
             }
@@ -5024,6 +5042,26 @@ impl RedDBRuntime {
         }
 
         Ok(affected)
+    }
+
+    /// The identity that all versions of a row share, for each of the versions
+    /// `ids` that is still there.
+    fn logical_ids(&self, table: &str, ids: &[EntityId]) -> RedDBResult<Vec<EntityId>> {
+        let store = self.db().store();
+        let Some(rows) = store.get_collection(table) else {
+            return Ok(Vec::new());
+        };
+        let mut found = Vec::with_capacity(ids.len());
+        for &id in ids {
+            super::query_budget::charge(1)?;
+            found.extend(match rows.get_with(id, |row| row.logical_id()) {
+                None => store
+                    .try_get(table, id, usize::MAX)?
+                    .map(|row| row.logical_id()),
+                row => row,
+            });
+        }
+        Ok(found)
     }
 
     /// The events of rows deleted with their old versions kept.

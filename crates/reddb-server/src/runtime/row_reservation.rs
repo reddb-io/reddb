@@ -1,16 +1,168 @@
 //! Transaction-owned row reservations shared by locking reads, updates and deletes.
+//!
+//! `SELECT … FOR UPDATE` keeps a row until its transaction ends, and only its
+//! client can end that. So nobody waits for such a row with a lock in hand that
+//! the owner's next statement needs: the owner would stand still until the wait
+//! runs out (B-1022). This is the order for every write:
+//!
+//! 1. The reservation of its rows.
+//! 2. The locks of `lock_order.rs`: constraint, topology, row, store.
+//!
+//! A call that names a row by its id reserves it first
+//! ([`RedDBRuntime::reserve_row`]). An `UPDATE` or a `DELETE` knows its rows
+//! only after it has looked for them under those locks. When it finds one that
+//! is locked, it gives up what it holds, waits for the row, and runs again from
+//! the start with the row in hand ([`RedDBRuntime::again_after_locked_rows`]).
+//!
+//! A waiting statement also lends its execution slot to others
+//! ([`RowReservations::wait`]). There are only as many as the machine has work
+//! for, and the owner's next statement needs one.
+//!
+//! It can't start again once it has changed something. Such a statement, and a
+//! write inside of a function or a migration, waits where it stands. Whoever
+//! changes several rows one after the other reserves all of them before the
+//! first change, or undoes them all ([`undone_on_error`]).
 use super::{EntityId, OpenXid, RedDBError, RedDBResult, RedDBRuntime};
-use parking_lot::{Condvar, Mutex};
+use crate::transport::execution_admission::LentSlot;
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// How long a statement waits for locked rows, all its waits together.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// The same for the server's own cleanup of old rows. It comes again later, and
+/// holds locks of the table meanwhile.
+const CLEANUP_PATIENCE: Duration = Duration::from_millis(100);
+const ROW_LOCKED: &str = "could not obtain row lock";
+
+fn row_locked() -> RedDBError {
+    RedDBError::Query(ROW_LOCKED.into())
+}
+
+fn patience() -> Duration {
+    if super::retention_sweeper::is_cleaning() {
+        CLEANUP_PATIENCE
+    } else {
+        PATIENCE
+    }
+}
+
+/// What a statement needs and somebody else has locked.
+struct WantedRows {
+    table: Arc<str>,
+    /// `None`: every row.
+    rows: Option<Vec<EntityId>>,
+}
+
+/// One run of a statement that can start again.
+#[derive(Default)]
+struct Attempt {
+    /// It has changed something, so it can't.
+    changed: bool,
+    /// Whether an error takes back what it changes now.
+    undone: usize,
+    wanted: Option<WantedRows>,
+}
+
+thread_local! {
+    static ATTEMPT: RefCell<Option<Attempt>> = const { RefCell::new(None) };
+}
+
+/// The running statement has changed something that stays after an error.
+pub(crate) fn statement_has_changed() {
+    ATTEMPT.with_borrow_mut(|attempt| {
+        if let Some(attempt) = attempt.as_mut().filter(|attempt| attempt.undone == 0) {
+            attempt.changed = true;
+        }
+    });
+}
+
+/// Runs a part of a statement whose changes the caller takes back if it fails.
+pub(super) fn undone_on_error<T>(part: impl FnOnce() -> RedDBResult<T>) -> RedDBResult<T> {
+    ATTEMPT.with_borrow_mut(|attempt| {
+        if let Some(attempt) = attempt {
+            attempt.undone += 1;
+        }
+    });
+    let result = part();
+    ATTEMPT.with_borrow_mut(|attempt| {
+        if let Some(attempt) = attempt {
+            attempt.undone -= 1;
+        }
+    });
+    if result.is_ok() {
+        statement_has_changed();
+    }
+    result
+}
+
+/// Whether the statement gives up now to wait for `wanted` with empty hands.
+fn give_up_for(wanted: impl FnOnce() -> WantedRows) -> bool {
+    ATTEMPT.with_borrow_mut(|attempt| match attempt {
+        Some(attempt) if !attempt.changed => {
+            attempt.wanted = Some(wanted());
+            true
+        }
+        _ => false,
+    })
+}
+
+/// Whether `query` is a statement that changes rows. A `WITHIN` prefix or a
+/// comment may come first.
+pub(super) fn changes_rows(query: &str) -> bool {
+    use crate::runtime::within_clause::try_strip_within_prefix;
+    let mut query = query;
+    while let Ok(Some((_, inner))) = try_strip_within_prefix(query) {
+        query = inner;
+    }
+    let word = reddb_rql::modes::detect::split_command_word(query).0;
+    ["UPDATE", "DELETE", "INSERT", "MERGE", "WITH"]
+        .iter()
+        .any(|known| word.eq_ignore_ascii_case(known))
+}
 
 #[derive(Default)]
 struct RowReservationState {
-    owners: HashMap<(std::sync::Arc<str>, EntityId), Vec<(Owner, bool)>>,
+    owners: HashMap<(Arc<str>, EntityId), Vec<(Owner, bool)>>,
     /// Bulk autocommit writers (`> 256` rows) register a single table-level
     /// entry instead of inserting tens of thousands of per-row `Vec` entries.
-    table_writers: HashMap<std::sync::Arc<str>, Vec<Owner>>,
+    table_writers: HashMap<Arc<str>, Vec<Owner>>,
     locking_read_count: usize,
+}
+
+impl RowReservationState {
+    /// Whether somebody else has the row: for a write, with `FOR UPDATE`; for
+    /// a locking read, in any way.
+    fn row_is_busy(&self, owner: Owner, row: &(Arc<str>, EntityId), locking_read: bool) -> bool {
+        (locking_read || self.locking_read_count > 0)
+            && self.owners.get(row).is_some_and(|held| {
+                held.iter().any(|(other, locked)| {
+                    (locking_read || *locked) && !owner.same_transaction(*other)
+                })
+            })
+    }
+
+    /// Whether somebody else has any row of `table` with `FOR UPDATE`.
+    fn table_is_locked(&self, owner: Owner, table: &str) -> bool {
+        self.locking_read_count > 0
+            && self.owners.iter().any(|((name, _), held)| {
+                **name == *table
+                    && held
+                        .iter()
+                        .any(|(other, locked)| *locked && !owner.same_transaction(*other))
+            })
+    }
+
+    fn reserve(&mut self, owner: Owner, row: &(Arc<str>, EntityId), locking_read: bool) {
+        let held = self.owners.entry(row.clone()).or_default();
+        if !held.contains(&(owner, locking_read)) {
+            held.push((owner, locking_read));
+            self.locking_read_count += usize::from(locking_read);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -25,11 +177,28 @@ enum Owner {
     Statement(u64),
 }
 
-pub(super) struct StatementRows<'a> {
+impl Owner {
+    fn statement() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self::Statement(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn same_transaction(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Transaction { connection: a, .. }, Self::Transaction { connection: b, .. })
+                if a == b
+        )
+    }
+}
+
+/// What one statement has reserved. The rows of a transaction stay reserved
+/// until that ends, so they are not listed.
+pub(crate) struct StatementRows<'a> {
     locks: &'a RowReservations,
     owner: Owner,
-    transient: Vec<(std::sync::Arc<str>, EntityId)>,
-    transient_table: Option<std::sync::Arc<str>>,
+    transient: Vec<(Arc<str>, EntityId)>,
+    transient_tables: Vec<Arc<str>>,
 }
 
 /// One row, held by a call that names it by its id. As long as it is, nobody
@@ -41,16 +210,17 @@ pub(crate) struct HeldRow<'a> {
 
 impl Drop for StatementRows<'_> {
     fn drop(&mut self) {
-        if let Some(table) = self.transient_table.take() {
+        if !self.transient_tables.is_empty() {
             let mut state = self.locks.state.lock();
-            if let Some(held) = state.table_writers.get_mut(&table) {
-                held.retain(|owner| owner != &self.owner);
-                if held.is_empty() {
-                    state.table_writers.remove(&table);
+            for table in &self.transient_tables {
+                if let Some(held) = state.table_writers.get_mut(table) {
+                    held.retain(|owner| owner != &self.owner);
+                    if held.is_empty() {
+                        state.table_writers.remove(table);
+                    }
                 }
             }
             self.locks.changed.notify_all();
-            return;
         }
         if !self.transient.is_empty() {
             let mut state = self.locks.state.lock();
@@ -83,6 +253,23 @@ impl Drop for StatementRows<'_> {
 }
 
 impl RowReservations {
+    /// Waits for a change of the reservations, and returns `false` when the
+    /// time is over. `slot` starts empty and stays for the whole wait.
+    fn wait(
+        &self,
+        state: &mut MutexGuard<'_, RowReservationState>,
+        slot: &mut Option<LentSlot>,
+        runtime: &RedDBRuntime,
+        deadline: Instant,
+    ) -> bool {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        slot.get_or_insert_with(|| runtime.execution_admission().lend_slot());
+        self.changed.wait_until(state, deadline);
+        true
+    }
+
     pub(super) fn release(&self, conn: u64, since: u64) {
         let mut state = self.state.lock();
         let mut released = false;
@@ -120,51 +307,163 @@ impl RedDBRuntime {
         )
     }
 
+    fn row_owner(&self) -> Owner {
+        match self.current_xid().map(OpenXid::for_bookkeeping) {
+            Some(xid) => Owner::Transaction {
+                connection: super::execution_context::current_connection_id(),
+                xid,
+            },
+            None => Owner::statement(),
+        }
+    }
+
+    /// Runs the statement `query`, and again each time it has found a row that
+    /// somebody has locked, after a wait for that row. The attempt before has
+    /// changed nothing and holds nothing any more.
+    pub(super) fn again_after_locked_rows<T>(
+        &self,
+        query: &str,
+        mut run: impl FnMut() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        struct Running;
+        impl Drop for Running {
+            fn drop(&mut self) {
+                ATTEMPT.take();
+            }
+        }
+        // A statement inside of another one gives up together with that one.
+        // The server's cleanup gives its limits to one run only.
+        if ATTEMPT.with_borrow(Option::is_some)
+            || !changes_rows(query)
+            || super::retention_sweeper::is_cleaning()
+        {
+            return run();
+        }
+        let mut left = PATIENCE;
+        let mut wanted = Vec::new();
+        let mut held = None;
+        loop {
+            ATTEMPT.set(Some(Attempt::default()));
+            let running = Running;
+            let result = run();
+            let more = ATTEMPT.take().and_then(|attempt| attempt.wanted);
+            drop(running);
+            let gave_up = matches!(&result, Err(RedDBError::Query(text)) if text == ROW_LOCKED);
+            let Some(more) = more.filter(|_| gave_up) else {
+                return result;
+            };
+            // It doesn't keep the rows of the last wait during the next one:
+            // the owner of the next row can be waiting for them.
+            drop(held.take());
+            wanted.push(more);
+            held = Some(self.wait_for_rows(&wanted, &mut left)?);
+        }
+    }
+
+    /// Waits until nobody has locked one of the rows and keeps them for the
+    /// running statement. Other writes can still change them.
+    fn wait_for_rows(
+        &self,
+        wanted: &[WantedRows],
+        left: &mut Duration,
+    ) -> RedDBResult<StatementRows<'_>> {
+        super::lock_order::check_first("a row that somebody has locked");
+        let asks = self.row_owner();
+        let mut transient = Vec::new();
+        let mut transient_tables = Vec::new();
+        for WantedRows { table, rows } in wanted {
+            match rows {
+                Some(rows) => transient.extend(rows.iter().map(|&id| (table.clone(), id))),
+                None => transient_tables.push(table.clone()),
+            }
+        }
+        let locks = &self.inner.row_reservations;
+        let owner = Owner::statement();
+        let mut slot = None;
+        let mut state = locks.state.lock();
+        let deadline = Instant::now() + *left;
+        loop {
+            let rows = transient
+                .iter()
+                .any(|row| state.row_is_busy(asks, row, false));
+            let tables = transient_tables
+                .iter()
+                .any(|table| state.table_is_locked(asks, table));
+            if !rows && !tables {
+                break;
+            }
+            if !locks.wait(&mut state, &mut slot, self, deadline) {
+                return Err(row_locked());
+            }
+        }
+        *left = deadline.saturating_duration_since(Instant::now());
+        for row in &transient {
+            state.reserve(owner, row, false);
+        }
+        for table in &transient_tables {
+            let writers = state.table_writers.entry(table.clone()).or_default();
+            writers.push(owner);
+        }
+        drop(state);
+        Ok(StatementRows {
+            locks,
+            owner,
+            transient,
+            transient_tables,
+        })
+    }
+
     /// Table-level non-locking writer reservation for bulk autocommit deletes
     /// (`> 256` rows): avoids 20,000 per-row `HashMap` + `Vec` allocations while
     /// preserving full mutual exclusion with `SELECT FOR UPDATE` / `NOWAIT`.
     pub(super) fn reserve_table_bulk_write(&self, table: &str) -> RedDBResult<StatementRows<'_>> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         debug_assert!(self.current_xid().is_none());
-        let owner = Owner::Statement(NEXT.fetch_add(1, Ordering::Relaxed));
-        let table = std::sync::Arc::<str>::from(table);
+        let owner = Owner::statement();
+        let table = Arc::<str>::from(table);
         let locks = &self.inner.row_reservations;
+        let mut slot = None;
         let mut state = locks.state.lock();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let busy = state.locking_read_count > 0
-                && state
-                    .owners
-                    .iter()
-                    .any(|((t, _), held)| *t == table && held.iter().any(|(_, locked)| *locked));
-            if !busy {
-                break;
+        let deadline = Instant::now() + patience();
+        while state.table_is_locked(owner, &table) {
+            let wanted = || WantedRows {
+                table: table.clone(),
+                rows: None,
+            };
+            if give_up_for(wanted) || !locks.wait(&mut state, &mut slot, self, deadline) {
+                return Err(row_locked());
             }
-            if Instant::now() >= deadline {
-                return Err(RedDBError::Query("could not obtain row lock".into()));
-            }
-            locks.changed.wait_until(&mut state, deadline);
         }
-        state
-            .table_writers
-            .entry(table.clone())
-            .or_default()
-            .push(owner);
+        let writers = state.table_writers.entry(table.clone()).or_default();
+        writers.push(owner);
+        drop(state);
         Ok(StatementRows {
             locks,
             owner,
             transient: Vec::new(),
-            transient_table: Some(table),
+            transient_tables: vec![table],
         })
     }
 
-    /// Holds the row `id` of `collection` the way an `UPDATE` or a `DELETE`
-    /// does. The caller has the topology already and no snapshot yet: the one
-    /// it takes now shows what the last holder has written.
-    pub(crate) fn hold_row(&self, collection: &str, id: EntityId) -> RedDBResult<HeldRow<'_>> {
+    /// Reserves the row `id` of `collection` the way an `UPDATE` or a `DELETE`
+    /// does. For a call that names the row, before it takes any lock.
+    pub(crate) fn reserve_row(
+        &self,
+        collection: &str,
+        id: EntityId,
+    ) -> RedDBResult<StatementRows<'_>> {
+        self.reserve_table_rows(collection, vec![id], false, false)
+    }
+
+    /// Holds a row that the caller has reserved. The caller has the topology
+    /// too and no snapshot yet: the one it takes now shows what the last holder
+    /// has written.
+    pub(crate) fn hold_row<'a>(
+        &self,
+        collection: &str,
+        id: EntityId,
+        reservation: StatementRows<'a>,
+    ) -> RedDBResult<HeldRow<'a>> {
         let locks = super::delete_publication::lock_delete_rows(self, collection, &[id])?;
-        let reservation = self.reserve_table_rows(collection, vec![id], false, false)?;
         Ok(HeldRow { locks, reservation })
     }
 
@@ -175,24 +474,17 @@ impl RedDBRuntime {
         locking_read: bool,
         nowait: bool,
     ) -> RedDBResult<StatementRows<'_>> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let owner = match self.current_xid().map(OpenXid::for_bookkeeping) {
-            Some(xid) => Owner::Transaction {
-                connection: super::execution_context::current_connection_id(),
-                xid,
-            },
-            None => Owner::Statement(NEXT.fetch_add(1, Ordering::Relaxed)),
-        };
-        let table = std::sync::Arc::<str>::from(table);
+        let owner = self.row_owner();
+        let table = Arc::<str>::from(table);
         let keys: Vec<_> = ids.into_iter().map(|id| (table.clone(), id)).collect();
         let locks = &self.inner.row_reservations;
+        let mut slot = None;
         let mut state = locks.state.lock();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + patience();
         loop {
-            let row_busy = keys.iter().filter_map(|key| state.owners.get(key)).flatten().any(|(other,locked)| {
-                (locking_read || *locked) && !matches!((owner,*other),(Owner::Transaction {connection:a,..},Owner::Transaction {connection:b,..}) if a==b)
-            });
+            let row_busy = keys
+                .iter()
+                .any(|row| state.row_is_busy(owner, row, locking_read));
             let table_busy = locking_read
                 && state
                     .table_writers
@@ -201,20 +493,21 @@ impl RedDBRuntime {
             if !row_busy && !table_busy {
                 break;
             }
-            if nowait || Instant::now() >= deadline {
-                return Err(RedDBError::Query("could not obtain row lock".into()));
-            }
-            locks.changed.wait_until(&mut state, deadline);
-        }
-        for key in &keys {
-            let held = state.owners.entry(key.clone()).or_default();
-            if !held.contains(&(owner, locking_read)) {
-                held.push((owner, locking_read));
-                if locking_read {
-                    state.locking_read_count += 1;
-                }
+            let wanted = || WantedRows {
+                table: table.clone(),
+                rows: Some(keys.iter().map(|(_, id)| *id).collect()),
+            };
+            if nowait
+                || (!locking_read && give_up_for(wanted))
+                || !locks.wait(&mut state, &mut slot, self, deadline)
+            {
+                return Err(row_locked());
             }
         }
+        for row in &keys {
+            state.reserve(owner, row, locking_read);
+        }
+        drop(state);
         Ok(StatementRows {
             locks,
             owner,
@@ -223,7 +516,7 @@ impl RedDBRuntime {
             } else {
                 vec![]
             },
-            transient_table: None,
+            transient_tables: Vec::new(),
         })
     }
 }
@@ -327,6 +620,7 @@ impl RedDBRuntime {
         ids.sort_unstable();
         ids.dedup();
         drop(before);
+        super::lock_order::check_first("a row to lock");
         let _reservation = self.reserve_table_rows(&query.table, ids.clone(), true, nowait)?;
         let mut result = self.execute_query_expr(read_expr.clone())?;
         let mut after = identities(&result)?;
@@ -352,10 +646,10 @@ impl RedDBRuntime {
                 .map(|c| c.name.clone())
                 .collect(),
         };
-        let schema = std::sync::Arc::new(
+        let schema = Arc::new(
             columns
                 .iter()
-                .map(|name| std::sync::Arc::from(name.as_str()))
+                .map(|name| Arc::from(name.as_str()))
                 .collect(),
         );
         for row in &mut result.result.records {
@@ -364,7 +658,7 @@ impl RedDBRuntime {
                 .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
                 .collect();
             *row = crate::storage::query::unified::UnifiedRecord::with_schema(
-                std::sync::Arc::clone(&schema),
+                Arc::clone(&schema),
                 values,
             );
         }
