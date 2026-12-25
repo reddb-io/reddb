@@ -173,11 +173,17 @@ fn main() {
             to.extend(from);
         }
     }
-    let part = |waits: &mut Vec<u64>, percent: usize| {
+    // What a request waits on average that arrives at a random moment: every
+    // connection sends one statement after the other, so a wait of t counts t times.
+    let squares: f64 = waits.iter().flatten().map(|&ns| (ns as f64 / 1000.0).powi(2)).sum();
+    let random = squares / (2.0 * (n(4) * connections) as f64 * 1e6);
+    let part = |waits: &mut Vec<u64>, thousandth: usize| {
         waits.sort_unstable();
-        waits.get(waits.len() * percent / 100).map_or(0, |ns| ns / 1000)
+        waits.get(waits.len() * thousandth / 1000).map_or(0, |ns| ns / 1000)
     };
-    let half: Vec<u64> = waits.iter_mut().map(|waits| part(waits, 50)).collect();
-    let most: Vec<u64> = waits.iter_mut().map(|waits| part(waits, 99)).collect();
-    println!("{{\"all\":{all},\"p50_us\":{half:?},\"p99_us\":{most:?}}}");
+    let half: Vec<u64> = waits.iter_mut().map(|waits| part(waits, 500)).collect();
+    let most: Vec<u64> = waits.iter_mut().map(|waits| part(waits, 990)).collect();
+    let last: Vec<u64> = waits.iter_mut().map(|waits| part(waits, 999)).collect();
+    let longest: Vec<u64> = waits.iter().map(|waits| waits.last().map_or(0, |ns| ns / 1000)).collect();
+    println!("{{\"all\":{all},\"p50_us\":{half:?},\"p99_us\":{most:?},\"p999_us\":{last:?},\"longest_us\":{longest:?},\"random_us\":{random:.0}}}");
 }

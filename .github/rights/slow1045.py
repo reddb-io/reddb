@@ -119,7 +119,7 @@ def run(process, token, kind, connections, seconds, first, profile=None, form=""
     count = after[0] - before[0]
     user, system = (b - a for a, b in zip(before[1], after[1]))
     return dict(per_s=round(count / seconds), cpu_us=round((user + system) / count * 1e6, 1), system_us=round(system / count * 1e6, 1),
-                p50_us=done["p50_us"], p99_us=done["p99_us"], switches=round((after[2] - before[2]) / count, 2)), done["all"]
+                p50_us=done["p50_us"], p99_us=done["p99_us"], p999_us=done["p999_us"], longest_us=done["longest_us"], random_us=done["random_us"], switches=round((after[2] - before[2]) / count, 2)), done["all"]
 
 
 def clean(name):
@@ -256,6 +256,8 @@ for turn, name in enumerate(names):
             print("  started again in", round(time.time() - began, 1), "s", flush=True)
         result, all_ = run(process, token, load, 48, SECONDS.get(step, 20), first, form="$1")
         first += all_
+        with open(WORK + "/log", "a") as marks:
+            marks.write(f"AFTER {step}\n")
         print("WHY", step, flush=True)
         why(read)
         read, text = saves(read)
@@ -274,9 +276,11 @@ for turn, name in enumerate(names):
     print("LOG", len(log), *[l for l in log if " WARN " in l or " ERROR " in l or "checkpoint" in l][-60:], sep="\n  ", flush=True)
     process.kill()
     process.wait()
+    os.makedirs("whole", exist_ok=True)
+    shutil.copy(WORK + "/log", f"whole/{turn}-{name}.log")
 print("SUMMARY: statements/s and CPU us for each statement; 3 cores, 48 connections, 16 tables, no login")
 for step, _ in STEPS:
     for name in names:
         rs = found[step, name]
-        print(f"{step:28} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']} held {r['held_share']}% {r['saves']}" for r in rs), flush=True)
+        print(f"{step:28} {name:8} " + "  ".join(f"{r['per_s']:6}/s {r['cpu_us']:6} us 99% {r['p99_us']} 99.9% {r['p999_us']} longest {r['longest_us']} random {r['random_us']} held {r['held_share']}% {r['saves']}" for r in rs), flush=True)
 print("END", flush=True)

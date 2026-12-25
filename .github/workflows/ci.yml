@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 defaults:
   run:
     shell: bash
@@ -38,3 +39,38 @@ jobs:
           lscpu | grep "Model name"
           python3 -u .github/rights/slow1045.py ./forms 2 joined=./red-joined 2>&1 | tee result.txt
           grep -q '^END' result.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: whole-log-why, path: "whole/*.log\nresult.txt", retention-days: 30, if-no-files-found: ignore }
+  slowest:
+    name: Slowest statements, ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: joined first, slug: a, order: "joined=./red-joined v28=./red-v28" }
+          - { name: v28 first, slug: b, order: "v28=./red-v28 joined=./red-joined" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Measure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PERF: "true"
+          PYTHONIOENCODING: utf8
+        run: |
+          set -euo pipefail
+          rustc --edition 2021 -O -o forms .github/rights/forms.rs
+          gh run download 51795086701 -R reddb-io/reddb -n red-joined-pgo -D dj; mv dj/red red-joined
+          gh run download 51780050097 -R reddb-io/reddb -n linux-x86_64 -D d28
+          found=$(find d28 -type f -exec sha256sum {} + | awk '$1=="b78b7a1a7083ad9222f0d9179594a2c3b97fabcd25f3bbe59191a0882bf970a1"{print $2}' | head -1)
+          test -n "$found"
+          cp "$found" red-v28
+          chmod +x red-*; sha256sum red-*; ./red-v28 --version; ./red-joined --version
+          lscpu | grep "Model name"; df -T . | tail -1
+          python3 -u .github/rights/slow1045.py ./forms 2 ${{ matrix.order }} 2>&1 | tee result.txt
+          grep -q '^END' result.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "whole-log-${{ matrix.slug }}", path: "whole/*.log\nresult.txt", retention-days: 30, if-no-files-found: ignore }
