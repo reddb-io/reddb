@@ -239,9 +239,10 @@ pub struct AuthStore {
     /// `UserAttributes::groups`; effective policies resolve group
     /// attachments before user-direct attachments.
     group_attachments: RwLock<HashMap<String, Vec<String>>>,
-    /// Cached effective `Vec<Arc<Policy>>` per user. Invalidated on
-    /// any policy mutation that affects the user's attachments.
-    iam_effective_cache: RwLock<HashMap<UserId, Vec<Arc<Policy>>>>,
+    /// Cached effective policies per user, shared by every statement that
+    /// reads them. Invalidated on any policy mutation that affects the user's
+    /// attachments.
+    iam_effective_cache: RwLock<HashMap<UserId, Arc<[Arc<Policy>]>>>,
     /// Once any IAM policy is installed, authorization switches to the
     /// IAM evaluator and stays deny-by-default even if policies are
     /// later deleted. Persisted under `red.iam.enabled`.
@@ -6072,13 +6073,13 @@ impl AuthStore {
     /// Resolve the ordered list of effective policies for a user:
     /// group attachments first (least specific), then user
     /// attachments (most specific). Cached per user.
-    pub fn effective_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
+    pub fn effective_policies(&self, user: &UserId) -> Arc<[Arc<Policy>]> {
         use crate::runtime::execution_context::{VisitorInsert, VISITOR_GROUP};
         if VisitorInsert::active() {
             return if user.username == VISITOR_GROUP && user.tenant.is_some() {
-                self.group_policies(VISITOR_GROUP)
+                self.group_policies(VISITOR_GROUP).into()
             } else {
-                Vec::new()
+                Arc::default()
             };
         }
         if let Ok(cache) = self.iam_effective_cache.read() {
@@ -6116,6 +6117,7 @@ impl AuthStore {
                 }
             }
         }
+        let out: Arc<[Arc<Policy>]> = out.into();
         if let Ok(mut cache) = self.iam_effective_cache.write() {
             cache.insert(user.clone(), out.clone());
         }
