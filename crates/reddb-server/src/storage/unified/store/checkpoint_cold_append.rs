@@ -388,10 +388,15 @@ impl UnifiedStore {
     fn sparse_delta_trees(&self) -> parking_lot::RwLockReadGuard<'_, HashMap<String, Arc<BTree>>> {
         #[cfg(test)]
         if let Some(ready) = lock_order_tests::AT_TREES.take() {
-            assert!(
-                self.btree_indices.try_read().is_none(),
-                "publisher must own the tree map"
-            );
+            ready.send(()).unwrap();
+            let arrived = std::time::Instant::now();
+            while self.btree_indices.try_read().is_some() {
+                assert!(
+                    arrived.elapsed() < lock_order_tests::LIMIT,
+                    "the publisher never closed the tree map"
+                );
+                std::thread::yield_now();
+            }
             ready.send(()).unwrap();
             // Bound the real lock wait so a regression releases the versions
             // guard on unwind and lets the publishing thread finish.
@@ -1815,6 +1820,8 @@ mod lock_order_tests {
 
     pub(super) const LIMIT: Duration = Duration::from_secs(10);
     thread_local! {
+        /// Told when a preparation asks for the tree map, and again when it
+        /// finds the map closed.
         pub(super) static AT_TREES: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
     }
 
@@ -1862,14 +1869,21 @@ mod lock_order_tests {
                     "preparation skipped the tree map"
                 );
             });
-            // Publication owns the tree map. Let it replace the versions only
-            // once the reader has reached the same map.
+            // The reader reaches the tree map while it is open to reads. Let
+            // publication replace the versions only once it waits for the map.
+            let waiting = std::rc::Rc::new(waiting);
+            let closed = std::rc::Rc::clone(&waiting);
             super::super::set_checkpoint_hook(move || {
                 start.send(()).unwrap();
                 waiting
                     .recv_timeout(LIMIT)
                     .expect("reader never reached the tree map");
             });
+            super::super::impl_pages::TREES_CLOSED_HOOK.set(Some(Box::new(move || {
+                closed
+                    .recv_timeout(LIMIT)
+                    .expect("reader never waited for the tree map");
+            })));
             runtime.checkpoint().unwrap();
             reader.join().unwrap();
         });
