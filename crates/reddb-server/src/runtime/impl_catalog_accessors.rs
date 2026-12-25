@@ -291,6 +291,14 @@ impl RedDBRuntime {
         let staging_budget = accounting
             .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
             as usize;
+        // A request over HTTP has less patience than anybody else.
+        let copy_patience = if !is_volume_delta
+            && deferral == crate::storage::unified::store::ReaderDeferral::Allowed
+        {
+            RUNNING_COPY_PATIENCE_HTTP
+        } else {
+            RUNNING_COPY_PATIENCE
+        };
         // A copy is staged in durable batches so that other statements commit
         // between them. A caller that already holds the publication lock (a
         // checkpoint taken at the start of a statement) leaves them no gap:
@@ -308,13 +316,7 @@ impl RedDBRuntime {
             // waiting. After it, there is little left to write.
             if !is_volume_delta {
                 checkpoint_phase(started, "wait_for_a_running_copy");
-                let patience =
-                    if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
-                        RUNNING_COPY_PATIENCE_HTTP
-                    } else {
-                        RUNNING_COPY_PATIENCE
-                    };
-                store.wait_for_copies(patience);
+                store.wait_for_copies(copy_patience);
             }
             self.try_reserve_query_buffer(staging_budget)
         };
@@ -323,6 +325,24 @@ impl RedDBRuntime {
             Some(_) => store.prepare_paced_primary(staging_budget)?,
             None => None,
         };
+        // Its own copy was given up, and another checkpoint makes one by now.
+        // That one reads the table: this one waited for it as for a reader, and
+        // then copied the table a second time with the writers waiting. Not
+        // with copies of its own, for which the other one may wait.
+        let wait_for_other_copies = |prepared: &Option<
+            crate::storage::unified::store::PreparedPrimary,
+        >| {
+            if prepared.as_ref().is_some_and(|own| own.has_copies()) || !store.copy_in_progress() {
+                return false;
+            }
+            checkpoint_phase(started, "wait_for_a_running_copy");
+            store.wait_for_copies(copy_patience);
+            true
+        };
+        if staged.is_some() && wait_for_other_copies(&prepared) {
+            checkpoint_phase(started, "prepare_primary_again");
+            prepared = store.prepare_paced_primary_again(staging_budget, prepared.take())?;
+        }
         // Scans of the tables this checkpoint will write are waited for here,
         // while nobody waits on the checkpoint. A caller that already holds
         // the publication lock has others waiting on it and does not wait.
@@ -354,21 +374,29 @@ impl RedDBRuntime {
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
         checkpoint_phase(started, "wait_for_admission");
-        let mut looks = if staged.is_some() {
-            SECOND_LOOKS_MAX
-        } else {
-            0
-        };
+        let mut looks = SECOND_LOOKS_MAX;
         let admission = loop {
             let admission = self.index_store_ref().admit_checkpoint();
             // One statement may have changed more rows of another table than
             // its journal holds, while these were copied. Nobody is held yet:
             // rather go back than copy it with everybody waiting.
-            if looks == 0 || !store.preparation_is_behind(prepared.as_ref()) {
+            if staged.is_none() || !store.preparation_is_behind(prepared.as_ref()) {
+                break admission;
+            }
+            if looks == 0 {
+                // It does not get ahead of the writers, who stand at the gate
+                // now: a copy still takes less for the rest of the changes
+                // than the checkpoint for the table.
+                if admission.is_some() {
+                    checkpoint_phase(started, "prepare_primary_at_the_gate");
+                    prepared =
+                        store.prepare_paced_primary_again(staging_budget, prepared.take())?;
+                }
                 break admission;
             }
             looks -= 1;
             drop(admission);
+            wait_for_other_copies(&prepared);
             checkpoint_phase(started, "prepare_primary_again");
             prepared = store.prepare_paced_primary_again(staging_budget, prepared.take())?;
         };
