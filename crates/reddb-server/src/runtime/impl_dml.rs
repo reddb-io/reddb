@@ -834,14 +834,14 @@ impl RedDBRuntime {
             .on_conflict
             .is_some()
             .then(|| self.index_store_ref().begin_indexed_mutation(&query.table));
-        let branch_store = self.db().store();
         let versioned = self.vcs_is_versioned(&query.table)?;
         // A key/value write takes the locks of its keys before these two.
         let keyed = query.entity_type == InsertEntityType::Kv;
-        let _branch_publication = (!keyed
+        let branch_locks = (!keyed
             && (versioned || self.needs_constraint_publication(&query.table)))
-        .then(|| branch_store.vault_publication_lock.lock());
-        let constraint_lock = (!keyed)
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
+        let constraint_lock = (!keyed || query.on_conflict.is_some())
             .then(|| {
                 crate::application::collection_contract_enforcer::row_constraint_lock(
                     self,
@@ -1074,6 +1074,21 @@ impl RedDBRuntime {
         // discovery currently scans the collection, so the lock is not the
         // dominant cost; it closes the check-then-insert race for every model
         // until unique indexes become the atomic arbiter themselves.
+        let topology = self
+            .index_store_ref()
+            .collection_topology_lock(&query.table);
+        let lock_topology = || {
+            super::mutation::RowIndexTopologyGuard::for_insert(&topology, || {
+                (query.columns.iter().any(|column| column == "id")
+                    || self.declares_column(&query.table, "id"))
+                    && self.index_store_ref().needs_auto_id_index_for_schema(
+                        &query.table,
+                        &["id".to_string()],
+                        store.config().auto_index_id,
+                    )
+            })
+        };
+        let _conflict_topology = query.on_conflict.is_some().then(lock_topology);
         let conflict_rmw_lock = query.on_conflict.as_ref().map(|_| {
             self.inner
                 .rmw_locks
@@ -1140,6 +1155,7 @@ impl RedDBRuntime {
             )?;
             let signed_mode =
                 crate::runtime::signed_writes_kind::try_is_signed(&store, &query.table)?;
+            let _chain_topology = chain_mode.then(lock_topology);
             let _chain_lock_arc: Option<Arc<super::RmwRowLock>> = if chain_mode {
                 Some(self.inner.rmw_locks.lock_for(&query.table, "__chain__"))
             } else {
@@ -3136,10 +3152,10 @@ impl RedDBRuntime {
                 &[reddb_rql::ast::PolicyAction::Update]
             },
         )?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&query.table)?
+        let branch_locks = (self.vcs_is_versioned(&query.table)?
             || self.needs_constraint_publication(&query.table))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &query.table,
@@ -3990,7 +4006,7 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         ids_to_update: &[EntityId],
         effective_filter: Option<&Filter>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
@@ -4608,10 +4624,10 @@ impl RedDBRuntime {
                 &[reddb_rql::ast::PolicyAction::Delete]
             },
         )?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&query.table)?
+        let branch_locks = (self.vcs_is_versioned(&query.table)?
             || self.needs_constraint_publication(&query.table))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &query.table,

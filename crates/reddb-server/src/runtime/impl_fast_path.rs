@@ -5129,7 +5129,7 @@ impl RedDBRuntime {
                 new_id,
                 xid,
                 0,
-                topology_lock.read_recursive(),
+                topology_lock.read(),
             );
             snap_mgr.rollback(xid);
             return Some(Err(RedDBError::Internal(error.to_string())));

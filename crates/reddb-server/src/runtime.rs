@@ -2332,6 +2332,7 @@ mod index_rights;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
+pub(crate) mod lock_order;
 #[cfg(test)]
 mod repair_secrets_tests;
 #[cfg(test)]
