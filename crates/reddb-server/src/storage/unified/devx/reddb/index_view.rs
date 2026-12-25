@@ -87,7 +87,7 @@ impl RedDB {
         document: &str,
         header: Option<PhysicalFileHeader>,
     ) -> Option<IndexView> {
-        let metadata = Self::parse_internal_metadata(document).ok()?;
+        let metadata = self.parse_internal_metadata(document).ok()?;
         if metadata.indexes.is_empty() || Self::native_header_is_ahead(header, &metadata) {
             return None;
         }

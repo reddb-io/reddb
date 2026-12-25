@@ -1184,6 +1184,7 @@ impl RedDB {
             collection_ttl_defaults_ms: RwLock::new(HashMap::new()),
             collection_contract_cache: super::contract_cache::CollectionContractCache::default(),
             index_view_cache: super::index_view::IndexViewCache::default(),
+            catalog_copy: Default::default(),
             remote_backend: options.remote_backend.clone(),
             remote_backend_atomic: options.remote_backend_atomic.clone(),
             remote_key,
