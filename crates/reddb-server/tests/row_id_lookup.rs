@@ -52,7 +52,7 @@ fn runtime() -> RedDBRuntime {
     for (user, tables, denied) in [
         (
             "clerk",
-            r#""table:open","table:pay","table:notes","table:orders","table:people","table:docs","table:net","table:series","table:docs_view","table:net_view","table:__cte_c""#,
+            r#""table:open","table:pay","table:notes","table:orders","table:people","table:docs","table:net","table:series","table:docs_view","table:net_view""#,
             r#""column:pay.salary","column:pay.tenant_id","column:docs.salary","column:docs.tenant","column:net.salary","column:net.tenant","column:series.salary""#,
         ),
         ("stranger", r#""table:open""#, r#""table:nothing""#),

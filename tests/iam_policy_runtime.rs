@@ -1092,6 +1092,129 @@ fn revoke_removes_synthetic_grant_policy() {
     assert!(denied.is_err(), "revoke should remove the allow policy");
 }
 
+/// Which of the four statements `alice` may run on `orders`.
+fn rights_on_orders(rt: &RedDBRuntime) -> [bool; 4] {
+    [
+        "SELECT id FROM orders",
+        "INSERT INTO orders (id) VALUES (9)",
+        "UPDATE orders SET id = 1 WHERE id = 1",
+        "DELETE FROM orders WHERE id = 9",
+    ]
+    .map(|sql| as_user("alice", Role::Write, || rt.execute_query(sql)).is_ok())
+}
+
+#[test]
+fn revoke_takes_away_only_what_it_names() {
+    let nothing = [false; 4];
+    // The statements, what works after them, and the policies that are left.
+    let cases: &[(&[&str], [bool; 4], usize)] = &[
+        (
+            &["GRANT SELECT, INSERT", "REVOKE INSERT"],
+            [true, false, false, false],
+            1,
+        ),
+        (
+            &["GRANT SELECT, INSERT", "REVOKE INSERT", "REVOKE SELECT"],
+            nothing,
+            0,
+        ),
+        (
+            &["GRANT SELECT, INSERT", "REVOKE INSERT, SELECT"],
+            nothing,
+            0,
+        ),
+        (&["GRANT SELECT, INSERT", "REVOKE ALL"], nothing, 0),
+        (
+            &["GRANT ALL", "REVOKE INSERT"],
+            [true, false, true, true],
+            1,
+        ),
+        (&["GRANT ALL", "REVOKE INSERT", "REVOKE ALL"], nothing, 0),
+        // Each grant that has the right loses it.
+        (
+            &["GRANT INSERT", "GRANT SELECT, INSERT", "REVOKE INSERT"],
+            [true, false, false, false],
+            1,
+        ),
+        (
+            &["GRANT SELECT, INSERT", "REVOKE DELETE"],
+            [true, true, false, false],
+            1,
+        ),
+    ];
+    for grantee in ["alice", "PUBLIC"] {
+        for &(steps, expected, policies) in cases {
+            let (_dir, rt, store) = runtime_with_auth();
+            rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
+            rt.execute_query("INSERT INTO orders (id) VALUES (1)")
+                .unwrap();
+            for step in steps {
+                let to = if step.starts_with("GRANT") {
+                    "TO"
+                } else {
+                    "FROM"
+                };
+                let sql = format!("{step} ON TABLE orders {to} {grantee}");
+                as_user("admin", Role::Admin, || rt.execute_query(&sql))
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+            assert_eq!(rights_on_orders(&rt), expected, "{grantee}: {steps:?}");
+            assert_eq!(store.list_policies().len(), policies, "{steps:?}");
+            if grantee == "alice" {
+                let alice = reddb::auth::UserId::platform("alice");
+                assert_eq!(store.effective_grants(&alice).len(), policies, "{steps:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn with_needs_only_the_rights_to_the_tables_it_reads() {
+    let (_dir, rt, _store) = runtime_with_auth();
+    for sql in [
+        "CREATE TABLE orders (id INT)",
+        "INSERT INTO orders (id) VALUES (1), (2)",
+        "CREATE TABLE salaries (id INT)",
+        "INSERT INTO salaries (id) VALUES (7)",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+    as_user("admin", Role::Admin, || {
+        rt.execute_query("GRANT SELECT ON TABLE orders TO alice")
+    })
+    .expect("grant");
+    let read = |sql: &str| as_user("alice", Role::Write, || rt.execute_query(sql));
+
+    for (sql, rows) in [
+        ("WITH q AS (SELECT id FROM orders) SELECT * FROM q", 2),
+        ("WITH q AS (SELECT id FROM orders) SELECT id FROM q", 2),
+        (
+            "WITH q AS (SELECT id FROM orders) SELECT id FROM q WHERE id = 2",
+            1,
+        ),
+        (
+            "WITH p AS (SELECT id FROM orders), q AS (SELECT id FROM p WHERE id > 1) SELECT id FROM q",
+            1,
+        ),
+    ] {
+        let seen = read(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(seen.result.records.len(), rows, "{sql}");
+    }
+    for sql in [
+        "WITH q AS (SELECT id FROM salaries) SELECT * FROM q",
+        "WITH q AS (SELECT id FROM salaries) SELECT id FROM q",
+        "WITH q AS (SELECT id FROM orders) SELECT id FROM salaries",
+        "WITH q AS (SELECT id FROM orders) SELECT id FROM q WHERE id IN (SELECT id FROM salaries)",
+        "WITH p AS (SELECT id FROM salaries), q AS (SELECT id FROM p WHERE id > 1) SELECT id FROM q",
+        "WITH q AS (SELECT id FROM orders WHERE id IN (SELECT id FROM salaries)) SELECT id FROM q",
+        // The name of the WITH is not a way to a table of that name.
+        "WITH salaries AS (SELECT id FROM salaries) SELECT id FROM salaries",
+    ] {
+        let error = read(sql).expect_err(sql).to_string();
+        assert!(error.contains("table:salaries"), "{sql}: {error}");
+    }
+}
+
 #[test]
 fn insert_column_policy_allows_named_columns_with_table_allow() {
     let (_dir, rt, store) = runtime_with_auth();
