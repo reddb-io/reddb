@@ -5242,6 +5242,7 @@ impl RedDBRuntime {
                 0,
                 topology_lock.read(),
             );
+            snap_mgr.rollback(xid);
             return Some(Err(error));
         }
 
