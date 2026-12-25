@@ -260,6 +260,67 @@ fn the_reply_to_a_write_does_not_show_a_denied_column() {
 }
 
 #[test]
+fn a_patch_with_ttl_has_one_answer_for_every_document() {
+    for binary in [true, false] {
+        let (runtime, auth) = runtime(binary);
+        let deny = statement("deny", &["column:docs.ttl"]);
+        attach(&auth, "no_ttl", &[statement("allow", &["*"]), deny]);
+        for sql in [
+            "INSERT INTO docs DOCUMENT VALUES ({\"mark\":\"with\",\"ttl\":\"silver\"})",
+            "INSERT INTO docs DOCUMENT VALUES ({\"mark\":\"without\"})",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let stored = || {
+            let page = runtime.scan_collection("docs", None, 10);
+            page.expect("server scan").items
+        };
+        let id = |mark: &str| {
+            let mark = format!("\"{mark}\"");
+            let items = stored();
+            let mut items = items.iter();
+            items
+                .find(|item| entity_json(item).to_string_compact().contains(&mark))
+                .expect("document")
+                .logical_id()
+        };
+        let ids = [id("with"), id("without")];
+        let patch = |user: &str, id: EntityId, payload: &str| {
+            as_writer(user, || {
+                runtime.patch_entity(crate::application::PatchEntityInput {
+                    collection: "docs".to_string(),
+                    id,
+                    payload: crate::json::from_str(payload).expect("json"),
+                    operations: Vec::new(),
+                })
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+
+        let before = shown(&stored());
+        for payload in [r#"{"a":1,"ttl":"gold"}"#, r#"{"a":1,"ttl":"30m"}"#] {
+            let answers = ids.map(|id| patch("no_ttl", id, payload));
+            assert!(answers[0].is_err(), "{binary} {payload}: {answers:?}");
+            assert_eq!(answers[0], answers[1], "{binary} {payload}");
+        }
+        assert_eq!(shown(&stored()), before, "{binary}");
+
+        for id in ids {
+            // Here the name is the lifetime for every document.
+            for payload in [r#"{"ttl":"30m"}"#, r#"{"body":{"a":1},"ttl":"30m"}"#] {
+                let answer = patch("no_ttl", id, payload);
+                assert_eq!(answer, Ok(()), "{binary} {payload}");
+            }
+        }
+        // Without the denial the document decides.
+        assert_eq!(patch("free", ids[0], r#"{"a":2,"ttl":"gold"}"#), Ok(()));
+        assert!(patch("free", ids[1], r#"{"a":2,"ttl":"gold"}"#).is_err());
+        assert!(shown(&stored()).contains("gold"), "{binary}");
+    }
+}
+
+#[test]
 fn a_statement_reads_the_field_it_names() {
     let (runtime, auth) = runtime(true);
     for sql in [

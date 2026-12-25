@@ -8,6 +8,16 @@ pub(crate) use reddb_engine::catalog::enforcement::{
     INTERNAL_TTL_SECONDS_KEY,
 };
 
+/// The names at the top of a payload that set how long an entity lives.
+pub(crate) const LIFETIME_NAMES: [&str; 6] = [
+    "ttl",
+    "ttl_ms",
+    "expires_at",
+    INTERNAL_TTL_SECONDS_KEY,
+    INTERNAL_TTL_MILLIS_KEY,
+    INTERNAL_EXPIRES_AT_KEY,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TtlFieldKind {
     Duration,
@@ -52,19 +62,40 @@ pub(crate) fn format_ttl_ms(ms: u64) -> String {
 pub(crate) fn parse_top_level_ttl_metadata_entries(
     payload: &JsonValue,
 ) -> RedDBResult<Vec<(String, MetadataValue)>> {
+    parse_lifetime_orders(payload, &LIFETIME_NAMES)
+}
+
+/// How many milliseconds from now the payload lets an entity live.
+pub(crate) fn parse_lifetime_ms(payload: &JsonValue, now_ms: u64) -> RedDBResult<Option<u64>> {
+    let mut lifetime: Option<u64> = None;
+    for (key, value) in parse_top_level_ttl_metadata_entries(payload)? {
+        let value = match value {
+            MetadataValue::Int(value) => value.max(0) as u64,
+            MetadataValue::Timestamp(value) => value,
+            _ => continue,
+        };
+        let left = if key == INTERNAL_EXPIRES_AT_KEY {
+            value.saturating_sub(now_ms)
+        } else {
+            value
+        };
+        lifetime = Some(lifetime.map_or(left, |other| other.min(left)));
+    }
+    Ok(lifetime)
+}
+
+/// The metadata that `names` in the payload set. Another name for the lifetime
+/// is a field there and stays out.
+pub(crate) fn parse_lifetime_orders(
+    payload: &JsonValue,
+    names: &[&str],
+) -> RedDBResult<Vec<(String, MetadataValue)>> {
     let metadata = payload.get("metadata").and_then(JsonValue::as_object);
     let mut out = Vec::new();
     let mut seen_duration = false;
     let mut seen_expires_at = false;
 
-    for field in [
-        "ttl",
-        "ttl_ms",
-        "expires_at",
-        INTERNAL_TTL_SECONDS_KEY,
-        INTERNAL_TTL_MILLIS_KEY,
-        INTERNAL_EXPIRES_AT_KEY,
-    ] {
+    for &field in names {
         let Some(value) = payload.get(field) else {
             continue;
         };
@@ -405,6 +436,31 @@ mod tests {
         assert_eq!(metadata.len(), 1);
         assert_eq!(metadata[0].0, INTERNAL_TTL_MILLIS_KEY);
         assert!(matches!(metadata[0].1, MetadataValue::Int(1500)));
+    }
+
+    #[test]
+    fn a_lifetime_counts_from_now_and_the_shorter_one_wins() {
+        for (entries, expected) in [
+            (vec![], None),
+            (vec![("ttl", JsonValue::Null)], None),
+            (vec![("ttl", JsonValue::String("2s".into()))], Some(2_000)),
+            (vec![("ttl", JsonValue::Integer(3))], Some(3_000)),
+            (vec![("ttl_ms", JsonValue::Integer(3))], Some(3)),
+            (vec![("expires_at", JsonValue::Integer(1_500))], Some(500)),
+            (vec![("expires_at", JsonValue::Integer(9))], Some(0)),
+            (
+                vec![
+                    ("ttl", JsonValue::Integer(3)),
+                    ("expires_at", JsonValue::Integer(1_500)),
+                ],
+                Some(500),
+            ),
+        ] {
+            let payload = object(entries);
+            assert_eq!(parse_lifetime_ms(&payload, 1_000).unwrap(), expected);
+        }
+        let wrong = object(vec![("ttl", JsonValue::String("gold".into()))]);
+        assert!(parse_lifetime_ms(&wrong, 1_000).is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::application::entity::PatchEntityInput;
-use crate::application::ports::document_merge_patch_payload;
+use crate::application::patch_payload::{fields_or_orders, possible_document_fields};
 use crate::catalog::CollectionModel;
 use crate::json::Value as JsonValue;
 use crate::runtime::authz::denied_columns::{add_fields, add_fields_and_texts};
@@ -27,6 +27,10 @@ impl RedDBRuntime {
         self.check_update_columns(&input.collection, &columns)?;
         let replaced = replaced_fields(input, model == Some(CollectionModel::Document));
         self.check_fields_replaced(&input.collection, &replaced)?;
+        if model == Some(CollectionModel::Document) && input.operations.is_empty() {
+            // What such a name means depends on the document, and so does the answer.
+            self.check_columns_read(&input.collection, fields_or_orders(&input.payload))?;
+        }
         if model == Some(CollectionModel::KV)
             && columns.iter().any(|name| name.eq_ignore_ascii_case("key"))
         {
@@ -156,7 +160,7 @@ fn replaced_fields(input: &PatchEntityInput, document: bool) -> BTreeSet<String>
         }
     }
     if document && input.operations.is_empty() {
-        merged.push(document_merge_patch_payload(&input.payload));
+        merged.extend(possible_document_fields(&input.payload));
     }
     for patch in merged {
         add_merged(&mut names, "", &patch);
@@ -193,8 +197,13 @@ mod tests {
     use crate::storage::EntityId;
 
     fn names(payload: &str, operations: &[(&str, &str)], document: bool) -> Vec<String> {
+        let input = input(payload, operations);
+        patched_columns(&input, document).into_iter().collect()
+    }
+
+    fn input(payload: &str, operations: &[(&str, &str)]) -> PatchEntityInput {
         let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("json");
-        let input = PatchEntityInput {
+        PatchEntityInput {
             collection: "t".to_string(),
             id: EntityId::new(1),
             payload: json(payload),
@@ -206,8 +215,25 @@ mod tests {
                     value: Some(json(value)),
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn a_patch_with_a_lifetime_names_the_fields_that_it_replaces() {
+        let replaced = |payload: &str| -> Vec<String> {
+            replaced_fields(&input(payload, &[]), true)
+                .into_iter()
+                .collect()
         };
-        patched_columns(&input, document).into_iter().collect()
+        assert_eq!(replaced(r#"{"body":{"a":{"b":1}}}"#), ["a.b"]);
+        // The lifetime beside `body` leaves the fields where they are.
+        for lifetime in [r#""ttl":"30m""#, r#""ttl_ms":5,"expires_at":9"#] {
+            let names = replaced(&format!(r#"{{"body":{{"a":{{"b":1}}}},{lifetime}}}"#));
+            assert!(names.contains(&"a.b".to_string()), "{lifetime}: {names:?}");
+        }
+        // A document can have a field of that name.
+        assert_eq!(replaced(r#"{"a":1,"ttl":5}"#), ["a", "ttl"]);
+        assert!(replaced(r#"{"body":5,"ttl":5}"#).contains(&"body".to_string()));
     }
 
     #[test]
@@ -228,6 +254,58 @@ mod tests {
             ),
             ["a", "a.b", "a.b.d", "c"]
         );
+    }
+
+    #[test]
+    fn every_field_that_a_patch_can_change_is_named_before_the_document_is_read() {
+        use crate::application::patch_payload::{document_fields, lifetime_orders};
+
+        let payloads = [
+            r#"{"a":{"b":1}}"#,
+            r#"{"a":1,"ttl":5}"#,
+            r#"{"a":1,"ttl":{"c":1},"expires_at":9}"#,
+            r#"{"ttl":"30m"}"#,
+            r#"{"ttl":5,"expires_at":9}"#,
+            r#"{"body":{"a":{"b":1}}}"#,
+            r#"{"body":{"a":{"b":1}},"ttl":"30m"}"#,
+            r#"{"body":{"a":1,"ttl":7},"ttl_ms":5,"_expires_at":9}"#,
+            r#"{"body":{"a":1},"c":2,"ttl":5}"#,
+            r#"{"body":{},"ttl":5}"#,
+            r#"{"body":5,"ttl":5}"#,
+            r#"{"body":5,"ttl":5,"expires_at":9}"#,
+            r#"{"body":null,"ttl":5}"#,
+            r#"{"fields":{"a":1},"ttl":5}"#,
+            r#"{"fields":{"a":1},"body":{"c":{"d":1}},"ttl":5,"expires_at":9}"#,
+            r#"{"fields":3,"ttl":5}"#,
+            r#"{"metadata":{"m":1},"a":1,"ttl":5}"#,
+            "{}",
+            "5",
+        ];
+        let documents = [
+            "{}",
+            r#"{"a":1}"#,
+            r#"{"ttl":1}"#,
+            r#"{"expires_at":1}"#,
+            r#"{"a":{"b":2},"ttl":1,"expires_at":1}"#,
+            r#"{"body":1,"ttl_ms":1,"_expires_at":1}"#,
+        ];
+        let mut changes = 0;
+        for payload in payloads {
+            let input = input(payload, &[]);
+            let named = replaced_fields(&input, true);
+            for document in documents {
+                let stored: JsonValue = crate::json::from_str(document).expect("json");
+                let orders = lifetime_orders(&input.payload, &stored);
+                let mut changed = BTreeSet::new();
+                add_merged(&mut changed, "", &document_fields(&input.payload, &orders));
+                changes += changed.len();
+                assert!(
+                    changed.is_subset(&named),
+                    "{payload} on {document}: {changed:?} is not all in {named:?}"
+                );
+            }
+        }
+        assert!(changes > 0, "no payload changed a field");
     }
 
     #[test]
