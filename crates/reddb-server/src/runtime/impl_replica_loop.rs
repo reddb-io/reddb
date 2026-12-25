@@ -1408,6 +1408,45 @@ fn merge_wal_chunk_into(
     None
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+struct HeldReplica {
+    endpoint: String,
+    reached: Arc<tokio::sync::Semaphore>,
+    go_on: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+static HELD_REPLICA: parking_lot::Mutex<Option<HeldReplica>> = parking_lot::Mutex::new(None);
+
+/// Stop the replica of `endpoint` once, after it received its next chunk and
+/// before it joins the ones that wait behind it.
+#[cfg(all(test, not(target_family = "wasm")))]
+fn hold_before_joining(
+    endpoint: &str,
+) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+    let reached = Arc::new(tokio::sync::Semaphore::new(0));
+    let go_on = Arc::new(tokio::sync::Semaphore::new(0));
+    *HELD_REPLICA.lock() = Some(HeldReplica {
+        endpoint: endpoint.to_string(),
+        reached: Arc::clone(&reached),
+        go_on: Arc::clone(&go_on),
+    });
+    (reached, go_on)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+async fn wait_if_held(endpoint: &str) {
+    let held = HELD_REPLICA
+        .lock()
+        .take_if(|held| held.endpoint == endpoint);
+    if let Some(held) = held {
+        held.reached.add_permits(1);
+        if let Ok(permit) = held.go_on.acquire().await {
+            permit.forget();
+        }
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 async fn coalesce_buffered_stream_chunks(
     chunk: &mut reddb_wire::replication::WalStreamChunk,
@@ -1791,6 +1830,103 @@ mod tests {
             assert_eq!(primary.primary_replica_snapshots()[0].last_acked_lsn, valid);
             assert_eq!(metrics.gap_total.load(AtomicOrdering::Relaxed), 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chunks_that_wait_in_the_stream_are_all_applied() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::ReplicationConfig;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+        let mut config = ReplicationConfig::replica(endpoint.clone());
+        config.poll_interval_ms = 20;
+        config.max_batch_size = 4;
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::temporary()
+                .with_replication(config)
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        let log = primary.primary_replication().expect("primary replication");
+        // The primary has already sent the rules of its vault.
+        let first = log.register_replica(replica.resolve_replica_id()) + 1;
+
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            server.serve_on(listener).await.expect("gRPC server");
+        });
+        let gaps = &replica.inner.replica_apply_metrics.gap_total;
+        let applied = || replica.config_u64("replication.last_applied_lsn", 0);
+        let sent = || {
+            log.replica_snapshots()
+                .iter()
+                .map(|replica| replica.last_sent_lsn)
+                .max()
+                .unwrap_or(0)
+        };
+        let append = |from: u64, count: u64| {
+            let mut records: Vec<_> = (from..from + count)
+                .map(|lsn| {
+                    let record = ChangeRecord::for_refresh(lsn, lsn, "items", vec![]);
+                    (lsn, record.encode())
+                })
+                .collect();
+            log.try_append_logical_records(&mut records)
+                .expect("append");
+        };
+        replica.start_replica_loop(endpoint.clone());
+        // Each round holds the replica after a chunk of one record while two chunks
+        // of up to four arrive. The primary counts four records at a time, so that a
+        // round of nine shifts its chunks by one: in one of four rounds the waiting
+        // chunk is full and doesn't fit beside the one that the replica holds.
+        let mut last = first - 1;
+        let rounds = async {
+            for _ in 0..4 {
+                let (reached, go_on) = hold_before_joining(&endpoint);
+                append(last + 1, 1);
+                reached.acquire().await.expect("held").forget();
+                for from in [last + 2, last + 6] {
+                    append(from, 4);
+                    while sent() < from + 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                // The primary has handed them over. Let them reach the replica.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                go_on.add_permits(1);
+                last += 9;
+                while applied() < last && gaps.load(AtomicOrdering::Relaxed) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if gaps.load(AtomicOrdering::Relaxed) != 0 {
+                    break;
+                }
+            }
+        };
+        let finished = tokio::time::timeout(Duration::from_secs(60), rounds).await;
+        replica.stop_replica_loop();
+        task.abort();
+        assert_eq!(gaps.load(AtomicOrdering::Relaxed), 0, "a chunk was lost");
+        assert!(finished.is_ok(), "stopped at {} after {last}", applied());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4221,6 +4357,8 @@ impl RedDBRuntime {
                     Ok((mut chunk, mut endpoints)) => {
                         await_data = true;
                         if !chunk.needs_rebootstrap && !chunk.records.is_empty() {
+                            #[cfg(test)]
+                            wait_if_held(&endpoint).await;
                             coalesce_buffered_stream_chunks(
                                 &mut chunk,
                                 &mut endpoints,
@@ -4247,6 +4385,7 @@ impl RedDBRuntime {
                                 }),
                             ) {
                                 active_stream = None;
+                                prefetched = None;
                                 persist_health(
                                     "cursor_error",
                                     &format!(
@@ -4497,6 +4636,7 @@ impl RedDBRuntime {
                                 has_pipelined_inflight = false;
                             }
                             active_stream = None;
+                            prefetched = None;
                             self.inner.db.begin_rebootstrap();
                             let staged_lsn = if self.config_string("replication.state", "")
                                 == "rebootstrap_ready"
@@ -5414,7 +5554,13 @@ impl RedDBRuntime {
                                             .and_then(|s| s.bidi_ack_tx.clone())
                                     }).flatten();
                                     let mut receive_client = client.clone();
+                                    let buffered = prefetched.take();
                                     let receive = async {
+                                        // The stream is already past a chunk that didn't fit into
+                                        // this batch, so that chunk comes next.
+                                        if let Some(next) = buffered {
+                                            return Ok(next);
+                                        }
                                         // Hand a pull error back to the outer loop after publishing
                                         // the ACK of the previous, durable batch.
                                         Ok(pull_wal_chunk(
