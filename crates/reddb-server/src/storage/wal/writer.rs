@@ -1868,6 +1868,57 @@ mod tests {
         assert_eq!(after_trunc, vec![WalRecord::Begin { tx_id: 42 }]);
     }
 
+    /// Behind the log stand zeros, so a damaged length finds enough bytes, and
+    /// without the zeros it looks like a write that a crash cut off.
+    #[test]
+    fn v4_damaged_length_with_commits_behind_it_is_no_torn_tail() {
+        use super::super::reader::WalReader;
+        let (_guard, path) = temp_wal("v4_damaged_length");
+        let action = reddb_file::encode_store_wal_action_frame(
+            &reddb_file::StoreWalActionFrame::UpsertEntityRecord {
+                collection: "t".into(),
+                record: vec![7; 100],
+            },
+        )
+        .expect("encode");
+        let mut second = 0;
+        {
+            let mut writer = WalWriter::open_preallocated(&path).expect("open v4");
+            for tx_id in 1..=5u64 {
+                if tx_id == 2 {
+                    second = writer.current_lsn();
+                }
+                let actions = vec![action.clone()];
+                writer
+                    .append(&WalRecord::TxCommitBatch { tx_id, actions })
+                    .expect("append");
+            }
+            writer.sync().expect("sync");
+        }
+        let log = std::fs::read(&path).expect("read log");
+        // Type, term, ownership, transaction and count stand before it.
+        let length_at = second as usize + 1 + 8 + 8 + 8 + 4;
+        let right = action.len() as u32;
+        assert_eq!(log[length_at..length_at + 4], right.to_le_bytes());
+        for length in [right + 1, 2_000, log.len() as u32 / 2, 300 << 20, u32::MAX] {
+            let mut damaged = log.clone();
+            damaged[length_at..length_at + 4].copy_from_slice(&length.to_le_bytes());
+            std::fs::write(&path, &damaged).expect("write damaged log");
+            let mut records = WalReader::open(&path).expect("reader").iter();
+            assert!(records.next().expect("first commit").is_ok());
+            let error = records.next().expect("second commit").unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{length}: {error}"
+            );
+            assert!(
+                error.to_string().contains(&format!("at byte {second}")),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn v4_preallocated_wal_torn_tail_recovers_while_bitrot_fails_closed() {
         use super::super::reader::WalReader;
