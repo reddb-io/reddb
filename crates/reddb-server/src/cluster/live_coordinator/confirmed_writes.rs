@@ -1,6 +1,7 @@
 //! A write that the client saw confirmed, and a change of the range's owner
 //! at the same moment. Three nodes over real connections: `n1` leads the
 //! cluster and holds a mirror, `n2` holds the other mirror, `n3` is the owner.
+//! Some tests have five nodes and cut the network between them.
 
 use super::*;
 use crate::api::DurabilityMode;
@@ -12,7 +13,7 @@ use std::sync::atomic::AtomicI64;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
-const NODES: [&str; 3] = ["n1", "n2", "n3"];
+const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const TABLE: &str = "kept";
 
 /// The network from one node to another. A held link keeps the bytes and
@@ -79,22 +80,30 @@ struct Cluster {
     writes: Link,
     /// Writes of the owner to the mirror on `n2`.
     other_writes: Link,
+    /// Every way from one node to another, if the test cuts the network.
+    links: BTreeMap<(usize, usize), Link>,
     _dir: tempfile::TempDir,
 }
 
 impl Cluster {
     async fn start() -> Self {
-        Self::start_with(None).await
+        Self::start_with(None, &["n1", "n2"], None).await
     }
 
     /// A cluster whose leader sends a heartbeat only when a test asks for it.
     async fn start_quiet() -> Self {
-        Self::start_with(Some(3_600_000)).await
+        Self::start_with(Some(3_600_000), &["n1", "n2"], None).await
     }
 
-    async fn start_with(silence_ms: Option<u64>) -> Self {
+    /// With `cut_nodes`, that many nodes, and a link for every way between two.
+    async fn start_with(
+        silence_ms: Option<u64>,
+        mirrors: &[&str],
+        cut_nodes: Option<usize>,
+    ) -> Self {
+        let nodes = cut_nodes.unwrap_or(3);
         let dir = tempfile::tempdir().unwrap();
-        let listeners: Vec<_> = (0..3)
+        let listeners: Vec<_> = (0..nodes)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let addrs: Vec<_> = listeners
@@ -105,6 +114,12 @@ impl Cluster {
         let heartbeats = Link::to(addrs[2].clone()).await;
         let writes = Link::to(addrs[0].clone()).await;
         let other_writes = Link::to(addrs[1].clone()).await;
+        let mut links = BTreeMap::new();
+        for from in 0..cut_nodes.unwrap_or(0) {
+            for to in (0..nodes).filter(|to| *to != from) {
+                links.insert((from, to), Link::to(addrs[to].clone()).await);
+            }
+        }
 
         let mut cluster = Self {
             runtimes: Vec::new(),
@@ -114,6 +129,7 @@ impl Cluster {
             heartbeats,
             writes,
             other_writes,
+            links,
             _dir: dir,
         };
         for (i, listener) in listeners.into_iter().enumerate() {
@@ -127,10 +143,16 @@ impl Cluster {
             .unwrap();
             let mut voters = urls.clone();
             let mut members = urls.clone();
-            if i == 0 {
+            for ((from, to), link) in &cluster.links {
+                if *from == i {
+                    voters[*to] = link.url.clone();
+                    members[*to] = link.url.clone();
+                }
+            }
+            if i == 0 && cut_nodes.is_none() {
                 voters[2] = cluster.heartbeats.url.clone();
             }
-            if i == 2 {
+            if i == 2 && cut_nodes.is_none() {
                 members[0] = cluster.writes.url.clone();
                 members[1] = cluster.other_writes.url.clone();
             }
@@ -138,7 +160,7 @@ impl Cluster {
             let mut sup_cfg = SupervisorConfig::from_failover_profile(
                 NODES[i],
                 &urls[i],
-                (0..3)
+                (0..nodes)
                     .map(|n| SupervisorPeer::data(NODES[n], &voters[n]))
                     .collect(),
                 FailoverProfile::AGGRESSIVE,
@@ -157,7 +179,7 @@ impl Cluster {
                 &urls[i],
                 "",
                 "",
-                (0..3)
+                (0..nodes)
                     .map(|n| ClusterPeerInfo::data(NODES[n], &members[n], "", ""))
                     .collect(),
             );
@@ -198,7 +220,7 @@ impl Cluster {
                 slot_start: 0,
                 slot_end: PRODUCTION_HASH_SLOT_COUNT,
                 owner_id: "n3".into(),
-                hot_mirror_replicas: vec!["n1".into(), "n2".into()],
+                hot_mirror_replicas: mirrors.iter().map(|name| (*name).into()).collect(),
                 replication_factor: 3,
                 ownership_epoch: 1,
                 catalog_version: 1,
@@ -298,7 +320,56 @@ impl Cluster {
         false
     }
 
-    /// The confirmed rows that a node does not have, for each node.
+    /// Nothing passes any more between `side` and the other nodes.
+    fn cut(&self, side: &[usize]) {
+        for ((from, to), link) in &self.links {
+            if side.contains(from) != side.contains(to) {
+                link.hold();
+            }
+        }
+    }
+
+    fn heal(&self) {
+        self.links.values().for_each(Link::release);
+    }
+
+    /// The nodes that hold the rows, the owner first, as `node` knows them.
+    fn holders_known_to(&self, node: usize) -> Vec<usize> {
+        let catalog = self.coords[node].catalog.read();
+        let range = catalog
+            .range(&CollectionId::new(TABLE).unwrap(), RangeId::new(1))
+            .unwrap();
+        std::iter::once(range.owner())
+            .chain(range.hot_mirror_replicas())
+            .map(node_id_from_identity)
+            .map(|id| NODES.iter().position(|name| *name == id).unwrap())
+            .collect()
+    }
+
+    /// Like [`Self::settle`], for copies that may still move to other nodes.
+    async fn settle_holders(&self) -> Option<Vec<usize>> {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let (mut quiet, mut last) = (0, Vec::new());
+        while Instant::now() < deadline {
+            let holders = self.holders_known_to(1);
+            let first = self.ids(holders[0]);
+            let equal =
+                holders.len() == 3 && holders[1..].iter().all(|node| self.ids(*node) == first);
+            quiet = if equal && holders == last {
+                quiet + 1
+            } else {
+                0
+            };
+            if quiet == 5 {
+                return Some(holders);
+            }
+            last = holders;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        None
+    }
+
+    /// The confirmed rows that a node does not have, for the first three.
     fn missing(&self, confirmed: &BTreeSet<i64>) -> [Vec<i64>; 3] {
         std::array::from_fn(|node| {
             let held = self.ids(node);
@@ -316,6 +387,7 @@ impl Cluster {
         self.heartbeats.release();
         self.writes.release();
         self.other_writes.release();
+        self.heal();
         for sup in &self.sups {
             sup.stop();
         }
@@ -805,6 +877,137 @@ async fn a_dead_owner_leaves_every_confirmed_write_and_equal_copies() {
     }
     println!("SUM dead: {bad} rounds lost rows or ended with different copies");
     assert_eq!(bad, 0);
+}
+
+/// Five nodes under load, and the network breaks in two: the leader `n1` and
+/// the owner `n3` on one side, the majority on the other. Two leaders at the
+/// same time never lead to two owners, and no confirmed write is lost.
+async fn a_cut_in_two_sides(mirrors: [&str; 2]) -> usize {
+    let times = Times::from_env();
+    let mut bad = 0;
+    for round in 1..=rounds() {
+        let cluster = Cluster::start_with(None, &mirrors, Some(5)).await;
+        cluster.start_loops();
+        let load = Load::start(&cluster.coords[2]);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let before = cluster.ids(2).len();
+        cluster.cut(&[0, 2]);
+        let cut = Instant::now();
+
+        // Long enough for an election, the last leases and the takeover.
+        let longest = Duration::from_millis(times.failover_ms * 2 + 15_000);
+        let (mut elected_ms, mut taken_ms, mut two_owners) = (None, None, false);
+        while cut.elapsed() < longest {
+            if elected_ms.is_none()
+                && [1, 3, 4]
+                    .iter()
+                    .any(|n| cluster.sups[*n].is_control_leader())
+            {
+                elected_ms = Some(cut.elapsed().as_millis());
+            }
+            if [1, 3, 4].iter().any(|n| cluster.owner_known_to(*n).1 > 1) {
+                taken_ms.get_or_insert(cut.elapsed().as_millis());
+                two_owners |= cluster.sups[2].has_valid_cluster_lease();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let leases = [0, 2].map(|n| cluster.sups[n].has_valid_cluster_lease());
+
+        // The new owner takes a write while the network is still cut.
+        let mut late = BTreeSet::new();
+        let mut open_in_the_cut = false;
+        if taken_ms.is_some() {
+            let coord = Arc::clone(&cluster.coords[cluster.holders_known_to(1)[0]]);
+            let answer = tokio::task::spawn_blocking(move || insert(&coord, 100_000_000)).await;
+            open_in_the_cut = answer.unwrap().is_ok();
+            if open_in_the_cut {
+                late.insert(100_000_000);
+            }
+        }
+
+        cluster.heal();
+        let healed = Instant::now();
+        let mut open_ms = None;
+        let mut id = 100_000_001;
+        while open_ms.is_none() && healed.elapsed() < Duration::from_secs(60) {
+            let coord = Arc::clone(&cluster.coords[1]);
+            let answer = tokio::task::spawn_blocking(move || insert(&coord, id)).await;
+            if answer.unwrap().is_ok() {
+                late.insert(id);
+                open_ms = Some(healed.elapsed().as_millis());
+            }
+            id += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (mut confirmed, _) = load.stop().await;
+        confirmed.append(&mut late);
+        let holders = cluster.settle_holders().await;
+        let nodes = holders
+            .clone()
+            .unwrap_or_else(|| cluster.holders_known_to(1));
+        let missing: Vec<Vec<i64>> = nodes
+            .iter()
+            .map(|node| confirmed.difference(&cluster.ids(*node)).copied().collect())
+            .collect();
+        println!(
+            "ROUND {round} cut mirrors={mirrors:?} before={before} elected_ms={elected_ms:?} \
+             taken_ms={taken_ms:?} two_owners={two_owners} leases={leases:?} \
+             open_in_the_cut={open_in_the_cut} open_ms={open_ms:?} owner={:?} \
+             confirmed={} holders={nodes:?} equal={} missing={missing:?}",
+            cluster.owner_known_to(1),
+            confirmed.len(),
+            holders.is_some(),
+        );
+        assert!(elected_ms.is_some(), "the majority has no leader");
+        // Without an answer of a copy on the other side nobody takes over.
+        let expected = !mirrors.contains(&"n1");
+        assert_eq!((taken_ms.is_some(), open_in_the_cut), (expected, expected));
+        assert!(
+            !two_owners,
+            "the former owner had a lease after the takeover"
+        );
+        assert_eq!(leases, [false, false]);
+        bad += usize::from(
+            open_ms.is_none() || holders.is_none() || missing.iter().any(|ids| !ids.is_empty()),
+        );
+        cluster.stop().await;
+    }
+    println!("SUM cut mirrors={mirrors:?}: {bad} rounds lost rows or ended with different copies");
+    bad
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_with_the_copies_in_the_majority_loses_no_write() {
+    assert_eq!(a_cut_in_two_sides(["n2", "n4"]).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_with_a_copy_on_each_side_loses_no_write() {
+    assert_eq!(a_cut_in_two_sides(["n1", "n2"]).await, 0);
+}
+
+/// The answers of the voters were on their way for a second. The leader's
+/// lease counts from its question, because they may have elected another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_answers_do_not_make_the_leaders_lease_longer() {
+    let cluster = Cluster::start_with(Some(3_600_000), &["n1", "n2"], Some(3)).await;
+    let leader = Arc::clone(&cluster.sups[0]);
+    cluster.cut(&[0]);
+    let asked = Instant::now();
+    let round = tokio::spawn({
+        let leader = Arc::clone(&leader);
+        async move { leader.broadcast_heartbeat_once().await }
+    });
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    cluster.heal();
+    assert!(round.await.unwrap() >= 2, "no majority answered");
+    while leader.has_valid_cluster_lease() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let lease_ms = asked.elapsed().as_millis() as u64;
+    println!("ROUND 1 slow_answers lease_ms={lease_ms}");
+    assert!(lease_ms < Times::from_env().margin_ms + 600);
+    cluster.stop().await;
 }
 
 /// `CONFIRMED_WRITE_MINUTES` of writes on a machine with more work than cores.
