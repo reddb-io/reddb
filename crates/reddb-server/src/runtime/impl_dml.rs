@@ -4556,14 +4556,10 @@ impl RedDBRuntime {
                 .collection_contract_arc(&query.table)
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::Vector
-                        || (matches!(
-                            contract.declared_model,
-                            crate::catalog::CollectionModel::Graph(_)
-                        ) && contract.graph_contract.is_none())
                 })
         {
             return Err(RedDBError::InvalidOperation(
-                "DELETE on non-MVCC vector/graph collection is not supported inside an explicit transaction"
+                "DELETE on non-MVCC vector collection is not supported inside an explicit transaction"
                     .to_string(),
             ));
         }
@@ -6571,6 +6567,29 @@ mod tests {
         }
     }
 
+    /// Runs a statement that changes one row in a transaction, then ends the
+    /// transaction. The replicas may only hear of it from a COMMIT.
+    fn b629_one_row_in_a_transaction(rt: &RedDBRuntime, conn_id: u64, sql: &str, end: &str) {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        let is_primary = rt.primary_replication().is_some();
+        let head = || is_primary.then(|| rt.primary_logical_head_lsn());
+        let before = head();
+        set_current_connection_id(conn_id);
+        rt.execute_query("BEGIN").expect("begin");
+        let changed = rt.execute_query(sql).expect(sql).affected_rows;
+        let during = head();
+        rt.execute_query(end).expect(end);
+        clear_current_connection_id();
+        assert_eq!(changed, 1, "{sql}");
+        assert_eq!(during, before, "{sql}: sent before {end}");
+        assert_eq!(
+            head() != before,
+            is_primary && end == "COMMIT",
+            "{sql}: {end}"
+        );
+    }
+
     #[test]
     fn b92_non_mvcc_mutators_fail_closed_in_explicit_tx_standalone_and_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6617,7 +6636,6 @@ mod tests {
                 "DELETE CONFIG b92_cfg mode",
                 "UPDATE b92_g NODES SET mark = 9 WHERE label = 'n1'",
                 "UPDATE b92_g EDGES SET mark = 9 WHERE label = 'e1'",
-                "DELETE FROM b92_g WHERE label = 'n2'",
                 "DELETE FROM b92_vec WHERE content = 'alpha'",
             ]
             .into_iter()
@@ -6625,6 +6643,8 @@ mod tests {
             {
                 b92_assert_tx_fails_closed_no_head_advance(&rt, 92_100 + idx as u64, sql, false);
             }
+            let delete = "DELETE FROM b92_g WHERE label = 'n2'";
+            b629_one_row_in_a_transaction(&rt, 92_150, delete, "ROLLBACK");
             rt.checkpoint().expect("checkpoint");
         }
 
@@ -6806,7 +6826,6 @@ mod tests {
                 "DELETE CONFIG r_cfg k",
                 "UPDATE r_g NODES SET mark = 9 WHERE label = 'n1'",
                 "UPDATE r_g EDGES SET mark = 9 WHERE label = 'e1'",
-                "DELETE FROM r_g WHERE label = 'n2'",
                 "DELETE FROM r_vec WHERE content = 'alpha'",
             ]
             .into_iter()
@@ -6820,7 +6839,16 @@ mod tests {
                 );
             }
 
+            let delete = "DELETE FROM r_g WHERE label = 'n2'";
+            b629_one_row_in_a_transaction(&primary, 92_250, delete, "ROLLBACK");
             assert_eq!(primary.primary_logical_head_lsn(), head_before);
+
+            primary
+                .execute_query("INSERT INTO r_g NODE (label, mark) VALUES ('n3', 3)")
+                .unwrap();
+            b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+            let delete = "DELETE FROM r_g WHERE label = 'n3'";
+            b629_one_row_in_a_transaction(&primary, 92_251, delete, "COMMIT");
             b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
@@ -6886,6 +6914,14 @@ mod tests {
                     .len(),
                 1,
                 "{label}: graph node n2 must survive aborted DELETE"
+            );
+            assert!(
+                rt.execute_query("SELECT mark FROM r_g WHERE label = 'n3'")
+                    .unwrap()
+                    .result
+                    .records
+                    .is_empty(),
+                "{label}: graph node n3 must stay deleted after COMMIT"
             );
             assert_eq!(
                 rt.execute_query("SELECT content FROM r_vec")
