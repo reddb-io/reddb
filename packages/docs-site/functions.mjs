@@ -107,7 +107,7 @@ FROM demo_flights ORDER BY id;`,
   },
   {
     id: 'numbers', title: 'Numbers',
-    intro: '<p><code>ROUND</code> returns a whole number and ignores a second argument. To round a price to cents, multiply by 100 first and divide afterwards. The result is <mark>2.35</mark>. For amounts that must balance exactly, use <a href="{{page:types/locale}}#money"><code>MONEY</code></a>.</p><p>Angles are in radians. An input outside the valid range, such as <code>SQRT(-1)</code> or <code>LN(0)</code>, is an error.</p>',
+    intro: '<p><code>ROUND</code> with one argument returns a whole number. To round a price to cents, multiply by 100 first and divide afterwards. The result is <mark>2.35</mark>. For amounts that must balance exactly, use <a href="{{page:types/locale}}#money"><code>MONEY</code></a>.</p><p>Angles are in radians. An input outside the valid range, such as <code>SQRT(-1)</code> or <code>LN(0)</code>, is an error.</p>',
     run: ['Round to two decimal places', 'SELECT ROUND(2.345 * 100) / 100 AS price'],
     functions: [
       ['ABS(-12)', 'Value without its sign.', '12'],
