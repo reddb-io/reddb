@@ -792,10 +792,15 @@ impl crate::RedDBRuntime {
             return Ok(());
         };
         let left = || deadline.saturating_duration_since(std::time::Instant::now());
-        while !store.admit_rows(&collection, rows, left()) {
+        loop {
+            // Before the changed rows are counted: a checkpoint that ends after
+            // that has made room, and is not one to go on without.
+            let saved = store.saved_segments(&collection);
+            if store.admit_rows(&collection, rows, left()) {
+                break;
+            }
             // No room, and no checkpoint on its way that makes some.
             let without_room = Some((collection.as_str(), rows));
-            let saved = store.saved_segments(&collection);
             if !left().is_zero() {
                 self.take_checkpoint_when_due(
                     &store,
@@ -806,6 +811,9 @@ impl crate::RedDBRuntime {
                     without_room,
                 )?;
             }
+            // One that another statement takes itself is seen only by this
+            // lock, which this statement needs next in any case.
+            drop(store.vault_publication_lock.try_lock_for(left()));
             // Others may have used the room a checkpoint made, so it asks
             // again after each. If none can be taken the statement goes on, as
             // one without a checkpoint to wait for always did.
