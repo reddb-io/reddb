@@ -143,6 +143,12 @@ const DUE_READER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 thread_local! {
+    /// Statements of this thread let the WAL grow past its limit.
+    static LOG_LIMIT_IGNORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     static READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 }
@@ -358,9 +364,9 @@ pub(super) fn delta_fits(changed: usize, indexes: usize, limits: PostingLimits) 
 }
 
 /// How far the changed rows of a collection may grow, as shares of the rows
-/// its next delta takes. Those are fewer than the journal holds when the
-/// collection has many indexes: with fixed numbers a checkpoint then began too
-/// late, and copied the whole collection each time.
+/// its next delta is planned for. Those are fewer when the collection has many
+/// indexes: with fixed numbers a checkpoint then began too late, and copied the
+/// whole collection each time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeltaRoom {
     /// A checkpoint beside the writers is due (`OFF_LOCK_DELTA_TRIGGER_ROWS`).
@@ -374,13 +380,13 @@ struct DeltaRoom {
 
 impl DeltaRoom {
     fn of(rows: usize) -> Self {
-        let share = |of_a_full_journal: usize| {
-            rows * of_a_full_journal / crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+        let share = |of_a_full_plan: usize| {
+            rows * of_a_full_plan / crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED
         };
         let early = share(OFF_LOCK_DELTA_TRIGGER_ROWS);
         // Statements running when writers begin to wait change as many rows as
         // ever, however few the delta takes: they keep the same reserve.
-        let reserve = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+        let reserve = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED
             - DELTA_HANDOFF_HEADROOM_LIMIT;
         let writers_wait = rows.saturating_sub(reserve).max(early);
         Self {
@@ -421,7 +427,7 @@ pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
 /// (`6,144` rows vs `2,048` rows) and shrinks each published delta lock hold
 /// while keeping `<= 512 MiB` edge devices unchanged at `DELTA_CHECKPOINT_ROWS`.
 pub(crate) const OFF_LOCK_DELTA_TRIGGER_ROWS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
 /// Dirty-payload early off-lock trigger on dedicated server memory budgets
 /// (`> 512 MiB` resident cap): large-row bulk loads (e.g. 8 KiB rows) accumulate
 /// tens of MiB in just a few thousand rows — long before reaching
@@ -449,6 +455,9 @@ const CHECKPOINT_READER_WAIT_REPORTED_FROM_MS: u64 = 100;
 /// references were dropped and the next checkpoint copied the whole table.
 const ROW_REFERENCES_FLOOR_BYTES: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 256;
+/// The part of them a checkpoint by volume is planned for.
+const ROW_REFERENCES_PLANNED_BYTES: usize =
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED * 256;
 /// Checkpoints by volume closer together than this are worth a warning,
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
@@ -472,7 +481,7 @@ const FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS: u64 = 500;
 /// bursts (up to ~20 in-flight 100-row batches) never overrun
 /// `CHECKPOINT_MUTATIONS_MAX` into a whole-collection republish.
 pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX - 2_048;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED - 2_048;
 
 /// Non-blocking mutation drain threshold while an off-lock first publication is
 /// staging (`M-14` Stage 1B). Once a staged collection accumulates at least
@@ -481,13 +490,13 @@ pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
 /// writer, advancing the watermark before the `16,384`-ID segment journal can
 /// overflow into a synchronous full rebuild (`staged_collections=0`).
 pub(crate) const FIRST_PUB_DRAIN_THRESHOLD: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED / 2;
 
 /// Hard upper bound on accumulated EntityIds drained during one off-lock first
 /// publication staging window (`131,072 * 8 B = 1 MiB`) so unbounded sustained
 /// overload fails closed cleanly instead of growing memory without limit.
 pub(crate) const FIRST_PUB_MAX_DRAINED_IDS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 8;
+    crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED * 8;
 
 fn revisions_delta(current: &[(u64, u64)], before: &[(u64, u64)]) -> u64 {
     current
@@ -519,6 +528,7 @@ enum VolumeTriggerReason {
     DirtyBytes,
     RefsHandoff,
     RefsCritical,
+    LogLimit,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -535,6 +545,7 @@ pub(crate) struct VolumeDeltaTelemetry {
     pub trigger_dirty_bytes: u64,
     pub trigger_refs_handoff: u64,
     pub trigger_refs_critical: u64,
+    pub trigger_log_limit: u64,
     pub trigger_headroom_critical: u64,
     pub completed: u64,
     pub off_lock_prepared: u64,
@@ -604,6 +615,9 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     /// Collections whose index entries took more than expected in their last
     /// delta, and how much.
     long_entries: HashMap<String, usize>,
+    /// Checkpoints that copied a large collection, by the reason its delta
+    /// was declined.
+    whole_copies: std::collections::BTreeMap<&'static str, u64>,
     telemetry: VolumeDeltaTelemetry,
 }
 
@@ -1051,6 +1065,9 @@ impl VolumeDeltaCoordinator {
             VolumeTriggerReason::RefsCritical => {
                 t.trigger_refs_critical = t.trigger_refs_critical.saturating_add(1);
             }
+            VolumeTriggerReason::LogLimit => {
+                t.trigger_log_limit = t.trigger_log_limit.saturating_add(1);
+            }
         }
         if headroom_critical {
             t.trigger_headroom_critical = t.trigger_headroom_critical.saturating_add(1);
@@ -1102,6 +1119,10 @@ impl VolumeDeltaCoordinator {
             .telemetry
             .handoff_headroom_wait_ms_total
             .saturating_add(waited_ms);
+    }
+
+    pub(super) fn note_whole_copy(&self, reason: &'static str) {
+        *self.state.lock().whole_copies.entry(reason).or_default() += 1;
     }
 
     pub(crate) fn telemetry(&self) -> VolumeDeltaTelemetry {
@@ -1551,7 +1572,7 @@ impl UnifiedStore {
         let entry_bytes = self.volume_deltas.entry_bytes(collection);
         DeltaRoom::of(self.posting_limits().rows(trees, entry_bytes).clamp(
             super::impl_pages::CHECKPOINT_BATCH_ROWS,
-            crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+            crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
         ))
     }
 
@@ -1695,7 +1716,7 @@ impl UnifiedStore {
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
             .collect();
         if large.is_empty() {
-            return None;
+            return self.log_at_its_limit();
         }
         // With a 4 MiB budget and 198 bytes per distinct key, waiting for
         // 75% of the budget takes about 15,888 changes. Request background
@@ -1706,7 +1727,7 @@ impl UnifiedStore {
             .read()
             .references
             .memory_bytes();
-        let ref_limit = self.row_references_limit();
+        let ref_limit = self.row_references_planned();
         let references_handoff_due = ref_bytes >= (ref_limit / 32) * 21;
         let references_critical = ref_bytes >= (ref_limit / 4) * 3;
         let wal_bytes = self.wal_bytes();
@@ -1727,7 +1748,7 @@ impl UnifiedStore {
             })
             .map(|(name, _)| name.clone())
             .collect();
-        large.into_iter().find_map(|(name, manager)| {
+        let outgrowing = large.into_iter().find_map(|(name, manager)| {
             if recently_deferred.contains(name.as_str()) {
                 return None;
             }
@@ -1852,9 +1873,19 @@ impl UnifiedStore {
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            let pending_rows = self
-                .checkpoint_pending_rows(&name, &manager)
-                .filter(|&rows| rows >= due)?;
+            let pending_rows = match self.checkpoint_pending_rows(&name, &manager) {
+                Some(rows) if rows >= due => rows,
+                Some(_) => return None,
+                // One statement was larger than the journal. The next
+                // checkpoint copies the table, and nothing else would ask for
+                // it: the WAL grew until the server stopped. Wait until the
+                // changes are worth a copy or the WAL is long, and leave the
+                // copy to the background worker.
+                None if mutations.saturating_mul(4) >= count || wal_bytes >= wal_deferral_half => {
+                    due
+                }
+                None => return None,
+            };
             if !manager.backing_is_free() {
                 return None;
             }
@@ -1874,6 +1905,73 @@ impl UnifiedStore {
                 started: false,
                 handed_off: false,
             })
+        });
+        outgrowing.or_else(|| self.log_at_its_limit())
+    }
+
+    /// A checkpoint that is due only because the WAL is long.
+    ///
+    /// Collections up to `MAINTENANCE_PACED_FROM_ROWS` rows never outgrow
+    /// their delta, so a store with small tables only took no checkpoint by
+    /// volume: its WAL grew without end, and the next start replayed all of
+    /// it. Copying every such table costs less than that.
+    ///
+    /// A checkpoint may leave the WAL uncut, for a reader for example. The
+    /// next one is then due when the WAL has grown by the same amount again.
+    fn log_at_its_limit(&self) -> Option<VolumeCheckpointTrigger<'_>> {
+        use std::sync::atomic::Ordering;
+        #[cfg(test)]
+        if LOG_LIMIT_IGNORED.with(std::cell::Cell::get) {
+            return None;
+        }
+        // A store that keeps all rows in memory takes no checkpoint by volume.
+        self.config.resident_memory_bytes_max?;
+        let wal_bytes = self.wal_bytes();
+        let asked_at = self.log_checkpoint_wal_bytes.load(Ordering::Relaxed);
+        // Shorter than when the last checkpoint was asked for: it was cut.
+        let uncut = if wal_bytes < asked_at { 0 } else { asked_at };
+        if uncut != asked_at {
+            self.log_checkpoint_wal_bytes.store(0, Ordering::Relaxed);
+        }
+        if wal_bytes < uncut.saturating_add(self.reader_deferral_wal_bytes_max() / 2)
+            || self.volume_deltas.has_in_flight()
+        {
+            return None;
+        }
+        let collections: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        // Not while a large collection is read or waits for its first
+        // publication, as above: the checkpoint would keep the WAL for it, or
+        // copy it with the writers waiting.
+        if collections.iter().any(|(_, manager)| {
+            manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS
+                && (manager.backing_root_page().unwrap_or(0) == 0 || !manager.backing_is_free())
+        }) {
+            return None;
+        }
+        // The checkpoint writes every collection. It is asked for in the name
+        // of the busiest one.
+        let (_, collection) = collections
+            .into_iter()
+            .map(|(name, manager)| (self.checkpoint_mutations(&name, &manager), name))
+            .max()?;
+        self.log_checkpoint_wal_bytes
+            .store(wal_bytes, Ordering::Relaxed);
+        self.volume_deltas
+            .record_trigger_reason(VolumeTriggerReason::LogLimit, false);
+        Some(VolumeCheckpointTrigger {
+            store: self,
+            collection,
+            first_publication: false,
+            pending_rows: 0,
+            headroom_critical: false,
+            started: false,
+            handed_off: false,
         })
     }
 
@@ -2022,6 +2120,11 @@ impl UnifiedStore {
         self.volume_deltas.telemetry()
     }
 
+    /// How often a checkpoint copied a large collection, by reason.
+    pub(crate) fn checkpoint_whole_copies(&self) -> std::collections::BTreeMap<&'static str, u64> {
+        self.volume_deltas.state.lock().whole_copies.clone()
+    }
+
     pub(crate) fn note_volume_delta_inline_fallback(&self) {
         self.volume_deltas.note_inline_fallback();
     }
@@ -2149,7 +2252,7 @@ impl UnifiedStore {
                         .read()
                         .references
                         .memory_bytes()
-                        >= (self.row_references_limit() / 4) * 3
+                        >= (self.row_references_planned() / 4) * 3
                         || self
                             .checkpoint_row_bound(&name, &manager)
                             .is_none_or(|rows| rows >= writers_wait))
@@ -2711,6 +2814,11 @@ impl UnifiedStore {
             .clamp(16 * 1024, 8 * 1024 * 1024)
     }
 
+    /// Bytes of WAL references from which a checkpoint by volume is due.
+    fn row_references_planned(&self) -> usize {
+        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_PLANNED_BYTES)
+    }
+
     /// Bytes of WAL references kept for the next delta.
     fn row_references_limit(&self) -> usize {
         (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
@@ -2762,7 +2870,7 @@ impl UnifiedStore {
             })
             .sum();
         let skip_row_retention =
-            total_records > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+            total_records > crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
         {
             let mut retained = self.checkpoint_durable_rows.write();
             retained
@@ -2836,7 +2944,7 @@ impl UnifiedStore {
         }
         let limit = self.checkpoint_rows_budget() / 2;
         let skip_row_retention =
-            row_refs.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+            row_refs.len() > crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
         let mut retained = self.checkpoint_durable_rows.write();
         retained.record_dirty_bytes(collection, action_bytes.len() as u64);
         let retained_all_refs = retained
@@ -3472,7 +3580,7 @@ impl UnifiedStore {
         let apply_preencoded = apply_preencoded_raw;
         let (batch_rows_cap, batch_bytes_cap) = if verified_budget >= 8 * 1024 * 1024 {
             (
-                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED,
                 8 * 1024 * 1024,
             )
         } else {
@@ -3657,7 +3765,7 @@ mod tests {
     #[test]
     fn a_delta_takes_fewer_rows_with_more_indexes_and_never_none() {
         const MIB: u64 = 1024 * 1024;
-        let full = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+        let full = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
         assert_eq!(
             DeltaRoom::of(full),
             DeltaRoom {
