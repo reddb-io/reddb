@@ -1634,6 +1634,37 @@ mod tests {
         ));
     }
 
+    /// Two spaces, a line break or a comment between two words change nothing,
+    /// and a word inside a text is no clause.
+    #[test]
+    fn assess_resumability_reads_the_statement_not_its_spaces() {
+        for query in [
+            "SELECT a FROM t ORDER  BY name",
+            "SELECT a FROM t ORDER\nBY name",
+            "SELECT a FROM t ORDER /* by */ BY name",
+            "SELECT a FROM t ORDER BY rid\tDESC",
+            "SELECT a, COUNT (b) FROM t GROUP  BY a",
+            "SELECT COUNT (*) FROM t",
+            "SELECT 1 + COUNT(*) FROM t",
+            "SELECT DISTINCT\na FROM t",
+            "SELECT a FROM t\nJOIN u ON t.id = u.id",
+            "SELECT row_number() OVER\n(ORDER BY a) FROM t",
+            "SELECT a FROM t UNION ALL SELECT a FROM u",
+            "SELECT a FROM (SELECT a FROM t ORDER  BY name) s",
+        ] {
+            assert!(!assess_resumability(query), "{query:?}");
+        }
+        for query in [
+            "SELECT\ta FROM t",
+            "SELECT a FROM t ORDER  BY  rid  ASC  LIMIT 10",
+            "SELECT a FROM t WHERE a = 'x ORDER BY name'",
+            "SELECT a FROM t WHERE a = 'COUNT(1) GROUP BY b'",
+            "SELECT a FROM t -- not ORDER BY name",
+        ] {
+            assert!(assess_resumability(query), "{query:?}");
+        }
+    }
+
     #[test]
     fn lease_registry_records_and_expires_against_ttl() {
         let reg = LeaseRegistry::new();

@@ -25149,6 +25149,68 @@ mod tests {
         coord
     }
 
+    /// What a server remembers for one that joins later doesn't depend on the
+    /// spaces in the statement.
+    #[test]
+    fn a_dropped_table_is_forgotten_and_a_dropped_index_is_not() {
+        let coord = mirror_replica();
+        let runtime = coord.runtime_ref().unwrap();
+        let known = || coord.known_ddl_sqls.read().contains_key("notes");
+        let apply = |sql: &str, shard_column: &str| {
+            let reply = coord.handle_replicate_range_ddl(ClusterDdlSyncRequest {
+                collection: "notes".into(),
+                sql: sql.into(),
+                shard_column: shard_column.into(),
+                origin_node_id: "other".into(),
+            });
+            assert!(reply.ok, "{sql:?}: {}", reply.error);
+        };
+        for (index, table) in [
+            ("DROP INDEX by_word ON notes", "DROP TABLE notes"),
+            ("DROP  INDEX by_word ON notes", "DROP\nTABLE notes"),
+            (
+                "drop/* x */index by_word ON notes",
+                "-- x\nDROP\tTABLE notes",
+            ),
+        ] {
+            apply("CREATE TABLE notes (id INT PRIMARY KEY, word TEXT)", "id");
+            assert!(known());
+            apply("CREATE INDEX by_word ON notes (word) USING HASH", "");
+            // A second time is no fault: the statement can arrive twice.
+            for _ in 0..2 {
+                apply(index, "");
+                assert!(known(), "{index:?}");
+            }
+            for _ in 0..2 {
+                apply(table, "");
+                assert!(!known(), "{table:?}");
+            }
+        }
+
+        let _guard = LocalExecGuard::enter();
+        runtime.execute_query("CREATE QUEUE jobs FANOUT").unwrap();
+        runtime.execute_query("QUEUE GROUP CREATE jobs g").unwrap();
+        let waits = runtime.queue_wait_registry();
+        for seek in [
+            "QUEUE GROUP SEEK jobs g TO EARLIEST",
+            "QUEUE  GROUP\nSEEK jobs g TO EARLIEST",
+        ] {
+            let before = waits.snapshot("", "jobs");
+            let reply = coord.handle_replicate_range_ddl(ClusterDdlSyncRequest {
+                collection: "jobs".into(),
+                sql: seek.into(),
+                shard_column: String::new(),
+                origin_node_id: "other".into(),
+            });
+            assert!(reply.ok, "{seek:?}: {}", reply.error);
+            assert_eq!(
+                waits.wait_until(&before, Instant::now()),
+                crate::runtime::queue_wait_registry::WaitOutcome::Woken,
+                "{seek:?}"
+            );
+        }
+    }
+
     pub(super) fn mirror_row(lsn: u64, epoch: u64) -> ChangeRecord {
         use crate::replication::cdc::change_record_from_entity;
         use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
@@ -29311,6 +29373,43 @@ mod tests {
         assert_eq!(owner_tel.local_reads_coalesced, 0);
         assert_eq!(owner_tel.local_direct, fwd_tel.forward_waves_executed);
 
+        // A read that makes a new id runs for each caller, on both ways.
+        for (node, call) in [
+            (0, "uuidv7()"),
+            (1, "uuidv7()"),
+            (1, "gen_random_uuid ()"),
+            (1, "\"uuidv7\"()"),
+        ] {
+            let sql = format!("SELECT {call} AS fresh FROM b66_fwd WHERE id = 1");
+            let barrier = Arc::new(std::sync::Barrier::new(N_FWD_READERS));
+            let mut readers = Vec::with_capacity(N_FWD_READERS);
+            for _ in 0..N_FWD_READERS {
+                let c = Arc::clone(&coords[node]);
+                let b = Arc::clone(&barrier);
+                let sql = sql.clone();
+                readers.push(tokio::task::spawn_blocking(move || {
+                    b.wait();
+                    (0..ITERS)
+                        .map(|_| {
+                            let res = c
+                                .intercept_query(&sql, &[], None, 0, false)
+                                .expect("read ok")
+                                .expect("intercepted");
+                            res.result.records[0]
+                                .get("fresh")
+                                .expect("fresh id")
+                                .display_string()
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut fresh = HashSet::new();
+            for reader in readers {
+                fresh.extend(reader.await.expect("reader joined"));
+            }
+            assert_eq!(fresh.len(), N_FWD_READERS * ITERS, "node {node}: {sql}");
+        }
+
         for task in servers {
             task.abort();
         }
@@ -32738,7 +32837,7 @@ mod tests {
             }
 
             // 3. DROP INDEX propagates to [0, 0, 0] and preserves known_ddl_sqls for bench_docs.
-            exec(0, "DROP INDEX lookup_doc ON bench_docs").expect("drop index");
+            exec(0, "DROP  INDEX lookup_doc ON bench_docs").expect("drop index");
             assert_eq!(
                 index_counts(),
                 vec![0, 0, 0],

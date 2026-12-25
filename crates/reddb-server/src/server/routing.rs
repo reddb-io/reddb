@@ -6805,6 +6805,27 @@ mod tests {
     }
 
     #[test]
+    fn ndjson_rows_keep_their_order_with_any_space_in_order_by() {
+        let server = fresh_server();
+        ddl(&server, "CREATE TABLE sorted (id INTEGER, name TEXT)");
+        ddl(
+            &server,
+            "INSERT INTO sorted (id, name) VALUES (1, 'c'), (2, 'a'), (3, 'b')",
+        );
+        for by in ["ORDER BY", "ORDER  BY", r"ORDER\nBY", "ORDER /* x */ BY"] {
+            let raw = ndjson_query(&server, &format!("SELECT name FROM sorted {by} name"));
+            let names: Vec<_> = decode_ndjson(&raw)
+                .into_iter()
+                .filter(|line| line.starts_with("{\"row\":"))
+                .collect();
+            assert_eq!(names.len(), 3, "{by}: {names:?}");
+            for (line, name) in names.iter().zip(["a", "b", "c"]) {
+                assert!(line.contains(&format!("\"{name}\"")), "{by}: {names:?}");
+            }
+        }
+    }
+
+    #[test]
     fn ndjson_open_ack_marks_non_resumable_for_aggregation() {
         // Acceptance criterion #1 — aggregations are not resumable.
         let server = fresh_server();
