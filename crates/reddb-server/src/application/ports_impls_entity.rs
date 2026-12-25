@@ -3350,6 +3350,8 @@ impl RedDBRuntime {
         } = input;
         let db = self.db();
         let store = db.store();
+        let _late_fence =
+            self.fence_for_new_constraint(&collection, &store, branch_locks.is_some());
         let Some(_) = store.get_collection(&collection) else {
             return Err(crate::RedDBError::NotFound(format!(
                 "collection not found: {collection}"
@@ -3431,6 +3433,8 @@ impl RedDBRuntime {
             .collection_topology_lock(&input.collection);
         let topology_guard = topology_lock.read();
         let store = self.db().store();
+        let _late_fence =
+            self.fence_for_new_constraint(&input.collection, &store, branch_locks.is_some());
         // Snapshot row fields before delete so we can mirror the removal
         // into every secondary index. The fetch is best-effort: if the
         // entity is already gone, the delete below is a no-op anyway.

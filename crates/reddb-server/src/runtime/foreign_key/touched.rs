@@ -212,6 +212,8 @@ impl RedDBRuntime {
         removed: &[EntityId],
     ) -> RedDBResult<()> {
         if !self.participates_in_foreign_key(table) || self.importing_dump(table) {
+            #[cfg(test)]
+            reached(PausePoint::Unreferenced);
             return Ok(());
         }
         let catalog = self.db().contract_cache_map();
@@ -355,6 +357,46 @@ impl RedDBRuntime {
         let touched = transactions.entry(current_connection_id()).or_default();
         for change in changes {
             touched.add(self, change);
+        }
+    }
+
+    /// The new table `child` refers to its parents from now on. A transaction
+    /// that has already taken rows from them kept no keys, so its `COMMIT`
+    /// checks every row.
+    ///
+    /// The caller holds the topologies of the parents. A statement holds one
+    /// while it changes rows, and `COMMIT` before it looks for these keys.
+    pub(in crate::runtime) fn check_open_changes_at_commit(&self, child: &str) {
+        let Some(contract) = self.db().collection_contract_arc(child) else {
+            return;
+        };
+        for key in keys(&contract) {
+            let of_parent = |table: &String| key.ref_table.as_ref() == Some(table);
+            let mut writers = HashSet::new();
+            for (connection, rows) in self.inner.pending_tombstones.read().iter() {
+                if rows.iter().any(|(table, ..)| of_parent(table)) {
+                    writers.insert(*connection);
+                }
+            }
+            for (connection, rows) in self.inner.pending_versioned_updates.read().iter() {
+                if rows.iter().any(|(table, ..)| of_parent(table)) {
+                    writers.insert(*connection);
+                }
+            }
+            let mut transactions = self.inner.touched_foreign_keys.lock();
+            for connection in writers {
+                transactions
+                    .entry(connection)
+                    .or_default()
+                    .by_constraint
+                    .insert(
+                        (child.to_owned(), key.name.clone()),
+                        Touched {
+                            keys: Keys::new(),
+                            whole: true,
+                        },
+                    );
+            }
         }
     }
 
