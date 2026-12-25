@@ -2687,7 +2687,7 @@ pub struct IndexStore {
     lifecycle_transition: Mutex<()>,
     // Keep identities stable across DROP/recreate, including queued writers.
     // The memory sampler never takes a topology lock.
-    topology: RwLock<HashMap<String, std::sync::Arc<RwLock<()>>>>,
+    topology: RwLock<HashMap<String, super::lock_order::CollectionTopology>>,
     indexed_mutations_active: AtomicUsize,
     indexed_mutation_generation: AtomicU64,
     // Per-collection view of the same interval. A collection's secondary
@@ -3291,17 +3291,19 @@ impl IndexStore {
 
     /// Shared across row admission and maintenance; exclusive across topology
     /// changes, including the snapshot used to backfill. Release before events.
-    /// Lock order: row constraint -> topology -> reservation -> storage/index.
-    pub(crate) fn collection_topology_lock(&self, collection: &str) -> std::sync::Arc<RwLock<()>> {
+    /// See `lock_order` for what may be held when taking it.
+    pub(crate) fn collection_topology_lock(
+        &self,
+        collection: &str,
+    ) -> super::lock_order::CollectionTopology {
         if let Some(lock) = self.topology.read().get(collection) {
-            return std::sync::Arc::clone(lock);
+            return lock.clone();
         }
-        std::sync::Arc::clone(
-            self.topology
-                .write()
-                .entry(collection.to_string())
-                .or_insert_with(|| std::sync::Arc::new(RwLock::new(()))),
-        )
+        self.topology
+            .write()
+            .entry(collection.to_string())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn has_uuid_columns(&self, collection: &str) -> bool {
