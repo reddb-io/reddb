@@ -52,7 +52,7 @@ copied. Nonempty logical WAL, replication slot or audit files, operational segme
 files are refused because this operation cannot verify them. The compaction qualification boundaries below
 also apply. Allocated pages that nothing names are left out, because all rows
 were verified without them; `lost_pages` says how many. Recovery refuses such a
-page if it is damaged, or a Vault or metadata page. A failed attempt may leave a
+page if it is damaged, or a Vault page. A failed attempt may leave a
 diagnostic directory but will not publish the output file.
 
 For a legacy paged store with no cross references or physical metadata, the
@@ -131,7 +131,7 @@ records are accepted only if the recovered entity contains the exact vector;
 validated turbo snapshots up to 64 MiB are discarded as rebuildable caches.
 Recovery refuses missing or mismatched vector entities, unsupported support
 files, malformed deltas and pages without an owner that are damaged, or Vault
-or metadata pages. Other pages without an owner are left out; `lost_pages` says
+pages. Other pages without an owner are left out; `lost_pages` says
 how many. Records already
 lost before recovery cannot be reconstructed from the WAL. Supported physical metadata
 is verified and copied with its sidecars, and saved Vaults must authenticate

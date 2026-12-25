@@ -3376,6 +3376,7 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         PageType::ColumnBlock,
         PageType::BTreeLeaf,
         PageType::Overflow,
+        PageType::NativeMeta,
     ] {
         let page = pager.allocate_page(kind).unwrap();
         pager.write_page(page.page_id(), page).unwrap();
@@ -3384,9 +3385,9 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     drop(pager);
     let recovered = directory.path().join("recovered-without-lost-pages");
     let report = salvage_paged_indexes(&source, &recovered).expect("lost pages are left out");
-    assert_eq!(report.lost_pages, 3);
+    assert_eq!(report.lost_pages, 4);
     let saved = std::fs::read_to_string(recovered.join("salvage.json")).expect("loss report");
-    assert!(saved.contains("\"lost_pages\":3"), "{saved}");
+    assert!(saved.contains("\"lost_pages\":4"), "{saved}");
     let checked = scrub_paged(&recovered.join("source.rdb")).expect("scrub");
     assert_eq!(checked.unclassified_pages, 0);
 
