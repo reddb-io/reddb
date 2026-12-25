@@ -26,6 +26,7 @@ mod json_writers;
 pub(super) mod lateral;
 #[cfg(test)]
 mod named_columns_tests;
+pub(super) mod ordered_end;
 mod row_stream;
 pub(crate) mod table;
 mod vector;
