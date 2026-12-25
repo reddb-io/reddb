@@ -213,6 +213,10 @@ fn every_caller_gets_the_answer_of_the_full_executor() {
 
     // Rights by role and grant.
     let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
+    assert!(pair.takes_short_way(ANN, ADD, &one), "ann has the role");
+    let new = [60, 1, 1].map(Value::Integer);
+    assert!(pair.takes_short_way(ANN, INSERT, &new), "ann has the role");
+    assert!(!pair.takes_short_way(BOB, ADD, &one), "bob may only read");
     pair.compare_all("before the first grant");
     for sql in [
         "GRANT UPDATE ON TABLE t TO bob",
@@ -314,6 +318,115 @@ fn a_change_of_rights_counts_on_the_next_write() {
         }
         pair.compare_all(change[0]);
     }
+}
+
+/// A client keeps the token of a prepared INSERT, and the server shares the
+/// plan behind it between callers.
+#[test]
+fn a_prepared_insert_asks_for_the_rights_of_each_caller() {
+    let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
+    for sql in [
+        "GRANT INSERT ON TABLE t TO ann",
+        "GRANT SELECT ON TABLE t TO bob",
+    ] {
+        pair.setup(Some(ROOT), sql);
+    }
+    let runtime = &pair.0[0];
+    let prepare = |caller| {
+        with_snapshot_bundle(&bundle(caller), || {
+            runtime
+                .resolve_prepared_fast_insert_token(INSERT)
+                .expect("token")
+                .1
+        })
+    };
+    let rows = || {
+        let count = runtime.execute_query("SELECT id FROM t").expect("rows");
+        count.result.records.len()
+    };
+    let token = prepare(ROOT);
+    let send = |caller, id| {
+        let values = [id, 1, 1].map(Value::Integer);
+        with_snapshot_bundle(&bundle(caller), || {
+            runtime.try_execute_prepared_fast_insert_token(&*token, &values)
+        })
+        .map(|answer| answer.expect("insert"))
+    };
+    assert_eq!(send(ROOT, 10), Some(1));
+    assert_eq!(rows(), 3);
+    assert_eq!(send(BOB, 11), None);
+    // The key exists already, and bob does not learn it.
+    assert_eq!(send(BOB, 10), None);
+    assert_eq!(rows(), 3);
+    assert_eq!(send(ANN, 12), Some(1));
+    assert_eq!(rows(), 4);
+    pair.setup(Some(ROOT), "REVOKE INSERT ON TABLE t FROM ann");
+    assert_eq!(send(ANN, 13), None);
+    assert_eq!(rows(), 4);
+}
+
+#[test]
+fn a_caller_with_a_tenant_goes_to_the_full_executor() {
+    let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
+    for runtime in &pair.0 {
+        let store = runtime.auth_store().expect("users");
+        store
+            .create_user_in_tenant(Some("acme"), "eve", "password", Role::Write)
+            .expect("user");
+    }
+    let writes = |id| {
+        [
+            (ADD, vec![Value::Integer(1)]),
+            (INSERT, [id, 1, 1].map(Value::Integer).to_vec()),
+        ]
+    };
+    for (sql, params) in writes(60) {
+        assert!(pair.takes_short_way(ANN, sql, &params), "{sql}");
+    }
+
+    // A user of a tenant, an unknown one, and a session inside a tenant.
+    let of_tenant = SnapshotBundle {
+        auth: Some(("eve".to_string(), Role::Write)),
+        auth_principal: Some(UserId::scoped("acme", "eve")),
+        tenant: Some("acme".to_string()),
+        ..bundle(ANN)
+    };
+    let without_session_tenant = SnapshotBundle {
+        tenant: None,
+        ..of_tenant.clone()
+    };
+    let unknown = SnapshotBundle {
+        auth_principal: None,
+        ..bundle(ANN)
+    };
+    let inside = SnapshotBundle {
+        tenant: Some("acme".to_string()),
+        ..bundle(ANN)
+    };
+    let used = || FAST_PARAM_UPDATE_HITS.get() + fast_param_insert_test_counters().0;
+    let before = used();
+    for (number, caller) in [of_tenant, without_session_tenant, unknown, inside]
+        .iter()
+        .enumerate()
+    {
+        for (sql, params) in writes(70 + number as i64) {
+            with_snapshot_bundle(caller, || pair.run(None, sql, &params)).ok();
+        }
+    }
+    // The same through the statement.
+    with_snapshot_bundle(&bundle(ROOT), || {
+        for runtime in &pair.0 {
+            runtime.execute_query("SET TENANT 'acme'").expect("tenant");
+        }
+        for (sql, params) in writes(80) {
+            pair.run(None, sql, &params).ok();
+        }
+        for runtime in &pair.0 {
+            runtime.execute_query("RESET TENANT").expect("tenant");
+        }
+    });
+    assert_eq!(used(), before);
+    pair.rows();
 }
 
 /// Calls `run` as another connection.

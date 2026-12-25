@@ -362,10 +362,11 @@ thread_local! {
     #[cfg(test)]
     static FAST_PARAM_INSERT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// This thread sends its one-row writes to the full executor.
+    #[cfg(test)]
     pub(crate) static SHORT_WRITES_OFF: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    #[cfg(test)]
     /// One-row UPDATEs that this thread ran on the short way.
+    #[cfg(test)]
     pub(crate) static FAST_PARAM_UPDATE_HITS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
     #[cfg(test)]
@@ -2041,7 +2042,7 @@ impl RedDBRuntime {
         }
         self.fast_path_session_is_plain(conn_id)
             && super::execution_context::current_auth_principal()
-                .is_none_or(|user| user.tenant.is_none())
+                .is_some_and(|user| user.tenant.is_none())
     }
 
     /// Whether the caller may run `statement`, a write to `table`, on the short
