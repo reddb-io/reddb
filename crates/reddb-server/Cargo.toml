@@ -226,9 +226,6 @@ harness = false
 [dev-dependencies]
 # Criterion benchmark harness for blob_cache_bench (#190).
 criterion = { version = "0.8", features = ["html_reports"] }
-# Used by `tests/compile_fail.rs` to assert that misuse of
-# `LeaseStore::new` (passing a non-CAS backend) fails to compile.
-trybuild = "1"
 # OAuth-JWT end-to-end smoke uses `jsonwebtoken` to mint + decode RS256
 # tokens; it is now a normal dependency (see `[dependencies]`, used by
 # `auth::browser_token`) so it no longer needs a dev-dependency entry.
