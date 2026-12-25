@@ -3389,6 +3389,8 @@ mod tests {
     const LATER_FIRST: i64 = 33_000;
     const LATER_ONE_STATEMENT: i64 = 17_000;
     const LATER_MEANWHILE: i64 = 24_000;
+    /// All of them, less the ten that are deleted meanwhile.
+    const LATER_ROWS: i64 = LATER_FIRST + LATER_ONE_STATEMENT + LATER_MEANWHILE - 10;
 
     /// A table with a first copy, and more changed rows since than the journal
     /// holds: the next checkpoint copies it too.
@@ -3447,19 +3449,20 @@ mod tests {
         })
     }
 
+    fn count_later(rt: &RedDBRuntime, filter: &str) -> Option<Value> {
+        let answer = rt
+            .execute_query(&format!("SELECT COUNT(*) AS c FROM later{filter}"))
+            .expect("count");
+        answer.result.records[0].get("c").cloned()
+    }
+
     fn assert_later_rows(path: &std::path::Path, stopped: &'static str) {
         let reopened = open_disk_runtime(path);
-        let count = |filter: &str| {
-            let answer = reopened
-                .execute_query(&format!("SELECT COUNT(*) AS c FROM later{filter}"))
-                .expect("count");
-            answer.result.records[0].get("c").cloned()
-        };
-        let rows = LATER_FIRST + LATER_ONE_STATEMENT + LATER_MEANWHILE - 10;
+        let count = |filter: &str| count_later(&reopened, filter);
         for look in 0..2 {
             assert_eq!(
                 count(""),
-                Some(Value::Integer(rows)),
+                Some(Value::Integer(LATER_ROWS)),
                 "{stopped}, look {look}"
             );
             assert_eq!(count(" WHERE grp = 99"), Some(Value::Integer(10)));
@@ -3891,11 +3894,27 @@ mod tests {
                         std::process::exit(193);
                     }
                 });
-                if at_pass.is_none() {
-                    std::env::set_var(&stop, "1");
+                if at_pass.is_some() {
+                    rt.checkpoint().expect("checkpoint");
+                    panic!("the checkpoint did not stop at {stop}");
                 }
-                rt.checkpoint().expect("checkpoint");
+                let store = rt.db().store();
+                let prepared = store
+                    .prepare_paced_primary(32 * 1024 * 1024)
+                    .expect("prepare_paced_primary");
                 drop(hook);
+                assert!(prepared.as_ref().is_some_and(|p| p.get("later").is_some()));
+                assert_eq!(count_later(&rt, ""), Some(Value::Integer(LATER_ROWS)));
+                // Only now: each batch of the copy publishes a catalog as well,
+                // the first of them before the rows above were written.
+                std::env::set_var(&stop, "1");
+                let _ = store.persist_checkpoint(
+                    false,
+                    prepared.as_ref(),
+                    super::super::checkpoint_delta::ReaderDeferral::Never,
+                    None,
+                    &HashMap::new(),
+                );
                 panic!("the checkpoint did not stop at {stop}");
             });
             return;
