@@ -503,7 +503,8 @@ impl RedDBRuntime {
         } else {
             self.execute_query("BEGIN")?;
         }
-        let result = execute().and_then(|result| {
+        let result = super::row_reservation::undone_on_error(|| {
+            let result = execute()?;
             self.validate_foreign_key_changes(None, &[], &[])?;
             Ok(result)
         });

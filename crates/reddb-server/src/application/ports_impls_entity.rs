@@ -3270,10 +3270,11 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Update])?;
-        let _indexed_mutation = self.begin_row_mutation(&input.collection);
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
         self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
+        let reservation = self.reserve_row(&input.collection, input.id)?;
+        let _indexed_mutation = self.begin_row_mutation(&input.collection);
         let branch_locks = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
         .then(|| self.locks_to_change(&input.collection));
@@ -3300,7 +3301,7 @@ impl RedDBRuntime {
                 "collection not found: {collection}"
             )));
         };
-        let _held = self.hold_row(&collection, id)?;
+        let _held = self.hold_row(&collection, id, reservation)?;
         let (entity, _snapshot) = self.held_mutation_target(
             &collection,
             id,
@@ -3351,6 +3352,10 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Delete])?;
+        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
+        self.refuse_write_to_a_view(&input.collection)?;
+        self.check_legacy_uuid_writable(&input.collection)?;
+        let reservation = self.reserve_row(&input.collection, input.id)?;
         // A rejected row goes away at once, and no list of old versions has it.
         let _indexed_mutation = if reviewed.is_some() {
             self.index_store_ref()
@@ -3358,9 +3363,6 @@ impl RedDBRuntime {
         } else {
             self.begin_row_mutation(&input.collection)
         };
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
-        self.refuse_write_to_a_view(&input.collection)?;
-        self.check_legacy_uuid_writable(&input.collection)?;
         let branch_locks = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
         .then(|| self.locks_to_change(&input.collection));
@@ -3378,7 +3380,7 @@ impl RedDBRuntime {
         // Snapshot row fields before delete so we can mirror the removal
         // into every secondary index. The fetch is best-effort: if the
         // entity is already gone, the delete below is a no-op anyway.
-        let held = self.hold_row(&input.collection, input.id)?;
+        let held = self.hold_row(&input.collection, input.id, reservation)?;
         let (entity, _snapshot) = self.held_mutation_target(
             &input.collection,
             input.id,

@@ -592,6 +592,7 @@ impl RedDBRuntime {
     }
 
     pub(super) fn note_table_write_with_ranges(&self, table: &str, native_row_update: bool) {
+        super::row_reservation::statement_has_changed();
         // Skip the write lock when the table is already marked
         // dirty. With single-row UPDATEs in a loop this used to
         // grab the planner_dirty_tables write lock N times even
