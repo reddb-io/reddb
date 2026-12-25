@@ -18,11 +18,13 @@ struct CacheState {
     generation: u64,
     contracts: Option<Arc<ContractMap>>,
     foreign_key_tables: Option<HashSet<String>>,
+    any_graph_rules: Option<bool>,
 }
 
 impl CacheState {
     fn advance_generation(&mut self) {
         self.foreign_key_tables = None;
+        self.any_graph_rules = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -160,6 +162,31 @@ impl CollectionContractCache {
             let result = contains(&tables);
             state.foreign_key_tables = Some(tables);
             return result;
+        }
+    }
+
+    /// Whether any graph has rules for its nodes and edges. Every `COMMIT` asks,
+    /// so the answer is kept until a definition changes. `bypass_if_contended`
+    /// is the one of [`Self::get_or_load_or_bypass`].
+    pub fn has_graph_rules_or_bypass(
+        &self,
+        bypass_if_contended: bool,
+        mut load: impl FnMut() -> Vec<CollectionContract>,
+    ) -> bool {
+        loop {
+            if let Some(any) = self.state.read().any_graph_rules {
+                return any;
+            }
+            self.get_or_load_or_bypass(bypass_if_contended, &mut load);
+            let mut state = self.state.write();
+            let Some(contracts) = state.contracts.as_ref() else {
+                continue;
+            };
+            let any = contracts
+                .values()
+                .any(|contract| contract.graph_contract.is_some());
+            state.any_graph_rules = Some(any);
+            return any;
         }
     }
 

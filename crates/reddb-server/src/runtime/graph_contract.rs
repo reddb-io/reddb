@@ -144,7 +144,7 @@ impl RedDBRuntime {
                 .epochs
                 .insert(branch.writer_epoch, context.snapshot.clone());
         }
-        for contract in self.db().collection_contracts() {
+        for contract in self.db().contract_cache_map().values() {
             if let Some(graph) = &contract.graph_contract {
                 self.validate_graph_projection(&contract.name, graph, &context, &[], &[])?;
             }
