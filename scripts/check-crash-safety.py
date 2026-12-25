@@ -1066,7 +1066,7 @@ class Main:
         if sum(p["kind"] == kind for p in self.problems) <= 5:
             print(f"!! round {self.round}: {kind}: {text}", flush=True)
 
-    def load(self, epoch, server, seconds, kill):
+    def load(self, epoch, server, seconds, kill, aim=True):
         """All clients work until `kill` ends the server, or until they are told to stop."""
         self.stop.clear()
         target = server.target()
@@ -1075,7 +1075,7 @@ class Main:
         for i, pipe in enumerate(self.pipes):
             pipe.send((target, epoch.states[i * share:(i + 1) * share], f"{self.options.seed}/{self.round}"))
         time.sleep(seconds)
-        if self.rng.random() < (0.65 if self.big else 0.4):
+        if aim and self.rng.random() < (0.65 if self.big else 0.4):
             # So that the end falls into a checkpoint. Others start by themselves.
             at, end = server.log.stat().st_size, time.monotonic() + 15
             threading.Thread(target=self.checkpoint, args=(target,), daemon=True).start()
@@ -1174,6 +1174,10 @@ class Main:
             if replica:
                 replica.launch()
                 replica.wait_ready().close()
+            if self.options.seconds:
+                line.close()
+                self.load(epoch, server, self.options.seconds, self.stop.set, aim=False)
+                line = server.wait_ready()
             end = self.killed() + kills
             while self.killed() < end:
                 self.round += 1
@@ -1241,7 +1245,10 @@ class Main:
         o, number, started = self.options, 0, time.monotonic()
         print(f"seed {o.seed}, case {o.case}, {o.kills} kills, {CLIENTS} clients", flush=True)
         try:
-            while self.killed() < o.kills and number < o.kills and not self.broken:
+            if o.seconds:
+                self.epoch(0, 0)
+                print(f"server on {self.busy[0]:.1f} cores", flush=True)
+            while not o.seconds and self.killed() < o.kills and number < o.kills and not self.broken:
                 self.epoch(number, min(25, o.kills - self.killed()))
                 number += 1
                 if len({p["round"] for p in self.problems}) >= o.enough:
@@ -1278,6 +1285,7 @@ def main():
     parser.add_argument("--dir", default="crash-safety")
     parser.add_argument("--env", action="append", default=[], help="NAME=value for the server")
     parser.add_argument("--preload", help="a library that the server loads first, to check this check")
+    parser.add_argument("--seconds", type=float, default=0, help="only this load, without a kill, to see how long the answers take")
     parser.add_argument("--rows", type=int, default=200_000, help="rows of `big` before the first kill")
     parser.add_argument("--enough", type=int, default=10, help="stop after this many rounds with a problem")
     parser.add_argument("--must-find", action="store_true",
