@@ -3853,6 +3853,11 @@ impl RedDBRuntime {
             ));
         }
 
+        // The rows are read again under their locks, so they may change while
+        // this waits.
+        let _large = autocommit_table_update
+            .then(|| self.index_store_ref().admit_large(ids_to_update.len()))
+            .flatten();
         // Cover the interval from post-image preparation through storage and
         // secondary-index publication. Target selection above remains indexed.
         let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);

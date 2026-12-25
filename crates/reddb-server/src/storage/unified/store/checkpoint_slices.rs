@@ -111,21 +111,22 @@ thread_local! {
 impl UnifiedStore {
     /// Write the large deltas of this store into their bases. Whatever is left
     /// out, and everything when the slices stop early, is written by the
-    /// checkpoint that follows.
-    pub(crate) fn publish_deltas_in_slices(&self) -> Result<(), StoreError> {
+    /// checkpoint that follows. Answers whether anything was written.
+    pub(crate) fn publish_deltas_in_slices(&self) -> Result<bool, StoreError> {
         let (Some(pager), Some(commit)) = (self.pager.as_ref(), self.commit.as_ref()) else {
-            return Ok(());
+            return Ok(false);
         };
         if self.is_read_only() || self.config.resident_memory_bytes_max.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         // Writers of a caller that holds them would wait for every slice.
         if self.vault_publication_lock.is_owned_by_current_thread() {
-            return Ok(());
+            return Ok(false);
         }
         let _alone = self.volume_deltas.one_writes_slices.lock();
         let mut names = self.list_collections();
         names.sort_unstable();
+        let mut any = false;
         for _ in 0..ROUNDS_MAX {
             let mut written = false;
             for name in &names {
@@ -136,11 +137,12 @@ impl UnifiedStore {
                     written |= self.publish_passes(pager, commit, name, &manager)? > 0;
                 }
             }
+            any |= written;
             if !written {
                 break;
             }
         }
-        Ok(())
+        Ok(any)
     }
 
     fn publish_passes(

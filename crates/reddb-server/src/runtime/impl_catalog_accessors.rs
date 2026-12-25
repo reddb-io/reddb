@@ -303,6 +303,7 @@ impl RedDBRuntime {
         // Scans of the tables this checkpoint will write are waited for here,
         // while nobody waits on the checkpoint. A caller that already holds
         // the publication lock has others waiting on it and does not wait.
+        let mut last_pass = None;
         if !store.vault_publication_lock.is_owned_by_current_thread() {
             // A read is stopped at the store's limit on its duration: a wait
             // a little longer than that outlasts every scan there is.
@@ -328,9 +329,20 @@ impl RedDBRuntime {
             checkpoint_phase(started, "wait_for_readers");
             store.await_readers_of_changed_collections(patience);
             // Writers went on meanwhile.
-            store.publish_deltas_in_slices().map_err(|error| {
-                RedDBError::Engine(format!("checkpoint slices failed: {error}"))
-            })?;
+            let in_slices = || {
+                store.publish_deltas_in_slices().map_err(|error| {
+                    RedDBError::Engine(format!("checkpoint slices failed: {error}"))
+                })
+            };
+            if in_slices()? || self.index_store_ref().large_statement_runs() {
+                // One statement of many rows is more than a pass leaves, and
+                // the gate would wait for its end with everybody outside.
+                checkpoint_phase(started, "last_pass");
+                last_pass = self.index_store_ref().begin_last_pass();
+                if last_pass.is_some() {
+                    in_slices()?;
+                }
+            }
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
@@ -356,6 +368,8 @@ impl RedDBRuntime {
             drop(publication);
             drop(admission);
         };
+        // The gate keeps them out now.
+        drop(last_pass);
         let lock_wait_us = lock_wait.as_micros() as u64;
         let lock_hold_started = std::time::Instant::now();
         checkpoint_phase(started, "snapshot_indexes");

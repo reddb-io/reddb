@@ -2731,6 +2731,14 @@ const CHECKPOINT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from
 /// goes ahead as it did without one.
 const MUTATION_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a statement of many rows waits for the last pass of a checkpoint,
+/// and the checkpoint for the statements of many rows. Either goes ahead then.
+const LARGE_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// An `UPDATE` of more rows than this is one of many rows: the time to publish
+/// them, and to write them into the trees, is one that others notice.
+const LARGE_STATEMENT_ROWS: usize = 512;
+
 thread_local! {
     /// How many admissions this thread holds. A statement nests them.
     static MUTATION_ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2766,6 +2774,10 @@ struct CheckpointGate {
 struct CheckpointGateState {
     mutations: usize,
     checkpoint: bool,
+    /// Statements of many rows that have their rows and are not done.
+    large: usize,
+    /// A checkpoint writes what is left before it closes the gate.
+    last_pass: bool,
 }
 
 impl CheckpointGate {
@@ -2826,6 +2838,74 @@ impl CheckpointGate {
             gate: std::sync::Arc::clone(self),
             _same_thread: std::marker::PhantomData,
         })
+    }
+}
+
+impl CheckpointGate {
+    /// Before the statement locks a row: whoever wants one of its rows would
+    /// wait as long as it does. The same threads as in `admit_mutation` never
+    /// wait.
+    fn admit_large(self: &std::sync::Arc<Self>, wait: std::time::Duration) -> LargeAdmission {
+        let waits = MUTATION_ADMISSIONS.with(|held| held.get() == 0)
+            && !HOLDS_CHECKPOINT_GATE.with(std::cell::Cell::get)
+            && !publication_fence::any_held_by_this_thread();
+        let deadline = std::time::Instant::now() + wait;
+        let mut state = self.state.lock();
+        while waits && state.last_pass {
+            if self.changed.wait_until(&mut state, deadline).timed_out() {
+                break;
+            }
+        }
+        state.large += 1;
+        drop(state);
+        LargeAdmission(std::sync::Arc::clone(self))
+    }
+
+    /// `None` when another checkpoint has it, or when this thread holds what a
+    /// statement of many rows may need to end.
+    fn begin_last_pass(self: &std::sync::Arc<Self>, wait: std::time::Duration) -> Option<LastPass> {
+        if MUTATION_ADMISSIONS.with(|held| held.get() != 0)
+            || publication_fence::any_held_by_this_thread()
+        {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + wait;
+        let mut state = self.state.lock();
+        if state.last_pass {
+            return None;
+        }
+        state.last_pass = true;
+        while state.large != 0 {
+            if self.changed.wait_until(&mut state, deadline).timed_out() {
+                break;
+            }
+        }
+        drop(state);
+        Some(LastPass(std::sync::Arc::clone(self)))
+    }
+}
+
+/// A statement of many rows, from before its first row lock to its end.
+pub(crate) struct LargeAdmission(std::sync::Arc<CheckpointGate>);
+
+impl Drop for LargeAdmission {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.large = state.large.saturating_sub(1);
+        if state.large == 0 {
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+/// No other statement of many rows starts to change rows. Those of a few rows
+/// go on.
+pub(crate) struct LastPass(std::sync::Arc<CheckpointGate>);
+
+impl Drop for LastPass {
+    fn drop(&mut self) {
+        self.0.state.lock().last_pass = false;
+        self.0.changed.notify_all();
     }
 }
 
@@ -3059,6 +3139,22 @@ impl IndexStore {
     pub(crate) fn admit_checkpoint(&self) -> Option<CheckpointAdmission> {
         self.checkpoint_gate
             .admit_checkpoint(CHECKPOINT_ADMISSION_WAIT)
+    }
+
+    /// The turn of an `UPDATE` of `rows` rows that has not locked any of them.
+    pub(crate) fn admit_large(&self, rows: usize) -> Option<LargeAdmission> {
+        (rows > LARGE_STATEMENT_ROWS)
+            .then(|| self.checkpoint_gate.admit_large(LARGE_ADMISSION_WAIT))
+    }
+
+    pub(crate) fn large_statement_runs(&self) -> bool {
+        self.checkpoint_gate.state.lock().large != 0
+    }
+
+    /// The statements of many rows end, and no other starts: what is left of
+    /// a delta after this is small.
+    pub(crate) fn begin_last_pass(&self) -> Option<LastPass> {
+        self.checkpoint_gate.begin_last_pass(LARGE_ADMISSION_WAIT)
     }
 
     #[cfg(test)]
