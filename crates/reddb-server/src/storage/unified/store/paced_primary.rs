@@ -1749,6 +1749,13 @@ impl UnifiedStore {
         #[cfg(test)]
         super::impl_pages::note_staged_copy(&candidate.collection);
 
+        struct Took(std::time::Instant, String);
+        impl Drop for Took {
+            fn drop(&mut self) {
+                tracing::info!(target: "reddb::diag", collection = %self.1, ms = self.0.elapsed().as_millis() as u64, "DIAG table copied");
+            }
+        }
+        let _took = Took(std::time::Instant::now(), candidate.collection.clone());
         // Collect only resident EntityIds off-lock (8 bytes per dirty row)
         // instead of buffering all serialized row payloads in RAM.
         let mut resident_ids: Vec<EntityId> = Vec::new();
@@ -2034,7 +2041,15 @@ impl UnifiedStore {
         let commit = self.commit.as_ref().expect("logged checkpoint");
         let pager = self.pager.as_ref().expect("paged checkpoint");
         // No page gets ahead of the log of the rows in it.
+        let diag = || -> Vec<u64> {
+            reddb_engine::storage::pager::DIAG
+                .iter()
+                .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+                .collect()
+        };
+        let (began, before) = (std::time::Instant::now(), diag());
         commit.force_sync().map_err(StoreError::Io)?;
+        let synced = began.elapsed().as_millis() as u64;
         let epoch = match self.volume_deltas.resume_prewrite_streaming() {
             Some(epoch) => epoch,
             None => {
@@ -2077,7 +2092,9 @@ impl UnifiedStore {
             epoch,
             complete: false,
         };
+        let started = began.elapsed().as_millis() as u64;
         change()?;
+        let changed = began.elapsed().as_millis() as u64;
         // The next catalog names them, so that their pages come back if this
         // preparation is not used.
         for tree in trees {
@@ -2089,7 +2106,12 @@ impl UnifiedStore {
         drop(running);
         // A smaller cache writes pages itself, and leaves their sync to others.
         let keep = STAGED_PAGES_IN_MEMORY_MAX.min(pager.cache_target() / 4);
-        self.write_back_staged_pages(keep)
+        let dirty = pager.dirty_page_count();
+        let done = self.write_back_staged_pages(keep);
+        let all = began.elapsed().as_millis() as u64;
+        let d: Vec<u64> = diag().iter().zip(&before).map(|(a, b)| a - b).collect();
+        tracing::info!(target: "reddb::diag", log_sync_ms = synced, epoch_ms = started - synced, change_ms = changed - started, back_ms = all - changed, dirty, left = pager.dirty_page_count(), keep, cache = pager.cache_target(), segments_mb = self.segment_memory_bytes() / 1_000_000, "DIAG batch: ownership_us, lock_us, direct, direct_us, guarded, guarded_us, evictions, evictions_us {d:?}");
+        done
     }
 
     /// Bring pages of the copy to the disk, a few at a time, until at most

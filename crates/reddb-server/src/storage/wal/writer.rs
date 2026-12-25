@@ -36,11 +36,25 @@ impl<F: VfsFile> WalGroupSync<F> {
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
-        match self.method {
+        let began = std::time::Instant::now();
+        let done = match self.method {
             WalSyncMethod::WriteThrough => Ok(()),
             WalSyncMethod::Data => self.sync_handle.sync_data(),
             WalSyncMethod::All => self.sync_handle.sync_all(),
+        };
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SYNCS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let us = began.elapsed().as_micros() as u64;
+        SYNCS[0].fetch_add(1, Relaxed);
+        SYNCS[1].fetch_add(us, Relaxed);
+        SYNCS[2].fetch_max(us, Relaxed);
+        let second = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_secs());
+        if SYNCS[3].swap(second, Relaxed) != second {
+            tracing::info!(target: "reddb::diag", syncs = SYNCS[0].swap(0, Relaxed), us = SYNCS[1].swap(0, Relaxed), longest_us = SYNCS[2].swap(0, Relaxed), "DIAG log syncs of a second");
         }
+        done
     }
 }
 

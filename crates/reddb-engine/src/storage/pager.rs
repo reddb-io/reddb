@@ -59,6 +59,12 @@ pub struct ExtentId {
     pub n_pages: u32,
 }
 
+/// us and counts: ownership flush, publication and file lock, direct pages, us, guarded pages, us, evictions, us.
+pub static DIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+fn diag(at: usize, n: u64) {
+    DIAG[at].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl std::fmt::Display for PagerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1169,7 +1175,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         page: Page,
         pending_page: Option<u32>,
     ) -> Result<(), PagerError> {
-        self.write_evicted_dirty_page_batch(page, pending_page)?;
+        let began = std::time::Instant::now();
+        let done = self.write_evicted_dirty_page_batch(page, pending_page);
+        diag(6, 1);
+        diag(7, began.elapsed().as_micros() as u64);
+        done?;
         self.evictions_written
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -3118,7 +3128,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only {
             return Err(PagerError::ReadOnly);
         }
+        let began = std::time::Instant::now();
         self.record_ownership(|wal| wal.flush_page_ownership())?;
+        diag(0, began.elapsed().as_micros() as u64);
+        let began = std::time::Instant::now();
         // Keep the file locked through staging, home writes and clearing so
         // another page writer cannot interleave with a protected batch.
         let _publication = self
@@ -3127,6 +3140,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .map_err(|_| PagerError::LockPoisoned)?;
         let mut file = self.file_write()?;
         self.ensure_writeback_available()?;
+        diag(1, began.elapsed().as_micros() as u64);
         let result: Result<(), PagerError> = (|| {
             let mut staged = self
                 .staged_pages
@@ -3161,6 +3175,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                         guarded.push((*id, page));
                     }
                 }
+                diag(2, direct.len() as u64);
+                diag(4, guarded.len() as u64);
+                let began = std::time::Instant::now();
                 {
                     let mut scratch = self.unpublished_write_buf.lock();
                     pager_io::write_unpublished_pages_with_buf(&mut *file, &direct, &mut scratch)?;
@@ -3169,7 +3186,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                         scratch.shrink_to_fit();
                     }
                 }
-                Ok(pager_io::write_pages(&mut *file, &guarded, true)?)
+                diag(3, began.elapsed().as_micros() as u64);
+                let began = std::time::Instant::now();
+                pager_io::write_pages(&mut *file, &guarded, true)?;
+                diag(5, began.elapsed().as_micros() as u64);
+                Ok(())
             } else {
                 Ok(pager_io::write_pages(&mut *file, pages, false)?)
             }
