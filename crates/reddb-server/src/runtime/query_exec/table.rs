@@ -371,9 +371,8 @@ fn try_scan_hypertable_filtered_top_k_records(
     let usable = |fence: &ht_cache::HypertableBlockFence, total_entities: u64| {
         // Fence learning accepts only exact i64 timestamps. An aggregate can
         // publish a partial fence, leaving an unseen NULL that would sort first.
-        !(first_clause.nulls_first && fence.total_rows != total_entities)
-            && !fence.is_top_k_auto_disabled()
-            && fence.blocks.len() >= 4
+        let misses_a_first_row = first_clause.nulls_first && fence.total_rows != total_entities;
+        !misses_a_first_row && !fence.is_top_k_auto_disabled() && fence.blocks.len() >= 4
     };
     let plan = |view: &PinnedBackingView<'_>| {
         let cached = ht_cache::lookup_cached_fence(table_name, &spec.time_column, view);
