@@ -289,8 +289,10 @@ fn key_of_an_open_writer(key: &str, method: &str, on_disk: bool) {
             .replace("{new}", &(id + 3 * MOVED).to_string())
             .replace("{spare}", &(id + cases.len()).to_string());
         let answer = server.run(3, &other).map(|done| done.affected_rows);
-        if !matches!(answer, Err(_) | Ok(0)) {
-            faults.push("somebody else got the key".to_string());
+        let refused =
+            |error: &crate::RedDBError| error.to_string().contains("serialization conflict");
+        if !answer.as_ref().is_err_and(refused) {
+            faults.push("the other one is not told to try again".to_string());
         }
         let ended = end(&server, 2, how);
         let _ = server.run(2, "ROLLBACK");
