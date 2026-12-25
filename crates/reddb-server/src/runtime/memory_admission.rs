@@ -820,6 +820,8 @@ impl crate::RedDBRuntime {
             if left().is_zero() || !store.checkpoint_makes_room(&collection, &saved) {
                 if !store.admit_rows(&collection, rows, std::time::Duration::ZERO) {
                     store.announce_rows_without_room(&collection, rows);
+                    #[cfg(test)]
+                    store.note_room_event(&collection, "goes on without room");
                 }
                 break;
             }
@@ -1069,6 +1071,10 @@ impl crate::RedDBRuntime {
         // every other writer for the whole table. One by memory pressure may
         // not: it is taken to make resident rows evictable, and a deferred
         // table keeps every changed row resident and its WAL uncut.
+        #[cfg(test)]
+        if let Some((collection, _)) = without_room {
+            store.note_room_event(collection, "takes the checkpoint itself");
+        }
         let by_volume = outgrowing.is_some();
         let is_volume_delta = outgrowing.as_ref().is_some_and(|t| !t.first_publication);
         let result = if is_volume_delta {
@@ -4664,6 +4670,7 @@ mod tests {
             let store = rt.db().store();
             drop(table_with_changes(&rt, 200));
             let (lost, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
+            let first_loss = std::sync::Mutex::new(Vec::new());
             std::thread::scope(|scope| {
                 let publication = store.vault_publication_lock.lock();
                 let writers: Vec<_> = (0..clients)
@@ -4680,7 +4687,10 @@ mod tests {
                 let watch = scope.spawn(|| {
                     while !ended.load(Ordering::Acquire) {
                         if !store.next_checkpoint_is_a_delta_for_test("loaded") {
-                            lost.fetch_add(1, Ordering::AcqRel);
+                            store.note_room_event("loaded", "the changes do not fit");
+                            if lost.fetch_add(1, Ordering::AcqRel) == 0 {
+                                *first_loss.lock().expect("events") = store.room_events_for_test();
+                            }
                         }
                         std::thread::sleep(std::time::Duration::from_micros(200));
                     }
@@ -4696,7 +4706,8 @@ mod tests {
             assert_eq!(
                 lost.load(Ordering::Acquire),
                 0,
-                "{clients} clients with {rows} rows: times the changes did not fit"
+                "{clients} clients with {rows} rows: times the changes did not fit; until the first:\n{}",
+                first_loss.lock().expect("events").join("\n")
             );
             assert_eq!(store.announced_rows_for_test("loaded"), 0);
             drop(store);

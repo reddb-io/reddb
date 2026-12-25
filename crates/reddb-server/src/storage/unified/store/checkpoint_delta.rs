@@ -622,6 +622,9 @@ pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
     staging_in_flight_count: std::sync::atomic::AtomicUsize,
     state: parking_lot::Mutex<VolumeDeltaTracker>,
     changed: parking_lot::Condvar,
+    /// What statements that asked for room did, for a test that fails.
+    #[cfg(test)]
+    room_events: parking_lot::Mutex<Vec<String>>,
 }
 
 impl VolumeDeltaTelemetry {
@@ -2334,6 +2337,8 @@ impl UnifiedStore {
             ) {
                 Ok(announced) => {
                     ANNOUNCED_ROWS.with(|slot| *slot.borrow_mut() = Some(announced));
+                    #[cfg(test)]
+                    self.note_room_event(collection, &format!("has room {room:?} for {rows}"));
                     return true;
                 }
                 Err(refused) => refused,
@@ -2390,6 +2395,31 @@ impl UnifiedStore {
     ) -> bool {
         let collection = Self::canonical_collection(collection);
         self.volume_deltas.is_in_flight(collection) || self.saved_segments(collection) != *saved
+    }
+
+    /// Notes `what` a statement did, with the changes and the announced rows
+    /// of the collection at that moment.
+    #[cfg(test)]
+    pub(crate) fn note_room_event(&self, collection: &str, what: &str) {
+        let collection = Self::canonical_collection(collection);
+        let manager = self.get_collection(collection).expect("collection");
+        let event = format!(
+            "{:?} {what}: {} mutations, bound {:?}, {} announced, checkpoint in flight {}, base free {}, saved {:?}, now {:?}",
+            std::thread::current().id(),
+            self.checkpoint_mutations(collection, &manager),
+            self.checkpoint_row_bound(collection, &manager),
+            self.announced_rows_for_test(collection),
+            self.volume_deltas.is_in_flight(collection),
+            manager.backing_is_free(),
+            self.saved_segments(collection),
+            manager.checkpoint_revisions(),
+        );
+        self.volume_deltas.room_events.lock().push(event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn room_events_for_test(&self) -> Vec<String> {
+        self.volume_deltas.room_events.lock().clone()
     }
 
     /// The point the changes of a collection are counted from.
