@@ -216,7 +216,9 @@ impl RedDBRuntime {
                     )
                     .map_err(|err| RedDBError::Internal(err.to_string()))?
                     {
-                        let _ = primary.prune_retained_wal_through(meta.lsn_end);
+                        if let Err(error) = self.prune_archived_replication_log(meta.lsn_end) {
+                            tracing::warn!(%error, "failed to clean up the replication log after a backup");
+                        }
                         if let Err(err) = self.prune_primary_replica_wal_segments() {
                             tracing::warn!(
                                 error = %err,

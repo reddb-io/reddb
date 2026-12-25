@@ -565,9 +565,14 @@ pub struct LogicalWalSpool {
 const CLEANUP_STEP_BYTES: u64 = 64 * 1024 * 1024;
 /// A cleanup copies beside the writers until no more than this is left.
 const CLEANUP_LAST_STEP_BYTES: u64 = 1024 * 1024;
-/// Bytes that a cleanup may copy while writers wait. If the writers are so fast
-/// that more is left, it gives up, and a later one tries again.
+/// Bytes that a cleanup may copy while writers wait. If more is left, it copies
+/// on beside them and tries again.
 const CLEANUP_HELD_BYTES_MAX: u64 = 4 * 1024 * 1024;
+/// A cleanup gives up when too much was left this many times.
+const CLEANUP_TRIES: u32 = 6;
+/// A cleanup makes the log shorter by at least this. Each one syncs a new file
+/// and stops the writers for a moment, so it must not run for a few records.
+const CLEANUP_MIN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A finished copy of the records that a cleanup keeps, except for what was
 /// written since. The log is unchanged until [`LogicalWalSpool::finish_prune`].
@@ -933,6 +938,13 @@ impl LogicalWalSpool {
         Ok(())
     }
 
+    /// Bytes in front of the records after `upto_lsn`, and bytes from there on.
+    fn split_at(&self, upto_lsn: u64) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let removable = state.seek_floor_offset(upto_lsn);
+        (removable, state.write_offset.saturating_sub(removable))
+    }
+
     /// The long part of a cleanup. Readers and writers go on meanwhile. `None`
     /// if another cleanup is running. Don't wait for that one: the caller can
     /// hold a lock that it needs for its end.
@@ -943,12 +955,24 @@ impl LogicalWalSpool {
             Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
         };
         let start_offset = self.open_state()?.seek_floor_offset(upto_lsn);
-        let mut copy = reddb_file::LogicalWalCopy::begin(
+        let copy = reddb_file::LogicalWalCopy::begin(
             &self.path,
             &reddb_file::layout::logical_wal_temp_path(&self.path),
             start_offset,
             upto_lsn,
         )?;
+        let mut kept = KeptRecords {
+            copy,
+            upto_lsn,
+            _turn: turn,
+        };
+        self.copy_on(&mut kept)?;
+        Ok(Some(kept))
+    }
+
+    /// Copies what was written since, beside readers and writers.
+    fn copy_on(&self, kept: &mut KeptRecords<'_>) -> io::Result<()> {
+        let copy = &mut kept.copy;
         // What is written during one pass is copied by the next, much shorter
         // one. The number is limited in case that writers are faster.
         for _ in 0..4 {
@@ -961,22 +985,19 @@ impl LogicalWalSpool {
                 drop(self.open_state()?);
             }
         }
-        Ok(Some(KeptRecords {
-            copy,
-            upto_lsn,
-            _turn: turn,
-        }))
+        Ok(())
     }
 
-    /// Returns whether the short log took the place of the long one.
-    fn finish_prune(&self, kept: KeptRecords<'_>) -> io::Result<bool> {
+    /// Puts the short log in the place of the long one. Returns the copy
+    /// instead when too much was written since.
+    fn finish_prune<'a>(&self, kept: KeptRecords<'a>) -> io::Result<Option<KeptRecords<'a>>> {
+        let mut state = self.open_state()?;
+        if state.write_offset.saturating_sub(kept.copy.copied_to()) > CLEANUP_HELD_BYTES_MAX {
+            return Ok(Some(kept));
+        }
         let KeptRecords {
             mut copy, upto_lsn, ..
         } = kept;
-        let mut state = self.open_state()?;
-        if state.write_offset.saturating_sub(copy.copied_to()) > CLEANUP_HELD_BYTES_MAX {
-            return Ok(false);
-        }
         copy.copy_until(state.write_offset, u64::MAX, complete_legacy_entry)?;
         // Windows can't replace a file that is open.
         state.writer = None;
@@ -988,7 +1009,7 @@ impl LogicalWalSpool {
         state.seek_index = index.seek_index;
         state.write_offset = index.write_offset;
         state.record_count = index.record_count;
-        Ok(true)
+        Ok(None)
     }
 
     fn open_state(&self) -> io::Result<std::sync::MutexGuard<'_, LogicalWalSpoolState>> {
@@ -1120,12 +1141,14 @@ pub struct PrimaryReplication {
     last_pruned_wal_segment: std::sync::atomic::AtomicU64,
     /// How far the replicas were when the last cleanup of the spool looked.
     last_spool_check_lsn: std::sync::atomic::AtomicU64,
+    /// [`CLEANUP_MIN_BYTES`], less in tests.
+    cleanup_min_bytes: std::sync::atomic::AtomicU64,
     pg_slots: parking_lot::Mutex<pg_slots::PgSlots>,
     /// Snapshot position of each replica that lost its place and is being
     /// rebuilt. Locked after `slots`.
     rebuild_pins: parking_lot::Mutex<BTreeMap<String, u64>>,
-    /// Snapshot position of a running online backup, or 0.
-    backup_pin: Arc<std::sync::atomic::AtomicU64>,
+    /// Snapshot positions of the running online backups.
+    backup_pins: Arc<parking_lot::Mutex<Vec<u64>>>,
     slot_timeline: reddb_file::TimelineId,
     slot_retention_max_lag_lsn: u64,
     slot_idle_timeout_ms: u64,
@@ -1229,11 +1252,17 @@ impl Drop for BackgroundPruneGuard {
 }
 
 /// Keeps the log behind the snapshot of a running online backup.
-pub(crate) struct BackupLogHold(Arc<std::sync::atomic::AtomicU64>);
+pub(crate) struct BackupLogHold {
+    pins: Arc<parking_lot::Mutex<Vec<u64>>>,
+    lsn: u64,
+}
 
 impl Drop for BackupLogHold {
     fn drop(&mut self) {
-        self.0.store(0, std::sync::atomic::Ordering::Release);
+        let mut pins = self.pins.lock();
+        if let Some(index) = pins.iter().position(|lsn| *lsn == self.lsn) {
+            pins.swap_remove(index);
+        }
     }
 }
 
@@ -1519,7 +1548,8 @@ impl PrimaryReplication {
             primary_replica_wal_lock: Arc::new(Mutex::new(())),
             pg_slots: Default::default(),
             rebuild_pins: Default::default(),
-            backup_pin: Default::default(),
+            backup_pins: Default::default(),
+            cleanup_min_bytes: std::sync::atomic::AtomicU64::new(CLEANUP_MIN_BYTES),
             slots: Arc::new(RwLock::new(slots)),
             slots_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slots_last_persisted_lsn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2889,43 +2919,50 @@ impl PrimaryReplication {
         let Some(floor) = self.retention_floor_lsn() else {
             return false;
         };
-        // Every confirmation comes here. Look closer only once per stride, also
-        // when a fork or a backup held the log the last time (`B-39`).
+        // Every confirmation comes here, also those that must not wait for the
+        // lock of the log file. So the cleanup itself looks whether it is worth
+        // it, and only once per stride (`B-39`).
         let checked = self
             .last_spool_check_lsn
             .load(std::sync::atomic::Ordering::Acquire);
         floor >= checked.saturating_add(primary_wal_prune_stride())
-            && self.spool_prune_target(floor).is_some()
+    }
+
+    /// Lets a cleanup run for fewer bytes, so that a test needs no large log.
+    #[doc(hidden)]
+    pub fn set_cleanup_min_bytes_for_test(&self, bytes: u64) {
+        self.cleanup_min_bytes
+            .store(bytes, std::sync::atomic::Ordering::Release);
     }
 
     /// The next online backup continues after `lsn`. Call it under the
     /// publication lock that gave the backup its snapshot.
     pub(crate) fn hold_log_for_backup(&self, lsn: u64) -> BackupLogHold {
-        self.backup_pin
-            .store(lsn, std::sync::atomic::Ordering::Release);
-        BackupLogHold(Arc::clone(&self.backup_pin))
+        self.backup_pins.lock().push(lsn);
+        BackupLogHold {
+            pins: Arc::clone(&self.backup_pins),
+            lsn,
+        }
     }
 
     /// Last record that may leave `logical.wal` now, if a rewrite is worth it.
     fn spool_prune_target(&self, floor: u64) -> Option<u64> {
         let target = floor.saturating_sub(primary_wal_prune_keep_tail());
-        let stride = primary_wal_prune_stride();
-        if target == 0 {
-            return None;
-        }
-        let spool = self.logical_wal_spool.as_ref()?;
-        let removable = target.saturating_sub(spool.oldest_lsn().ok()??);
-        // A cleanup writes the kept part again. Without this limit, a replica
-        // that is far behind would cost a rewrite of the whole log per stride.
-        let kept = spool.current_lsn().saturating_sub(target);
-        (removable >= stride.max(kept)).then_some(target)
+        // A cleanup writes the kept part again. It never writes more than it
+        // removes, also when a replica is far behind.
+        let (removable, kept) = self.logical_wal_spool.as_ref()?.split_at(target);
+        let least = self
+            .cleanup_min_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        (removable >= least.max(kept).max(1)).then_some(target)
     }
 
     /// Bounded automatic pruning of `logical_wal_spool` + `wal_buffer` once
     /// every active replica slot, pg slot, and position in `held_lsns` has
-    /// safely moved past a stride + safety tail. Controlled optionally by
-    /// `RED_PRIMARY_WAL_PRUNE_KEEP_TAIL` (default 1024) and
-    /// `RED_PRIMARY_WAL_PRUNE_STRIDE` (default 2048).
+    /// safely moved past a safety tail, when that makes the log shorter by
+    /// [`CLEANUP_MIN_BYTES`]. `RED_PRIMARY_WAL_PRUNE_STRIDE` (default 2048) is
+    /// the number of records between two looks at it, and
+    /// `RED_PRIMARY_WAL_PRUNE_KEEP_TAIL` (default 1024) the safety tail.
     pub(crate) fn maybe_prune_logical_wal_spool(
         &self,
         held_lsns: &[u64],
@@ -2990,10 +3027,7 @@ impl PrimaryReplication {
                 Some(_) => self.rebuild_pins.lock().get(&slot.replica_id).copied(),
             })
             .chain(self.pg_slots.lock().floor())
-            .chain(
-                Some(self.backup_pin.load(std::sync::atomic::Ordering::Acquire))
-                    .filter(|lsn| *lsn > 0),
-            )
+            .chain(self.backup_pins.lock().iter().copied())
             .min()
     }
 
@@ -3014,33 +3048,52 @@ impl PrimaryReplication {
         if prune_lsn == 0 {
             return Ok(0);
         }
-        let kept = match &self.logical_wal_spool {
+        let mut kept = match &self.logical_wal_spool {
             Some(spool) => match spool.copy_kept(prune_lsn)? {
                 Some(kept) => Some((spool, kept)),
                 None => return Ok(0),
             },
             None => None,
         };
-        #[cfg(test)]
-        if let Some(pause) = tests::KEPT_RECORDS_COPIED.take() {
-            pause(self);
-        }
-        // A snapshot slot can claim an earlier retained position until the
-        // records are gone, also while they were copied.
-        let _publication = self
-            .metadata_store
-            .as_ref()
-            .map(|store| store.vault_publication_lock.lock());
-        if released() < prune_lsn {
-            return Ok(0);
-        }
-        if let Some((spool, kept)) = kept {
-            if !spool.finish_prune(kept)? {
-                return Ok(0);
+        for attempt in 0..CLEANUP_TRIES {
+            // The wait for the lock was long, or the writers are fast. What is
+            // copied stays, so each try has much less to do.
+            if let Some((spool, kept)) = kept.as_mut().filter(|_| attempt > 0) {
+                spool.copy_on(kept)?;
+            }
+            #[cfg(test)]
+            tests::kept_records_copied(self);
+            {
+                // A snapshot slot can claim an earlier retained position until
+                // the records are gone, also while they were copied.
+                let _publication = self
+                    .metadata_store
+                    .as_ref()
+                    .map(|store| store.vault_publication_lock.lock());
+                if released() < prune_lsn {
+                    return Ok(0);
+                }
+                kept = match kept {
+                    Some((spool, kept)) => spool.finish_prune(kept)?.map(|kept| (spool, kept)),
+                    None => None,
+                };
+                if kept.is_none() {
+                    self.wal_buffer.prune_through(prune_lsn);
+                    return Ok(prune_lsn);
+                }
             }
         }
-        self.wal_buffer.prune_through(prune_lsn);
-        Ok(prune_lsn)
+        // This work was for nothing. The next cleanup waits until the log has
+        // twice as much to remove.
+        if let Some(oldest) = kept.and_then(|(spool, _)| spool.oldest_lsn().ok().flatten()) {
+            let removable = prune_lsn.saturating_sub(oldest);
+            self.last_spool_check_lsn.store(
+                prune_lsn.saturating_add(removable),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        tracing::warn!("writers are faster than the cleanup of the replication log; it is tried again when the log is longer");
+        Ok(0)
     }
 
     pub fn replica_count(&self) -> usize {

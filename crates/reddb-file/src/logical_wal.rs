@@ -314,6 +314,7 @@ pub struct LogicalWalCopy {
     temp: File,
     after_lsn: u64,
     copied_to: u64,
+    synced: bool,
     index: LogicalWalSpoolIndex,
 }
 
@@ -338,6 +339,7 @@ impl LogicalWalCopy {
             temp,
             after_lsn,
             copied_to: start_offset,
+            synced: false,
             index: LogicalWalSpoolIndex::default(),
         })
     }
@@ -368,6 +370,7 @@ impl LogicalWalCopy {
         file.seek(SeekFrom::Start(self.copied_to))?;
         let mut reader = SpoolReader::new(file, self.copied_to, file_len);
         let mut temp = BufWriter::with_capacity(COPY_BUFFER_BYTES, &self.temp);
+        self.synced = false;
         while self.copied_to < stop {
             let Some(mut entry) = read_logical_wal_frame(&mut reader)? else {
                 return Err(io::Error::new(
@@ -393,13 +396,17 @@ impl LogicalWalCopy {
         }
         temp.flush()?;
         drop(temp);
-        self.temp.sync_all()
+        self.temp.sync_all()?;
+        self.synced = true;
+        Ok(())
     }
 
     /// Put the copy in the place of the log. Nobody may write to the log since
     /// the last [`Self::copy_until`], or have it open for writing.
     pub fn replace_log(mut self) -> io::Result<LogicalWalSpoolIndex> {
-        self.temp.sync_all()?;
+        if !self.synced {
+            self.temp.sync_all()?;
+        }
         #[cfg(feature = "full")]
         crate::primary_replica::crash_inject("logical_wal_rewrite_before_rename");
         fs::rename(&self.temp_path, &self.log)?;
