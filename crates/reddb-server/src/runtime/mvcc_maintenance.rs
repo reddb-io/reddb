@@ -772,6 +772,57 @@ mod tests {
         );
     }
 
+    /// After a statement larger than the list of changed rows nobody knew how
+    /// many rows had changed, and no later statement asked for a checkpoint:
+    /// the log grew without end and the next start replayed all of it.
+    #[test]
+    fn a_statement_larger_than_the_list_does_not_stop_checkpoints() {
+        use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+        use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("huge.rdb"))
+                .with_memory_budget(1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE huge (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let store = runtime.db().store();
+        let mut total = 0;
+        let mut insert = |rows: usize| {
+            let values = (total..total + rows)
+                .map(|id| format!("({id}, 1)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            store.reset_delta_sample_clock_for_test();
+            runtime
+                .execute_query(&format!("INSERT INTO huge (id, n) VALUES {values}"))
+                .unwrap();
+            total += rows;
+        };
+        insert(MAINTENANCE_PACED_FROM_ROWS as usize + 1_000);
+        runtime.checkpoint().unwrap();
+        insert(CHECKPOINT_MUTATIONS_MAX + 1_000);
+        let uncut = store.wal_bytes();
+        // The first small statement takes the checkpoint that is due.
+        insert(10);
+        let cut = store.wal_bytes();
+        assert!(cut < uncut / 10, "the log had {uncut} bytes and has {cut}");
+        // From here on the list is complete again.
+        insert(10);
+        assert_eq!(store.mutations_since_checkpoint("huge"), 20);
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM huge")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            total.to_string()
+        );
+    }
+
     /// Only table rows had a proof in the log, so every checkpoint copied a
     /// collection of vectors, nodes or edges again, whatever its size (B-772).
     /// Points still are: only a whole copy packs them into blocks.

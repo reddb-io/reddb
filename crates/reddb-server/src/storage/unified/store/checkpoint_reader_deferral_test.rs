@@ -1499,13 +1499,14 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("transient", 0..10, |id| id);
     scenario.drop_table("transient");
     scenario.drop_table("doomed");
-    // Every row of `copied` changes: the next checkpoint copies it.
-    scenario.add_score("copied", 0..copied, 1);
     // A table created and indexed between the deferrals, first published by
     // the second one while a scan holds it.
     scenario.create("late");
     scenario.insert("late", 0..300, |id| id % 4);
     scenario.sql("CREATE INDEX late_score ON late (score)");
+    // Every row of `copied` changes: the next checkpoint copies it. It is due
+    // from then on, so a statement after this one would take it.
+    scenario.add_score("copied", 0..copied, 1);
 
     // Two tables held: the first deferred again, the second for the first time.
     deadline.step("hold scans of ratings and side");
