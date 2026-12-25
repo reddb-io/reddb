@@ -210,14 +210,14 @@ impl RedDBRuntime {
                             stmt.columns.as_deref(),
                         )?;
                         // `Action::Unmask` never synthesizes an IAM policy (see `grant_to_iam_policy`),
-                        // so revoking `UNMASK` must not delete a wildcard `GRANT ALL` IAM policy.
+                        // so revoking `UNMASK` must not touch a wildcard `GRANT ALL` IAM policy.
                         let iam_actions: Vec<Action> = actions
                             .iter()
                             .copied()
                             .filter(|a| *a != Action::Unmask)
                             .collect();
                         if !iam_actions.is_empty() {
-                            let policies = auth_store.delete_synthetic_grant_policies(
+                            let policies = auth_store.revoke_synthetic_grant_policies(
                                 &p,
                                 &resource,
                                 &iam_actions,
