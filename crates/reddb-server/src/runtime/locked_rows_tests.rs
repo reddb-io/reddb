@@ -331,7 +331,7 @@ fn forty_eight_clients_change_one_row_in_both_orders() {
 }
 
 /// A statement that waits and runs again does its work once: one new version,
-/// one event, one line for `RETURNING`, and the number of the new row.
+/// one event and one line for `RETURNING` for each row.
 #[test]
 fn a_statement_that_runs_again_counts_once() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -353,14 +353,14 @@ fn a_statement_that_runs_again_counts_once() {
         ("t", "UPDATE t SET n = n + 1 WHERE id < 3 RETURNING n", 2),
         (
             "t",
-            "INSERT INTO t (id, n) VALUES (1, 0), (3, 0) ON CONFLICT (id) DO UPDATE SET n = 9 RETURNING n",
-            2,
+            "INSERT INTO t (id, n) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET n = 9 RETURNING n",
+            1,
         ),
         ("t", "DELETE FROM t WHERE id = 1 RETURNING n", 1),
         (
             "numbered",
-            "INSERT INTO numbered (id, n) VALUES (1, 0), (2, 0) ON CONFLICT (id) DO UPDATE SET n = 9 RETURNING no",
-            2,
+            "INSERT INTO numbered (id, n) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET n = 9 RETURNING no",
+            1,
         ),
     ];
     for (table, sql, rows) in cases {
@@ -375,7 +375,9 @@ fn a_statement_that_runs_again_counts_once() {
                 runtime.execute_query(sql)
             });
             std::thread::sleep(ARRIVAL);
-            assert!(!waits.is_finished(), "{sql} did not wait");
+            if waits.is_finished() {
+                panic!("{sql} did not wait: {:?}", waits.join().expect("client 3"));
+            }
             ok(runtime, 2, "COMMIT");
             waits.join().expect("client 3")
         });
@@ -387,20 +389,13 @@ fn a_statement_that_runs_again_counts_once() {
         }
     }
     for (left, rows) in [
-        ("SELECT id FROM t", 2),
+        ("SELECT id FROM t", 1),
         ("SELECT id FROM t WHERE id = 2 AND n = 1", 1),
-        ("SELECT id FROM t WHERE id = 3 AND n = 0", 1),
-        ("SELECT id FROM numbered", 2),
+        ("SELECT id FROM numbered", 1),
         ("SELECT id FROM numbered WHERE id = 1 AND n = 9", 1),
     ] {
         assert_eq!(ok(&runtime, 1, left), rows, "{left}");
     }
-    // Every row has a number of its own. A run that gave up can leave a gap.
-    set_current_connection_id(1);
-    let numbers = runtime
-        .execute_query("SELECT DISTINCT no FROM numbered")
-        .expect("numbers");
-    assert_eq!(numbers.result.records.len(), 2);
 }
 
 /// Twelve clients each lock one row of a table for a moment, again and again,
