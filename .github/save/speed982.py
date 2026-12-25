@@ -1,0 +1,186 @@
+"""ab982.py MAIN SHIM HEAD: the first save after a load on a slow disk, beside writers, and killed (B-982).
+Made-up data, loopback. Every flush takes 1.05 ms longer: about 900 flushes a second."""
+import os, random, re, shutil, statistics, subprocess, sys, threading, time
+
+lib = {"__name__": "lib"}
+exec(compile(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib982.py")).read(), "lib982.py", "exec"), lib)
+MAIN, SHIM, HEAD = map(os.path.abspath, sys.argv[1:4])
+WORK, KILL = lib["WORK"], "/dev/shm/save982.kill"
+ask, http, state = lib["ask"], lib["http"], lib["state"]
+PROGRAMS = {"main": MAIN, "head": HEAD}
+
+
+def one(sql):
+    return next(iter(ask(sql)[0].values()))
+
+
+def start(program, keep=False, delay=True):
+    """A server on an empty folder, or on the folder that is there."""
+    lib["RED"], lib["DELAY"] = PROGRAMS[program], "1050" if delay else "0"
+    return lib["start"](keep)
+
+
+def stop(process, pid):
+    subprocess.run(["kill", "-9", str(pid)])
+    process.wait()
+
+
+def save(pid, writers):
+    waits, stop_now, broken = [], threading.Event(), []
+
+    def write(number):
+        k = 0
+        while not stop_now.is_set():
+            table, key = ("small", number * 10_000_000 + k) if number % 2 else ("t", 5_000_000 + number * 10_000_000 + k)
+            began = time.time()
+            try:
+                ask(f"INSERT INTO {table} (id, amount, name, note) VALUES ({key}, 1, 'w', 'w')")
+            except BaseException as error:  # noqa: BLE001
+                broken.append(repr(error))
+                return
+            waits.append((began, time.time() - began))
+            k += 1
+
+    threads = [threading.Thread(target=write, args=(n,)) for n in range(writers)]
+    [t.start() for t in threads]
+    if writers:
+        time.sleep(3)
+    before, began = state(pid), time.time()
+    http("/checkpoint", {})
+    ended = time.time()
+    after = state(pid)
+    stop_now.set()
+    [t.join() for t in threads]
+    if broken:
+        raise SystemExit(f"a write failed: {broken[0]}")
+    flushes = sum(after["counts"][k][3] - before["counts"][k][3] for k in after["counts"])
+    inside = sorted(w for at, w in waits if at + w > began and at < ended)
+    return ended - began, flushes, inside, len(waits), after["disk_mb"] - before["disk_mb"]
+
+
+def speed():
+    results = {}
+    for turn in range(3):
+        for program in (("main", "head"), ("head", "main"))[turn % 2]:
+            for writers in (0, 4):
+                process, pid = start(program)
+                ask("CREATE TABLE small (id BIGINT PRIMARY KEY, amount BIGINT, name TEXT, note TEXT)")
+                loaded = lib["load"]()
+                wall, flushes, inside, wrote, mb = save(pid, writers)
+                rows = int(one("SELECT COUNT(*) FROM t")) + int(one("SELECT COUNT(*) FROM small"))
+                if rows != lib["ROWS"] + wrote:
+                    raise SystemExit(f"WRONG: {rows} rows, {wrote} written beside the save")
+                line = f"{program}, {writers} writers, turn {turn + 1}: load {loaded:.1f} s, first save {wall:.1f} s, {flushes} flushes, {mb:.0f} MB"
+                if inside:
+                    line += (f"; INSERTs during it: {len(inside)}, middle {statistics.median(inside) * 1000:.1f} ms, "
+                             f"99% {inside[int(len(inside) * .99)] * 1000:.0f} ms, longest {inside[-1] * 1000:.0f} ms, "
+                             f"next longest {', '.join(f'{w * 1000:.0f}' for w in inside[-6:-1][::-1])}")
+                print(line, flush=True)
+                results.setdefault((program, writers), []).append((wall, flushes, inside[-1] if inside else 0))
+                stop(process, pid)
+    print()
+    for (program, writers), rows in sorted(results.items()):
+        print(f"== {program}, {writers} writers: first save {statistics.median(r[0] for r in rows):.1f} s, "
+              f"{statistics.median(r[1] for r in rows):.0f} flushes, longest INSERT {', '.join(f'{r[2] * 1000:.0f}' for r in rows)} ms", flush=True)
+
+
+def scrub(program):
+    copy = WORK + ".scrub"
+    shutil.rmtree(copy, True)
+    shutil.copytree(WORK, copy)
+    text = subprocess.run([PROGRAMS[program], "scrub-paged", "--source", copy + "/a.rdb"], capture_output=True, text=True)
+    shutil.rmtree(copy, True)
+    found = re.search(r"(\d+) findings\. Auxiliary assets verified: (\w+); unclassified pages: (\d+)", text.stdout)
+    return found.groups() if found else ("?", (text.stdout + text.stderr)[:300], "?")
+
+
+def right(rows, total, where):
+    for sql, wanted in ((f"SELECT COUNT(*) FROM t", rows), ("SELECT SUM(amount) FROM t", total),
+                        ("SELECT SUM(amount) FROM t WHERE note <> 'x'", total)):
+        found = int(float(one(sql)))
+        if found != wanted:
+            raise SystemExit(f"WRONG after {where}: {sql} = {found}, not {wanted}")
+    for i in random.sample(range(1, rows + 1), 20):
+        found = ask(f"SELECT amount FROM t WHERE id = {i}")
+        if len(found) != 1 or int(found[0]["amount"]) != i * 7919 % 100003:
+            raise SystemExit(f"WRONG after {where}: id {i} = {found}")
+    if ask(f"SELECT amount FROM t WHERE id = {rows + 77}"):
+        raise SystemExit(f"WRONG after {where}: a missing id is found")
+
+
+def plan():
+    return str(ask("EXPLAIN ANALYZE SELECT SUM(amount) FROM t")[0].get("table_scan"))
+
+
+def kills(program, rounds):
+    rows = lib["ROWS"] = 200_000
+    total = sum(i * 7919 % 100003 for i in range(1, rows + 1))
+    base = WORK + ".base"
+    shutil.rmtree(base, True)
+    process, pid = start(program, delay=False)
+    lib["load"]()
+    http("/checkpoint", {})
+    ask("DROP TABLE t")
+    for _ in range(2):
+        http("/checkpoint", {})
+    lib["load"]()
+    stop(process, pid)
+    shutil.copytree(WORK, base)
+
+    def again():
+        shutil.rmtree(WORK, True)
+        shutil.copytree(base, WORK)
+        return start(program, keep=True, delay=False)
+
+    process, pid = again()
+    before = state(pid)
+    http("/checkpoint", {})
+    after = state(pid)
+    calls = sum(after["counts"][k][0] + after["counts"][k][3] - before["counts"][k][0] - before["counts"][k][3] for k in after["counts"])
+    print(f"{program}: {rows} rows, first save {calls} writes and flushes, plan after it: {plan()}", flush=True)
+    right(rows, total, "a whole save")
+    stop(process, pid)
+    print(f"   offline check after a whole save: findings, assets, unowned pages = {scrub(program)}", flush=True)
+    died, plans, lost, chance = 0, {}, [], random.Random(982)
+    for turn in range(rounds):
+        # Half of the kills anywhere in the save, half near its end, where the column blocks are written.
+        at = chance.randint(1, calls) if turn % 2 else chance.randint(max(1, calls - 260), calls)
+        process, pid = again()
+        with open(KILL + ".tmp", "w") as f:
+            f.write(str(at))
+        os.rename(KILL + ".tmp", KILL)
+        while os.path.exists(KILL):
+            time.sleep(.02)
+        try:
+            http("/checkpoint", {})
+            stop(process, pid)
+        except Exception:  # noqa: BLE001
+            died += 1
+            process.wait()
+        process, pid = start(program, keep=True, delay=False)
+        was = plan()
+        plans[was] = plans.get(was, 0) + 1
+        right(rows, total, f"a kill at call {at}")
+        http("/checkpoint", {})
+        if plan() != "columnar":
+            print(f"   after a kill at call {at} and another save the plan is {plan()}")
+        right(rows, total, f"a kill at call {at} and another save")
+        ask(f"INSERT INTO t (id, amount, name, note) VALUES ({rows + 5}, 5, 'x', 'y')")
+        http("/checkpoint", {})
+        if int(float(one("SELECT SUM(amount) FROM t"))) != total + 5:
+            raise SystemExit("WRONG after a later INSERT")
+        stop(process, pid)
+        findings, assets, unowned = scrub(program)
+        if findings != "0" or assets != "true":
+            raise SystemExit(f"WRONG: offline check after a kill at call {at}: {findings}, {assets}, {unowned}")
+        lost.append(int(unowned))
+    print(f"{program}: {rounds} rounds, {died} killed inside the save, all answers right. Plan right after the restart: {plans}. "
+          f"Unowned pages in the file: middle {statistics.median(lost)}, most {max(lost)}, in {sum(1 for n in lost if n)} rounds", flush=True)
+
+
+if len(sys.argv) > 4 and sys.argv[4] == "kills":
+    kills("head", 80)
+    kills("main", 30)
+else:
+    speed()
+print("END", flush=True)
