@@ -289,7 +289,10 @@ class Main:
             subprocess.run("sudo apt-get update -q && sudo apt-get install -yq gdb", shell=True, stdout=subprocess.DEVNULL)
         for number in range(2):
             with open(server.log.with_name(f"{server.name}-stacks{number}.txt"), "w") as file:
-                subprocess.run(["sudo", "gdb", "-p", str(server.process.pid), "-batch", "-ex", "set pagination off", "-ex", "thread apply all bt 40"],
+                # The runner's debug files belong to another libc and break every stack that waits in it.
+                subprocess.run(["sudo", "gdb", "-iex", "set debug-file-directory /nowhere", "-iex", "set debuginfod enabled off",
+                                "-iex", "set auto-load safe-path /", "-p", str(server.process.pid), "-batch", "-ex", "set pagination off",
+                                "-ex", "thread apply all bt 60", "-ex", "thread apply all info registers rip rax rdi rsi rdx r10"],
                                stdout=file, stderr=subprocess.STDOUT, timeout=300)
             time.sleep(3)
 

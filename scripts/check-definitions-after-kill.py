@@ -14,7 +14,7 @@ base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 
 WRITES = {
-    "TREE INSERT": "TREE INSERT INTO g.first PARENT {root} LABEL 'n{n}' POSITION LAST",
+    "TREE INSERT": "TREE INSERT INTO g.oak PARENT {root} LABEL 'n{n}' POSITION LAST",
     "CREATE TREE": "CREATE TREE own{n} IN g ROOT LABEL 'own{n}' MAX_CHILDREN 5",
     "document, new collection": "INSERT INTO new_documents{n} DOCUMENT VALUES ({{\"a\": 1}})",
     "key, new collection": "INSERT INTO new_keys{n} KV (key, value) VALUES ('a', 1)",
@@ -47,7 +47,7 @@ def main():
                 one = server.wait_ready()
                 two = base.Pg(server.pg)
                 for text in ("CREATE TABLE plain (id INTEGER PRIMARY KEY)", "CREATE TABLE old (id INTEGER PRIMARY KEY)",
-                             "CREATE GRAPH g", "CREATE TREE first IN g ROOT LABEL 'root' MAX_CHILDREN 5"):
+                             "CREATE GRAPH g", "CREATE TREE oak IN g ROOT LABEL 'root' MAX_CHILDREN 5"):
                     base.must(one, text)
                 root = base.must(one, "SELECT rid FROM g WHERE label = 'root'")[0][0]
                 if transaction:
@@ -59,7 +59,7 @@ def main():
                     continue
                 for text in ("CREATE TABLE made (id INTEGER PRIMARY KEY, word TEXT NOT NULL)",
                              "ALTER TABLE old ADD COLUMN extra INTEGER NOT NULL DEFAULT 7",
-                             "CREATE TREE second IN g ROOT LABEL 'second' MAX_CHILDREN 5"):
+                             "CREATE TREE elm IN g ROOT LABEL 'elmroot' MAX_CHILDREN 5"):
                     base.must(two, text)
                 if transaction:
                     base.must(one, "COMMIT")
@@ -76,7 +76,7 @@ def main():
                 answer = line.run("SELECT extra FROM old WHERE id = 1")
                 if answer.error or [str(row[0]) for row in answer.rows] != ["7"]:
                     lost.append("the added column")
-                if refused(line, "TREE VALIDATE g.second"):
+                if refused(line, "TREE VALIDATE g.elm"):
                     lost.append("the new tree")
                 found[name][", ".join(lost) or "all there"] += 1
                 controls += bool(lost) and not transaction
