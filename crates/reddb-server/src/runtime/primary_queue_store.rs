@@ -3802,8 +3802,11 @@ impl QueueStore for PrimaryQueueStore {
             available: None,
             dedup_key: None,
         };
+        // Part of a read or an answer, which holds locks: no checkpoint here.
         super::queue_policies::as_server(|| {
-            self.runtime.execute_queue_command("QUEUE PUSH", &command)
+            self.runtime.with_active_write_collection(dlq_target, || {
+                self.runtime.execute_queue_command("QUEUE PUSH", &command)
+            })
         })
         .map(|_| ())
         .map_err(queue_error)
