@@ -451,8 +451,7 @@ impl RedDBRuntime {
         ) -> Result<Vec<EntityId>, crate::storage::StoreError>,
     ) -> RedDBResult<Vec<EntityId>> {
         let store = self.db().store();
-        let delete =
-            || delete(&store).map_err(|error| RedDBError::Internal(error.to_string()));
+        let delete = || delete(&store).map_err(|error| RedDBError::Internal(error.to_string()));
         if self.primary_replication().is_none() {
             return delete();
         }
