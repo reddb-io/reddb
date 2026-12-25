@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  turn:
-    name: Definitions beside reads
+  long:
+    name: Long read beside definitions
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 1ea81e7c12412810164d16f8c2ba9a60dd0b2721
+          ref: 70735427b27ce4ded04d346e8541cc27db27a1c2
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,12 +37,6 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Ten rounds
+      - name: Three times
         if: always()
-        run: set -o pipefail; for i in 1 2 3 4 5 6 7 8 9 10; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(views_defined_twice_at_once) | test(a_waiting_definition) | test(b187_a_replaced) | test(lock_manager)' 2>&1 | grep -aE 'client [0-9]|waits of|reads in|reads of the same|PASS|FAIL|TIMEOUT|panicked|Summary' || exit 1; done
-      - name: Views and locks
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(view) | test(refresh) | test(lock) | test(access_rules) | test(definition) | test(ddl)'
-      - name: Views from outside
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io -E 'kind(test) & (test(view) | test(refresh) | test(lock))'
+        run: set -o pipefail; bad=0; for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_long_read_does_not_stop)' 2>&1 | grep -aE 'rows, a read|beside the read|the read took|PASS|FAIL|TIMEOUT|panicked|Summary|^error|: Query' | cut -c1-400 || bad=1; done; exit $bad
