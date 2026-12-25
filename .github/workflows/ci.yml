@@ -34,7 +34,7 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: The new tests
-        run: cargo test --locked -p reddb-io-server --lib -- --nocapture stored_keys_of_growing keys_of_every_length a_tree_published_with_digests
+        run: cargo test --locked -p reddb-io-server --lib -- --nocapture stored_keys_of_growing keys_of_every_length a_tree_published_with_digests values_of_two_types a_uuid_a_text
       - name: Indexes, checkpoints and storage
         if: always()
         run: |
@@ -61,7 +61,8 @@ jobs:
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - name: Build
         env:
-          RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          RUSTFLAGS: -C force-frame-pointers=yes -C link-arg=-fuse-ld=mold
+          CARGO_PROFILE_RELEASE_STRIP: 'none'
         run: |
           set -euo pipefail
           lscpu | grep 'Model name'
@@ -92,7 +93,7 @@ jobs:
           failed=0; n=0
           one() { timeout 900 taskset -c "0-$(($2 - 1))" "$RUNNER_TEMP/$1.bin" --ignored --exact runtime::load_profile_test::load_profile --nocapture 2>&1 | grep -E '(^|\.\.\. )(CHECKPOINT|LOADED|RESTART|READ|thread|assert|error|test result)'; }
           for round in 1 2; do
-            for case in "growing 4 4" "growing 2 4" "growing 1 4" "growing 4 1" "random 4 4"; do
+            for case in "growing 4 8" "growing 4 48" "random 4 8"; do
               read -r keys cores clients <<< "$case"
               if [ $round = 1 ]; then order="today order list both"; else order="both list order today"; fi
               for name in $order; do
@@ -107,5 +108,15 @@ jobs:
                 rm -rf "${LOAD_DIR:?}"
               done
             done
+          done
+          sudo apt-get update -q; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -yq linux-tools-azure
+          export LOAD_PHASE=load
+          for case in "growing today 8" "growing order 8" "growing list 8" "growing both 8" "random both 8" "growing both 48"; do
+            read -r keys name clients <<< "$case"
+            echo "=== waits version=$name keys=$keys clients=$clients"
+            export LOAD_KEYS=$keys LOAD_CLIENTS=$clients LOAD_DIR="$RUNNER_TEMP/waits"; mkdir "$LOAD_DIR"
+            timeout 1500 sudo -E perf record -q -m 4096 -e sched:sched_switch -a -g -o "$RUNNER_TEMP/waits.perf" -- taskset -c 0-3 "$RUNNER_TEMP/$name.bin" --ignored --exact runtime::load_profile_test::load_profile --nocapture 2>&1 | grep -E 'LOADED|error|panicked' || failed=1
+            sudo perf script -i "$RUNNER_TEMP/waits.perf" --no-inline 2>/dev/null | sed -E 's/ns=//' | python3 .github/profile/waits.py runtime::load $LOAD_ROWS
+            sudo rm -rf "${LOAD_DIR:?}" "$RUNNER_TEMP/waits.perf"
           done
           exit $failed
