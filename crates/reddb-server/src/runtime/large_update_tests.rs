@@ -457,3 +457,215 @@ fn key_ranges_beside_other_changes_and_checkpoints_lose_nothing() {
     assert_eq!(number(&runtime, sum), changed as i64);
     assert_eq!(number(&runtime, count), LONG_ROWS);
 }
+
+/// `f` again and again on a thread of its own, until `stop`; its answers
+/// together.
+fn again_and_again(
+    stop: &Arc<AtomicBool>,
+    mut f: impl FnMut(i64) -> u64 + Send + 'static,
+) -> std::thread::JoinHandle<u64> {
+    let stop = Arc::clone(stop);
+    std::thread::spawn(move || {
+        let (mut turn, mut changed) = (0, 0);
+        while !stop.load(Ordering::Relaxed) {
+            changed += f(turn);
+            turn += 1;
+        }
+        changed
+    })
+}
+
+fn affected(runtime: &RedDBRuntime, sql: &str) -> u64 {
+    runtime.execute_query(sql).expect(sql).affected_rows
+}
+
+/// Rows whose key moves out of the range and back while large ones run. The
+/// rows that stay are changed by each of them, the moving ones are never lost
+/// and never changed twice.
+#[test]
+fn keys_that_move_out_of_a_range_and_into_it() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = long_table(&directory);
+    let stop = Arc::new(AtomicBool::new(false));
+    let movers = (0..2_i64)
+        .map(|k| {
+            let runtime = Arc::clone(&runtime);
+            again_and_again(&stop, move |turn| {
+                let id = 1_000 + k + 2 * (turn % 50);
+                for sql in [
+                    format!("UPDATE stock SET id = {} WHERE id = {id}", id + 50_000),
+                    format!("UPDATE stock SET id = {id} WHERE id = {}", id + 50_000),
+                ] {
+                    assert_eq!(affected(&runtime, &sql), 1, "{sql}");
+                }
+                0
+            })
+        })
+        .collect::<Vec<_>>();
+    let ones = {
+        let runtime = Arc::clone(&runtime);
+        again_and_again(&stop, move |turn| {
+            let id = 2_000 + turn % 500;
+            affected(
+                &runtime,
+                &format!("UPDATE stock SET n = n + 1 WHERE id = {id}"),
+            )
+        })
+    };
+    let large = "UPDATE stock SET n = n + 1 WHERE id >= 1000 AND id < 1400";
+    let mut changed = 0;
+    for _ in 0..LARGE_TURNS {
+        let rows = affected(&runtime, large);
+        assert!((398..=400).contains(&rows), "{rows} rows");
+        changed += rows;
+    }
+    stop.store(true, Ordering::Relaxed);
+    for mover in movers {
+        mover.join().expect("mover");
+    }
+    changed += ones.join().expect("one-row UPDATE");
+    let get = |sql: &str| number(&runtime, sql);
+    assert_eq!(get("SELECT SUM(n) AS n FROM stock"), changed as i64);
+    assert_eq!(get("SELECT COUNT(*) AS n FROM stock"), LONG_ROWS);
+    // Exactly once by each large one: the rows that stayed.
+    let once = format!(
+        "SELECT COUNT(*) AS n FROM stock WHERE id >= 1100 AND id < 1400 AND n = {LARGE_TURNS}"
+    );
+    assert_eq!(get(&once), 300);
+    let more = format!("SELECT COUNT(*) AS n FROM stock WHERE id < 1100 AND n > {LARGE_TURNS}");
+    assert_eq!(get(&more), 0);
+    assert_eq!(get("SELECT COUNT(*) AS n FROM stock WHERE id >= 50000"), 0);
+}
+
+/// The same with a column that has an index and is no key: its rows are changed
+/// with the table open on both sides.
+#[test]
+fn values_that_move_out_of_an_indexed_range_and_into_it() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = long_table(&directory);
+    affected(&runtime, "ALTER TABLE stock ADD COLUMN place INTEGER");
+    affected(&runtime, "UPDATE stock SET place = id WHERE id >= 0");
+    affected(
+        &runtime,
+        "CREATE INDEX stock_place ON stock (place) USING BTREE",
+    );
+    runtime.checkpoint().expect("checkpoint");
+    let stop = Arc::new(AtomicBool::new(false));
+    let movers = (0..2_i64)
+        .map(|k| {
+            let runtime = Arc::clone(&runtime);
+            again_and_again(&stop, move |turn| {
+                let id = 1_000 + k + 2 * (turn % 50);
+                for place in [id + 50_000, id] {
+                    let sql = format!("UPDATE stock SET place = {place} WHERE id = {id}");
+                    assert_eq!(affected(&runtime, &sql), 1, "{sql}");
+                }
+                0
+            })
+        })
+        .collect::<Vec<_>>();
+    let large = "UPDATE stock SET n = n + 1 WHERE place >= 1000 AND place < 1400";
+    let mut changed = 0;
+    for _ in 0..LARGE_TURNS {
+        let rows = affected(&runtime, large);
+        assert!((398..=400).contains(&rows), "{rows} rows");
+        changed += rows;
+    }
+    // It changes the column that it searches by: each row moves once.
+    let moved = affected(
+        &runtime,
+        "UPDATE stock SET place = place + 300 WHERE place >= 3000 AND place < 3600",
+    );
+    assert_eq!(moved, 600);
+    stop.store(true, Ordering::Relaxed);
+    for mover in movers {
+        mover.join().expect("mover");
+    }
+    let get = |sql: &str| number(&runtime, sql);
+    assert_eq!(get("SELECT SUM(n) AS n FROM stock"), changed as i64);
+    let once = format!(
+        "SELECT COUNT(*) AS n FROM stock WHERE id >= 1100 AND id < 1400 AND n = {LARGE_TURNS}"
+    );
+    assert_eq!(get(&once), 300);
+    let wrong = "SELECT COUNT(*) AS n FROM stock WHERE id >= 3000 AND id < 3600 AND place = id";
+    assert_eq!(get(wrong), 0);
+    let places = "SELECT SUM(place) AS n FROM stock";
+    assert_eq!(get(places), LONG_ROWS * (LONG_ROWS - 1) / 2 + 600 * 300);
+}
+
+/// The key itself, moved within the range of the statement.
+#[test]
+fn a_large_update_of_the_key_it_searches_by_moves_each_row_once() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = long_table(&directory);
+    let delete = "DELETE FROM stock WHERE id >= 1200 AND id < 1400";
+    assert_eq!(affected(&runtime, delete), 200);
+    let large = "UPDATE stock SET id = id + 200, n = n + 1 WHERE id >= 1000 AND id < 1400";
+    assert_eq!(affected(&runtime, large), 200);
+    let get = |sql: &str| number(&runtime, sql);
+    assert_eq!(get("SELECT COUNT(*) AS n FROM stock"), LONG_ROWS - 200);
+    let moved = "SELECT COUNT(*) AS n FROM stock WHERE id >= 1200 AND id < 1400 AND n = 1";
+    assert_eq!(get(moved), 200);
+    let left = "SELECT COUNT(*) AS n FROM stock WHERE id >= 1000 AND id < 1200";
+    assert_eq!(get(left), 0);
+}
+
+/// Rows added, deleted, and changed or deleted by a transaction that rolls
+/// back, all inside the range of large ones. A row that a transaction only
+/// touched is changed by each large one like the rows nobody else has.
+#[test]
+fn rows_that_come_go_and_roll_back_inside_a_range() {
+    let directory = tempfile::tempdir().expect("directory");
+    let runtime = long_table(&directory);
+    let free = "DELETE FROM stock WHERE id >= 1300 AND id < 1400";
+    assert_eq!(affected(&runtime, free), 100);
+    let stop = Arc::new(AtomicBool::new(false));
+    let come_and_go = {
+        let runtime = Arc::clone(&runtime);
+        again_and_again(&stop, move |turn| {
+            let id = 1_300 + turn % 100;
+            let insert = format!("INSERT INTO stock (id, n) VALUES ({id}, 0)");
+            assert_eq!(affected(&runtime, &insert), 1);
+            let delete = format!("DELETE FROM stock WHERE id = {id}");
+            assert_eq!(affected(&runtime, &delete), 1);
+            0
+        })
+    };
+    let rolls_back = {
+        let runtime = Arc::clone(&runtime);
+        again_and_again(&stop, move |turn| {
+            let id = 1_200 + turn % 100;
+            let sql = match turn % 3 {
+                0 => format!("UPDATE stock SET n = n + 1000 WHERE id = {id}"),
+                1 => format!("DELETE FROM stock WHERE id = {id}"),
+                _ => format!("INSERT INTO stock (id, n) VALUES ({}, 1000)", id + 60_000),
+            };
+            set_current_connection_id(51);
+            runtime.execute_query("BEGIN").expect("BEGIN");
+            // A large one can have changed the row since `BEGIN`.
+            let _ = runtime.execute_query(&sql);
+            runtime.execute_query("ROLLBACK").expect("ROLLBACK");
+            clear_current_connection_id();
+            0
+        })
+    };
+    let large = "UPDATE stock SET n = n + 1 WHERE id >= 1000 AND id < 1400";
+    for turn in 0..LARGE_TURNS {
+        let rows = affected(&runtime, large);
+        assert!((300..=301).contains(&rows), "turn {turn}: {rows} rows");
+        if turn % 8 == 7 {
+            let _ = runtime.checkpoint();
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    come_and_go.join().expect("INSERT and DELETE");
+    rolls_back.join().expect("ROLLBACK");
+    let get = |sql: &str| number(&runtime, sql);
+    let once = format!(
+        "SELECT COUNT(*) AS n FROM stock WHERE id >= 1000 AND id < 1300 AND n = {LARGE_TURNS}"
+    );
+    assert_eq!(get(&once), 300);
+    assert_eq!(get("SELECT COUNT(*) AS n FROM stock"), LONG_ROWS - 100);
+    let sum = "SELECT SUM(n) AS n FROM stock";
+    assert_eq!(get(sum), 300 * LARGE_TURNS);
+}

@@ -526,6 +526,67 @@ fn a_statement_without_room_goes_on_when_the_slices_begin() {
     drop(in_flight);
 }
 
+/// A long read of a tree is waited for before a slice stops the writers, and
+/// not with them stopped.
+#[test]
+fn no_slice_begins_while_a_reader_holds_a_tree() {
+    use super::checkpoint_slices::{BETWEEN_SLICES, SLICES_BEGUN, SLICES_WRITTEN};
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("slices.rdb"));
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.sql("CREATE INDEX scores_score ON scores (score)");
+    workload.insert(0..6_000);
+    store.checkpoint().expect("first checkpoint");
+    workload.add(0..3_000, 100);
+    let held = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let (paged, held) = (store.db().store(), Arc::clone(&held));
+        let mut gap = 0;
+        move || {
+            let tree = match gap {
+                1 => paged.btree_indices.read().get("scores").cloned(),
+                3 => paged
+                    .key_indices
+                    .read()
+                    .get("scores")
+                    .map(|keys| Arc::clone(&keys.tree)),
+                5 => paged
+                    .key_indices
+                    .read()
+                    .get("scores")
+                    .and_then(|keys| keys.secondary.values().next())
+                    .map(|index| Arc::clone(&index.tree)),
+                _ => None,
+            };
+            gap += 1;
+            if let Some(tree) = tree {
+                held.fetch_add(1, Ordering::AcqRel);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    drop(tree);
+                });
+            }
+        }
+    };
+    BETWEEN_SLICES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    SLICES_BEGUN.with(|begun| begun.set(0));
+    SLICES_WRITTEN.with(|written| written.set(0));
+    take_republished_collections();
+    store.checkpoint().expect("checkpoint in slices");
+    BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
+    assert_eq!(held.load(Ordering::Acquire), 3, "trees that were held");
+    let written = SLICES_WRITTEN.with(|written| written.get());
+    assert!(written > 6, "{written} slices");
+    assert_eq!(SLICES_BEGUN.with(|begun| begun.get()), written);
+    assert_eq!(take_republished_collections(), Vec::<String>::new());
+    check(&store, &workload.rows, "after the checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
 /// Run `between` on another thread in the gap after slice `at`.
 fn in_gap(at: usize, between: impl Fn() + Sync + 'static) {
     let mut gap = 0;
