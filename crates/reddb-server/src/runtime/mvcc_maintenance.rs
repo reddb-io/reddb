@@ -303,6 +303,10 @@ impl RedDBRuntime {
 }
 
 #[cfg(test)]
+#[path = "saves_at_the_log_limit_test.rs"]
+mod saves_at_the_log_limit_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::{RedDBOptions, RedDBRuntime};
 
@@ -1310,7 +1314,6 @@ mod tests {
         )
         .unwrap();
         drop(runtime.background_tasks.take());
-        runtime.db().store().save_by_deltas_only_for_test();
         runtime
             .execute_query("CREATE TABLE fresh (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
@@ -1346,6 +1349,7 @@ mod tests {
 
         // From here on it is a table with a base: the rest of the load goes
         // out in deltas.
+        runtime.db().store().save_by_deltas_only_for_test();
         take_republished_collections();
         load(large + 2_000, 2 * large);
         runtime.checkpoint().unwrap();
