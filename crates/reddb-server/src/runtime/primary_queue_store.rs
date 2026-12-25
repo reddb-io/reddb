@@ -3393,6 +3393,7 @@ fn delete_message_with_state(
                     )));
                 }
                 entity.set_xmax(xid);
+                let row = entity.logical_id();
                 // COMMIT writes this to the log with the other changes of the
                 // transaction. Without it, a crash brings the message back.
                 store
@@ -3410,6 +3411,7 @@ fn delete_message_with_state(
                     xid,
                     previous_xmax,
                     None,
+                    super::mvcc_lifecycle::ReplacedVersion::state(row),
                 );
                 super::impl_queue::forget_queue_message_lock(runtime, queue, entity_id);
                 return Ok(());
