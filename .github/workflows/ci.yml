@@ -11,7 +11,7 @@ env:
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 jobs:
   held:
-    name: No checkpoint with a lock held, tests
+    name: The log references of a pass, tests
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -26,13 +26,13 @@ jobs:
       - shell: bash
         run: |
           set +e
-          cargo test --locked -p reddb-io-server --lib -- runtime::mvcc_maintenance:: runtime::memory_admission:: large_update > new.txt 2>&1
-          grep -E -A8 "FAILED|panicked at|test result|^error|a_statement_" new.txt | grep -v duration_ms | cut -c1-500 | head -120
+          cargo test --locked -p reddb-io-server --lib -- checkpoint_slices checkpoint_overlap checkpoint_delta checkpoint_wal > new.txt 2>&1
+          grep -E -A8 "FAILED|panicked at|test result|^error|a_pass_gives" new.txt | grep -v duration_ms | cut -c1-500 | head -120
           # Without the repair the new test must fail, and only that one.
-          sed -i 's/if rows\.saturating_mul(2) <= self\.announced_rows_limit(collection) {/if false {/' crates/reddb-server/src/storage/unified/store/checkpoint_delta.rs; git diff --stat
-          cargo test --locked -p reddb-io-server --lib -- a_statement_whose_rows_fit a_statement_on_a_table_too_large > old.txt 2>&1
+          sed -i 's/self\.forget_written_references(.*$/let _ = \&kept;/' crates/reddb-server/src/storage/unified/store/checkpoint_slices.rs; git diff --stat; git diff | grep '^[+-] '
+          cargo test --locked -p reddb-io-server --lib -- a_pass_gives_back an_insert_finds_the_room > old.txt 2>&1
           grep -E -A4 "^test |panicked at|test result|^error" old.txt | cut -c1-300 | sed 's/^/without: /'
           bad=0
           if ! grep -qE "test result: ok. [1-9]" new.txt || grep -qE "test result: FAILED|^error" new.txt; then echo "NOT GREEN: new"; bad=1; fi
-          grep -q "a_statement_whose_rows_fit.* FAILED" old.txt && grep -q "test result: FAILED. 1 passed; 1 failed" old.txt || { echo "NOT GREEN: the control"; bad=1; }
+          grep -q "a_pass_gives_back.* FAILED" old.txt && grep -q "test result: FAILED. 1 passed; 1 failed" old.txt || { echo "NOT GREEN: the control"; bad=1; }
           exit $bad
