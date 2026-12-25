@@ -572,12 +572,14 @@ impl LogicalWalSpool {
         // from the previous process exit (power loss, OOM kill, ENOSPC
         // mid-write) is silently dropped; the warning surfaces to the
         // operator log but the spool stays open.
-        let entries = reddb_file::read_and_repair_logical_wal_entries(&path)?;
-        let current_lsn = entries.last().map(|entry| entry.lsn).unwrap_or(0);
-        // Rebuild the sparse seek index from the (now repaired) file so
-        // a post-restart resume is sub-linear from the first pull.
-        let (seek_index, write_offset, record_count) =
-            reddb_file::build_logical_wal_seek_index(&path)?;
+        // The same pass rebuilds the sparse seek index, so a post-restart
+        // resume is sub-linear from the first pull.
+        let reddb_file::LogicalWalSpoolIndex {
+            last_lsn: current_lsn,
+            seek_index,
+            write_offset,
+            record_count,
+        } = reddb_file::repair_and_index_logical_wal(&path)?;
         Ok(Self {
             path,
             state: Mutex::new(LogicalWalSpoolState {
