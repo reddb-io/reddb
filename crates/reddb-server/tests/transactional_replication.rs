@@ -133,6 +133,78 @@ fn approximate_search_on_a_replica_finds_vectors_that_arrive_later() {
     }
 }
 
+/// A new node can bring edges to other nodes along. A replica gets them too.
+#[test]
+fn a_replica_gets_the_edges_of_a_new_node() {
+    use reddb_server::application::{CreateNodeGraphLinkInput, CreateNodeInput, EntityUseCases};
+    use reddb_server::storage::EntityId;
+    for versioned in [false, true] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("primary.rdb"))
+                .with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
+        for runtime in [&primary, &replica] {
+            runtime.execute_query("CREATE GRAPH people").expect("graph");
+        }
+        if versioned {
+            primary
+                .execute_query("ALTER TABLE people SET VERSIONED = true")
+                .expect("versioned");
+        }
+        let entities = EntityUseCases::new(&primary);
+        let node = |label: &str, targets: &[EntityId]| {
+            let links = targets.iter().map(|target| CreateNodeGraphLinkInput {
+                target: *target,
+                edge_label: "knows".into(),
+                weight: 1.0,
+            });
+            let input = CreateNodeInput {
+                collection: "people".into(),
+                label: label.into(),
+                node_type: None,
+                properties: Vec::new(),
+                metadata: Vec::new(),
+                embeddings: Vec::new(),
+                table_links: Vec::new(),
+                node_links: links.collect(),
+            };
+            entities.create_node(input).expect("node").id
+        };
+        let first = node("ada", &[]);
+        let second = node("bob", &[first]);
+        node("eve", &[first, second]);
+
+        let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
+        for record in logical_records(&primary) {
+            applier
+                .apply(
+                    replica.db().as_ref(),
+                    &record,
+                    reddb_server::replication::logical::ApplyMode::Replica,
+                )
+                .expect("apply");
+        }
+        let edges = |runtime: &RedDBRuntime| {
+            let found = runtime
+                .execute_query("MATCH (a)-[e:knows]->(b) RETURN a.label AS a, b.label AS b")
+                .expect("edges");
+            let mut edges: Vec<_> = found
+                .result
+                .records
+                .iter()
+                .map(|row| format!("{:?} {:?}", row.get("a"), row.get("b")))
+                .collect();
+            edges.sort();
+            edges
+        };
+        assert_eq!(edges(&primary).len(), 3, "versioned: {versioned}");
+        assert_eq!(edges(&replica), edges(&primary), "versioned: {versioned}");
+    }
+}
+
 #[test]
 fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
     let directory = tempfile::tempdir().expect("temporary directory");
