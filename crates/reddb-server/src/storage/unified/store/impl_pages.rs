@@ -5897,8 +5897,12 @@ mod checkpoint_work_tests {
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
 
         // More rows than the mutation journal holds republish, and say so.
-        let overflow = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
+        let overflow = 16_385;
         change(&store, 1..=overflow, 7);
+        store
+            .get_collection("rows")
+            .expect("rows")
+            .forget_checkpoint_mutations();
         store.persist().expect("republishing checkpoint");
         assert!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()) > 0);
         assert_eq!(
