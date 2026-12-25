@@ -3476,7 +3476,7 @@ impl RedDBRuntime {
             return Ok(None);
         };
         let ids = self.filter_claim_locked_target_ids(&query.table, vec![id])?;
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
+        let _indexed_mutation = self.begin_row_mutation(&query.table);
         let (result, _) = self.execute_update_inner_tracked_locked(
             raw_query,
             query,
@@ -3815,7 +3815,7 @@ impl RedDBRuntime {
 
         // Cover the interval from post-image preparation through storage and
         // secondary-index publication. Target selection above remains indexed.
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
+        let _indexed_mutation = self.begin_row_mutation(&query.table);
         if needs_rmw_lock {
             let result = self.execute_update_inner_tracked_locked(
                 raw_query,
@@ -3882,6 +3882,7 @@ impl RedDBRuntime {
         )?;
         let affected = prepared.len() as u64;
         let mut published = 0;
+        let _update_publication = self.begin_update_publication(&query.table, &prepared);
         let mut records = self.statement_records(prepared.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
@@ -4115,6 +4116,7 @@ impl RedDBRuntime {
         )?;
         let affected = applied_chunk.len() as u64;
         let mut published = 0;
+        let _update_publication = self.begin_update_publication(&query.table, &applied_chunk);
         let mut records = self.statement_records(applied_chunk.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
