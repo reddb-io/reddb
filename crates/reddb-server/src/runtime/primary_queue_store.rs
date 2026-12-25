@@ -100,6 +100,20 @@ fn recorded<T>(result: crate::api::RedDBResult<T>) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once when a POP has chosen its messages and has not taken them yet.
+    pub(super) static BEFORE_TAKE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_take() {
+    if let Some(action) = BEFORE_TAKE.with(|action| action.borrow_mut().take()) {
+        action();
+    }
+}
+
 impl PrimaryQueueStore {
     pub(crate) fn new(runtime: RedDBRuntime) -> Self {
         Self { runtime }
@@ -4130,6 +4144,8 @@ impl QueueStore for PrimaryQueueStore {
                 continue;
             };
 
+            #[cfg(test)]
+            before_take();
             popped.push((message_id, payload));
             self.retire_message_mvcc(txn, queue, message_id)?;
         }
