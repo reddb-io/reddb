@@ -4,7 +4,8 @@
 
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::api::DurabilityMode;
-use crate::{RedDBOptions, RedDBRuntime};
+use crate::replication::ReplicationConfig;
+use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::path::Path;
 
@@ -29,9 +30,15 @@ const OPEN: [&[&str]; 9] = [
     ],
 ];
 
-fn open(path: &Path) -> RedDBRuntime {
-    let options =
+fn open(path: &Path, primary: bool) -> RedDBRuntime {
+    let mut options =
         RedDBOptions::persistent(path).with_durability_mode(DurabilityMode::WalDurableGrouped);
+    if primary {
+        options = options
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+            .expect("profile")
+            .with_replication(ReplicationConfig::primary());
+    }
     RedDBRuntime::with_options(options).expect("runtime")
 }
 
@@ -80,10 +87,21 @@ fn is_tree(rt: &RedDBRuntime, graph: &str, tree: &str) -> bool {
 
 #[test]
 fn an_open_transaction_takes_back_no_definition_of_another_session() {
+    open_transactions_beside_definitions(false);
+}
+
+/// A primary logs rows together with their records for the replicas. The
+/// definitions still do not wait for them.
+#[test]
+fn an_open_transaction_on_a_primary_takes_back_no_definition() {
+    open_transactions_beside_definitions(true);
+}
+
+fn open_transactions_beside_definitions(primary: bool) {
     let directory = tempfile::tempdir().expect("directory");
     let files = directory.path().join("server");
     std::fs::create_dir(&files).expect("directory");
-    let rt = open(&files.join("order.rdb"));
+    let rt = open(&files.join("order.rdb"), primary);
     let mut expected = Vec::new();
     for (number, statements) in OPEN.iter().enumerate() {
         for end in ["COMMIT", "ROLLBACK", "still open"] {
@@ -143,7 +161,7 @@ fn an_open_transaction_takes_back_no_definition_of_another_session() {
 
     for (statements, end, name, killed) in expected {
         let what = format!("{statements:?}, {end}");
-        let rt = open(&killed.join("order.rdb"));
+        let rt = open(&killed.join("order.rdb"), primary);
         assert!(is_tree(&rt, &format!("g_{name}"), "theirs"), "{what}");
         for (table, columns) in [
             (format!("t_{name}"), vec!["id", "extra"]),
@@ -199,10 +217,16 @@ fn an_open_transaction_takes_back_no_definition_of_another_session() {
 /// everybody at once, so the rows of others keep it after a `ROLLBACK`.
 #[test]
 fn a_rollback_leaves_the_definition_for_the_rows_of_others() {
+    for primary in [false, true] {
+        rollback_beside_rows(primary);
+    }
+}
+
+fn rollback_beside_rows(primary: bool) {
     let directory = tempfile::tempdir().expect("directory");
     let files = directory.path().join("server");
     std::fs::create_dir(&files).expect("directory");
-    let rt = open(&files.join("others.rdb"));
+    let rt = open(&files.join("others.rdb"), primary);
     run(&rt, 1, "BEGIN");
     run(&rt, 1, "INSERT INTO fresh DOCUMENT VALUES ({\"id\": 1})");
     run(&rt, 2, "INSERT INTO fresh DOCUMENT VALUES ({\"id\": 2})");
@@ -214,7 +238,7 @@ fn a_rollback_leaves_the_definition_for_the_rows_of_others() {
     let before = model(&rt);
     let killed = directory.path().join("killed");
     copy(&files, &killed);
-    let rt = open(&killed.join("others.rdb"));
+    let rt = open(&killed.join("others.rdb"), primary);
     assert_eq!(model(&rt), before);
     let rows = run(&rt, 2, "SELECT id FROM fresh").result.records;
     assert_eq!(rows.len(), 1);
