@@ -457,11 +457,15 @@ impl DeletePublication {
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         let mut failure = None;
+        if let Some(xid) = self.autocommit_xid {
+            self.runtime.snapshot_manager().note_undoing(xid);
+        }
         for original in self.preimages[..self.published].iter().rev() {
             if let Some(epoch) = self.branch_epoch {
                 match self.manager.try_get(original.id, usize::MAX) {
                     Ok(Some(mut current)) if current.branch_xmax(epoch) == self.stamp => {
-                        current.set_branch_xmax(epoch, original.branch_xmax(epoch));
+                        let mark = self.runtime.mark_before(original.branch_xmax(epoch));
+                        current.set_branch_xmax(epoch, mark);
                         if let Err(error) = self.manager.update(current) {
                             failure.get_or_insert(RedDBError::Internal(error.to_string()));
                         }
@@ -478,7 +482,9 @@ impl DeletePublication {
                 .get_with(original.id, |entity| entity.xmax == self.stamp)
                 == Some(true)
             {
-                if let Err(error) = self.manager.update(original.clone()) {
+                let mut restored = original.clone();
+                restored.set_xmax(self.runtime.mark_before(original.xmax));
+                if let Err(error) = self.manager.update(restored) {
                     failure.get_or_insert(RedDBError::Internal(format!(
                         "delete rollback failed: {error}"
                     )));
