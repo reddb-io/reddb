@@ -3695,7 +3695,7 @@ impl UnifiedStore {
         let prepared = prepared.or(auto_prepared.as_ref());
         // Declared before the lock, and so dropped after it: the memory of the
         // rows this checkpoint writes out is freed when the writers run again.
-        let mut replaced = ReplacedMemory {
+        let mut replaced_memory = ReplacedMemory {
             store: self,
             caller_frees: prepared.is_some(),
             parts: Vec::new(),
@@ -4466,7 +4466,7 @@ impl UnifiedStore {
         drop(previous_versions);
         let previous_versions =
             std::mem::replace(&mut *self.checkpoint_versions.write(), checkpoint_versions);
-        replaced.parts.push(Box::new(previous_versions));
+        replaced_memory.parts.push(Box::new(previous_versions));
         // Every collection starts a new delta here, except those left
         // unpublished: their delta goes on.
         self.maintenance_spent
@@ -4496,7 +4496,7 @@ impl UnifiedStore {
         }
         if deferred_for_readers.is_empty() {
             let rows = std::mem::take(&mut *self.checkpoint_durable_rows.write());
-            replaced.parts.push(Box::new(rows));
+            replaced_memory.parts.push(Box::new(rows));
             self.note_deferral_state(0, 0);
         } else {
             let kept: std::collections::HashSet<&str> =
@@ -4527,7 +4527,9 @@ impl UnifiedStore {
                 {
                     if let Some(tree) = btree_indices.get(name) {
                         let _timing = CheckpointPhase::start("install_backing", name);
-                        replaced.parts.push(Box::new(manager.resident_segments()));
+                        replaced_memory
+                            .parts
+                            .push(Box::new(manager.resident_segments()));
                         let source = {
                             use reddb_engine::storage::collection_read::PagedCollection;
                             let keys = self.key_indices.read();
