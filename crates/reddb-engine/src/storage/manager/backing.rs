@@ -600,6 +600,12 @@ impl SegmentManager {
         }))
     }
 
+    /// The base's lock for a caller that begins a walk.
+    fn backing_for_a_walk(&self) -> ShardedRwLockReadGuard<'_, Option<BackingRead>> {
+        let _open = self.new_walks.read();
+        self.backing.read()
+    }
+
     /// Everything a walk of the collection reads. The caller holds the base's
     /// lock, so no row is between memory and `removed` at this moment.
     fn base_walk(&self, backing: &BackingRead) -> BaseWalk {
@@ -1193,7 +1199,29 @@ impl SegmentManager {
     ) -> Option<T> {
         let wait = self.backing_delta_wait(wait_max);
         let deadline = std::time::Instant::now() + wait;
-        let mut backing = self.backing.try_write_for(wait)?;
+        // Walks pin the source without the lock, and end. No new one begins
+        // from here on. The lock isn't held while those in progress are waited
+        // for, or each read of one row would wait as long.
+        let _no_new_walks = self.new_walks.try_write_for(wait)?;
+        let walking = |backing: &Option<BackingRead>| {
+            backing
+                .as_ref()
+                .is_some_and(|backing| Arc::strong_count(&backing.walks) > 1)
+        };
+        let mut backing = loop {
+            if !walking(&self.backing.read()) {
+                let rest = deadline.saturating_duration_since(std::time::Instant::now());
+                let backing = self.backing.try_write_for(rest)?;
+                // One that had the lock already can have pinned the source.
+                if !walking(&backing) {
+                    break backing;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        };
         let backing = backing.as_mut()?;
         self.fold_unconfirmed_removals(backing);
         if backing.root_page != root_page
@@ -1202,18 +1230,9 @@ impl SegmentManager {
         {
             return None;
         }
-        // Walks pin the source without the lock. No new one can start now, so
-        // those in progress are waited for like any reader of the base. Another
-        // handle can stay for long and is declined at once.
-        loop {
-            let walking = Arc::strong_count(&backing.walks) > 1;
-            if Arc::get_mut(&mut backing.source).is_some() {
-                break;
-            }
-            if !walking || std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(100));
+        // Another handle can stay for long.
+        if Arc::get_mut(&mut backing.source).is_none() {
+            return None;
         }
         self.backing_revision.fetch_add(1, Ordering::Relaxed);
         let (result, published) = update(backing.source.as_ref(), &backing.removed);
@@ -1576,7 +1595,7 @@ impl SegmentManager {
         time_filter: Option<SealedTimeFilter<'_>>,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
-        let backing_guard = self.backing.read();
+        let backing_guard = self.backing_for_a_walk();
         let Some(base) = backing_guard.as_ref() else {
             self.for_each_entity(callback);
             return Ok(());
@@ -1616,7 +1635,7 @@ impl SegmentManager {
             Option<Metadata>,
         ) -> bool,
     ) -> Result<(), StoreError> {
-        let guard = self.backing.read();
+        let guard = self.backing_for_a_walk();
         let Some(base) = guard.as_ref() else {
             self.for_each_entity(|entity| {
                 visit(
@@ -1654,7 +1673,7 @@ impl SegmentManager {
         spec: &GroupAggProjectionSpec<'_>,
         mut visit: impl FnMut(ProjectedGroupScanItem<'_>) -> bool,
     ) -> Result<(), StoreError> {
-        let backing_guard = self.backing.read();
+        let backing_guard = self.backing_for_a_walk();
         let Some(base) = backing_guard.as_ref() else {
             self.scan_for_each(snapshot, |entity| {
                 visit(ProjectedGroupScanItem::Entity(entity))
@@ -1991,7 +2010,7 @@ impl SegmentManager {
             ..Default::default()
         };
 
-        let backing_guard = self.backing.read();
+        let backing_guard = self.backing_for_a_walk();
         let Some(base) = backing_guard.as_ref() else {
             self.scan_for_each(snapshot, |entity| {
                 metrics.overlay_rows += 1;
@@ -2279,7 +2298,7 @@ impl SegmentManager {
         let borrowed_before = crate::storage::page_cache::borrowed_page_stats_snapshot();
 
         // Taken once, so the leaves and the rows in memory belong together.
-        let backing_guard = self.backing.read();
+        let backing_guard = self.backing_for_a_walk();
         let walk = backing_guard.as_ref().map(|base| self.base_walk(base));
         drop(backing_guard);
         let ssi_active = snapshot.is_some_and(|ctx| ctx.serializable_reader.is_some());
@@ -2540,7 +2559,7 @@ impl SegmentManager {
         let Some(counters) = counters else {
             return self.try_for_each_entity_with_time(limit_bytes, time_filter, visit);
         };
-        let guard = self.backing.read();
+        let guard = self.backing_for_a_walk();
         let Some(base) = guard.as_ref() else {
             self.for_each_entity(|entity| {
                 counters.resident += 1;
@@ -2678,7 +2697,7 @@ impl SegmentManager {
         limit: usize,
         limit_bytes: usize,
     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
-        let backing_guard = self.backing.read();
+        let backing_guard = self.backing_for_a_walk();
         let total = self.count();
         if offset >= total || limit == 0 {
             return Ok((total, Vec::new()));
@@ -2754,7 +2773,7 @@ impl SegmentManager {
         let mut retained_bytes = 0_usize;
         let mut items = Vec::new();
         let mut error = None;
-        let backing_guard = self.backing.read();
+        let backing_guard = self.backing_for_a_walk();
         let mut capture = |mut entity: std::borrow::Cow<'_, UnifiedEntity>| {
             if !Self::scan_entity_visible(snapshot, &entity) || !predicate(&entity) {
                 return true;

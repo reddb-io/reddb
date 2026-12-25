@@ -1687,3 +1687,49 @@ fn a_walk_holds_up_no_writer_and_only_the_save_that_changes_its_base() {
     assert!(manager.backing_is_free());
     assert!(in_place().is_some(), "the walk is over");
 }
+
+/// The save doesn't hold the base's lock while it waits for a walk to end.
+#[test]
+fn a_read_of_one_row_does_not_wait_for_a_save_that_waits_for_a_walk() {
+    use reddb_engine::storage::manager::SegmentManager;
+    use std::time::{Duration, Instant};
+
+    let manager = SegmentManager::new("rows");
+    // A save waits longer for a walk of a large table: here for three seconds.
+    manager.install_backing(
+        saved((1..=50).map(|id| numbered(id, 1, 0))),
+        7,
+        11,
+        128 * 1024,
+        200_000,
+    );
+    let waited = std::thread::scope(|scope| {
+        let mut save = None;
+        let mut waited = Duration::ZERO;
+        manager
+            .try_for_each_entity(128 * 1024, |_| {
+                if save.is_none() {
+                    save = Some(scope.spawn(|| {
+                        manager
+                            .try_with_unshared_backing_delta(7, 8, |_| ((), None))
+                            .is_some()
+                    }));
+                    std::thread::sleep(Duration::from_millis(200));
+                    let began = Instant::now();
+                    let row = manager.try_get(EntityId::new(2), 128 * 1024).expect("read");
+                    assert!(row.is_some());
+                    waited = began.elapsed();
+                    assert!(
+                        save.as_ref().is_some_and(|save| !save.is_finished()),
+                        "the save did not wait for the walk"
+                    );
+                }
+                true
+            })
+            .expect("walk");
+        let saved = save.expect("save").join().expect("save");
+        assert!(saved, "the save had time until the walk ended");
+        waited
+    });
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+}
