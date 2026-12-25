@@ -371,9 +371,11 @@ pub(super) fn resolve_edge_endpoint(
     }
 }
 
-/// After a start, the label index misses the nodes that only the file has.
+/// After a start, the label index misses the nodes that were in the file.
 /// The first edge that names a node by label reads them, once per graph: a
 /// label in memory doesn't tell that the file has no second node with it.
+/// A server that keeps every row in memory, as a primary does, has read them
+/// from the file without their labels.
 fn complete_graph_labels(
     store: &crate::storage::unified::UnifiedStore,
     manager: &crate::storage::unified::manager::SegmentManager,
@@ -382,14 +384,8 @@ fn complete_graph_labels(
     if store.graph_labels_complete(collection) {
         return Ok(());
     }
-    let cursor = {
-        let _publication = store.vault_publication_lock.lock();
-        manager.try_paged_physical_cursor()?
-    };
     let mut stored = HashMap::<String, Vec<EntityId>>::new();
-    for record in cursor.into_iter().flatten() {
-        super::function_budget::charge(1)?;
-        let (entity, _) = record?;
+    let mut add = |entity: &UnifiedEntity| {
         if let EntityKind::GraphNode(node) = &entity.kind {
             match stored.get_mut(&node.label) {
                 Some(ids) => ids.push(entity.id),
@@ -397,6 +393,32 @@ fn complete_graph_labels(
                     stored.insert(node.label.clone(), vec![entity.id]);
                 }
             }
+        }
+    };
+    loop {
+        let cursor = {
+            let _publication = store.vault_publication_lock.lock();
+            manager.try_paged_physical_cursor()?
+        };
+        if let Some(cursor) = cursor {
+            for record in cursor {
+                super::function_budget::charge(1)?;
+                add(&record?.0);
+            }
+            break;
+        }
+        let mut charged = Ok(());
+        manager.for_each_entity_near_graph(|entity| {
+            charged = super::function_budget::charge(1);
+            if charged.is_ok() {
+                add(entity);
+            }
+            charged.is_ok()
+        });
+        charged?;
+        // A checkpoint may have moved rows from memory to the file meanwhile.
+        if !manager.has_backing() {
+            break;
         }
     }
     store.complete_graph_labels(collection, stored);
