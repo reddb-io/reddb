@@ -288,7 +288,7 @@ impl PrimaryChanges {
     fn prepend(&mut self, prior: &Self) {
         if prior.after != Some(self.before)
             || prior.replacements.len() + self.replacements.len()
-                > super::segment::CHECKPOINT_MUTATIONS_MAX
+                > super::segment::CHECKPOINT_ROWS_PLANNED
         {
             return;
         }
@@ -450,6 +450,9 @@ pub struct UnifiedStore {
     delta_sampled_ms: std::sync::atomic::AtomicU64,
     volume_checkpoint_ms: std::sync::atomic::AtomicU64,
     volume_warned_ms: std::sync::atomic::AtomicU64,
+    /// The size of the WAL when a checkpoint was last asked for because of it;
+    /// zero once it was cut.
+    log_checkpoint_wal_bytes: std::sync::atomic::AtomicU64,
     /// Large collections with no rows on disk whose first publication was
     /// asked for by volume: attempt counts, busy-lock retry hysteresis, and
     /// `asked`/`busy`/`installed`/handoff/lock-hold counters.
