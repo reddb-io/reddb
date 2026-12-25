@@ -22,6 +22,8 @@ pub use backing::{
 mod graph_index_merge;
 #[cfg(test)]
 mod key_overlay_tests;
+#[cfg(test)]
+mod queue_state_tests;
 
 use parking_lot::RwLock;
 use std::cell::UnsafeCell;
@@ -4341,6 +4343,21 @@ impl SegmentManager {
             collect(&segment.read());
         }
         rows
+    }
+
+    /// The rows in memory that `find` can mean, whoever may see them. The caller
+    /// checks each one, and does not come back into storage: it runs under the
+    /// segment read guard.
+    #[doc(hidden)]
+    pub fn visit_queue_state(
+        &self,
+        find: super::segment_key_lookup::QueueStateKey<'_>,
+        mut visit: impl FnMut(&UnifiedEntity),
+    ) {
+        let (growing, sealed) = self.segments_at_once();
+        for segment in growing.iter().chain(&sealed) {
+            segment.read().visit_queue_state(find, &mut visit);
+        }
     }
 
     /// Indexed resident producer-dedup lookup; disk candidates are merged by

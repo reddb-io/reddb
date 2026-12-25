@@ -3,13 +3,14 @@
 use super::RedDBRuntime;
 use crate::catalog::CollectionModel;
 use crate::storage::unified::store::secondary_index::{
-    SecondaryIndexIdentity, SecondaryIndexProjector, SECONDARY_KEY_BYTES_MAX,
+    SecondaryIndexIdentity, SecondaryIndexProjector, SecondaryIndexRead, SECONDARY_KEY_BYTES_MAX,
 };
 use crate::storage::{
     EntityData, EntityId, EntityKind, RowData, SegmentManager, StoreError, UnifiedEntity,
     UnifiedStore,
 };
 use crate::{RedDBError, RedDBResult};
+use reddb_engine::storage::segment_key_lookup::QueueStateKey;
 use reddb_types::Value;
 use sha2::{Digest, Sha256};
 use std::ops::Bound;
@@ -408,204 +409,31 @@ pub(super) fn subject_rows(
     subject_rows_store(store.as_ref(), kind, queue, group, message_id)
 }
 
-pub(super) fn subject_rows_store(
+/// Rows of the queue state: those of the last checkpoint, whose ids `saved`
+/// finds in the index, and those in memory. `None` without such an index. A
+/// branch reads all rows: it can still see versions that the index leaves out.
+fn state_rows(
     store: &UnifiedStore,
-    kind: &str,
-    queue: &str,
-    group: Option<&str>,
-    message_id: Option<u64>,
+    (name, definition): (&str, &[u8]),
+    saved: impl FnOnce(&SecondaryIndexRead) -> RedDBResult<Vec<EntityId>>,
+    find: QueueStateKey<'_>,
+    matches: impl Fn(&RowData) -> bool,
 ) -> RedDBResult<Option<Vec<(EntityId, RowData)>>> {
     if super::impl_core::capture_current_snapshot()
         .is_some_and(|snapshot| snapshot.branch.is_some())
     {
-        return super::vcs_queue::metadata_rows(store, |row| {
-            row_matches_subject(row, kind, queue, group, message_id)
-        })
-        .map(Some);
+        return super::vcs_queue::metadata_rows(store, matches).map(Some);
     }
     let _publication = store.vault_publication_lock.lock();
-    let manager = match store.get_collection(META_COLLECTION) {
-        Some(manager) => manager,
-        None => return Ok(Some(Vec::new())),
+    let Some(manager) = store.get_collection(META_COLLECTION) else {
+        return Ok(Some(Vec::new()));
     };
-    let (name, order) = if group.is_some() && message_id.is_none() {
-        (META_GROUP, MetaOrder::Group)
-    } else {
-        (META_MESSAGE, MetaOrder::Message)
-    };
-    let identity = match order {
-        MetaOrder::Message => identity(META_MESSAGE_DEFINITION),
-        MetaOrder::Group => identity(META_GROUP_DEFINITION),
-    };
-    let Some(index) = store.secondary_index(META_COLLECTION, name, &identity) else {
+    let Some(index) = store.secondary_index(META_COLLECTION, name, &identity(definition)) else {
         return Ok(None);
     };
-    let key = subject_key(order, kind, queue, group, message_id);
-    let mut ids = Vec::new();
-    let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
-    if key.len() == 105 {
-        let mut cursor = index.candidates(&key)?;
-        while let Some(id) = cursor.next_id()? {
-            ids.push(id);
-        }
-    } else {
-        let upper = prefix_end(key.clone()).ok_or_else(|| {
-            RedDBError::Internal("queue meta prefix has no finite upper bound".into())
-        })?;
-        let mut cursor = index.ordered_range(
-            Bound::Included(key.as_slice()),
-            Bound::Excluded(upper.as_slice()),
-        )?;
-        while let Some((_, id)) = cursor.next_posting(&mut posting)? {
-            ids.push(id);
-        }
-    }
-    let mut out = Vec::new();
-    for id in ids {
-        if manager.backing_row_is_shadowed(id) {
-            continue;
-        }
-        let Some(entity) = manager.try_get(id, read_limit(&manager))? else {
-            continue;
-        };
-        if !SegmentManager::scan_entity_visible(None, &entity) {
-            continue;
-        }
-        let EntityData::Row(row) = entity.data else {
-            continue;
-        };
-        if row_matches_subject(&row, kind, queue, group, message_id) {
-            out.push((id, row));
-        }
-    }
     let deliveries = super::queue_transactions::Deliveries::current(store);
-    manager.for_each_entity(|entity| {
-        let Some(row) = entity.data.as_row() else {
-            return true;
-        };
-        if row_matches_subject(row, kind, queue, group, message_id) && deliveries.count(entity) {
-            out.push((entity.id, row.clone()));
-        }
-        true
-    });
-    Ok(Some(out))
-}
-
-pub(super) fn delivery_rows(
-    runtime: &RedDBRuntime,
-    delivery_id: &str,
-) -> RedDBResult<Option<Vec<(EntityId, RowData)>>> {
-    let store = runtime.db().store();
-    delivery_rows_store(store.as_ref(), delivery_id)
-}
-
-pub(super) fn delivery_rows_store(
-    store: &UnifiedStore,
-    delivery_id: &str,
-) -> RedDBResult<Option<Vec<(EntityId, RowData)>>> {
-    if super::impl_core::capture_current_snapshot()
-        .is_some_and(|snapshot| snapshot.branch.is_some())
-    {
-        return super::vcs_queue::metadata_rows(store, |row| {
-            row_text(row, "delivery_id").as_deref() == Some(delivery_id)
-        })
-        .map(Some);
-    }
-    let _publication = store.vault_publication_lock.lock();
-    let manager = match store.get_collection(META_COLLECTION) {
-        Some(manager) => manager,
-        None => return Ok(Some(Vec::new())),
-    };
-    let identity = identity(META_DELIVERY_DEFINITION);
-    let Some(index) = store.secondary_index(META_COLLECTION, META_DELIVERY, &identity) else {
-        return Ok(None);
-    };
-    let mut key = Vec::with_capacity(33);
-    key.push(1);
-    key.extend_from_slice(&digest(delivery_id));
-    let mut ids = Vec::new();
-    let mut cursor = index.candidates(&key)?;
-    while let Some(id) = cursor.next_id()? {
-        ids.push(id);
-    }
     let mut out = Vec::new();
-    for id in ids {
-        if manager.backing_row_is_shadowed(id) {
-            continue;
-        }
-        let Some(entity) = manager.try_get(id, read_limit(&manager))? else {
-            continue;
-        };
-        if !SegmentManager::scan_entity_visible(None, &entity) {
-            continue;
-        }
-        let EntityData::Row(row) = entity.data else {
-            continue;
-        };
-        if row_text(&row, "delivery_id").as_deref() == Some(delivery_id) {
-            out.push((id, row));
-        }
-    }
-    let deliveries = super::queue_transactions::Deliveries::current(store);
-    manager.for_each_entity(|entity| {
-        let Some(row) = entity.data.as_row() else {
-            return true;
-        };
-        if row_text(row, "delivery_id").as_deref() == Some(delivery_id) && deliveries.count(entity)
-        {
-            out.push((entity.id, row.clone()));
-        }
-        true
-    });
-    Ok(Some(out))
-}
-
-pub(super) fn deadline_rows(
-    runtime: &RedDBRuntime,
-    queue: &str,
-    deadline_at_or_before: u64,
-) -> RedDBResult<Option<Vec<(EntityId, RowData)>>> {
-    let store = runtime.db().store();
-    if super::impl_core::capture_current_snapshot()
-        .is_some_and(|snapshot| snapshot.branch.is_some())
-    {
-        return super::vcs_queue::metadata_rows(store.as_ref(), |row| {
-            row_text(row, "queue").as_deref() == Some(queue)
-                && row_u64(row, "lock_deadline_ns")
-                    .is_some_and(|deadline| deadline <= deadline_at_or_before)
-        })
-        .map(Some);
-    }
-    let _publication = store.vault_publication_lock.lock();
-    let manager = match store.get_collection(META_COLLECTION) {
-        Some(manager) => manager,
-        None => return Ok(Some(Vec::new())),
-    };
-    let identity = identity(META_DEADLINE_DEFINITION);
-    let Some(index) = store.secondary_index(META_COLLECTION, META_DEADLINE, &identity) else {
-        return Ok(None);
-    };
-    let mut lower = Vec::with_capacity(33);
-    lower.push(1);
-    lower.extend_from_slice(&digest(queue));
-    let mut upper = lower.clone();
-    upper.extend_from_slice(&deadline_at_or_before.to_be_bytes());
-    let mut ids = Vec::new();
-    let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
-    let mut cursor = index.ordered_range(
-        Bound::Included(lower.as_slice()),
-        Bound::Included(upper.as_slice()),
-    )?;
-    while let Some((_, id)) = cursor.next_posting(&mut posting)? {
-        ids.push(id);
-    }
-    let matches = |row: &RowData| {
-        row_text(row, "queue").as_deref() == Some(queue)
-            && row_u64(row, "lock_deadline_ns")
-                .is_some_and(|deadline| deadline <= deadline_at_or_before)
-    };
-    let mut out = Vec::new();
-    for id in ids {
+    for id in saved(&index)? {
         if manager.backing_row_is_shadowed(id) {
             continue;
         }
@@ -622,17 +450,132 @@ pub(super) fn deadline_rows(
             out.push((id, row));
         }
     }
-    let deliveries = super::queue_transactions::Deliveries::current(store.as_ref());
-    manager.for_each_entity(|entity| {
-        let Some(row) = entity.data.as_row() else {
-            return true;
-        };
-        if matches(row) && deliveries.count(entity) {
+    manager.visit_queue_state(find, |entity| {
+        let row = entity.data.as_row().filter(|row| matches(row));
+        if let Some(row) = row.filter(|_| deliveries.count(entity)) {
             out.push((entity.id, row.clone()));
         }
-        true
     });
     Ok(Some(out))
+}
+
+pub(super) fn subject_rows_store(
+    store: &UnifiedStore,
+    kind: &str,
+    queue: &str,
+    group: Option<&str>,
+    message_id: Option<u64>,
+) -> RedDBResult<Option<Vec<(EntityId, RowData)>>> {
+    let (index, order) = if group.is_some() && message_id.is_none() {
+        ((META_GROUP, META_GROUP_DEFINITION), MetaOrder::Group)
+    } else {
+        ((META_MESSAGE, META_MESSAGE_DEFINITION), MetaOrder::Message)
+    };
+    let saved = |index: &SecondaryIndexRead| -> RedDBResult<Vec<EntityId>> {
+        let key = subject_key(order, kind, queue, group, message_id);
+        let mut ids = Vec::new();
+        if key.len() == 105 {
+            let mut cursor = index.candidates(&key)?;
+            while let Some(id) = cursor.next_id()? {
+                ids.push(id);
+            }
+        } else {
+            let upper = prefix_end(key.clone()).ok_or_else(|| {
+                RedDBError::Internal("queue meta prefix has no finite upper bound".into())
+            })?;
+            let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
+            let mut cursor = index.ordered_range(
+                Bound::Included(key.as_slice()),
+                Bound::Excluded(upper.as_slice()),
+            )?;
+            while let Some((_, id)) = cursor.next_posting(&mut posting)? {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    };
+    let find = QueueStateKey::Subject {
+        kind,
+        queue,
+        group,
+        message_id,
+    };
+    state_rows(store, index, saved, find, |row| {
+        row_matches_subject(row, kind, queue, group, message_id)
+    })
+}
+
+pub(super) fn delivery_rows(
+    runtime: &RedDBRuntime,
+    delivery_id: &str,
+) -> RedDBResult<Option<Vec<(EntityId, RowData)>>> {
+    let store = runtime.db().store();
+    delivery_rows_store(store.as_ref(), delivery_id)
+}
+
+pub(super) fn delivery_rows_store(
+    store: &UnifiedStore,
+    delivery_id: &str,
+) -> RedDBResult<Option<Vec<(EntityId, RowData)>>> {
+    let saved = |index: &SecondaryIndexRead| -> RedDBResult<Vec<EntityId>> {
+        let mut key = Vec::with_capacity(33);
+        key.push(1);
+        key.extend_from_slice(&digest(delivery_id));
+        let mut ids = Vec::new();
+        let mut cursor = index.candidates(&key)?;
+        while let Some(id) = cursor.next_id()? {
+            ids.push(id);
+        }
+        Ok(ids)
+    };
+    let find = QueueStateKey::Delivery(delivery_id);
+    state_rows(
+        store,
+        (META_DELIVERY, META_DELIVERY_DEFINITION),
+        saved,
+        find,
+        |row| row_text(row, "delivery_id").as_deref() == Some(delivery_id),
+    )
+}
+
+pub(super) fn deadline_rows(
+    runtime: &RedDBRuntime,
+    queue: &str,
+    deadline_at_or_before: u64,
+) -> RedDBResult<Option<Vec<(EntityId, RowData)>>> {
+    let store = runtime.db().store();
+    let saved = |index: &SecondaryIndexRead| -> RedDBResult<Vec<EntityId>> {
+        let mut lower = Vec::with_capacity(33);
+        lower.push(1);
+        lower.extend_from_slice(&digest(queue));
+        let mut upper = lower.clone();
+        upper.extend_from_slice(&deadline_at_or_before.to_be_bytes());
+        let mut ids = Vec::new();
+        let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
+        let mut cursor = index.ordered_range(
+            Bound::Included(lower.as_slice()),
+            Bound::Included(upper.as_slice()),
+        )?;
+        while let Some((_, id)) = cursor.next_posting(&mut posting)? {
+            ids.push(id);
+        }
+        Ok(ids)
+    };
+    let find = QueueStateKey::Deadline {
+        queue,
+        until: deadline_at_or_before,
+    };
+    state_rows(
+        store.as_ref(),
+        (META_DEADLINE, META_DEADLINE_DEFINITION),
+        saved,
+        find,
+        |row| {
+            row_text(row, "queue").as_deref() == Some(queue)
+                && row_u64(row, "lock_deadline_ns")
+                    .is_some_and(|deadline| deadline <= deadline_at_or_before)
+        },
+    )
 }
 
 /// At most `limit` matching source rows leave this function. A missing old

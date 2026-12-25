@@ -2472,6 +2472,8 @@ mod queue_pop_tests;
 #[cfg(test)]
 mod queue_progress_tests;
 mod queue_records;
+#[cfg(test)]
+mod queue_state_search_tests;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
