@@ -76,6 +76,55 @@ fn immediate_message_is_still_deliverable_alongside_delayed_one() {
     );
 }
 
+/// A message that is due must not wait for the delayed ones in front of it.
+#[test]
+fn delayed_messages_do_not_hide_the_ones_behind_them() {
+    let mut wrong = Vec::new();
+    for create in [
+        "CREATE QUEUE q",
+        "CREATE QUEUE q LEASE_DURABILITY VOLATILE",
+        "CREATE QUEUE q FANOUT",
+        "CREATE QUEUE q FANOUT LEASE_DURABILITY VOLATILE",
+    ] {
+        for (delayed, count) in [(1, 1), (2, 1), (3, 1), (40, 1), (40, 3), (3000, 2)] {
+            let rt = runtime();
+            exec(&rt, create);
+            exec(&rt, "QUEUE GROUP CREATE q workers");
+            for _ in 0..delayed {
+                exec(&rt, "QUEUE PUSH q 'late' DELAY 1h");
+            }
+            for message in ["a", "b", "c", "d"] {
+                exec(&rt, &format!("QUEUE PUSH q '{message}'"));
+            }
+            let mut read = Vec::new();
+            loop {
+                let answer = rt
+                    .execute_query(&format!(
+                        "QUEUE READ q GROUP workers CONSUMER c1 COUNT {count}"
+                    ))
+                    .expect("read");
+                if answer.result.records.is_empty() {
+                    break;
+                }
+                assert!(answer.result.records.len() <= count, "{create}");
+                read.extend(answer.result.records.iter().map(|record| {
+                    record
+                        .get("payload")
+                        .and_then(|value| value.as_text())
+                        .expect("payload")
+                        .to_string()
+                }));
+            }
+            if read != ["a", "b", "c", "d"] {
+                wrong.push(format!(
+                    "{create}, {delayed} delayed, COUNT {count}: {read:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn delayed_message_becomes_deliverable_after_due() {
     let rt = runtime();
