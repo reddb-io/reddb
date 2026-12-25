@@ -13,7 +13,7 @@ WORK = os.path.abspath("work")
 PERF = os.environ["PERF"]
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}
 # Every hold of the writers, not only the long ones. The same for all programs.
-ENV["RUST_LOG"] = "info,reddb_server::storage::unified::store=debug"
+ENV["RUST_LOG"] = "info,reddb_server::storage::unified::store::impl_pages=debug,reddb_server::storage::unified::store::checkpoint_slices=debug"
 
 
 def http(path, body=None, token=""):
@@ -220,7 +220,7 @@ for turn, name in enumerate(names + names[::-1]):
     first = ROWS + 1
     read = saves(0)[0]
     for step, load in STEPS:
-        if "rest" in step:
+        if "of rest" in step:
             time.sleep(60)
         if step == "mix after a restart":
             began = time.time()
