@@ -584,6 +584,19 @@ impl UnifiedStore {
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
 
+    /// The definition of the index `name` that is on disk, whether or not a
+    /// registered index can read it.
+    pub(crate) fn published_secondary_identity(
+        &self,
+        collection: &str,
+        name: &str,
+    ) -> Option<SecondaryIndexIdentity> {
+        let collection = Self::canonical_collection(collection);
+        let keys = self.key_indices.read();
+        let index = keys.get(collection)?.secondary.get(name)?;
+        Some(index.identity.clone())
+    }
+
     /// Postings of a collection without rows on disk: none.
     pub(crate) fn empty_secondary_index(&self) -> Option<SecondaryIndexRead> {
         let tree = Self::new_derived_btree(self.pager.as_ref()?).ok()?;
