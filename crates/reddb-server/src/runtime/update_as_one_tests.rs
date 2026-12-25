@@ -41,15 +41,20 @@ fn numbers(runtime: &RedDBRuntime, client: u64, sql: &str, column: &str) -> Vec<
 
 fn table(options: RedDBOptions, rows: i64, more: &[&str]) -> Arc<RedDBRuntime> {
     let runtime = Arc::new(RedDBRuntime::with_options(options).expect("runtime"));
-    let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, other INTEGER)";
+    // `one` is checked while the blocks are stored, the key before that.
+    let create =
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, other INTEGER, one INTEGER UNIQUE)";
     for sql in [create].iter().chain(more) {
         on(&runtime, 1, sql).expect(sql);
     }
     for first in (0..rows).step_by(500) {
         let values: Vec<String> = (first..rows.min(first + 500))
-            .map(|id| format!("({id}, 0, {id})"))
+            .map(|id| format!("({id}, 0, {id}, {id})"))
             .collect();
-        let sql = format!("INSERT INTO t (id, v, other) VALUES {}", values.join(", "));
+        let sql = format!(
+            "INSERT INTO t (id, v, other, one) VALUES {}",
+            values.join(", ")
+        );
         on(&runtime, 1, &sql).expect("rows");
     }
     runtime
@@ -145,7 +150,7 @@ fn a_reader_finds_an_update_whole_or_not_at_all() {
     }
 }
 
-/// The last row takes the key of the first one, which another block holds.
+/// The last row takes the new value of the first one, which is in another block.
 fn refused_in_its_last_block(is_primary: bool, events: bool) {
     let case = format!("primary: {is_primary}, events: {events}");
     let directory = tempfile::tempdir().expect("directory");
@@ -162,9 +167,14 @@ fn refused_in_its_last_block(is_primary: bool, events: bool) {
     more.extend(events.then_some("ALTER TABLE t ENABLE EVENTS (UPDATE) TO changes"));
     let runtime = table(options(), MANY, &more);
     let last = MANY - 1;
-    let sql = format!("UPDATE t SET v = v + 1, id = CASE WHEN id = {last} THEN 0 ELSE id END");
-    let refused = on(&runtime, 1, &sql).expect_err("two rows with one key");
-    assert!(refused.contains("primary key"), "{case}: {refused}");
+    let sql = format!(
+        "UPDATE t SET v = v + 1, one = CASE WHEN id = {last} THEN 100000 ELSE id + 100000 END"
+    );
+    let refused = on(&runtime, 1, &sql).expect_err("two rows with one value");
+    assert!(
+        refused.to_lowercase().contains("unique"),
+        "{case}: {refused}"
+    );
     let check = |runtime: &RedDBRuntime, value: i64, step: &str| {
         for condition in [format!("v = {value}"), format!("v + 0 = {value}")] {
             let sql = format!("SELECT id FROM t WHERE {condition}");
