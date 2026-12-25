@@ -58,7 +58,10 @@ impl StoreCommitCoordinator {
                 Ok(record) => record,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     // The epoch may still be pending: restore its images below.
-                    validate_incomplete_wal_tail(&mut records, &journal)?;
+                    validate_incomplete_wal_tail(
+                        records.incomplete_frame_is_written_before_its_effects(),
+                        &journal,
+                    )?;
                     break;
                 }
                 Err(error) => {
