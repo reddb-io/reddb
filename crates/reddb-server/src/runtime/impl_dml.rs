@@ -1916,14 +1916,14 @@ impl RedDBRuntime {
                             let label = find_column_value_string(&columns, &values, "label")?;
                             ensure_non_tree_structural_edge_label(&label)?;
                             let from_id = resolve_edge_endpoint_any(
-                                self.inner.db.snapshot().store().as_ref(),
+                                self,
                                 &query.table,
                                 &columns,
                                 &values,
                                 &["from_rid", "from"],
                             )?;
                             let to_id = resolve_edge_endpoint_any(
-                                self.inner.db.snapshot().store().as_ref(),
+                                self,
                                 &query.table,
                                 &columns,
                                 &values,
