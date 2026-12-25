@@ -5019,6 +5019,14 @@ impl RedDBRuntime {
             fields
         };
 
+        plan.pk_hash_index
+            .adopt_for_update(pk_key.as_bytes(), old_id);
+        if !secondary_fields.is_empty() {
+            idx_store
+                .hash
+                .paged_overlay_adopt(&plan.table, old_id, &secondary_fields);
+        }
+
         // Install into SegmentManager & enqueue into WAL under `vault_publication_lock`,
         // then IMMEDIATELY drop `vault_publication_lock` BEFORE waiting on `fdatasync`
         // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
