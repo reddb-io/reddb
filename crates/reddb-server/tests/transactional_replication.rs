@@ -1080,9 +1080,18 @@ fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
         run(&format!("QUEUE ACK jobs GROUP workers '{id}'"));
         acknowledged.push(id.parse::<u64>().expect("numeric message id"));
     }
-    let push_error = primary
-        .execute_query("QUEUE PUSH jobs BATCH ('four', 'five', 'six')")
-        .expect_err("publication fails");
+    // The files are written after the answer, so a later statement gets the
+    // error, not always the next one.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut pushed = 0;
+    let push_error = loop {
+        pushed += 3;
+        match primary.execute_query("QUEUE PUSH jobs BATCH ('four', 'five', 'six')") {
+            Err(error) => break error,
+            Ok(_) => assert!(std::time::Instant::now() < deadline, "publication fails"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     assert!(matches!(
         push_error,
         reddb_server::RedDBError::CommitUncertain { .. }
@@ -1103,7 +1112,7 @@ fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
             .collect::<Vec<_>>()
     };
     assert_eq!(ids(ChangeOperation::Delete), acknowledged);
-    assert_eq!(ids(ChangeOperation::Insert).len(), 4);
+    assert_eq!(ids(ChangeOperation::Insert).len(), pushed + 1);
 }
 
 #[test]
