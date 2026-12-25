@@ -1825,6 +1825,7 @@ impl UnifiedStore {
             delta_sampled_ms: std::sync::atomic::AtomicU64::new(0),
             volume_checkpoint_ms: std::sync::atomic::AtomicU64::new(0),
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
+            log_checkpoint_wal_bytes: std::sync::atomic::AtomicU64::new(0),
             first_publications: Arc::new(parking_lot::Mutex::default()),
             volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
@@ -2105,6 +2106,7 @@ impl UnifiedStore {
             delta_sampled_ms: std::sync::atomic::AtomicU64::new(0),
             volume_checkpoint_ms: std::sync::atomic::AtomicU64::new(0),
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
+            log_checkpoint_wal_bytes: std::sync::atomic::AtomicU64::new(0),
             first_publications: Arc::new(parking_lot::Mutex::default()),
             volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
@@ -4060,6 +4062,9 @@ impl UnifiedStore {
                 #[cfg(test)]
                 CHECKPOINT_REPUBLISHED_COLLECTIONS
                     .with(|log| log.borrow_mut().push(format!("{name}: {reason}")));
+                if manager.count() as u64 > super::checkpoint_delta::MAINTENANCE_PACED_FROM_ROWS {
+                    self.volume_deltas.note_whole_copy(reason);
+                }
                 tracing::info!(
                     collection = %name,
                     rows = manager.count(),

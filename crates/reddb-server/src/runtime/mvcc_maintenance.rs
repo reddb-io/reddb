@@ -826,6 +826,128 @@ mod tests {
             result.result.records[0].get("n").unwrap().display_string(),
             total.to_string()
         );
+    /// After a statement larger than the list of changed rows nobody knew how
+    /// many rows had changed, and no later statement asked for a checkpoint:
+    /// the log grew without end and the next start replayed all of it.
+    #[test]
+    fn a_statement_larger_than_the_list_does_not_stop_checkpoints() {
+        use crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+        use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("huge.rdb"))
+                .with_memory_budget(1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE huge (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let store = runtime.db().store();
+        let mut total = 0;
+        let mut insert = |rows: usize| {
+            let values = (total..total + rows)
+                .map(|id| format!("({id}, 1)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            store.reset_delta_sample_clock_for_test();
+            runtime
+                .execute_query(&format!("INSERT INTO huge (id, n) VALUES {values}"))
+                .unwrap();
+            total += rows;
+        };
+        insert(MAINTENANCE_PACED_FROM_ROWS as usize + 1_000);
+        runtime.checkpoint().unwrap();
+        insert(CHECKPOINT_MUTATIONS_MAX + 1_000);
+        let uncut = store.wal_bytes();
+        // The first small statement takes the checkpoint that is due.
+        insert(10);
+        let cut = store.wal_bytes();
+        assert!(cut < uncut / 10, "the log had {uncut} bytes and has {cut}");
+        // From here on the list is complete again.
+        insert(10);
+        assert_eq!(store.mutations_since_checkpoint("huge"), 20);
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM huge")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            total.to_string()
+        );
+    }
+
+    /// Only tables above `MAINTENANCE_PACED_FROM_ROWS` rows asked for a
+    /// checkpoint by volume. With small tables only, nothing ever cut the log.
+    #[test]
+    fn small_tables_alone_do_not_let_the_log_grow_without_end() {
+        use crate::storage::unified::store::set_reader_deferral_wal_bytes_max_for_test;
+        const LOG_MAX: u64 = 256 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(directory.path().join("small.rdb"))
+            .with_memory_budget(1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let mut runtime = RedDBRuntime::with_options(options.clone()).unwrap();
+        drop(runtime.background_tasks.take());
+        let store = runtime.db().store();
+        let run = |sql: &str| {
+            store.reset_delta_sample_clock_for_test();
+            runtime.execute_query(sql).unwrap()
+        };
+        run("CREATE TABLE small_rows (id INTEGER PRIMARY KEY, n INTEGER)");
+        run("CREATE TABLE small_sums (id INTEGER PRIMARY KEY, n INTEGER)");
+        run("INSERT INTO small_sums (id, n) VALUES (1, 0)");
+        let mut rows = 0;
+        let mut write = || {
+            let values = (rows..rows + 50)
+                .map(|id| format!("({id}, 1)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            run(&format!("INSERT INTO small_rows (id, n) VALUES {values}"));
+            run("UPDATE small_sums SET n = n + 50 WHERE id = 1");
+            rows += 50;
+        };
+
+        // A checkpoint that leaves the log uncut is not asked for again at
+        // every statement.
+        while store.wal_bytes() < LOG_MAX * 3 / 4 {
+            write();
+        }
+        assert_eq!(store.volume_delta_telemetry().trigger_log_limit, 0);
+        set_reader_deferral_wal_bytes_max_for_test(LOG_MAX);
+        store.reset_delta_sample_clock_for_test();
+        assert!(store.collection_outgrowing_its_delta().is_some());
+        store.reset_delta_sample_clock_for_test();
+        assert!(store.collection_outgrowing_its_delta().is_none());
+
+        let mut longest = 0;
+        for _ in 0..200 {
+            write();
+            longest = longest.max(store.wal_bytes());
+        }
+        set_reader_deferral_wal_bytes_max_for_test(0);
+        let asked = store.volume_delta_telemetry().trigger_log_limit;
+        assert!(asked >= 3, "{asked} checkpoints for the log");
+        assert!(longest < LOG_MAX * 3 / 2, "the log grew to {longest} bytes");
+        assert!(store.wal_bytes() < LOG_MAX);
+
+        let answers = |runtime: &RedDBRuntime| {
+            for sql in [
+                "SELECT COUNT(*) AS n FROM small_rows",
+                "SELECT n FROM small_sums WHERE id = 1",
+            ] {
+                let result = runtime.execute_query(sql).unwrap();
+                assert_eq!(
+                    result.result.records[0].get("n").unwrap().display_string(),
+                    rows.to_string(),
+                    "{sql}"
+                );
+            }
+        };
+        answers(&runtime);
+        drop(store);
+        drop(runtime);
+        answers(&RedDBRuntime::with_options(options).unwrap());
     }
 
     /// Only table rows had a proof in the log, so every checkpoint copied a

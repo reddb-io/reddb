@@ -143,6 +143,12 @@ const DUE_READER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(test)]
 thread_local! {
+    /// Statements of this thread let the WAL grow past its limit.
+    static LOG_LIMIT_IGNORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     static READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 }
@@ -608,6 +614,7 @@ enum VolumeTriggerReason {
     DirtyBytes,
     RefsHandoff,
     RefsCritical,
+    LogLimit,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -624,6 +631,7 @@ pub(crate) struct VolumeDeltaTelemetry {
     pub trigger_dirty_bytes: u64,
     pub trigger_refs_handoff: u64,
     pub trigger_refs_critical: u64,
+    pub trigger_log_limit: u64,
     pub trigger_headroom_critical: u64,
     pub completed: u64,
     pub off_lock_prepared: u64,
@@ -696,6 +704,9 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     /// Collections whose index entries took more than expected in their last
     /// delta, and how much.
     long_entries: HashMap<String, usize>,
+    /// Checkpoints that copied a large collection, by the reason its delta
+    /// was declined.
+    whole_copies: std::collections::BTreeMap<&'static str, u64>,
     telemetry: VolumeDeltaTelemetry,
 }
 
@@ -1165,6 +1176,9 @@ impl VolumeDeltaCoordinator {
             VolumeTriggerReason::RefsCritical => {
                 t.trigger_refs_critical = t.trigger_refs_critical.saturating_add(1);
             }
+            VolumeTriggerReason::LogLimit => {
+                t.trigger_log_limit = t.trigger_log_limit.saturating_add(1);
+            }
         }
         if headroom_critical {
             t.trigger_headroom_critical = t.trigger_headroom_critical.saturating_add(1);
@@ -1216,6 +1230,10 @@ impl VolumeDeltaCoordinator {
             .telemetry
             .handoff_headroom_wait_ms_total
             .saturating_add(waited_ms);
+    }
+
+    pub(super) fn note_whole_copy(&self, reason: &'static str) {
+        *self.state.lock().whole_copies.entry(reason).or_default() += 1;
     }
 
     pub(crate) fn telemetry(&self) -> VolumeDeltaTelemetry {
@@ -1934,7 +1952,7 @@ impl UnifiedStore {
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
             .collect();
         if large.is_empty() {
-            return None;
+            return self.log_at_its_limit();
         }
         // With a 4 MiB budget and 198 bytes per distinct key, waiting for
         // 75% of the budget takes about 15,888 changes. Request background
@@ -1966,7 +1984,7 @@ impl UnifiedStore {
             })
             .map(|(name, _)| name.clone())
             .collect();
-        large.into_iter().find_map(|(name, manager)| {
+        let outgrowing = large.into_iter().find_map(|(name, manager)| {
             if recently_deferred.contains(name.as_str()) {
                 return None;
             }
@@ -2096,9 +2114,19 @@ impl UnifiedStore {
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            let pending_rows = self
-                .checkpoint_pending_rows(&name, &manager)
-                .filter(|&rows| rows >= due)?;
+            let pending_rows = match self.checkpoint_pending_rows(&name, &manager) {
+                Some(rows) if rows >= due => rows,
+                Some(_) => return None,
+                // One statement was larger than the journal. The next
+                // checkpoint copies the table, and nothing else would ask for
+                // it: the WAL grew until the server stopped. Wait until the
+                // changes are worth a copy or the WAL is long, and leave the
+                // copy to the background worker.
+                None if mutations.saturating_mul(4) >= count || wal_bytes >= wal_deferral_half => {
+                    due
+                }
+                None => return None,
+            };
             if !manager.backing_is_free() {
                 return None;
             }
@@ -2118,6 +2146,73 @@ impl UnifiedStore {
                 started: false,
                 handed_off: false,
             })
+        });
+        outgrowing.or_else(|| self.log_at_its_limit())
+    }
+
+    /// A checkpoint that is due only because the WAL is long.
+    ///
+    /// Collections up to `MAINTENANCE_PACED_FROM_ROWS` rows never outgrow
+    /// their delta, so a store with small tables only took no checkpoint by
+    /// volume: its WAL grew without end, and the next start replayed all of
+    /// it. Copying every such table costs less than that.
+    ///
+    /// A checkpoint may leave the WAL uncut, for a reader for example. The
+    /// next one is then due when the WAL has grown by the same amount again.
+    fn log_at_its_limit(&self) -> Option<VolumeCheckpointTrigger<'_>> {
+        use std::sync::atomic::Ordering;
+        #[cfg(test)]
+        if LOG_LIMIT_IGNORED.with(std::cell::Cell::get) {
+            return None;
+        }
+        // A store that keeps all rows in memory takes no checkpoint by volume.
+        self.config.resident_memory_bytes_max?;
+        let wal_bytes = self.wal_bytes();
+        let asked_at = self.log_checkpoint_wal_bytes.load(Ordering::Relaxed);
+        // Shorter than when the last checkpoint was asked for: it was cut.
+        let uncut = if wal_bytes < asked_at { 0 } else { asked_at };
+        if uncut != asked_at {
+            self.log_checkpoint_wal_bytes.store(0, Ordering::Relaxed);
+        }
+        if wal_bytes < uncut.saturating_add(self.reader_deferral_wal_bytes_max() / 2)
+            || self.volume_deltas.has_in_flight()
+        {
+            return None;
+        }
+        let collections: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        // Not while a large collection is read or waits for its first
+        // publication, as above: the checkpoint would keep the WAL for it, or
+        // copy it with the writers waiting.
+        if collections.iter().any(|(_, manager)| {
+            manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS
+                && (manager.backing_root_page().unwrap_or(0) == 0 || !manager.backing_is_free())
+        }) {
+            return None;
+        }
+        // The checkpoint writes every collection. It is asked for in the name
+        // of the busiest one.
+        let (_, collection) = collections
+            .into_iter()
+            .map(|(name, manager)| (self.checkpoint_mutations(&name, &manager), name))
+            .max()?;
+        self.log_checkpoint_wal_bytes
+            .store(wal_bytes, Ordering::Relaxed);
+        self.volume_deltas
+            .record_trigger_reason(VolumeTriggerReason::LogLimit, false);
+        Some(VolumeCheckpointTrigger {
+            store: self,
+            collection,
+            first_publication: false,
+            pending_rows: 0,
+            headroom_critical: false,
+            started: false,
+            handed_off: false,
         })
     }
 
@@ -2264,6 +2359,11 @@ impl UnifiedStore {
 
     pub(crate) fn volume_delta_telemetry(&self) -> VolumeDeltaTelemetry {
         self.volume_deltas.telemetry()
+    }
+
+    /// How often a checkpoint copied a large collection, by reason.
+    pub(crate) fn checkpoint_whole_copies(&self) -> std::collections::BTreeMap<&'static str, u64> {
+        self.volume_deltas.state.lock().whole_copies.clone()
     }
 
     pub(crate) fn note_volume_delta_inline_fallback(&self) {

@@ -1373,9 +1373,14 @@ impl UnifiedStore {
                         let posting_count = ids.len().saturating_mul(keys.secondary.len());
                         let max_changes =
                             crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
-                        if ids.len() > max_changes || posting_count > limits.entries {
+                        if ids.len() > max_changes {
                             return super::checkpoint_delta::declined(
-                                "too many changed rows or index entries for a delta",
+                                "more changed rows than a delta takes",
+                            );
+                        }
+                        if posting_count > limits.entries {
+                            return super::checkpoint_delta::declined(
+                                "more index entries changed than a delta takes",
                             );
                         }
                         let mut data_deletes = Vec::new();
