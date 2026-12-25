@@ -1,0 +1,50 @@
+name: Validate joined selects
+on:
+  push:
+    branches: [validate/joined-selects]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.job }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [integration, library]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - name: Statements with joins
+        if: matrix.job == 'integration'
+        run: |
+          cargo test --locked --no-fail-fast -p reddb-io-server --test joined_selects --test joined_view_in_subquery --test role_before_policies --test window_rows --test view_select --test view_joins_and_writes --test view_limits --test denied_columns --test grouped_subqueries --test join_subqueries --test join_min_max --test row_policy_outer_join --test row_policy_subquery --test subqueries_over_documents --test subquery_parser --test subquery_snapshots --test with_column_names --test order_by_keys --test runtime_query_behavior --test sql_result_parity --test statement_reuse --test unknown_functions -- --show-output
+      - name: Parser and engine
+        if: matrix.job == 'integration'
+        run: |
+          cargo test --locked --no-fail-fast -p reddb-io-rql -p reddb-io-engine
+      - name: Joins, masks and rights in the library
+        if: matrix.job == 'library'
+        run: |
+          cargo test --locked --no-fail-fast -p reddb-io-server --lib -- join lateral subquer masking authz view statement_values cte
+      - name: Format and lint
+        if: always() && matrix.job == 'library'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --bin red -- -D warnings
