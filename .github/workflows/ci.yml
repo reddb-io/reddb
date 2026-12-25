@@ -3,11 +3,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-env:
-  CARGO_INCREMENTAL: 0
-  CARGO_TERM_COLOR: never
-  PLAIN: 021b59adb8167ececf811dd1f3339ee6893a58b6
-  COUNTING: 69b9cad6864c211503c2b8cd13bb54009bef302c
+  actions: read
 defaults:
   run:
     shell: bash
@@ -15,30 +11,21 @@ jobs:
   locks:
     name: Locks of one-row updates
     runs-on: ubuntu-22.04
-    timeout-minutes: 150
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with: { version: '28.3' }
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - name: Build both with the release profile
+      - name: Programs of run 51842050893, with the new script
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
-          mkdir -p out
-          for pair in "plain $PLAIN" "counting $COUNTING"; do
-            set -- $pair
-            git checkout -q "$2" -- crates src Cargo.lock Cargo.toml
-            git clean -qfd crates
-            cargo build --locked --release --bin red > build.txt 2>&1 || { grep -E -A20 "^error" build.txt | head -200; exit 1; }
-            cp target/release/red "out/red-$1-${2:0:9}"
-          done
+          gh run download 51842050893 -R "$GITHUB_REPOSITORY" -n lock-programs -D out
           cp .github/locks/lockload.py out/
-          (cd out && sha256sum * | tee SHA256SUMS)
+          chmod +x out/red-*
+          (cd out && rm -f SHA256SUMS && sha256sum * | tee SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: lock-programs, path: out, retention-days: 14, if-no-files-found: error }
       - name: Who waits for which lock
+        env: { CHECK_SUMS: "1", ROUNDS: "2" }
         run: |
           lscpu | grep "Model name"
-          ROUNDS=2 python3 out/lockload.py plain=$PWD/out/red-plain-${PLAIN:0:9} counting=$PWD/out/red-counting-${COUNTING:0:9}
+          python3 out/lockload.py plain=$(ls $PWD/out/red-plain-*) counting=$(ls $PWD/out/red-counting-*)

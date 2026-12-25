@@ -169,7 +169,7 @@ def case(label, program, cores, count):
               f"p99 {1e6 * sorted(inside)[number * 99 // 100]:.0f} us, most {1e3 * max(inside):.1f} ms; saves in between: "
               f"{ {k: after[k] - v for k, v in before.items() if after.get(k, v) != v} or 'none'}; changed {len(done)}, sum {total}", flush=True)
         if os.path.exists(counts):
-            table(counts, from_time, to_time, done)
+            print_table(counts, from_time, to_time, done)
         return number / seconds
     finally:
         server.kill()
@@ -179,7 +179,7 @@ def case(label, program, cores, count):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def table(path, from_time, to_time, done):
+def print_table(path, from_time, to_time, done):
     lines = {}
     for line in open(path):
         at, thread, lock, *numbers = line.split()
