@@ -328,3 +328,284 @@ fn removed_rows_reach_the_replicas_once() {
         assert_eq!(ids(&primary(&directory)), after, "{setup:?}");
     }
 }
+
+/// The entities of `t`, `g` and `stored` that readers see, and the values of `t`.
+fn everything(runtime: &RedDBRuntime) -> Vec<String> {
+    let mut found: Vec<String> = runtime
+        .execute_query("SELECT id, n FROM t ORDER BY id")
+        .expect("rows")
+        .result
+        .records
+        .iter()
+        .map(|row| {
+            ["id", "n"]
+                .map(|name| row.get(name).expect(name).display_string())
+                .join("=")
+        })
+        .collect();
+    for name in ["g", "stored"] {
+        let rows = runtime.db().store().get_collection(name).expect("rows");
+        let rows = rows.query_all(|entity| entity.xmax == 0);
+        let mut ids: Vec<_> = rows.iter().map(|entity| entity.id.raw()).collect();
+        ids.sort_unstable();
+        found.extend(ids.iter().map(|id| format!("{name} {id}")));
+    }
+    found
+}
+
+/// Serves `primary` to replicas until the task is stopped.
+fn serve(
+    io: &tokio::runtime::Runtime,
+    primary: &RedDBRuntime,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use crate::auth::{AuthConfig, AuthStore};
+    let _io = io.enter();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address").to_string();
+    let options = crate::GrpcServerOptions {
+        bind_addr: address.clone(),
+        tls: None,
+    };
+    let auth = AuthStore::new(AuthConfig {
+        enabled: false,
+        ..AuthConfig::default()
+    });
+    let server = crate::RedDBGrpcServer::with_options(primary.clone(), options, auth.into());
+    let task = io.spawn(async move {
+        let _ = server.serve_on(listener).await;
+    });
+    (format!("http://{address}"), task)
+}
+
+/// Opens the replica and waits until it is connected.
+fn follow(directory: &std::path::Path, address: &str) -> RedDBRuntime {
+    std::fs::create_dir_all(directory).expect("directory");
+    let mut config = crate::replication::ReplicationConfig::replica(address);
+    config.poll_interval_ms = 20;
+    let options = RedDBOptions::persistent(directory.join("replica.rdb"))
+        .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+        .expect("profile")
+        .with_replication(config);
+    let replica = RedDBRuntime::with_options(options).expect("replica");
+    let started = std::time::Instant::now();
+    let state = || replica.db().store().get_config("replication.state");
+    while !matches!(state(), Some(reddb_types::Value::Text(state)) if &*state == "healthy") {
+        assert!(started.elapsed().as_secs() < 60, "{:?}", state());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    replica
+}
+
+/// Waits until the replica has what `primary` has.
+fn catch_up(replica: &RedDBRuntime, primary: &RedDBRuntime) {
+    replica
+        .wait_for_lsn(
+            primary.primary_logical_head_lsn(),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("wait")
+        .unwrap_or_else(|error| {
+            let state = |key: &str| replica.db().store().get_config(key);
+            let (state, message) = (state("replication.state"), state("replication.last_error"));
+            panic!("the replica gets every record: {error:?}, {state:?}, {message:?}")
+        });
+}
+
+/// A statement answers before the background worker has written its records to
+/// the files that replicas read. A primary that is killed in between has them
+/// in its own log, and a replica gets them after the next start.
+#[test]
+fn a_killed_primary_sends_the_records_that_its_files_miss() {
+    use std::io::BufRead;
+    let io = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tasks");
+    // First the worker writes nothing after the answers. Then it runs as
+    // always, and the kill comes at any moment, also inside one of its writes.
+    let mut behind = 0;
+    for round in 0..13 {
+        let held = round == 0;
+        let directory = tempfile::tempdir().expect("directory");
+        let files = tempfile::tempdir().expect("directory");
+        let replica = files.path().join("replica");
+        let (log, sent_before) = {
+            let primary = primary(&directory);
+            // It follows before there is anything to copy.
+            let (address, service) = serve(&io, &primary);
+            let following = follow(&replica, &address);
+            run(&primary, "CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+            run(&primary, "CREATE GRAPH g");
+            run(&primary, "CREATE KV stored");
+            for id in 1..=5 {
+                run(
+                    &primary,
+                    &format!("INSERT INTO t (id, n) VALUES (-{id}, 0)"),
+                );
+            }
+            catch_up(&following, &primary);
+            assert_eq!(everything(&following), everything(&primary));
+            drop(following);
+            service.abort();
+            let _ = io.block_on(service);
+            let sent = primary.primary_replication().expect("primary");
+            sent.sync_durable_projections().expect("sent");
+            let plan = primary.primary_replica_file_plan().expect("files");
+            (plan.wal_segment_path(1), primary.primary_logical_head_lsn())
+        };
+
+        let mut child = std::process::Command::new(std::env::current_exe().expect("tests"))
+            .args([
+                "--exact",
+                "runtime::new_rows::tests::killed_primary_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("REDDB_KILLED_PRIMARY", directory.path())
+            .env("REDDB_KILLED_PRIMARY_HELD", if held { "1" } else { "0" })
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("child");
+        let mut lines = std::io::BufReader::new(child.stdout.take().expect("answers")).lines();
+        let mut answered = std::collections::BTreeSet::new();
+        let mut head = 0;
+        let mut note = |line: std::io::Result<String>| {
+            // The kill can cut the last line. It has no end mark then.
+            let line = line.unwrap_or_default();
+            let Some(line) = line.strip_suffix(" .") else {
+                return;
+            };
+            if let Some((_, id)) = line.split_once("answered ") {
+                answered.insert(id.parse::<i64>().expect("id"));
+            } else if let Some((_, lsn)) = line.split_once("head ") {
+                head = lsn.parse::<u64>().expect("lsn");
+            }
+        };
+        let wanted = if held { 40 } else { 150 + round * 61 };
+        let mut seen = 0;
+        while seen < wanted {
+            let line = lines.next().expect("the child stopped before the kill");
+            seen += usize::from(line.as_ref().is_ok_and(|line| line.contains("answered ")));
+            note(line);
+        }
+        if held {
+            note(lines.next().expect("the last number"));
+        }
+        // SIGKILL: nothing of the process runs any more.
+        child.kill().expect("kill");
+        child.wait().expect("child");
+        lines.for_each(&mut note);
+
+        let written = reddb_file::PrimaryReplicaWalSegment::read_from_path(&log)
+            .map(|segment| segment.records.last().map_or(0, |record| record.lsn));
+        if held {
+            let written = written.as_ref().expect("log");
+            assert_eq!(*written, sent_before, "the files have the records already");
+            assert!(head >= sent_before + 9, "{head} after {sent_before}");
+        }
+
+        let primary = primary(&directory);
+        let kept = everything(&primary);
+        for id in &answered {
+            // The child deletes every fourth row again.
+            assert!(
+                (*id > 1_000_000 && id % 4 == 2)
+                    || kept.iter().any(|row| row.starts_with(&format!("{id}="))),
+                "round {round}: the primary lost row {id}"
+            );
+        }
+        let recovered = primary.primary_logical_head_lsn();
+        assert!(recovered >= head, "round {round}: {recovered} of {head}");
+        behind += usize::from(written.map_or(true, |lsn| lsn < recovered));
+        // One after the other, each once.
+        let sent = primary.primary_replication().expect("primary");
+        let spool = sent.complete_logical_spool().expect("read").expect("log");
+        let numbers: Vec<u64> = spool
+            .read_since(sent_before, usize::MAX)
+            .expect("records")
+            .into_iter()
+            .map(|(lsn, _)| lsn)
+            .collect();
+        assert_eq!(
+            numbers,
+            (sent_before + 1..=recovered).collect::<Vec<_>>(),
+            "round {round}"
+        );
+
+        let (address, service) = serve(&io, &primary);
+        let following = follow(&replica, &address);
+        catch_up(&following, &primary);
+        assert_eq!(everything(&following), kept, "round {round}");
+        // It read the records, and not a new copy of the primary.
+        assert_eq!(primary.replication_full_resync_count(), 0);
+        drop(following);
+        run(&primary, "INSERT INTO t (id, n) VALUES (-6, 0)");
+        let following = follow(&replica, &address);
+        catch_up(&following, &primary);
+        assert_eq!(
+            everything(&following),
+            everything(&primary),
+            "round {round}"
+        );
+        drop(following);
+        service.abort();
+        let _ = io.block_on(service);
+    }
+    println!("the files were behind the primary after {behind} of 13 kills");
+}
+
+/// Runs only inside the test above, which kills it.
+#[test]
+fn killed_primary_child() {
+    let Some(path) = std::env::var_os("REDDB_KILLED_PRIMARY") else {
+        return;
+    };
+    let options = RedDBOptions::persistent(std::path::Path::new(&path).join("primary.rdb"))
+        .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+        .expect("profile")
+        .with_replication(crate::replication::ReplicationConfig::primary());
+    let runtime = RedDBRuntime::with_options(options).expect("primary");
+    let answered = |id: i64| println!("answered {id} .");
+    if std::env::var("REDDB_KILLED_PRIMARY_HELD").as_deref() == Ok("1") {
+        let sent = runtime.primary_replication().expect("primary");
+        sent.sync_durable_projections().expect("sent");
+        sent.break_projection_for_test(false);
+        run(&runtime, "INSERT INTO g NODE (label, n) VALUES ('a', 1)");
+        run(
+            &runtime,
+            "INSERT INTO stored KV (key, value) VALUES ('a', 1)",
+        );
+        run(&runtime, "UPDATE t SET n = 7 WHERE id = -1");
+        run(&runtime, "DELETE FROM t WHERE id = -2");
+        run(
+            &runtime,
+            "INSERT INTO t (id, n) VALUES (1, 1), (2, 1), (3, 1)",
+        );
+        (1..=3).for_each(answered);
+        for id in 4..=40 {
+            run(&runtime, &format!("INSERT INTO t (id, n) VALUES ({id}, 1)"));
+            answered(id);
+        }
+        println!("head {} .", runtime.primary_logical_head_lsn());
+        loop {
+            std::thread::park();
+        }
+    }
+    std::thread::scope(|scope| {
+        for writer in 1..=8_i64 {
+            let runtime = &runtime;
+            scope.spawn(move || {
+                for turn in 0..100_000_i64 {
+                    let id = writer * 1_000_000 + turn;
+                    run(runtime, &format!("INSERT INTO t (id, n) VALUES ({id}, 1)"));
+                    answered(id);
+                    if turn % 4 == 3 {
+                        run(runtime, &format!("UPDATE t SET n = 2 WHERE id = {id}"));
+                        run(runtime, &format!("DELETE FROM t WHERE id = {}", id - 1));
+                    }
+                }
+            });
+        }
+    });
+}
