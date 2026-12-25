@@ -124,6 +124,11 @@ impl WalIterator {
         self.frames.records_end()
     }
 
+    /// Byte offset following everything read so far, marks included.
+    pub(crate) fn position(&self) -> u64 {
+        self.frames.position()
+    }
+
     /// Inspect the frame that failed to decode at EOF, on this same WAL handle.
     /// Whether the frame the file ends inside is one that nothing acts on
     /// before it is durable: a commit batch, a checkpoint's page image, or an

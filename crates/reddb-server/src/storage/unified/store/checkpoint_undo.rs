@@ -7,6 +7,9 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// 1 MiB of pages.
+const IMAGES_RESTORED_AT_ONCE: usize = 64;
+
 fn page_image(page_id: u32, bytes: &[u8]) -> io::Result<Page> {
     let image: [u8; PAGE_SIZE] = bytes
         .try_into()
@@ -137,6 +140,19 @@ impl StoreCommitCoordinator {
             }
         }
 
+        let restore = |batch: &mut Vec<(u32, Page)>| -> io::Result<()> {
+            pager
+                .restore_page_images(batch)
+                .map_err(|error| invalid(&error.to_string()))?;
+            #[cfg(test)]
+            if !batch.is_empty() && std::env::var_os("REDDB_TEST_EXIT_DURING_PAGE_UNDO").is_some() {
+                pager.sync().map_err(|error| invalid(&error.to_string()))?;
+                std::process::exit(194);
+            }
+            batch.clear();
+            Ok(())
+        };
+        let mut batch: Vec<(u32, Page)> = Vec::new();
         for item in WalReader::open(wal_path)?.iter() {
             let (_, record) = match item {
                 // The torn frame the validation above accepted.
@@ -153,20 +169,20 @@ impl StoreCommitCoordinator {
                 if ckpt_epoch == pending.epoch {
                     let image = page_image(page_id, &data)?;
                     if pager.is_read_only() {
-                        pager.restore_read_only_page(page_id, image)
-                    } else {
-                        pager.write_page(page_id, image)
+                        pager
+                            .restore_read_only_page(page_id, image)
+                            .map_err(|error| invalid(&error.to_string()))?;
+                        continue;
                     }
-                    .map_err(|error| invalid(&error.to_string()))?;
-                    #[cfg(test)]
-                    if !pager.is_read_only()
-                        && std::env::var_os("REDDB_TEST_EXIT_DURING_PAGE_UNDO").is_some()
-                    {
-                        pager.sync().map_err(|error| invalid(&error.to_string()))?;
-                        std::process::exit(194);
+                    batch.push((page_id, image));
+                    if batch.len() >= IMAGES_RESTORED_AT_ONCE {
+                        restore(&mut batch)?;
                     }
                 }
             }
+        }
+        if !batch.is_empty() {
+            restore(&mut batch)?;
         }
         // Restoration must survive another crash before allocator recovery can
         // release newly allocated children/overflow pages from the failed epoch.

@@ -327,15 +327,22 @@ impl RedDBRuntime {
             }
             checkpoint_phase(started, "wait_for_readers");
             store.await_readers_of_changed_collections(patience);
+            // Writers went on meanwhile.
+            store.publish_deltas_in_slices().map_err(|error| {
+                RedDBError::Engine(format!("checkpoint slices failed: {error}"))
+            })?;
         }
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
+        if !store.vault_publication_lock.is_owned_by_current_thread() {
+            store.wait_for_late_pages();
+        }
         checkpoint_phase(started, "wait_for_admission");
-        let _admission = self.index_store_ref().admit_checkpoint();
+        let mut admission = self.index_store_ref().admit_checkpoint();
         checkpoint_phase(started, "wait_for_publication");
         let already_owned = store.vault_publication_lock.is_owned_by_current_thread();
         let lock_wait_started = std::time::Instant::now();
-        let publication = store.vault_publication_lock.lock();
+        let publication = store.lock_publication_for_pages();
         let lock_wait_us = lock_wait_started.elapsed().as_micros() as u64;
         let lock_hold_started = std::time::Instant::now();
         checkpoint_phase(started, "snapshot_indexes");
@@ -356,6 +363,7 @@ impl RedDBRuntime {
                 prepared.as_ref(),
                 deferral,
                 repack_collection,
+                is_volume_delta,
                 || {
                     // Rows the checkpoint deferred keep their resident index
                     // entries: their postings were not published.
@@ -364,6 +372,7 @@ impl RedDBRuntime {
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.replayed_names.lock().clear();
                     publication.unlock_fair();
+                    drop(admission.take());
                     if !already_owned {
                         store.record_publication_lock_timings(
                             lock_wait_us,

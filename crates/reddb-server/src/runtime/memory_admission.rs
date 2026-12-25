@@ -916,7 +916,7 @@ impl crate::RedDBRuntime {
                 CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
             )
             && self.reader_deferral_available()
-            && store.wal_bytes() < store.reader_deferral_wal_bytes_max()
+            && store.unsaved_wal_bytes() < store.reader_deferral_wal_bytes_max()
             && !self.cluster_repair_active()
             && !self.cluster_degraded_or_installing_active();
         if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
@@ -955,16 +955,26 @@ impl crate::RedDBRuntime {
                         let collection = trigger.collection.clone();
                         drop(trigger);
                         if touches(&collection) {
-                            store.wait_for_in_flight_volume_delta(&collection, left());
+                            store.wait_for_volume_delta_or_slices(&collection, left());
                         } else {
                             store.note_volume_delta_pace_skipped_unrelated();
                         }
                         return Ok(());
                     }
-                    if !trigger.headroom_critical {
+                    // The worker is about to end a checkpoint, and takes the
+                    // next one with the writers running for most of it. It
+                    // takes a copy of the whole collection too: taken by a
+                    // statement, that would hold every writer.
+                    let ending = store.checkpoint_ends_behind_writers();
+                    if ending || trigger.copies || !trigger.headroom_critical {
                         match trigger.try_into_volume_delta_handoff(std::sync::Arc::clone(store)) {
                             Ok(handoff) => match bg.enqueue_volume_delta(&self.inner, handoff) {
-                                Ok(()) => return Ok(()),
+                                Ok(()) => {
+                                    if ending {
+                                        store.pace_in_flight_volume_deltas(touches, left());
+                                    }
+                                    return Ok(());
+                                }
                                 Err(returned_handoff) => {
                                     drop(returned_handoff);
                                     store.note_volume_delta_inline_fallback();
@@ -984,9 +994,19 @@ impl crate::RedDBRuntime {
                     outgrowing = Some(trigger);
                     store.note_volume_delta_inline_fallback();
                 }
+            } else if outgrowing.as_ref().is_some_and(|trigger| trigger.copies) {
+                // A copy would hold every writer, and it is not urgent.
+                return Ok(());
             } else {
                 store.note_volume_delta_inline_fallback();
             }
+        }
+        if matches!(
+            boundary,
+            CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+        ) {
+            // Behind the gate or the fence this would stop every other writer.
+            store.wait_for_late_pages();
         }
         // The gate before the fence, as in every other checkpoint. With the
         // fence first, the statements inside the gate wait for this checkpoint
@@ -1059,6 +1079,8 @@ impl crate::RedDBRuntime {
             wait_us: lock_wait_us,
             hold_started: lock_hold_started,
         };
+        // Another checkpoint may have ended while this statement got here.
+        outgrowing.take_if(|trigger| trigger.is_outdated());
         if let Some(trigger) = outgrowing.as_mut() {
             trigger.mark_started();
         }
@@ -1325,6 +1347,7 @@ impl crate::RedDBRuntime {
                 trigger_dirty_bytes = vd.trigger_dirty_bytes,
                 trigger_refs_handoff = vd.trigger_refs_handoff,
                 trigger_refs_critical = vd.trigger_refs_critical,
+                trigger_log_limit = vd.trigger_log_limit,
                 trigger_headroom_critical = vd.trigger_headroom_critical,
                 headroom_wait_ms_max = vd.handoff_headroom_wait_ms_max,
                 lock_hold_ms_last = vd.lock_hold_ms_last,
@@ -4992,6 +5015,42 @@ mod tests {
         drop(write);
         drop(store);
         verify_pacing_reopen(rt, &path, &[("loaded", 54_200)], false);
+    }
+
+    /// A statement that counted the rows while a checkpoint saved them asked
+    /// for another one, and every writer of the table waited for that too.
+    #[test]
+    fn rows_that_a_checkpoint_saved_meanwhile_ask_for_no_other_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("saved_meanwhile.rdb");
+        let rt = pacing_runtime(&path);
+        rt.execute_query("CREATE TABLE hot_tbl (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+        insert_pacing_rows(&rt, "hot_tbl", 1, 33_000);
+        rt.checkpoint().expect("publish hot_tbl");
+        let store = rt.db().store();
+        // No other checkpoint by volume begins during the inserts.
+        let hold = store
+            .claim_volume_delta_handoff_for_test("hot_tbl")
+            .expect("hold");
+        insert_pacing_rows(&rt, "hot_tbl", 33_001, 14_000);
+        drop(hold);
+        store.reset_delta_sample_clock_for_test();
+        let trigger = store
+            .collection_outgrowing_its_delta()
+            .expect("a checkpoint is due");
+        assert!(!trigger.is_outdated());
+
+        rt.checkpoint().expect("the checkpoint that runs meanwhile");
+        rt.execute_query("INSERT INTO hot_tbl (id, v) VALUES (47001, 1)")
+            .expect("a write since");
+        assert!(trigger.is_outdated());
+        assert!(trigger
+            .try_into_volume_delta_handoff(store.clone())
+            .is_err());
+        assert!(!store.is_volume_delta_in_flight("hot_tbl"));
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_001)], false);
     }
 
     #[test]

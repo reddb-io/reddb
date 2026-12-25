@@ -665,7 +665,7 @@ impl UnifiedStore {
                 // clean ownership epoch only when no other pager mutator or
                 // background count build is active.
                 let opened = {
-                    let _pub_guard = self.vault_publication_lock.lock();
+                    let _pub_guard = self.lock_publication_for_pages();
                     let _ownership = pager.lock_ownership_mutations();
                     if self.ownership_active_epoch.load(Ordering::Acquire) == 0
                         && self.volume_deltas.is_prewrite_idle()
@@ -1231,6 +1231,7 @@ impl UnifiedStore {
         backing_wait: Option<std::time::Duration>,
         prepared_delta: Option<&PreparedSparseDelta>,
         mut adopted_prewrite: Option<(u64, &mut std::collections::HashSet<u32>)>,
+        slice: Option<super::checkpoint_slices::DeltaSlice<'_>>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         let started = std::time::Instant::now();
         // Postings are reconciled against the image this checkpoint publishes
@@ -1298,6 +1299,9 @@ impl UnifiedStore {
                 (spec.identity != index.identity).then(|| (name.clone(), spec.identity.clone()))
             })
             .collect();
+        if slice.is_some() && !relabeled.is_empty() {
+            return super::checkpoint_delta::declined("an index gets a new identity");
+        }
         if !super::checkpoint_delta::readers_leave(|| {
             keys.secondary.iter().any(|(_, index)| {
                 Arc::strong_count(&index.tree) != 1 || index.tree.has_retirement_readers()
@@ -1305,7 +1309,11 @@ impl UnifiedStore {
         }) {
             return super::checkpoint_delta::declined_by_reader("a reader holds an index tree");
         }
-        let Some(ids) = manager.checkpoint_mutations_since(&previous.segments) else {
+        let ids = match slice {
+            Some(slice) => Some(slice.rows.to_vec()),
+            None => manager.checkpoint_mutations_since(&previous.segments),
+        };
+        let Some(ids) = ids else {
             return super::checkpoint_delta::declined(
                 "the mutation journal no longer reaches the previous checkpoint",
             );
@@ -1315,452 +1323,465 @@ impl UnifiedStore {
         // its base no longer than it chose; one that cannot waits as long as
         // a copy of the collection would be worth.
         let wait = backing_wait.unwrap_or(std::time::Duration::MAX);
-        let outcome = manager
-            .try_with_unshared_backing_source_delta_within(
-                root_before,
-                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
-                wait,
-                |source, removed| {
-                    let mut changed_xid_high_water_mark = 0;
-                    // The live manager includes inserts omitted from the durable image.
-                    // The sorted union below visits each changed or deferred ID once.
-                    let mut published_count = manager.count() as u64;
-                    let result = (|| {
-                        // The store and the sole backing source are the only tree owners.
-                        // Owned cursors can outlive their source: check their separate pin.
-                        if Arc::strong_count(tree) != 2 || tree.has_retirement_readers() {
-                            return super::checkpoint_delta::declined_by_reader(
-                                "a reader holds the data tree",
-                            );
-                        }
-                        // Why the key index cannot take this delta's changes,
-                        // if it cannot: a reader of it can leave, a collection
-                        // whose rows it does not index stays that way.
-                        let keys_refusal = if !keys.indexed {
-                            Some(super::checkpoint_delta::Declined {
-                                reason: "the collection has rows its key index does not cover",
-                                reader: false,
-                            })
-                        } else if Arc::strong_count(&keys.tree) != 2
-                            || keys.tree.has_retirement_readers()
-                        {
-                            Some(super::checkpoint_delta::Declined {
-                                reason: "the key index is shared with a reader",
-                                reader: true,
-                            })
-                        } else if !PagedCollection::with_key_index(
-                            Arc::clone(tree),
-                            Arc::clone(&keys.tree),
-                        )
-                        .shares_trees_with(source)
-                        {
-                            Some(super::checkpoint_delta::Declined {
-                                reason: "the base was not built from the published key index",
-                                reader: false,
-                            })
-                        } else {
-                            None
-                        };
-                        let ids: std::collections::BTreeSet<_> = ids
-                            .iter()
-                            .chain(removed)
-                            .chain(deferred.iter())
-                            .copied()
-                            .collect();
-                        // Bound projection work separately from retained memory. Visibility
-                        // and equality keys are usually much shorter than the codec maximum.
-                        let limits = self.posting_limits();
-                        let posting_count = ids.len().saturating_mul(keys.secondary.len());
-                        let max_changes =
-                            crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
-                        if ids.len() > max_changes || posting_count > limits.entries {
-                            return super::checkpoint_delta::declined(
-                                "too many changed rows or index entries for a delta",
-                            );
-                        }
-                        let mut data_deletes = Vec::new();
-                        let mut postings = PostingPlan::new(limits);
-                        // `ids` ascend, and so do their keys: one leaf answers
-                        // for the rows that follow it. Any append-only insert
-                        // strictly above `base_max_id` has no published predecessor.
-                        let base_max_id = source.max_entity_id().map(|id| id.raw());
+        let update = |source: &dyn reddb_engine::storage::collection_read::CollectionRead,
+                      removed: &std::collections::HashSet<EntityId>| {
+            let mut changed_xid_high_water_mark = 0;
+            // The live manager includes inserts omitted from the durable image.
+            // The sorted union below visits each changed or deferred ID once.
+            // A slice knows nothing of the other changes: it counts what it
+            // adds to the base and takes from it.
+            let mut published_count = slice.map_or(manager.count() as u64, |slice| slice.base_rows);
+            let result = (|| {
+                // The store and the sole backing source are the only tree owners.
+                // Owned cursors can outlive their source: check their separate pin.
+                if Arc::strong_count(tree) != 2 || tree.has_retirement_readers() {
+                    return super::checkpoint_delta::declined_by_reader(
+                        "a reader holds the data tree",
+                    );
+                }
+                // Why the key index cannot take this delta's changes,
+                // if it cannot: a reader of it can leave, a collection
+                // whose rows it does not index stays that way.
+                let keys_refusal = if !keys.indexed {
+                    Some(super::checkpoint_delta::Declined {
+                        reason: "the collection has rows its key index does not cover",
+                        reader: false,
+                    })
+                } else if Arc::strong_count(&keys.tree) != 2 || keys.tree.has_retirement_readers() {
+                    Some(super::checkpoint_delta::Declined {
+                        reason: "the key index is shared with a reader",
+                        reader: true,
+                    })
+                } else if !PagedCollection::with_key_index(Arc::clone(tree), Arc::clone(&keys.tree))
+                    .shares_trees_with(source)
+                {
+                    Some(super::checkpoint_delta::Declined {
+                        reason: "the base was not built from the published key index",
+                        reader: false,
+                    })
+                } else {
+                    None
+                };
+                let ids: std::collections::BTreeSet<_> = ids
+                    .iter()
+                    .chain(removed.iter().filter(|_| slice.is_none()))
+                    .chain(deferred.iter().filter(|_| slice.is_none()))
+                    .copied()
+                    .collect();
+                // Bound projection work separately from retained memory. Visibility
+                // and equality keys are usually much shorter than the codec maximum.
+                let limits = self.posting_limits();
+                let posting_count = ids.len().saturating_mul(keys.secondary.len());
+                let max_changes = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+                if ids.len() > max_changes {
+                    return super::checkpoint_delta::declined(
+                        "more changed rows than a delta takes",
+                    );
+                }
+                if posting_count > limits.entries {
+                    return super::checkpoint_delta::declined(
+                        "more index entries changed than a delta takes",
+                    );
+                }
+                let mut data_deletes = Vec::new();
+                let mut postings = PostingPlan::new(limits);
+                // `ids` ascend, and so do their keys: one leaf answers
+                // for the rows that follow it. Any append-only insert
+                // strictly above `base_max_id` has no published predecessor.
+                let base_max_id = source.max_entity_id().map(|id| id.raw());
 
-                        // Validate whether our off-lock `PreparedSparseDelta`
-                        // matches the exact immutable tree generation & state.
-                        let usable_prep = prepared_delta.and_then(|prep| {
-                            let valid = prep.collection == collection
-                                && prep.manager.ptr_eq(&Arc::downgrade(manager))
-                                && prep.format_version == self.format_version()
-                                && prep.previous_segments == previous.segments
-                                && prep.untracked_visibility_revision
-                                    == current.untracked_visibility_revision
-                                && prep.pending_vault == *current.pending_vault
-                                && prep.base_max_id == base_max_id
-                                && prep.prewrite_epoch.is_none_or(|epoch| {
-                                    adopted_prewrite
-                                        .as_ref()
-                                        .is_some_and(|(adopted, _)| *adopted == epoch)
-                                })
-                                && Arc::as_ptr(tree) as usize == prep.data_tree_ptr
-                                && tree.root_page_id() == prep.data_root
-                                && tree.sealed_primary_image() == Some(prep.data_sealed)
-                                && Arc::as_ptr(&keys.tree) as usize == prep.keys_tree_ptr
-                                && keys.indexed == prep.keys_indexed
-                                && keys.tree.sealed_primary_image() == prep.keys_sealed
-                                && keys.secondary.len() == prep.secondary_trees.len()
-                                && keys.secondary.iter().zip(prep.secondary_trees.iter()).all(
-                                    |((name, index), st)| {
-                                        name == &st.name
-                                            && index.identity == st.identity
-                                            && Arc::as_ptr(&index.tree) as usize == st.tree_ptr
-                                            && index.tree.sealed_primary_image() == Some(st.sealed)
-                                    },
-                                );
-                            if !valid {
-                                self.volume_deltas.note_off_lock_aborted();
-                                return None;
-                            }
-                            let Some(tail_mutated) =
-                                manager.checkpoint_mutations_since(&prep.snapshot_revisions)
-                            else {
-                                self.volume_deltas.note_off_lock_aborted();
-                                return None;
-                            };
-                            let mut superseded: std::collections::HashSet<EntityId> =
-                                tail_mutated.into_iter().collect();
-                            superseded.extend(removed.iter().copied());
-                            superseded.extend(deferred.iter().copied());
-                            // Other transactions are open now than during the
-                            // preparation. Only their rows are done again.
-                            let excluded = |xid: &u64| current.excluded_xids.contains(xid);
-                            superseded.extend(
-                                prep.transactions
-                                    .iter()
-                                    .filter(|(_, xmin, xmax)| excluded(xmin) || excluded(xmax))
-                                    .map(|(id, _, _)| *id),
-                            );
-                            Some((prep, superseded))
-                        });
-
-                        let mut preverified_rows: Option<
-                            HashMap<EntityId, super::checkpoint_delta::PreverifiedSparseRow>,
-                        > = None;
-                        let mut preverified_postings: Option<(
-                            Vec<Vec<(Vec<u8>, EntityId)>>,
-                            std::collections::HashSet<EntityId>,
-                        )> = None;
-                        if let Some((prep, superseded)) = usable_prep {
-                            if let Some(mut payload) = prep.payload.lock().take() {
-                                changed_xid_high_water_mark = changed_xid_high_water_mark
-                                    .max(prep.changed_xid_high_water_mark);
-                                for id in &superseded {
-                                    payload.rows.remove(id);
-                                }
-                                self.volume_deltas.note_off_lock_consumed(
-                                    ids.len().saturating_sub(payload.rows.len()),
-                                );
-                                preverified_rows = Some(payload.rows);
-                                preverified_postings =
-                                    Some((payload.pre_verified_postings, superseded));
-                            }
-                        }
-
-                        let mut published = tree.sorted_probe();
-                        let mut secondary_after: Vec<Option<Vec<u8>>> =
-                            Vec::with_capacity(keys.secondary.len());
-                        for id in &ids {
-                            if preverified_rows
+                // Validate whether our off-lock `PreparedSparseDelta`
+                // matches the exact immutable tree generation & state.
+                let usable_prep = prepared_delta.and_then(|prep| {
+                    let valid = prep.collection == collection
+                        && prep.manager.ptr_eq(&Arc::downgrade(manager))
+                        && prep.format_version == self.format_version()
+                        && prep.previous_segments == previous.segments
+                        && prep.untracked_visibility_revision
+                            == current.untracked_visibility_revision
+                        && prep.pending_vault == *current.pending_vault
+                        && prep.base_max_id == base_max_id
+                        && prep.prewrite_epoch.is_none_or(|epoch| {
+                            adopted_prewrite
                                 .as_ref()
-                                .is_some_and(|map| map.contains_key(id))
-                            {
-                                continue;
-                            }
-                            let mut after_key = None;
-                            let mut image = PublishedImage::Row;
-                            secondary_after.clear();
-                            let mut secondary_error: Option<StoreError> = None;
-                            let eligible = manager.get_with(*id, |entity| {
-                                changed_xid_high_water_mark =
-                                    changed_xid_high_water_mark.max(entity.max_transaction_id());
-                                if !classified_row(entity) || current.pending_vault.contains(id) {
-                                    return false;
+                                .is_some_and(|(adopted, _)| *adopted == epoch)
+                        })
+                        && Arc::as_ptr(tree) as usize == prep.data_tree_ptr
+                        && tree.root_page_id() == prep.data_root
+                        && tree.sealed_primary_image() == Some(prep.data_sealed)
+                        && Arc::as_ptr(&keys.tree) as usize == prep.keys_tree_ptr
+                        && keys.indexed == prep.keys_indexed
+                        && keys.tree.sealed_primary_image() == prep.keys_sealed
+                        && keys.secondary.len() == prep.secondary_trees.len()
+                        && keys.secondary.iter().zip(prep.secondary_trees.iter()).all(
+                            |((name, index), st)| {
+                                name == &st.name
+                                    && index.identity == st.identity
+                                    && Arc::as_ptr(&index.tree) as usize == st.tree_ptr
+                                    && index.tree.sealed_primary_image() == Some(st.sealed)
+                            },
+                        );
+                    if !valid {
+                        self.volume_deltas.note_off_lock_aborted();
+                        return None;
+                    }
+                    let Some(tail_mutated) =
+                        manager.checkpoint_mutations_since(&prep.snapshot_revisions)
+                    else {
+                        self.volume_deltas.note_off_lock_aborted();
+                        return None;
+                    };
+                    let mut superseded: std::collections::HashSet<EntityId> =
+                        tail_mutated.into_iter().collect();
+                    superseded.extend(removed.iter().copied());
+                    superseded.extend(deferred.iter().copied());
+                    // Other transactions are open now than during the
+                    // preparation. Only their rows are done again.
+                    let excluded = |xid: &u64| current.excluded_xids.contains(xid);
+                    superseded.extend(
+                        prep.transactions
+                            .iter()
+                            .filter(|(_, xmin, xmax)| excluded(xmin) || excluded(xmax))
+                            .map(|(id, _, _)| *id),
+                    );
+                    Some((prep, superseded))
+                });
+
+                let mut preverified_rows: Option<
+                    HashMap<EntityId, super::checkpoint_delta::PreverifiedSparseRow>,
+                > = None;
+                let mut preverified_postings: Option<(
+                    Vec<Vec<(Vec<u8>, EntityId)>>,
+                    std::collections::HashSet<EntityId>,
+                )> = None;
+                if let Some((prep, superseded)) = usable_prep {
+                    if let Some(mut payload) = prep.payload.lock().take() {
+                        changed_xid_high_water_mark =
+                            changed_xid_high_water_mark.max(prep.changed_xid_high_water_mark);
+                        for id in &superseded {
+                            payload.rows.remove(id);
+                        }
+                        self.volume_deltas
+                            .note_off_lock_consumed(ids.len().saturating_sub(payload.rows.len()));
+                        preverified_rows = Some(payload.rows);
+                        preverified_postings = Some((payload.pre_verified_postings, superseded));
+                    }
+                }
+
+                let mut published = tree.sorted_probe();
+                let mut secondary_after: Vec<Option<Vec<u8>>> =
+                    Vec::with_capacity(keys.secondary.len());
+                for id in &ids {
+                    if preverified_rows
+                        .as_ref()
+                        .is_some_and(|map| map.contains_key(id))
+                    {
+                        continue;
+                    }
+                    let mut after_key = None;
+                    let mut image = PublishedImage::Row;
+                    secondary_after.clear();
+                    let mut secondary_error: Option<StoreError> = None;
+                    let eligible = manager.get_with(*id, |entity| {
+                        changed_xid_high_water_mark =
+                            changed_xid_high_water_mark.max(entity.max_transaction_id());
+                        if !classified_row(entity) || current.pending_vault.contains(id) {
+                            return false;
+                        }
+                        if current.excluded_xids.contains(&entity.xmin) {
+                            image = PublishedImage::Deferred;
+                        } else if entity.xmax != 0 && current.excluded_xids.contains(&entity.xmax) {
+                            image = PublishedImage::WithoutPendingDelete;
+                            let mut normalized = entity.clone();
+                            normalized.xmax = 0;
+                            after_key = key_posting(&normalized);
+                            if let Some(specs) = specs {
+                                for name in keys.secondary.keys() {
+                                    match posting(specs[name].projector.as_ref(), &normalized) {
+                                        Ok(p) => secondary_after.push(p),
+                                        Err(err) => {
+                                            secondary_error = Some(err);
+                                            return false;
+                                        }
+                                    }
                                 }
-                                if current.excluded_xids.contains(&entity.xmin) {
-                                    image = PublishedImage::Deferred;
-                                } else if entity.xmax != 0
-                                    && current.excluded_xids.contains(&entity.xmax)
-                                {
-                                    image = PublishedImage::WithoutPendingDelete;
-                                    let mut normalized = entity.clone();
-                                    normalized.xmax = 0;
-                                    after_key = key_posting(&normalized);
-                                    if let Some(specs) = specs {
-                                        for name in keys.secondary.keys() {
-                                            match posting(
-                                                specs[name].projector.as_ref(),
-                                                &normalized,
-                                            ) {
-                                                Ok(p) => secondary_after.push(p),
-                                                Err(err) => {
-                                                    secondary_error = Some(err);
-                                                    return false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    after_key = key_posting(entity);
-                                    if let Some(specs) = specs {
-                                        for name in keys.secondary.keys() {
-                                            match posting(specs[name].projector.as_ref(), entity) {
-                                                Ok(p) => secondary_after.push(p),
-                                                Err(err) => {
-                                                    secondary_error = Some(err);
-                                                    return false;
-                                                }
-                                            }
+                            }
+                        } else {
+                            after_key = key_posting(entity);
+                            if let Some(specs) = specs {
+                                for name in keys.secondary.keys() {
+                                    match posting(specs[name].projector.as_ref(), entity) {
+                                        Ok(p) => secondary_after.push(p),
+                                        Err(err) => {
+                                            secondary_error = Some(err);
+                                            return false;
                                         }
                                     }
                                 }
-                                true
-                            });
-                            if let Some(err) = secondary_error {
-                                return Err(err);
                             }
-                            let deleting = removed.contains(id);
-                            if eligible != (if deleting { None } else { Some(true) }) {
-                                return super::checkpoint_delta::declined(
-                                    "a changed row is in the vault or not classified",
-                                );
-                            }
-                            // Keep the old image only while comparing this row's projections.
-                            let limit = 1024 * 1024;
-                            let old = if base_max_id.is_some_and(|max_id| id.raw() > max_id) {
-                                None
-                            } else {
-                                match published.get(&id.raw().to_be_bytes(), limit) {
-                                    Ok(Some(bytes)) => {
-                                        let record = EncodedRecord { id: *id, bytes };
-                                        match record
-                                            .decode_with_budget(self.format_version(), limit)
-                                        {
-                                            Ok((entity, _)) if classified_row(&entity) => {
-                                                Some(entity)
-                                            }
-                                            Ok(_) | Err(StoreError::ReadLimitExceeded { .. }) => {
-                                                return super::checkpoint_delta::declined(
-                                                    "a published row is unclassified or over 1 MiB",
-                                                )
-                                            }
-                                            Err(error) => return Err(error),
-                                        }
-                                    }
-                                    Ok(None) => None,
-                                    Err(BTreeError::ReadLimitExceeded { .. }) => {
+                        }
+                        true
+                    });
+                    if let Some(err) = secondary_error {
+                        return Err(err);
+                    }
+                    let deleting = removed.contains(id);
+                    // Removed, and taken out of the base by a slice
+                    // of a delta that was not finished.
+                    let gone = eligible.is_none()
+                        && !deleting
+                        && published
+                            .get(&id.raw().to_be_bytes(), usize::MAX)
+                            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+                            .is_none();
+                    if gone {
+                        continue;
+                    }
+                    if eligible != (if deleting { None } else { Some(true) }) {
+                        return super::checkpoint_delta::declined(
+                            "a changed row is in the vault or not classified",
+                        );
+                    }
+                    // Keep the old image only while comparing this row's projections.
+                    let limit = 1024 * 1024;
+                    let old = if base_max_id.is_some_and(|max_id| id.raw() > max_id) {
+                        None
+                    } else {
+                        match published.get(&id.raw().to_be_bytes(), limit) {
+                            Ok(Some(bytes)) => {
+                                let record = EncodedRecord { id: *id, bytes };
+                                match record.decode_with_budget(self.format_version(), limit) {
+                                    Ok((entity, _)) if classified_row(&entity) => Some(entity),
+                                    Ok(_) | Err(StoreError::ReadLimitExceeded { .. }) => {
                                         return super::checkpoint_delta::declined(
-                                            "a published row is over 1 MiB",
+                                            "a published row is unclassified or over 1 MiB",
                                         )
                                     }
-                                    Err(error) => {
-                                        return Err(StoreError::Io(std::io::Error::other(
-                                            error.to_string(),
-                                        )))
-                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            Ok(None) => None,
+                            Err(BTreeError::ReadLimitExceeded { .. }) => {
+                                return super::checkpoint_delta::declined(
+                                    "a published row is over 1 MiB",
+                                )
+                            }
+                            Err(error) => {
+                                return Err(StoreError::Io(std::io::Error::other(
+                                    error.to_string(),
+                                )))
+                            }
+                        }
+                    };
+                    if deleting && old.is_some() {
+                        data_deletes.push(*id);
+                    }
+                    let before_key = old.as_ref().and_then(key_posting);
+                    if image == PublishedImage::Deferred {
+                        // Subtract only an omitted insert. An existing key, including
+                        // a row with a pending delete, still occupies the tree.
+                        if old.is_none() && slice.is_none() {
+                            let Some(count) = published_count.checked_sub(1) else {
+                                return super::checkpoint_delta::declined(
+                                    "deferred inserts exceed the live collection count",
+                                );
+                            };
+                            published_count = count;
+                        }
+                        after_key = before_key.clone();
+                    } else if slice.is_some() && !deleting && old.is_none() {
+                        published_count += 1;
+                    }
+                    if before_key != after_key {
+                        if let Some(refusal) = keys_refusal {
+                            super::checkpoint_delta::refuse(refusal);
+                            return Ok(None);
+                        }
+                        if !postings.add(&keys.tree, before_key, after_key)? {
+                            return super::checkpoint_delta::declined(
+                                "the key index refused the change",
+                            );
+                        }
+                    }
+                    if let Some(specs) = specs {
+                        for (idx_pos, (name, index)) in keys.secondary.iter().enumerate() {
+                            let projector = specs[name].projector.as_ref();
+                            let before = old
+                                .as_ref()
+                                .map(|row| posting(projector, row))
+                                .transpose()?
+                                .flatten();
+                            let after = match image {
+                                _ if deleting => None,
+                                PublishedImage::Deferred => before.clone(),
+                                PublishedImage::WithoutPendingDelete | PublishedImage::Row => {
+                                    secondary_after[idx_pos].take()
                                 }
                             };
-                            if deleting && old.is_some() {
-                                data_deletes.push(*id);
-                            }
-                            let before_key = old.as_ref().and_then(key_posting);
-                            if image == PublishedImage::Deferred {
-                                // Subtract only an omitted insert. An existing key, including
-                                // a row with a pending delete, still occupies the tree.
-                                if old.is_none() {
-                                    let Some(count) = published_count.checked_sub(1) else {
-                                        return super::checkpoint_delta::declined(
-                                            "deferred inserts exceed the live collection count",
-                                        );
-                                    };
-                                    published_count = count;
-                                }
-                                after_key = before_key.clone();
-                            }
-                            if before_key != after_key {
-                                if let Some(refusal) = keys_refusal {
-                                    super::checkpoint_delta::refuse(refusal);
-                                    return Ok(None);
-                                }
-                                if !postings.add(&keys.tree, before_key, after_key)? {
-                                    return super::checkpoint_delta::declined(
-                                        "the key index refused the change",
-                                    );
-                                }
-                            }
-                            if let Some(specs) = specs {
-                                for (idx_pos, (name, index)) in keys.secondary.iter().enumerate() {
-                                    let projector = specs[name].projector.as_ref();
-                                    let before = old
-                                        .as_ref()
-                                        .map(|row| posting(projector, row))
-                                        .transpose()?
-                                        .flatten();
-                                    let after = match image {
-                                        _ if deleting => None,
-                                        PublishedImage::Deferred => before.clone(),
-                                        PublishedImage::WithoutPendingDelete
-                                        | PublishedImage::Row => secondary_after[idx_pos].take(),
-                                    };
-                                    if !postings.add(&index.tree, before, after)? {
-                                        self.volume_deltas
-                                            .note_entry_bytes(collection, postings.entry_bytes());
-                                        return super::checkpoint_delta::declined(
-                                            "an index refused the change",
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        drop(published);
-                        if !postings.matches_its_trees()? {
-                            return super::checkpoint_delta::declined(
-                                "an index entry does not match its row",
-                            );
-                        }
-                        // The entries merged below were not measured.
-                        self.volume_deltas
-                            .note_entry_bytes(collection, postings.entry_bytes());
-                        if let Some((mut pre_postings, superseded)) = preverified_postings {
-                            let mut slots = pre_postings.drain(..);
-                            if let Some(key_slot) = slots.next() {
-                                if keys.indexed && !key_slot.is_empty() {
-                                    if let Some(refusal) = keys_refusal {
-                                        super::checkpoint_delta::refuse(refusal);
-                                        return Ok(None);
-                                    }
-                                    postings.merge_preverified_added(
-                                        &keys.tree,
-                                        key_slot,
-                                        &superseded,
-                                    );
-                                }
-                            }
-                            for ((_, index), sec_slot) in keys.secondary.iter().zip(slots) {
-                                postings.merge_preverified_added(
-                                    &index.tree,
-                                    sec_slot,
-                                    &superseded,
+                            if !postings.add(&index.tree, before, after)? {
+                                self.volume_deltas
+                                    .note_entry_bytes(collection, postings.entry_bytes());
+                                return super::checkpoint_delta::declined(
+                                    "an index refused the change",
                                 );
                             }
                         }
-                        let projecting = std::time::Instant::now();
-                        let applied = self.apply_sparse_checkpoint_tree_with(
+                    }
+                }
+                drop(published);
+                if !postings.matches_its_trees()? {
+                    return super::checkpoint_delta::declined(
+                        "an index entry does not match its row",
+                    );
+                }
+                // The entries merged below were not measured.
+                self.volume_deltas
+                    .note_entry_bytes(collection, postings.entry_bytes());
+                if let Some((mut pre_postings, superseded)) = preverified_postings {
+                    let mut slots = pre_postings.drain(..);
+                    if let Some(key_slot) = slots.next() {
+                        if keys.indexed && !key_slot.is_empty() {
+                            if let Some(refusal) = keys_refusal {
+                                super::checkpoint_delta::refuse(refusal);
+                                return Ok(None);
+                            }
+                            postings.merge_preverified_added(&keys.tree, key_slot, &superseded);
+                        }
+                    }
+                    for ((_, index), sec_slot) in keys.secondary.iter().zip(slots) {
+                        postings.merge_preverified_added(&index.tree, sec_slot, &superseded);
+                    }
+                }
+                let projecting = std::time::Instant::now();
+                let applied = self.apply_sparse_checkpoint_tree_with(
+                    collection,
+                    manager,
+                    tree,
+                    previous,
+                    current,
+                    removed,
+                    base_max_id,
+                    Some(&ids),
+                    preverified_rows.as_mut(),
+                    adopted_prewrite.as_mut().map(|(_, pages)| &mut **pages),
+                )?;
+                if applied.is_some() {
+                    if slice.is_some() {
+                        published_count = published_count
+                            .checked_sub(data_deletes.len() as u64)
+                            .ok_or_else(|| {
+                                StoreError::Serialization(
+                                    "a slice removes more rows than the base has".into(),
+                                )
+                            })?;
+                    }
+                    // Data and projections share the active page-undo epoch;
+                    // their roots publish together in the existing catalog fence.
+                    let removed: Vec<_> = data_deletes
+                        .iter()
+                        .map(|id| id.raw().to_be_bytes())
+                        .collect();
+                    let removed: Vec<&[u8]> = removed.iter().map(|key| key.as_slice()).collect();
+                    if !tree
+                        .change_sorted(&removed, &[])
+                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+                    {
+                        return Err(StoreError::Serialization(
+                            "validated physical row disappeared".into(),
+                        ));
+                    }
+                    let updating_indexes = std::time::Instant::now();
+                    let posting_changes = postings.len();
+                    let posting_timing = postings.apply()?;
+                    let finished = std::time::Instant::now();
+                    let held_ms = finished.duration_since(started).as_millis() as u64;
+                    let validate_ms = projecting.duration_since(started).as_millis() as u64;
+                    let data_ms = updating_indexes.duration_since(projecting).as_millis() as u64;
+                    let postings_ms = finished.duration_since(updating_indexes).as_millis() as u64;
+                    self.volume_deltas.record_sparse_delta_phases(
+                        validate_ms,
+                        data_ms,
+                        postings_ms,
+                        posting_timing.bulk_trees,
+                        posting_timing.sorted_trees,
+                    );
+                    if held_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
+                        tracing::info!(
                             collection,
-                            manager,
-                            tree,
-                            previous,
-                            current,
-                            removed,
-                            base_max_id,
-                            Some(&ids),
-                            preverified_rows.as_mut(),
-                            adopted_prewrite.as_mut().map(|(_, pages)| &mut **pages),
-                        )?;
-                        if applied.is_some() {
-                            // Data and projections share the active page-undo epoch;
-                            // their roots publish together in the existing catalog fence.
-                            let removed: Vec<_> = data_deletes
-                                .iter()
-                                .map(|id| id.raw().to_be_bytes())
-                                .collect();
-                            let removed: Vec<&[u8]> =
-                                removed.iter().map(|key| key.as_slice()).collect();
-                            if !tree
-                                .change_sorted(&removed, &[])
-                                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-                            {
-                                return Err(StoreError::Serialization(
-                                    "validated physical row disappeared".into(),
-                                ));
-                            }
-                            let updating_indexes = std::time::Instant::now();
-                            let posting_changes = postings.len();
-                            let posting_timing = postings.apply()?;
-                            let finished = std::time::Instant::now();
-                            let held_ms = finished.duration_since(started).as_millis() as u64;
-                            let validate_ms = projecting.duration_since(started).as_millis() as u64;
-                            let data_ms =
-                                updating_indexes.duration_since(projecting).as_millis() as u64;
-                            let postings_ms =
-                                finished.duration_since(updating_indexes).as_millis() as u64;
-                            self.volume_deltas.record_sparse_delta_phases(
-                                validate_ms,
-                                data_ms,
-                                postings_ms,
-                                posting_timing.bulk_trees,
-                                posting_timing.sorted_trees,
-                            );
-                            if held_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
-                                tracing::info!(
-                                    collection,
-                                    held_ms,
-                                    validate_ms,
-                                    data_ms,
-                                    postings_ms,
-                                    posting_changes,
-                                    posting_inserts = posting_timing.inserted,
-                                    posting_removes = posting_timing.removed,
-                                    bulk_trees = posting_timing.bulk_trees,
-                                    sorted_trees = posting_timing.sorted_trees,
-                                    "checkpoint applied cold delta"
-                                );
-                            } else {
-                                tracing::debug!(
-                                    collection,
-                                    held_ms,
-                                    validate_ms,
-                                    data_ms,
-                                    postings_ms,
-                                    posting_changes,
-                                    posting_inserts = posting_timing.inserted,
-                                    posting_removes = posting_timing.removed,
-                                    bulk_trees = posting_timing.bulk_trees,
-                                    sorted_trees = posting_timing.sorted_trees,
-                                    "checkpoint applied cold delta"
-                                );
-                            }
-                        }
-                        Ok(applied)
-                    })();
-                    let published = if result.as_ref().is_ok_and(Option::is_some) {
-                        let root = tree.root_page_id();
-                        // Carry the changed headers into the existing upper bound
-                        // even when an in-place update retains the same root page.
-                        // Publish the exact count without recounting old payloads.
-                        if let Some(summary) = self.recovery_xid_summary.write().as_mut() {
-                            if summary.roots.get(collection) == Some(&root_before) {
-                                summary.high_water_mark =
-                                    summary.high_water_mark.max(changed_xid_high_water_mark);
-                                summary.roots.insert(collection.to_owned(), root);
-                            }
-                        }
-                        Some((root, published_count))
+                            held_ms,
+                            validate_ms,
+                            data_ms,
+                            postings_ms,
+                            posting_changes,
+                            posting_inserts = posting_timing.inserted,
+                            posting_removes = posting_timing.removed,
+                            bulk_trees = posting_timing.bulk_trees,
+                            sorted_trees = posting_timing.sorted_trees,
+                            "checkpoint applied cold delta"
+                        );
                     } else {
-                        None
-                    };
-                    (result, published)
-                },
-            )
-            .unwrap_or_else(|| {
-                let refusal = manager.backing_delta_refusal(
-                    root_before,
-                    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
-                );
-                super::checkpoint_delta::refuse(super::checkpoint_delta::Declined {
-                    reason: refusal.reason(),
-                    reader: refusal.is_reader(),
-                });
-                Ok(None)
+                        tracing::debug!(
+                            collection,
+                            held_ms,
+                            validate_ms,
+                            data_ms,
+                            postings_ms,
+                            posting_changes,
+                            posting_inserts = posting_timing.inserted,
+                            posting_removes = posting_timing.removed,
+                            bulk_trees = posting_timing.bulk_trees,
+                            sorted_trees = posting_timing.sorted_trees,
+                            "checkpoint applied cold delta"
+                        );
+                    }
+                }
+                Ok(applied)
+            })();
+            let published = if result.as_ref().is_ok_and(Option::is_some) {
+                let root = tree.root_page_id();
+                // Carry the changed headers into the existing upper bound
+                // even when an in-place update retains the same root page.
+                // Publish the exact count without recounting old payloads.
+                if let Some(summary) = self.recovery_xid_summary.write().as_mut() {
+                    if summary.roots.get(collection) == Some(&root_before) {
+                        summary.high_water_mark =
+                            summary.high_water_mark.max(changed_xid_high_water_mark);
+                        summary.roots.insert(collection.to_owned(), root);
+                    }
+                }
+                Some((root, published_count))
+            } else {
+                None
+            };
+            (result, published)
+        };
+        let max_removals = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+        let outcome = match slice {
+            Some(slice) => manager.try_with_unshared_backing_slice_within(
+                root_before,
+                max_removals,
+                wait,
+                slice.rows,
+                update,
+            ),
+            None => manager.try_with_unshared_backing_source_delta_within(
+                root_before,
+                max_removals,
+                wait,
+                update,
+            ),
+        }
+        .unwrap_or_else(|| {
+            let refusal = manager.backing_delta_refusal(
+                root_before,
+                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+            );
+            super::checkpoint_delta::refuse(super::checkpoint_delta::Declined {
+                reason: refusal.reason(),
+                reader: refusal.is_reader(),
             });
+            Ok(None)
+        });
         drop(declared);
         drop(generations);
         if matches!(outcome, Ok(Some(_))) && !relabeled.is_empty() {
