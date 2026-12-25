@@ -141,6 +141,48 @@ const DEFERRABLE_READER_WAIT: std::time::Duration = READER_PIN_WAIT;
 /// before deferring it once more.
 const DUE_READER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Changes to a collection copied beside the writers after which a checkpoint
+/// that waits for a scan adds them to the copy. A copy that is behind by more
+/// than `CHECKPOINT_MUTATIONS_MAX` rows is thrown away, and the collection
+/// written again with the writers held.
+const COPY_CHANGES_WAITED_MAX: u64 =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 / 4;
+/// How often a wait for scans asks for the lock of a base, for at most
+/// `READER_PIN_WAIT`, instead of only looking whether it is free.
+const READERS_ASKED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Wait until no scan holds a base of `collections`, for at most `patience`
+/// and only until `enough`. Returns the names of those still held.
+///
+/// Many clients that look up rows leave no moment without a reader, and a wait
+/// for such a moment lasted as long as `patience`. `is_free` asks for the lock
+/// for a moment: lookups let it in, a scan does not.
+fn outlast_scans(
+    collections: &[(String, Arc<SegmentManager>)],
+    patience: std::time::Duration,
+    is_free: impl Fn(&str, &SegmentManager) -> bool,
+    enough: impl Fn() -> bool,
+) -> Vec<String> {
+    let started = std::time::Instant::now();
+    let mut ask_at = started;
+    loop {
+        let last = started.elapsed() >= patience || enough();
+        let ask = last || std::time::Instant::now() >= ask_at;
+        let held: Vec<String> = collections
+            .iter()
+            .filter(|(name, manager)| !(manager.backing_is_free() || ask && is_free(name, manager)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if held.is_empty() || last {
+            return held;
+        }
+        if ask {
+            ask_at = std::time::Instant::now() + READERS_ASKED_EVERY;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE: std::cell::Cell<u64> =
@@ -2074,49 +2116,106 @@ impl UnifiedStore {
     /// A checkpoint that may defer a collection a reader holds passes a
     /// shorter patience (`DEFERRING_READER_PATIENCE`), until the WAL has
     /// stayed uncut for long enough (`deferral_due`).
+    ///
+    /// The collections in `prepared` were copied beside the writers already.
+    /// Installing a copy waits only for a reader inside the base. The changes
+    /// made meanwhile are added to the copy, beside the writers too.
     pub(crate) fn await_readers_of_changed_collections(
         &self,
         patience: std::time::Duration,
-    ) -> Option<String> {
+        mut prepared: Option<&mut super::PreparedPrimary>,
+    ) -> Result<Option<String>, StoreError> {
         if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
-            return None;
+            return Ok(None);
         }
-        let changed: Vec<(String, Arc<SegmentManager>)> = self
-            .resident
+        let changed = self.changed_collections_from(MAINTENANCE_PACED_FROM_ROWS + 1);
+        let copied: HashMap<&str, &Arc<SegmentManager>> = changed
+            .iter()
+            .filter(|(name, _)| {
+                prepared
+                    .as_ref()
+                    .is_some_and(|prepared| prepared.has_copy(name))
+            })
+            .map(|(name, manager)| (name.as_str(), manager))
+            .collect();
+        let changes = || {
+            let changes = copied
+                .iter()
+                .map(|(name, manager)| self.checkpoint_mutations(name, manager));
+            changes.max().unwrap_or(0)
+        };
+        let is_free = |name: &str, manager: &SegmentManager| {
+            if copied.contains_key(name) {
+                manager.reserve_backing(READER_PIN_WAIT).is_some()
+            } else {
+                manager.backing_is_free_within(READER_PIN_WAIT)
+            }
+        };
+        let started = std::time::Instant::now();
+        let read = loop {
+            let left = patience.saturating_sub(started.elapsed());
+            let limit = changes() + COPY_CHANGES_WAITED_MAX;
+            let read = outlast_scans(&changed, left, is_free, || changes() >= limit);
+            if read.is_empty() || started.elapsed() >= patience {
+                break read;
+            }
+            if let Some(prepared) = prepared.as_deref_mut() {
+                prepared.catch_up(self)?;
+            }
+        };
+        let waited_ms = started.elapsed().as_millis() as u64;
+        if let Some(read) = read.first() {
+            tracing::info!(
+                collection = %read,
+                waited_ms,
+                "checkpoint begins while a scan still holds a collection"
+            );
+        } else if waited_ms >= CHECKPOINT_READER_WAIT_REPORTED_FROM_MS {
+            tracing::info!(
+                waited_ms,
+                "checkpoint waited for scans to end before holding writers"
+            );
+        }
+        Ok(read.into_iter().next())
+    }
+
+    /// The changed collections whose base a scan holds. Waits for the scans of
+    /// the large ones for at most `patience`. Lookups are not scans, however
+    /// many there are: see `outlast_scans`.
+    pub(crate) fn changed_collections_read_for(
+        &self,
+        patience: std::time::Duration,
+    ) -> std::collections::HashSet<String> {
+        if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
+            return Default::default();
+        }
+        let changed = self.changed_collections_from(1);
+        let any_large = changed
+            .iter()
+            .any(|(_, manager)| manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS);
+        let patience = if any_large {
+            patience
+        } else {
+            std::time::Duration::ZERO
+        };
+        let is_free =
+            |_: &str, manager: &SegmentManager| manager.reserve_backing(READER_PIN_WAIT).is_some();
+        outlast_scans(&changed, patience, is_free, || false)
+            .into_iter()
+            .collect()
+    }
+
+    /// The collections of at least `rows` rows with changes to checkpoint.
+    fn changed_collections_from(&self, rows: u64) -> Vec<(String, Arc<SegmentManager>)> {
+        self.resident
             .collections
             .read()
             .iter()
             .filter(|(name, manager)| {
-                manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS
-                    && self.checkpoint_mutations(name, manager) > 0
+                manager.count() as u64 >= rows && self.checkpoint_mutations(name, manager) > 0
             })
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
-            .collect();
-        let started = std::time::Instant::now();
-        loop {
-            let Some((read, _)) = changed
-                .iter()
-                .find(|(_, manager)| !manager.backing_is_free())
-            else {
-                let waited_ms = started.elapsed().as_millis() as u64;
-                if waited_ms >= CHECKPOINT_READER_WAIT_REPORTED_FROM_MS {
-                    tracing::info!(
-                        waited_ms,
-                        "checkpoint waited for scans to end before holding writers"
-                    );
-                }
-                return None;
-            };
-            if started.elapsed() >= patience {
-                tracing::info!(
-                    collection = %read,
-                    waited_ms = started.elapsed().as_millis() as u64,
-                    "checkpoint begins while a scan still holds a collection"
-                );
-                return Some(read.clone());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+            .collect()
     }
 
     /// Whether a statement about to change `rows` rows of `collection` in
@@ -3301,7 +3400,7 @@ impl UnifiedStore {
 
     /// Whether a checkpoint `deferral` allows may leave a collection a reader
     /// holds unpublished now.
-    pub(super) fn may_defer_for_reader(&self, deferral: ReaderDeferral) -> bool {
+    pub(crate) fn may_defer_for_reader(&self, deferral: ReaderDeferral) -> bool {
         deferral == ReaderDeferral::Allowed && self.reader_wal_has_room()
     }
 
@@ -4753,7 +4852,7 @@ mod tests {
             b114b2_insert_blobs(&rt, 41..641);
             let store = rt.db().store();
             let prepared = store
-                .prepare_paced_primary(16 * 1024 * 1024)
+                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
                 .expect("prepare_paced_primary")
                 .expect("expected prepared sparse delta");
             let prewritten_a = store
@@ -4800,7 +4899,7 @@ mod tests {
             // BEFORE the checkpoint consumes `prepared_b`.
             b114b2_insert_blobs(&rt, 646..1246);
             let prepared_b = store
-                .prepare_paced_primary(16 * 1024 * 1024)
+                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
                 .expect("prepare_b")
                 .expect("expected prepared_b");
             let prewritten_b_total = store
@@ -4904,7 +5003,7 @@ mod tests {
                 },
             )));
             preparing
-                .prepare_paced_primary(16 * 1024 * 1024)
+                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
                 .expect("preparation");
             prepared.send(()).unwrap();
         });
@@ -4950,7 +5049,7 @@ mod tests {
         b114b2_insert_blobs(&rt, 41..641);
         let store = rt.db().store();
         let prepared = store
-            .prepare_paced_primary(16 * 1024 * 1024)
+            .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
             .expect("preparation");
         assert_ne!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
         (rt, prepared)
@@ -5034,7 +5133,7 @@ mod tests {
             b114b2_insert_blobs(&rt, 41..641);
             let store = rt.db().store();
             let _prepared = store
-                .prepare_paced_primary(16 * 1024 * 1024)
+                .prepare_paced_primary(16 * 1024 * 1024, &Default::default())
                 .expect("prepare_paced_primary")
                 .expect("expected prepared sparse delta");
 
