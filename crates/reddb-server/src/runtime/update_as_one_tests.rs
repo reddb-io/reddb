@@ -1,6 +1,6 @@
 //! An `UPDATE` of many rows is one change (B-1102): others see all of it or
 //! nothing, and an `UPDATE` that is refused leaves nothing.
-use super::impl_dml_batch::FAIL_INDEX_ENTRY;
+use super::impl_dml_batch::{FAIL_BLOCK_AFTER, FAIL_INDEX_ENTRY};
 use super::mvcc::set_current_connection_id;
 use super::update_rows::FREED_ROWS;
 use super::RedDBRuntime;
@@ -152,7 +152,7 @@ fn a_reader_finds_an_update_whole_or_not_at_all() {
     }
 }
 
-/// The last row takes the new value of the first one, which is in another block.
+/// All blocks but the last one are stored when the statement fails.
 fn refused_in_its_last_block(is_primary: bool, events: bool) {
     let case = format!("primary: {is_primary}, events: {events}");
     let directory = tempfile::tempdir().expect("directory");
@@ -168,13 +168,11 @@ fn refused_in_its_last_block(is_primary: bool, events: bool) {
     let mut more = vec![INDEX];
     more.extend(events.then_some("ALTER TABLE t ENABLE EVENTS (UPDATE) TO changes"));
     let runtime = table(options(), MANY, &more);
-    let last = MANY - 1;
-    let sql = format!(
-        "UPDATE t SET v = v + 1, one = CASE WHEN id = {last} THEN 100000 ELSE id + 100000 END"
-    );
-    let refused = on(&runtime, 1, &sql).expect_err("two rows with one value");
+    FAIL_BLOCK_AFTER.set(Some((MANY / BLOCK) as usize));
+    let sql = "UPDATE t SET v = v + 1, one = one + 100000";
+    let refused = on(&runtime, 1, sql).expect_err("the last block fails");
     assert!(
-        refused.to_lowercase().contains("unique"),
+        refused.contains("injected block failure"),
         "{case}: {refused}"
     );
     let check = |runtime: &RedDBRuntime, value: i64, step: &str| {
@@ -481,4 +479,66 @@ fn a_large_update_is_saved_without_another_statement() {
 #[test]
 fn a_large_update_is_saved_without_another_statement_on_a_primary() {
     saved_without_another_statement(true);
+}
+
+/// The last row takes the new value of the first one, which is in another block.
+#[test]
+fn an_update_refused_for_two_equal_values_changes_no_row() {
+    let runtime = table(in_memory(), MANY, &[]);
+    let last = MANY - 1;
+    let sql = format!("UPDATE t SET one = CASE WHEN id = {last} THEN 100000 ELSE one + 100000 END");
+    let refused = on(&runtime, 1, &sql).expect_err("two rows with one value");
+    assert!(refused.to_lowercase().contains("unique"), "{refused}");
+    let start: Vec<i64> = (0..MANY).collect();
+    assert_eq!(numbers(&runtime, 2, "SELECT one FROM t", "one"), start);
+}
+
+/// A row as it comes from the table file, with its own names.
+#[test]
+fn a_row_without_its_copies_has_the_same_fields() {
+    use crate::application::entity::AppliedEntityMutation;
+    use crate::application::ports::entity_row_fields_snapshot;
+    use crate::storage::{EntityData, EntityId, SegmentManager, UnifiedEntity};
+    let rows = SegmentManager::new("t");
+    rows.set_column_schema_if_empty(vec!["id".to_string(), "v".to_string()]);
+    let version = |id: u64, v: i64| {
+        let mut row = UnifiedEntity::table_row(EntityId::new(id), "t", 1, Vec::new());
+        let EntityData::Row(data) = &mut row.data else {
+            panic!("a row")
+        };
+        let fields = [("id", 1), ("v", v)].map(|(name, n)| (name.to_string(), Value::Integer(n)));
+        data.named = Some(Box::new(fields.into_iter().collect()));
+        row
+    };
+    let sorted = |mut fields: Vec<(String, Value)>| {
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        fields
+    };
+    let old = version(1, 0);
+    let mut update = AppliedEntityMutation {
+        autocommit_update: None,
+        id: EntityId::new(2),
+        collection: "t".to_string(),
+        entity: version(2, 7),
+        metadata: None,
+        modified_columns: vec!["v".to_string()],
+        persist_metadata: false,
+        context_index_dirty: false,
+        loaded_fields: entity_row_fields_snapshot(&old),
+        replaced_entity: Some(old),
+        replaced_entity_previous_xmax: 0,
+    };
+    let before = sorted(update.pre_mutation_fields().into_owned());
+    let after = sorted(entity_row_fields_snapshot(&update.entity));
+    update.give_up_copies(&rows);
+    assert!(update.loaded_fields.is_empty());
+    for row in [
+        update.replaced_entity.as_ref().expect("old"),
+        &update.entity,
+    ] {
+        let row = row.data.as_row().expect("a row");
+        assert!(row.named.is_none() && row.schema.is_some());
+    }
+    assert_eq!(sorted(update.pre_mutation_fields().into_owned()), before);
+    assert_eq!(sorted(entity_row_fields_snapshot(&update.entity)), after);
 }

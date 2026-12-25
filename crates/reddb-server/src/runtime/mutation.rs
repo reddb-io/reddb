@@ -2055,7 +2055,7 @@ impl crate::RedDBRuntime {
     }
 
     /// Emit one UPDATE event per applied mutation into each matching subscription queue.
-    /// `before` comes from `applied.pre_mutation_fields` and `after` from the updated entity.
+    /// `before` comes from `applied.pre_mutation_fields()` and `after` from the updated entity.
     /// Only changed fields (`modified_columns`) appear in the payload.
     pub(crate) fn emit_update_events_for_collection(
         &self,
@@ -2647,7 +2647,7 @@ fn build_update_before_json(
         .map(String::as_str)
         .collect();
     let mut object = JsonMap::new();
-    for (key, value) in &mutation.pre_mutation_fields {
+    for (key, value) in mutation.pre_mutation_fields().iter() {
         if changed.contains(key.as_str()) {
             object.insert(key.clone(), value.to_json());
         }

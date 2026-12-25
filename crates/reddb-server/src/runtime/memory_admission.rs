@@ -501,7 +501,7 @@ impl crate::RedDBRuntime {
     ) -> u64 {
         self.estimate_new_version_growth(
             &applied.collection,
-            &applied.pre_mutation_fields,
+            &applied.pre_mutation_fields(),
             &applied.entity,
             applied.replaced_entity.is_some(),
         )

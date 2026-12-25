@@ -3893,7 +3893,7 @@ impl RedDBRuntime {
         };
         let denied = self.denied_in_results(query);
         let statement = crate::application::entity::StatementUpdate::default();
-        let mut prepared = PreparedRows::new();
+        let mut prepared = PreparedRows::new(store.get_collection(&query.table));
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for chunk in ids_to_update.chunks(UPDATE_APPLY_CHUNK_SIZE) {
             for id in chunk {
@@ -3969,8 +3969,8 @@ impl RedDBRuntime {
                                 crate::application::ports::entity_row_fields_snapshot(&item.entity);
                             let previous_id =
                                 item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
-                            let previous = (!item.pre_mutation_fields.is_empty())
-                                .then_some(item.pre_mutation_fields.as_slice());
+                            let before = item.pre_mutation_fields();
+                            let previous = (!before.is_empty()).then_some(&before[..]);
                             contract.enforce_updated_row_uniqueness(
                                 &fields,
                                 previous,
@@ -4128,7 +4128,7 @@ impl RedDBRuntime {
         let stored = StoredRows::of(&self.db(), &query.table);
         let denied = self.denied_in_results(query);
         let statement = crate::application::entity::StatementUpdate::default();
-        let mut applied_chunk = PreparedRows::new();
+        let mut applied_chunk = PreparedRows::new(store.get_collection(&query.table));
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for (_, logical_id, _, selected) in &lock_entries {
             #[cfg(test)]
@@ -4220,8 +4220,8 @@ impl RedDBRuntime {
                                 crate::application::ports::entity_row_fields_snapshot(&item.entity);
                             let previous_id =
                                 item.replaced_entity.as_ref().map_or(item.id, |old| old.id);
-                            let previous = (!item.pre_mutation_fields.is_empty())
-                                .then_some(item.pre_mutation_fields.as_slice());
+                            let before = item.pre_mutation_fields();
+                            let previous = (!before.is_empty()).then_some(&before[..]);
                             contract.enforce_updated_row_uniqueness(
                                 &fields,
                                 previous,

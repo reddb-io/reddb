@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::application::ports::RuntimeEntityPort;
@@ -99,12 +100,36 @@ pub struct AppliedEntityMutation {
     pub replaced_entity: Option<UnifiedEntity>,
     /// xmax carried by `replaced_entity` before this mutation stamped it.
     pub replaced_entity_previous_xmax: u64,
+    /// Read them with [`Self::pre_mutation_fields`]: a large statement gives
+    /// up this copy.
+    pub(crate) loaded_fields: Vec<(String, Value)>,
+}
+
+impl AppliedEntityMutation {
     /// Snapshot of the row's named fields BEFORE the mutation was
     /// applied. Carried so the post-write secondary-index hook can
     /// `delete(old) + insert(new)` for changed indexed columns.
     /// Empty when the entity isn't a row or the row carried neither a
     /// `named` map nor a `schema` Arc.
-    pub pre_mutation_fields: Vec<(String, Value)>,
+    pub fn pre_mutation_fields(&self) -> Cow<'_, [(String, Value)]> {
+        match &self.replaced_entity {
+            Some(old) if self.loaded_fields.is_empty() => {
+                Cow::Owned(crate::application::ports::entity_row_fields_snapshot(old))
+            }
+            _ => Cow::Borrowed(&self.loaded_fields),
+        }
+    }
+
+    /// Keeps each value of a versioned row once, and shares the names of the
+    /// columns with the other rows of `table`. A row from the table file has
+    /// its own names, twice with the old version and once more in the copy.
+    pub(crate) fn give_up_copies(&mut self, table: &crate::storage::SegmentManager) {
+        if let Some(old) = &mut self.replaced_entity {
+            self.loaded_fields = Vec::new();
+            table.restore_snapshot_row_layout(old);
+            table.restore_snapshot_row_layout(&mut self.entity);
+        }
+    }
 }
 
 /// Damage-vector for a row update: the minimal diff between the
@@ -151,7 +176,7 @@ impl RowDamageVector {
 
 /// Compute the damage-vector between an old and new row snapshot.
 /// Both inputs are field lists (as carried by `CreateRowInput` and
-/// `AppliedEntityMutation.pre_mutation_fields`); the order of fields
+/// `AppliedEntityMutation::pre_mutation_fields`); the order of fields
 /// is not significant. Columns present in both sides with identical
 /// values don't appear in any bucket.
 pub fn row_damage_vector(

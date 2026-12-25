@@ -1333,7 +1333,7 @@ impl RedDBRuntime {
             context_index_dirty,
             replaced_entity,
             replaced_entity_previous_xmax: previous_xmax,
-            pre_mutation_fields,
+            loaded_fields: pre_mutation_fields,
         })
     }
 
@@ -1577,7 +1577,7 @@ impl RedDBRuntime {
             context_index_dirty,
             replaced_entity,
             replaced_entity_previous_xmax: previous_xmax,
-            pre_mutation_fields,
+            loaded_fields: pre_mutation_fields,
         })
     }
 
@@ -1883,13 +1883,11 @@ impl RedDBRuntime {
         if applied.replaced_entity.is_some() {
             self.refresh_indexes_of_updates(std::slice::from_ref(applied))?;
         }
-        if !applied.pre_mutation_fields.is_empty() {
+        let before = applied.pre_mutation_fields();
+        if !before.is_empty() {
             let post = entity_row_fields_snapshot(&applied.entity);
             if !post.is_empty() {
-                let damage = crate::application::entity::row_damage_vector(
-                    &applied.pre_mutation_fields,
-                    &post,
-                );
+                let damage = crate::application::entity::row_damage_vector(&before, &post);
                 if !damage.is_empty() {
                     changed_columns = Some(
                         damage
@@ -1920,7 +1918,7 @@ impl RedDBRuntime {
                 // for ordinary stored columns).
                 let pre_index_fields = self
                     .index_store_ref()
-                    .augment_body_derived_index_fields(&applied.pre_mutation_fields, &indexed_cols);
+                    .augment_body_derived_index_fields(&before, &indexed_cols);
                 let post_index_fields = self
                     .index_store_ref()
                     .augment_body_derived_index_fields(&post, &indexed_cols);
@@ -1983,7 +1981,7 @@ impl RedDBRuntime {
             applied.metadata.as_ref(),
             true,
             changed_columns,
-            &applied.pre_mutation_fields,
+            &before,
         )
     }
 
