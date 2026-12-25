@@ -928,7 +928,18 @@ impl SnapshotManager {
 
     /// Whether every transaction in a projection is visible to this snapshot.
     pub fn snapshot_covers_count(&self, snapshot: &Snapshot, min: Xid, max: Xid) -> bool {
-        let affects_count = |xid: &Xid| (min..=max).contains(xid);
+        self.snapshot_covers_writers(snapshot, min, max, &HashSet::new())
+    }
+
+    /// The same for a projection that has no row of the `absent` transactions.
+    pub fn snapshot_covers_writers(
+        &self,
+        snapshot: &Snapshot,
+        min: Xid,
+        max: Xid,
+        absent: &HashSet<Xid>,
+    ) -> bool {
+        let affects_count = |xid: &Xid| (min..=max).contains(xid) && !absent.contains(xid);
         max <= snapshot.xid
             && !snapshot.in_progress.iter().any(affects_count)
             && (self.aborted_count.load(Ordering::Acquire) == 0

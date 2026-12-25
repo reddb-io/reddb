@@ -491,6 +491,7 @@ impl RedDBRuntime {
                 revisions: manager.checkpoint_revisions(),
                 backing_revision: None,
                 writer_range: None,
+                absent_writers: Default::default(),
                 time_column: time_col.clone(),
                 rows: 0,
                 sum_exact: true,
@@ -725,7 +726,7 @@ impl RedDBRuntime {
         let registry = db.hypertables();
         let snapshots = self.snapshot_manager();
         // The checkpoint leaves out the rows of unfinished transactions.
-        let left_out = snapshots.checkpoint_excluded_state().1;
+        let left_out = Arc::new(snapshots.checkpoint_excluded_state().1);
         let mut found = Vec::new();
         for spec in registry.list() {
             let Some(proof) = registry.sql_projection(&spec.name) else {
@@ -751,6 +752,7 @@ impl RedDBRuntime {
                     name: spec.name,
                     proof,
                     added,
+                    left_out: Arc::clone(&left_out),
                 });
             }
         }
@@ -762,7 +764,13 @@ impl RedDBRuntime {
     pub(super) fn carry_projections(&self, saved: Vec<SavedRows>) {
         let db = self.db();
         let registry = db.hypertables();
-        for SavedRows { name, proof, added } in saved {
+        for SavedRows {
+            name,
+            proof,
+            added,
+            left_out,
+        } in saved
+        {
             let base = proof
                 .source
                 .upgrade()
@@ -778,7 +786,7 @@ impl RedDBRuntime {
                 (now.source.ptr_eq(&proof.source)
                     && now.backing_revision == proof.backing_revision
                     && now.rows == proof.rows)
-                    .then(|| now.with_added_rows(revision, added))
+                    .then(|| now.with_added_rows(revision, added, &left_out))
             });
         }
     }
@@ -2014,6 +2022,8 @@ pub(super) struct SavedRows {
     name: String,
     proof: Arc<SqlProjection>,
     added: AddedRows,
+    /// The transactions whose rows the checkpoint leaves out.
+    left_out: Arc<std::collections::HashSet<u64>>,
 }
 
 /// Visit the saved rows with IDs from `first` to `last`. A checkpoint can run
@@ -2367,6 +2377,7 @@ fn verified_projection(
         revisions: manager.checkpoint_revisions(),
         backing_revision: base.map(|(revision, _, _)| revision),
         writer_range: None,
+        absent_writers: Default::default(),
         time_column: spec.time_column.clone(),
         rows: base.map_or_else(|| manager.count() as u64, |(_, rows, _)| rows),
         sum_exact: true,
