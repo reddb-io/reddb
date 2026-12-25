@@ -10,8 +10,99 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  before:
-    name: Kept answers, before
+  new:
+    name: Two tests, new
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ab48f43f5a4c7870e1a1035117342a0be6bdf8a6
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Both alone
+        if: always()
+        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen) | test(a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint)'
+      - name: b92 sixty times on a busy machine
+        if: always()
+        run: |
+          BIN=$(cargo nextest list --locked --profile ci -p reddb-io-server --lib --message-format json | jq -r '."rust-suites"[]["binary-path"]')
+          cd crates/reddb-server
+          for i in $(seq 12); do (while :; do :; done) & done
+          bad=0
+          for i in $(seq 60); do
+            if ! "$BIN" --exact runtime::impl_dml::tests::b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen > /tmp/o 2>&1; then bad=$((bad+1)); [ $bad -le 3 ] && grep -A1 panicked /tmp/o; fi
+          done
+          kill $(jobs -p) || true
+          tail -4 /tmp/o
+          echo "LOOP b92: $bad of 60 failed"
+
+      - name: Lock order and the neighbours
+        if: always()
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(lock_order) | test(impl_fast_path) | test(b92_) | test(b93_)'
+  asked:
+    name: Two tests, asked
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 3032d19cf1bd83599fd42beae5c1e22ce4af5e68
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Both alone
+        if: always()
+        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen) | test(a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint)'
+      - name: b92 sixty times on a busy machine
+        if: always()
+        run: |
+          BIN=$(cargo nextest list --locked --profile ci -p reddb-io-server --lib --message-format json | jq -r '."rust-suites"[]["binary-path"]')
+          cd crates/reddb-server
+          for i in $(seq 12); do (while :; do :; done) & done
+          bad=0
+          for i in $(seq 60); do
+            if ! "$BIN" --exact runtime::impl_dml::tests::b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen > /tmp/o 2>&1; then bad=$((bad+1)); [ $bad -le 3 ] && grep -A1 panicked /tmp/o; fi
+          done
+          kill $(jobs -p) || true
+          tail -4 /tmp/o
+          echo "LOOP b92: $bad of 60 failed"
+
+  v28:
+    name: Two tests, v28
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -37,11 +128,25 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Count
+      - name: Both alone
         if: always()
-        run: echo Ly8hIENvdW50cyBob3cgb2Z0ZW4gYSBrZXB0IGFuc3dlciBzdXJ2aXZlcyBhIHdyaXRlLiBJdCBhc3NlcnRzIG9ubHkgdGhhdCB0aGUKLy8hIGFuc3dlcnMgYXJlIHJpZ2h0Lgp1c2UgcmVkZGJfc2VydmVyOjpyZXBsaWNhdGlvbjo6UmVwbGljYXRpb25Db25maWc7CnVzZSByZWRkYl9zZXJ2ZXI6OntSZWREQk9wdGlvbnMsIFJlZERCUnVudGltZX07CnVzZSByZWRkYl90eXBlczo6VmFsdWU7Cgpjb25zdCBMT1c6ICZzdHIgPSAiU0VMRUNUIGlkLCBhbW91bnQgRlJPTSByYW5nZV9vcmRlcnMgV0hFUkUgc3RvcmVfaWQgPCAxNSBPUkRFUiBCWSBpZCI7CmNvbnN0IEVNUFRZOiAmc3RyID0gIlNFTEVDVCBpZCBGUk9NIHJhbmdlX29yZGVycyBXSEVSRSBzdG9yZV9pZCA+IDI1IjsKY29uc3QgUk9VTkRTOiBpNjQgPSAyMDsKCmZuIGhpdHNfb2ZfYm90aChydDogJlJlZERCUnVudGltZSkgLT4gdTY0IHsKICAgIGxldCBiZWZvcmUgPSBydC5yZXN1bHRfY2FjaGVfbWV0cmljcygpLjA7CiAgICBhc3NlcnRfZXEhKHJ0LmV4ZWN1dGVfcXVlcnkoTE9XKS5leHBlY3QoTE9XKS5yZXN1bHQucmVjb3Jkcy5sZW4oKSwgMSk7CiAgICBhc3NlcnQhKHJ0CiAgICAgICAgLmV4ZWN1dGVfcXVlcnkoRU1QVFkpCiAgICAgICAgLmV4cGVjdChFTVBUWSkKICAgICAgICAucmVzdWx0CiAgICAgICAgLnJlY29yZHMKICAgICAgICAuaXNfZW1wdHkoKSk7CiAgICBydC5yZXN1bHRfY2FjaGVfbWV0cmljcygpLjAgLSBiZWZvcmUKfQoKI1t0ZXN0XQpmbiBob3dfbWFueV9hbnN3ZXJzX2FyZV9rZXB0KCkgewogICAgZm9yIHByaW1hcnkgaW4gW2ZhbHNlLCB0cnVlXSB7CiAgICAgICAgbGV0IGRpcmVjdG9yeSA9IHRlbXBmaWxlOjp0ZW1wZGlyKCkuZXhwZWN0KCJmb2xkZXIiKTsKICAgICAgICBsZXQgbXV0IG9wdGlvbnMgPSBSZWREQk9wdGlvbnM6OnBlcnNpc3RlbnQoZGlyZWN0b3J5LnBhdGgoKS5qb2luKCJrZXB0LnJkYiIpKQogICAgICAgICAgICAud2l0aF9kdXJhYmlsaXR5X21vZGUocmVkZGJfc2VydmVyOjphcGk6OkR1cmFiaWxpdHlNb2RlOjpXYWxEdXJhYmxlR3JvdXBlZCkKICAgICAgICAgICAgLndpdGhfYXV0b19jaGVja3BvaW50KDApCiAgICAgICAgICAgIC53aXRoX21lbW9yeV9idWRnZXQoMSA8PCAzMCk7CiAgICAgICAgaWYgcHJpbWFyeSB7CiAgICAgICAgICAgIG9wdGlvbnMgPSBvcHRpb25zLndpdGhfcmVwbGljYXRpb24oUmVwbGljYXRpb25Db25maWc6OnByaW1hcnkoKSk7CiAgICAgICAgfSBlbHNlIHsKICAgICAgICAgICAgb3B0aW9ucyA9IG9wdGlvbnMud2l0aF9ib3VuZGVkX2Rpc2tfcmVzaWRlbmN5KHRydWUpOwogICAgICAgIH0KICAgICAgICBsZXQgcnQgPSBSZWREQlJ1bnRpbWU6OndpdGhfb3B0aW9ucyhvcHRpb25zKS5leHBlY3QoIm9wZW4iKTsKICAgICAgICBmb3Igc3FsIGluIFsKICAgICAgICAgICAgIkNSRUFURSBUQUJMRSByYW5nZV9vcmRlcnMgKGlkIElOVEVHRVIgUFJJTUFSWSBLRVksIHN0b3JlX2lkIElOVEVHRVIsIGFtb3VudCBJTlRFR0VSKSIsCiAgICAgICAgICAgICJDUkVBVEUgSU5ERVggcmFuZ2Vfb3JkZXJzX3N0b3JlIE9OIHJhbmdlX29yZGVycyAoc3RvcmVfaWQpIFVTSU5HIEJUUkVFIiwKICAgICAgICAgICAgIklOU0VSVCBJTlRPIHJhbmdlX29yZGVycyAoaWQsIHN0b3JlX2lkLCBhbW91bnQpIFZBTFVFUyAoMSwgMTAsIDEwMCksICgyLCAyMCwgMjAwKSIsCiAgICAgICAgICAgICJDUkVBVEUgVEFCTEUgb3RoZXIgKGlkIElOVEVHRVIgUFJJTUFSWSBLRVksIGFtb3VudCBJTlRFR0VSKSIsCiAgICAgICAgICAgICJJTlNFUlQgSU5UTyBvdGhlciAoaWQsIGFtb3VudCkgVkFMVUVTICgxLCAxMDApLCAoMiwgMjAwKSIsCiAgICAgICAgXSB7CiAgICAgICAgICAgIHJ0LmV4ZWN1dGVfcXVlcnkoc3FsKS5leHBlY3Qoc3FsKTsKICAgICAgICB9CiAgICAgICAgcnQuY2hlY2twb2ludCgpLmV4cGVjdCgiY2hlY2twb2ludCIpOwogICAgICAgIGZvciAobmFtZSwgdGFibGUsIHBhcmFtZXRlcnMpIGluIFsKICAgICAgICAgICAgKCJubyB3cml0ZSIsICIiLCBmYWxzZSksCiAgICAgICAgICAgICgKICAgICAgICAgICAgICAgICJzYW1lIHRhYmxlLCBvdXRzaWRlIHRoZSByYW5nZXMsIHRleHQiLAogICAgICAgICAgICAgICAgInJhbmdlX29yZGVycyIsCiAgICAgICAgICAgICAgICBmYWxzZSwKICAgICAgICAgICAgKSwKICAgICAgICAgICAgKCJzYW1lIHRhYmxlLCBvdXRzaWRlIHRoZSByYW5nZXMsICQxIiwgInJhbmdlX29yZGVycyIsIHRydWUpLAogICAgICAgICAgICAoIm90aGVyIHRhYmxlLCB0ZXh0IiwgIm90aGVyIiwgZmFsc2UpLAogICAgICAgICAgICAoIm90aGVyIHRhYmxlLCAkMSIsICJvdGhlciIsIHRydWUpLAogICAgICAgICAgICAoIm90aGVyIHRhYmxlLCBJTlNFUlQiLCAiaW5zZXJ0IiwgZmFsc2UpLAogICAgICAgIF0gewogICAgICAgICAgICBsZXQgKG11dCBrZXB0LCBtdXQgbmV2ZXJfd2FybSkgPSAoMCwgMCk7CiAgICAgICAgICAgIGZvciByb3VuZCBpbiAwLi5ST1VORFMgewogICAgICAgICAgICAgICAgbGV0IGRlYWRsaW5lID0gc3RkOjp0aW1lOjpJbnN0YW50Ojpub3coKSArIHN0ZDo6dGltZTo6RHVyYXRpb246OmZyb21fc2VjcygzKTsKICAgICAgICAgICAgICAgIHdoaWxlIGhpdHNfb2ZfYm90aCgmcnQpICE9IDIgewogICAgICAgICAgICAgICAgICAgIGlmIHN0ZDo6dGltZTo6SW5zdGFudDo6bm93KCkgPiBkZWFkbGluZSB7CiAgICAgICAgICAgICAgICAgICAgICAgIG5ldmVyX3dhcm0gKz0gMTsKICAgICAgICAgICAgICAgICAgICAgICAgYnJlYWs7CiAgICAgICAgICAgICAgICAgICAgfQogICAgICAgICAgICAgICAgICAgIHN0ZDo6dGhyZWFkOjpzbGVlcChzdGQ6OnRpbWU6OkR1cmF0aW9uOjpmcm9tX21pbGxpcyg1KSk7CiAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgICAgICBsZXQgY2hhbmdlZCA9IGlmIHRhYmxlLmlzX2VtcHR5KCkgewogICAgICAgICAgICAgICAgICAgIDEKICAgICAgICAgICAgICAgIH0gZWxzZSBpZiB0YWJsZSA9PSAiaW5zZXJ0IiB7CiAgICAgICAgICAgICAgICAgICAgbGV0IHNxbCA9IGZvcm1hdCEoIklOU0VSVCBJTlRPIG90aGVyIChpZCwgYW1vdW50KSBWQUxVRVMgKHt9LCAxKSIsIDEwMCArIHJvdW5kKTsKICAgICAgICAgICAgICAgICAgICBydC5leGVjdXRlX3F1ZXJ5KCZzcWwpLmV4cGVjdCgiaW5zZXJ0IikuYWZmZWN0ZWRfcm93cwogICAgICAgICAgICAgICAgfSBlbHNlIGlmIHBhcmFtZXRlcnMgewogICAgICAgICAgICAgICAgICAgIHJ0LmV4ZWN1dGVfcXVlcnlfd2l0aF9wYXJhbXMoCiAgICAgICAgICAgICAgICAgICAgICAgICZmb3JtYXQhKCJVUERBVEUge3RhYmxlfSBTRVQgYW1vdW50ID0gJDEgV0hFUkUgaWQgPSAkMiIpLAogICAgICAgICAgICAgICAgICAgICAgICAmW1ZhbHVlOjpJbnRlZ2VyKDEwMDAgKyByb3VuZCksIFZhbHVlOjpJbnRlZ2VyKDIpXSwKICAgICAgICAgICAgICAgICAgICApCiAgICAgICAgICAgICAgICAgICAgLmV4cGVjdCgidXBkYXRlIikKICAgICAgICAgICAgICAgICAgICAuYWZmZWN0ZWRfcm93cwogICAgICAgICAgICAgICAgfSBlbHNlIHsKICAgICAgICAgICAgICAgICAgICBsZXQgc3FsID0gZm9ybWF0ISgiVVBEQVRFIHt0YWJsZX0gU0VUIGFtb3VudCA9IHtyb3VuZH0gV0hFUkUgaWQgPSAyIik7CiAgICAgICAgICAgICAgICAgICAgcnQuZXhlY3V0ZV9xdWVyeSgmc3FsKS5leHBlY3QoInVwZGF0ZSIpLmFmZmVjdGVkX3Jvd3MKICAgICAgICAgICAgICAgIH07CiAgICAgICAgICAgICAgICBhc3NlcnRfZXEhKGNoYW5nZWQsIDEsICJ7bmFtZX0iKTsKICAgICAgICAgICAgICAgIGtlcHQgKz0gaGl0c19vZl9ib3RoKCZydCk7CiAgICAgICAgICAgIH0KICAgICAgICAgICAgcHJpbnRsbiEoCiAgICAgICAgICAgICAgICAiS0VQVCBwcmltYXJ5PXtwcmltYXJ5fSB8IHtuYW1lfSB8IHtrZXB0fSBvZiB7fSBhbnN3ZXJzIGtlcHQgfCB7bmV2ZXJfd2FybX0gcm91bmRzIG5ldmVyIHdhcm0iLAogICAgICAgICAgICAgICAgMiAqIFJPVU5EUwogICAgICAgICAgICApOwogICAgICAgIH0KICAgIH0KfQo= | base64 -d > crates/reddb-server/tests/kept_answers_probe.rs && cargo nextest run --locked --profile ci -p reddb-io-server --test kept_answers_probe --no-capture
-  after:
-    name: Kept answers, after
+        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen) | test(a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint)'
+      - name: b92 sixty times on a busy machine
+        if: always()
+        run: |
+          BIN=$(cargo nextest list --locked --profile ci -p reddb-io-server --lib --message-format json | jq -r '."rust-suites"[]["binary-path"]')
+          cd crates/reddb-server
+          for i in $(seq 12); do (while :; do :; done) & done
+          bad=0
+          for i in $(seq 60); do
+            if ! "$BIN" --exact runtime::impl_dml::tests::b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen > /tmp/o 2>&1; then bad=$((bad+1)); [ $bad -le 3 ] && grep -A1 panicked /tmp/o; fi
+          done
+          kill $(jobs -p) || true
+          tail -4 /tmp/o
+          echo "LOOP b92: $bad of 60 failed"
+
+  before:
+    name: Two tests, before
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -49,7 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: a0c685665f37dfcebbc9d40ef21e0461c9796354
+          ref: a04900d852e715d3ab970c967d24b9742fdb2886
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -67,9 +172,20 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Count
+      - name: Both alone
         if: always()
-        run: echo Ly8hIENvdW50cyBob3cgb2Z0ZW4gYSBrZXB0IGFuc3dlciBzdXJ2aXZlcyBhIHdyaXRlLiBJdCBhc3NlcnRzIG9ubHkgdGhhdCB0aGUKLy8hIGFuc3dlcnMgYXJlIHJpZ2h0Lgp1c2UgcmVkZGJfc2VydmVyOjpyZXBsaWNhdGlvbjo6UmVwbGljYXRpb25Db25maWc7CnVzZSByZWRkYl9zZXJ2ZXI6OntSZWREQk9wdGlvbnMsIFJlZERCUnVudGltZX07CnVzZSByZWRkYl90eXBlczo6VmFsdWU7Cgpjb25zdCBMT1c6ICZzdHIgPSAiU0VMRUNUIGlkLCBhbW91bnQgRlJPTSByYW5nZV9vcmRlcnMgV0hFUkUgc3RvcmVfaWQgPCAxNSBPUkRFUiBCWSBpZCI7CmNvbnN0IEVNUFRZOiAmc3RyID0gIlNFTEVDVCBpZCBGUk9NIHJhbmdlX29yZGVycyBXSEVSRSBzdG9yZV9pZCA+IDI1IjsKY29uc3QgUk9VTkRTOiBpNjQgPSAyMDsKCmZuIGhpdHNfb2ZfYm90aChydDogJlJlZERCUnVudGltZSkgLT4gdTY0IHsKICAgIGxldCBiZWZvcmUgPSBydC5yZXN1bHRfY2FjaGVfbWV0cmljcygpLjA7CiAgICBhc3NlcnRfZXEhKHJ0LmV4ZWN1dGVfcXVlcnkoTE9XKS5leHBlY3QoTE9XKS5yZXN1bHQucmVjb3Jkcy5sZW4oKSwgMSk7CiAgICBhc3NlcnQhKHJ0CiAgICAgICAgLmV4ZWN1dGVfcXVlcnkoRU1QVFkpCiAgICAgICAgLmV4cGVjdChFTVBUWSkKICAgICAgICAucmVzdWx0CiAgICAgICAgLnJlY29yZHMKICAgICAgICAuaXNfZW1wdHkoKSk7CiAgICBydC5yZXN1bHRfY2FjaGVfbWV0cmljcygpLjAgLSBiZWZvcmUKfQoKI1t0ZXN0XQpmbiBob3dfbWFueV9hbnN3ZXJzX2FyZV9rZXB0KCkgewogICAgZm9yIHByaW1hcnkgaW4gW2ZhbHNlLCB0cnVlXSB7CiAgICAgICAgbGV0IGRpcmVjdG9yeSA9IHRlbXBmaWxlOjp0ZW1wZGlyKCkuZXhwZWN0KCJmb2xkZXIiKTsKICAgICAgICBsZXQgbXV0IG9wdGlvbnMgPSBSZWREQk9wdGlvbnM6OnBlcnNpc3RlbnQoZGlyZWN0b3J5LnBhdGgoKS5qb2luKCJrZXB0LnJkYiIpKQogICAgICAgICAgICAud2l0aF9kdXJhYmlsaXR5X21vZGUocmVkZGJfc2VydmVyOjphcGk6OkR1cmFiaWxpdHlNb2RlOjpXYWxEdXJhYmxlR3JvdXBlZCkKICAgICAgICAgICAgLndpdGhfYXV0b19jaGVja3BvaW50KDApCiAgICAgICAgICAgIC53aXRoX21lbW9yeV9idWRnZXQoMSA8PCAzMCk7CiAgICAgICAgaWYgcHJpbWFyeSB7CiAgICAgICAgICAgIG9wdGlvbnMgPSBvcHRpb25zLndpdGhfcmVwbGljYXRpb24oUmVwbGljYXRpb25Db25maWc6OnByaW1hcnkoKSk7CiAgICAgICAgfSBlbHNlIHsKICAgICAgICAgICAgb3B0aW9ucyA9IG9wdGlvbnMud2l0aF9ib3VuZGVkX2Rpc2tfcmVzaWRlbmN5KHRydWUpOwogICAgICAgIH0KICAgICAgICBsZXQgcnQgPSBSZWREQlJ1bnRpbWU6OndpdGhfb3B0aW9ucyhvcHRpb25zKS5leHBlY3QoIm9wZW4iKTsKICAgICAgICBmb3Igc3FsIGluIFsKICAgICAgICAgICAgIkNSRUFURSBUQUJMRSByYW5nZV9vcmRlcnMgKGlkIElOVEVHRVIgUFJJTUFSWSBLRVksIHN0b3JlX2lkIElOVEVHRVIsIGFtb3VudCBJTlRFR0VSKSIsCiAgICAgICAgICAgICJDUkVBVEUgSU5ERVggcmFuZ2Vfb3JkZXJzX3N0b3JlIE9OIHJhbmdlX29yZGVycyAoc3RvcmVfaWQpIFVTSU5HIEJUUkVFIiwKICAgICAgICAgICAgIklOU0VSVCBJTlRPIHJhbmdlX29yZGVycyAoaWQsIHN0b3JlX2lkLCBhbW91bnQpIFZBTFVFUyAoMSwgMTAsIDEwMCksICgyLCAyMCwgMjAwKSIsCiAgICAgICAgICAgICJDUkVBVEUgVEFCTEUgb3RoZXIgKGlkIElOVEVHRVIgUFJJTUFSWSBLRVksIGFtb3VudCBJTlRFR0VSKSIsCiAgICAgICAgICAgICJJTlNFUlQgSU5UTyBvdGhlciAoaWQsIGFtb3VudCkgVkFMVUVTICgxLCAxMDApLCAoMiwgMjAwKSIsCiAgICAgICAgXSB7CiAgICAgICAgICAgIHJ0LmV4ZWN1dGVfcXVlcnkoc3FsKS5leHBlY3Qoc3FsKTsKICAgICAgICB9CiAgICAgICAgcnQuY2hlY2twb2ludCgpLmV4cGVjdCgiY2hlY2twb2ludCIpOwogICAgICAgIGZvciAobmFtZSwgdGFibGUsIHBhcmFtZXRlcnMpIGluIFsKICAgICAgICAgICAgKCJubyB3cml0ZSIsICIiLCBmYWxzZSksCiAgICAgICAgICAgICgKICAgICAgICAgICAgICAgICJzYW1lIHRhYmxlLCBvdXRzaWRlIHRoZSByYW5nZXMsIHRleHQiLAogICAgICAgICAgICAgICAgInJhbmdlX29yZGVycyIsCiAgICAgICAgICAgICAgICBmYWxzZSwKICAgICAgICAgICAgKSwKICAgICAgICAgICAgKCJzYW1lIHRhYmxlLCBvdXRzaWRlIHRoZSByYW5nZXMsICQxIiwgInJhbmdlX29yZGVycyIsIHRydWUpLAogICAgICAgICAgICAoIm90aGVyIHRhYmxlLCB0ZXh0IiwgIm90aGVyIiwgZmFsc2UpLAogICAgICAgICAgICAoIm90aGVyIHRhYmxlLCAkMSIsICJvdGhlciIsIHRydWUpLAogICAgICAgICAgICAoIm90aGVyIHRhYmxlLCBJTlNFUlQiLCAiaW5zZXJ0IiwgZmFsc2UpLAogICAgICAgIF0gewogICAgICAgICAgICBsZXQgKG11dCBrZXB0LCBtdXQgbmV2ZXJfd2FybSkgPSAoMCwgMCk7CiAgICAgICAgICAgIGZvciByb3VuZCBpbiAwLi5ST1VORFMgewogICAgICAgICAgICAgICAgbGV0IGRlYWRsaW5lID0gc3RkOjp0aW1lOjpJbnN0YW50Ojpub3coKSArIHN0ZDo6dGltZTo6RHVyYXRpb246OmZyb21fc2VjcygzKTsKICAgICAgICAgICAgICAgIHdoaWxlIGhpdHNfb2ZfYm90aCgmcnQpICE9IDIgewogICAgICAgICAgICAgICAgICAgIGlmIHN0ZDo6dGltZTo6SW5zdGFudDo6bm93KCkgPiBkZWFkbGluZSB7CiAgICAgICAgICAgICAgICAgICAgICAgIG5ldmVyX3dhcm0gKz0gMTsKICAgICAgICAgICAgICAgICAgICAgICAgYnJlYWs7CiAgICAgICAgICAgICAgICAgICAgfQogICAgICAgICAgICAgICAgICAgIHN0ZDo6dGhyZWFkOjpzbGVlcChzdGQ6OnRpbWU6OkR1cmF0aW9uOjpmcm9tX21pbGxpcyg1KSk7CiAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgICAgICBsZXQgY2hhbmdlZCA9IGlmIHRhYmxlLmlzX2VtcHR5KCkgewogICAgICAgICAgICAgICAgICAgIDEKICAgICAgICAgICAgICAgIH0gZWxzZSBpZiB0YWJsZSA9PSAiaW5zZXJ0IiB7CiAgICAgICAgICAgICAgICAgICAgbGV0IHNxbCA9IGZvcm1hdCEoIklOU0VSVCBJTlRPIG90aGVyIChpZCwgYW1vdW50KSBWQUxVRVMgKHt9LCAxKSIsIDEwMCArIHJvdW5kKTsKICAgICAgICAgICAgICAgICAgICBydC5leGVjdXRlX3F1ZXJ5KCZzcWwpLmV4cGVjdCgiaW5zZXJ0IikuYWZmZWN0ZWRfcm93cwogICAgICAgICAgICAgICAgfSBlbHNlIGlmIHBhcmFtZXRlcnMgewogICAgICAgICAgICAgICAgICAgIHJ0LmV4ZWN1dGVfcXVlcnlfd2l0aF9wYXJhbXMoCiAgICAgICAgICAgICAgICAgICAgICAgICZmb3JtYXQhKCJVUERBVEUge3RhYmxlfSBTRVQgYW1vdW50ID0gJDEgV0hFUkUgaWQgPSAkMiIpLAogICAgICAgICAgICAgICAgICAgICAgICAmW1ZhbHVlOjpJbnRlZ2VyKDEwMDAgKyByb3VuZCksIFZhbHVlOjpJbnRlZ2VyKDIpXSwKICAgICAgICAgICAgICAgICAgICApCiAgICAgICAgICAgICAgICAgICAgLmV4cGVjdCgidXBkYXRlIikKICAgICAgICAgICAgICAgICAgICAuYWZmZWN0ZWRfcm93cwogICAgICAgICAgICAgICAgfSBlbHNlIHsKICAgICAgICAgICAgICAgICAgICBsZXQgc3FsID0gZm9ybWF0ISgiVVBEQVRFIHt0YWJsZX0gU0VUIGFtb3VudCA9IHtyb3VuZH0gV0hFUkUgaWQgPSAyIik7CiAgICAgICAgICAgICAgICAgICAgcnQuZXhlY3V0ZV9xdWVyeSgmc3FsKS5leHBlY3QoInVwZGF0ZSIpLmFmZmVjdGVkX3Jvd3MKICAgICAgICAgICAgICAgIH07CiAgICAgICAgICAgICAgICBhc3NlcnRfZXEhKGNoYW5nZWQsIDEsICJ7bmFtZX0iKTsKICAgICAgICAgICAgICAgIGtlcHQgKz0gaGl0c19vZl9ib3RoKCZydCk7CiAgICAgICAgICAgIH0KICAgICAgICAgICAgcHJpbnRsbiEoCiAgICAgICAgICAgICAgICAiS0VQVCBwcmltYXJ5PXtwcmltYXJ5fSB8IHtuYW1lfSB8IHtrZXB0fSBvZiB7fSBhbnN3ZXJzIGtlcHQgfCB7bmV2ZXJfd2FybX0gcm91bmRzIG5ldmVyIHdhcm0iLAogICAgICAgICAgICAgICAgMiAqIFJPVU5EUwogICAgICAgICAgICApOwogICAgICAgIH0KICAgIH0KfQo= | base64 -d > crates/reddb-server/tests/kept_answers_probe.rs && cargo nextest run --locked --profile ci -p reddb-io-server --test kept_answers_probe --no-capture
-      - name: The range test
+        run: RUST_BACKTRACE=1 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen) | test(a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint)'
+      - name: b92 sixty times on a busy machine
         if: always()
-        run: cargo nextest run --locked --profile ci -p reddb-io --test grouped_sql_core -E 'test(range_cache)'
+        run: |
+          BIN=$(cargo nextest list --locked --profile ci -p reddb-io-server --lib --message-format json | jq -r '."rust-suites"[]["binary-path"]')
+          cd crates/reddb-server
+          for i in $(seq 12); do (while :; do :; done) & done
+          bad=0
+          for i in $(seq 60); do
+            if ! "$BIN" --exact runtime::impl_dml::tests::b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen > /tmp/o 2>&1; then bad=$((bad+1)); [ $bad -le 3 ] && grep -A1 panicked /tmp/o; fi
+          done
+          kill $(jobs -p) || true
+          tail -4 /tmp/o
+          echo "LOOP b92: $bad of 60 failed"
+
