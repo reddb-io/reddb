@@ -3142,9 +3142,19 @@ impl IndexStore {
     }
 
     /// The turn of an `UPDATE` of `rows` rows that has not locked any of them.
-    pub(crate) fn admit_large(&self, rows: usize) -> Option<LargeAdmission> {
-        (rows > LARGE_STATEMENT_ROWS)
-            .then(|| self.checkpoint_gate.admit_large(LARGE_ADMISSION_WAIT))
+    pub(crate) fn admit_large(
+        &self,
+        store: &crate::storage::UnifiedStore,
+        collection: &str,
+        rows: usize,
+    ) -> Option<LargeAdmission> {
+        if rows <= LARGE_STATEMENT_ROWS {
+            return None;
+        }
+        if !publication_fence::any_held_by_this_thread() {
+            store.wait_for_room_of_large(collection, rows, LARGE_ADMISSION_WAIT);
+        }
+        Some(self.checkpoint_gate.admit_large(LARGE_ADMISSION_WAIT))
     }
 
     pub(crate) fn large_statement_runs(&self) -> bool {
