@@ -1078,6 +1078,10 @@ impl VolumeDeltaCoordinator {
         state.cur_sparse_postings_ms = 0;
     }
 
+    fn checkpoints(&self) -> u64 {
+        self.state.lock().telemetry.checkpoints_total
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_checkpoint_phases(
         &self,
@@ -1307,9 +1311,21 @@ pub(crate) struct VolumeDeltaHandoff {
     store: Arc<UnifiedStore>,
     pub collection: String,
     completed: bool,
+    /// Checkpoints completed when it was asked for.
+    checkpoints: u64,
 }
 
 impl VolumeDeltaHandoff {
+    /// Whether a checkpoint has ended since: it had every collection in it,
+    /// and the writers of the rows this one was asked for had finished.
+    pub(crate) fn is_saved(&self) -> bool {
+        self.store.volume_deltas.checkpoints() > self.checkpoints
+            && !self
+                .store
+                .checkpoint_deferred_collections()
+                .contains(&self.collection)
+    }
+
     pub(crate) fn mark_completed(&mut self) {
         self.completed = true;
     }
@@ -1609,10 +1625,12 @@ impl VolumeCheckpointTrigger<'_> {
         }
         self.handed_off = true;
         let collection = std::mem::take(&mut self.collection);
+        let checkpoints = store.volume_deltas.checkpoints();
         Ok(VolumeDeltaHandoff {
             store,
             collection,
             completed: false,
+            checkpoints,
         })
     }
 
@@ -2406,6 +2424,7 @@ impl UnifiedStore {
             store: Arc::clone(self),
             collection: collection.to_owned(),
             completed: false,
+            checkpoints: self.volume_deltas.checkpoints(),
         })
     }
 
@@ -2421,6 +2440,7 @@ impl UnifiedStore {
             store: Arc::clone(self),
             collection: collection.to_owned(),
             completed: false,
+            checkpoints: self.volume_deltas.checkpoints(),
         })
     }
 
