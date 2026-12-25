@@ -657,9 +657,6 @@ fn grpc_json_bind_to_param_value(value: &str) -> Result<ParamValue, Status> {
         JsonValue::Null => ParamValue::Null,
         JsonValue::Bool(value) => ParamValue::Bool(value),
         JsonValue::Integer(value) => ParamValue::Int64(value),
-        JsonValue::Number(value) if value.fract() == 0.0 && value.abs() < i64::MAX as f64 => {
-            ParamValue::Int64(value as i64)
-        }
         JsonValue::Number(value) => ParamValue::Float64(value),
         JsonValue::String(value) => ParamValue::Text(value),
         other => ParamValue::Text(json_to_string(&other).unwrap_or_default()),

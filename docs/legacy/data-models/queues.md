@@ -26,13 +26,13 @@ QUEUE READ notifications CONSUMER mobile_push  COUNT 10
 ```
 
 Read from a WORK queue — messages are distributed across workers. Create the group once. In
-`QUEUE ACK`, use the `message_id` that `QUEUE READ` returned:
+the single-job `QUEUE ACK` below, substitute the `delivery_id` from the job you finished:
 
 ```sql
 QUEUE GROUP CREATE tasks workers
 QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 5
 QUEUE READ tasks GROUP workers CONSUMER worker2 COUNT 5
-QUEUE ACK  tasks GROUP workers '1039'
+QUEUE ACK tasks WITH delivery_id = '<delivery_id>'
 ```
 
 ## Batch delivery and ACK
@@ -54,11 +54,8 @@ duplicate handles reject the batch before retirement. In autocommit, all
 retirements share one WAL publication. With `Strict` or `WalDurableGrouped`,
 success waits for durability; other modes retain their configured guarantees.
 WORK retires messages and their metadata; FANOUT retires only that group's state.
-Inside an explicit transaction, the existing queue transaction behavior applies:
-rollback restores message availability for redelivery, not the old reservation.
-**For now, run `QUEUE ACK` outside a transaction:** after a `ROLLBACK`, messages can be lost,
-and after a crash, messages that a transaction acknowledged can be delivered again. See the
-[known issues](../reference/limitations.md#known-issues).
+Inside a transaction, the messages are removed with the `COMMIT`. `ROLLBACK` puts them back
+as they were, with the same consumer, deadline and attempts.
 Single-message ACK syntax remains supported.
 
 ## Joining queued messages with business data
@@ -134,7 +131,7 @@ CREATE QUEUE events WITH TTL 24h
 -- Priority queue (the priority is ignored for now, see "Priority Queues")
 CREATE QUEUE urgent_tasks PRIORITY
 
--- With dead-letter queue (after 3 failed attempts)
+-- If the third delivery fails, move the job to failed_tasks
 CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3
 
 -- Keep deliveries in memory only, see "Deliveries after a restart"
@@ -181,6 +178,9 @@ QUEUE PUSH tasks {"job":"reminder"} DELAY 30s
 -- given unix-ms instant. A past timestamp is equivalent to no delay.
 QUEUE PUSH tasks {"job":"reminder"} AVAILABLE AT 1735689600000
 ```
+
+On a `FANOUT` queue, once a group has finished a message, `LPUSH` puts the message behind the
+others, and every group gets it.
 
 #### Delayed availability vs. TTL
 
@@ -273,45 +273,59 @@ QUEUE READ orders GROUP billing     CONSUMER invoice_svc COUNT 10
 QUEUE READ orders GROUP fulfillment CONSUMER warehouse_1 COUNT 10
 ```
 
-Messages remain pending until acknowledged. Unacknowledged messages become available again after an idle timeout or a worker crash.
+A job stays with its worker until the worker acknowledges it, sends a `NACK` or loses
+the lease. If the worker crashes, another worker can take the job after the deadline
+as long as a delivery remains.
 
 ### Acknowledgment
 
+Choose one command for each job. Use the `delivery_id` from the latest read or
+claim, even if you have already handled the same payload.
+
 ```sql
--- Successful processing
-QUEUE ACK  orders GROUP billing 'msg-id-abc'
+-- The job succeeded
+QUEUE ACK orders WITH delivery_id = '<delivery_id>'
 
--- Failed — requeue for retry
-QUEUE NACK orders GROUP billing 'msg-id-abc'
+-- The job failed
+QUEUE NACK orders WITH delivery_id = '<delivery_id>'
 
--- Failed with a per-failure retry delay override (issue #723).
--- The worker knows the right retry timing for this error class
--- (rate-limit downstream → defer ~30 s). The override wins over
--- the queue's default RETRY_DELAY.
-QUEUE NACK orders GROUP billing 'msg-id-abc' WITH DELAY 30s
+-- The job failed. Wait 30 seconds if another delivery is allowed
+QUEUE NACK orders WITH delivery_id = '<delivery_id>' WITH DELAY 30s
 ```
 
 ## Retry policy
 
-Queue-level retry behavior is governed by three knobs (see
-`CREATE QUEUE`):
-
-- `MAX_ATTEMPTS <n>` — total deliveries allowed before the message
-  is routed to the DLQ (if configured) or dropped. Each delivery
-  attempt and each `NACK` counts.
-- `RETRY_DELAY <duration>` — default delay applied to a
-  `NACK`-requeued message before it becomes re-deliverable. Reuses
-  the delayed-message machinery so retries do not churn the queue.
-  Omitted ⇒ immediate requeue.
-- `WITH DLQ <name>` — destination for messages that exceed
-  `MAX_ATTEMPTS`. Without a DLQ, exhausted messages are dropped.
+On a `WORK` queue, `MAX_ATTEMPTS` includes the first delivery. Set it to
+`1` to allow a single delivery or `3` to allow the first delivery and up to
+two retries. Each `QUEUE READ` that hands out the job and each successful
+`QUEUE CLAIM` use one delivery. A `NACK` reports failure for that delivery.
+The count increases when a worker receives the job again.
 
 ```sql
-CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 5 RETRY_DELAY 2s
-
--- Update defaults at runtime.
-ALTER QUEUE jobs SET RETRY_DELAY 5s
+CREATE QUEUE failed_jobs WORK
+CREATE QUEUE jobs WORK MAX_ATTEMPTS 3 WITH DLQ failed_jobs
+QUEUE GROUP CREATE jobs workers
+QUEUE PUSH jobs 'job'
 ```
+
+Read one job at a time. For each failed delivery, copy its `delivery_id`
+into the second statement.
+
+```sql
+QUEUE READ jobs GROUP workers CONSUMER w COUNT 1
+QUEUE NACK jobs WITH delivery_id = '<delivery_id>'
+```
+
+| `delivery_count` on the read | After the NACK succeeds |
+| --- | --- |
+| 1 | The job is available again. The next delivery is 2. |
+| 2 | The job is available again. The next delivery is 3. |
+| 3 | The original payload goes to `failed_jobs`. There is no fourth delivery from `jobs`. |
+
+Without `WITH DLQ`, the last NACK drops the job. An ACK completes the job
+on any delivery, including the last one. Retries are immediate by default.
+For a pause between deliveries, add `RETRY_DELAY 2s` when you create the
+queue or run `ALTER QUEUE jobs SET RETRY_DELAY 5s` to set a five-second delay.
 
 `QUEUE NACK ... WITH DELAY <duration>` overrides the queue default
 for one failure. The override is treated as a write action:
@@ -343,12 +357,13 @@ and how often. Pushed and acknowledged messages are stored in both modes.
 | Messages that were pushed and not acknowledged | kept | kept |
 | Acknowledged messages | stay removed | stay removed |
 | Messages that a worker had received | stay with that worker until its deadline | available to every worker at once |
-| `delivery_count` and `attempts` | continue | start again at 1 |
+| `delivery_count` and `attempts` on the next WORK delivery | continue | start again at 1 |
 
-> [!WARNING]
-> **Use `VOLATILE` only for `WORK` queues for now.** A group of a `FANOUT` queue can
-> miss messages with it, or get one twice without a restart. See the
-> [known issue](../reference/limitations.md#known-issues).
+With durable leases, a restart after the first successful NACK leaves the
+next delivery at 2. Restart after the second NACK and the next delivery is 3.
+After the third NACK in the [example above](#retry-policy), the source stays
+empty. A restart while a worker still holds a lease is different. The lease
+remains in effect until its deadline.
 
 `VOLATILE` saves a write to disk for every delivery. Use it when a message may
 be processed twice, and note that `MAX_ATTEMPTS` starts again too: a message
@@ -369,14 +384,8 @@ are treated differently in each direction:
 
 - **From `VOLATILE` to `DURABLE`:** they are delivered again, and an `ACK` for the
   earlier delivery fails. A message can be processed twice.
-- **From `DURABLE` to `VOLATILE`, on a `WORK` queue:** they are **not delivered
-  again**, not even after a restart. Let the workers finish and acknowledge what they
-  have before you make this change. If it has already happened, change the queue back
-  and wait until the deadline of those messages has passed:
-
-  ```sql
-  ALTER QUEUE jobs SET LEASE_DURABILITY DURABLE
-  ```
+- **From `DURABLE` to `VOLATILE`, on a `WORK` queue:** they come back after their deadline. The
+  worker can acknowledge them until then with `QUEUE ACK … BATCH`.
 
 ### Pending messages
 
@@ -600,44 +609,38 @@ QUEUE POP alerts
 
 ## Dead-Letter Queue
 
-Messages exceeding `MAX_ATTEMPTS` are automatically moved to the DLQ:
+In the [retry example](#retry-policy), a NACK on delivery 3 moves the job to
+`failed_jobs`. An ACK on delivery 3 completes it in `jobs`. Check both queues
+after the last NACK. The source should be empty and the original payload
+should appear once in the destination.
 
 ```sql
-CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 3
+QUEUE LEN jobs
+QUEUE PEEK failed_jobs 2
 ```
 
-In FANOUT mode, the DLQ threshold is tracked per consumer group. A message may be DLQ'd for one consumer while still live for another.
+A `FANOUT` queue counts failed leases separately for each group. One group
+can exhaust its deliveries while another group can still read the message.
 
 ### Inspect and replay DLQ messages
 
-Use `SELECT ... FROM QUEUE` for read-only queue inspection. It does not consume, lease, ACK, NACK, or mutate consumer-group state.
+Inspect the destination without taking a lease. The new entry starts with
+`attempts = 0` in `failed_jobs`. Its first delivery from that queue is numbered
+1, regardless of how often a worker received it in `jobs`.
 
 ```sql
 SELECT id, payload, attempts, last_error, enqueued_at
 FROM QUEUE failed_jobs
-WHERE attempts >= 3
 LIMIT 50
 ```
 
 Queue projection columns are `id`, `payload`, `priority`, `attempts`, `last_error`, `enqueued_at`, `available_at`, `key`, `dlq`, and `tenant`.
 
-> [!WARNING]
-> For now, read the messages, push them to the other queue and then acknowledge them, instead
-> of using `QUEUE MOVE`:
->
-> - On a primary with replicas, the moved messages are missing on the replicas, and are lost
->   if one takes over.
-> - On other servers, `QUEUE MOVE` is refused for messages that were stored before the last
->   checkpoint or restart.
->
-> See the [known issues](../reference/limitations.md#known-issues).
-
-Use `QUEUE MOVE` to replay a bounded batch from one queue to another:
+Once you have corrected the cause of the failure, move one job back to
+the source queue. This example assumes `failed_jobs` holds only the example job.
 
 ```sql
-QUEUE MOVE FROM failed_jobs TO jobs
-WHERE attempts >= 3
-LIMIT 100
+QUEUE MOVE FROM failed_jobs TO jobs LIMIT 1
 ```
 
 `QUEUE MOVE` snapshots eligible source messages, applies the optional predicate, then removes from the source and appends to the destination as one replay operation. If the destination cannot accept the selected batch, the source remains unchanged. A `WHERE` clause requires an explicit `LIMIT`; without `WHERE`, the default limit is one message. Each committed move emits a `queue/move` audit event with source, destination, selected count, and committed count.

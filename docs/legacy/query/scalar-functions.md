@@ -2,6 +2,14 @@
 
 Scalar functions operate on individual values and can be used in SELECT projections. They evaluate once per row, unlike aggregate functions (COUNT, SUM, AVG) which operate across rows.
 
+A call of a function that does not exist is an error in every statement:
+`function <name> does not exist`. A wrong number of arguments is an error too:
+`function lower takes 1 argument, not 2`. The statement changes nothing.
+
+In a condition (`WHERE`, `ON`), an argument of a type that the function doesn't
+take is also an error. A document field has no declared type: a document with
+another type there matches neither the condition nor `NOT (…)` around it. In the `SELECT` list, many functions answer `NULL` for it.
+
 For persisted operations authored by applications, see [Stored RQL Functions](/query/stored-functions.md). Those definitions are invoked with `CALL`.
 
 ---
@@ -48,6 +56,7 @@ FROM flights
 |:---------|:----------|:--------|:------------|
 | `UPPER(col)` | Text column | Text | Convert to uppercase |
 | `LOWER(col)` | Text column | Text | Convert to lowercase |
+| `CONCAT(expr, ...)` | Expressions | Text | Join values and skip SQL `NULL` arguments |
 | `LENGTH(col)` | Text, Blob, or Array column | Integer | Length in characters, bytes, or elements |
 
 ### Examples
@@ -57,6 +66,47 @@ SELECT UPPER(name) FROM users
 SELECT LOWER(email) FROM contacts
 SELECT name, LENGTH(description) AS desc_len FROM products
 ```
+
+### Concatenating nullable values
+
+In a `SELECT` list, you can put a number on either side of `||`. If any
+part of the chain is SQL `NULL`, the whole result is `NULL`. Use `CONCAT`
+to skip missing parts.
+
+```sql
+CREATE TABLE parts (n INT, big BIGINT, f FLOAT, amount DECIMAL,
+                    active BOOLEAN, day DATE, label TEXT);
+INSERT INTO parts (n, big, f, amount, active, day, label)
+VALUES (7, 9007199254740993, 2.5, '1.23', true, '2024-02-29', 'item');
+
+SELECT n || label AS v FROM parts;
+SELECT label || n AS v FROM parts;
+SELECT label || NULL || n AS v FROM parts;
+SELECT CONCAT(label, NULL, n) AS v FROM parts;
+```
+
+The first two queries return `'7item'` and `'item7'`. The third returns
+SQL `NULL`. The fourth skips the middle argument and returns `'item7'`.
+
+```sql
+SELECT big || ':' || f AS v FROM parts;
+SELECT amount || ':' || active || ':' || day AS v FROM parts;
+```
+
+The results are `'9007199254740993:2.5'` and `'1.2300:true:2024-02-29'`.
+
+To supply a fallback, use `COALESCE`. With table `t` from
+[Updating nullable values](update.md#updating-nullable-values), compare
+these expressions for `id = 2`, where `a` is `NULL`.
+
+```sql
+SELECT id, CAST(a AS TEXT) || 'x' AS v FROM t;
+SELECT id, CONCAT(CAST(a AS TEXT), 'x') AS v FROM t;
+SELECT id, COALESCE(CAST(a AS TEXT), 'none') AS v FROM t;
+```
+
+`CAST(a AS TEXT)` preserves SQL `NULL`. The three queries give `NULL`,
+`'x'` and `'none'` for that row. For `id = 1` they give `'7x'`, `'7x'` and `'7'`.
 
 ---
 
@@ -165,7 +215,7 @@ FROM imported_events
 
 | Function | Arguments | Returns | Description |
 |:---------|:----------|:--------|:------------|
-| `COALESCE(col1, col2, ...)` | Two or more columns | First non-null | Returns the first non-NULL argument |
+| `COALESCE(expr1, expr2, ...)` | Two or more expressions | First non-null | Returns the first non-NULL argument |
 
 ### Examples
 

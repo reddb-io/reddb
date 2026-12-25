@@ -1739,7 +1739,9 @@ fn restored_config_key_winners<R: Read>(
     use std::collections::hash_map::Entry;
 
     let mut winners = std::collections::HashMap::<String, String>::new();
-    for line in restore_input_lines(reader) {
+    let mut first_empty = None;
+    let mut empty_rows = 0usize;
+    for (index, line) in restore_input_lines(reader).enumerate() {
         let line = line?;
         let Ok(reddb::json::Value::Object(record)) = reddb::json::from_str(line.trim()) else {
             continue;
@@ -1748,6 +1750,19 @@ fn restored_config_key_winners<R: Read>(
         let Some(collection) = record.get("collection").and_then(|value| value.as_str()) else {
             continue;
         };
+        // Some older exports lost every named value of a bulk row. Restrict
+        // this check to plain rows. Other models, expiry metadata and
+        // envelopes have their own readers.
+        if record.len() == 2
+            && record
+                .get("fields")
+                .and_then(|value| value.as_object())
+                .is_some_and(|fields| fields.is_empty())
+        {
+            first_empty.get_or_insert(index + 1);
+            empty_rows += 1;
+            continue;
+        }
         if reddb_engine::storage::system_collection_names::canonical_or_self(collection)
             != "red.config"
         {
@@ -1776,6 +1791,18 @@ fn restored_config_key_winners<R: Read>(
                 }
             }
         }
+    }
+    // Those exports have no definitions. In one that has them, the row was
+    // stored empty, and must not keep the others from coming back.
+    if let Some(line) = first_empty.filter(|_| !contents.has_definitions()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "incomplete export: {empty_rows} row(s) without fields, first at line {line}. \
+                 No rows restored. Export again from the original database with a current version. \
+                 If it is gone, remove these lines to restore the other rows."
+            ),
+        ));
     }
     Ok(winners)
 }
@@ -2890,7 +2917,10 @@ fn run_cli() {
                 }
                 if collection == "red.config" {
                     if let Some(key) = obj.get("key").and_then(|key| key.as_str()) {
-                        owners.note(key);
+                        // A value that can't be read is an error of its row below.
+                        let value = obj.get("value").map(dump::decode_value);
+                        let value = value.and_then(Result::ok);
+                        owners.note(key, &value.unwrap_or(reddb_types::Value::Null));
                     }
                 }
                 let empty = match secrets.find(&rt, &collection, entity_type, &mut obj) {
@@ -2964,6 +2994,8 @@ fn run_cli() {
                     with_metadata: Vec::new(),
                     auto_embed: None,
                     suppress_events: false,
+                    // A dump has the names as they are stored.
+                    keyword_names: Vec::new(),
                 };
                 match rt.import_dump_row(insert, own_expiry) {
                     Ok(_) => {

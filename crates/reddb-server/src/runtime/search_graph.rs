@@ -6,6 +6,7 @@ use crate::storage::unified::manager::SegmentManager;
 use crate::storage::unified::segment::GraphEntityKind;
 pub(super) mod memory;
 mod pathfinding;
+mod walk;
 use memory::GraphMemory;
 
 struct SearchGraphNodeLocation {
@@ -537,7 +538,7 @@ impl SearchGraphRead<'_> {
                         break;
                     }
                 }
-                if let Some((logical, _)) = logical {
+                if let Some((logical, ..)) = logical {
                     if self.node(logical, memory)?.is_some() {
                         resolved = Some(logical);
                     }
@@ -2374,6 +2375,185 @@ mod tests {
         assert_eq!(expanded(&runtime, 20), ["near"], "on disk");
         execute(&runtime, "DELETE FROM disk WHERE label = 'near'");
         assert!(expanded(&runtime, 20).is_empty(), "deleted");
+    }
+
+    /// Runs the cleanup of the background over every collection, twice.
+    fn remove_old_versions(runtime: &RedDBRuntime) {
+        let collections = runtime.db().store().list_collections().len();
+        for _ in 0..4 * collections {
+            assert!(runtime.try_reclaim_history_tick(), "the cleanup runs");
+        }
+    }
+
+    #[test]
+    fn the_cleanup_keeps_the_node_versions_that_edges_name() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let mut runtime = open_paged(&directory.path().join("graph.rdb"));
+        // The test runs the cleanup itself.
+        runtime.stop_background_tasks_for_test();
+        execute(&runtime, "CREATE GRAPH disk");
+        insert_nodes(&runtime, "disk", &["seed", "near"]);
+        runtime
+            .vcs_set_versioned("disk", true)
+            .expect("keep versions");
+        let update = "UPDATE disk NODES SET score = 1 WHERE label = 'near'";
+        execute(&runtime, update);
+        let old = crate::runtime::graph_dsl::resolve_graph_node_properties(&runtime, "near")
+            .expect("near")
+            .id;
+        assert_ne!(old.raw(), node_id(&runtime, "near"), "a second version");
+        let seed = node_id(&runtime, "seed");
+        execute(
+            &runtime,
+            &format!(
+                "INSERT INTO disk EDGE (label, from, to, weight) VALUES ('step', {seed}, {}, 1.0)",
+                old.raw()
+            ),
+        );
+        execute(&runtime, update);
+        remove_old_versions(&runtime);
+        assert_eq!(expanded(&runtime, 20), ["near"], "in memory");
+        runtime.checkpoint().expect("move the graph to disk");
+        assert!(is_on_disk(&runtime, "disk"));
+        remove_old_versions(&runtime);
+        assert_eq!(expanded(&runtime, 20), ["near"], "on disk");
+    }
+
+    #[test]
+    fn the_cleanup_keeps_the_node_versions_that_labels_name() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let mut runtime = open_paged(&directory.path().join("graph.rdb"));
+        runtime.stop_background_tasks_for_test();
+        execute(&runtime, "CREATE GRAPH disk");
+        insert_nodes(&runtime, "disk", &["seed", "near"]);
+        runtime
+            .vcs_set_versioned("disk", true)
+            .expect("keep versions");
+        execute(
+            &runtime,
+            "UPDATE disk NODES SET score = 1 WHERE label = 'near'",
+        );
+        remove_old_versions(&runtime);
+        execute(
+            &runtime,
+            "INSERT INTO disk EDGE (label, from, to, weight) VALUES ('step', 'seed', 'near', 1.0)",
+        );
+        assert_eq!(expanded(&runtime, 20), ["near"]);
+    }
+
+    /// The rows stay in the graph. No read and no label may lead to them.
+    #[test]
+    fn what_a_transaction_deleted_or_undid_in_a_graph_is_never_seen() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
+
+        let directory = tempfile::tempdir().expect("temporary database");
+        let path = directory.path().join("graph.rdb");
+        let mut runtime = open_paged(&path);
+        execute(&runtime, "CREATE GRAPH g");
+        insert_nodes(&runtime, "g", &["seed", "near", "gone", "again"]);
+        insert_edges(&runtime, "g", &[("seed", "near"), ("seed", "gone")]);
+        let edge = |label: &str, to: &str| {
+            format!("INSERT INTO g EDGE (label, from, to, weight) VALUES ('{label}', 'seed', '{to}', 1.0)")
+        };
+        execute(&runtime, &edge("cut", "again"));
+        let shown = |runtime: &RedDBRuntime, sql: &str, column: &str| -> Vec<String> {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .result
+                .records
+                .iter()
+                .map(|row| match row.get(column).expect(column) {
+                    Value::Text(text) => text.to_string(),
+                    other => other.display_string(),
+                })
+                .collect()
+        };
+        let rows_with = |runtime: &RedDBRuntime, label: &str| {
+            let rows = shown(runtime, "SELECT label FROM g", "label");
+            rows.iter().filter(|row| *row == label).count()
+        };
+        for label in ["seed", "near", "gone", "again", "cut"] {
+            assert_eq!(rows_with(&runtime, label), 1, "{label} at the start");
+        }
+        for (changes, end) in [
+            (
+                [
+                    "DELETE FROM g WHERE label = 'gone'".to_string(),
+                    "DELETE FROM g WHERE label = 'again'".to_string(),
+                    "DELETE FROM g WHERE label = 'cut'".to_string(),
+                ],
+                "COMMIT",
+            ),
+            (
+                [
+                    "INSERT INTO g NODE (label, node_type) VALUES ('undone', 'n')".to_string(),
+                    edge("open", "undone"),
+                    "DELETE FROM g WHERE label = 'near'".to_string(),
+                ],
+                "ROLLBACK",
+            ),
+        ] {
+            set_current_connection_id(7);
+            execute(&runtime, "BEGIN");
+            for change in &changes {
+                execute(&runtime, change);
+            }
+            execute(&runtime, end);
+            clear_current_connection_id();
+        }
+        let check_hidden = |runtime: &RedDBRuntime, labels: &[&str], when: &str| {
+            for &hidden in labels {
+                assert_eq!(rows_with(runtime, hidden), 0, "{hidden} {when}");
+                let error = match runtime.execute_query(&edge("never", hidden)) {
+                    Ok(_) => panic!("an edge leads to {hidden} {when}"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    error.contains("no graph node with label"),
+                    "{hidden} {when}: {error}"
+                );
+            }
+        };
+        let ended = ["gone", "undone", "cut", "open"];
+        check_hidden(&runtime, &ended, "after the transactions");
+        check_hidden(&runtime, &["again"], "after the transactions");
+        // The label is free again, and leads to the new node only.
+        insert_nodes(&runtime, "g", &["again"]);
+        execute(&runtime, &edge("step", "again"));
+
+        let check = |runtime: &RedDBRuntime, when: &str| {
+            check_hidden(runtime, &ended, when);
+            for seen in ["seed", "near", "again"] {
+                assert_eq!(rows_with(runtime, seen), 1, "{seen} {when}");
+            }
+            let rows = shown(runtime, "SELECT label FROM g", "label").len();
+            let count = shown(runtime, "SELECT COUNT(*) AS n FROM g", "n");
+            assert_eq!(count, [rows.to_string()], "{when}");
+            let found = {
+                // A search always reads under a snapshot, see `search_context`.
+                let _view = StatementExecutionFrame::build(
+                    runtime,
+                    StatementIdentity::UncachedText("SEARCH CONTEXT"),
+                )
+                .expect("snapshot")
+                .install(runtime);
+                expanded(runtime, 20)
+            };
+            assert_eq!(found, ["again", "near"], "{when}");
+            execute(runtime, &edge("step", "again"));
+            execute(runtime, &edge("step", "near"));
+        };
+        check(&runtime, "in memory");
+        drop(runtime);
+        runtime = open_paged(&path);
+        check(&runtime, "after a restart");
+        runtime.checkpoint().expect("move the graph to disk");
+        assert!(is_on_disk(&runtime, "g"));
+        check(&runtime, "on disk");
+        drop(runtime);
+        check(&open_paged(&path), "after a checkpoint and a restart");
     }
 
     #[test]

@@ -23,7 +23,6 @@ use super::*;
 use crate::runtime::record_search::StoredRows;
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::manager::SegmentScanStats;
-use reddb_rql::ast::geo_predicate::{geo_within_truth_test, GeoWithinPredicate};
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
 };
@@ -973,7 +972,12 @@ fn visit_index_candidates(
             }
         }
     } else {
-        manager.try_for_each_id(ids, usize::MAX, visit)?;
+        // Neighbours in the index are often in the same page.
+        if ids.is_sorted() {
+            manager.try_for_each_sorted_id(ids, usize::MAX, visit)?;
+        } else {
+            manager.try_for_each_id(ids, usize::MAX, visit)?;
+        }
     }
     Ok(())
 }
@@ -1402,20 +1406,25 @@ fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
     })
 }
 
+/// Which rows a geo predicate is tested on.
 #[derive(Clone, Copy)]
-struct GeoDistancePredicate<'a> {
-    column: &'a str,
-    center_lat: f64,
-    center_lon: f64,
-    radius_km: f64,
+enum GeoRows {
+    /// Load each candidate.
+    ById,
+    /// Walk the table past the other rows: cheaper when there are few others.
+    Candidates,
+    /// The whole table.
+    All,
 }
 
+/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
+/// index names: every match and rows near it. The whole filter tests each.
 fn execute_geo_candidate_scan(
     db: &RedDB,
     query: &TableQuery,
     filter: &Filter,
     effective_projections: &[Projection],
-    candidate_ids: &std::collections::HashSet<u64>,
+    candidates: &[EntityId],
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let manager = db
         .store()
@@ -1426,56 +1435,111 @@ fn execute_geo_candidate_scan(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let stored = StoredRows::of(db, table_name);
     let schema = manager.column_schema();
+    let compiled =
+        super::filter_compiled::CompiledEntityFilter::compile(filter, table_name, table_alias);
+    // The normal plan sorts, and reads the paths inside a document. It gets the
+    // ids of the rows that match. Without that each row is read once.
+    let needs_plan = !query.order_by.is_empty()
+        || effective_projections
+            .iter()
+            .any(|projection| matches!(projection, Projection::Window { .. }))
+        || runtime_projections_use_document_path(effective_projections, query);
     let mut records = Vec::new();
-    crate::runtime::function_budget::try_scan(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
-        |entity| {
-            if !candidate_ids.contains(&entity.id.raw()) {
-                return true;
-            }
-            if !db.entity_visible_at_read(&query.table, entity) {
-                return true;
-            }
-            let hydrated = stored.read(entity);
-            if !cluster_scatter_read_accepts(
-                table_name,
-                hydrated.as_ref(),
-                schema.as_deref().map(Vec::as_slice),
-            ) {
-                return true;
-            }
-            let hydrated = crate::runtime::masking::mask_entity_cow(
-                table_name,
-                hydrated,
-                schema.as_deref().map(Vec::as_slice),
-            );
-            let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
-                return true;
-            };
-            let Ok(Some(complete)) = super::helpers::with_vector_metadata(db, &record, table_name)
-            else {
-                return true;
-            };
-            if super::super::join_filter::evaluate_runtime_filter_with_db(
-                Some(db),
-                &complete,
-                filter,
-                Some(table_name),
-                Some(table_alias),
-            ) {
-                records.push(record);
-            }
-            true
-        },
-    )?;
+    let mut matches = Vec::new();
+    let mut scan = |rows: GeoRows| {
+        records.clear();
+        matches.clear();
+        crate::runtime::function_budget::try_scan(
+            |visit| match rows {
+                GeoRows::ById => {
+                    manager.try_for_each_sorted_id(candidates, usize::MAX, |_, entity| {
+                        !crate::storage::unified::SegmentManager::scan_entity_visible(
+                            snapshot.as_ref(),
+                            entity,
+                        ) || visit(entity)
+                    })
+                }
+                GeoRows::Candidates | GeoRows::All => {
+                    manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
+                }
+            },
+            |entity| {
+                if matches!(rows, GeoRows::Candidates)
+                    && candidates.binary_search(&entity.id).is_err()
+                {
+                    return true;
+                }
+                if !db.entity_visible_at_read(&query.table, entity) {
+                    return true;
+                }
+                let hydrated = stored.read(entity);
+                if !cluster_scatter_read_accepts(
+                    table_name,
+                    hydrated.as_ref(),
+                    schema.as_deref().map(Vec::as_slice),
+                ) {
+                    return true;
+                }
+                let hydrated = crate::runtime::masking::mask_entity_cow(
+                    table_name,
+                    hydrated,
+                    schema.as_deref().map(Vec::as_slice),
+                );
+                // Most candidates that do not match need no record. Only the
+                // full filter, below, knows the metadata of a vector.
+                if !matches!(hydrated.data, crate::storage::EntityData::Vector(_))
+                    && matches!(
+                        compiled.try_evaluate(hydrated.as_ref()),
+                        Ok(super::CompiledEntityFilterDecision::Reject)
+                    )
+                {
+                    return true;
+                }
+                if needs_plan {
+                    matches.push(entity.id);
+                    return true;
+                }
+                let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
+                    return true;
+                };
+                let Ok(Some(complete)) =
+                    super::helpers::with_vector_metadata(db, &record, table_name)
+                else {
+                    return true;
+                };
+                if super::super::join_filter::evaluate_runtime_filter_with_db(
+                    Some(db),
+                    &complete,
+                    filter,
+                    Some(table_name),
+                    Some(table_alias),
+                ) {
+                    records.push(record);
+                }
+                true
+            },
+        )
+    };
+    if candidates.len().saturating_mul(4) < manager.count() {
+        scan(GeoRows::ById)?;
+    } else {
+        scan(GeoRows::Candidates)?;
+    }
+    // A change since the snapshot can have moved a row away from its cell.
+    if crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(table_name) {
+        scan(GeoRows::All)?;
+    }
 
-    crate::runtime::window_phase::apply(
-        Some(db),
-        &mut records,
-        effective_projections,
-        Some(table_name),
-        Some(table_alias),
-    )?;
+    if needs_plan {
+        let plan = CanonicalPlanner::new(db).build_over_candidates(query, matches.len());
+        let context = RuntimeTableExecutionContext {
+            query,
+            table_name,
+            table_alias,
+            candidate_ids: Some(&matches),
+        };
+        return execute_runtime_canonical_table_node(db, &plan.root, &context);
+    }
 
     let mut records = records
         .iter()
@@ -1492,16 +1556,6 @@ fn execute_geo_candidate_scan(
         })
         .collect::<RedDBResult<Vec<_>>>()?;
 
-    if !query.order_by.is_empty() {
-        crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
-        super::super::join_filter::try_sort_records_by_order_by_with_db(
-            Some(db),
-            &mut records,
-            &query.order_by,
-            Some(table_name),
-            Some(table_alias),
-        )?;
-    }
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset < records.len() {
@@ -1516,196 +1570,6 @@ fn execute_geo_candidate_scan(
 
     cluster_scatter_read_mark_enforced(table_name);
     Ok(records)
-}
-
-/// Candidate ids for any geo predicate in `filter` that an H3 index can
-/// prune: `GEO_DISTANCE(col, lat, lon) < r` and
-/// `GEO_WITHIN(col, POLYGON(...))`. The returned set is a *superset* of
-/// the matching rows — the full WHERE expression still runs over every
-/// candidate, so the index only ever removes work, never answers.
-fn geo_h3_candidate_ids(
-    filter: &Filter,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    match filter {
-        Filter::CompareExpr { lhs, op, rhs } => {
-            if let Some(predicate) = geo_distance_predicate(lhs, *op, rhs)
-                .or_else(|| geo_distance_predicate(rhs, flipped_compare_op_for_geo(*op), lhs))
-            {
-                return geo_distance_predicate_candidate_ids(predicate, table, idx_store);
-            }
-            let predicate = geo_within_truth_test(lhs, *op, rhs)
-                .or_else(|| geo_within_truth_test(rhs, flipped_compare_op_for_geo(*op), lhs))?;
-            geo_within_predicate_candidate_ids(&predicate, table, idx_store)
-        }
-        Filter::And(left, right) => {
-            let left_ids = geo_h3_candidate_ids(left, table, idx_store);
-            let right_ids = geo_h3_candidate_ids(right, table, idx_store);
-            match (left_ids, right_ids) {
-                (Some(mut left), Some(right)) => {
-                    left.retain(|id| right.contains(id));
-                    Some(left)
-                }
-                (Some(ids), None) | (None, Some(ids)) => Some(ids),
-                (None, None) => None,
-            }
-        }
-        Filter::Or(left, right) => {
-            let mut left_ids = geo_h3_candidate_ids(left, table, idx_store)?;
-            let right_ids = geo_h3_candidate_ids(right, table, idx_store)?;
-            left_ids.extend(right_ids);
-            Some(left_ids)
-        }
-        Filter::Not(_) => None,
-        _ => None,
-    }
-}
-
-fn geo_distance_predicate<'a>(
-    lhs: &'a Expr,
-    op: CompareOp,
-    rhs: &'a Expr,
-) -> Option<GeoDistancePredicate<'a>> {
-    if !matches!(op, CompareOp::Lt | CompareOp::Le) {
-        return None;
-    }
-    let radius_km = literal_f64(rhs)?;
-    if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-        return None;
-    }
-    let Expr::FunctionCall { name, args, .. } = lhs else {
-        return None;
-    };
-    if !(name.eq_ignore_ascii_case("GEO_DISTANCE") || name.eq_ignore_ascii_case("HAVERSINE")) {
-        return None;
-    }
-    let [Expr::Column { field, .. }, lat, lon] = args.as_slice() else {
-        return None;
-    };
-    let column = match field {
-        FieldRef::TableColumn { column, .. } => column.as_str(),
-        _ => return None,
-    };
-    Some(GeoDistancePredicate {
-        column,
-        center_lat: literal_f64(lat)?,
-        center_lon: literal_f64(lon)?,
-        radius_km,
-    })
-}
-
-fn literal_f64(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Literal {
-            value: Value::Float(value),
-            ..
-        } => Some(*value),
-        Expr::Literal {
-            value: Value::Integer(value),
-            ..
-        } => Some(*value as f64),
-        Expr::Literal {
-            value: Value::UnsignedInteger(value),
-            ..
-        } => Some(*value as f64),
-        _ => None,
-    }
-}
-
-fn flipped_compare_op_for_geo(op: CompareOp) -> CompareOp {
-    match op {
-        CompareOp::Eq => CompareOp::Eq,
-        CompareOp::Ne => CompareOp::Ne,
-        CompareOp::Lt => CompareOp::Gt,
-        CompareOp::Le => CompareOp::Ge,
-        CompareOp::Gt => CompareOp::Lt,
-        CompareOp::Ge => CompareOp::Le,
-    }
-}
-
-fn geo_distance_predicate_candidate_ids(
-    predicate: GeoDistancePredicate<'_>,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    let resolution = h3_index_resolution(table, predicate.column, idx_store)?;
-    let cells = h3_cover_cells_for_geo_predicate(
-        predicate.center_lat,
-        predicate.center_lon,
-        predicate.radius_km,
-        resolution,
-    );
-    h3_cell_candidate_ids(&cells, table, predicate.column, idx_store)
-}
-
-/// Candidate ids for `GEO_WITHIN(col, POLYGON(...))`, taken from the same
-/// H3 polyfill cover the `SEARCH SPATIAL WITHIN POLYGON` verb uses. A
-/// polygon whose cover exceeds the shared cap yields `None`, sending the
-/// query down the exact full scan.
-fn geo_within_predicate_candidate_ids(
-    predicate: &GeoWithinPredicate<'_>,
-    table: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    let resolution = h3_index_resolution(table, predicate.column, idx_store)?;
-    let cells = crate::geo::h3::polygon_to_cover_cells(
-        &predicate.vertices,
-        resolution,
-        crate::geo::h3::MAX_POLYGON_COVER_CELLS,
-    )?;
-    h3_cell_candidate_ids(&cells, table, predicate.column, idx_store)
-}
-
-/// The resolution of the H3 index registered on `(table, column)`, if any.
-fn h3_index_resolution(
-    table: &str,
-    column: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<u8> {
-    match idx_store.find_index_for_column(table, column)?.method {
-        super::index_store::IndexMethodKind::H3 { resolution } => Some(resolution),
-        _ => None,
-    }
-}
-
-/// Entity ids stored under `cells` in the column's disk B-tree index.
-fn h3_cell_candidate_ids(
-    cells: &[u64],
-    table: &str,
-    column: &str,
-    idx_store: &super::index_store::IndexStore,
-) -> Option<std::collections::HashSet<u64>> {
-    if cells.is_empty() {
-        return None;
-    }
-    let keys: Vec<_> = cells
-        .iter()
-        .filter_map(|cell| reddb_types::value_to_canonical_key(&Value::UnsignedInteger(*cell)))
-        .collect();
-    if keys.is_empty() {
-        return None;
-    }
-    let ids = idx_store
-        .sorted
-        .in_lookup_limited(table, column, &keys, usize::MAX)?;
-    Some(ids.into_iter().map(|id| id.raw()).collect())
-}
-
-pub(crate) fn h3_cover_cells_for_geo_predicate(
-    lat: f64,
-    lon: f64,
-    radius_km: f64,
-    resolution: u8,
-) -> Vec<u64> {
-    let cell = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
-    if cell == 0 {
-        return Vec::new();
-    }
-    let Some(k) = crate::geo::h3::radius_cover_ring(radius_km, resolution) else {
-        return Vec::new();
-    };
-    crate::geo::h3::grid_disk(cell, k)
 }
 
 /// How long a statement keeps looking for a moment without writers of its
@@ -1741,15 +1605,16 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
         return execute_runtime_canonical_table_query_indexed(db, query, index_store);
     }
     let deadline = std::time::Instant::now() + TABLE_WRITERS_WAIT;
+    let mut writers_ended = true;
     loop {
         if let Some(result) = try_indexed_table_query(db, query, store, snapshot.clone()) {
             return result;
         }
         let now = std::time::Instant::now();
-        if now >= deadline {
+        if now >= deadline || !writers_ended {
             break;
         }
-        snapshot
+        writers_ended = snapshot
             .manager
             .await_real_writers_of(&query.table, deadline - now);
         snapshot.snapshot = snapshot.manager.fresh_read_snapshot();
@@ -1793,11 +1658,19 @@ fn try_indexed_table_query(
     {
         return None;
     }
+    #[cfg(test)]
+    index_store.mutation_test_hook(
+        &query.table,
+        crate::runtime::MutationTestPhase::IndexedReadChecked,
+    );
     let result = match super::ordered_end::try_read(db, query, index_store) {
         Ok(Some(records)) => Ok(records),
         Ok(None) => execute_runtime_canonical_table_query_inner(db, query, Some(index_store)),
         Err(error) => Err(error),
     };
+    // The writers come last. An open transaction reports its first change of
+    // the table before it touches an index entry (`write_xid`), so a change
+    // that this read met is reported by now, whatever the generation says.
     if index_store.indexed_mutation_active_for(&query.table)
         || start != index_store.indexed_mutation_generation_for(&query.table)
         || snapshot_index_is_stale(&snapshot, &query.table)
@@ -1823,10 +1696,108 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     if let Some(result) = try_indexed_table_query(db, query, index_store, snapshot.clone()) {
         return result;
     }
+    if let Some(result) = try_geo_index_query(db, query, index_store, &snapshot) {
+        return result;
+    }
     // The indexes cannot answer for this snapshot: read the collection.
     snapshot.requires_index_fallback = true;
     let _guard = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
     execute_runtime_canonical_table_query_inner(db, query, Some(index_store))
+}
+
+/// The rows of a geo predicate, through the H3 index of its column. The read
+/// above gives up on every function call, because it may have to repeat it.
+/// The conditions here can be repeated, and the rest of the statement runs
+/// once. `None` if the index can't answer for this snapshot.
+fn try_geo_index_query(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
+    use super::index_store::IndexMethodKind;
+
+    let table = query.table.as_str();
+    let alias = query.alias.as_deref().unwrap_or(table);
+    if !index_store
+        .list_indices(table)
+        .iter()
+        .any(|index| matches!(index.method, IndexMethodKind::H3 { .. }))
+        || is_universal_query_source(table)
+        || !matches!(
+            query.source,
+            None | Some(reddb_rql::ast::TableSource::Name(_))
+        )
+        || query.as_of.is_some()
+        || query.expand.is_some()
+        || query.sessionize.is_some()
+        || query.having.is_some()
+        || query.having_expr.is_some()
+        || !effective_table_group_by_exprs(query).is_empty()
+        || crate::runtime::function_budget::stored_function_active()
+        || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(snapshot, table)
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    if !tests_only_points(&filter)
+        || crate::runtime::masking::filter_references_masked_column(
+            table,
+            query.alias.as_deref(),
+            &filter,
+        )
+    {
+        return None;
+    }
+    // Any hidden writers change other collections, as in the read above.
+    let mut current = snapshot.clone();
+    current.requires_index_fallback = false;
+    current.hidden_writers_only = false;
+    let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
+    if index_store.indexed_mutation_active_for(table)
+        || !index_store.await_insert_publications(table, Some(&snapshot.snapshot))
+        || snapshot_index_is_stale(snapshot, table)
+    {
+        return None;
+    }
+    let runtime = db.runtime.get()?.upgrade()?;
+    let candidates = runtime.existing_h3_filter_candidate_ids(table, alias, &filter)?;
+    if cluster_scatter_read_scoped(table) {
+        cluster_scatter_read_reset(table);
+    }
+    Some(execute_geo_candidate_scan(
+        db,
+        query,
+        &filter,
+        &effective_table_projections(query),
+        &candidates,
+    ))
+}
+
+/// Whether the only functions in `filter` test a point against a circle or a
+/// polygon. They cannot fail, and a second test of a row changes nothing.
+fn tests_only_points(filter: &Filter) -> bool {
+    fn plain(expr: &Expr) -> bool {
+        match expr {
+            Expr::Literal { .. } | Expr::Column { .. } => true,
+            Expr::UnaryOp { operand, .. } => plain(operand),
+            Expr::FunctionCall { name, args, .. } => {
+                ["GEO_DISTANCE", "HAVERSINE", "GEO_WITHIN", "POLYGON"]
+                    .iter()
+                    .any(|geo| name.eq_ignore_ascii_case(geo))
+                    && args.iter().all(plain)
+            }
+            _ => false,
+        }
+    }
+    match filter {
+        Filter::CompareExpr { lhs, rhs, .. } => plain(lhs) && plain(rhs),
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            tests_only_points(left) && tests_only_points(right)
+        }
+        Filter::Not(inner) => tests_only_points(inner),
+        _ => true,
+    }
 }
 
 const UNIVERSAL_SCAN_ONCE_ENV: &str = "REDDB_EXPERIMENTAL_UNIVERSAL_SCAN_ONCE";
@@ -2451,17 +2422,28 @@ fn execute_runtime_canonical_table_query_inner(
     // `WHERE GEO_WITHIN(col, POLYGON(...))` the same polyfill cover as SEARCH
     // SPATIAL WITHIN POLYGON. The full WHERE expression is still evaluated
     // after candidate pruning, so the index remains a pure optimization.
-    if let (false, Some(idx_store), Some(ref filter)) =
+    if let (false, Some(_), Some(ref filter)) =
         (requires_mvcc_index_fallback, index_store, &effective_filter)
     {
         if !is_universal_query_source(&query.table) {
-            if let Some(candidate_ids) = geo_h3_candidate_ids(filter, &query.table, idx_store) {
+            let candidates = db
+                .runtime
+                .get()
+                .and_then(|runtime| runtime.upgrade())
+                .and_then(|runtime| {
+                    runtime.existing_h3_filter_candidate_ids(
+                        &query.table,
+                        query.alias.as_deref().unwrap_or(&query.table),
+                        filter,
+                    )
+                });
+            if let Some(candidates) = candidates {
                 return execute_geo_candidate_scan(
                     db,
                     query,
                     filter,
                     &effective_projections,
-                    &candidate_ids,
+                    &candidates,
                 );
             }
         }
@@ -6931,6 +6913,88 @@ mod tests {
         let rows = attempt().expect("retry should use the index").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
+    }
+
+    #[test]
+    fn b700_an_open_transaction_blocks_only_the_indexes_of_tables_it_changed() {
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INT, marker TEXT)",
+            "CREATE TABLE others (id INT, marker TEXT)",
+            "INSERT INTO items (id, marker) VALUES (1, 'match'), (2, 'none')",
+            "INSERT INTO others (id, marker) VALUES (1, 'match')",
+            "CREATE INDEX items_marker ON items (marker) USING HASH",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = {
+            let runtime = runtime.clone();
+            move |sql: &'static str| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    set_current_connection_id(7_001);
+                    exec(&runtime, sql);
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+            }
+        };
+        let sql = "SELECT * FROM items WHERE marker = 'match'";
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected a table query")
+        };
+        let db = runtime.db();
+        let store = runtime.index_store_ref();
+        let snapshot = || {
+            let (mut context, retention) = runtime.native_read_snapshot().unwrap();
+            let hides = context
+                .manager
+                .snapshot_hides_real_writers(&context.snapshot);
+            context.requires_index_fallback = hides;
+            context.hidden_writers_only = hides;
+            (context, retention)
+        };
+        let by_index = |context: &crate::runtime::impl_core::SnapshotContext| {
+            super::try_indexed_table_query(&db, &query, store, context.clone())
+                .map(|rows| rows.unwrap().len())
+        };
+        let rows = || runtime.execute_query(sql).unwrap().result.records.len();
+
+        transaction("BEGIN");
+        assert_eq!(by_index(&snapshot().0), Some(1), "nothing changed yet");
+        transaction("UPDATE others SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&snapshot().0), Some(1), "another table changed");
+
+        // The change comes after the snapshot and before the read.
+        let earlier = snapshot();
+        transaction("SAVEPOINT s");
+        transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), None);
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("ROLLBACK TO SAVEPOINT s");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), Some(1), "the change is undone");
+
+        // The change comes while the read runs.
+        let running = snapshot();
+        let change = std::sync::Mutex::new(Some(transaction.clone()));
+        *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
+            if table == "items" && phase == crate::runtime::MutationTestPhase::IndexedReadChecked {
+                if let Some(transaction) = change.lock().unwrap().take() {
+                    transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+                }
+            }
+        }));
+        assert_eq!(by_index(&running.0), None);
+        *store.mutation_hook.lock() = None;
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("COMMIT");
+        assert_eq!(rows(), 0);
+        assert_eq!(by_index(&snapshot().0), Some(0));
+        assert_eq!(by_index(&earlier.0), None, "it still sees the old value");
     }
 
     #[test]

@@ -636,6 +636,34 @@ fn a_path_in_a_document_counts_as_its_field() {
     );
 }
 
+/// A field inside an object can have the name of a denied column, and a row
+/// without that object must not show the column instead.
+#[test]
+fn a_field_of_an_object_does_not_show_a_denied_column_of_the_same_name() {
+    let runtime = runtime();
+    for sql in [
+        "ALTER TABLE pay ADD COLUMN deep JSON",
+        r#"UPDATE pay SET deep = {"n":1} WHERE id = 1"#,
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    assert_refused(
+        &runtime,
+        &[
+            "SELECT deep.salary FROM pay",
+            "SELECT LOWER(deep.salary) AS x FROM pay",
+            "SELECT LOWER(p.deep.salary) AS x FROM pay p",
+            "SELECT CONCAT(deep.salary, '') AS x FROM pay",
+            "SELECT MAX(LOWER(deep.salary)) AS x FROM pay",
+            "SELECT CASE WHEN LOWER(deep.salary) = '9000' THEN 1 ELSE 0 END AS x FROM pay",
+            "SELECT id FROM pay WHERE LOWER(deep.salary) = '9000'",
+            "SELECT id FROM pay ORDER BY LOWER(deep.salary)",
+            "SELECT LOWER(p.deep.salary) AS x FROM pay p JOIN stock s ON s.id = p.id",
+        ],
+    );
+    assert_rows(&runtime, &[("SELECT deep.n FROM pay", 2)]);
+}
+
 #[test]
 fn a_whole_row_with_a_denied_column_is_refused() {
     let runtime = runtime();

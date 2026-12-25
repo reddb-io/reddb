@@ -584,8 +584,9 @@ pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
 pub(crate) use checkpoint_delta::{
-    volume_checkpoint_deferral_enabled, CheckpointDeferralStats, FirstPublicationHandoff,
-    ReaderDeferral, VolumeDeltaHandoff, VolumeDeltaTelemetry, DEFERRING_READER_PATIENCE,
+    volume_checkpoint_deferral_enabled, AnnouncedRowsScope, CheckpointDeferralStats,
+    FirstPublicationHandoff, ReaderDeferral, VolumeDeltaHandoff, VolumeDeltaTelemetry,
+    DEFERRING_READER_PATIENCE, ROWS_NOT_ANNOUNCED,
 };
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{
@@ -665,7 +666,9 @@ pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;
 pub(crate) mod secret_guard;
 mod wal_archive_tap;
-pub(crate) use row_publication::{RowPublication, VersionedRowPublication};
+pub(crate) use row_publication::{
+    PublishedRow, RecordedRows, RowPublication, RowRecords, VersionedRowPublication,
+};
 pub(crate) use wal_archive_tap::{
     SealedWalSegment, WalArchiveCut, WalArchiveTap, WalArchiveTapStatus,
 };

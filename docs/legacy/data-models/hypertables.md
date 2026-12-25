@@ -74,6 +74,11 @@ SELECT HYPERTABLE_PRUNE_CHUNKS('metrics', lo_ns, hi_ns);
 DROP HYPERTABLE metrics;
 ```
 
+On a server with login, `HYPERTABLE_SHOW_CHUNKS`, `HYPERTABLE_GET_TTL`,
+`HYPERTABLE_CHUNKS_EXPIRING_WITHIN` and `HYPERTABLE_PRUNE_CHUNKS` need `SELECT`
+on the hypertable. `LIST_HYPERTABLES` leaves out the ones the user can't
+`SELECT`.
+
 ### Sample fields
 
 Declare the time column and chunk interval when you create the hypertable.

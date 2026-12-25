@@ -91,11 +91,17 @@ pub(crate) fn without_conditions_on_the_same_key(
 ) -> QueryExpr {
     let mut rest = expr.clone();
     let (table, alias, condition) = match &mut rest {
-        QueryExpr::Table(query) => (
-            query.table.clone(),
-            query.alias.clone(),
-            &mut query.where_expr,
-        ),
+        QueryExpr::Table(query) => {
+            if query.where_expr.is_some() {
+                // The older form of the same condition.
+                query.filter = None;
+            }
+            (
+                query.table.clone(),
+                query.alias.clone(),
+                &mut query.where_expr,
+            )
+        }
         QueryExpr::Delete(query) if query.source.is_none() => {
             (query.table.clone(), None, &mut query.where_expr)
         }

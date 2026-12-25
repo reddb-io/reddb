@@ -728,9 +728,17 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.record_ownership(|wal| wal.flush_page_ownership())?;
         let mut file = self.file_write()?;
         self.ensure_writeback_available()?;
-        Ok(pager_io::write_superblock_slot(
-            &mut *file, slot, copy_index, generation,
-        )?)
+        if let Err(error) =
+            pager_io::write_superblock_slot(&mut *file, slot, copy_index, generation)
+        {
+            // This sync also stands for the pages written before it. The
+            // system may drop them, and the next sync then succeeds without
+            // them. Set this while holding the file lock.
+            self.writeback_failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Publish `mutate`'s edit of the newest slot image into the *stale* copy.
@@ -2652,8 +2660,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         if !synced {
-            let file = self.file_write()?;
-            file.sync_all()?;
+            if let Err(error) = self.file_write()?.sync_all() {
+                // The system may drop the pages it could not write, and the
+                // next sync then succeeds without them.
+                self.writeback_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(error.into());
+            }
         }
 
         Ok(())

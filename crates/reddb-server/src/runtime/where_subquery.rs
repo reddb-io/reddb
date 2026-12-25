@@ -45,21 +45,33 @@ pub(super) fn any_expr(filter: &Filter, test: &dyn Fn(&Expr) -> bool) -> bool {
 /// rights of the user who runs the statement. A scan worker does not know who
 /// that is.
 pub(super) fn reads_as_caller(filter: &Filter) -> bool {
-    any_expr(filter, &|expr| {
-        any_part(expr, |part| {
-            matches!(part, Expr::FunctionCall { name, .. }
-                if [
-                    "KV",
-                    "CONFIG",
-                    "__KV_REF",
-                    "SEMANTIC_CACHE_GET",
-                    "SEMANTIC_CACHE_PUT",
-                    "EMBED",
-                ]
-                .iter()
-                .any(|known| name.eq_ignore_ascii_case(known))
-                    || super::function_access::is_checked(name))
-        })
+    any_expr(filter, &expr_reads_as_caller)
+}
+
+fn expr_reads_as_caller(expr: &Expr) -> bool {
+    expr_needs_statement(expr)
+        || any_part(
+            expr,
+            |part| matches!(part, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("CONFIG")),
+        )
+}
+
+/// Whether `expr` can only be worked out inside of a statement. `CONFIG` has a
+/// value of its own outside of one: the default that the caller names.
+pub(crate) fn expr_needs_statement(expr: &Expr) -> bool {
+    any_part(expr, |part| {
+        matches!(part, Expr::FunctionCall { name, .. }
+            if [
+                "KV",
+                "__KV_REF",
+                "__SECRET_REF",
+                "SEMANTIC_CACHE_GET",
+                "SEMANTIC_CACHE_PUT",
+                "EMBED",
+            ]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+                || super::function_access::is_checked(name))
     })
 }
 
@@ -67,6 +79,17 @@ pub(super) fn reads_as_caller(filter: &Filter) -> bool {
 fn has_subquery(query: &QueryExpr) -> bool {
     !SelectReads::of(query).subqueries.is_empty()
         || selects_in_from(query).into_iter().any(has_subquery)
+}
+
+/// Gives the columns of a joined view or SELECT their short names before it
+/// runs: a join in it would call them `b.n`, and the join around it reads `n`.
+pub(super) fn name_join_sides(join: &mut JoinQuery) {
+    let right = (!join.lateral).then_some(&mut join.right);
+    for side in std::iter::once(&mut join.left).chain(right) {
+        if let QueryExpr::Table(table) = side.as_mut() {
+            super::view_select::name_columns(table, true);
+        }
+    }
 }
 
 fn sort_keys(query: &QueryExpr) -> impl Iterator<Item = &Expr> {
@@ -250,6 +273,19 @@ fn only_true(part: Expr) -> Expr {
     }
 }
 
+/// Apply `only_true` to each condition of a WHERE.
+fn only_true_where(predicate: Expr) -> Expr {
+    match predicate {
+        Expr::BinaryOp {
+            op: op @ (BinOp::And | BinOp::Or),
+            lhs,
+            rhs,
+            ..
+        } => both(op, only_true_where(*lhs), only_true_where(*rhs)),
+        part => only_true(part),
+    }
+}
+
 /// Names every stored row answers to without declaring them.
 fn is_row_field(name: &str) -> bool {
     returning_public_envelope_column(name)
@@ -393,6 +429,7 @@ impl RedDBRuntime {
         join: &mut JoinQuery,
         frame: &dyn ReadFrame,
     ) -> RedDBResult<()> {
+        name_join_sides(join);
         let lateral = join.lateral;
         for (side, per_row) in [(&mut join.left, false), (&mut join.right, lateral)] {
             if let QueryExpr::Join(inner) = side.as_mut() {
@@ -542,8 +579,8 @@ impl RedDBRuntime {
             };
             let from_outside = self.names_from_outside(inner);
             let is_own_name = inner.alias.as_deref().unwrap_or(&inner.table) == relation;
-            if let Some(predicate) = &mut inner.where_expr {
-                rewrite_expr(predicate, &mut |part| {
+            if let Some(mut predicate) = inner.where_expr.take() {
+                rewrite_expr(&mut predicate, &mut |part| {
                     let Expr::Column {
                         field: FieldRef::TableColumn { table, column },
                         ..
@@ -565,6 +602,12 @@ impl RedDBRuntime {
                     }
                     Ok(index.is_some())
                 })?;
+                // As in `having_exists`: a NULL equals nothing, not even NULL.
+                inner.where_expr = Some(if exists {
+                    only_true_where(predicate)
+                } else {
+                    predicate
+                });
                 inner.filter = None;
             }
             if let Some(name) = self
@@ -579,7 +622,8 @@ impl RedDBRuntime {
             if exists {
                 inner.limit = Some(inner.limit.unwrap_or(1).min(1));
             }
-            self.check_query_privilege(&subquery.query)
+            let select = self.rewrite_view_refs((*subquery.query).clone())?;
+            self.check_query_privilege(&select)
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
             if exists {
                 let outer = derived_row(relation, columns);

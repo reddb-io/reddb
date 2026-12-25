@@ -17,6 +17,27 @@ pub(crate) fn atomic_available(runtime: &RedDBRuntime, collection: &str) -> RedD
             .is_some_and(|contract| contract.declared_model == CollectionModel::KV))
 }
 
+/// Whether the caller may write keys of `collection`. A write that `replaces`
+/// the value of a key that is there also needs the right to update. Call it
+/// before looking the key up: the answer must not tell whether the key exists.
+/// Without a login nothing separates the two rights, and storing asks again.
+pub(super) fn check_may_write_keys(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    replaces: bool,
+) -> RedDBResult<()> {
+    use reddb_rql::ast::PolicyAction;
+
+    if super::execution_context::current_auth_identity().is_none() {
+        return Ok(());
+    }
+    runtime.check_collection_privilege(PolicyAction::Insert, collection)?;
+    if replaces {
+        runtime.check_collection_privilege(PolicyAction::Update, collection)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn create(
     runtime: &RedDBRuntime,
     input: CreateKvInput,
@@ -44,6 +65,8 @@ pub(crate) fn create_or_replace(
     {
         return create(runtime, input, None);
     }
+    // Before the collection is made for the first key.
+    check_may_write_keys(runtime, &input.collection, true)?;
     CollectionContractWriteEnforcer::new(runtime, &db, &input.collection)
         .ensure_model(CollectionModel::KV)?;
     let (_, id) = super::impl_kv::KvAtomicOps::new(runtime).set_with_tags_and_metadata(
@@ -87,6 +110,7 @@ pub(crate) fn create_batch(
     if vault {
         contract.ensure_model(CollectionModel::VAULT)?;
     } else {
+        check_may_write_keys(runtime, collection, true)?;
         contract.ensure_model(CollectionModel::KV)?;
         let ops = super::impl_kv::KvAtomicOps::new(runtime);
         _keys = runtime

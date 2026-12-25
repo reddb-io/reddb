@@ -159,9 +159,14 @@ impl<'a> UpdatePreImages<'a> {
         ))
     }
 
-    pub(super) fn read(&self, logical_id: EntityId) -> RedDBResult<Option<UnifiedEntity>> {
+    /// `selected` is the physical version that the statement chose as its target.
+    pub(super) fn read(
+        &self,
+        logical_id: EntityId,
+        selected: EntityId,
+    ) -> RedDBResult<Option<UnifiedEntity>> {
         if let Some(shared) = &self.shared {
-            let seen = shared.try_resolve_logical_id(&self.store, self.table, logical_id)?;
+            let seen = shared.try_resolve_version(&self.store, self.table, selected, logical_id)?;
             if let Some(entity) = seen {
                 if entity.xmax == 0 && entity.branch_version().is_none() {
                     return Ok(Some(entity));
@@ -169,7 +174,7 @@ impl<'a> UpdatePreImages<'a> {
             }
             if let Some(fresh) = Self::latest_committed(self.runtime)? {
                 if let Some(entity) =
-                    fresh.try_resolve_logical_id(&self.store, self.table, logical_id)?
+                    fresh.try_resolve_version(&self.store, self.table, selected, logical_id)?
                 {
                     return Ok(Some(entity));
                 }
@@ -599,6 +604,48 @@ mod tests {
         let mut expected = vec![1; 20];
         expected[11] = 8;
         assert_eq!(values(&runtime), expected);
+    }
+
+    #[test]
+    fn an_update_of_replaced_rows_needs_no_hints() {
+        let walks = || crate::storage::unified::store::ROW_VERSION_WALKS.get();
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("data.rdb")))
+                .expect("runtime");
+        let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+        run("CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER)");
+        let values: Vec<_> = (0..200).map(|id| format!("({id}, 0)")).collect();
+        run(&format!(
+            "INSERT INTO counters (id, n) VALUES {}",
+            values.join(",")
+        ));
+        run("UPDATE counters SET n = n + 1");
+        for on_disk in [false, true] {
+            if on_disk {
+                runtime.checkpoint().expect("checkpoint");
+            }
+            let manager = runtime
+                .db()
+                .store()
+                .get_collection("counters")
+                .expect("table");
+            let before = walks();
+            for id in [3, 77, 199] {
+                manager.forget_live_row_versions();
+                let sql = format!("UPDATE counters SET n = n + 1 WHERE id = {id}");
+                assert_eq!(run(&sql).affected_rows, 1, "on disk: {on_disk}");
+            }
+            manager.forget_live_row_versions();
+            assert_eq!(run("UPDATE counters SET n = n + 1").affected_rows, 200);
+            assert_eq!(walks(), before, "on disk: {on_disk}");
+            let changed = if on_disk { 5 } else { 3 };
+            let others = if on_disk { 3 } else { 2 };
+            let sql = format!("SELECT id FROM counters WHERE n = {changed}");
+            assert_eq!(run(&sql).result.records.len(), 3);
+            let sql = format!("SELECT id FROM counters WHERE n = {others}");
+            assert_eq!(run(&sql).result.records.len(), 197);
+        }
     }
 
     #[test]

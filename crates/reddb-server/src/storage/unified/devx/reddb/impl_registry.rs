@@ -80,14 +80,17 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    pub fn tree_definition(
+    /// Every definition with this name. There is more than one while a
+    /// transaction that dropped a tree and made it again can still go back.
+    pub fn tree_definitions_named(
         &self,
         collection: &str,
         name: &str,
-    ) -> Option<crate::physical::PhysicalTreeDefinition> {
-        self.tree_definitions()
-            .into_iter()
-            .find(|definition| definition.collection == collection && definition.name == name)
+    ) -> Vec<crate::physical::PhysicalTreeDefinition> {
+        let mut definitions = self.tree_definitions();
+        definitions
+            .retain(|definition| definition.collection == collection && definition.name == name);
+        definitions
     }
 
     pub fn save_tree_definition(
@@ -96,7 +99,9 @@ impl RedDB {
     ) -> Result<crate::physical::PhysicalTreeDefinition, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             if let Some(existing) = metadata.tree_definitions.iter_mut().find(|existing| {
-                existing.collection == definition.collection && existing.name == definition.name
+                existing.collection == definition.collection
+                    && existing.name == definition.name
+                    && existing.root_id == definition.root_id
             }) {
                 *existing = definition.clone();
             } else {
@@ -113,15 +118,16 @@ impl RedDB {
 
     pub fn remove_tree_definition(
         &self,
-        collection: &str,
-        name: &str,
+        removed: &crate::physical::PhysicalTreeDefinition,
     ) -> Result<Option<crate::physical::PhysicalTreeDefinition>, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             metadata
                 .tree_definitions
                 .iter()
                 .position(|definition| {
-                    definition.collection == collection && definition.name == name
+                    definition.collection == removed.collection
+                        && definition.name == removed.name
+                        && definition.root_id == removed.root_id
                 })
                 .map(|index| metadata.tree_definitions.remove(index))
         })
@@ -551,11 +557,31 @@ impl RedDB {
         Ok(())
     }
 
+    /// Save a contract. The first one of a collection also stores the tenant
+    /// that creates it, however it does: with a statement or a first row.
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,
     ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
-        let saved = self.save_received_contract(contract)?;
+        let name = &contract.name;
+        let saved = {
+            let _publication = self.store.vault_publication_lock.lock();
+            // Old collections can have rows and no contract. Whoever writes to
+            // one now did not create it.
+            let created = self.collection_contract_arc(name).is_none()
+                && self
+                    .store
+                    .get_collection(name)
+                    .is_none_or(|rows| rows.count() == 0);
+            if created {
+                // Before the contract, so that a server that stops in between
+                // leaves no collection that its creator cannot change.
+                let tenant = crate::runtime::tenant_of_new_collection(name);
+                let created_at = contract.created_at_unix_ms;
+                crate::runtime::set_collection_tenant(&self.store, name, tenant, created_at)?;
+            }
+            self.save_received_contract(contract)?
+        };
         crate::runtime::access_rules::contract_saved(self, &saved.name);
         Ok(saved)
     }
@@ -1663,7 +1689,9 @@ impl RedDB {
             .retain(|export| export.name != descriptor.name);
         metadata.exports.push(descriptor.clone());
         self.prune_export_registry(&mut metadata.exports);
-        self.persist_physical_metadata_record(&metadata)?;
+        // The file header counts the exports too. Written only here, the two
+        // differ and the health check fails until the next checkpoint.
+        self.persist_native_physical_header(&metadata)?;
 
         Ok(descriptor)
     }

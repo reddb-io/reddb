@@ -264,6 +264,13 @@ pub(crate) fn rls_is_enabled(runtime: &RedDBRuntime, table: &str) -> bool {
     runtime.inner.rls_enabled_tables.read().contains(table)
 }
 
+/// Whether the caller reads only a part of the rows of `table`. Listings and
+/// plans then leave out what they count or take from all its rows: counting
+/// with the policy would read the whole table each time.
+pub(crate) fn caller_reads_a_part(runtime: &RedDBRuntime, table: &str) -> bool {
+    !super::authz::privilege::caller_is_platform_admin() && rls_is_enabled(runtime, table)
+}
+
 pub(crate) fn entity_passes_rls_action(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -737,8 +744,9 @@ impl RedDBRuntime {
         self.resolved_rls_policies(table, role, PolicyAction::Select, kind, true)
     }
 
-    /// Whether a row policy with a subquery was ever loaded. Its result depends
-    /// on tables that the statement does not name, so results are not cached.
+    /// Whether a row policy with a subquery, a secret or an embedding was ever
+    /// loaded. Its result depends on more than the tables that the statement
+    /// names, so results are not cached.
     pub(crate) fn has_subquery_policies(&self) -> bool {
         self.inner
             .rls_subquery_policies
@@ -746,7 +754,9 @@ impl RedDBRuntime {
     }
 
     pub(super) fn note_subquery_policy(&self, policy: &CreatePolicyQuery) {
-        if filter_has_subquery(&policy.using) {
+        if filter_has_subquery(&policy.using)
+            || any_expr(&policy.using, &super::statement_values::needs_preparation)
+        {
             self.inner
                 .rls_subquery_policies
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -850,7 +860,11 @@ impl RedDBRuntime {
         policy: &Arc<CreatePolicyQuery>,
         binds_exists: bool,
     ) -> RedDBResult<Filter> {
-        if !self.has_subquery_policies() || !filter_has_subquery(&policy.using) {
+        if !self.has_subquery_policies() {
+            return Ok((*policy.using).clone());
+        }
+        super::statement_values::prepare_condition(&policy.using)?;
+        if !filter_has_subquery(&policy.using) {
             return Ok((*policy.using).clone());
         }
         let identity = current_auth_identity();
@@ -959,6 +973,23 @@ impl RedDBRuntime {
         self.inner.rls_enabled_tables.read().contains(table)
     }
 
+    /// Whether the tenant column alone decides which rows of `table` can be read.
+    pub(super) fn only_the_tenant_limits_reads(&self, table: &str) -> bool {
+        !self.inner.rls_requires_policy.read().contains(table)
+            && self
+                .inner
+                .rls_policies
+                .read()
+                .iter()
+                .all(|((name, _), policy)| {
+                    name != table
+                        || policy.name == "__tenant_iso"
+                        || policy
+                            .action
+                            .is_some_and(|action| action != PolicyAction::Select)
+                })
+    }
+
     /// Collect the USING predicates that apply to this `(table, role, action)`.
     ///
     /// Returned filters should be OR-combined (a row passes RLS when *any*
@@ -1057,7 +1088,10 @@ impl RedDBRuntime {
             }
             if (policy.target_kind == kind || policy.target_kind == PolicyTargetKind::Table)
                 && policy.action.is_none_or(|a| a == action)
-                && policy.role.as_deref().is_none_or(|r| Some(r) == role)
+                && policy
+                    .role
+                    .as_deref()
+                    .is_none_or(|r| Some(r) == role || r.eq_ignore_ascii_case("public"))
             {
                 allowed.push(Arc::clone(policy));
             }
@@ -1153,16 +1187,9 @@ mod tests {
                     }
                 }
                 // Elsewhere a value that cannot be computed counts as NULL.
-                let refused = ![
-                    "JOIN",
-                    "HAVING MIN",
-                    "SELECT CASE",
-                    "ORDER BY",
-                    "(2,",
-                    "(3,",
-                ]
-                .iter()
-                .any(|part| statement.contains(part));
+                let refused = !["HAVING MIN", "SELECT CASE", "ORDER BY", "(2,", "(3,"]
+                    .iter()
+                    .any(|part| statement.contains(part));
                 if answer("seen").is_err() != refused {
                     wrong.push(format!("{table}: {statement}: {:?}", answer("seen")));
                 }

@@ -255,7 +255,7 @@ fn is_scalar_function(name: &str) -> bool {
     )
 }
 
-pub(super) fn is_aggregate_function(name: &str) -> bool {
+pub(crate) fn is_aggregate_function(name: &str) -> bool {
     matches!(
         name,
         "COUNT"

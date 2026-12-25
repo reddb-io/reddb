@@ -176,6 +176,10 @@ pub(in crate::runtime) fn evaluate_runtime_filter_with_exists(
     table_alias: Option<&str>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> crate::RedDBResult<bool> {
+    let record = with_absent_fields(db, record, table_name, table_alias, |visit| {
+        visit_filter_fields(filter, visit)
+    });
+    let record = record.as_ref();
     let host = RuntimeFilterHost {
         db,
         record,
@@ -202,9 +206,16 @@ pub(in crate::runtime) fn evaluate_aggregate_filter_with_db(
     regex_cache: &RegexCache,
 ) -> crate::RedDBResult<bool> {
     use reddb_engine::query::runtime::filter::FilterHost;
+    let record = with_absent_fields(
+        Some(db),
+        record,
+        Some(table_name),
+        Some(table_alias),
+        |visit| visit_expr_fields(predicate, visit),
+    );
     let host = RuntimeFilterHost {
         db: Some(db),
-        record,
+        record: record.as_ref(),
         table_name: Some(table_name),
         table_alias: Some(table_alias),
         regex_cache: Some(regex_cache),
@@ -275,18 +286,24 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
             regex_cache: self.regex_cache,
             exists: self.exists,
         };
+        let tables = [(self.table_name, self.table_alias)];
         match crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(expr, &row) {
             Ok(value) => Ok(Some(value)),
             Err(crate::storage::query::evaluator::EvalError::UnknownFunction { .. })
                 if !crate::runtime::where_subquery::contains_subquery(expr) =>
             {
-                super::expr_eval::try_evaluate_runtime_expr_with_db(
+                super::expr_eval::try_evaluate_condition_expr_with_db(
                     self.db,
                     expr,
                     self.record,
-                    self.table_name,
-                    self.table_alias,
+                    &tables,
                 )
+            }
+            Err(error)
+                if error.is_wrong_type()
+                    && super::expr_eval::has_odd_value(self.db, expr, self.record, &tables) =>
+            {
+                Ok(None)
             }
             Err(error) => Err(crate::RedDBError::Query(
                 if expression_uses_secret(expr, self.record, self.table_name, self.table_alias)

@@ -370,6 +370,9 @@ impl<'a> KvAtomicOps<'a> {
         if_not_exists: bool,
         mut metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+        if model == crate::catalog::CollectionModel::KV {
+            super::kv_write::check_may_write_keys(self.runtime, collection, !if_not_exists)?;
+        }
         let versioned = self.is_versioned_collection(model, collection)?;
         self.ensure_keyed_collection(model, collection)?;
 
@@ -477,7 +480,7 @@ impl<'a> KvAtomicOps<'a> {
         // xid so `old.xmax == new.xmin` and exactly one version is visible to
         // any snapshot.
         if mvcc_versioned {
-            let version_xid = match self.runtime.current_xid() {
+            let version_xid = match self.runtime.write_xid(collection) {
                 Some(xid) => xid,
                 None => {
                     let mgr = self.runtime.snapshot_manager();
@@ -692,7 +695,7 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(!deleted.is_empty());
         }
         let in_txn = self.runtime.current_xid().is_some();
-        let xid = self.runtime.current_xid().unwrap_or_else(|| {
+        let xid = self.runtime.write_xid(collection).unwrap_or_else(|| {
             let mgr = self.runtime.snapshot_manager();
             let xid = mgr.begin();
             mgr.commit(xid);
@@ -877,6 +880,7 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT INCR is not supported for sealed secrets".to_string(),
             ));
         }
+        super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
@@ -1221,6 +1225,7 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT CAS is not supported for sealed secrets".to_string(),
             ));
         }
+        super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
         let new_value = self.runtime.resolve_crypto_sentinel(new_value)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
@@ -1334,6 +1339,14 @@ impl<'a> KvAtomicOps<'a> {
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime.check_kv_invalidate_policy(collection)?;
+        // HTTP, gRPC and MCP come here without a statement.
+        self.runtime
+            .authorize_statement(&reddb_rql::ast::QueryExpr::KvCommand(
+                reddb_rql::ast::KvCommand::InvalidateTags {
+                    collection: collection.to_string(),
+                    tags: tags.to_vec(),
+                },
+            ))?;
         self.ensure_kv_collection(collection)?;
         if tags.is_empty() {
             return Ok(0);
@@ -2140,13 +2153,15 @@ impl<'a> KvAtomicOps<'a> {
             },
             crate::storage::EntityData::Row(row),
         );
-        self.stage_or_store_vault_version(
+        let stored = self.stage_or_store_vault_version(
             collection,
             key,
             entity,
             Metadata::with_fields(vault_tags_metadata(tags)),
             previous.as_ref().map(|entry| entry.id),
-        )
+        );
+        super::execution_context::forget_current_secrets();
+        stored
     }
 
     fn purge_vault_versions(&self, collection: &str, key: &str) -> RedDBResult<usize> {
@@ -2168,6 +2183,7 @@ impl<'a> KvAtomicOps<'a> {
         let versions = self.vault_versions(collection, key)?;
         let ids: Vec<_> = versions.iter().map(|entry| entry.id).collect();
         let deleted = self.runtime.delete_vault_versions(collection, &ids)?;
+        super::execution_context::forget_current_secrets();
         for id in &deleted {
             vault_store.context_index().remove_entity(*id);
         }

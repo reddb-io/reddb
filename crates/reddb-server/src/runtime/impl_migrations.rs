@@ -4,22 +4,61 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::execution_context::{
+    current_auth_identity, current_auth_principal, current_scope_override, current_tenant,
+    RunAsGuard, ScopeOverrideGuard, SessionTenantGuard,
+};
 use super::*;
 use crate::application::migration_collections as mc;
 use crate::application::migration_graph;
 use crate::application::migration_inference;
 use crate::application::vcs::{Author, CreateCommitInput};
+use crate::auth::{Role, UserId};
+use crate::runtime::within_clause::{FieldOverride, ScopeOverride};
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb_rql::ast::{
     ApplyMigrationQuery, ApplyMigrationTarget, CreateMigrationQuery, ExplainMigrationQuery,
     RollbackMigrationQuery,
 };
+use reddb_rql::lexer::{Lexer, Token};
 
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// The statements of a migration body. A `;` inside a text, a quoted name or a
+/// comment ends none (B-649).
+fn split_statements(body: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    let mut has_token = false;
+    let mut lexer = Lexer::new(body);
+    loop {
+        match lexer.next_token() {
+            Ok(token) if matches!(token.token, Token::Semi | Token::Eof) => {
+                let end = token.start.offset as usize;
+                if has_token {
+                    statements.push(body[start..end].trim());
+                }
+                if token.token == Token::Eof {
+                    break;
+                }
+                start = token.end.offset as usize;
+                has_token = false;
+            }
+            Ok(_) => has_token = true,
+            // Bodies stored before B-649 can have lost the quote in a text.
+            Err(_) => {
+                let rest = body[start..].split(';').map(str::trim);
+                statements.extend(rest.filter(|statement| !statement.is_empty()));
+                break;
+            }
+        }
+    }
+    statements
 }
 
 fn val_text(v: &Value) -> Option<&str> {
@@ -61,6 +100,140 @@ fn migration_author(rt: &RedDBRuntime) -> Author {
         })
         .unwrap_or_else(|| "reddb@localhost".to_string());
     Author { name, email }
+}
+
+/// The field of a migration that names its [`Creator`].
+const CREATED_BY: &str = "created_by";
+
+/// The user who stored a migration. It runs with the rights of that user, not
+/// with those of the administrator who applies it.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct Creator {
+    tenant: Option<String>,
+    user: String,
+    /// A login, such as an API key, can have a lower role than its user.
+    role: Role,
+    /// When the account was made: a later one can have the same name. `None`:
+    /// the login came from another service and has no account here.
+    account: Option<u64>,
+}
+
+/// With whose rights a stored migration runs.
+#[derive(Debug)]
+enum Rights {
+    Creator(UserId, Role),
+    /// Those of the caller: the login is off, or the caller is the server.
+    Caller,
+    /// Nobody knows who stored it. An administrator has to name it.
+    CallerIfNamed,
+}
+
+impl Creator {
+    /// The user of the running statement. `None`: a call without a login.
+    fn current(rt: &RedDBRuntime) -> Option<Self> {
+        let (_, role) = current_auth_identity()?;
+        let id = current_auth_principal()?;
+        Some(Self {
+            account: Self::account(rt, &id),
+            tenant: id.tenant,
+            user: id.username,
+            role,
+        })
+    }
+
+    /// When the account of `id` was made, if there is one.
+    fn account(rt: &RedDBRuntime, id: &UserId) -> Option<u64> {
+        let user = rt
+            .auth_store()?
+            .get_user(id.tenant.as_deref(), &id.username)?;
+        // An account always has a number, so that it is never taken for a login
+        // of another service.
+        Some(u64::try_from(user.created_at).unwrap_or(u64::MAX))
+    }
+
+    fn id(&self) -> UserId {
+        UserId::from_parts(self.tenant.as_deref(), &self.user)
+    }
+
+    /// The role that the creator had and still has.
+    fn rights(&self, rt: &RedDBRuntime, name: &str) -> RedDBResult<Rights> {
+        let id = self.id();
+        // A server that doesn't save its users makes the account of the caller
+        // again at every start.
+        let caller =
+            current_auth_identity().filter(|_| current_auth_principal() == Some(id.clone()));
+        if let Some((_, role)) = caller {
+            return Ok(Rights::Creator(id, role.min(self.role)));
+        }
+        let role = match self.account {
+            None => self.role,
+            Some(account) => rt
+                .auth_store()
+                .and_then(|users| users.active_user_role(&id))
+                .filter(|_| Self::account(rt, &id) == Some(account))
+                .map(|role| role.min(self.role))
+                .ok_or_else(|| {
+                    RedDBError::Query(format!(
+                        "migration '{name}' was not run: the user `{id}`, who stored it, has no \
+                         active account any more. To run it with your own rights, read it with \
+                         EXPLAIN MIGRATION {name} and store it again under a new name"
+                    ))
+                })?,
+        };
+        Ok(Rights::Creator(id, role))
+    }
+}
+
+/// With whose rights the migration with these fields runs.
+fn rights_of(rt: &RedDBRuntime, name: &str, fields: &Fields) -> RedDBResult<Rights> {
+    if !rt.auth_store().is_some_and(|users| users.is_enabled()) {
+        return Ok(Rights::Caller);
+    }
+    match fields.get(CREATED_BY) {
+        Some(Value::Json(creator)) => ::serde_json::from_slice::<Creator>(creator)
+            .map_err(|error| {
+                RedDBError::Internal(format!(
+                    "migration '{name}' was not run: nobody can tell who stored it: {error}"
+                ))
+            })?
+            .rights(rt, name),
+        // Up to v1.62.26 no migration named its creator.
+        _ if current_auth_identity().is_some() => Ok(Rights::CallerIfNamed),
+        _ => Ok(Rights::Caller),
+    }
+}
+
+/// Everything that makes the statements of a migration run as its creator.
+struct CreatorScope {
+    _session: SessionTenantGuard,
+    _scope: ScopeOverrideGuard,
+    _user: RunAsGuard,
+}
+
+impl CreatorScope {
+    /// The tenant is the one that the administrator chose, if the creator may
+    /// choose it too, or else the creator's own.
+    fn enter(rt: &RedDBRuntime, creator: UserId, role: Role) -> RedDBResult<Self> {
+        let chosen = current_tenant();
+        let own = creator.tenant.clone();
+        let user = RunAsGuard::install(creator, role);
+        if chosen.is_some() {
+            rt.check_set_tenant_privilege(chosen.as_deref())?;
+        }
+        // The name and the role in a `WITHIN` are those of the administrator.
+        let scope = ScopeOverride {
+            tenant: match &own {
+                Some(tenant) => FieldOverride::Set(tenant.clone()),
+                None => current_scope_override().unwrap_or_default().tenant,
+            },
+            ..ScopeOverride::default()
+        };
+        Ok(Self {
+            _session: SessionTenantGuard::install(chosen.or(own)),
+            _scope: ScopeOverrideGuard::install(scope),
+            _user: user,
+        })
+    }
 }
 
 fn insert_meta_row(
@@ -245,10 +418,17 @@ impl RedDBRuntime {
             }),
         );
         fields.insert("body".to_string(), Value::text(q.body.as_str()));
-        fields.insert(
-            "author".to_string(),
-            Value::text(migration_author(self).name.as_str()),
-        );
+        let creator = Creator::current(self);
+        let author = match &creator {
+            Some(creator) => creator.id().to_string(),
+            None => migration_author(self).name,
+        };
+        fields.insert("author".to_string(), Value::text(author.as_str()));
+        if let Some(creator) = creator {
+            let creator = ::serde_json::to_vec(&creator)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            fields.insert(CREATED_BY.to_string(), Value::Json(creator));
+        }
         fields.insert("created_at".to_string(), Value::TimestampMs(now_ms()));
         fields.insert("applied_at".to_string(), Value::Null);
         fields.insert("rows_total".to_string(), Value::Null);
@@ -346,6 +526,20 @@ impl RedDBRuntime {
         let mut applied = 0u32;
         let mut messages: Vec<String> = Vec::new();
         for name in pending {
+            let (_, fields) = find_migration(store, &name)?
+                .ok_or_else(|| RedDBError::NotFound(format!("migration '{name}' not found")))?;
+            let left_out = match rights_of(self, &name, &fields) {
+                Ok(Rights::CallerIfNamed) => format!(
+                    "nobody knows who stored it. It would run with your rights: read it with \
+                     EXPLAIN MIGRATION {name}, then run APPLY MIGRATION {name}"
+                ),
+                Err(error) => error.to_string(),
+                Ok(_) => String::new(),
+            };
+            if !left_out.is_empty() {
+                messages.push(format!("not run: {name} — {left_out}"));
+                continue;
+            }
             match self.apply_single_migration(raw_query, &name) {
                 Ok(_) => {
                     applied += 1;
@@ -516,11 +710,18 @@ impl RedDBRuntime {
             _ => 0,
         };
 
+        // A refusal here has run nothing, so the migration stays as it is.
+        let scope = match rights_of(self, name, &fields)? {
+            Rights::Creator(creator, role) => Some(CreatorScope::enter(self, creator, role)?),
+            Rights::Caller | Rights::CallerIfNamed => None,
+        };
         let apply_result = if let Some(batch) = batch_size {
             self.apply_batched(store, name, &body, batch, rows_processed_start)
         } else {
             self.apply_statements(name, &body)
         };
+        // The commit and the record of the outcome are the server's own work.
+        drop(scope);
 
         match apply_result {
             Err(e) => {
@@ -595,15 +796,10 @@ impl RedDBRuntime {
         }
     }
 
-    /// Execute a (possibly multi-statement) DDL body by splitting on `;`.
+    /// Execute a DDL body, one statement after the other.
     /// Returns Ok(0) — row count not tracked for DDL.
     fn apply_statements(&self, name: &str, body: &str) -> RedDBResult<u64> {
-        let statements: Vec<&str> = body
-            .split(';')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        for stmt in statements {
+        for stmt in split_statements(body) {
             self.execute_query(stmt).map_err(|e| {
                 RedDBError::Query(format!("statement in migration '{name}' failed: {e}"))
             })?;
@@ -743,6 +939,45 @@ mod tests {
                 .with_durability_mode(DurabilityMode::Strict),
         )
         .expect("runtime")
+    }
+
+    #[test]
+    fn a_semicolon_ends_a_statement_only_between_tokens() {
+        assert_eq!(
+            split_statements(
+                "INSERT INTO t (a) VALUES ('a;b'); -- one; two'\n UPDATE t SET \"x;y\" = 'it''s';;"
+            ),
+            [
+                "INSERT INTO t (a) VALUES ('a;b')",
+                "-- one; two'\n UPDATE t SET \"x;y\" = 'it''s'"
+            ]
+        );
+        assert_eq!(split_statements("a; 'open; b"), ["a", "'open", "b"]);
+        assert!(split_statements(" ; -- nothing").is_empty());
+    }
+
+    /// Texts with `;` or a quote broke the statement, and `2.0` became `2`
+    /// (B-649).
+    #[test]
+    fn a_migration_keeps_its_text() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let run = |sql: &str| {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .result
+                .records
+        };
+        run("CREATE TABLE notes (id INT, note TEXT, half FLOAT)");
+        run(
+            "CREATE MIGRATION seed AS INSERT INTO notes (id, note) VALUES (5, 'a;b'), \
+             (6, 'it''s'); UPDATE notes SET half = id / 2.0",
+        );
+        run("APPLY MIGRATION seed");
+        let rows = run("SELECT note, half FROM notes ORDER BY id");
+        assert_eq!(rows[0].get("note"), Some(&Value::text("a;b")));
+        assert_eq!(rows[0].get("half"), Some(&Value::Float(2.5)));
+        assert_eq!(rows[1].get("note"), Some(&Value::text("it's")));
     }
 
     /// The message of a statement, or its error.

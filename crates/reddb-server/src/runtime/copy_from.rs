@@ -116,6 +116,8 @@ impl RedDBRuntime {
                 source: None,
                 on_conflict: None,
                 returning: None,
+                // The names of the file are exact.
+                keyword_names: Vec::new(),
                 ttl_ms: None,
                 expires_at_ms: None,
                 with_metadata: Vec::new(),

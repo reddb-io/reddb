@@ -345,10 +345,9 @@ impl UnifiedStore {
         }
 
         self.publish_rows(RowPublication {
-            versioned_update: None,
-            replacements: Vec::new(),
             inserts,
             deletes,
+            ..Default::default()
         })?;
         Ok(migrated)
     }
@@ -899,8 +898,6 @@ pub(crate) mod tests {
             .prepare_and_publish_rows(|_, _| {
                 Ok((
                     RowPublication {
-                        versioned_update: None,
-                        replacements: Vec::new(),
                         inserts: vec![
                             (
                                 "publication.must.not.exist".to_string(),
@@ -918,7 +915,7 @@ pub(crate) mod tests {
                                 None,
                             ),
                         ],
-                        deletes: Vec::new(),
+                        ..Default::default()
                     },
                     (),
                 ))

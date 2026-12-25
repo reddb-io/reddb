@@ -41,6 +41,8 @@ pub(crate) fn typed_join_target(
             return Ok(None);
         }
         (DataType::Text, other) | (other, DataType::Text) => other,
+        // JSON next to a number shares the usual key.
+        (DataType::Json, _) | (_, DataType::Json) => return Ok(None),
         // The number is a time.
         (moment @ (DataType::TimestampMs | DataType::Date | DataType::Timestamp), _)
         | (_, moment @ (DataType::TimestampMs | DataType::Date | DataType::Timestamp)) => moment,
@@ -86,6 +88,9 @@ fn join_types<'a>(side: JoinSide<'a>) -> impl Iterator<Item = Option<DataType>> 
             | DataType::Subnet
             | DataType::Latitude
             | DataType::Longitude
+            | DataType::PageRef
+            | DataType::Cron
+            | DataType::Json
             | DataType::Enum) => Some(ty),
             _ => None,
         })
@@ -96,6 +101,14 @@ pub(super) fn typed_join_key(value: &Value, target: DataType) -> Option<RuntimeJ
     if let Some(number) = shared_number(value, target) {
         // `-0` equals `0` and has other bits.
         return Some(RuntimeJoinKey::Number((number + 0.0).to_bits()));
+    }
+    if target == DataType::Cron {
+        // Text without a time zone matches a rule in any zone here. The join
+        // still compares both.
+        let text = runtime_value_text(value)?;
+        let rule = text.split('[').next().unwrap_or_default();
+        let fields: Vec<&str> = rule.split_ascii_whitespace().collect();
+        return Some(RuntimeJoinKey::Text(fields.join(" ")));
     }
     let typed = match value {
         Value::Text(text) => text_as_type(text, target),

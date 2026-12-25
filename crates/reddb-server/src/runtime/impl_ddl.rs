@@ -183,6 +183,15 @@ impl RedDBRuntime {
                 "temporary tables require a PostgreSQL session".to_string(),
             ));
         }
+        let mut renamed = std::borrow::Cow::Borrowed(query);
+        if let Some(column) = &query.tenant_by {
+            let declared = query.columns.iter().map(|column| column.name.as_str());
+            let name = super::keyword_columns::declared_tenant_column(declared, column);
+            if name != *column {
+                renamed.to_mut().tenant_by = Some(name);
+            }
+        }
+        let query = &*renamed;
         if query.collection_model.is_ledger() && query.default_ttl_ms.is_some() {
             return Err(RedDBError::InvalidOperation(format!(
                 "ledger collection '{}' does not allow TTL because deleting a block breaks the hash chain",
@@ -277,8 +286,7 @@ impl RedDBRuntime {
             .as_ref()
             .map(|table| table.primary_key.clone())
             .unwrap_or_default();
-        let owner = crate::runtime::impl_core::current_tenant();
-        let created_at = contract.created_at_unix_ms;
+        let owner = crate::runtime::tenant_of_new_collection(&query.name);
         if let Some(column) = replicated_tenant_column {
             self.create_replicated_tenant_table(
                 contract,
@@ -311,7 +319,6 @@ impl RedDBRuntime {
                 .snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            crate::runtime::set_collection_tenant(&store, &query.name, owner, created_at)?;
             self.inner
                 .db
                 .snapshot()
@@ -514,21 +521,15 @@ impl RedDBRuntime {
             )
         };
         contract.description = query.description.clone();
-        let created_at = contract.created_at_unix_ms;
         if replicate_kv {
-            self.create_replicated_kv(contract, crate::runtime::impl_core::current_tenant())?;
+            let owner = crate::runtime::tenant_of_new_collection(&query.name);
+            self.create_replicated_kv(contract, owner)?;
         } else {
             self.inner
                 .db
                 .snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            crate::runtime::set_collection_tenant(
-                &store,
-                &query.name,
-                crate::runtime::impl_core::current_tenant(),
-                created_at,
-            )?;
             self.inner
                 .db
                 .snapshot()
@@ -825,18 +826,11 @@ impl RedDBRuntime {
             .create_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let contract = vector_collection_contract(query);
-        let created_at = contract.created_at_unix_ms;
         self.inner
             .db
             .snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        crate::runtime::set_collection_tenant(
-            &store,
-            &query.name,
-            crate::runtime::impl_core::current_tenant(),
-            created_at,
-        )?;
         // ADR 0087 — `vector_collection_contract` sets
         // `VectorIndexStrategy::Turbo` directly on `CollectionContract`
         // (no hidden `red.config` kind marker). Pre-existing vector
@@ -1319,7 +1313,8 @@ impl RedDBRuntime {
                         self.refuse_referenced_table_ddl(&query.name)?;
                     }
                     AlterOperation::EnableTenancy { column } => {
-                        self.check_foreign_key_tenancy(&query.name, Some(column))?;
+                        let column = self.tenant_column_name(&query.name, column);
+                        self.check_foreign_key_tenancy(&query.name, Some(&column))?;
                     }
                     AlterOperation::DisableTenancy => {
                         self.check_foreign_key_tenancy(&query.name, None)?;
@@ -1649,6 +1644,7 @@ impl RedDBRuntime {
                 }
                 // Phase 2.5.4: retrofit tenancy onto an existing table.
                 AlterOperation::EnableTenancy { column } => {
+                    let column = &self.tenant_column_name(&query.name, column);
                     store.try_set_config_tree(
                         &format!("tenant_tables.{}.column", query.name),
                         &crate::serde_json::Value::String(column.clone()),
@@ -2313,6 +2309,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.table)?;
+        let named = self.name_index_columns(query)?;
+        let query = named.as_ref();
+        self.check_index_rights(query)?;
         if query.concurrently {
             return self.create_concurrent_btree(raw_query, query);
         }
@@ -2689,12 +2688,15 @@ impl RedDBRuntime {
                 super::index_store::first_duplicate_unique_key(&query.columns, &entity_fields)
             };
             if let Some((earlier, later)) = duplicate {
+                let rows = if self.index_covers_hidden_data(query) {
+                    "rows".to_string()
+                } else {
+                    format!("rows {} and {}", earlier.raw(), later.raw())
+                };
                 return Err(RedDBError::Query(format!(
-                    "cannot create unique index '{}' on '{}': rows {} and {} share the same ({}) key",
+                    "cannot create unique index '{}' on '{}': {rows} share the same ({}) key",
                     query.name,
                     query.table,
-                    earlier.raw(),
-                    later.raw(),
                     query.columns.join(", ")
                 )));
             }
@@ -2756,7 +2758,9 @@ impl RedDBRuntime {
                     || index.unique != query.unique)
         }) {
             self.inner.index_store.drop_index(&query.name, &query.table);
-            self.persist_runtime_index_drop(&query.table, &query.name)?;
+            // The old definition stays until the new one takes its place, so
+            // that a kill in between loses no index: the next start builds it.
+            self.unregister_index_storage(&query.table, &query.name);
         }
         Ok(())
     }
@@ -2836,28 +2840,29 @@ impl RedDBRuntime {
         let method_str = format!("{}", query.method);
         let unique_str = if query.unique { "unique " } else { "" };
         let cols = query.columns.join(", ");
-        let coverage_detail =
-            if matches!(method_kind, super::index_store::IndexMethodKind::H3 { .. })
-                && total_count > 0
-                && indexed_count == 0
-            {
-                format!(
-                    "{} of {} entities indexed — no indexable geo value in '{}'; expected {}",
-                    indexed_count,
-                    total_count,
-                    cols,
-                    crate::geo::RECOGNIZED_GEO_SHAPES
-                )
-            } else if matches!(method_kind, super::index_store::IndexMethodKind::H3 { .. }) {
-                format!("{} of {} entities indexed", indexed_count, total_count)
-            } else {
-                format!("{} entities indexed", indexed_count)
-            };
+        let coverage_detail = if self.index_covers_hidden_data(query) {
+            String::new()
+        } else if matches!(method_kind, super::index_store::IndexMethodKind::H3 { .. })
+            && total_count > 0
+            && indexed_count == 0
+        {
+            format!(
+                " ({} of {} entities indexed — no indexable geo value in '{}'; expected {})",
+                indexed_count,
+                total_count,
+                cols,
+                crate::geo::RECOGNIZED_GEO_SHAPES
+            )
+        } else if matches!(method_kind, super::index_store::IndexMethodKind::H3 { .. }) {
+            format!(" ({} of {} entities indexed)", indexed_count, total_count)
+        } else {
+            format!(" ({} entities indexed)", indexed_count)
+        };
 
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
             &format!(
-                "{}index '{}' created on '{}' ({}) using {} ({})",
+                "{}index '{}' created on '{}' ({}) using {}{}",
                 unique_str, query.name, query.table, cols, method_str, coverage_detail
             ),
             "create",

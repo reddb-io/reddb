@@ -80,7 +80,8 @@ impl ParamValue {
             JsonValue::Bool(value) => Ok(Self::Bool(*value)),
             JsonValue::Integer(value) => Ok(Self::Int64(*value)),
             JsonValue::Number(n) if !n.is_finite() => Err("non-finite JSON number".to_string()),
-            JsonValue::Number(n) => Ok(json_i64(value).map_or(Self::Float64(*n), Self::Int64)),
+            // `2.0` stays a float: `5 / $1` is 2.5 and not 2.
+            JsonValue::Number(n) => Ok(Self::Float64(*n)),
             JsonValue::Decimal(value) => Ok(Self::DecimalText(value.clone())),
             JsonValue::String(value) => Ok(Self::Text(value.clone())),
             JsonValue::Array(items) => {
@@ -166,6 +167,10 @@ impl ParamValue {
     /// envelopes as JSON. Row insertion historically accepts those objects
     /// as document values rather than rejecting the request as a bind error.
     pub fn decode_json_lossy(value: &crate::json::Value) -> Self {
+        // Row fields such as a timestamp can arrive as `1700000000000.0`.
+        if let (crate::json::Value::Number(_), Some(whole)) = (value, json_i64(value)) {
+            return Self::Int64(whole);
+        }
         Self::decode_json(value)
             .unwrap_or_else(|_| Self::Json(crate::json::to_vec(value).unwrap_or_default()))
     }
@@ -266,6 +271,8 @@ struct PreparedStatement {
     parameter_count: usize,
     binding: ParamBinding,
     ddl_epoch: u64,
+    /// The user who prepared it, where one registry serves several users.
+    owner: Option<crate::auth::UserId>,
 }
 
 /// Connection-owned prepared-statement state. A registry must not be shared
@@ -316,7 +323,7 @@ impl PreparedRegistry {
         self.ensure_enabled()?;
         #[cfg(test)]
         self.parse_count.fetch_add(1, Ordering::Relaxed);
-        self.insert(runtime, sql, ParamBinding::UserPlaceholders)
+        self.insert(runtime, sql, ParamBinding::UserPlaceholders, None)
     }
 
     /// Honor explicit `$N` placeholders. For statements without placeholders,
@@ -332,7 +339,33 @@ impl PreparedRegistry {
         sql: &str,
     ) -> RedDBResult<PreparedQuery> {
         self.ensure_enabled()?;
-        self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals)
+        self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals, None)
+    }
+
+    /// The same for `owner` alone. `None` is everyone without a login. The
+    /// transport asks [`Self::check_owner`] before it runs the statement.
+    pub(crate) fn prepare_for(
+        &self,
+        runtime: &RedDBRuntime,
+        sql: &str,
+        owner: Option<crate::auth::UserId>,
+    ) -> RedDBResult<PreparedQuery> {
+        self.ensure_enabled()?;
+        self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals, owner)
+    }
+
+    /// For anyone but the owner of `id`, it is not there.
+    pub(crate) fn check_owner(
+        &self,
+        id: PreparedId,
+        caller: Option<&crate::auth::UserId>,
+    ) -> RedDBResult<()> {
+        self.ensure_enabled()?;
+        if self.get(id)?.owner.as_ref() == caller {
+            Ok(())
+        } else {
+            Err(not_found())
+        }
     }
 
     /// Read `sql` into a shape with parameter slots.
@@ -347,6 +380,8 @@ impl PreparedRegistry {
         // Each run applies the scope of a `WITHIN` prefix from the text.
         let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
         let (parsed, vectors) = super::impl_core::parse_for_binding(statement)?;
+        // Here too: PostgreSQL clients ask for the column types of the shape.
+        let parsed = runtime.resolve_keyword_columns(parsed);
         let mut indices = user_params::collect_indices(&parsed);
         indices.extend(vectors.indices());
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
@@ -360,6 +395,7 @@ impl PreparedRegistry {
                 parameter_count,
                 binding: ParamBinding::UserPlaceholders,
                 ddl_epoch,
+                owner: None,
             });
         }
         // Runtime-side view rewrite runs at execute time, not prepare — view
@@ -379,6 +415,7 @@ impl PreparedRegistry {
             parameter_count,
             binding,
             ddl_epoch,
+            owner: None,
         })
     }
 
@@ -387,8 +424,10 @@ impl PreparedRegistry {
         runtime: &RedDBRuntime,
         sql: &str,
         binding: ParamBinding,
+        owner: Option<crate::auth::UserId>,
     ) -> RedDBResult<PreparedQuery> {
-        let statement = Self::plan(runtime, sql, binding)?;
+        let mut statement = Self::plan(runtime, sql, binding)?;
+        statement.owner = owner;
         let parameter_count = statement.parameter_count;
         let mut statements = self.statements.write();
         let id = PreparedId(self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -413,7 +452,10 @@ impl PreparedRegistry {
             }
             #[cfg(test)]
             self.parse_count.fetch_add(1, Ordering::Relaxed);
-            statement = Self::plan(runtime, &statement.sql, statement.binding)?;
+            statement = PreparedStatement {
+                owner: statement.owner,
+                ..Self::plan(runtime, &statement.sql, statement.binding)?
+            };
             if let Some(stored) = self.statements.write().get_mut(&id) {
                 *stored = statement.clone();
             }
@@ -487,7 +529,7 @@ impl PreparedRegistry {
             .read()
             .get(&id)
             .cloned()
-            .ok_or_else(|| RedDBError::Query("prepared statement not found or expired".to_string()))
+            .ok_or_else(not_found)
     }
 
     fn ensure_enabled(&self) -> RedDBResult<()> {
@@ -499,6 +541,10 @@ impl PreparedRegistry {
             ))
         }
     }
+}
+
+fn not_found() -> RedDBError {
+    RedDBError::Query("prepared statement not found or expired".to_string())
 }
 
 /// `REDDB_DISABLE_PREPARED=1` forces clients onto the plain query path by

@@ -493,8 +493,10 @@ impl FlatRowHeader {
 /// Maximum distinct dirty physical IDs tracked per segment and checkpoint projection.
 pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;
 
-/// Stable append-only positions, bounded when a scan opens the segment.
+/// Stable append-only positions, bounded when a scan opens the segment. VACUUM
+/// moves rows: `layout` tells whether the positions still mean the same rows.
 pub struct SegmentScanCursor {
+    layout: u64,
     flat_end: usize,
     hash_end: usize,
     deleted_end: usize,
@@ -622,6 +624,8 @@ pub struct GrowingSegment {
     flat_tail_run_idx: Option<usize>,
     /// Whether flat storage is active (bulk insert mode)
     use_flat: bool,
+    /// Changes when rows get other positions.
+    layout: u64,
     /// Deleted entity IDs (tombstones)
     // Ordinals never change or disappear during the segment lifetime. Cursors
     // skip old tombstones but keep IDs relocated after their capture boundary.
@@ -779,6 +783,7 @@ impl GrowingSegment {
 
     pub fn scan_cursor(&self) -> SegmentScanCursor {
         SegmentScanCursor {
+            layout: self.layout,
             flat_end: self.flat_entities.len(),
             hash_end: self.hash_scan_ids.len(),
             deleted_end: self.deleted.len(),
@@ -795,6 +800,11 @@ impl GrowingSegment {
         before_work: &mut impl FnMut() -> bool,
         visit: &mut impl FnMut(EntityId),
     ) -> bool {
+        // Only maintenance keeps a cursor while rows move, and it may see a row
+        // twice. A query that holds the segment keeps its rows in place.
+        if cursor.layout != self.layout {
+            *cursor = self.scan_cursor();
+        }
         for _ in 0..SCAN_BATCH_SIZE {
             if cursor.finished() {
                 break;
@@ -980,6 +990,7 @@ impl GrowingSegment {
             flat_runs: Vec::new(),
             flat_tail_run_idx: None,
             use_flat: false,
+            layout: 0,
             deleted: HashMap::new(),
             metadata: MetadataStorage::new(),
             unique_key_lookup: parking_lot::RwLock::new(Vec::new()),
@@ -3359,11 +3370,16 @@ impl GrowingSegment {
         self.remove_hashmap_entity(id)
     }
 
+    pub(crate) fn has_deleted_rows(&self) -> bool {
+        self.dead_resident_count > 0 || !self.deleted.is_empty()
+    }
+
     /// Physically reclaim tombstoned flat slots and shrink container excess
     /// capacity (invoked by `VACUUM FULL`). Preserves all live entities,
     /// derived indexes, and memory accounting.
     pub fn compact_dead_tombstones(&mut self, clear_checkpoint_mutations: bool) {
-        if self.dead_resident_count > 0 || !self.deleted.is_empty() {
+        if self.has_deleted_rows() {
+            self.layout += 1;
             let mut live: Vec<UnifiedEntity> = Vec::with_capacity(self.live_entity_count());
             for entity in self.flat_entities.drain(..) {
                 if !self.deleted.contains_key(&entity.id) {
@@ -3468,10 +3484,14 @@ impl GrowingSegment {
             self.deleted.shrink_to_fit();
         }
         if clear_checkpoint_mutations || !self.track_checkpoint_mutations {
-            self.checkpoint_mutations = std::collections::VecDeque::new();
-            self.checkpoint_latest_mutations = HashMap::new();
-            self.checkpoint_mutation_floor = self.checkpoint_revision;
+            self.forget_checkpoint_mutations();
         }
+    }
+
+    pub(crate) fn forget_checkpoint_mutations(&mut self) {
+        self.checkpoint_mutations = std::collections::VecDeque::new();
+        self.checkpoint_latest_mutations = HashMap::new();
+        self.checkpoint_mutation_floor = self.checkpoint_revision;
     }
 
     /// Update an entity in this segment regardless of its seal state.

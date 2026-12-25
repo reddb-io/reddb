@@ -4,12 +4,53 @@ RedDB has addresses for health checks, readiness probes and runtime statistics.
 
 | Address | Use it to |
 |:--------|:----------|
-| `GET /health/live` | decide about a restart: does the process answer? |
-| `GET /health/ready` | decide about traffic: can the server take requests? |
+| `GET /health/live` | check whether the process answers before restarting it |
+| `GET /health/startup` | check whether the local server has started |
+| `GET /health/ready` | decide when to send queries |
 | `GET /health` | see details about the state |
 
 The addresses under `/health` and `/ready` need no login. If the server requires a login,
 `/stats`, `/metrics`, `/catalog/*` and `/physical/*` need a token.
+
+## During recovery
+
+On the dedicated HTTP port, run each check separately. Look for HTTP 200 on
+the first line of each reply.
+
+```bash
+curl -i --max-time 3 http://127.0.0.1:5000/health/live
+curl -i --max-time 3 http://127.0.0.1:5000/health/startup
+curl -i --max-time 3 http://127.0.0.1:5000/health/ready
+```
+
+1. While RedDB opens the database, `/health/live` can already answer
+   `{"status":"alive","phase":"starting"}`. The other two requests wait for
+   the server and can time out. Keep traffic off the server while you wait.
+   This early reply is available on the dedicated plain HTTP port. The router
+   and TLS listeners start later.
+2. Once the local server can answer queries, `/health/startup` returns 200.
+   A cluster member can still be copying ranges or waiting for a quorum lease.
+3. Send queries when `/health/ready` returns 200. If it returns 503, read the
+   `reason` in the response. A failed readiness check alone is no reason to
+   restart a process that answers its liveness check.
+
+### What can delay readiness?
+
+- **Cluster.** The first copies of the member's ranges must finish
+  (`cluster_snapshot_install_in_progress`) and the member needs a quorum lease
+  (`cluster_quorum_lease_unavailable`). A later copy can leave `cluster.data_complete`
+  false while readiness stays at 200.
+- **Replica.** A halted replica returns 503. A replica retrying a `relay_error`
+  can serve reads while it catches up. Even with HTTP 200, check
+  `replication.consistent_reads_ready` and `replication.lag_lsn` if the read
+  depends on recent changes.
+- **Late statements.** `overdue_executions.count` can appear in a 200 response.
+  When overdue statements occupy every execution slot, readiness returns 503
+  with `handler_deadline_exceeded`. On a server with a single slot, one such
+  statement is enough.
+
+For a script, [`red health ready --http`](../api/cli.md#red-health) exits `0`
+only on a 200 response. A server that accepts queries may still be read-only.
 
 ## Health Check
 
@@ -31,8 +72,8 @@ Response, shortened:
 Returns HTTP 200 when healthy, 503 when degraded. A degraded server can still answer
 queries, so don't use `/health` to decide on a restart. Use `/health/live` for that.
 
-When RedDB is started with HTTP enabled, health responses include transport
-listener readiness:
+Once the server has started, the readiness and startup responses include the
+state of the transport listeners:
 
 ```json
 {
@@ -150,23 +191,40 @@ Returns the physical storage authority status, including header validity and rep
 
 ## Kubernetes Integration
 
-Use health and readiness probes in Kubernetes:
+The Helm chart uses `httpGet` by default. With these settings, Kubernetes
+allows about 30 minutes for startup. Liveness and readiness checks begin
+after the startup probe succeeds.
 
 ```yaml
+startupProbe:
+  httpGet:
+    path: /health/startup
+    port: 5000
+  periodSeconds: 5
+  failureThreshold: 360
+  timeoutSeconds: 3
 livenessProbe:
   httpGet:
     path: /health/live
     port: 5000
-  initialDelaySeconds: 5
+  initialDelaySeconds: 15
   periodSeconds: 10
-
+  failureThreshold: 5
+  timeoutSeconds: 3
 readinessProbe:
   httpGet:
     path: /health/ready
     port: 5000
   initialDelaySeconds: 5
   periodSeconds: 5
+  failureThreshold: 3
+  timeoutSeconds: 3
 ```
+
+With `probes.type=exec`, both startup and liveness run `red health --http`.
+Startup can therefore succeed during recovery. Readiness runs
+`red health ready --http`. All three use `127.0.0.1:5000` inside the container.
+Keep `httpGet` if you want startup to wait for local recovery.
 
 ## Monitoring
 

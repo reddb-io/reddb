@@ -14,6 +14,7 @@
 #[path = "table_scan.rs"]
 pub(crate) mod table_scan;
 
+use reddb_engine::query::parameters::visit_expr;
 use reddb_engine::query::planning::aggregation::{
     prepare_aggregate_runtime_plan, validate_aggregate_projection_shape_with_host,
     AggregateGroupBinding, AggregateShapeHost,
@@ -29,6 +30,9 @@ use reddb_engine::query::runtime::aggregation::{
 };
 pub(crate) use reddb_engine::query::runtime::aggregation::{
     base_function_name, has_aggregate_projections, is_aggregate_function,
+};
+use reddb_engine::query::runtime::field_resolution::{
+    parse_runtime_document_path, resolve_runtime_document_path_from_value,
 };
 use reddb_engine::query::runtime::text::RegexCache;
 
@@ -243,6 +247,9 @@ fn aggregate_filter_can_repeat(filter: &Filter) -> bool {
         | Filter::Between { .. }
         | Filter::IsNull(_)
         | Filter::IsNotNull(_) => true,
+        Filter::CompareExpr { lhs, op, rhs } => {
+            super::filter_compiled::GeoTest::recognize(lhs, *op, rhs).is_some()
+        }
         Filter::And(left, right) | Filter::Or(left, right) => {
             aggregate_filter_can_repeat(left) && aggregate_filter_can_repeat(right)
         }
@@ -265,6 +272,10 @@ fn indexed_aggregate_rows<'a>(
     let Some(filter) = super::bound_table_filter(db, query) else {
         return Ok(None);
     };
+    // The rows are tested with the complete filter, the caller's name included.
+    let session = super::before_session_tests(&filter);
+    let tests_session = session.is_some();
+    let filter = session.unwrap_or(filter);
     let Some(manager) = db.store().get_collection(table) else {
         return Ok(None);
     };
@@ -288,7 +299,9 @@ fn indexed_aggregate_rows<'a>(
         return Ok(None);
     }
     let generation = index_store.indexed_mutation_generation_for(table);
-    if let Some((column, limit, offset)) = distinct_group_column(query) {
+    // The walk keeps a few rows of each group, which may be other callers' rows.
+    let distinct = (!tests_session).then(|| distinct_group_column(query));
+    if let Some((column, limit, offset)) = distinct.flatten() {
         let groups_max = limit.map_or(usize::MAX, |limit| limit.saturating_add(offset));
         if let Some(walk) =
             index_store.paged_btree_distinct_groups(table, &filter, column, groups_max)?
@@ -331,12 +344,38 @@ fn indexed_aggregate_rows<'a>(
             ids.len()
                 <= (manager.count() / INDEXED_AGGREGATE_SELECTIVITY).max(INDEXED_AGGREGATE_ROWS_MIN)
         })
+        .or_else(|| geo_index_rows(db, query, &filter, manager.count()))
         .map(|ids| IndexedAggregateRows {
             index_store,
             ids,
             generation,
             groups_rows: None,
         }))
+}
+
+/// The rows that an H3 index names for the points of `filter`, in ascending
+/// order, unless they are too many for reads of single rows.
+fn geo_index_rows(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: &Filter,
+    count: usize,
+) -> Option<crate::storage::unified::hash_index::HashCandidates> {
+    use crate::storage::geo_envelope::{geo_envelope_enabled, record_h3_reuse};
+
+    if !geo_envelope_enabled() {
+        return None;
+    }
+    let runtime = db.runtime.get()?.upgrade()?;
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    let ids = runtime.existing_h3_filter_candidate_ids(&query.table, alias, filter)?;
+    // A walk tests each point, so an index pays for more rows than it does
+    // for a plain comparison.
+    if ids.len() > (count / GEO_AGGREGATE_SELECTIVITY).max(INDEXED_AGGREGATE_ROWS_MIN) {
+        return None;
+    }
+    record_h3_reuse(0);
+    Some(ids.into())
 }
 
 #[cfg(test)]
@@ -350,6 +389,8 @@ thread_local! {
 /// range read through a paged index has.
 const INDEXED_AGGREGATE_SELECTIVITY: usize = 32;
 const INDEXED_AGGREGATE_ROWS_MIN: usize = 64;
+/// The same for the rows an H3 index names.
+const GEO_AGGREGATE_SELECTIVITY: usize = 4;
 
 /// Execute a query with aggregate functions (COUNT, AVG, SUM, MIN, MAX, GROUP BY).
 ///
@@ -633,6 +674,22 @@ fn aggregate_rows(
     let mut sensitive_query = uses_secrets(&sensitivity_source);
     let table_masked = crate::runtime::masking::active_table_has_masking(&query.table);
 
+    let table_name = query.table.as_str();
+    let table_alias = query.alias.as_deref().unwrap_or(table_name);
+    let runtime_plan = prepare_aggregate_runtime_plan(query)
+        .map_err(|message| RedDBError::Query(message.into()))?;
+    let all_aggregate_projections = &runtime_plan.aggregate_projections;
+    let effective_group_by = &runtime_plan.group_bindings;
+    // Both fast readers below go by the name after the dot: they would take a
+    // top-level `org` for `deep.org`.
+    let nested_fields = nested_fields(
+        db,
+        table_name,
+        table_alias,
+        effective_group_by,
+        all_aggregate_projections,
+    );
+
     // Fast path — SELECT <col>, COUNT/SUM/AVG(...) FROM t GROUP BY <col>
     // parallelised across segments via rayon + Maor Kern L1/L2 cache-resident
     // radix partitioning for high-cardinality groupings. Runs before the
@@ -642,6 +699,7 @@ fn aggregate_rows(
         && !sensitive_query
         && !table_masked
         && indexed.is_none()
+        && nested_fields.is_empty()
         && !crate::runtime::function_budget::stored_function_active()
     {
         if let Some(result) = try_execute_parallel_single_col_numeric_aggs(db, query)? {
@@ -660,7 +718,12 @@ fn aggregate_rows(
     // Unsupported shapes return None and fall through to the legacy
     // path below — this is a strict subset, so behaviour is identical
     // for queries it accepts.
-    if declared_schema && !sensitive_query && !table_masked && indexed.is_none() {
+    if declared_schema
+        && !sensitive_query
+        && !table_masked
+        && indexed.is_none()
+        && nested_fields.is_empty()
+    {
         if let Some(result) =
             super::aggregate_pushdown_dispatch::try_execute_pushdown_aggregate(db, query)?
         {
@@ -670,18 +733,12 @@ fn aggregate_rows(
 
     let effective_projections = effective_table_projections(query);
     let effective_filter = super::bound_table_filter(db, query);
-    let runtime_plan = prepare_aggregate_runtime_plan(query)
-        .map_err(|message| RedDBError::Query(message.into()))?;
-    let all_aggregate_projections = &runtime_plan.aggregate_projections;
-    let effective_group_by = &runtime_plan.group_bindings;
 
     let store = db.store();
     let manager = store
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
 
-    let table_name = query.table.as_str();
-    let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let has_group_by = !effective_group_by.is_empty();
 
     // Compile the filter ONCE before the for_each_entity loop. The
@@ -1197,6 +1254,14 @@ fn aggregate_rows(
             return Ok(true);
         }
 
+        let mut absent = Vec::new();
+        if !nested_fields.is_empty() {
+            let _ = get_or_make_record!();
+            if let Some(record) = record_cache.as_mut() {
+                absent = set_nested_fields(record, &nested_fields);
+            }
+        }
+
         let group_values = if has_group_by {
             if group_by_all_fast {
                 // Fast path: all GROUP BY are simple columns → read from entity.
@@ -1336,6 +1401,12 @@ fn aggregate_rows(
                     state.accumulate(&NativeAggregateHost, slot, Value::Boolean(true));
                     continue;
                 }
+            }
+
+            // `FIRST` and `ARRAY_AGG` pass over a row without the field.
+            if matches!(args.first(), Some(Projection::Field(field, _)) if absent.contains(&field))
+            {
+                continue;
             }
 
             // Resolve argument value: entity fast path first, then record.
@@ -2117,6 +2188,89 @@ fn validate_h3_resolution_value(function_name: &str, resolution: i64) -> RedDBRe
     Err(RedDBError::Query(format!(
         "{function_name} H3 resolution {resolution} is invalid; expected H3 resolution in range 0..=15"
     )))
+}
+
+/// The fields inside an object that the groups and the aggregates read.
+///
+/// In a table that is a field below a declared column. Any other name before
+/// the dot keeps its meaning there.
+fn nested_fields(
+    db: &RedDB,
+    table: &str,
+    alias: &str,
+    groups: &[AggregateGroupBinding],
+    aggregates: &[Projection],
+) -> Vec<FieldRef> {
+    fn visit_projection(projection: &Projection, visit: &mut impl FnMut(&Expr)) {
+        if let Some((expr, _)) = reddb_rql::sql_lowering::projection_to_expr(projection) {
+            visit_expr(&expr, visit);
+        } else if let Projection::Function(_, args) = projection {
+            for arg in args {
+                visit_projection(arg, visit);
+            }
+        }
+    }
+
+    let contract = db.collection_contract(table);
+    let in_object = |field: &FieldRef| {
+        let (Some(contract), FieldRef::TableColumn { table: parent, .. }) = (&contract, field)
+        else {
+            return false;
+        };
+        super::helpers::names_nested_field(db, table, alias, field)
+            && match contract.declared_model {
+                crate::catalog::CollectionModel::Document => {
+                    !parent.eq_ignore_ascii_case(table) && !parent.eq_ignore_ascii_case(alias)
+                }
+                crate::catalog::CollectionModel::TABLE => parse_runtime_document_path(parent)
+                    .first()
+                    .is_some_and(|root| contract.declared_columns.iter().any(|c| c.name == *root)),
+                _ => false,
+            }
+    };
+    let mut fields = Vec::new();
+    let mut collect = |expr: &Expr| {
+        if let Expr::Column { field, .. } = expr {
+            if !fields.contains(field) && in_object(field) {
+                fields.push(field.clone());
+            }
+        }
+    };
+    for group in groups {
+        visit_expr(&group.expression, &mut collect);
+    }
+    for aggregate in aggregates {
+        visit_projection(aggregate, &mut collect);
+    }
+    fields
+}
+
+/// Give the record each of `fields` under its full name. Returns the fields
+/// that the row lacks and that now hold NULL.
+fn set_nested_fields<'a>(record: &mut UnifiedRecord, fields: &'a [FieldRef]) -> Vec<&'a FieldRef> {
+    let mut absent = Vec::new();
+    for field in fields {
+        let FieldRef::TableColumn { table, column } = field else {
+            continue;
+        };
+        let name = format!("{table}.{column}");
+        if record.get(&name).is_some() {
+            continue;
+        }
+        let path = parse_runtime_document_path(&name);
+        let value = path.split_first().and_then(|(root, tail)| {
+            resolve_runtime_document_path_from_value(record.get(root)?, tail)
+        });
+        match value {
+            Some(value) => record.set(&name, value),
+            None if resolve_runtime_field(record, field, None, None).is_some() => {
+                record.set(&name, Value::Null);
+                absent.push(field);
+            }
+            None => {}
+        }
+    }
+    absent
 }
 
 fn resolve_group_by_value(
