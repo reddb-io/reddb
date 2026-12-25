@@ -7431,6 +7431,33 @@ mod tests {
         );
     }
 
+    /// B-1099: the name of a replica can have characters that an address can't.
+    #[test]
+    fn a_replica_with_a_space_and_a_slash_in_its_name_can_be_removed() {
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let runtime = RedDBRuntime::with_options(
+            crate::RedDBOptions::in_memory()
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary runtime");
+        let primary = runtime.primary_replication().expect("primary replication");
+        primary.ensure_replica_registered("eu west/1", 0);
+        primary.make_replica_silent("eu west/1");
+        let server = RedDBServer::new(runtime);
+        let remove = |name: &str| {
+            let path = format!("/admin/replication/replicas/{name}");
+            b108_http(&server, None, "DELETE", &path, "").0
+        };
+        assert_eq!(remove("eu%20west"), 404);
+        assert_eq!(remove("eu%2"), 400);
+        assert_eq!(remove("eu%20west%2F1"), 200);
+        assert_eq!(primary.replica_count(), 0);
+    }
+
     #[test]
     fn b119_tenant_admin_cannot_run_instance_admin_routes_over_http() {
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK

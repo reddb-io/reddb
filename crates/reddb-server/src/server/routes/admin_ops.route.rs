@@ -1132,8 +1132,11 @@ fn admin_replication_remove_replica(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
-    let replica = req.matched.params.get("replica")?;
-    Some(server.handle_admin_replication_remove_replica(replica))
+    let replica = match percent_decode_path_segment(req.matched.params.get("replica")?) {
+        Ok(replica) => replica,
+        Err(error) => return Some(json_error(400, error)),
+    };
+    Some(server.handle_admin_replication_remove_replica(&replica))
 }
 
 fn admin_audit(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

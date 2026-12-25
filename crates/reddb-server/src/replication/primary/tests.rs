@@ -1508,6 +1508,11 @@ fn the_log_gets_short_after_a_replica_was_removed() {
         assert_eq!(remove("gone", now_ms()), ReplicaRemoval::Connected);
         assert_eq!(primary.retention_floor_lsn(), Some(0));
 
+        // Each piece of a new copy that it loads counts as seen.
+        primary.make_replica_silent("gone");
+        primary.register_replica("gone".to_string());
+        assert_eq!(remove("gone", now_ms()), ReplicaRemoval::Connected);
+
         let later = now_ms() + REPLICA_GONE_AFTER_MS;
         assert_eq!(remove("gone", later), ReplicaRemoval::Removed);
         assert_eq!(remove("gone", later), ReplicaRemoval::Unknown);
