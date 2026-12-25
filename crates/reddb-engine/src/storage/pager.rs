@@ -2920,6 +2920,76 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(count)
     }
 
+    /// Write every dirty page in batches of `pages`, each on the disk before
+    /// the next one starts, and call `between` with the time a batch took.
+    ///
+    /// For a checkpoint that writes its pages while statements run. One sync
+    /// for all of them kept the disk busy for 1.5 seconds, and every commit
+    /// waited up to half a second for its own sync behind it. The caller
+    /// still ends with [`Self::sync`], which finds little left to do.
+    pub fn flush_dirty_in_batches(
+        &self,
+        pages: usize,
+        mut between: impl FnMut(std::time::Duration),
+    ) -> Result<usize, PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        self.ensure_writeback_available()?;
+        // A cache this small never holds many dirty pages.
+        if self.config.read_only || self.batch_active()? || self.bounded_writeback()? {
+            return Ok(0);
+        }
+        let mut ids = self.cache.dirty_page_ids(usize::MAX);
+        ids.sort_unstable();
+        let mut written = 0;
+        for ids in ids.chunks(pages.max(1)) {
+            let started = std::time::Instant::now();
+            let batch = self.cache.flush_dirty_pages(ids);
+            self.write_dirty_page_batch(&batch)?;
+            // Shared, so that a statement can read a page meanwhile.
+            if let Err(error) = self.file_read()?.sync_data() {
+                self.writeback_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(error.into());
+            }
+            written += batch.len();
+            between(started.elapsed());
+        }
+        Ok(written)
+    }
+
+    /// Put back pages whose images the WAL keeps until the caller has called
+    /// [`Self::sync`]. A write torn by a crash is repeated from there at the
+    /// next start, so these pages need no double-write frame: a frame costs
+    /// nine syncs for 63 pages, and a checkpoint can leave 18,000 images.
+    pub fn restore_page_images(&self, images: &[(u32, Page)]) -> Result<(), PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        self.ensure_writeback_available()?;
+        if self.config.read_only {
+            return Err(PagerError::ReadOnly);
+        }
+        let mut pages = Vec::with_capacity(images.len());
+        for (id, page) in images {
+            pager_io::check_page_identity(page, *id)?;
+            page.verify_checksum()?;
+            pages.push((*id, page));
+        }
+        pages.sort_unstable_by_key(|(id, _)| *id);
+        let mut scratch = self.unpublished_write_buf.lock();
+        let written = {
+            let mut file = self.file_write()?;
+            pager_io::write_unpublished_pages_with_buf(&mut *file, &pages, &mut scratch)
+        };
+        if let Err(error) = written {
+            self.writeback_failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(error.into());
+        }
+        for (id, _) in images {
+            self.cache.remove(*id);
+        }
+        Ok(())
+    }
+
     /// Get database file path
     pub fn path(&self) -> &Path {
         &self.path

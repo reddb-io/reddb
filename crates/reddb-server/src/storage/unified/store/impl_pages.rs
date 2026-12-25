@@ -499,6 +499,10 @@ struct CatalogRoot {
     prepare_ms: u64,
 }
 
+/// Pages a checkpoint puts on the disk at once while statements run: 2 MiB.
+const LATE_BATCH_PAGES: usize = 128;
+const LATE_PAUSE_MAX: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Name a prepared catalog in the superblock. Publish only after all children,
 /// data pages and proof paths are durable.
 fn publish_catalog_root(pager: &Pager, root: CatalogRoot) -> Result<(), PagerError> {
@@ -4895,6 +4899,13 @@ impl UnifiedStore {
         drop(vault_guard);
         release();
         let writing = std::time::Instant::now();
+        // Commits need the disk too: leave it to them for a part of the time.
+        let pages_written = pager
+            .flush_dirty_in_batches(LATE_BATCH_PAGES, |took| {
+                std::thread::sleep((took / 2).min(LATE_PAUSE_MAX));
+            })
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        let batches_ms = writing.elapsed().as_millis() as u64;
         self.publish_catalog(pager, prepared)?;
         #[cfg(test)]
         checkpoint_kill_point("published");
@@ -4923,6 +4934,8 @@ impl UnifiedStore {
         checkpoint_kill_point("cut");
         tracing::info!(
             written_ms,
+            batches_ms,
+            pages_written,
             cut_ms = cutting.elapsed().as_millis() as u64,
             wal_bytes = self.wal_bytes(),
             "checkpoint wrote its pages while writers ran"
