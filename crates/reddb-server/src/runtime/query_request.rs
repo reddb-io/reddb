@@ -479,6 +479,37 @@ impl PreparedRegistry {
         self.enabled.load(Ordering::Acquire)
     }
 
+    /// Whether the statement reads whole rows of one table: `SELECT *`.
+    pub(crate) fn reads_whole_rows(&self, id: PreparedId) -> bool {
+        let statements = self.statements.read();
+        let shape = statements.get(&id).map(|statement| &statement.shape);
+        matches!(shape, Some(QueryExpr::Table(query))
+            if reddb_rql::sql_lowering::effective_table_projections(query)
+                .iter()
+                .any(|column| matches!(column, reddb_rql::ast::Projection::All)))
+    }
+
+    /// Runs a prepared `SELECT ... WHERE key = $1` on the short way that the
+    /// same text takes unprepared. `None` if it can't: then run it as usual.
+    pub(crate) fn try_point_read(
+        &self,
+        runtime: &RedDBRuntime,
+        id: PreparedId,
+        params: &[ParamValue],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        let [param] = params else {
+            return None;
+        };
+        let statements = self.statements.read();
+        let statement = statements.get(&id)?;
+        if statement.binding != ParamBinding::UserPlaceholders
+            || !matches!(statement.shape, QueryExpr::Table(_))
+        {
+            return None;
+        }
+        runtime.try_fast_param_indexed_lookup(&statement.sql, &[Value::from(param.clone())])
+    }
+
     /// Inspect the parsed statement for transport metadata without reparsing SQL.
     pub(crate) fn with_shape(&self, id: PreparedId, inspect: impl FnOnce(&QueryExpr)) {
         if let Some(statement) = self.statements.read().get(&id) {

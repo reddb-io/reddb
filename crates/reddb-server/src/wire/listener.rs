@@ -669,6 +669,31 @@ pub(crate) fn handle_execute_prepared_or_moved(
         }
     }
 
+    // A read by key. The direct scan below gives up while any index changes,
+    // so beside writers this is the only short way.
+    let read_by_key = |params: &[ParamValue]| {
+        if runtime.cluster_coordinator().is_some() {
+            return None;
+        }
+        let result = stmts
+            .registry
+            .try_point_read(runtime, prepared_id, params)?;
+        Some(match result {
+            Ok(result) => encode_result(runtime, &result),
+            Err(err) => make_error(err.to_string().as_bytes()).into(),
+        })
+    };
+    // The direct scan answers `SELECT *` with fewer of the server's own
+    // columns than every other way does: there it keeps its turn.
+    let after_the_scan = if stmts.registry.reads_whole_rows(prepared_id) {
+        Some(params.clone())
+    } else {
+        if let Some(answer) = read_by_key(&params) {
+            return Ok(answer);
+        }
+        None
+    };
+
     let executor = QueryRequestExecutor::new(runtime, &stmts.registry);
     let bound = match executor.bind(QueryRequest::prepared(prepared_id, params)) {
         Ok(bound) => bound,
@@ -688,6 +713,9 @@ pub(crate) fn handle_execute_prepared_or_moved(
                 return Ok(resp);
             }
         }
+    }
+    if let Some(answer) = after_the_scan.and_then(|params| read_by_key(&params)) {
+        return Ok(answer);
     }
 
     match executor.execute_bound(bound) {
@@ -1117,6 +1145,130 @@ mod tests {
         // for this trivial point lookup.
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
+    }
+
+    #[test]
+    fn b1020_a_prepared_read_by_key_keeps_its_short_way_beside_writers() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let runtime = create_runtime();
+        for sql in [
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)",
+            "CREATE TABLE locked (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO accounts (id, name, n) VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30)",
+            "INSERT INTO locked (id, n) VALUES (1, 1)",
+            "CREATE POLICY nobody ON locked USING (n = 0)",
+            "ALTER TABLE locked ENABLE ROW LEVEL SECURITY",
+        ] {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let mut stmts = PreparedStatements::default();
+        for (id, sql) in [
+            (1, "SELECT * FROM accounts WHERE id = $1"),
+            (2, "SELECT n, name FROM accounts WHERE id = $1"),
+            (3, "SELECT * FROM locked WHERE id = $1"),
+            (4, "SELECT * FROM accounts WHERE id = 1"),
+        ] {
+            let answer = handle_prepare(&runtime, &prepare_payload(id, sql), &mut stmts);
+            assert_eq!(answer.get(4), Some(&MSG_PREPARED_OK), "{sql}");
+        }
+        let answers = || {
+            let mut all = Vec::new();
+            for statement in [1, 2] {
+                for key in 1..=4 {
+                    let bound = execute_payload(statement, &[Value::Integer(key)]);
+                    all.push(handle_execute_prepared(&runtime, &bound, &stmts).to_vec());
+                }
+            }
+            all
+        };
+        let short = |statement: u32, key: i64| {
+            let (id, _) = stmts.wire_ids[&statement];
+            let params = [crate::runtime::query_request::ParamValue::Int64(key)];
+            stmts
+                .registry
+                .try_point_read(&runtime, id, &params)
+                .map(|answer| answer.expect("read").result.records.len())
+        };
+
+        // What a prepared read answers while nobody writes, byte for byte.
+        let direct = |statement: u32, key: i64| {
+            let (id, _) = stmts.wire_ids[&statement];
+            let request = QueryRequest::prepared(id, vec![ParamValue::Int64(key)]);
+            let executor = QueryRequestExecutor::new(&runtime, &stmts.registry);
+            let bound = executor.bind(request).expect("bind");
+            let Some(reddb_rql::ast::QueryExpr::Table(query)) = bound.prepared_expr() else {
+                panic!("a read of one table")
+            };
+            let answer = super::super::query_direct::try_direct_scan(&runtime, query);
+            answer.expect("nobody writes").to_vec()
+        };
+        let expected: Vec<_> = [1, 2]
+            .into_iter()
+            .flat_map(|statement| (1..=4).map(move |key| (statement, key)))
+            .map(|(statement, key)| direct(statement, key))
+            .collect();
+        assert_eq!(answers(), expected);
+
+        // The other ways have the columns in another order, and the server's
+        // own under both of their names.
+        let known = named_rows(&expected[0])[0].clone();
+        let values = |answers: Vec<Vec<u8>>| -> Vec<_> {
+            let rows = answers.iter().flat_map(|answer| named_rows(answer));
+            rows.map(|mut row| {
+                row.retain(|name, _| known.contains_key(name));
+                row
+            })
+            .collect()
+        };
+        let expected = values(expected);
+        set_current_connection_id(7_031);
+        runtime.execute_query("BEGIN").expect("begin");
+        assert_eq!(short(1, 1), None, "inside a transaction");
+        assert_eq!(values(answers()), expected);
+        runtime.execute_query("ROLLBACK").expect("rollback");
+        clear_current_connection_id();
+        assert_eq!(short(3, 1), None, "a table with a row policy");
+        assert_eq!(short(4, 1), None, "its value is no placeholder");
+
+        let other = |sql: &'static str| {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                set_current_connection_id(7_032);
+                runtime.execute_query(sql).expect(sql);
+                clear_current_connection_id();
+            })
+            .join()
+            .expect("the other session");
+        };
+        other("BEGIN");
+        other("UPDATE accounts SET n = 21 WHERE id = 2");
+        assert_eq!(short(1, 1), Some(1));
+        assert_eq!(short(2, 3), Some(1));
+        assert_eq!(values(answers()), expected, "nobody sees the change yet");
+        other("COMMIT");
+        assert_ne!(values(answers()), expected);
+        assert_eq!(short(1, 2), Some(1));
+    }
+
+    /// The rows of a binary answer, whatever the order of the columns.
+    fn named_rows(answer: &[u8]) -> Vec<std::collections::BTreeMap<String, String>> {
+        let body = &answer[5..];
+        let columns = usize::from(u16::from_le_bytes([body[0], body[1]]));
+        let mut at = 2;
+        let mut names = Vec::with_capacity(columns);
+        for _ in 0..columns {
+            let end = at + 2 + usize::from(u16::from_le_bytes([body[at], body[at + 1]]));
+            names.push(String::from_utf8(body[at + 2..end].to_vec()).expect("name"));
+            at = end;
+        }
+        let rows = decoded_rows(answer).into_iter();
+        rows.map(|row| {
+            let values = row.iter().map(|value| format!("{value:?}"));
+            names.iter().cloned().zip(values).collect()
+        })
+        .collect()
     }
 
     /// The rows of a binary answer, and the values as in `SELECT`.
