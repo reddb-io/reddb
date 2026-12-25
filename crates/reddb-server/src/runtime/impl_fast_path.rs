@@ -7665,6 +7665,36 @@ mod tests {
                 );
                 rt = RedDBRuntime::with_options(options.clone()).expect("reopen");
                 rt.stop_background_tasks_for_test();
+                // Many clients read at once right after the start: some find
+                // a page in memory, some leave the read to another thread.
+                let start = std::sync::Barrier::new(16);
+                let waited: usize = std::thread::scope(|scope| {
+                    let clients: Vec<_> = (0..16)
+                        .map(|client| {
+                            let (rt, start) = (&rt, &start);
+                            scope.spawn(move || {
+                                let mut waited = 0;
+                                start.wait();
+                                for id in (client..2_000).step_by(37) {
+                                    let key = [Value::Integer(id)];
+                                    let read = rt
+                                        .try_fast_point_select_inline(BY_ID, &key)
+                                        .unwrap_or_else(|| {
+                                            waited += 1;
+                                            rt.execute_query_with_params(BY_ID, &key)
+                                        });
+                                    assert_eq!(ids(&read.expect("read")), [Value::Integer(id)]);
+                                }
+                                waited
+                            })
+                        })
+                        .collect();
+                    clients
+                        .into_iter()
+                        .map(|client| client.join().expect("client"))
+                        .sum()
+                });
+                assert!(waited > 0, "no read needed the disk");
             }
             // By row ID: a page that is not cached is no missing row.
             let mut left = 0;
