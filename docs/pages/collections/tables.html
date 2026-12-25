@@ -33,6 +33,25 @@ INSERT INTO t (id) VALUES (3);
 UPDATE t SET v = a + 1 RETURNING id, v;</code></pre>
 <p>Row 1 stores <code>'8'</code>. Rows 2 and 3 store SQL <code>NULL</code>.</p>
 
+<h2 id="not-null">Require a value</h2>
+<p>A column can become <code>NOT NULL</code> when every row has a value in it. Until then, the statement is an error that says how many rows have none, and nothing changes. Give them a value first.</p>
+<pre><code class="language-sql">CREATE TABLE orders (id INT PRIMARY KEY, status TEXT);
+INSERT INTO orders (id, status) VALUES (1, 'paid'), (2, NULL);
+
+UPDATE orders SET status = 'new' WHERE status IS NULL;
+ALTER TABLE orders ALTER COLUMN status SET NOT NULL;</code></pre>
+<p>A new <code>NOT NULL</code> column needs a <code>DEFAULT</code> when the table has rows. The existing rows get that value.</p>
+<pre><code class="language-sql">ALTER TABLE orders ADD COLUMN city TEXT NOT NULL DEFAULT 'Lisbon';</code></pre>
+
+<h2 id="newest-rows">Read the newest rows</h2>
+<p>Create an index on the column that you sort by. The server then reads only the end of the index, not the whole table.</p>
+<pre><code class="language-sql">CREATE TABLE visits (id INT PRIMARY KEY, page TEXT, seen_at INT NOT NULL);
+CREATE INDEX visits_seen ON visits (seen_at);
+INSERT INTO visits (id, page, seen_at) VALUES (1, '/', 100), (2, '/docs', 200);
+
+SELECT page, seen_at FROM visits ORDER BY seen_at DESC LIMIT 10;</code></pre>
+<p>In a table with 100,000 rows, such a query took 0.7 ms with the index and 219 ms without it. See <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/query/make-queries-fast.md">Make queries fast</a> for more indexes and for the statements that still read the whole table.</p>
+
 <h2 id="quoted-names">Column names that are SQL words</h2>
 <p>Some column names are also SQL words, such as <code>path</code>, <code>level</code>, <code>key</code>, <code>data</code> or <code>group</code>. <strong>Write such a column name in double quotes everywhere, in <code>CREATE TABLE</code> and in every <code>INSERT</code>.</strong></p>
 <pre><code class="language-sql">CREATE TABLE files (id INT PRIMARY KEY, "path" TEXT, "level" INT);
