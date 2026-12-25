@@ -1,0 +1,70 @@
+"""b1016_load.py NAME=PROGRAM...   One-row UPDATEs of 4 clients in the last fifth of a table of 1 million rows,
+alone, beside 1 client and beside 4 clients that change 2,000 rows per statement in the other fifths. Server on 2 CPUs, 2 GiB.
+Loopback, made-up data, a fresh server per case. Checks the sum at the end. Lines B1016 of the server's log say where the time goes."""
+import collections, json, multiprocessing as mp, os, random, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
+sides = [a.split("=", 1) for a in sys.argv[1:]]
+ROWS, SECONDS, WIRE, HTTP = 1000000, 60, 45798, 45796
+MANY, ONES, PART = int(os.environ.get("STATEMENT_ROWS", "2000")), 4, ROWS // 5
+sys.argv = ["load", "0", str(WIRE), str(HTTP), "none"]
+from load import Wire, frame
+NOTE = "made up text that is as long as a short note, about eighty characters in a row ..."
+SERVER, CLIENT = os.environ.get("SERVER_CPUS", "0,1"), os.environ.get("CLIENT_CPUS", "2,3")
+def quiet(): os.sched_setaffinity(0, {int(c) for c in CLIENT.split(",")})
+def cpu(p): f = open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split(); return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+def load(k):
+    quiet(); w = Wire(); w.s.settimeout(300)
+    for s in range(k * 500, ROWS, 8 * 500): w.query(frame("INSERT INTO t (id, n, note) VALUES " + ",".join(f"({i}, 0, '{NOTE}')" for i in range(s, s + 500))))
+def change(k, rows, end, q):
+    quiet(); w = Wire(); w.s.settimeout(300); r = random.Random(k); out = []
+    while time.time() < end:
+        if rows == 1: s = f"UPDATE t SET n = n + 1 WHERE id = {4 * PART + r.randrange(PART)}"
+        else: first = k * PART + r.randrange(PART - rows); s = f"UPDATE t SET n = n + 1 WHERE id >= {first} AND id < {first + rows}"
+        t = time.time(); w.query(frame(s)); out.append(time.time() - t)
+    q.put((rows, out))
+def start(red, D):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_"))}; env.update(REDDB_MEMORY_BUDGET=str(2 << 30), RUST_LOG="info"); log = open(D + "/log", "ab"); t = time.time()
+    p = subprocess.Popen(["taskset", "-c", SERVER, red, "server", "--path", D + "/data.rdb", "--http-bind", f"127.0.0.1:{HTTP}", "--grpc-bind", f"127.0.0.1:{HTTP+1}", "--wire-bind", f"127.0.0.1:{WIRE}"], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+    while time.time() - t < 300 and p.poll() is None:
+        try: w = Wire(); w.s.settimeout(300); return p, w
+        except (OSError, EOFError): time.sleep(.1)
+    raise RuntimeError("no start: " + open(D + "/log", errors="replace").read()[-600:])
+def few(v):
+    v = sorted(v)
+    return dict(count=len(v), p50=round(v[len(v) // 2], 1), p99=round(v[len(v) * 99 // 100], 1), most=round(v[-1], 1), total_s=round(sum(v) / 1e3, 1)) if v else dict(count=0)
+def case(name, red, large):
+    D = tempfile.mkdtemp(prefix="b1016-", dir="/tmp"); p = None; many = []
+    try:
+        p, w = start(red, D); w.query(frame("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, note TEXT NOT NULL)"))
+        many = [mp.Process(target=load, args=(k,)) for k in range(8)]; [x.start() for x in many]; [x.join() for x in many]; assert all(x.exitcode == 0 for x in many), "a load client failed"
+        t = time.time()
+        while True:
+            try: urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{HTTP}/checkpoint", data=b"{}", method="POST"), timeout=200).read(); break
+            except urllib.error.HTTPError as e:
+                if e.code != 503 or time.time() - t > 400: raise
+        mark = os.path.getsize(D + "/log"); used = cpu(p.pid); q = mp.Queue(); end = time.time() + SECONDS
+        many = [mp.Process(target=change, args=(k, MANY, end, q)) for k in range(large)] + [mp.Process(target=change, args=(100 + k, 1, end, q)) for k in range(ONES)]
+        [x.start() for x in many]; seen = [q.get(timeout=SECONDS + 300) for _ in many]; [x.join() for x in many]; used = cpu(p.pid) - used
+        waits = {rows: [x * 1e3 for r, out in seen if r == rows for x in out] for rows in (1, MANY)}; changed = len(waits[1]) + MANY * len(waits[MANY])
+        total = int(re.search(rb'"total":\s*(\d+)', w.query(frame("SELECT SUM(n) AS total FROM t")))[1])
+        text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read()[mark:])
+        num = lambda pattern: [int(x) for x in re.findall(pattern, text)]
+        inside = [tuple(map(int, x)) for x in re.findall(r"B1016 rows=\d+ rows_locked_ms=(\d+) prepared_ms=(\d+) fence_ms=(\d+)", text)]; ended = [tuple(map(int, x)) for x in re.findall(r"B1016 written_ms=(\d+) indexed_ms=(\d+)", text)]
+        gate = [(int(a), int(b)) for a, b in re.findall(r"B1016 gate waited_ms=(\d+) held_ms=(\d+)", text)]
+        print("CASE", json.dumps(dict(program=name, large_clients=large, statement_rows=MANY, right=total == changed, cpu_s=round(used, 1), one_row=few(waits[1]), large=few(waits[MANY]))), flush=True)
+        print("  WHERE", json.dumps(dict(one_waited_at_gate=few(num(r"B1016 one waited_ms=(\d+)")), large_waited_at_gate=few([a for a, _ in gate]), gate_held=few([b for _, b in gate]), find=few(num(r"B1016 find ms=(\d+)")),
+            rows_locked=few([a for a, _, _ in inside]), prepared=few([b - a for a, b, _ in inside]), fence_waited=few([c - b for _, b, c in inside]), written=few([a - i[2] for (a, _), i in zip(ended, inside)]) if large == 1 else None, indexed=few([b - a for a, b in ended]),
+            disk=few([x / 1e3 for x in num(r"B1016 disk us=(\d+)")]), checkpoint=few([x / 1e3 for x in num(r"B1016 checkpoint us=(\d+)")]),
+            whole_table_reads=len(re.findall("B1016 reads the whole table", text)), stops=few(num(r"checkpoint held writers.*?held_ms=(\d+)")))), flush=True)
+        print("  WAY", collections.Counter(re.findall(r"B1016 way (.*)", text)).most_common(6), collections.Counter(re.sub(r"found=\d+", "found=N", x) for x in re.findall(r"B1016 range gave up: (.*)", text)).most_common(6), flush=True)
+        print("  FIRST", *[l[:200] for l in text.splitlines() if "B1016" in l and "one waited" not in l][:14], sep="\n    ", flush=True)
+        return total == changed
+    except Exception as e:
+        print("CASEFAIL", name, large, repr(e)[:700], flush=True); return False
+    finally:
+        [x.kill() for x in many if x.is_alive()]
+        if p: p.kill(); p.wait()
+        shutil.rmtree(D, True)
+good = True
+for large in (0, 1, 4):
+    for name, red in sides: good &= case(name, red, large)
+sys.exit(not good)
