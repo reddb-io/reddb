@@ -80,7 +80,8 @@ impl ParamValue {
             JsonValue::Bool(value) => Ok(Self::Bool(*value)),
             JsonValue::Integer(value) => Ok(Self::Int64(*value)),
             JsonValue::Number(n) if !n.is_finite() => Err("non-finite JSON number".to_string()),
-            JsonValue::Number(n) => Ok(json_i64(value).map_or(Self::Float64(*n), Self::Int64)),
+            // `2.0` stays a float: `5 / $1` is 2.5 and not 2.
+            JsonValue::Number(n) => Ok(Self::Float64(*n)),
             JsonValue::Decimal(value) => Ok(Self::DecimalText(value.clone())),
             JsonValue::String(value) => Ok(Self::Text(value.clone())),
             JsonValue::Array(items) => {
@@ -166,6 +167,10 @@ impl ParamValue {
     /// envelopes as JSON. Row insertion historically accepts those objects
     /// as document values rather than rejecting the request as a bind error.
     pub fn decode_json_lossy(value: &crate::json::Value) -> Self {
+        // Row fields such as a timestamp can arrive as `1700000000000.0`.
+        if let (crate::json::Value::Number(_), Some(whole)) = (value, json_i64(value)) {
+            return Self::Int64(whole);
+        }
         Self::decode_json(value)
             .unwrap_or_else(|_| Self::Json(crate::json::to_vec(value).unwrap_or_default()))
     }

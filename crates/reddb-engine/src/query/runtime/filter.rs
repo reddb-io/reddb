@@ -380,7 +380,7 @@ fn ilike_matches(text: &str, pattern: &str) -> Option<bool> {
         parts.push(match character {
             '%' => Pattern::Many,
             '_' => Pattern::One,
-            '\\' => Pattern::Literal(chars.next()?),
+            '\\' => Pattern::Literal(chars.next().unwrap_or('\\')),
             other => Pattern::Literal(other),
         });
     }
@@ -430,11 +430,18 @@ pub fn like_matches(value: &str, pattern: &str) -> bool {
 ///
 /// `%` matches any sequence of zero or more characters.
 /// `_` matches exactly one character.
+/// `\` takes the next character as it is, so `\%` is a percent sign. At the end of
+/// the pattern it stands for itself.
 /// All other bytes are literal.
 pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
     let (mut vi, mut pi) = (0usize, 0usize);
     // `star_vi` / `star_pi`: position after the last `%` wildcard seen.
     let (mut star_vi, mut star_pi) = (usize::MAX, usize::MAX);
+    let literal = |pi: usize| match pattern.get(pi..)? {
+        [b'\\', escaped, ..] => Some((*escaped, 2)),
+        [byte, ..] => Some((*byte, 1)),
+        [] => None,
+    };
 
     while vi < value.len() {
         if pi < pattern.len() && pattern[pi] == b'%' {
@@ -450,9 +457,9 @@ pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
                 vi += 1;
             }
             pi += 1;
-        } else if pi < pattern.len() && pattern[pi] == value[vi] {
+        } else if let Some((_, length)) = literal(pi).filter(|(byte, _)| *byte == value[vi]) {
             vi += 1;
-            pi += 1;
+            pi += length;
         } else if star_pi != usize::MAX {
             // Backtrack: the `%` consumes one more value character.
             star_vi += 1;

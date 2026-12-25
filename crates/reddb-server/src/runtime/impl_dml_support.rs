@@ -325,6 +325,7 @@ pub(super) fn resolve_edge_endpoint(
     match val {
         Value::Integer(n) => Ok(n as u64),
         Value::UnsignedInteger(n) => Ok(n),
+        Value::Float(n) if n >= 0.0 && n.fract() == 0.0 => Ok(n as u64),
         Value::Text(s) => {
             if let Ok(n) = s.parse::<u64>() {
                 return Ok(n);
@@ -434,6 +435,7 @@ pub(super) fn find_column_value_u64(
     match val {
         Value::Integer(n) => Ok(n as u64),
         Value::UnsignedInteger(n) => Ok(n),
+        Value::Float(n) if n >= 0.0 && n.fract() == 0.0 => Ok(n as u64),
         Value::Text(s) => s
             .parse::<u64>()
             .map_err(|_| RedDBError::Query(format!("column '{name}' expected integer, got '{s}'"))),

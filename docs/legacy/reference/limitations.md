@@ -911,9 +911,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
     only with `<`, `>` and `BETWEEN`. `DELETE FROM t WHERE COALESCE(n, 0) <> 'abc'`
     and `COALESCE(n, 0) NOT IN ('abc')` still delete every row. Compare the plain
     column instead: there, such text is refused.
-  - A `TIME` column still accepts text that is no time. `c < 'abc'`, `c <> 'abc'`,
-    `c >= ''` and `c NOT IN ('abc', '10:00:00')` can match every row, and a
-    `DELETE` then removes them. Check the text before you send it.
   - A join of a `TEXT` column with a number finds only text that is written like
     the number: `'7'`, but not `'7.0'`.
   - A join of two `ENUM` columns compares the positions in their lists. Use it
