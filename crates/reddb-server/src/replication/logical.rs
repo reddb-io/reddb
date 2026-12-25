@@ -1415,24 +1415,11 @@ impl LogicalChangeApplier {
             return Ok((to_apply.len(), None));
         }
 
-        let _storage_publication = store.vault_publication_lock.lock();
-        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-        for rec in &to_apply {
-            Self::apply_record_with_metrics(db, rec, mode, &self.metrics).map_err(|source| {
-                LogicalApplyError::Apply {
-                    lsn: rec.lsn,
-                    source,
-                }
-            })?;
-        }
-        store
-            .append_deferred_store_wal_actions(capture.finish())
-            .map_err(|error| LogicalApplyError::Apply {
-                lsn: last_rec.lsn,
-                source: RedDBError::Internal(error.to_string()),
-            })?;
-        self.publish_applied(last_rec, last_hash);
-        Ok((to_apply.len(), None))
+        // `has_catalog_envelope` sent every other batch the other way.
+        Err(LogicalApplyError::Apply {
+            lsn: last_rec.lsn,
+            source: RedDBError::Internal("a batch of rows contains a catalog change".into()),
+        })
     }
 
     fn publish_applied(&self, record: &ChangeRecord, payload_hash: [u8; 32]) {

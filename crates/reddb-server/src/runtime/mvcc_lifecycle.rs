@@ -301,6 +301,15 @@ impl Drop for DeferredUpdates {
     }
 }
 
+/// The collections of the updates that this thread has captured.
+pub(super) fn captured_update_collections() -> std::collections::BTreeSet<String> {
+    DEFERRED_UPDATES.with(|slot| {
+        let pending = slot.borrow();
+        let updates = pending.iter().flatten();
+        updates.map(|update| update.collection.clone()).collect()
+    })
+}
+
 pub(crate) fn autocommit_update_capture_available() -> bool {
     DEFERRED_UPDATES.with(|slot| slot.borrow().is_some())
 }
@@ -808,7 +817,27 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_deferred_store_wal(capture_autocommit_events, CheckpointBoundary::Statement, f)
+        self.with_deferred_store_wal(
+            capture_autocommit_events,
+            CheckpointBoundary::Statement,
+            None,
+            f,
+        )
+    }
+
+    /// A `DELETE` with events keeps its row locks until everything is written,
+    /// and that step needs the topology. So the topology comes first and stays.
+    pub(crate) fn with_deferred_store_wal_for_delete<T>(
+        &self,
+        query: &DeleteQuery,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        self.with_deferred_store_wal(
+            self.delete_may_emit_events(query),
+            CheckpointBoundary::Statement,
+            Some(&query.table),
+            f,
+        )
     }
 
     /// One chunk of a statement that is already running. The statement took
@@ -824,7 +853,7 @@ impl RedDBRuntime {
         } else {
             CheckpointBoundary::Growth
         };
-        self.with_deferred_store_wal(true, boundary, f)
+        self.with_deferred_store_wal(true, boundary, None, f)
     }
 
     /// Decide, for the chunks a statement is about to write, whether a
@@ -843,6 +872,7 @@ impl RedDBRuntime {
         &self,
         capture_autocommit_events: bool,
         boundary: CheckpointBoundary,
+        deletes_from: Option<&str>,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
@@ -854,6 +884,17 @@ impl RedDBRuntime {
             return f();
         }
 
+        // The same choice as in `execute_delete`.
+        let (mut all_locks, mut row_locks) = (None, None);
+        if let Some(table) = deletes_from {
+            if self.vcs_is_versioned(table)? || self.needs_constraint_publication(table) {
+                all_locks = Some(self.locks_to_change(table));
+            } else {
+                row_locks = Some(self.locks_before_keys(table));
+            }
+        }
+        let _all_locks = all_locks.as_ref().map(|locks| locks.lock());
+        let _row_locks = row_locks.as_ref().map(|locks| locks.lock());
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();

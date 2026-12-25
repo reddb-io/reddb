@@ -476,11 +476,8 @@ impl RedDBRuntime {
         if let Some(source) = &query.source {
             return self.execute_joined_delete(sql, query, source);
         }
-        let execute = || {
-            self.with_deferred_store_wal_for_dml(self.delete_may_emit_events(query), || {
-                self.execute_delete(sql, query)
-            })
-        };
+        let execute =
+            || self.with_deferred_store_wal_for_delete(query, || self.execute_delete(sql, query));
         if !self.cascades_from(&query.table) {
             return execute();
         }

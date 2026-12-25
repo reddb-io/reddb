@@ -43,6 +43,16 @@ fn table(runtime: &RedDBRuntime, n: u64) {
     sql(runtime, &statement);
 }
 
+fn few_rows(runtime: &RedDBRuntime, n: u64) {
+    let id = n % 3;
+    let statement = match n % 4 {
+        0 => format!("DELETE FROM d WHERE id = {id}"),
+        1 => format!("INSERT INTO d (id, v) VALUES ({id}, 'x')"),
+        _ => format!("UPDATE d SET v = 'y{n}' WHERE id = {id}"),
+    };
+    sql(runtime, &statement);
+}
+
 fn document(runtime: &RedDBRuntime, n: u64) {
     let k = n % 40;
     let statement = match n % 3 {
@@ -231,6 +241,29 @@ fn a_table() {
         Case {
             write: table_and_vacuum,
             ..case("VACUUM", INDEX)
+        },
+    ]);
+}
+
+/// A `DELETE` with events holds its row locks while an `UPDATE` waits for one.
+#[test]
+fn a_table_with_events() {
+    let events = "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT) WITH EVENTS TO q";
+    run(&[
+        Case {
+            name: "CREATE INDEX with events",
+            before: events,
+            create: "CREATE INDEX d_i ON d (v) USING BTREE",
+            change: "DROP INDEX d_i ON d",
+            write: few_rows,
+        },
+        Case {
+            name: "VERSIONED with events",
+            before: "CREATE TABLE d (id BIGINT PRIMARY KEY, v TEXT) WITH EVENTS TO q;\
+                ALTER TABLE d SET VERSIONED = true",
+            create: "CREATE INDEX d_i ON d (v) USING BTREE",
+            change: "DROP INDEX d_i ON d",
+            write: few_rows,
         },
     ]);
 }
