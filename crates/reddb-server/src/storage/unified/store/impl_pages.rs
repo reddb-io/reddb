@@ -271,14 +271,20 @@ static CHECKPOINT_KILL_POINT: parking_lot::Mutex<Option<&'static str>> =
 /// Arm (or, with `None`, disarm) the kill at `point` of the next checkpoint:
 /// `collections` once every collection is written and before the catalog
 /// is published, `published` once it is and before the WAL is cut (or kept),
-/// `cut` after that.
+/// `cut` after that. `exchange` is the next slice of a delta, with the writers
+/// stopped, its pages in the cache and a part of them in the file.
 #[cfg(test)]
 pub(crate) fn arm_checkpoint_kill(point: Option<&'static str>) {
     *CHECKPOINT_KILL_POINT.lock() = point;
 }
 
 #[cfg(test)]
-fn checkpoint_kill_point(point: &str) {
+pub(super) fn checkpoint_kill_is_armed(point: &str) -> bool {
+    *CHECKPOINT_KILL_POINT.lock() == Some(point)
+}
+
+#[cfg(test)]
+pub(super) fn checkpoint_kill_point(point: &str) {
     if *CHECKPOINT_KILL_POINT.lock() == Some(point) {
         eprintln!("checkpoint killed at {point}");
         // SAFETY: sends a signal to this process; touches no memory.
