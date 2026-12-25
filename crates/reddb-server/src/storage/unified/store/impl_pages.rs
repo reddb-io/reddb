@@ -1026,7 +1026,18 @@ impl UnifiedStore {
             || retired
                 .iter()
                 .any(|entry| entry.tree.has_retirement_readers());
-        let released_pages = if readers { Vec::new() } else { published_pages };
+        let released_pages = if readers {
+            Vec::new()
+        } else {
+            let held: std::collections::HashSet<_> = pager
+                .held_pages()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+                .into_iter()
+                .collect();
+            let mut released = published_pages;
+            released.retain(|id| !held.contains(id));
+            released
+        };
         let released: std::collections::HashSet<_> = released_pages.iter().copied().collect();
         let retained_pages: Vec<_> = pending_pages
             .into_iter()
@@ -2175,6 +2186,7 @@ impl UnifiedStore {
         if let Some(commit) = &store.commit {
             commit.replay_into(&store).map_err(StoreError::Io)?;
         }
+        store.settle_held_pages()?;
         store.load_result_cache_epoch()?;
         if store.result_cache_epoch().is_some() {
             store

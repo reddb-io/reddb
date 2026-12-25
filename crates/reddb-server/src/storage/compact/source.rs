@@ -279,16 +279,37 @@ impl Source {
             .filter(|owner| **owner == 0)
             .count() as u64
     }
-    pub fn verify_unclaimed_vector_pages(&self) -> Result<()> {
+    /// Count the column blocks without an owner. A server that was killed
+    /// left them before v1.62.29 (B-1000). They are copies of rows. Any other
+    /// page without an owner is an error, except vectors if `vectors` is set.
+    pub fn lost_blocks(&self, vectors: bool) -> Result<u64> {
+        let mut lost = 0;
         for id in FIRST_ALLOCATABLE_PAGE..self.header.page_count {
-            if self.ownership.lock()[id as usize] == 0 {
-                ensure(
-                    self.raw_page(id, true)?.page_type()? == PageType::Vector,
-                    "unclassified recovery page is not a vector cache page",
-                )?;
+            if self.ownership.lock()[id as usize] != 0 {
+                continue;
+            }
+            let page = self.raw_page(id, true).ok();
+            match page.and_then(|page| page.page_type().ok()) {
+                Some(PageType::ColumnBlock) => lost += 1,
+                Some(PageType::Vector) if vectors => {}
+                _ => {
+                    return Err(
+                        "unclassified source pages require separate recovery verification".into(),
+                    )
+                }
             }
         }
-        Ok(())
+        Ok(lost)
+    }
+    /// A deferred page. After a kill, a row can name a block that the catalog
+    /// still lists.
+    pub fn claim_deferred(&self, id: u32) -> Result<()> {
+        if self.ownership.lock().get(id as usize) == Some(&4)
+            && self.raw_page(id, true)?.page_type()? == PageType::ColumnBlock
+        {
+            return Ok(());
+        }
+        self.claim(id)
     }
     pub fn claim(&self, id: u32) -> Result<()> {
         ensure(

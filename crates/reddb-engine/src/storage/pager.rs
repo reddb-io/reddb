@@ -363,6 +363,8 @@ struct DeferredPageReclamation {
     enabled: bool,
     pending: std::collections::BTreeSet<u32>,
     published: std::collections::BTreeSet<u32>,
+    /// Pages of `pending` that no publication may free: see [`Pager::hold_pages`].
+    held: std::collections::BTreeSet<u32>,
 }
 
 /// The superblock zone occupies the head of page 0 (ADR 0038 §2 phase 1).
@@ -1565,67 +1567,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             id
         } else {
             let mut freelist = self.freelist_write()?;
-            // A previous fence can fail after loading the trunk into memory.
-            // Retry it before the fast path can consume any of those pages.
-            self.complete_allocation_fence()?;
-            let evacuate = self
-                .evacuate_to_tail
-                .load(std::sync::atomic::Ordering::Acquire);
-            let next_mem = if evacuate {
-                None
-            } else {
-                freelist.next_in_memory_page()
-            };
-            if let Some(id) = next_mem {
-                self.record_ownership(|wal| wal.reserve_pages(id, 1))?;
-                let id = freelist
-                    .allocate()
-                    .expect("free page checked while allocator is locked");
-                self.allocation_reused
-                    .store(true, std::sync::atomic::Ordering::Release);
+            if let Some(id) = self.take_free_page(&mut freelist)? {
                 id
-            } else if !evacuate && freelist.trunk_head() != 0 {
-                let trunk_id = freelist.trunk_head();
-
-                // Persist ownership of every page detached from the trunk
-                // before either superblock stops naming that trunk.
-                let (trunk, pages) = self.read_free_trunk(trunk_id)?;
-                let mut journaled = false;
-                self.record_ownership(|wal| {
-                    journaled = wal.has_page_ownership_journal()?;
-                    Ok(())
-                })?;
-                if !journaled {
-                    self.allocate_unjournaled_trunk(&mut freelist, trunk, &pages, 1)?[0]
-                } else {
-                    self.record_ownership(|wal| wal.detach_free_pages(&pages))?;
-
-                    freelist
-                        .load_from_trunk(&trunk)
-                        .map_err(|e| PagerError::InvalidDatabase(format!("Freelist: {}", e)))?;
-                    freelist.sort_lowest_first_for_allocation();
-                    let mut header = self.header_write()?;
-                    header.freelist_head = freelist.trunk_head();
-                    *self.header_dirty_lock()? = true;
-                    drop(header);
-                    // The consumed trunk itself becomes reusable. Forget its old
-                    // allocator role durably before cache eviction can overwrite it.
-                    // Keep the allocator locked so another allocator cannot race
-                    // ahead of this fence. A failed fence leaves allocation stopped.
-                    self.allocation_fence_pending
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    self.complete_allocation_fence()?;
-                    let next = freelist.next_in_memory_page().ok_or_else(|| {
-                        PagerError::InvalidDatabase("Freelist empty after trunk load".to_string())
-                    })?;
-                    self.record_ownership(|wal| wal.reserve_pages(next, 1))?;
-                    let id = freelist.allocate().ok_or_else(|| {
-                        PagerError::InvalidDatabase("Freelist empty after trunk load".to_string())
-                    })?;
-                    self.allocation_reused
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    id
-                }
             } else {
                 // No free pages, extend file
                 let mut header = self.header_write()?;
@@ -1744,7 +1687,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                         Ok(())
                     })?;
                     let allocated = if !journaled {
-                        self.allocate_unjournaled_trunk(&mut freelist, trunk, &pages, 1)?[0]
+                        self.allocate_unjournaled_trunk(&mut freelist, trunk, &pages)?
                     } else {
                         self.record_ownership(|wal| wal.detach_free_pages(&pages))?;
                         freelist
@@ -1959,89 +1902,121 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok((trunk, pages))
     }
 
-    /// Take up to `max` free pages for a caller that writes all of them now.
-    /// Outside an ownership epoch one protected write of the trunk removes the
-    /// whole group, where [`Self::allocate_page`] pays that write, eight syncs,
-    /// for every page (B-982).
-    ///
-    /// Returns fewer pages, or none, when the free list has no more or an
-    /// epoch owns it; `allocate_page` serves the rest. Hold
-    /// [`Self::lock_ownership_mutations`] until the pages are written, so that
-    /// no epoch begins in between. A crash before something names the pages
-    /// loses them, as it loses the page of an `allocate_page`.
-    pub fn take_free_pages(&self, max: usize) -> Result<Vec<u32>, PagerError> {
-        let _ownership = self.lock_ownership_mutations();
-        self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
+    /// The next page of the free list, or `None` if it is empty or must not be
+    /// used now.
+    fn take_free_page(&self, freelist: &mut FreeList) -> Result<Option<u32>, PagerError> {
+        // A previous fence can fail after loading the trunk into memory.
+        // Retry it before the fast path can consume any of those pages.
+        self.complete_allocation_fence()?;
+        if self
+            .evacuate_to_tail
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(None);
         }
+        if let Some(id) = freelist.next_in_memory_page() {
+            self.record_ownership(|wal| wal.reserve_pages(id, 1))?;
+            let id = freelist
+                .allocate()
+                .expect("free page checked while allocator is locked");
+            self.allocation_reused
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(Some(id));
+        }
+        let trunk_id = freelist.trunk_head();
+        if trunk_id == 0 {
+            return Ok(None);
+        }
+
+        // Persist ownership of every page detached from the trunk
+        // before either superblock stops naming that trunk.
+        let (trunk, pages) = self.read_free_trunk(trunk_id)?;
         let mut journaled = false;
         self.record_ownership(|wal| {
             journaled = wal.has_page_ownership_journal()?;
             Ok(())
         })?;
-        let evacuate = self
-            .evacuate_to_tail
-            .load(std::sync::atomic::Ordering::Acquire);
+        if !journaled {
+            return self
+                .allocate_unjournaled_trunk(freelist, trunk, &pages)
+                .map(Some);
+        }
+        self.record_ownership(|wal| wal.detach_free_pages(&pages))?;
+
+        freelist
+            .load_from_trunk(&trunk)
+            .map_err(|e| PagerError::InvalidDatabase(format!("Freelist: {}", e)))?;
+        freelist.sort_lowest_first_for_allocation();
+        let mut header = self.header_write()?;
+        header.freelist_head = freelist.trunk_head();
+        *self.header_dirty_lock()? = true;
+        drop(header);
+        // The consumed trunk itself becomes reusable. Forget its old
+        // allocator role durably before cache eviction can overwrite it.
+        // Keep the allocator locked so another allocator cannot race
+        // ahead of this fence. A failed fence leaves allocation stopped.
+        self.allocation_fence_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.complete_allocation_fence()?;
+        let next = freelist.next_in_memory_page().ok_or_else(|| {
+            PagerError::InvalidDatabase("Freelist empty after trunk load".to_string())
+        })?;
+        self.record_ownership(|wal| wal.reserve_pages(next, 1))?;
+        let id = freelist.allocate().ok_or_else(|| {
+            PagerError::InvalidDatabase("Freelist empty after trunk load".to_string())
+        })?;
+        self.allocation_reused
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(Some(id))
+    }
+
+    /// Take up to `max` pages from the free list without writing them. Call it
+    /// inside an ownership epoch and hold the pages there ([`Self::hold_pages`]),
+    /// so that a crash can't lose them (B-1000). Outside an epoch every page
+    /// costs a protected write of its trunk (B-982).
+    pub fn reserve_free_pages(&self, max: usize) -> Result<Vec<u32>, PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        self.ensure_writeback_available()?;
+        if self.config.read_only {
+            return Err(PagerError::ReadOnly);
+        }
         let mut taken = Vec::new();
-        if journaled || evacuate || self.batch_active()? {
+        if self.batch_active()? {
             return Ok(taken);
         }
         let mut freelist = self.freelist_write()?;
-        self.complete_allocation_fence()?;
         while taken.len() < max {
-            if let Some(id) = freelist.allocate() {
-                self.allocation_reused
-                    .store(true, std::sync::atomic::Ordering::Release);
-                taken.push(id);
-                continue;
-            }
-            let trunk_id = freelist.trunk_head();
-            if trunk_id == 0 {
+            let Some(id) = self.take_free_page(&mut freelist)? else {
                 break;
-            }
-            let wanted = max - taken.len();
-            match self.read_free_trunk(trunk_id).and_then(|(trunk, pages)| {
-                self.allocate_unjournaled_trunk(&mut freelist, trunk, &pages, wanted)
-            }) {
-                Ok(ids) => taken.extend(ids),
-                Err(error) => {
-                    freelist.free_batch(&taken);
-                    return Err(error);
-                }
-            }
+            };
+            // Forget what the page was before.
+            self.cache.remove(id);
+            taken.push(id);
         }
         Ok(taken)
     }
 
     /// Keep untouched free IDs reachable on disk when no ownership epoch can
-    /// recover a detached trunk. Removing IDs costs one protected page write;
+    /// recover a detached trunk. Removing one ID costs one protected page write;
     /// checkpoint/replay epochs retain their batched, journaled allocation path.
-    /// Removes at least one and at most `max` of `pages`.
     fn allocate_unjournaled_trunk(
         &self,
         freelist: &mut FreeList,
         mut trunk: Page,
         pages: &[u32],
-        max: usize,
-    ) -> Result<Vec<u32>, PagerError> {
-        // The last entry is the trunk itself, which holds the others.
-        let entries = pages.len() - 1;
-        let taken = &pages[..max.min(entries).max(1)];
-        for &id in taken {
-            self.record_ownership(|wal| wal.reserve_pages(id, 1))?;
-        }
-        if entries > 0 {
+    ) -> Result<u32, PagerError> {
+        let id = *pages
+            .first()
+            .expect("validated trunk includes its own page");
+        self.record_ownership(|wal| wal.reserve_pages(id, 1))?;
+        if pages.len() > 1 {
             let remaining =
-                u32::try_from(entries - taken.len()).expect("a validated trunk fits in one page");
+                u32::try_from(pages.len() - 2).expect("a validated trunk fits in one page");
             trunk.content_mut()[4..8].copy_from_slice(&remaining.to_le_bytes());
             trunk.update_checksum();
             self.cache.remove(trunk.page_id());
             self.write_pages_through_dwb(&[(trunk.page_id(), trunk)])?;
-            freelist.note_durable_trunk_allocation(
-                u32::try_from(taken.len()).expect("a validated trunk fits in one page"),
-                remaining,
-            );
+            freelist.note_durable_trunk_allocation(remaining);
         } else {
             // The empty trunk itself is the last available page. Fence both
             // superblocks before it can be overwritten as user data.
@@ -2053,11 +2028,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.allocation_fence_pending
                 .store(true, std::sync::atomic::Ordering::Release);
             self.complete_allocation_fence()?;
-            assert_eq!(freelist.allocate(), Some(taken[0]));
+            assert_eq!(freelist.allocate(), Some(id));
         }
         self.allocation_reused
             .store(true, std::sync::atomic::Ordering::Release);
-        Ok(taken.to_vec())
+        Ok(id)
     }
 
     /// Reserve a contiguous extent of vector pages.
@@ -2185,7 +2160,77 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .map_err(|_| PagerError::LockPoisoned)?;
         deferred.pending.extend(pages);
         deferred.published.extend(pages);
+        // The log can hold a row that names one of these pages. The host
+        // decides about all of them after the replay.
+        deferred.held.extend(pages);
         Ok(())
+    }
+
+    /// Note pages whose owner changes: a crash gives them back, a publication
+    /// does not.
+    ///
+    /// Until [`Self::name_pages`] or [`Self::release_pages`], every published
+    /// catalog lists them as pages to free, and none of them is freed. So the
+    /// file never has a page without an owner: new pages are held in the epoch
+    /// that takes them, old ones before their owner forgets them.
+    pub fn hold_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        let count = self.page_count()?;
+        let mut deferred = self
+            .deferred_reclamation
+            .lock()
+            .map_err(|_| PagerError::LockPoisoned)?;
+        let mut seen = std::collections::HashSet::with_capacity(pages.len());
+        if !deferred.enabled
+            || pages.iter().any(|id| {
+                *id < FIRST_ALLOCATABLE_PAGE
+                    || *id >= count
+                    || deferred.pending.contains(id)
+                    || !seen.insert(*id)
+            })
+        {
+            return Err(PagerError::InvalidDatabase("invalid held page".into()));
+        }
+        deferred.pending.extend(pages);
+        deferred.held.extend(pages);
+        Ok(())
+    }
+
+    /// These held pages have an owner on disk: a new one, or still the old one.
+    pub fn name_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        let mut deferred = self
+            .deferred_reclamation
+            .lock()
+            .map_err(|_| PagerError::LockPoisoned)?;
+        for id in pages {
+            if deferred.held.remove(id) {
+                deferred.pending.remove(id);
+                deferred.published.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Nobody needs these held pages. The next publications free them.
+    pub fn release_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        let mut deferred = self
+            .deferred_reclamation
+            .lock()
+            .map_err(|_| PagerError::LockPoisoned)?;
+        for id in pages {
+            deferred.held.remove(id);
+        }
+        Ok(())
+    }
+
+    pub fn held_pages(&self) -> Result<Vec<u32>, PagerError> {
+        let deferred = self
+            .deferred_reclamation
+            .lock()
+            .map_err(|_| PagerError::LockPoisoned)?;
+        Ok(deferred.held.iter().copied().collect())
     }
 
     /// The caller has durably published a catalog that retains `retained`

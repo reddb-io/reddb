@@ -2328,7 +2328,10 @@ pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
     TimeseriesBatchInterner, TimeseriesSeriesCache,
 };
-pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
+pub(crate) use table_projection::{
+    key as table_projection_key, pages as table_projection_pages, verify_table_projection,
+    KEY_PREFIX as TABLE_PROJECTION_PREFIX,
+};
 mod impl_tree;
 mod impl_vcs;
 mod index_columns;
@@ -2353,6 +2356,9 @@ mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;
 mod sealed_timeseries;
+pub(crate) use sealed_timeseries::{
+    pages as sealed_timeseries_pages, ARCHIVE_KEY_PREFIX as SEALED_TIMESERIES_PREFIX,
+};
 #[cfg(test)]
 mod startup_io_budget;
 #[cfg(test)]
