@@ -38,7 +38,7 @@ jobs:
       - run: rm -rf target/nextest
       - run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E "all()" || true
       - if: always()
-        run: sed -E 's/^(ORDER .*)$//' /tmp/lock-order.txt | sort | uniq -c | sort -rn | cut -c1-1500 | head -400
+        run: sort /tmp/lock-order.txt | uniq -c | sort -rn | cut -c1-1500 | head -400
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
