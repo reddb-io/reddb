@@ -1656,23 +1656,6 @@ impl UnifiedStore {
                         if let Some(hook) = BEFORE_THE_TREES_CHANGE.take() {
                             hook();
                         }
-                        // A lookup that knew the way to an index tree may have
-                        // come for it since they were counted. No other one can:
-                        // the base has a new revision, and the map of the trees
-                        // is locked.
-                        // Pairs with the fence between `upgrade` and the second look at
-                        // the revision in `RuntimeHashIndex`.
-                        std::sync::atomic::fence(Ordering::SeqCst);
-                        if !super::checkpoint_delta::readers_leave(|| {
-                            keys.secondary.values().any(|index| {
-                                Arc::strong_count(&index.tree) != 1
-                                    || index.tree.has_retirement_readers()
-                            })
-                        }) {
-                            return super::checkpoint_delta::declined_by_reader(
-                                "a reader holds an index tree",
-                            );
-                        }
                         let projecting = std::time::Instant::now();
                         let applied = self.apply_sparse_checkpoint_tree_with(
                             collection,
