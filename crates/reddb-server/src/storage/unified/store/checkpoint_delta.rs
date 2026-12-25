@@ -3095,7 +3095,14 @@ impl UnifiedStore {
 
     /// Bytes of WAL references kept for the next delta.
     fn row_references_limit(&self) -> usize {
-        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
+        static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let floor = *FLOOR.get_or_init(|| {
+            std::env::var("REDDB_EXPERIMENT_REFERENCES_MB")
+                .ok()
+                .and_then(|text| text.parse::<usize>().ok())
+                .map_or(ROW_REFERENCES_FLOOR_BYTES, |megabytes| megabytes << 20)
+        });
+        (self.checkpoint_rows_budget() / 2).max(floor)
     }
 
     /// The WAL records of rows recovery replayed, kept like those of rows
