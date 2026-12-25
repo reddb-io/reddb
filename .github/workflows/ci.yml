@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  quick:
-    name: Branches on replicas
+  all0:
+    name: Lock order on new main, all server tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 39e00d5bd27259fe043b7d440d34b03adb422ea1
+          ref: 2f2fe68a7022b2d96b466c74e46c84c370bdb53e
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -39,9 +39,9 @@ jobs:
       - run: rm -rf target/nextest
       - name: Tests
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(vcs) | test(branch) | test(merge) | test(replica) | test(logical) | test(versioned) | test(reset)'
-  clippy:
-    name: Branches on replicas, Clippy
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server 
+  clippy0:
+    name: Lock order on new main, Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -49,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 39e00d5bd27259fe043b7d440d34b03adb422ea1
+          ref: 2f2fe68a7022b2d96b466c74e46c84c370bdb53e
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
