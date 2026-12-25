@@ -9,6 +9,7 @@ env:
   CARGO_TERM_COLOR: never
   RUST_MIN_STACK: 8388608
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+jobs:
   why:
     name: After a load, one scenario
     runs-on: ubuntu-24.04
