@@ -370,6 +370,78 @@ fn statements_do_not_wait_while_a_long_delta_goes_into_its_base() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// The references of all passes together reached their limit, and every writer
+/// waited for the last pass.
+#[test]
+fn a_pass_gives_back_the_log_references_of_its_rows() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = open(&directory.path().join("slices.rdb"));
+    let mut workload = Workload {
+        store: Some(store.clone()),
+        rows: BTreeMap::new(),
+    };
+    workload.sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
+    workload.insert(0..40_000);
+    store.checkpoint().expect("first checkpoint");
+    workload.add(0..5_000, 100);
+    // Kept out of the base until the checkpoint after its COMMIT.
+    set_current_connection_id(911);
+    workload.sql("BEGIN");
+    workload.sql("UPDATE scores SET score = score + 7000 WHERE id >= 100 AND id < 110");
+    clear_current_connection_id();
+    let paged = store.db().store();
+    let listed = paged.row_references_for_test();
+    assert!(listed >= 5_000, "{listed}");
+    let workload = Arc::new(Mutex::new(workload));
+    let gaps = Arc::new(AtomicUsize::new(0));
+    // How many references there are in each gap.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook = {
+        let (workload, paged) = (Arc::clone(&workload), Arc::clone(&paged));
+        let (gaps, seen) = (Arc::clone(&gaps), Arc::clone(&seen));
+        move || {
+            let gap = gaps.fetch_add(1, Ordering::AcqRel);
+            seen.lock()
+                .expect("references")
+                .push(paged.row_references_for_test());
+            if gap != 2 {
+                return;
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut workload = workload.lock().expect("workload");
+                    // Written already, still to come, and not in the list.
+                    workload.add(0..50, 1_000);
+                    workload.add(4_900..4_950, 1_000);
+                    workload.add(20_000..21_000, 100);
+                });
+            });
+        }
+    };
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    take_republished_collections();
+    store.checkpoint().expect("checkpoint in slices");
+    super::checkpoint_slices::BETWEEN_SLICES.with(|slot| slot.borrow_mut().take());
+    let seen = seen.lock().expect("references").clone();
+    let most = *seen.iter().max().expect("a gap");
+    let last = *seen.last().expect("a gap");
+    assert!(most > listed, "{listed} listed, {seen:?}");
+    assert!(last <= most - listed / 2, "{listed} listed, {seen:?}");
+    // The rows that changed again were a delta: none of them lost its record.
+    assert_eq!(take_republished_collections(), Vec::<String>::new());
+    let mut workload = workload.lock().expect("workload");
+    set_current_connection_id(911);
+    workload.sql("COMMIT");
+    clear_current_connection_id();
+    for (_, score) in workload.rows.range_mut(100..110) {
+        *score += 7_000;
+    }
+    store.checkpoint().expect("the checkpoint after it");
+    assert_eq!(take_republished_collections(), Vec::<String>::new());
+    check(&store, &workload.rows, "after the checkpoint");
+    store.graceful_shutdown(false).expect("shutdown");
+}
+
 /// The rows of the list go into the base. An `INSERT` counted them with those
 /// behind them, and waited for a pass although there was room.
 #[test]

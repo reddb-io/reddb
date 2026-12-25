@@ -40,6 +40,8 @@ const PAUSE_SHARE_MIN: f64 = 1.0 / 16.0;
 /// Left alone they grew long, and one slice wrote them all with the writers
 /// stopped.
 const IMAGES_WRITTEN_FROM: u64 = 1024 * 1024;
+/// Rows whose WAL references go at once, with the writers stopped.
+const REFERENCES_AT_ONCE: usize = 4_096;
 /// How long a slice waits, with the writers stopped, for a reader of the base.
 const READER_WAIT: Duration = Duration::from_millis(2);
 /// How long the slices try again, with the writers running, before the
@@ -260,9 +262,11 @@ impl UnifiedStore {
             let pause = held.mul_f64(share).clamp(PAUSE_MIN, PAUSE_MAX);
             std::thread::sleep(pause.saturating_sub(resumed.elapsed()));
         }
+        let kept: HashSet<EntityId> = deferred.iter().copied().collect();
         if !self.record_sliced_delta(name, manager, &delta, deferred) {
             return Ok(None);
         }
+        self.forget_written_references(name, manager, &delta.rows, &kept, &mut changed);
         tracing::debug!(
             collection = %name,
             rows = delta.rows.len(),
@@ -489,6 +493,41 @@ impl UnifiedStore {
                 SliceOutcome::Stopped(declined.map_or("the delta was refused", |d| d.reason))
             }
         })
+    }
+
+    /// Give back the WAL references of a pass that is in the base. Kept until
+    /// the checkpoint ended, those of all its passes together reached their
+    /// limit, and every writer stood still until the last pass was written: up
+    /// to two seconds beside large UPDATEs.
+    ///
+    /// Not before the version starts at the list: if the slices end early, the
+    /// checkpoint takes the whole delta, and needs all of them. A row that
+    /// changed since, and one an open transaction keeps out, belongs to the
+    /// next delta and keeps its own.
+    fn forget_written_references(
+        &self,
+        name: &str,
+        manager: &Arc<SegmentManager>,
+        written: &[EntityId],
+        kept: &HashSet<EntityId>,
+        changed: &mut ChangedSince,
+    ) {
+        for rows in written.chunks(REFERENCES_AT_ONCE) {
+            // A writer journals its rows before it logs them, and logs them
+            // under this lock.
+            let _publication = self.lock_publication_for_pages();
+            let Some(newer) = manager.checkpoint_mutations_since(&changed.revisions) else {
+                return;
+            };
+            changed.rows.extend(newer);
+            changed.revisions = manager.checkpoint_revisions();
+            self.forget_row_references(
+                name,
+                rows.iter()
+                    .filter(|id| !kept.contains(id) && !changed.rows.contains(id))
+                    .copied(),
+            );
+        }
     }
 
     /// The base has the listed delta, all but what changed since and

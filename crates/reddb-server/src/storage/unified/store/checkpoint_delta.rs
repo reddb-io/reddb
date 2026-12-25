@@ -2451,7 +2451,8 @@ impl UnifiedStore {
     /// them instead of 4.2, and saves a checkpoint that held every writer for
     /// 5.6 while it copied the table.
     ///
-    /// Never for a statement whose rows the next delta has room for. It holds
+    /// Never for a statement whose rows the next delta has room for, up to about
+    /// 60,000 of a table with few indexes (`announced_rows_limit`). It holds
     /// the locks of its table here, so nobody else writes to it until the
     /// checkpoint ends: beside UPDATEs of 10,000 rows, others waited for a
     /// third of the time. The worker takes that delta after the statement.
@@ -3595,6 +3596,23 @@ impl UnifiedStore {
     fn row_references_planned(&self) -> usize {
         (self.checkpoint_rows_budget() / 2)
             .max(self.delta_rows_planned() * ROW_REFERENCES_PLANNED_BYTES_PER_ROW)
+    }
+
+    /// Give back the WAL references of rows that are in the base.
+    pub(super) fn forget_row_references(
+        &self,
+        collection: &str,
+        rows: impl Iterator<Item = EntityId>,
+    ) {
+        self.checkpoint_durable_rows
+            .write()
+            .references
+            .forget_rows(collection, rows);
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_references_for_test(&self) -> usize {
+        self.checkpoint_durable_rows.read().references.row_count()
     }
 
     /// Bytes of WAL references kept for the next delta.
