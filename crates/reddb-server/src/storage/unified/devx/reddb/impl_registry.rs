@@ -1646,9 +1646,13 @@ impl RedDB {
             return Err("database path is not available".into());
         };
 
+        // The copy has no WAL. A checkpoint that goes on behind the fence
+        // changes pages of the file in place, and only the WAL can undo that.
+        let _publication = self.store.lock_publication_for_pages();
         self.flush()?;
+        #[cfg(test)]
+        self.store.pause_for_test("export");
 
-        let _publication = self.store.vault_publication_lock.lock();
         let mut metadata = match self.load_or_bootstrap_physical_metadata(true) {
             Ok(metadata) => metadata,
             Err(_)
