@@ -825,9 +825,13 @@ mod tests {
             crate::api::RedDBOptions::in_memory().with_memory_budget(256 * MIB),
         )
         .unwrap();
-        runtime.execute_query("CREATE TABLE t (id INTEGER)").unwrap();
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .unwrap();
         for part in 0..50 {
-            let rows: Vec<_> = (0..1000).map(|i| format!("({})", part * 1000 + i)).collect();
+            let rows: Vec<_> = (0..1000)
+                .map(|i| format!("({})", part * 1000 + i))
+                .collect();
             runtime
                 .execute_query(&format!("INSERT INTO t (id) VALUES {}", rows.join(",")))
                 .unwrap();
