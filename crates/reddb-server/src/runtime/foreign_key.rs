@@ -12,6 +12,31 @@ pub(super) use touched::TouchedKeys;
 thread_local! {
     /// Rows that the checks of this thread have read to find keys.
     static ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Runs once, when this thread reaches the point.
+    static PAUSE: std::cell::Cell<Option<(PausePoint, Box<dyn FnOnce()>)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PausePoint {
+    /// `COMMIT` has begun and doesn't hold the publication fence yet.
+    BeforeFence,
+    /// The keys are checked and the fence is still held.
+    Checked,
+}
+
+#[cfg(test)]
+fn pause_at_next(point: PausePoint, then: impl FnOnce() + 'static) {
+    PAUSE.set(Some((point, Box::new(then))));
+}
+
+#[cfg(test)]
+pub(super) fn reached(point: PausePoint) {
+    match PAUSE.take() {
+        Some((wanted, then)) if wanted == point => then(),
+        other => PAUSE.set(other),
+    }
 }
 
 fn row_read() {
@@ -594,7 +619,11 @@ fn reference_key(
 }
 
 #[cfg(test)]
+mod races;
+#[cfg(test)]
 mod reads;
+#[cfg(test)]
+mod rules;
 
 #[cfg(test)]
 mod tests {

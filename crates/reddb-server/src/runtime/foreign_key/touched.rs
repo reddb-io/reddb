@@ -226,6 +226,8 @@ impl RedDBRuntime {
         for change in changes {
             self.check_key_change(table, change, &removed, &view)?;
         }
+        #[cfg(test)]
+        reached(PausePoint::Checked);
         Ok(())
     }
 
@@ -298,6 +300,8 @@ impl RedDBRuntime {
                 return Err(violation(child, key));
             }
         }
+        #[cfg(test)]
+        reached(PausePoint::Checked);
         Ok(())
     }
 
@@ -390,6 +394,11 @@ impl RedDBRuntime {
         let (mut view, retention) = self.native_read_snapshot()?;
         view.snapshot = self.snapshot_manager().fresh_read_snapshot();
         view.own_xids = self.own_transaction_xids();
+        // The view hides writers that are not done, and nothing else. An index
+        // answers for such a view, together with the list of closed rows.
+        let hides = view.manager.snapshot_hides_real_writers(&view.snapshot);
+        view.requires_index_fallback = hides || !view.own_xids.is_empty();
+        view.hidden_writers_only = hides && view.own_xids.is_empty();
         Ok((view, retention))
     }
 
