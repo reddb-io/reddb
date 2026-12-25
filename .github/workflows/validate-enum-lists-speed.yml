@@ -1,0 +1,46 @@
+name: Validate enum lists, speed
+on:
+  push:
+    branches: [validate/enum-lists-speed]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  speed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - name: Build both
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/red"
+          cp .github/speed/pairs.py "$RUNNER_TEMP/red/"
+          git checkout -q --detach 2a0a453062e9bd653967f8c21b677a4aba59b333
+          cargo build --locked --release --bin red
+          cp target/release/red "$RUNNER_TEMP/red/main"
+          git checkout -q --detach 6afbb4dbb5e0bd88542dac652520769f4b18322c
+          cargo build --locked --release --bin red
+          cp target/release/red "$RUNNER_TEMP/red/branch"
+          cmp "$RUNNER_TEMP/red/main" "$RUNNER_TEMP/red/branch" && exit 1
+          ls -l "$RUNNER_TEMP/red"
+      - name: Six pairs
+        shell: bash
+        run: |
+          pgbench=$(ls /usr/lib/postgresql/*/bin/pgbench | tail -1)
+          "$pgbench" --version
+          nproc
+          python3 "$RUNNER_TEMP/red/pairs.py" "$RUNNER_TEMP/red/main" "$RUNNER_TEMP/red/branch" 6 "$pgbench"
