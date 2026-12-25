@@ -17,6 +17,8 @@ pub struct ProbabilisticStore {
     /// Sketches whose stored row is missing or older than what is above. The
     /// next checkpoint writes them.
     pub(crate) unsaved: Mutex<BTreeSet<(u8, String)>>,
+    /// The first change in the log that the start could not apply.
+    pub(crate) left_out: Mutex<Option<String>>,
 }
 
 impl ProbabilisticStore {
@@ -26,6 +28,7 @@ impl ProbabilisticStore {
             sketches: RwLock::new(HashMap::new()),
             filters: RwLock::new(HashMap::new()),
             unsaved: Mutex::new(BTreeSet::new()),
+            left_out: Mutex::new(None),
         }
     }
 

@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 fn primary(directory: &tempfile::TempDir) -> RedDBRuntime {
     // The files of a server, not the single one of an embedded database.
     let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
-        .with_memory_budget(64 * 1024 * 1024)
-        .with_bounded_disk_residency(true)
+        .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+        .expect("profile")
         .with_replication(crate::replication::ReplicationConfig::primary());
     RedDBRuntime::with_options(options).expect("primary")
 }

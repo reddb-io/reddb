@@ -1127,11 +1127,10 @@ impl RedDBRuntime {
             if matches!(operation, PROB_WAL_OP_ADD | PROB_WAL_OP_DELETE) && !present {
                 // Older versions removed the row of a sketch before they wrote
                 // the new one. One lost sketch must not keep all the rest away.
-                tracing::error!(
-                    sketch = %name,
-                    kind = prob_kind_tag_for_wal_kind(kind).unwrap_or("unknown"),
-                    "a change in the log belongs to a sketch that is not stored; the change is left out"
-                );
+                let kind = prob_kind_tag_for_wal_kind(kind).unwrap_or("unknown");
+                self.leave_out_sketch_change(format!(
+                    "probabilistic WAL mutation has no base state for {kind} '{name}'"
+                ));
                 continue;
             }
             if operation == PROB_WAL_OP_DROP && !operands.is_empty() {
@@ -1145,11 +1144,25 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// A start goes on without a change that it cannot apply.
+    fn leave_out_sketch_change(&self, reason: String) {
+        tracing::error!(%reason, "a change of a sketch in the log is left out");
+        self.inner
+            .probabilistic
+            .left_out
+            .lock()
+            .get_or_insert(reason);
+    }
+
     /// Materialize runtime-owned WAL state on an isolated offline recovery copy.
+    /// It must not report success for a copy that lacks a change.
     pub(crate) fn persist_offline_probabilistic_recovery(
         &self,
         deltas: Vec<(u8, u8, String, Vec<Vec<u8>>)>,
     ) -> RedDBResult<()> {
+        if let Some(reason) = self.inner.probabilistic.left_out.lock().take() {
+            return Err(RedDBError::Internal(reason));
+        }
         let mut touched = std::collections::BTreeSet::new();
         for (kind, _, name, _) in deltas {
             if !matches!(
@@ -1257,10 +1270,9 @@ impl RedDBRuntime {
                     // In older versions a refused element left the filter
                     // changed, so their log can hold one element too many.
                     if !filter.insert(&element) {
-                        tracing::error!(
-                            filter = %name,
-                            "the filter is full; an element in the log is left out"
-                        );
+                        self.leave_out_sketch_change(format!(
+                            "probabilistic WAL adds an element to the full filter '{name}'"
+                        ));
                     }
                 }
             }
@@ -2542,9 +2554,10 @@ mod recovery_tests {
     }
 
     fn options_in(directory: &tempfile::TempDir) -> RedDBOptions {
+        // The files of a server, not the single one of an embedded database.
         RedDBOptions::persistent(directory.path().join("data.rdb"))
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true)
+            .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile")
     }
 
     fn answers(runtime: &RedDBRuntime) -> [String; 3] {
