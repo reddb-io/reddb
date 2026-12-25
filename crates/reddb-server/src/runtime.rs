@@ -2260,6 +2260,7 @@ mod row_reservation;
 mod rows_after_begin_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
+mod subquery_tables;
 mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
