@@ -1,0 +1,44 @@
+name: Validate joined views
+on:
+  push:
+    branches: [validate/joined-view]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - name: Repair, first
+        run: cargo test --locked --no-fail-fast -p reddb-io-server --test joined_view_in_subquery --test view_select --test view_joins_and_writes --test join_subqueries --test grouped_subqueries --test subqueries_over_documents --test subquery_parser --test denied_columns --test row_policy_subquery --test sql_result_parity
+      - name: Repair, format and lint
+        if: always()
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --bin red -- -D warnings
+      - name: Build
+        if: success()
+        run: cargo build --locked --bin red
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: success()
+        with:
+          name: red
+          path: target/debug/red
+          retention-days: 3
