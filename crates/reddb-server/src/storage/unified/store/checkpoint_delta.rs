@@ -519,6 +519,22 @@ const MEMORY_FOR_A_CHANGE_OF_A_COPY: u64 = 512;
 
 /// The longest a statement waits so that the copy of its table gets ahead.
 pub(super) const COPY_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+/// One with many rows waits for each of them. Four clients that load 20,000
+/// rows in a statement write 260,000 rows a second, more than a copy does, and
+/// 100 milliseconds of each changed nothing: the memory was used up first, and
+/// a checkpoint copied all with every writer waiting, for 57 seconds.
+const COPY_WAIT_FOR_A_ROW: std::time::Duration = std::time::Duration::from_micros(50);
+const COPY_WAIT_FOR_ROWS_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The longest a statement with so many rows waits for a copy to get ahead.
+pub(crate) fn copy_wait_for_rows(rows: usize) -> std::time::Duration {
+    u32::try_from(rows)
+        .ok()
+        .and_then(|rows| COPY_WAIT_FOR_A_ROW.checked_mul(rows))
+        .map_or(COPY_WAIT_FOR_ROWS_MAX, |wait| {
+            wait.min(COPY_WAIT_FOR_ROWS_MAX)
+        })
+}
 
 /// A collection that is being copied beside its writers.
 struct RunningCopy {
@@ -676,6 +692,13 @@ pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
 }
 
 impl VolumeDeltaTelemetry {
+    fn note_copy_wait(&mut self, waited: std::time::Duration) {
+        let waited_us = waited.as_micros() as u64;
+        self.copy_waits += 1;
+        self.copy_wait_us_max = self.copy_wait_us_max.max(waited_us);
+        self.copy_wait_us_total += waited_us;
+    }
+
     fn note_headroom_wait(&mut self, waited: std::time::Duration) {
         let waited_ms = waited.as_millis() as u64;
         self.handoff_headroom_wait_ms_max = self.handoff_headroom_wait_ms_max.max(waited_ms);
@@ -751,14 +774,19 @@ impl VolumeDeltaCoordinator {
 
     /// Let a statement that is about to write wait for the copy of its table,
     /// if that would not keep up otherwise. Call it with no lock held.
-    fn wait_for_slow_copies(&self, touches: impl Fn(&str) -> bool, max_wait: std::time::Duration) {
+    fn wait_for_slow_copies(
+        &self,
+        touches: impl Fn(&str) -> bool,
+        rows: usize,
+        max_wait: std::time::Duration,
+    ) {
         let thread = std::thread::current().id();
         let mut state = self.state.lock();
         let slow: Vec<(u64, std::time::Duration)> = state
             .staging_first_pubs
             .iter()
             .filter(|(_, copy)| copy.thread != thread)
-            .map(|(id, copy)| (*id, copy.wait().min(max_wait)))
+            .map(|(id, copy)| (*id, copy.wait()))
             .filter(|(id, wait)| {
                 !wait.is_zero() && touches(&state.staging_first_pubs[id].collection)
             })
@@ -766,6 +794,7 @@ impl VolumeDeltaCoordinator {
         let Some(wait) = slow.iter().map(|(_, wait)| *wait).max() else {
             return;
         };
+        let wait = wait.max(copy_wait_for_rows(rows)).min(max_wait);
         let started = std::time::Instant::now();
         let deadline = started + wait;
         let asks = |state: &VolumeDeltaTracker| {
@@ -777,10 +806,7 @@ impl VolumeDeltaCoordinator {
             })
         };
         while asks(&state) && !self.changed.wait_until(&mut state, deadline).timed_out() {}
-        let waited_us = started.elapsed().as_micros() as u64;
-        state.telemetry.copy_waits += 1;
-        state.telemetry.copy_wait_us_max = state.telemetry.copy_wait_us_max.max(waited_us);
-        state.telemetry.copy_wait_us_total += waited_us;
+        state.telemetry.note_copy_wait(started.elapsed());
     }
 
     fn copies_elsewhere(state: &VolumeDeltaTracker) -> bool {
@@ -794,6 +820,31 @@ impl VolumeDeltaCoordinator {
     /// Whether another thread copies a collection, or publishes the copy.
     pub(super) fn copy_in_progress(&self) -> bool {
         self.has_in_flight_staging() && Self::copies_elsewhere(&self.state.lock())
+    }
+
+    fn expects_a_copy(state: &VolumeDeltaTracker) -> bool {
+        !state.copied.is_empty() || Self::copies_elsewhere(state)
+    }
+
+    /// The same, or whether the background worker was asked for one.
+    pub(super) fn copy_expected(&self) -> bool {
+        (self.has_in_flight() || self.has_in_flight_staging())
+            && Self::expects_a_copy(&self.state.lock())
+    }
+
+    /// Wait until no copy is expected any more. False if one still is after
+    /// `max_wait`.
+    pub(super) fn wait_for_expected_copies(&self, max_wait: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
+        let deadline = started + max_wait;
+        let mut state = self.state.lock();
+        while Self::expects_a_copy(&state)
+            && !self.changed.wait_until(&mut state, deadline).timed_out()
+        {}
+        if !max_wait.is_zero() {
+            state.telemetry.note_copy_wait(started.elapsed());
+        }
+        !Self::expects_a_copy(&state)
     }
 
     /// Wait until no other thread copies a collection. False if one still does
@@ -2216,7 +2267,7 @@ impl UnifiedStore {
 
     /// Whether a checkpoint taken now, without anything prepared, would copy
     /// more than `ROWS_COPIED_IN_HOLD_MAX` rows of all collections together.
-    fn copies_much_in_hold(&self) -> bool {
+    pub(crate) fn copies_much_in_hold(&self) -> bool {
         let mut changed: Vec<(u64, String, Arc<SegmentManager>)> = self
             .resident
             .collections
@@ -2243,6 +2294,38 @@ impl UnifiedStore {
                 copied += rows;
             }
             copied > ROWS_COPIED_IN_HOLD_MAX
+        })
+    }
+
+    /// With little memory left, the collection to ask the background worker
+    /// for, if a checkpoint taken by a statement would copy many rows with
+    /// every writer waiting.
+    pub(crate) fn collection_to_copy_for_memory(&self) -> Option<VolumeCheckpointTrigger<'_>> {
+        self.pager.as_ref()?;
+        self.config.resident_memory_bytes_max?;
+        if !self.copies_much_in_hold() {
+            return None;
+        }
+        let collections: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        let (collection, _) = collections
+            .into_iter()
+            .filter(|(name, manager)| self.checkpoint_mutations(name, manager) > 0)
+            .max_by_key(|(_, manager)| manager.count())?;
+        Some(VolumeCheckpointTrigger {
+            store: self,
+            collection,
+            first_publication: false,
+            pending_rows: 0,
+            headroom_critical: false,
+            copies: true,
+            started: false,
+            handed_off: false,
         })
     }
 
@@ -2385,6 +2468,16 @@ impl UnifiedStore {
     /// Whether another thread copies a collection, or publishes the copy.
     pub(crate) fn copy_in_progress(&self) -> bool {
         self.volume_deltas.copy_in_progress()
+    }
+
+    /// See [`VolumeDeltaCoordinator::copy_expected`].
+    pub(crate) fn copy_expected(&self) -> bool {
+        self.volume_deltas.copy_expected()
+    }
+
+    /// See [`VolumeDeltaCoordinator::wait_for_expected_copies`].
+    pub(crate) fn wait_for_expected_copies(&self, max_wait: std::time::Duration) -> bool {
+        self.volume_deltas.wait_for_expected_copies(max_wait)
     }
 
     /// See [`VolumeDeltaCoordinator::wait_for_copies`].
@@ -2723,6 +2816,7 @@ impl UnifiedStore {
     pub(crate) fn pace_in_flight_volume_deltas(
         &self,
         touches: impl Fn(&str) -> bool,
+        rows: usize,
         max_wait: std::time::Duration,
     ) {
         if self.volume_deltas.has_in_flight() {
@@ -2756,7 +2850,8 @@ impl UnifiedStore {
             }
         }
         if self.volume_deltas.has_in_flight_staging() {
-            self.volume_deltas.wait_for_slow_copies(&touches, max_wait);
+            self.volume_deltas
+                .wait_for_slow_copies(&touches, rows, max_wait);
         }
     }
 
@@ -4643,9 +4738,13 @@ mod tests {
                 let waits = || store.volume_delta_telemetry().handoff_headroom_waits;
                 let before = waits();
                 // A zero timeout records entry into the real wait without relying on a clock.
-                store.pace_in_flight_volume_deltas(|n| n == "unrelated", std::time::Duration::ZERO);
+                store.pace_in_flight_volume_deltas(
+                    |n| n == "unrelated",
+                    1,
+                    std::time::Duration::ZERO,
+                );
                 assert_eq!(waits(), before);
-                store.pace_in_flight_volume_deltas(|n| n == name, std::time::Duration::ZERO);
+                store.pace_in_flight_volume_deltas(|n| n == name, 1, std::time::Duration::ZERO);
                 assert_eq!(
                     waits() - before,
                     u64::from(critical),
@@ -4660,7 +4759,7 @@ mod tests {
                         .unwrap()
                         .deferred_rows
                         .take();
-                    store.pace_in_flight_volume_deltas(|n| n == name, std::time::Duration::ZERO);
+                    store.pace_in_flight_volume_deltas(|n| n == name, 1, std::time::Duration::ZERO);
                     assert_eq!(waits() - before, 1);
                     store
                         .checkpoint_versions
