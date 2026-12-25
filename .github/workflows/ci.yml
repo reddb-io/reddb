@@ -71,11 +71,11 @@ jobs:
           options=(--binary bin/red --kills "$KILLS" --dir out)
           [ -z "$SEED" ] || options+=(--seed "$SEED")
           case "$CASE" in
-            *power|*no-fsync) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
+            *power*|*pages*|*no-fsync) sudo modprobe dm-flakey || { sudo apt-get update -q && sudo apt-get install -yq "linux-modules-extra-$(uname -r)" && sudo modprobe dm-flakey; } ;;
           esac
           case "$CASE" in
             load-*) options+=(--case "${CASE#load-}" --seconds 30) ;;
-            large*) options+=(--case "$CASE" --rows "${ROWS:-270000}") ;;
+            large*) options+=(--case "${CASE%[0-9]}" --rows "${ROWS:-270000}") ;;
             control-async) options+=(--case plain --env REDDB_DURABILITY=async --must-find --enough 1) ;;
             control-no-fsync)
               printf '#include <unistd.h>\nint fsync(int f){return 0;}\nint fdatasync(int f){return 0;}\nint sync_file_range(int f,long a,long b,unsigned c){return 0;}\n' > no.c

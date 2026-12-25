@@ -14,13 +14,15 @@ clients read meanwhile. After each kill:
   - a replica has the same rows as its primary.
 `big` has 200,000 rows and 8 clients, so that kills fall into long checkpoints.
 `large` kills during and after one INSERT … SELECT of --rows times 1 KB.
-`power`, `big-power` and `large-power` also throw away what the program hadn't forced to the disk. They need root
-and a Linux kernel with device-mapper. The other cases only end the process, so a
+`power`, `big-power` and `large-power` also throw away what the program hadn't forced to the disk. `pages`, `big-pages` and `large-pages` do that too, but keep some of those 4 KB pages, as
+a disk may that writes them in any order. These six need root and a Linux kernel
+with device-mapper. The other cases only end the process, so a
 missing fsync stays unnoticed there.
 Nothing is built, and only servers started here are stopped.
 """
 import argparse
 import collections
+import ctypes
 import http.client
 import json
 import multiprocessing
@@ -656,7 +658,8 @@ def root(*command):
 class Disk:
     """A small disk of its own that can lose its power."""
 
-    def __init__(self, work):
+    def __init__(self, work, pages, rng):
+        self.pages, self.rng = pages, rng
         self.image, self.folder, self.name = work / "disk.img", work / "disk", f"crash{os.getpid()}"
         self.device = f"/dev/mapper/{self.name}"
         self.folder.mkdir()
@@ -684,8 +687,24 @@ class Disk:
         root("dmsetup", "load", self.name, "--table", table)
         root("dmsetup", "resume", self.name)
 
+    def some_pages(self):
+        """The disk had written some of the pages that nobody forced, in no order."""
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.sync_file_range.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+        for path in sorted(self.folder.rglob("*")):
+            share = self.rng.choice([0, 0.3, 0.7, 0.95])
+            if not share or not path.is_file() or path.is_symlink():
+                continue
+            with open(path, "rb") as file:
+                for at in range(0, os.fstat(file.fileno()).st_size, 4096):
+                    # 1 + 2 + 4: wait, write, wait. Only these bytes, no metadata.
+                    if self.rng.random() < share and libc.sync_file_range(file.fileno(), at, 4096, 7):
+                        raise OSError(ctypes.get_errno(), f"sync_file_range of {path}")
+
     def cut(self):
         """The process is dead already, so no confirmed write can fall into the gap."""
+        if self.pages:
+            self.some_pages()
         self.table(self.down)
         root("umount", str(self.folder))
         root("blockdev", "--flushbufs", self.device)
@@ -1072,7 +1091,7 @@ class Main:
             here, there = multiprocessing.Pipe()
             multiprocessing.Process(target=worker, args=(there, self.stop), daemon=True).start()
             self.pipes.append(here)
-        self.disk = Disk(self.work) if options.case.endswith("power") else None
+        self.disk = Disk(self.work, options.case.endswith("pages"), self.rng) if options.case.endswith(("power", "pages")) else None
 
     def problem(self, kind, text):
         self.problems.append({"kind": kind, "round": self.round, "text": text})
@@ -1370,7 +1389,8 @@ class Main:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", required=True)
-    parser.add_argument("--case", choices=["plain", "login", "replica", "power", "big", "big-power", "large", "large-power"], default="plain")
+    parser.add_argument("--case", choices=["plain", "login", "replica", "power", "big", "big-power", "large", "large-power",
+                                           "pages", "big-pages", "large-pages"], default="plain")
     parser.add_argument("--kills", type=int, default=100)
     parser.add_argument("--seed", type=int, default=random.SystemRandom().randrange(1 << 31))
     parser.add_argument("--dir", default="crash-safety")
