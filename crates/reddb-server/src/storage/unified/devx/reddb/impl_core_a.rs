@@ -76,6 +76,13 @@ fn store_config_from_options(
     } else if options.automatic_disk_residency && options.supports_disk_residency() {
         config.automatic_resident_bytes = Some(arena);
     }
+    if options.replication.role != crate::replication::ReplicationRole::Standalone {
+        // All rows stay in memory. Small segments grow and lose their deleted
+        // rows with little memory of their own; to merge them would need a
+        // second copy of the rows.
+        config.manager_config.seal_between_batches = true;
+        config.manager_config.max_sealed_segments = usize::MAX;
+    }
 
     let mut group_commit = config.group_commit;
     if let Ok(value) = std::env::var("REDDB_DURABILITY") {

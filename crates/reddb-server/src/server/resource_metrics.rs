@@ -211,6 +211,52 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         utilization
     );
 
+    if let Some(line) = runtime.memory_line() {
+        for (name, kind, help, value) in [
+            (
+                "real_bytes",
+                "gauge",
+                "Memory in use without file pages, as the system counts it.",
+                line.used,
+            ),
+            (
+                "limit_bytes",
+                "gauge",
+                "Memory that the system allows.",
+                line.limit,
+            ),
+            (
+                "write_line_bytes",
+                "gauge",
+                "New rows, updates and indexes are refused from here on.",
+                line.line,
+            ),
+            (
+                "writes_refused",
+                "gauge",
+                "1 while new rows, updates and indexes are refused.",
+                u64::from(line.refuses),
+            ),
+            (
+                "writes_refused_total",
+                "counter",
+                "Statements refused at the memory line.",
+                line.refused_total,
+            ),
+            (
+                "restart_bytes",
+                "gauge",
+                "Memory that the next start may need.",
+                line.restart_may_need,
+            ),
+        ] {
+            let name = format!("reddb_resource_memory_{name}");
+            let _ = writeln!(body, "# HELP {name} {help}");
+            let _ = writeln!(body, "# TYPE {name} {kind}");
+            let _ = writeln!(body, "{name} {value}");
+        }
+    }
+
     let pools = accounting.snapshot();
     let _ = writeln!(
         body,
