@@ -456,12 +456,13 @@ fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
         );
         patch_payload(&runtime, id, "small").expect("shrink");
         assert!(
-            manager.resident_bytes() < grown,
-            "in-place payload was released"
+            manager.resident_bytes() >= grown,
+            "sealed={sealed}: an older transaction can still read the large version"
         );
+        runtime.execute_query("VACUUM growth").expect("vacuum");
         assert!(
-            manager.resident_bytes() > before,
-            "zone bounds still retain the larger payload"
+            manager.resident_bytes() < grown,
+            "sealed={sealed}: the large version was released"
         );
     }
 }

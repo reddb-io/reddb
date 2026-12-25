@@ -1455,13 +1455,18 @@ fn shared_mutation_guard_allows_other_writers_and_unrelated_ddl() {
             .expect("first mutation");
     });
     assert_new_key(&runtime, "mutation_lookup");
-    assert_eq!(
-        runtime
-            .index_store_ref()
-            .hash_lookup(COLLECTION, "mutation_lookup", &4i64.to_le_bytes())
-            .expect("second updated key"),
-        vec![second_id]
-    );
+    // The entry leads to the new version of the second row.
+    let found: Vec<_> = runtime
+        .index_store_ref()
+        .hash_lookup(COLLECTION, "mutation_lookup", &4i64.to_le_bytes())
+        .expect("second updated key")
+        .into_iter()
+        .map(|id| {
+            let row = runtime.db().store().get(COLLECTION, id);
+            row.expect("indexed version").logical_id()
+        })
+        .collect();
+    assert_eq!(found, vec![second_id]);
 }
 
 #[test]
