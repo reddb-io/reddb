@@ -149,7 +149,25 @@ impl PreparedBulkWalAction {
 pub(super) struct CheckpointWalBatch {
     rows: Vec<CheckpointWalRow>,
     bytes: usize,
-    incomplete: bool,
+    unlisted: Unlisted,
+}
+
+/// The collections whose changed rows a batch does not list. What was known
+/// about their rows before is out of date.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Unlisted {
+    #[default]
+    Nothing,
+    /// Too many rows for the list. These are all collections of the commit,
+    /// and the batch has no rows.
+    Collections(std::collections::BTreeSet<String>),
+    /// The commit could not be read.
+    Everything,
+}
+
+/// What the list takes of the memory for one row, roughly.
+fn row_reference_bytes(collection: &str) -> usize {
+    collection.len().saturating_add(192)
 }
 
 impl CheckpointWalBatch {
@@ -161,7 +179,7 @@ impl CheckpointWalBatch {
     ) -> std::io::Result<(Vec<u8>, Self)> {
         let mut batch = Self::default();
         if actions.len() > ROW_REFERENCES_MAX {
-            batch.incomplete = true;
+            batch.list_only_collections();
         }
         let bytes = reddb_file::encode_main_wal_commit_batch_with_visitor(
             tx_id,
@@ -182,7 +200,14 @@ impl CheckpointWalBatch {
     ) -> std::io::Result<Self> {
         let mut batch = Self::default();
         if actions.len() > ROW_REFERENCES_MAX {
-            batch.incomplete = true;
+            for action in actions {
+                match reddb_file::store_wal_entity_record_target(action) {
+                    Ok(Some((collection, _))) => batch.leave_out(collection),
+                    Ok(None) => {}
+                    Err(_) => return Ok(Self::unknown()),
+                }
+            }
+            batch.list_only_collections();
             return Ok(batch);
         }
         reddb_file::visit_main_wal_commit_batch_actions(frame_len, actions, |offset, action| {
@@ -204,14 +229,13 @@ impl CheckpointWalBatch {
         if pre_refs.is_empty() {
             return Ok(Self::default());
         }
-        let per_row_bytes = collection.len().saturating_add(192);
-        let total_bytes = pre_refs.len().saturating_mul(per_row_bytes);
+        let total_bytes = pre_refs
+            .len()
+            .saturating_mul(row_reference_bytes(collection));
         if pre_refs.len() > ROW_REFERENCES_MAX || total_bytes > REFERENCE_BATCH_BYTES_MAX {
-            return Ok(Self {
-                rows: Vec::new(),
-                bytes: 0,
-                incomplete: true,
-            });
+            let mut batch = Self::default();
+            batch.leave_out(collection);
+            return Ok(batch);
         }
         let mut rows = Vec::with_capacity(pre_refs.len());
         let collection_arc: Arc<str> = Arc::from(collection);
@@ -237,7 +261,7 @@ impl CheckpointWalBatch {
         Ok(Self {
             rows,
             bytes: total_bytes,
-            incomplete: false,
+            unlisted: Unlisted::Nothing,
         })
     }
 
@@ -278,8 +302,34 @@ impl CheckpointWalBatch {
     /// A frame whose rows cannot be proven: forget what was known.
     pub(super) fn unknown() -> Self {
         Self {
-            incomplete: true,
+            unlisted: Unlisted::Everything,
             ..Self::default()
+        }
+    }
+
+    /// The commit has too many rows for the list: from here on only the names
+    /// of its collections count, also of those whose rows are listed already.
+    fn list_only_collections(&mut self) {
+        if self.unlisted == Unlisted::Nothing {
+            self.unlisted = Unlisted::Collections(Default::default());
+        }
+        for row in std::mem::take(&mut self.rows) {
+            self.add_unlisted(&row.collection);
+        }
+        self.bytes = 0;
+    }
+
+    fn leave_out(&mut self, collection: &str) {
+        self.list_only_collections();
+        self.add_unlisted(collection);
+    }
+
+    fn add_unlisted(&mut self, collection: &str) {
+        if let Unlisted::Collections(names) = &mut self.unlisted {
+            // A commit can have an action for each of its rows.
+            if !names.contains(collection) {
+                names.insert(collection.to_owned());
+            }
         }
     }
 
@@ -289,22 +339,22 @@ impl CheckpointWalBatch {
         action: &[u8],
         generation: u64,
     ) -> std::io::Result<()> {
-        if self.incomplete {
+        let Some((collection, record_count)) = reddb_file::store_wal_entity_record_target(action)?
+        else {
+            return Ok(());
+        };
+        if record_count == 0 {
             return Ok(());
         }
-        if let Some(record_count) = reddb_file::store_wal_entity_record_count(action) {
-            if record_count == 0 {
-                return Ok(());
-            }
-            if self.rows.len().saturating_add(record_count) > ROW_REFERENCES_MAX {
-                self.rows.clear();
-                self.incomplete = true;
-                return Ok(());
-            }
+        if self.unlisted != Unlisted::Nothing
+            || self.rows.len().saturating_add(record_count) > ROW_REFERENCES_MAX
+        {
+            self.leave_out(collection);
+            return Ok(());
         }
         let batch = self;
         reddb_file::visit_store_wal_entity_records(action, |collection, offset, record| {
-            if batch.incomplete {
+            if batch.unlisted != Unlisted::Nothing {
                 return Ok(());
             }
             let frame = reddb_file::decode_native_entity_record_frame(record).map_err(|error| {
@@ -314,12 +364,11 @@ impl CheckpointWalBatch {
             let Some(id) = in_place_id(entity)? else {
                 return Ok(());
             };
-            let bytes = collection.len().saturating_add(192);
+            let bytes = row_reference_bytes(collection);
             if batch.rows.len() == ROW_REFERENCES_MAX
                 || batch.bytes.saturating_add(bytes) > REFERENCE_BATCH_BYTES_MAX
             {
-                batch.rows.clear();
-                batch.incomplete = true;
+                batch.leave_out(collection);
                 return Ok(());
             }
             batch.rows.push(CheckpointWalRow {
@@ -381,16 +430,24 @@ impl WalRowReferences {
     }
 
     /// Record a batch of WAL row proofs. Returns `true` when every row in the
-    /// batch was retained (i.e. not incomplete and no eviction dropped rows
+    /// batch was retained (i.e. it lists them all and no eviction dropped rows
     /// from the batch).
     pub(super) fn remember(&mut self, batch: CheckpointWalBatch, limit: usize) -> bool {
-        if batch.incomplete || self.bytes > limit {
+        if batch.unlisted == Unlisted::Everything || self.bytes > limit {
             *self = Self::default();
+            return false;
+        }
+        if let Unlisted::Collections(names) = &batch.unlisted {
+            // Only these. A large commit made the next checkpoint copy every
+            // other changed collection too (B-1126).
+            for name in names {
+                self.forget_collection(name);
+            }
             return false;
         }
         let mut all_retained = true;
         for row in batch.rows {
-            let cost = row.collection.len().saturating_add(192);
+            let cost = row_reference_bytes(&row.collection);
             if cost > limit {
                 if let Some(bucket) = self.collections.get_mut(row.collection.as_ref()) {
                     if bucket.remove(&row.id).is_some() {
@@ -409,12 +466,7 @@ impl WalRowReferences {
                 .get(row.collection.as_ref())
                 .is_some_and(|bucket| bucket.contains_key(&row.id));
             if !already_present && self.bytes.saturating_add(cost) > limit {
-                if let Some(evicted) = self.collections.remove(row.collection.as_ref()) {
-                    self.total_rows = self.total_rows.saturating_sub(evicted.len());
-                    self.bytes = self
-                        .bytes
-                        .saturating_sub(evicted.len().saturating_mul(cost));
-                }
+                self.forget_collection(&row.collection);
                 if self.bytes.saturating_add(cost) > limit {
                     *self = Self::default();
                 }
@@ -445,6 +497,15 @@ impl WalRowReferences {
         all_retained
     }
 
+    fn forget_collection(&mut self, name: &str) {
+        if let Some(rows) = self.collections.remove(name) {
+            self.total_rows = self.total_rows.saturating_sub(rows.len());
+            self.bytes = self
+                .bytes
+                .saturating_sub(rows.len().saturating_mul(row_reference_bytes(name)));
+        }
+    }
+
     /// Recovery cut an incomplete frame off the end of the WAL, which starts
     /// a new generation. Every row remembered so far was read from a complete
     /// frame before the cut, and none of them moved.
@@ -470,7 +531,7 @@ impl WalRowReferences {
         for (name, bucket) in &self.collections {
             let count = bucket.len();
             total_rows += count;
-            bytes += count.saturating_mul(name.len().saturating_add(192));
+            bytes += count.saturating_mul(row_reference_bytes(name));
         }
         self.total_rows = total_rows;
         self.bytes = bytes;
@@ -849,7 +910,7 @@ mod tests {
                 panic!("expected a commit batch");
             };
             let batch = CheckpointWalBatch::replayed(start..start + reader.position(), &actions, 7);
-            assert!(!batch.incomplete);
+            assert_eq!(batch.unlisted, Unlisted::Nothing);
             assert_eq!(batch.rows.len(), 1);
             let reference = batch.rows[0].reference;
             assert_eq!(reference.generation, 7);
@@ -857,6 +918,83 @@ mod tests {
             assert_eq!(&encoded[offset..offset + reference.length as usize], record);
             assert_eq!(reference.checksum, crc32fast::hash(&record));
         }
+    }
+
+    /// A commit with too many rows for the list makes it forget the rows of
+    /// that commit's collections, however the rows are packed, and no others.
+    #[test]
+    fn a_large_commit_forgets_only_its_own_collections() {
+        const TOO_MANY: usize = ROW_REFERENCES_MAX + 1;
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let (_, record) = action();
+        let one = |collection: &str| StoreWalAction::UpsertEntityRecord {
+            collection: collection.into(),
+            record: record.clone(),
+        };
+        let many = |collection: &str, count: usize| StoreWalAction::BulkUpsertEntityRecords {
+            collection: collection.into(),
+            records: vec![record.clone(); count],
+        };
+        let half = TOO_MANY.div_ceil(2);
+        let commits: [(&str, Vec<StoreWalAction>); 4] = [
+            ("one action", vec![one("beside"), many("large", TOO_MANY)]),
+            (
+                "several actions",
+                vec![one("beside"), many("large", half), many("large", half)],
+            ),
+            (
+                "the full action comes first",
+                vec![many("large", TOO_MANY), one("beside")],
+            ),
+            ("one action for each row", {
+                let mut actions = vec![one("large"); TOO_MANY];
+                actions.push(one("beside"));
+                actions
+            }),
+        ];
+        let listed = |collection: &str| {
+            let encoded = [one(collection).encode()];
+            CheckpointWalBatch::encode(1, &encoded, 0)
+                .expect("encode")
+                .1
+        };
+        for (packed, actions) in commits {
+            let encoded: Vec<_> = actions.iter().map(StoreWalAction::encode).collect();
+            let (frame, written) = CheckpointWalBatch::encode(1, &encoded, 0).expect("encode");
+            let committed = CheckpointWalBatch::from_encoded_actions(frame.len(), &encoded, 0)
+                .expect("read the actions");
+            let replayed = CheckpointWalBatch::replayed(0..frame.len() as u64, &encoded, 0);
+            for (way, batch) in [
+                ("written", written),
+                ("committed", committed),
+                ("replayed", replayed),
+            ] {
+                let mut list = WalRowReferences::default();
+                for collection in ["large", "beside", "other"] {
+                    assert!(list.remember(listed(collection), LIMIT));
+                }
+                assert!(!list.remember(batch, LIMIT), "{packed}, {way}");
+                let id = EntityId::new(7);
+                assert!(list.get("large", id).is_none(), "{packed}, {way}");
+                assert!(list.get("beside", id).is_none(), "{packed}, {way}");
+                assert!(list.get("other", id).is_some(), "{packed}, {way}");
+                assert_eq!(list.row_count(), 1, "{packed}, {way}");
+                let mut fresh = WalRowReferences::default();
+                fresh.remember(listed("other"), LIMIT);
+                assert_eq!(list.memory_bytes(), fresh.memory_bytes(), "{packed}, {way}");
+            }
+        }
+    }
+
+    /// Nobody knows which rows an unreadable commit changed.
+    #[test]
+    fn an_unreadable_commit_forgets_everything() {
+        let mut list = WalRowReferences::default();
+        let encoded = [action().0.encode()];
+        let (_, batch) = CheckpointWalBatch::encode(1, &encoded, 0).expect("encode");
+        assert!(list.remember(batch, usize::MAX));
+        assert!(!list.remember(CheckpointWalBatch::unknown(), usize::MAX));
+        assert_eq!((list.row_count(), list.memory_bytes()), (0, 0));
     }
 
     #[test]
@@ -1355,7 +1493,7 @@ mod tests {
                                 reference: ref_a,
                             }],
                             bytes: batch_a_rev.bytes,
-                            incomplete: false,
+                            unlisted: Unlisted::Nothing,
                         };
 
                         // Real generation cut: truncates WAL and increments generation.
@@ -1373,7 +1511,7 @@ mod tests {
                                 reference: ref_b,
                             }],
                             bytes: batch_b_rev.bytes,
-                            incomplete: false,
+                            unlisted: Unlisted::Nothing,
                         };
                         assert!(
                             ref_b.generation > ref_a.generation && ref_b.offset < ref_a.offset,
@@ -2007,7 +2145,7 @@ mod tests {
                 fast_blob, legacy_blob,
                 "preframed WAL frame must match legacy byte-for-byte"
             );
-            assert_eq!(fast_batch.incomplete, legacy_batch.incomplete);
+            assert_eq!(fast_batch.unlisted, legacy_batch.unlisted);
             assert_eq!(fast_batch.bytes, legacy_batch.bytes);
             assert_eq!(fast_batch.rows.len(), legacy_batch.rows.len());
             for (fast, legacy) in fast_batch.rows.iter().zip(legacy_batch.rows.iter()) {

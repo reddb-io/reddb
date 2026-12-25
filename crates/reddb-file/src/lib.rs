@@ -499,7 +499,7 @@ pub use spill::{
 pub use store_wal::{
     decode_store_wal_action_frame, decode_store_wal_tx_batch_slices, encode_store_wal_action_frame,
     encode_store_wal_action_frame_ref, encode_store_wal_tx_batch, encode_store_wal_tx_batch_slices,
-    is_store_wal_tx_batch_envelope, store_wal_entity_record_count, visit_store_wal_entity_records,
+    is_store_wal_tx_batch_envelope, store_wal_entity_record_target, visit_store_wal_entity_records,
     write_bulk_upsert_action_header, StoreWalActionFrame, StoreWalActionFrameRef,
     STORE_WAL_ACTION_VERSION, STORE_WAL_TX_BATCH_MAGIC, STORE_WAL_TX_BATCH_VERSION,
 };
