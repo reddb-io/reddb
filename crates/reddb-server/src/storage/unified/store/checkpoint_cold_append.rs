@@ -1653,8 +1653,12 @@ impl UnifiedStore {
                             }
                         }
                         #[cfg(test)]
-                        if let Some(hook) = BEFORE_THE_TREES_CHANGE.take() {
-                            hook();
+                        if let Some((table, hook)) = BEFORE_THE_TREES_CHANGE.take() {
+                            if table == collection {
+                                hook();
+                            } else {
+                                BEFORE_THE_TREES_CHANGE.set(Some((table, hook)));
+                            }
                         }
                         // A lookup that knew the way to an index tree may have
                         // come for it since they were counted. No other one can:
@@ -1871,9 +1875,13 @@ mod lock_order_tests {
 }
 
 #[cfg(test)]
+pub(super) type TableHook = (&'static str, Box<dyn FnOnce()>);
+
+#[cfg(test)]
 thread_local! {
-    /// Runs before this thread's next delta changes the first tree.
-    pub(super) static BEFORE_THE_TREES_CHANGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+    /// Runs before this thread's next delta of the named collection changes
+    /// the first tree.
+    pub(super) static BEFORE_THE_TREES_CHANGE: std::cell::Cell<Option<TableHook>> =
         const { std::cell::Cell::new(None) };
     /// Runs before this thread's next preparation writes its first pages.
     pub(super) static BEFORE_OVERFLOW_PAGES: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
