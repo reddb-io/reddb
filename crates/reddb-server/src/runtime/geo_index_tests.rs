@@ -615,6 +615,51 @@ fn rows_of_a_table_are_the_same_with_and_without_the_index() {
     assert_eq!(read(false), inside, "after the commit");
 }
 
+/// Documents saved as JSON text are found like all others, whether they came
+/// before the index or after it.
+#[test]
+fn documents_saved_as_text_are_found_through_the_index() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+    run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    run(&runtime, "SET CONFIG storage.binary_document_body = false");
+    run(&runtime, "CREATE DOCUMENT places");
+    let mut points = points();
+    let later = points.split_off(&(points.len() as i64 / 2));
+    let check = |points: &Points| {
+        for &center in CENTERS {
+            let call = format!(
+                "GEO_DISTANCE(loc, {}, {})",
+                number(center.0),
+                number(center.1)
+            );
+            for radius in [0.0, 0.7, 5.0, 45.0] {
+                let filter = format!("{call} <= {}", number(radius));
+                check_filter(&runtime, points, &filter, |lat, lon| {
+                    haversine_km(lat, lon, center.0, center.1) <= radius
+                });
+            }
+        }
+    };
+    insert(&runtime, &points, "");
+    check(&points);
+    run(
+        &runtime,
+        "CREATE INDEX places_loc ON places (loc) USING H3 (7)",
+    );
+    check(&points);
+    insert(&runtime, &later, "");
+    points.extend(later);
+    run(
+        &runtime,
+        "UPDATE places SET loc = {lat: 48.8566, lon: 2.3522} WHERE n = 700",
+    );
+    points.insert(700, (48.8566, 2.3522));
+    let uses = || crate::storage::geo_envelope::geo_envelope_stats_snapshot().h3_reuses_total;
+    let before = uses();
+    check(&points);
+    assert!(uses() > before, "the index is not used");
+}
+
 /// A table keeps its points in a column, and its counts use the index too.
 #[test]
 fn counts_of_a_table_use_the_index() {
