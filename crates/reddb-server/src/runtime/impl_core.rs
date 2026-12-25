@@ -4,6 +4,7 @@ use crate::auth::UserId;
 use crate::catalog::CollectionModel;
 use crate::replication::cdc::ChangeRecord;
 use crate::storage::query::nesting;
+use crate::storage::unified::store::publication_fence;
 use crate::utils::contains_ascii_ci;
 use reddb_rql::ast::TableSource;
 // Authorization surface moved to `super::authz` (issue #1622). Re-export the
@@ -3392,8 +3393,10 @@ impl RedDBRuntime {
         };
         let mut actual_model = found.declared_model.unwrap_or(found.model);
         if found.declared_model.is_none() && actual_model != expected_model {
-            // Another client may just be creating it.
-            let _creating = polymorphic_resolver::CREATING_KV.lock();
+            // Another client may just be creating it, with the store lock.
+            let store = self.inner.db.snapshot().store();
+            let _created = (!publication_fence::held_by_current_thread())
+                .then(|| store.vault_publication_lock.lock());
             if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
                 actual_model = contract.declared_model;
             }

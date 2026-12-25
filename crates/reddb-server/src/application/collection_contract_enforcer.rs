@@ -1102,6 +1102,11 @@ impl RowConstraintLock {
         (!self.serial.is_owned_by_current_thread()).then(|| self.updates.read())
     }
 
+    /// Then no other thread writes a row of the table until it is given back.
+    pub(crate) fn held_by_this_thread(&self) -> bool {
+        self.serial.is_owned_by_current_thread()
+    }
+
     pub(crate) fn protects(&self, gate: &std::sync::Arc<parking_lot::RwLock<()>>) -> bool {
         std::sync::Arc::ptr_eq(&self.updates, gate)
     }
