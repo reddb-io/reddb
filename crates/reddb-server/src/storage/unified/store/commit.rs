@@ -442,6 +442,11 @@ impl CommitState {
 
 const PING_PONG_INITIAL_CAPACITY: usize = 64 * 1024;
 const PING_PONG_MAX_RETAINED_CAPACITY: usize = 4 * 1024 * 1024;
+/// Queued bytes from which a checkpoint writes its queued page images out. The
+/// queue is one buffer that copies itself as it doubles. This leaves room for
+/// one more image, so the buffer stays at the size that is kept and used again.
+const QUEUED_IMAGE_BYTES_MAX: u64 =
+    (PING_PONG_MAX_RETAINED_CAPACITY - PING_PONG_INITIAL_CAPACITY) as u64;
 
 /// Ping-pong (even/odd) double-buffered contiguous append queue sitting in
 /// front of each `WalLane`'s `WalWriter`.
@@ -963,7 +968,10 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
         // Waiting here cost one sync per page a checkpoint touched.
         self.coordinator.append_deferred_ownership_bytes(bytes)?;
         images.captured.insert(page_id);
-        Ok(())
+        drop(images);
+        // Waiting for the first page write let the images of a whole
+        // checkpoint pile up in memory while its writers were stopped.
+        self.coordinator.flush_long_ownership_queue()
     }
 
     fn reserve_pages(&self, start: u32, count: u32) -> io::Result<()> {
@@ -2278,6 +2286,15 @@ impl StoreCommitCoordinator {
                 }
             }
         }
+    }
+
+    /// Write the queue out once it is long. The images are in log order and are
+    /// durable earlier than they have to be.
+    fn flush_long_ownership_queue(&self) -> io::Result<()> {
+        if self.primary().queue.queued_bytes() < QUEUED_IMAGE_BYTES_MAX {
+            return Ok(());
+        }
+        self.flush_deferred_page_ownership()
     }
 
     /// Make every queued reservation and page image durable. A WAL that was
@@ -7443,6 +7460,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn page_images_are_written_out_before_their_queue_grows_long() {
+        use crate::storage::engine::pager::PageOwnershipRecorder;
+
+        const PAGES: usize = 1_000;
+        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let path = directory.path().join("data.rdb");
+            let wal_path = reddb_file::layout::unified_wal_path(&path);
+            let coordinator = Arc::new(
+                StoreCommitCoordinator::open(&wal_path, mode, GroupCommitOptions::default())
+                    .expect("open WAL"),
+            );
+            let recorder =
+                StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
+            let syncs = coordinator.fsync_count();
+            let first = reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE;
+            let pages: Vec<u32> = (first..first + PAGES as u32).collect();
+            for &page_id in &pages {
+                let page = crate::storage::engine::Page::new(
+                    crate::storage::engine::PageType::BTreeLeaf,
+                    page_id,
+                );
+                recorder.capture_page_image(&page).expect("capture");
+                let queue = &coordinator.primary().queue;
+                assert!(queue.queued_bytes() < QUEUED_IMAGE_BYTES_MAX, "{mode:?}");
+                assert!(
+                    queue.pending.lock().staging_buf.capacity() <= PING_PONG_MAX_RETAINED_CAPACITY,
+                    "{mode:?}: the queue outgrew the buffer that is kept"
+                );
+            }
+            // 16 MB of images are a few syncs, not one for each page.
+            if mode == DurabilityMode::Strict {
+                let waves = coordinator.fsync_count() - syncs;
+                assert!((3..=5).contains(&waves), "{waves} syncs");
+            }
+            recorder.flush_page_ownership().expect("flush the rest");
+            let images: Vec<u32> = WalReader::open(&wal_path)
+                .expect("read WAL")
+                .iter()
+                .filter_map(|item| match item.expect("WAL record").1 {
+                    WalRecord::FullPageImage { page_id, .. } => Some(page_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(images, pages, "{mode:?}: every image once, in order");
+        }
+    }
+
+    /// The checkpoint has to stop at the image that could not be written.
+    #[test]
+    fn a_failed_write_of_queued_page_images_reaches_the_checkpoint() {
+        use crate::storage::engine::pager::PageOwnershipRecorder;
+
+        let directory = tempfile::tempdir().expect("temporary store");
+        let wal_path = reddb_file::layout::unified_wal_path(&directory.path().join("data.rdb"));
+        let coordinator = Arc::new(
+            StoreCommitCoordinator::open(
+                &wal_path,
+                DurabilityMode::Strict,
+                GroupCommitOptions::default(),
+            )
+            .expect("open WAL"),
+        );
+        let recorder =
+            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
+        coordinator
+            .primary()
+            .wal
+            .lock()
+            .test_fail_flush_after(1024 * 1024);
+        let first = reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE;
+        let failed = (first..first + 1_000).find(|&page_id| {
+            let page = crate::storage::engine::Page::new(
+                crate::storage::engine::PageType::BTreeLeaf,
+                page_id,
+            );
+            recorder.capture_page_image(&page).is_err()
+        });
+        assert!(
+            failed.is_some_and(|page_id| page_id - first < 260),
+            "{failed:?}"
+        );
+        assert!(recorder.flush_page_ownership().is_err());
+        assert!(coordinator.check_write_error().is_err());
     }
 
     #[test]
