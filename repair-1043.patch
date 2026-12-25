@@ -1,0 +1,88 @@
+diff --git a/crates/reddb-server/src/runtime/impl_dml.rs b/crates/reddb-server/src/runtime/impl_dml.rs
+index da575a077..9686f7bba 100644
+--- a/crates/reddb-server/src/runtime/impl_dml.rs
++++ b/crates/reddb-server/src/runtime/impl_dml.rs
+@@ -4061,6 +4061,9 @@ impl RedDBRuntime {
+         }
+         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
+         let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
++        let of_transaction = (query.target == UpdateTarget::Rows)
++            .then(|| RowsOfTransaction::of(self, &query.table))
++            .flatten();
+ 
+         let stored = StoredRows::of(&self.db(), &query.table);
+         let mut applied_chunk = Vec::new();
+@@ -4075,6 +4078,11 @@ impl RedDBRuntime {
+             let Some(entity) = pre_images.read(*logical_id, *selected)? else {
+                 continue;
+             };
++            if let Some(rows) = &of_transaction {
++                if rows.came_later(&entity)? {
++                    continue;
++                }
++            }
+             if let Some(filter) = effective_filter {
+                 if !crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
+                     Some(self.inner.db.snapshot().as_ref()),
+diff --git a/crates/reddb-server/src/runtime/impl_dml_update_analysis.rs b/crates/reddb-server/src/runtime/impl_dml_update_analysis.rs
+index d1a91bdac..697d8a74f 100644
+--- a/crates/reddb-server/src/runtime/impl_dml_update_analysis.rs
++++ b/crates/reddb-server/src/runtime/impl_dml_update_analysis.rs
+@@ -194,6 +194,57 @@ impl<'a> UpdatePreImages<'a> {
+     }
+ }
+ 
++/// The rows that the running statement of a transaction can see. An `UPDATE`
++/// that computes its values chooses its rows with a newer snapshot, to work on
++/// the last committed version. A row that nobody had stored when the
++/// transaction took its own snapshot stays as it is (B-1043).
++pub(super) struct RowsOfTransaction<'a> {
++    table: &'a str,
++    store: Arc<crate::storage::unified::UnifiedStore>,
++    seen: crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver,
++}
++
++impl<'a> RowsOfTransaction<'a> {
++    /// `None` outside of a transaction, and in one that works on a branch.
++    pub(super) fn of(runtime: &RedDBRuntime, table: &'a str) -> Option<Self> {
++        runtime.current_xid()?;
++        let mut context = crate::runtime::impl_core::capture_current_snapshot()
++            .filter(|context| context.branch.is_none())?;
++        // The UPDATE itself notes what it reads.
++        context.serializable_reader = None;
++        Some(Self {
++            table,
++            store: runtime.inner.db.snapshot().store(),
++            seen: crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(
++                Some(context),
++            ),
++        })
++    }
++
++    /// Whether the row of `version`, its last committed one, was not there yet.
++    pub(super) fn came_later(&self, version: &UnifiedEntity) -> RedDBResult<bool> {
++        if self.seen.resolve_candidate(version).is_some() {
++            return Ok(false);
++        }
++        // Somebody has changed the row since then, or stored it. The first
++        // version of a row has the number of the row. It is only removed when
++        // no open transaction is older than its successor.
++        let row = version.logical_id();
++        let Some(mut first) = self.store.try_get(self.table, row, usize::MAX)? else {
++            return Ok(false);
++        };
++        first.set_xmax(0);
++        if self.seen.resolve_candidate(&first).is_some() {
++            return Ok(false);
++        }
++        // A short UPDATE can have written over the first version.
++        Ok(self
++            .seen
++            .try_resolve_logical_id(&self.store, self.table, row)?
++            .is_none())
++    }
++}
++
+ pub(super) fn update_cdc_item_kind(
+     runtime: &RedDBRuntime,
+     collection: &str,
