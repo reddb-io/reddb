@@ -24,13 +24,13 @@ spec = importlib.util.spec_from_file_location("crash_safety", pathlib.Path(__fil
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 
-INDEXES = {"i_n": "n", "i_t": "t", "i_an": "a, n", "i_k": "k", "i_tna": "t, n, a"}
+INDEXES = {"i_n": "n", "i_t": "t", "i_an": "a, n", "i_num": "num", "i_tna": "t, n, a"}
 # A condition with a value on one column with an index of its own: right in every version.
 SAFE = [
     "SELECT COUNT(*) FROM {t}",
     "SELECT id FROM {t} WHERE n = 3", "SELECT id FROM {t} WHERE n > 5", "SELECT id FROM {t} WHERE n <= 2",
     "SELECT id FROM {t} WHERE n BETWEEN 2 AND 4", "SELECT id FROM {t} WHERE n IN (1, 7)",
-    "SELECT id FROM {t} WHERE k = 17", "SELECT id FROM {t} WHERE k > 990", "SELECT COUNT(*) FROM {t} WHERE n > 5",
+    "SELECT id FROM {t} WHERE num = 17", "SELECT id FROM {t} WHERE num > 990", "SELECT COUNT(*) FROM {t} WHERE n > 5",
 ]
 QUESTIONS = SAFE + [
     "SELECT id FROM {t} WHERE n IS NULL", "SELECT id FROM {t} WHERE n IS NOT NULL", "SELECT id FROM {t} WHERE n = 3 OR n IS NULL",
@@ -45,7 +45,7 @@ QUESTIONS = SAFE + [
 ORDERED = [
     "SELECT n FROM {t} ORDER BY n", "SELECT n FROM {t} ORDER BY n DESC", "SELECT n FROM {t} ORDER BY n LIMIT 25",
     "SELECT n FROM {t} ORDER BY n DESC LIMIT 25", "SELECT t FROM {t} ORDER BY t LIMIT 40", "SELECT a, n FROM {t} ORDER BY a, n",
-    "SELECT n FROM {t} WHERE a = 1 ORDER BY n LIMIT 30", "SELECT k FROM {t} ORDER BY k DESC LIMIT 10",
+    "SELECT n FROM {t} WHERE a = 1 ORDER BY n LIMIT 30", "SELECT num FROM {t} ORDER BY num DESC LIMIT 10",
 ]
 
 
@@ -81,7 +81,7 @@ class Folder:
                 # A value can be missing in two ways: the column is left out, or it is NULL.
                 values.append("(" + ", ".join([str(self.next), str(self.next % 1000)] + [
                     "NULL" if self.rng.random() < missing / 2 else str(each[c]) for c in shape]) + ")")
-            self.both(f"INSERT INTO {{t}} ({', '.join(['id', 'k', *shape])}) VALUES {', '.join(values)}")
+            self.both(f"INSERT INTO {{t}} ({', '.join(['id', 'num', *shape])}) VALUES {', '.join(values)}")
             count -= size
 
     def changes(self, count, by_condition):
@@ -123,7 +123,7 @@ class Folder:
         missing = rng.choice((0, 0.02, 0.3))
         self.start("old")
         for table in ("plain", "indexed"):
-            base.must(self.line, f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, n INTEGER, a INTEGER, t TEXT)")
+            base.must(self.line, f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, num INTEGER NOT NULL, n INTEGER, a INTEGER, t TEXT)")
         for name, columns in INDEXES.items():
             base.must(self.line, f"CREATE INDEX {name} ON indexed ({columns}) USING BTREE")
         self.rows(rng.choice((300, 3000, 8000)), missing)
