@@ -24,6 +24,8 @@ A PR that changes only CI, tests or docs needs no changeset. The quick checks re
 
 While the repository variable `AUTOMATIC_RELEASES` is `on`, every merge to `main` updates the version PR, and the PR is merged, tagged and released when its checks are green. See [Automatic releases](../.github/workflows/README.md#automatic-releases).
 
+A version can also be made by hand while automatic releases are paused. Merge it back to `main` before you switch them on again, otherwise the same version number is offered twice.
+
 Otherwise run `.github/workflows/changesets.yml` manually on `main` from Actions or with `gh workflow run changesets.yml --ref main`. Run it again after merging the version PR to tag and dispatch the release.
 
 - **If there are pending changesets**, the action runs `pnpm release:version` to generate the synchronized versions and changelogs in a single "Version Packages" PR.
