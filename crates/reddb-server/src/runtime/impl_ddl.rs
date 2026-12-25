@@ -1901,6 +1901,7 @@ impl RedDBRuntime {
             }
         }
 
+        let of_a_view = self.has_contract_of_a_view(&query.name)?;
         let mut contract = self
             .inner
             .db
@@ -1908,6 +1909,11 @@ impl RedDBRuntime {
             .collection_contract(&query.name)
             .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
         apply_alter_operations_to_contract(&mut contract, &query.operations);
+        if of_a_view {
+            // With a table definition it would count as a table, and a refresh
+            // never replaces the rows of a table.
+            contract.table_def = None;
+        }
         contract.version = contract.version.saturating_add(1);
         contract.updated_at_unix_ms = current_unix_ms();
         if let Some(rows) = row_backfill.filter(|rows| !rows.replacements.is_empty()) {
