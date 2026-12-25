@@ -442,6 +442,7 @@ impl RedDBRuntime {
         let mut sum = ExactSumBound::new();
         let mut outcome = SealHypertableChunksOutcome::default();
         let mut changed = false;
+        let mut pages = store.block_pages();
         let columnar_enabled = analytical.as_ref().is_some_and(|cfg| cfg.columnar);
         let mut pending: Vec<_> = chunks
             .into_iter()
@@ -514,6 +515,21 @@ impl RedDBRuntime {
             if reads > 1 {
                 proof = None;
             }
+            let mut locations = Vec::new();
+            if let Some(pages) = &mut pages {
+                let mut blocks = Vec::new();
+                for (routed, _) in built.iter().flatten() {
+                    if let crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) =
+                        routed
+                    {
+                        blocks.push(bytes.as_slice());
+                    }
+                }
+                locations = pages.write(&blocks, &[])?;
+                // The registry shows them to others from here on.
+                pages.offer();
+            }
+            let mut locations = locations.into_iter();
             for (meta, block) in batch.iter().zip(built) {
                 let Some((routed, clock_proof)) = block else {
                     proof = None;
@@ -521,14 +537,11 @@ impl RedDBRuntime {
                 };
                 match routed {
                     crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) => {
-                        let page = self
-                            .inner
-                            .db
-                            .snapshot()
-                            .write_column_block_page(&bytes)
-                            .map_err(|err| {
-                                RedDBError::Internal(format!("columnar page write failed: {err}"))
-                            })?;
+                        // Without a paged file there is no page.
+                        let page = locations.next().unwrap_or_else(|| {
+                            let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                            crate::storage::engine::PageLocation::new(0, 0, length)
+                        });
                         let block = Arc::new(SealedColumnBlock::new(bytes, clock_proof));
                         if let Some(proof) = &mut proof {
                             proof.blocks.push(Arc::downgrade(&block));
@@ -555,11 +568,15 @@ impl RedDBRuntime {
             }
         }
         if changed {
-            self.inner
-                .db
-                .snapshot()
-                .persist_metadata()
-                .map_err(|e| RedDBError::Internal(e.to_string()))?;
+            let persist = || {
+                let db = self.inner.db.snapshot();
+                db.persist_metadata()
+                    .map_err(|e| RedDBError::Internal(e.to_string()))
+            };
+            match pages {
+                Some(pages) => pages.publish(persist)?,
+                None => persist()?,
+            }
         }
         Ok(outcome)
     }

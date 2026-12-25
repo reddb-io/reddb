@@ -69,7 +69,7 @@ pub(super) fn verify_recovery_vector_pages(path: &Path) -> Result<()> {
     assets.physical()?;
     assets.metadata(path, None, internal.document()?)?;
     catalog.claim_retired(&source)?;
-    source.verify_unclaimed_vector_pages()
+    source.lost_blocks(true).map(|_| ())
 }
 
 /// Inspect trees in a closed, checkpointed paged store without writing to it.
