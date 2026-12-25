@@ -1,4 +1,7 @@
-"""reads.py TURNS old=PROGRAM new=PROGRAM
+"""reads.py TURNS old=PROGRAM new=PROGRAM old-b=PROGRAM new-b=PROGRAM
+
+"-b" is the same source with another alignment of the machine code. The
+difference between a program and its "-b" is what a build changes by chance.
 
 Full reads, filtered counts and single updates of rows that are in memory,
 the same work for both programs in alternating order. Loopback, made-up data.
@@ -141,9 +144,9 @@ def count(client, turn, connection):
 
 def main(turns, programs):
     results = {}
-    for where, cores in [("memory", 1), ("memory", 4), ("file", 1), ("file", 4)]:
+    for where, cores in [("memory", 1)]:
         for turn in range(turns):
-            for name, program in programs if turn % 2 == 0 else programs[::-1]:
+            for name, program in (programs[turn % 4:] + programs[:turn % 4])[::1 if turn % 8 < 4 else -1]:
                 process = start(program, where, cores)
                 connection = Wire()
                 connection.query("CREATE TABLE t (id INT PRIMARY KEY, v INT, txt TEXT)")
@@ -165,9 +168,7 @@ def main(turns, programs):
 
                 for state in ("new rows", "after updates"):
                     timed(process, 1, 2, full)
-                    show(f"full read, {state}", timed(process, 1, 12, full))
-                    timed(process, 1, 2, count)
-                    show(f"COUNT with a filter, {state}", timed(process, 1, 25, count))
+                    show(f"full read, {state}", timed(process, 1, 30, full))
                     show(f"UPDATE by key, 1 client, {state}", timed(process, 1, 5000, update(1)))
                     step += 5000
                     show(f"UPDATE by key, 4 clients, {state}", timed(process, 4, 2000, update(4)))
@@ -181,8 +182,8 @@ def main(turns, programs):
 
                 other = threading.Thread(target=reader)
                 other.start()
-                result = timed(process, 4, 2000, update(4))
-                step += 8000
+                result = timed(process, 4, 500, update(4))
+                step += 2000
                 stop.set()
                 other.join()
                 show("UPDATE by key, 4 clients, beside full reads",
@@ -196,15 +197,16 @@ def main(turns, programs):
                     raise SystemExit(f"the rows are not where they should be: {os.listdir(WORK)}")
                 process.kill()
                 process.wait()
-    print("\nSUMMARY: new against old, median of the pairs, then every pair. More is slower.")
+    print("\nSUMMARY: median of the pairs, then every pair. More p50 or CPU is slower, more per_s is faster.")
     for (where, cores, what), found in results.items():
-        for field in ("p50_ms", "cpu_us"):
-            pairs = [100 * (found[t, "new"][field] / found[t, "old"][field] - 1) for t in range(turns)]
-            print(f"{where:7}{cores} cores  {what:46}{field:7}{statistics.median(pairs):7.2f}%  "
-                  + " ".join(f"{p:6.1f}" for p in pairs))
+        for field in ("p50_ms", "cpu_us", "per_s"):
+            for new, old in (("new", "old"), ("new-b", "old-b"), ("old-b", "old"), ("new-b", "new")):
+                pairs = [100 * (found[t, new][field] / found[t, old][field] - 1) for t in range(turns)]
+                print(f"{what:44}{field:7}{new:>6} / {old:6}{statistics.median(pairs):7.2f}%  "
+                      + " ".join(f"{p:6.1f}" for p in pairs))
     for (where, cores, what), found in results.items():
         if "beside" in what:
-            for name in ("old", "new"):
+            for name in ("old", "old-b", "new", "new-b"):
                 runs = [found[t, name] for t in range(turns)]
                 print(f"{where:7}{cores} cores  {name}: {sum(r['wrong_reads'] for r in runs)} wrong of "
                       f"{sum(r['reads'] for r in runs)} full reads beside updates")

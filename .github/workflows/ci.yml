@@ -1,44 +1,67 @@
 name: CI
 on:
-  workflow_dispatch:
+  push:
+    branches: [validate/moved-rows-speed]
 permissions:
   contents: read
+  actions: read
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
   PYTHONIOENCODING: utf8
 jobs:
-  speed:
-    name: Reads and updates of rows in memory, before and after
+  build:
+    name: Build ${{ matrix.name }}
+    strategy:
+      matrix:
+        include:
+          - {name: old, source: "07c2099ac168c439eb75cfa0164c7ae7d9dc21cb", flags: ""}
+          - {name: new, source: "db40d052210550b7a071ac119f3e5385e8b774cf", flags: ""}
+          - {name: old-b, source: "07c2099ac168c439eb75cfa0164c7ae7d9dc21cb", flags: "-C llvm-args=-align-all-nofallthru-blocks=5"}
+          - {name: new-b, source: "db40d052210550b7a071ac119f3e5385e8b774cf", flags: "-C llvm-args=-align-all-nofallthru-blocks=5"}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          ref: ${{ matrix.source }}
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
-      - run: |
+      - env:
+          RUSTFLAGS: ${{ matrix.flags }}
+        run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           rustup show active-toolchain || rustup toolchain install
-          mkdir "$RUNNER_TEMP/pkg"; cp .github/reads.py "$RUNNER_TEMP/pkg/"
-          for x in old=07c2099ac168c439eb75cfa0164c7ae7d9dc21cb new=db40d052210550b7a071ac119f3e5385e8b774cf; do
-            git checkout -q --detach ${x#*=}
-            cargo build --locked --profile release-fast -p reddb-io --bin red
-            cp target/release-fast/red "$RUNNER_TEMP/pkg/red-${x%%=*}"; echo "$x" >> "$RUNNER_TEMP/pkg/source.txt"
-          done
-          cd "$RUNNER_TEMP/pkg" && sha256sum red-* | tee SHA256SUMS
+          cargo build --locked --release -p reddb-io --bin red
+          mkdir "$RUNNER_TEMP/pkg"; strip -o "$RUNNER_TEMP/pkg/red-${{ matrix.name }}" target/release/red
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: red-${{ matrix.name }}
+          path: ${{ runner.temp }}/pkg/red-${{ matrix.name }}
+          retention-days: 3
+  speed:
+    name: Reads and updates of rows in memory, before and after
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: |
-          cd "$RUNNER_TEMP/pkg"
-          { lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; free -m | sed -n 2p; df -T . | tail -1; } | tee machine.txt
+          mkdir "$RUNNER_TEMP/pkg"; cp .github/reads.py "$RUNNER_TEMP/pkg/"; cd "$RUNNER_TEMP/pkg"
+          for x in old new old-b new-b; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n red-$x; done
+          chmod +x red-*; sha256sum red-* | tee SHA256SUMS
+          { lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; free -m | sed -n 2p; } | tee machine.txt
           set -o pipefail
-          python3 -u reads.py 4 old=$PWD/red-old new=$PWD/red-new 2>&1 | tee reads.txt
+          python3 -u reads.py 10 old=$PWD/red-old new=$PWD/red-new old-b=$PWD/red-old-b new-b=$PWD/red-new-b 2>&1 | tee reads.txt
           grep -q '^END' reads.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: speed-b789-memory
+          name: speed-b789-memory-2
           path: |
             ${{ runner.temp }}/pkg/*.txt
             ${{ runner.temp }}/pkg/SHA256SUMS
