@@ -294,17 +294,21 @@ impl LegacyOwner {
 /// administrator without a tenant changes that table.
 #[derive(Default)]
 pub struct RestoredOwners {
-    named: BTreeSet<String>,
+    named: BTreeMap<String, String>,
     certain: BTreeSet<String>,
 }
 
 impl RestoredOwners {
-    /// Take note of a restored row of `red.config`.
-    pub fn note(&mut self, key: &str) {
+    /// Take note of a restored row of `red.config`. The row itself is gone
+    /// when the first row of a collection creates it later in the restore.
+    pub fn note(&mut self, key: &str, value: &Value) {
         if let Some(name) = key.strip_prefix(CREATOR_KEYS) {
             self.certain.insert(name.to_string());
         } else if let Some(name) = key.strip_prefix("collection_tenants.") {
-            self.named.insert(name.to_string());
+            match value.as_text() {
+                Some(tenant) => self.named.insert(name.to_string(), tenant.to_string()),
+                None => self.named.remove(name),
+            };
         }
     }
 
@@ -312,17 +316,12 @@ impl RestoredOwners {
     pub fn store(&self, runtime: &RedDBRuntime) -> RedDBResult<()> {
         let db = runtime.inner.db.snapshot();
         let store = db.store();
-        for name in &self.named {
-            let owner = store.try_get_config(&format!("collection_tenants.{name}"))?;
-            let Some(Value::Text(tenant)) = owner else {
-                continue;
-            };
+        for (name, tenant) in &self.named {
             let contract = db.collection_contract(name);
             let time = contract
                 .filter(|_| self.certain.contains(name))
                 .map_or(0, |contract| contract.created_at_unix_ms);
-            let record = format!("{time} {tenant}");
-            store.try_set_config_tree(&creator_key(name), &crate::json!(record))?;
+            crate::runtime::set_collection_tenant(&store, name, Some(tenant.clone()), time)?;
         }
         Ok(())
     }
@@ -390,10 +389,10 @@ mod tests {
                 .db()
                 .store()
                 .set_config_tree(&key, &crate::json!("acme"));
-            restored.note(&key);
+            restored.note(&key, &Value::text("acme"));
         }
-        for (key, _) in &records {
-            restored.note(key);
+        for (key, record) in &records {
+            restored.note(key, &Value::text(record.as_str()));
         }
         restored.store(&target).expect("restore owners");
         assert_eq!(
@@ -514,18 +513,13 @@ mod tests {
         let mut owners = RestoredOwners::default();
         let named = tables.map(|name| (format!("collection_tenants.{name}"), "acme".to_string()));
         for (key, value) in named.into_iter().chain(dumped) {
-            store.set_config_tree(&key, &crate::json!(value));
-            owners.note(&key);
+            store.set_config_tree(&key, &crate::json!(value.as_str()));
+            owners.note(&key, &Value::text(value));
         }
         for name in tables {
+            // Without a tenant, this takes the restored entry away.
             let create = format!("CREATE TABLE {name} (id INT)");
-            // A restore creates the table without its owner's entry.
-            let kept = store.get_config(&format!("collection_tenants.{name}"));
             target.execute_query(&create).expect("create");
-            if let Some(Value::Text(tenant)) = kept {
-                let key = format!("collection_tenants.{name}");
-                store.set_config_tree(&key, &crate::json!(tenant.as_ref()));
-            }
         }
         owners.store(&target).expect("owners");
         let creator = |name| collection_creator(&target.db(), name);

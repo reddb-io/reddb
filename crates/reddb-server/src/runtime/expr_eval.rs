@@ -17,7 +17,9 @@
 //!   to Expr for scalar projection bodies.
 
 use super::authz::privilege::semantic_cache_scope;
-use super::function_access::{check_function_access, is_checked};
+use super::function_access::{
+    check_function_access, is_checked, readable_names, sweepable_hypertables,
+};
 use super::join_filter::resolve_runtime_field;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -633,8 +635,15 @@ pub(super) fn try_dispatch_checked_function(
 ) -> crate::RedDBResult<Option<Value>> {
     check_function_access(db, name, args)?;
     let value = match name {
-        "TS_ADAPTIVE_WINDOW" => dispatch_ts_adaptive_function(db, name, args),
+        "TS_ADAPTIVE_WINDOW" | "TS_ADAPTIVE_RESET" => dispatch_ts_adaptive_function(db, name, args),
         "MODEL_REGISTER" | "MODEL_DROP" => dispatch_model_function(db, name, args),
+        "HYPERTABLE_PRUNE_CHUNKS" => dispatch_hypertable_prune(db, args),
+        "LIST_HYPERTABLES" | "SHOW_HYPERTABLES" => dispatch_introspection_function(db, name)
+            .map(|names| readable_names(db, name, names))
+            .transpose()?,
+        "CA_LIST" => dispatch_ca_function(db, name, args)
+            .map(|names| readable_names(db, name, names))
+            .transpose()?,
         name if name.starts_with("CA_") => dispatch_ca_function(db, name, args),
         name => dispatch_hypertable_retention(db, name, args),
     };
@@ -1119,7 +1128,11 @@ fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Opti
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0)
             });
-        let dropped = registry.sweep_all_expired(now_ns).len();
+        let dropped: usize = sweepable_hypertables(db)
+            .ok()?
+            .iter()
+            .map(|table| registry.sweep_expired(table, now_ns).len())
+            .sum();
         return Some(Value::Integer(dropped as i64));
     }
 

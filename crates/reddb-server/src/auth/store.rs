@@ -6237,6 +6237,26 @@ impl AuthStore {
         }
     }
 
+    /// Whether `role` alone permits `action` to a user whom no policy names:
+    /// always until the first `GRANT` or operator policy, afterwards only in
+    /// `LegacyRbac` mode.
+    pub fn role_permits(&self, role: Role, action: &str) -> bool {
+        (!self.iam_authorization_enabled()
+            || self.enforcement_mode() == PolicyEnforcementMode::LegacyRbac)
+            && legacy_rbac_decision(role, action)
+    }
+
+    /// Whether a user whom no policy names may read `table` because of the
+    /// role. The check of the table and the check of its columns both ask
+    /// here, so that neither opens what the other keeps closed.
+    pub fn role_opens_table(&self, ctx: &AuthzContext<'_>, table: &str) -> bool {
+        self.role_permits(ctx.effective_role, "select")
+            && (self.iam_authorization_enabled()
+                || self
+                    .check_grant(ctx, Action::Select, &Resource::table_from_name(table))
+                    .is_ok())
+    }
+
     // -----------------------------------------------------------------
     // PolicyEnforcementMode (#712)
     // -----------------------------------------------------------------

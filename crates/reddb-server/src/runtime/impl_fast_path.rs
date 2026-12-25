@@ -5200,6 +5200,9 @@ impl RedDBRuntime {
             .inner
             .transaction_state
             .in_transaction(current_connection_id());
+        let _write = (!in_tx
+            && plan.row_count > crate::storage::unified::store::ROWS_NOT_ANNOUNCED)
+            .then(|| self.begin_active_write(&plan.table, plan.row_count));
         if !in_tx {
             if let Err(err) = self.checkpoint_before_statement_for(
                 super::memory_admission::WritePaceScope::Collection(&plan.table),
@@ -5410,6 +5413,8 @@ impl RedDBRuntime {
             return Some(Err(err));
         }
 
+        let _write = (rows.len() > crate::storage::unified::store::ROWS_NOT_ANNOUNCED)
+            .then(|| self.begin_active_write(&table, rows.len()));
         if let Err(err) = self.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(&table),
         ) {
@@ -5507,7 +5512,7 @@ impl RedDBRuntime {
         ddl_epoch: u64,
     ) -> Option<Result<Arc<FastParamInsertPlan>, ()>> {
         let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
-        let QueryExpr::Insert(insert) = parsed else {
+        let QueryExpr::Insert(insert) = self.resolve_keyword_columns(parsed) else {
             return None;
         };
         if insert.entity_type != reddb_rql::ast::InsertEntityType::Row

@@ -179,6 +179,7 @@ pub(crate) fn update_of_upsert(
         expires_at_ms: None,
         with_metadata: Vec::new(),
         returning: None,
+        keyword_names: Vec::new(),
         claim_limit: None,
         claim_exact: false,
         order_by: Vec::new(),

@@ -152,22 +152,11 @@ impl RedDBRuntime {
         } else {
             timeseries_collection_contract(query)
         };
-        let created_at = contract.created_at_unix_ms;
         self.inner
             .db
             .snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        // Issue #747 — record per-collection tenant ownership when an
-        // active tenant context exists, so typed surfaces like
-        // `red.timeseries` can scope rows to the creating tenant just
-        // like `red.tables` does for `CREATE TABLE`.
-        crate::runtime::set_collection_tenant(
-            &store,
-            &query.name,
-            crate::runtime::impl_core::current_tenant(),
-            created_at,
-        )?;
         save_timeseries_metadata(store.as_ref(), query)?;
 
         let spec = match &query.hypertable {

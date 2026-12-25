@@ -119,6 +119,11 @@ fn sql_create_attach_and_show_iam_policy_applies_at_runtime() {
     rt.execute_query("CREATE TABLE orders (id INT)").unwrap();
     rt.execute_query("INSERT INTO orders (id) VALUES (1)")
         .unwrap();
+    // Until the first policy the role decides (B-869). This one names nobody.
+    let other = r#"{"id":"other-table","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:other"]}]}"#;
+    store
+        .put_policy(reddb::auth::policies::Policy::from_json_str(other).unwrap())
+        .unwrap();
 
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")

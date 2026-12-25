@@ -1,5 +1,38 @@
 # @reddb-io/sdk
 
+## 1.62.27
+
+### Patch Changes
+
+- 9f23ef8: Add an opt-in factual ASK review that can cite additional read-only queries and trace each added source to the original question.
+
+  Use `ASK '...' EFFORT LOW` through `EFFORT XXHIGH` to choose a plan budget under the server's step limit. Factual answers report the effective budget and steps used.
+
+  Add an optional `BUDGET` in USD for estimated per-turn model spending, independent of `EFFORT` or `STEPS`. Budgeted answers report the limit and cumulative estimate.
+
+- cad6478: Look up the index for an equality condition once per statement instead of up to three times.
+- 722204f: A `DELETE` or another statement with `$secret` in its condition could block for good when another client wrote to the same table at that moment, and every later statement on that table waited too. A statement now looks its secrets up once, before it reads a row, and writes one entry to the audit log. If the lookup fails, the statement fails and changes nothing.
+
+  `EMBED()` with a constant text asks the AI provider once for each statement and no longer keeps rows locked while it waits.
+
+  On large tables, and for clients that use RedWire, a condition with `$secret` no longer misses rows.
+
+- 766c8e0: A `QUEUE PUSH` could stop the whole server when other clients read from the same queue at that moment. The same fault could give two messages the same place in the queue, so that their order was wrong and a group of a `FANOUT` queue could miss one of them. Each place is now given out once.
+- 6c5d470: A consumer group of a `FANOUT` queue no longer misses new messages:
+
+  - after `QUEUE POP` or the `TTL` had removed the messages that the group had finished, also after a restart. This works for existing databases too;
+  - when a transaction, or an event of a table, pushed a message and the group acknowledged later messages before the `COMMIT`;
+  - when a transaction took a message with `QUEUE POP` and ended with `ROLLBACK`;
+  - after `QUEUE LPUSH`. If a group has already finished a message, the new message goes behind the others instead of in front of them.
+
+  A read at the moment of a `COMMIT` can no longer hide the committed messages from later reads, in every kind of queue.
+
+- 3aaeac7: A database with an `HLL`, `SKETCH` or `FILTER` from v1.61 or older starts again. The first writable start moves each one to `red.sketches` with its value and removes its old collection. A read-only server or a replica reads them where they are.
+
+  A start that is refused because of an unknown collection model no longer writes to the files, so the version that wrote them can still open them.
+
+- fe1bec4: Keep the rows without a match in a `LEFT`, `RIGHT` or `FULL` join when the other table has a row policy. A row that the policy hides now gives the same answer as a row that does not exist.
+
 ## 1.62.26
 
 ### Patch Changes

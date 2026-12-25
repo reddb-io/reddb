@@ -14,6 +14,9 @@ A standalone server removes old row versions by itself, a little at a time,
 unless `runtime.mvcc.autovacuum.enabled` is `false`. So it doesn't need this
 command as a routine step. A primary or a replica doesn't remove them by itself.
 
+Nodes and edges that a transaction deleted stay on the disk for now, also after
+`VACUUM`. Queries don't return them.
+
 ```sql
 VACUUM;             -- every collection
 VACUUM users;        -- just users
@@ -50,7 +53,8 @@ DROP SCHEMA IF EXISTS staging CASCADE;  -- CASCADE accepted; tables untouched
 ```
 
 Schemas are persisted as `schema.{name}` keys in `red.config` and survive
-restart.
+restart. Only `CREATE SCHEMA` and `DROP SCHEMA` change these keys: `SET CONFIG`
+refuses every key below `schema`.
 
 ## Sequences
 

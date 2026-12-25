@@ -20,6 +20,8 @@ struct Relation {
     table: String,
     name: String,
     columns: Vec<String>,
+    /// Documents declare no columns: any name can be one of their fields.
+    documents: bool,
     read_columns: BTreeSet<String>,
 }
 
@@ -29,29 +31,37 @@ impl Relation {
             .db()
             .collection_contract_arc(table)
             .ok_or_else(|| RedDBError::NotFound(table.to_owned()))?;
-        let def = contract.table_def.as_ref().ok_or_else(|| {
-            RedDBError::InvalidOperation("joined mutations require declared SQL tables".into())
-        })?;
-        Ok(Self {
-            table: table.to_owned(),
-            name: alias.unwrap_or(table).to_owned(),
-            columns: def
+        let documents = contract.declared_model == crate::catalog::CollectionModel::Document;
+        let columns = match &contract.table_def {
+            Some(def) => def
                 .columns
                 .iter()
                 .map(|column| column.name.clone())
                 .collect(),
+            None if documents => Vec::new(),
+            None => {
+                return Err(RedDBError::InvalidOperation(
+                    "joined mutations require declared SQL tables".into(),
+                ))
+            }
+        };
+        Ok(Self {
+            table: table.to_owned(),
+            name: alias.unwrap_or(table).to_owned(),
+            columns,
+            documents,
             read_columns: BTreeSet::new(),
         })
     }
 
     fn has_column(&self, name: &str) -> bool {
-        name == "rid" || self.columns.iter().any(|column| column == name)
+        name == "rid" || self.documents || self.columns.iter().any(|column| column == name)
     }
 
     fn validate_assignments<'a>(&self, columns: impl Iterator<Item = &'a str>) -> RedDBResult<()> {
         let mut seen = HashSet::new();
         for column in columns {
-            if !self.columns.iter().any(|declared| declared == column) {
+            if !self.documents && !self.columns.iter().any(|declared| declared == column) {
                 return Err(RedDBError::Query(format!(
                     "unknown target column '{column}'"
                 )));
@@ -81,18 +91,24 @@ impl Relation {
         query
     }
 
-    fn returning(&self, returning: Option<&[ReturningItem]>) -> Vec<ReturningItem> {
+    fn returning(&self, returning: Option<&[ReturningItem]>) -> RedDBResult<Vec<ReturningItem>> {
         if returning
             .is_some_and(|items| items.iter().any(|item| matches!(item, ReturningItem::All)))
         {
-            return self
+            if self.documents {
+                return Err(RedDBError::Query(
+                    "RETURNING * isn't supported for documents in a joined mutation, name the fields"
+                        .into(),
+                ));
+            }
+            return Ok(self
                 .columns
                 .iter()
                 .cloned()
                 .map(ReturningItem::Column)
-                .collect();
+                .collect());
         }
-        returning.unwrap_or_default().to_vec()
+        Ok(returning.unwrap_or_default().to_vec())
     }
 }
 
@@ -174,6 +190,18 @@ impl JoinedRelations {
             };
         });
         result
+    }
+
+    /// The evaluator refuses `t.n <> 'abc'` itself, but not `NOT IN ('abc')`.
+    fn refuse_unreadable(
+        &self,
+        runtime: &RedDBRuntime,
+        predicate: Option<&Expr>,
+    ) -> RedDBResult<()> {
+        let tables =
+            [&self.target, &self.source].map(|side| (side.table.as_str(), side.name.as_str()));
+        super::text_comparison::refuse_joined_write(&runtime.db(), predicate, tables)
+            .map_or(Ok(()), Err)
     }
 
     fn read_returning(&mut self, returning: &[ReturningItem]) -> RedDBResult<()> {
@@ -347,7 +375,7 @@ impl RedDBRuntime {
                 .iter()
                 .map(|(column, _)| column.as_str()),
         )?;
-        let returning = relations.target.returning(query.returning.as_deref());
+        let returning = relations.target.returning(query.returning.as_deref())?;
         relations.read_returning(&returning)?;
         if let Some(predicate) = &query.where_expr {
             relations.read_expr(predicate, false)?;
@@ -359,6 +387,7 @@ impl RedDBRuntime {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
             let targets =
                 self.read_joined_mutation_relation(&relations.target, Some(PolicyAction::Update))?;
+            relations.refuse_unreadable(self, query.where_expr.as_ref())?;
             super::materialization_limit::guard(
                 &self.db(),
                 "joined update",
@@ -415,7 +444,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(super::write_gate::WriteKind::Dml)?;
         let mut relations = JoinedRelations::load(self, &query.table, source)?;
-        let returning = relations.target.returning(query.returning.as_deref());
+        let returning = relations.target.returning(query.returning.as_deref())?;
         relations.read_returning(&returning)?;
         if let Some(predicate) = &query.where_expr {
             relations.read_expr(predicate, false)?;
@@ -424,6 +453,7 @@ impl RedDBRuntime {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
             let targets =
                 self.read_joined_mutation_relation(&relations.target, Some(PolicyAction::Delete))?;
+            relations.refuse_unreadable(self, query.where_expr.as_ref())?;
             super::materialization_limit::guard(
                 &self.db(),
                 "joined delete",
@@ -502,6 +532,11 @@ impl RedDBRuntime {
             .as_ref()
             .ok_or_else(|| RedDBError::Internal("MERGE has no match condition".into()))?;
         let mut relations = JoinedRelations::load(self, &query.table, source)?;
+        if relations.target.documents {
+            return Err(RedDBError::InvalidOperation(
+                "MERGE into documents is unsupported".into(),
+            ));
+        }
         relations
             .target
             .validate_assignments(query.assignment_exprs.iter().map(|(name, _)| name.as_str()))?;
@@ -524,6 +559,7 @@ impl RedDBRuntime {
             source: None,
             on_conflict: None,
             returning: None,
+            keyword_names: Vec::new(),
             ttl_ms: None,
             expires_at_ms: None,
             with_metadata: Vec::new(),
@@ -537,6 +573,7 @@ impl RedDBRuntime {
             let sources = self.read_joined_mutation_relation(&relations.source, None)?;
             let targets =
                 self.read_joined_mutation_relation(&relations.target, Some(PolicyAction::Update))?;
+            relations.refuse_unreadable(self, Some(predicate))?;
             super::materialization_limit::guard(
                 &self.db(),
                 "merge",

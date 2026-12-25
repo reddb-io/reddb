@@ -1253,8 +1253,16 @@ impl QueueHotIndex {
         }
         if !absorbed_acked_ids.is_empty() {
             if let Some(acked_map) = pending.acked_by_group.get_mut(group) {
-                for &mid in absorbed_acked_ids {
-                    acked_map.remove(&mid);
+                for mid in absorbed_acked_ids {
+                    let Some(rows) = acked_map.remove(mid) else {
+                        continue;
+                    };
+                    if let Some(extra) = pending.extra_meta_by_msg.get_mut(mid) {
+                        extra.retain(|row| !rows.contains(row));
+                        if extra.is_empty() {
+                            pending.extra_meta_by_msg.remove(mid);
+                        }
+                    }
                 }
                 if acked_map.is_empty() {
                     pending.acked_by_group.remove(group);
@@ -1576,6 +1584,13 @@ mod tests {
             assert_eq!(plan.absorbed_acked_ids.len(), expected);
             progress += expected as u64;
             assert_eq!(plan.new_watermark, Some((progress, progress)));
+            let remembered = |hot: &QueueHotIndex| {
+                let slot = hot.slot("q");
+                let state = slot.lock();
+                let pending = state.pending.as_ref().expect("seeded");
+                pending.extra_meta_by_msg.len()
+            };
+            let before = remembered(&hot);
             assert!(plan.residual_acked_ids.is_empty());
             hot.apply_fanout_watermark_ack(
                 "q",
@@ -1587,6 +1602,7 @@ mod tests {
                 &plan.absorbed_acked_ids,
                 &[],
             );
+            assert_eq!(remembered(&hot), before - expected);
         }
     }
 
