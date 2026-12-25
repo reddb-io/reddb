@@ -134,3 +134,6 @@ impl RedDBRuntime {
         Ok(records)
     }
 }
+
+#[cfg(test)]
+mod tests;

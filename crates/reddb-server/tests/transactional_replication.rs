@@ -342,9 +342,45 @@ const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
         "INSERT INTO changed (id, n) VALUES (100, 1)",
     ),
     (
+        "insert of several rows",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1), (102, 1)",
+    ),
+    (
+        "insert of several rows with a key and an index",
+        &[
+            "CREATE TABLE changed (id INT PRIMARY KEY, n INT)",
+            "CREATE INDEX changed_n ON changed (n) USING BTREE",
+        ],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1), (102, 1)",
+    ),
+    (
+        "insert of several rows that expire",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1) WITH EXPIRES AT 9999999999000",
+    ),
+    (
+        "insert of several rows with history",
+        &[
+            "CREATE TABLE changed (id INT, n INT)",
+            "ALTER TABLE changed SET VERSIONED = true",
+        ],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1)",
+    ),
+    (
+        "insert of selected rows",
+        &["CREATE TABLE changed (id INT, n INT)"],
+        "INSERT INTO changed (id, n) SELECT id, n FROM changed",
+    ),
+    (
         "insert with events",
         &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
         "INSERT INTO changed (id, n) VALUES (100, 1)",
+    ),
+    (
+        "insert of several rows with events",
+        &["CREATE TABLE changed (id INT, n INT) WITH EVENTS TO sent"],
+        "INSERT INTO changed (id, n) VALUES (100, 1), (101, 1)",
     ),
     (
         "update with events",
