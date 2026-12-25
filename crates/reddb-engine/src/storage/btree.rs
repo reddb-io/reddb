@@ -1710,6 +1710,8 @@ fn read_leaf_cell_borrowed(page: &Page, index: usize) -> BTreeResult<(&[u8], &[u
 thread_local! {
     /// Leaves whose entries this thread took apart one by one.
     static LEAVES_TAKEN_APART: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Leaves whose entries this thread moved together.
+    static LEAVES_COMPACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn read_leaf_entries(page: &Page) -> BTreeResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -1784,6 +1786,8 @@ fn can_insert_leaf(page: &Page, key: &[u8], value: &[u8]) -> bool {
 /// again. Entries keep their form and are copied once, from page to page: a
 /// checkpoint does this for nearly every change to a leaf that is almost full.
 fn compact_leaf(page: &mut Page) -> BTreeResult<()> {
+    #[cfg(test)]
+    LEAVES_COMPACTED.with(|count| count.set(count.get() + 1));
     let old = page.clone();
     let count = old.cell_count() as usize;
     clear_leaf_cells(page);

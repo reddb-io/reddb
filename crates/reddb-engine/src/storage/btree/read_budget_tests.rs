@@ -660,7 +660,15 @@ fn moved_entries_do_not_take_a_full_leaf_apart() {
         .collect();
     let leaves = pages.pages.lock().expect("pages").len();
     let before = LEAVES_TAKEN_APART.with(|count| count.get());
+    let compacted_before = LEAVES_COMPACTED.with(|count| count.get());
     assert!(tree.change_sorted(&removed, &added).expect("move"));
+    // What leaves a page goes before what joins it, so once is enough.
+    let compacted = LEAVES_COMPACTED.with(|count| count.get()) - compacted_before;
+    assert!(
+        (1..=leaves).contains(&compacted),
+        "{compacted} for {} moved entries in {leaves} leaves",
+        added.len()
+    );
     let taken_apart = LEAVES_TAKEN_APART.with(|count| count.get()) - before;
     assert_eq!(taken_apart, 0, "for {} moved entries", added.len());
     assert_eq!(pages.pages.lock().expect("pages").len(), leaves);
