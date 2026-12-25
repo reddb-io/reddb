@@ -5283,12 +5283,13 @@ impl RedDBRuntime {
             None,
         );
         self.invalidate_result_cache_for_table(&plan.table);
+        self.note_table_write_with_ranges(&plan.table, true);
+        // Last: the row is stored, also when no replica answers in time.
         if let Some(records) = records {
             if let Err(error) = records.send() {
                 return Some(Err(error));
             }
         }
-        self.note_table_write_with_ranges(&plan.table, true);
         #[cfg(test)]
         FAST_PARAM_UPDATE_HITS.with(|hits| hits.set(hits.get() + 1));
 
