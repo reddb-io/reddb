@@ -1470,3 +1470,73 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
         .collect();
     assert_eq!(fallback, vec![2, 3, 5]);
 }
+
+#[test]
+fn copying_a_collection_encodes_one_changed_row_at_a_time() {
+    use reddb_engine::storage::manager::SegmentManager;
+    let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
+    let manager = SegmentManager::new("copied");
+    let row = |id: u64, value: i64| {
+        let value = reddb_types::Value::Integer(value);
+        UnifiedEntity::table_row(EntityId::new(id), "copied", id, vec![value])
+    };
+    let encoded = |id: u64, value: i64| serialize_entity_record(&row(id, value), None, 11);
+    let no_base = manager.visit_base_and_changes(
+        usize::MAX,
+        |_, _| panic!("nothing to encode"),
+        |_, _| panic!("nothing to visit"),
+    );
+    assert!(!no_base.expect("no base"));
+    for id in (10..=1_000).step_by(10) {
+        tree.insert(&u64::to_be_bytes(id), &encoded(id, 0))
+            .expect("seed a base row");
+    }
+    let root = tree.root_page_id();
+    manager.install_paged_backing(PagedCollection::new(tree), root, 11, 128 * 1024, 100);
+    // The first and the last base row are gone, one comes back changed, one is
+    // only changed, and new rows are before, between and after those of the base.
+    for id in [10, 500, 1_000] {
+        assert!(manager.delete(EntityId::new(id)).expect("delete"));
+    }
+    for id in [2_000, 505, 5, 500, 15] {
+        manager.insert(row(id, 1)).expect("insert");
+    }
+    for id in [20, 30] {
+        manager.update(row(id, 1)).expect("update");
+    }
+
+    let waiting = std::cell::Cell::new(0);
+    let mut copied = Vec::new();
+    let found = manager
+        .visit_base_and_changes(
+            usize::MAX,
+            |entity, metadata| {
+                // Left out: the base row stays, and a new one isn't copied.
+                if [15, 30].contains(&entity.id.raw()) {
+                    return None;
+                }
+                waiting.set(waiting.get() + 1);
+                assert_eq!(waiting.get(), 1, "encoded before the last one was used");
+                Some(serialize_entity_record(entity, metadata.as_ref(), 11))
+            },
+            |id, bytes| {
+                if [5, 20, 500, 505, 2_000].contains(&id.raw()) {
+                    waiting.set(waiting.get() - 1);
+                }
+                copied.push((id.raw(), bytes));
+                Ok(())
+            },
+        )
+        .expect("copy");
+    assert!(found);
+
+    let mut expected: Vec<(u64, i64)> = (20..1_000).step_by(10).map(|id| (id, 0)).collect();
+    expected.retain(|(id, _)| ![20, 500].contains(id));
+    expected.extend([5, 20, 500, 505, 2_000].map(|id| (id, 1)));
+    expected.sort_unstable();
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|(id, value)| (id, encoded(id, value)))
+        .collect();
+    assert!(copied == expected, "{} rows", copied.len());
+}

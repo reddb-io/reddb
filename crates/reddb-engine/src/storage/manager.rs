@@ -3623,19 +3623,7 @@ impl SegmentManager {
         &self,
         mut visit: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
     ) {
-        let segments: Vec<_> = {
-            let growing = self.growing.read();
-            let sealed = self.sealed.read();
-            growing.iter().chain(sealed.iter()).cloned().collect()
-        };
-        let mut order = Vec::new();
-        for (source, segment) in segments.iter().enumerate() {
-            segment.read().for_each_fast(|entity| {
-                order.push((entity.id, source));
-                true
-            });
-        }
-        order.sort_by_key(|(id, _)| id.raw());
+        let (segments, order) = self.rows_in_id_order();
         for (id, source) in order {
             let segment = segments[source].read();
             if let Some(entity) = segment.get(id) {
@@ -3644,6 +3632,31 @@ impl SegmentManager {
                 }
             }
         }
+    }
+
+    /// Every row in memory by ID, with the position of its segment. An ID that
+    /// is in several segments keeps their order.
+    #[allow(clippy::type_complexity)]
+    fn rows_in_id_order(
+        &self,
+    ) -> (
+        Vec<Arc<ShardedRwLock<GrowingSegment>>>,
+        Vec<(EntityId, usize)>,
+    ) {
+        let (growing, sealed) = self.segments_at_once();
+        let segments: Vec<_> = growing.into_iter().chain(sealed).collect();
+        let mut order = Vec::new();
+        for (source, segment) in segments.iter().enumerate() {
+            let segment = segment.read();
+            // Growing by doubling would need up to three times the memory.
+            order.reserve_exact(segment.stats().entity_count);
+            segment.for_each_fast(|entity| {
+                order.push((entity.id, source));
+                true
+            });
+        }
+        order.sort_by_key(|(id, _)| id.raw());
+        (segments, order)
     }
 
     /// Visit borrowed rows with metadata under the same segment read guard.
