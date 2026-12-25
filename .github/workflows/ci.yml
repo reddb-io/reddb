@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        i: [time, no-list, list-first]
+        i: [order]
     env:
       ORIGINAL: runtime::transaction_writers_tests::eight_writers_read_what_their_snapshot_holds
       COMMON: runtime::writers_timing_tests::time_of_eight_writers
@@ -39,20 +39,12 @@ jobs:
           done
           gh run download 51807529695 -R "$GITHUB_REPOSITORY" -n tests -D bin
           chmod +x bin/*; nproc; ls -la bin; command -v gdb || true
-      - name: Runs
+      - name: Which test finds the list that is read first
         run: |
-          four() { for c in a b c d; do bash timing/one.sh "$1" "$2" "$3 $c" > "out$c.txt" 2>&1 & done; wait; cat out?.txt; }
-          case "${{ matrix.i }}" in
-            time)
-              for i in 1 2 3; do for n in 8 5; do
-                export TX=$n
-                bash timing/one.sh bin/tests "$ORIGINAL" "tx $n alone $i"
-                four bin/tests "$ORIGINAL" "tx $n four at once $i"
-              done; done;;
-            no-list)
-              export FAULT=list
-              for i in 1 2 3 4 5; do for n in 8 5; do TX=$n bash timing/one.sh bin/tests "$ORIGINAL" "no list, tx $n, $i"; done; done;;
-            list-first)
-              export FAULT=order
-              for i in 1 2 3 4 5 6 7 8; do for n in 25 8 5; do TX=$n bash timing/one.sh bin/tests "$ORIGINAL" "list first, tx $n, $i"; done; done;;
-          esac
+          for f in none list order; do
+            echo "FAULT $f"
+            for i in 1 2 3; do
+              FAULT=$f bin/tests closed_rows transaction_index --test-threads 2 > out.txt 2>&1 || true
+              grep -E "FAILED|test result" out.txt | sort -u | cut -c1-200
+            done
+          done
