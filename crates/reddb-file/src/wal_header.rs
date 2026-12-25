@@ -10,7 +10,7 @@
 //! [reserved 2 bytes = zero]
 //! ```
 
-use std::io;
+use std::io::{self, Read};
 
 pub const WAL_FILE_MAGIC: &[u8; 4] = b"RDBW";
 pub const WAL_FILE_VERSION: u8 = 3;
@@ -88,6 +88,25 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
     })
 }
 
+/// Read the header at the beginning of a log. `None` means that the log is
+/// empty: the file ends before its first record could begin, and has no header
+/// or only the zeros a power cut can leave in its place.
+pub fn read_wal_file_header<R: Read>(reader: &mut R) -> io::Result<Option<WalFileHeader>> {
+    let mut start = Vec::with_capacity(WAL_FILE_HEADER_BYTES + 1);
+    reader
+        .by_ref()
+        .take(WAL_FILE_HEADER_BYTES as u64)
+        .read_to_end(&mut start)?;
+    let Ok(header) = <[u8; WAL_FILE_HEADER_BYTES]>::try_from(start.as_slice()) else {
+        return Ok(None);
+    };
+    if header == [0; WAL_FILE_HEADER_BYTES] && reader.by_ref().take(1).read_to_end(&mut start)? == 0
+    {
+        return Ok(None);
+    }
+    decode_wal_file_header(&header).map(Some)
+}
+
 /// Compute the next preallocated V4 WAL file size strictly `>= needed` using
 /// 2x geometric growth up to `target_cap` (default 8 MiB, clamped to
 /// `[512 KiB, 16 MiB]` when hardware-tuned by `AutoTuningPlan::wal_prealloc_bytes`)
@@ -137,6 +156,21 @@ pub fn next_main_wal_segment_boundary(pos: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_without_room_for_a_record_is_empty() {
+        let header = encode_marked_wal_file_header();
+        for empty in [&[][..], &header[..5], &[0; WAL_FILE_HEADER_BYTES]] {
+            assert_eq!(read_wal_file_header(&mut &*empty).expect("empty"), None);
+        }
+        let read = read_wal_file_header(&mut &header[..]).expect("header");
+        assert!(read.is_some_and(|header| header.marked));
+        // Zeros in front of something else are damage.
+        for behind in [0, 1] {
+            let damaged = [0, 0, 0, 0, 0, 0, 0, 0, behind];
+            assert!(read_wal_file_header(&mut &damaged[..]).is_err());
+        }
+    }
 
     #[test]
     fn wal_file_header_encodes_current_version() {

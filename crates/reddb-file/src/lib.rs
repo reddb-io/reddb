@@ -522,7 +522,7 @@ pub use vault_export_envelope::{
 pub use wal_header::{
     decode_wal_file_header, encode_marked_wal_file_header, encode_wal_file_header,
     encode_wal_file_header_v4, next_main_wal_segment_boundary, next_prealloc_wal_size,
-    next_prealloc_wal_size_with_cap, WalFileHeader, MAIN_WAL_SEGMENT_BYTES,
+    next_prealloc_wal_size_with_cap, read_wal_file_header, WalFileHeader, MAIN_WAL_SEGMENT_BYTES,
     PREALLOC_WAL_INITIAL_BYTES, WAL_FILE_HEADER_BYTES, WAL_FILE_MAGIC, WAL_FILE_VERSION,
     WAL_FILE_VERSION_V2, WAL_FILE_VERSION_V4,
 };

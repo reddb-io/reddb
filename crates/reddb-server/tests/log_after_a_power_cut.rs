@@ -123,6 +123,37 @@ fn a_write_that_never_finished_does_not_stop_the_start() {
     }
 }
 
+/// A power cut while a checkpoint empties the logs, or while they are made, can
+/// leave files without a header. The server and its tools take them for empty.
+#[test]
+fn a_log_without_a_header_does_not_stop_the_start() {
+    let directory = tempfile::tempdir().expect("directory");
+    let folder = directory.path().join("server");
+    killed_server(&folder);
+    let runtime = open(&folder).expect("start");
+    runtime.checkpoint().expect("checkpoint");
+    drop(runtime);
+    let log = reddb_file::layout::unified_wal_path(&folder.join("data.rdb"));
+    for (name, bytes) in [("nothing", &[][..]), ("zeros", &[0; 8])] {
+        let cut = directory.path().join(name);
+        copy(&folder, &cut);
+        let lanes = (0..reddb_file::MAX_WAL_LANES)
+            .map(|lane| reddb_file::unified_wal_lane_path(&log, lane))
+            .filter(|lane| lane.exists());
+        for lane in lanes {
+            std::fs::write(cut.join(lane.file_name().expect("name")), bytes).expect("log");
+        }
+        let runtime = open(&cut).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(ids(&runtime).len(), ROWS, "{name}");
+        runtime
+            .execute_query("INSERT INTO t (id, v) VALUES (100, 'x')")
+            .expect("insert");
+        drop(runtime);
+        let runtime = open(&cut).unwrap_or_else(|error| panic!("{name}, again: {error}"));
+        assert_eq!(ids(&runtime).len(), ROWS + 1, "{name}");
+    }
+}
+
 /// A block of an earlier write was confirmed: the server must not start as if
 /// nothing was missing, and it leaves the log as it is.
 #[test]

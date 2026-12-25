@@ -30,6 +30,8 @@ struct State {
     events: Vec<Event>,
     write_budget: Option<usize>,
     sync_full: bool,
+    /// The lengths the file was cut to.
+    cuts: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -63,11 +65,14 @@ impl VfsFile for RecordingFile {
 
     fn set_len(&self, len: u64) -> io::Result<()> {
         let len = usize::try_from(len).expect("test length should fit usize");
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .expect("recording VFS lock should not be poisoned")
-            .bytes
-            .resize(len, 0);
+            .expect("recording VFS lock should not be poisoned");
+        if len < state.bytes.len() {
+            state.cuts.push(len);
+        }
+        state.bytes.resize(len, 0);
         Ok(())
     }
 
@@ -508,6 +513,28 @@ fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
         assert!(writer.append(&WalRecord::Commit { tx_id: 1025 }).is_err());
         drop(writer);
         assert_eq!(vfs.state.lock().unwrap().bytes, image);
+    }
+}
+
+/// A cut inside of a block zeroes the rest of the block, and the disk can get
+/// these zeros before the new length: zeros in front of old records.
+#[test]
+fn a_checkpoint_never_cuts_the_log_inside_of_a_block() {
+    let vfs = RecordingVfs::default();
+    let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
+    for round in 0..3 {
+        for tx_id in 1..=1024 {
+            writer.append(&WalRecord::Commit { tx_id }).unwrap();
+        }
+        writer.sync().unwrap();
+        writer.truncate().unwrap();
+        let mut state = vfs.state.lock().unwrap();
+        assert_eq!(std::mem::take(&mut state.cuts), [0], "round {round}");
+        assert_eq!(
+            state.on_disk[..8],
+            reddb_file::encode_marked_wal_file_header()
+        );
+        assert!(state.on_disk[8..].iter().all(|byte| *byte == 0));
     }
 }
 

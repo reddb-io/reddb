@@ -17,12 +17,19 @@ impl WalReader {
         let mut reader = BufReader::new(file);
 
         // Check header
-        let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
-        reader.read_exact(&mut header)?;
-        let decoded = reddb_file::decode_wal_file_header(&header)?;
-
+        let header = reddb_file::read_wal_file_header(&mut reader)?;
+        let decoded = header.unwrap_or(reddb_file::WalFileHeader {
+            version: reddb_file::WAL_FILE_VERSION_V4,
+            marked: true,
+        });
+        let mut frames = WalFrames::new(reader, decoded, WAL_DEFAULT_TERM);
+        if header.is_none() {
+            // A power cut while the log was made or emptied. It has no records,
+            // also if its writer adds some behind this reader.
+            frames.stop_at(reddb_file::WAL_FILE_HEADER_BYTES as u64);
+        }
         Ok(Self {
-            frames: WalFrames::new(reader, decoded, WAL_DEFAULT_TERM),
+            frames,
             format_version: decoded.version,
         })
     }
@@ -272,6 +279,23 @@ mod tests {
         assert_eq!(records[0].as_ref().unwrap().0, lsn1);
         assert_eq!(records[1].as_ref().unwrap().0, lsn2);
         assert_eq!(records[2].as_ref().unwrap().0, lsn3);
+    }
+
+    #[test]
+    fn a_log_without_a_header_is_empty() {
+        let (_guard, path) = temp_wal("noheader");
+        for bytes in [&[][..], b"RDBW", &[0; 8]] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut records = WalReader::open(&path).unwrap().iter();
+            assert!(records.next().is_none());
+            assert_eq!(records.next_record_lsn(), 8);
+            // Its writer makes it a log again.
+            let mut writer = WalWriter::open_preallocated(&path).unwrap();
+            writer.append(&WalRecord::Commit { tx_id: 7 }).unwrap();
+            writer.sync().unwrap();
+            drop(writer);
+            assert_eq!(WalReader::open(&path).unwrap().iter().count(), 1);
+        }
     }
 
     #[test]
