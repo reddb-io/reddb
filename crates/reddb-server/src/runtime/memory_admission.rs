@@ -386,6 +386,8 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
             .store()
             .ensure_entity_replicable(&applied.entity)?;
         let growth = self.runtime.estimate_entity_mutation_growth(applied);
+        self.runtime
+            .check_memory_line(&applied.collection, growth)?;
         self.admit_growth(growth, "update")
     }
 
@@ -495,11 +497,9 @@ impl crate::RedDBRuntime {
         self.db()
             .store()
             .ensure_entity_replicable(&applied.entity)?;
-        self.admit_non_evictable_growth(
-            MemoryPool::SegmentArena,
-            "update",
-            self.estimate_entity_mutation_growth(applied),
-        )
+        let growth = self.estimate_entity_mutation_growth(applied);
+        self.check_memory_line(&applied.collection, growth)?;
+        self.admit_non_evictable_growth(MemoryPool::SegmentArena, "update", growth)
     }
 
     fn estimate_entity_mutation_growth(
