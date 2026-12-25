@@ -6568,7 +6568,11 @@ mod tests {
         clear_current_connection_id();
         assert_eq!(changed, 1, "{sql}");
         assert_eq!(during, before, "{sql}: sent before {end}");
-        assert_eq!(head() != before, is_primary && end == "COMMIT", "{sql}: {end}");
+        assert_eq!(
+            head() != before,
+            is_primary && end == "COMMIT",
+            "{sql}: {end}"
+        );
     }
 
     #[test]
