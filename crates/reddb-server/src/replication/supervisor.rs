@@ -1002,10 +1002,18 @@ impl SupervisorNode {
         let silence = silence.max(Duration::from_millis(self.config.lease_window_ms));
         let seen = tracker.peer_last_seen.get(owner).map(|at| *at + silence);
         // The leader before this one had its own lease from a majority, which
-        // answered it for the last time before it elected this node.
-        let elected = tracker
-            .leader_since
-            .map(|at| at + Duration::from_millis(self.config.lease_safety_margin_ms));
+        // answered it for the last time before it elected this node. While that
+        // lease lasted, it could still renew the leases of members that this
+        // node does not reach. Only the silence of the former leader itself is
+        // known from before the election.
+        let elected = tracker.leader_since.map(|at| {
+            let seen = tracker.peer_last_seen.get(owner);
+            let mut lease_ms = self.config.lease_safety_margin_ms;
+            if seen.is_none_or(|seen| *seen >= at) {
+                lease_ms += self.config.lease_window_ms;
+            }
+            at + Duration::from_millis(lease_ms)
+        });
         seen.max(elected)
     }
 
@@ -1200,6 +1208,16 @@ impl SupervisorNode {
                 let voted = witness.current_term().unwrap_or(0);
                 stored.max(voted)
             }
+        }
+    }
+
+    /// The term of a data node without a look at the disk.
+    fn adopted_term(&self) -> Option<u64> {
+        match &self.profile {
+            SupervisorProfileInner::Data { runtime, .. } => {
+                Some(runtime.current_replication_term())
+            }
+            SupervisorProfileInner::Witness { .. } => None,
         }
     }
 
@@ -1856,6 +1874,17 @@ impl SupervisorNode {
         let now = Instant::now();
         {
             let mut tracker = self.tracker.lock();
+            // Another call may have brought a newer leader in the meantime.
+            if self.config.mode == SupervisorMode::ShardedCluster
+                && self.adopted_term().is_some_and(|term| term > req.term)
+            {
+                drop(tracker);
+                return SupervisorHeartbeatReply {
+                    peer_term: self.current_term(),
+                    peer_id: self.config.node_id.clone(),
+                    ..Default::default()
+                };
+            }
             tracker.last_leader_contact = now;
             if !req.leader_id.is_empty() {
                 if req.leader_id != self.config.node_id {
@@ -2475,7 +2504,7 @@ impl SupervisorNode {
                             }
                         }
                         let deadline =
-                            now + Duration::from_millis(self.config.lease_safety_margin_ms);
+                            started + Duration::from_millis(self.config.lease_safety_margin_ms);
                         let replaced = self.owners_being_replaced();
                         {
                             let _ballot = self
@@ -3064,9 +3093,16 @@ impl SupervisorNode {
                         if activating {
                             continue;
                         }
-                        let deadline = Instant::now()
-                            + Duration::from_millis(self.config.lease_safety_margin_ms);
-                        if self.config.mode == SupervisorMode::ShardedCluster {
+                        // The voters may elect another leader from the moment
+                        // of their answers, however long these took.
+                        let from = if in_cluster {
+                            requested_at
+                        } else {
+                            Instant::now()
+                        };
+                        let deadline =
+                            from + Duration::from_millis(self.config.lease_safety_margin_ms);
+                        if in_cluster {
                             let _ballot = self
                                 .inventory_id
                                 .as_ref()
