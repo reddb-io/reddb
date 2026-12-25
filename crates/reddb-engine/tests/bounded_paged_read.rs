@@ -1679,6 +1679,15 @@ fn a_walk_holds_up_no_writer_and_only_the_save_that_changes_its_base() {
                 manager.confirm_logged_removals(&[EntityId::new(2)]);
                 assert!(in_place().is_none(), "the walk reads these pages");
                 assert!(!manager.backing_is_free());
+                // The save gave up. A walk that begins now is not kept out.
+                let mut later = 0;
+                manager
+                    .try_for_each_entity(128 * 1024, |_| {
+                        later += 1;
+                        true
+                    })
+                    .expect("later walk");
+                assert_eq!(later, 50, "one row more and one less");
             }
             true
         })
