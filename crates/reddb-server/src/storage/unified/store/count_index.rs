@@ -592,6 +592,9 @@ impl UnifiedStore {
     /// retain their current formats and scans. Missing projections are safe
     /// scan fallbacks until the next preparation checkpoint.
     pub(crate) fn register_count_index(&self, collection: &str) -> Result<(), StoreError> {
+        if std::env::var_os("REDDB_EXPERIMENT_NO_COUNT").is_some() {
+            return Ok(());
+        }
         let schema = self
             .get_collection(collection)
             .and_then(|manager| manager.column_schema());
@@ -610,6 +613,9 @@ impl UnifiedStore {
     pub(crate) fn register_count_index_deferred(&self, collection: &str) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         self.register_count_index(collection)?;
+        if std::env::var_os("REDDB_EXPERIMENT_NO_COUNT").is_some() {
+            return Ok(());
+        }
         let collection = Self::canonical_collection(collection);
         let manager = self
             .get_collection(collection)

@@ -307,8 +307,11 @@ impl<'a> PostingPlan<'a> {
                 bucket.added.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 bucket.removed.sort_unstable();
             }
+            reddb_engine::storage::pager::save_bytes::label_index(Arc::as_ptr(bucket.tree) as usize);
             timing.inserted += bucket.added.len();
             timing.removed += bucket.removed.len();
+            reddb_engine::storage::pager::save_bytes::add(&reddb_engine::storage::pager::save_bytes::OTHER[2], bucket.added.len());
+            reddb_engine::storage::pager::save_bytes::add(&reddb_engine::storage::pager::save_bytes::OTHER[3], bucket.removed.len());
             if bucket.added.len() > 1 && is_strictly_past_tree_tail(bucket.tree, &bucket.added)? {
                 bucket
                     .tree
@@ -1598,6 +1601,9 @@ impl UnifiedStore {
                             }
                             if let Some(specs) = specs {
                                 for (idx_pos, (name, index)) in keys.secondary.iter().enumerate() {
+                                    if name == super::count_index::NAME {
+                                        reddb_engine::storage::pager::save_bytes::count_tree(Arc::as_ptr(&index.tree) as usize);
+                                    }
                                     let projector = specs[name].projector.as_ref();
                                     let before = old
                                         .as_ref()
@@ -1668,6 +1674,7 @@ impl UnifiedStore {
                         if applied.is_some() {
                             // Data and projections share the active page-undo epoch;
                             // their roots publish together in the existing catalog fence.
+                            reddb_engine::storage::pager::save_bytes::label(6);
                             let removed: Vec<_> = data_deletes
                                 .iter()
                                 .map(|id| id.raw().to_be_bytes())

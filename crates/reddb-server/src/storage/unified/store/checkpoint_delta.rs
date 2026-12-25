@@ -3095,7 +3095,14 @@ impl UnifiedStore {
 
     /// Bytes of WAL references kept for the next delta.
     fn row_references_limit(&self) -> usize {
-        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
+        static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let floor = *FLOOR.get_or_init(|| {
+            std::env::var("REDDB_EXPERIMENT_REFERENCES_MB")
+                .ok()
+                .and_then(|text| text.parse::<usize>().ok())
+                .map_or(ROW_REFERENCES_FLOOR_BYTES, |megabytes| megabytes << 20)
+        });
+        (self.checkpoint_rows_budget() / 2).max(floor)
     }
 
     /// The WAL records of rows recovery replayed, kept like those of rows
@@ -3865,6 +3872,8 @@ impl UnifiedStore {
         let mut batch_bytes = 0_usize;
         let mut preencoded_batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut preencoded_proofs: Vec<(u32, [u8; 32])> = Vec::new();
+        reddb_engine::storage::pager::save_bytes::label(1);
+        reddb_engine::storage::pager::save_bytes::add(&reddb_engine::storage::pager::save_bytes::OTHER[1], upserts.len());
         for (id, source) in upserts {
             if let SparseCheckpointValue::VerifiedPreencoded {
                 key,
@@ -3960,6 +3969,7 @@ impl UnifiedStore {
         if let (Some(delta), Some(prior)) = (&mut changes, &previous.primary_changes) {
             delta.prepend(prior);
         }
+        reddb_engine::storage::pager::save_bytes::label(2);
         current.primary_changes = changes;
         Ok(Some(tree))
     }
