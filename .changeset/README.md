@@ -18,11 +18,15 @@ The CLI asks:
 
 This creates `.changeset/<random-slug>.md`. Commit it with your code change in the same PR.
 
-If your PR is internal-only (CI, refactor, docs), skip it. The Release PR will still ship without a new changeset; it just won't have an entry for your work.
+A PR that changes only CI, tests or docs needs no changeset. The quick checks refuse a change of the program without one. If nobody who uses RedDB can notice the change, commit an empty one: `pnpm changeset --empty`.
 
 ## What the CI does
 
-Run `.github/workflows/changesets.yml` manually on `main` from Actions or with `gh workflow run changesets.yml --ref main`. Run it again after merging the version PR to tag and dispatch the release.
+While the repository variable `AUTOMATIC_RELEASES` is `on`, every merge to `main` updates the version PR, and the PR is merged, tagged and released when its checks are green. See [Automatic releases](../.github/workflows/README.md#automatic-releases).
+
+A version can also be made by hand while automatic releases are paused. Merge it back to `main` before you switch them on again, otherwise the same version number is offered twice.
+
+Otherwise run `.github/workflows/changesets.yml` manually on `main` from Actions or with `gh workflow run changesets.yml --ref main`. Run it again after merging the version PR to tag and dispatch the release.
 
 - **If there are pending changesets**, the action runs `pnpm release:version` to generate the synchronized versions and changelogs in a single "Version Packages" PR.
 - **On the next manual run after that PR is merged**, the action tags and pushes `v<version>`, then explicitly dispatches `.github/workflows/release.yml` on that tag. Checkout uses the workflow token, whose tag pushes do not trigger another workflow. An existing tag without a release run is recovered; an existing run for its commit is not submitted again.

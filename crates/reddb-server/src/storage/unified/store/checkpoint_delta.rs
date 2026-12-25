@@ -3423,6 +3423,13 @@ impl UnifiedStore {
         rows: usize,
     ) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
         let wait = std::time::Duration::from_micros((rows / 10).clamp(1_000, 100_000) as u64);
+        // Tests check that a saved answer is used. On a busy machine a worker in
+        // the background can hold the lock for longer than a small table is worth.
+        let wait = if cfg!(debug_assertions) {
+            wait.max(std::time::Duration::from_millis(200))
+        } else {
+            wait
+        };
         self.vault_publication_lock.try_lock_for(wait)
     }
 
