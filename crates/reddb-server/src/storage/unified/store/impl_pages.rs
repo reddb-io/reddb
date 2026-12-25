@@ -4894,6 +4894,7 @@ impl UnifiedStore {
         drop(late_pages);
         drop(ownership_guard);
         let written_ms = writing.elapsed().as_millis() as u64;
+        let ahead = commit.copy_wal_ahead(boundary, runtime_snapshots_durable);
         // Writers wait once more, for the cut alone. Another checkpoint that
         // ran first has cut the WAL itself.
         let cutting = std::time::Instant::now();
@@ -4901,7 +4902,7 @@ impl UnifiedStore {
         let _ownership = pager.lock_ownership_mutations();
         if self.ownership_active_epoch.load(Ordering::Acquire) == 0 {
             if let Some(kept) = commit
-                .truncate_behind_writers(boundary, runtime_snapshots_durable)
+                .truncate_behind_writers(boundary, runtime_snapshots_durable, ahead)
                 .map_err(StoreError::Io)?
             {
                 self.follow_wal_cut(&kept);
