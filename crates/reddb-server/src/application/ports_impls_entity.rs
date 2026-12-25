@@ -1752,7 +1752,7 @@ impl RedDBRuntime {
         applied: &AppliedEntityMutation,
         records: Option<crate::runtime::transactional_replication::StatementRecords<'_>>,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<u64> {
         let store = self.db().store();
         if applied.context_index_dirty {
             store
@@ -1900,8 +1900,7 @@ impl RedDBRuntime {
             true,
             changed_columns,
             &applied.pre_mutation_fields,
-        )?;
-        Ok(())
+        )
     }
 
     pub(crate) fn apply_loaded_patch_entity(
@@ -1911,6 +1910,7 @@ impl RedDBRuntime {
         payload: JsonValue,
         operations: Vec<PatchEntityOperation>,
         topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        send_events: bool,
     ) -> RedDBResult<CreateEntityOutput> {
         let applied =
             self.apply_loaded_patch_entity_core(collection, entity, payload, operations)?;
@@ -1950,7 +1950,15 @@ impl RedDBRuntime {
             &applied.collection,
             crate::runtime::MutationTestPhase::StoragePublished,
         );
-        self.flush_applied_entity_mutation(&applied, records, topology_guard)?;
+        let lsn = self.flush_applied_entity_mutation(&applied, records, topology_guard)?;
+        // An event names the changed columns. A patch can change none.
+        if send_events && !applied.modified_columns.is_empty() {
+            self.emit_update_events_for_collection(
+                &applied.collection,
+                std::slice::from_ref(&applied),
+                &[lsn],
+            )?;
+        }
         // The reply carries fields the caller did not write.
         let shown = self
             .denied_columns(&applied.collection)
@@ -3145,7 +3153,14 @@ impl RedDBRuntime {
                 id.raw()
             )));
         }
-        self.apply_loaded_patch_entity(collection, entity, payload, operations, topology_guard)
+        self.apply_loaded_patch_entity(
+            collection,
+            entity,
+            payload,
+            operations,
+            topology_guard,
+            reviewed.is_none(),
+        )
     }
 
     fn delete_entity_inner(
@@ -3204,7 +3219,11 @@ impl RedDBRuntime {
                 id: input.id,
             });
         }
-        if self.vcs_is_versioned(&input.collection)?
+        // The outcome of a review is no change by a user, so it sends no event.
+        let send_events =
+            reviewed.is_none() && self.collection_has_delete_subscriptions(&input.collection);
+        if send_events
+            || self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
         {
             if self
@@ -3222,11 +3241,14 @@ impl RedDBRuntime {
                 &[entity.id],
                 topology_guard,
                 None,
-                false,
+                send_events,
                 false,
             )?;
             if deleted.affected > 0 {
                 self.invalidate_result_cache();
+            }
+            if send_events {
+                self.emit_delete_events(&input.collection, &deleted)?;
             }
             return Ok(DeleteEntityOutput {
                 deleted: deleted.affected > 0,

@@ -561,6 +561,8 @@ impl RedDBRuntime {
             self.flush_deferred_cache_invalidation();
             return result;
         }
+        #[cfg(test)]
+        crate::runtime::insert_wait::run_before_commit()?;
         let simple_document = document.filter(|query| {
             graph_writer.is_none()
                 && !deletions.has_pending()
@@ -778,6 +780,12 @@ impl RedDBRuntime {
             .lock()
             .get(&conn_id)
             .map_or(0, |pending| pending.len());
+        let changes_start = self
+            .inner
+            .pending_changes
+            .lock()
+            .get(&conn_id)
+            .map_or(0, |pending| pending.received());
         let capture = DmlWalCapture::begin(self, true);
         let result = f();
         let CapturedDmlWal {
@@ -799,6 +807,9 @@ impl RedDBRuntime {
             Err(err) => {
                 if let Some(records) = self.inner.pending_logical_records.lock().get_mut(&conn_id) {
                     records.truncate(logical_start);
+                }
+                if let Some(changes) = self.inner.pending_changes.lock().get_mut(&conn_id) {
+                    changes.back_to(changes_start);
                 }
                 Err(err)
             }
@@ -1603,6 +1614,7 @@ impl RedDBRuntime {
     /// snapshots can still resolve the pre-delete row version.
     pub(crate) fn finalize_pending_tombstones(&self, conn_id: u64) {
         self.keep_queue_changes(conn_id);
+        self.log_transaction_changes(conn_id);
         let Some(pending) = self.inner.pending_tombstones.write().remove(&conn_id) else {
             return;
         };
@@ -1736,6 +1748,7 @@ impl RedDBRuntime {
     pub(crate) fn discard_pending_kv_watch_events(&self, conn_id: u64) {
         self.inner.pending_kv_keys.write().remove(&conn_id);
         self.inner.pending_kv_watch_events.write().remove(&conn_id);
+        self.discard_transaction_changes(conn_id);
     }
 
     /// Phase 1.1 MVCC universal: post-save hook that stamps `xmin` on a
