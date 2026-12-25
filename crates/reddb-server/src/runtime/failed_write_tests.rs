@@ -1,0 +1,183 @@
+//! A statement whose log write fails changes nothing that a query can see (B-933).
+
+use super::*;
+use crate::replication::ReplicationConfig;
+use crate::RedDBOptions;
+
+/// The setup of a collection `t`, and a statement that writes to it.
+const STATEMENTS: &[(&[&str], &str)] = &[
+    (
+        &["CREATE TABLE t (id INT, n INT)"],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+    ),
+    (
+        &["CREATE TABLE t (id INT, n INT) WITH EVENTS TO sent"],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+    ),
+    (
+        &["CREATE TABLE t (id INT, n INT) WITH EVENTS TO sent"],
+        "INSERT INTO t (id, n) VALUES (1, 5)",
+    ),
+    (
+        &["CREATE TABLE t (id INT PRIMARY KEY, n INT) WITH EVENTS TO sent"],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5) ON CONFLICT (id) DO UPDATE SET n = 6",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT UNIQUE)",
+            "CREATE INDEX t_n ON t (n) USING BTREE",
+        ],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 6)",
+    ),
+    (
+        &["CREATE TABLE t (id INT PRIMARY KEY, n INT)"],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5) RETURNING id",
+    ),
+    (
+        &["CREATE TABLE t (id INT, n INT)"],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5) WITH EXPIRES AT 9999999999000",
+    ),
+    (
+        &["CREATE TABLE t (id INT, n INT)"],
+        "INSERT INTO t (id, n) VALUES (1, 5) WITH EXPIRES AT 9999999999000",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT, n INT)",
+            "ALTER TABLE t SET VERSIONED = true",
+        ],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT, n INT) WITH EVENTS TO sent",
+            "ALTER TABLE t SET VERSIONED = true",
+        ],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+    ),
+    (
+        &[
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "INSERT INTO p (id) VALUES (5)",
+            "CREATE TABLE t (id INT, n INT REFERENCES p (id))",
+        ],
+        "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+    ),
+    (
+        &[
+            "CREATE TABLE s (id INT, n INT)",
+            "INSERT INTO s (id, n) VALUES (1, 5), (2, 5)",
+            "CREATE TABLE t (id INT, n INT)",
+        ],
+        "INSERT INTO t (id, n) SELECT id, n FROM s",
+    ),
+    (
+        &["CREATE DOCUMENT t"],
+        "INSERT INTO t DOCUMENT VALUES ({id: 1, n: 5}), ({id: 2, n: 5})",
+    ),
+    (
+        &["CREATE VECTOR t DIM 2 METRIC cosine"],
+        "INSERT INTO t VECTOR (embedding, content) VALUES ([1, 0], 'a'), ([0, 1], 'b')",
+    ),
+    (
+        &["CREATE GRAPH t"],
+        "INSERT INTO t NODE (label, n) VALUES ('a', 5), ('b', 5)",
+    ),
+    (
+        &["CREATE KV t"],
+        "INSERT INTO t (key, value) VALUES ('a', 5), ('b', 5)",
+    ),
+    (
+        &["CREATE TIMESERIES t"],
+        "INSERT INTO t (metric, value, timestamp) VALUES ('a', 5, 1000), ('b', 5, 2000)",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT, n INT)",
+            "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+        ],
+        "UPDATE t SET n = 6",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT, n INT) WITH EVENTS TO sent",
+            "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+        ],
+        "UPDATE t SET n = 6",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT, n INT)",
+            "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+        ],
+        "DELETE FROM t",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT, n INT) WITH EVENTS TO sent",
+            "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+        ],
+        "DELETE FROM t",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT, n INT)",
+            "BEGIN",
+            "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+        ],
+        "COMMIT",
+    ),
+    (
+        &[
+            "CREATE TABLE t (id INT, n INT) WITH EVENTS TO sent",
+            "BEGIN",
+            "INSERT INTO t (id, n) VALUES (1, 5), (2, 5)",
+        ],
+        "COMMIT",
+    ),
+];
+
+#[test]
+fn a_write_that_the_log_refuses_changes_nothing() {
+    let mut wrong = Vec::new();
+    for role in ["single server", "primary"] {
+        for (setup, statement) in STATEMENTS {
+            let directory = tempfile::tempdir().expect("directory");
+            let mut options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+            if role == "primary" {
+                options = options.with_replication(ReplicationConfig::primary());
+            }
+            let runtime = RedDBRuntime::with_options(options).expect("runtime");
+            let workers = runtime.background_tasks.as_ref().expect("workers");
+            workers.shutdown();
+            let rows = || {
+                ["SELECT * FROM t", "SELECT * FROM t WHERE n = 5"].map(|sql| {
+                    let found = runtime.execute_query(sql);
+                    found.ok().map(|found| found.result.records.len())
+                })
+            };
+            let mut before = [None, None];
+            for sql in *setup {
+                if *sql == "BEGIN" {
+                    before = rows();
+                }
+                if let Err(error) = runtime.execute_query(sql) {
+                    wrong.push(format!("{role}: {sql}: {error}"));
+                }
+            }
+            if *statement != "COMMIT" {
+                before = rows();
+            }
+            runtime.db().store().test_fail_wal_flush_after(0);
+            let error = runtime.execute_query(statement).map(|_| ()).err();
+            let after = rows();
+            if error.is_none() || after != before {
+                let error = error.map(|error| error.to_string());
+                wrong.push(format!(
+                    "{role}: {setup:?} {statement}: {before:?} -> {after:?}, {error:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
