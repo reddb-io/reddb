@@ -558,6 +558,10 @@ pub(crate) struct SqlProjection {
     /// Rows of the base that `blocks` don't hold, by the start of their time
     /// block. Complete only if `values` is known.
     pub unpacked: BTreeMap<u64, UnpackedRows>,
+    /// The same rows in smaller parts, in the order of their row IDs.
+    pub runs: BTreeMap<u64, Vec<RowRun>>,
+    /// The start of each time block in `blocks`, also only with `values`.
+    pub packed: BTreeSet<u64>,
     /// About the values of all rows of the base. `None` if the rows were not
     /// read: the proof is then from a digest saved with the file.
     pub values: Option<ValueFacts>,
@@ -592,10 +596,70 @@ impl UnpackedRows {
     }
 }
 
+/// Up to `RowRun::ROWS` rows of one time block with near row IDs. Rows arrive
+/// mostly in the order of their times, so a run covers a short time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowRun {
+    pub rows: UnpackedRows,
+    /// Of the column `value`. Exact if the `ValueFacts` say so.
+    pub sum: f64,
+}
+
+impl RowRun {
+    pub(crate) const ROWS: u64 = 4096;
+
+    /// Join `next` to the last run if there is room.
+    pub(crate) fn push(runs: &mut Vec<RowRun>, next: RowRun) {
+        match runs.last_mut() {
+            Some(last) if last.rows.rows + next.rows.rows <= Self::ROWS => {
+                last.rows.join(&next.rows);
+                last.sum += next.sum;
+            }
+            _ => runs.push(next),
+        }
+    }
+}
+
+/// The saved rows of a time range that no packed block holds.
+#[derive(Default)]
+pub(crate) struct RowsOutsideBlocks {
+    /// About runs that are completely in the range: no need to read them.
+    pub count: u64,
+    pub sum: f64,
+    /// The row IDs to read. They include rows outside the range and rows of
+    /// packed blocks.
+    pub ids: Vec<(u64, u64)>,
+    /// How many of the rows to read are listed ones.
+    pub to_read: u64,
+}
+
+impl RowsOutsideBlocks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0 && self.ids.is_empty()
+    }
+}
+
+/// The ID ranges to read for `rows`, sorted by the first ID. Each row is in one
+/// of them only.
+pub(crate) fn id_ranges(rows: impl IntoIterator<Item = UnpackedRows>) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for rows in rows {
+        match ranges.last_mut() {
+            Some(range) if rows.ids.0 <= range.1 => range.1 = range.1.max(rows.ids.1),
+            _ => ranges.push(rows.ids),
+        }
+    }
+    ranges
+}
+
 /// Rows that a checkpoint adds to the base of a proof.
 pub(crate) struct AddedRows {
     pub rows: u64,
     pub blocks: BTreeMap<u64, UnpackedRows>,
+    pub runs: BTreeMap<u64, Vec<RowRun>>,
+    /// Row ID, time and value, if the rows come in no order. They become runs
+    /// when all of them are known.
+    pub unordered: Option<Vec<(u64, u64, f64)>>,
     pub writers: Option<(u64, u64)>,
     /// About the old and the added rows together.
     pub values: Option<ValueFacts>,
@@ -642,6 +706,59 @@ impl SqlProjection {
             .any(|rows| start_ns <= rows.times.1 && end_ns >= rows.times.0)
     }
 
+    /// The rows that a query has to add to the ones in `blocks`. `None` if the
+    /// proof can't tell them from the rows in a block.
+    pub(crate) fn rows_outside_blocks(&self, start: u64, end: u64) -> Option<RowsOutsideBlocks> {
+        if self.range_covered_by_sealed_blocks(start, end) {
+            return Some(RowsOutsideBlocks::default());
+        }
+        self.values?;
+        let (mut complete, mut partial) = (Vec::new(), Vec::new());
+        for (block, rows) in &self.unpacked {
+            if end < rows.times.0 || start > rows.times.1 {
+                continue;
+            }
+            // A row that arrived after its block was packed looks like the
+            // rows in that block.
+            if self.packed.contains(block) {
+                return None;
+            }
+            for run in self.runs.get(block)? {
+                let (first, last) = run.rows.times;
+                if start <= first && last <= end {
+                    complete.push(*run);
+                } else if start <= last && first <= end {
+                    partial.push(run.rows);
+                }
+            }
+        }
+        // No row may count twice, so read a run too if its IDs overlap.
+        let mut ids;
+        loop {
+            partial.sort_unstable_by_key(|rows| rows.ids);
+            ids = id_ranges(partial.iter().copied());
+            let before = partial.len();
+            complete.retain(|run| {
+                let (first, last) = run.rows.ids;
+                let next = ids.partition_point(|range: &(u64, u64)| range.1 < first);
+                let apart = ids.get(next).is_none_or(|range| last < range.0);
+                if !apart {
+                    partial.push(run.rows);
+                }
+                apart
+            });
+            if partial.len() == before {
+                break;
+            }
+        }
+        Some(RowsOutsideBlocks {
+            count: complete.iter().map(|run| run.rows.rows).sum(),
+            sum: complete.iter().map(|run| run.sum).sum(),
+            ids,
+            to_read: partial.iter().map(|rows| rows.rows).sum(),
+        })
+    }
+
     /// The same proof for a base that a checkpoint made from this one by adding
     /// `added`. The checkpoint saved no row of the transactions in `left_out`.
     pub(crate) fn with_added_rows(
@@ -673,6 +790,12 @@ impl SqlProjection {
                 .entry(block)
                 .and_modify(|known| known.join(&rows))
                 .or_insert(rows);
+        }
+        for (block, runs) in added.runs {
+            let known = next.runs.entry(block).or_default();
+            for run in runs {
+                RowRun::push(known, run);
+            }
         }
         next.values = added.values;
         next
@@ -1245,6 +1368,8 @@ impl HypertableRegistry {
         for block in new {
             let key = key(&block);
             next.unpacked.remove(&block.start_ns);
+            next.runs.remove(&block.start_ns);
+            next.packed.insert(block.start_ns);
             next.unsealed_windows
                 .retain(|&(start, _)| start != block.start_ns);
             next.blocks.push(Arc::downgrade(&block.block));

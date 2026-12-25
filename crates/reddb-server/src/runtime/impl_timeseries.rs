@@ -6,7 +6,8 @@ use std::sync::Arc;
 use super::*;
 use crate::storage::timeseries::chunk::{ts_clock_count_enabled, ClockScheduleProof};
 use crate::storage::timeseries::hypertable::{
-    AddedRows, ExactSumBound, SealedColumnBlock, SqlProjection, UnpackedRows, ValueFacts,
+    id_ranges, AddedRows, ExactSumBound, RowRun, SealedColumnBlock, SqlProjection, UnpackedRows,
+    ValueFacts,
 };
 use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
 use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes};
@@ -100,7 +101,7 @@ impl ValueFacts {
         }
     }
 
-    fn include(&mut self, value: Option<&Value>) {
+    pub(crate) fn include(&mut self, value: Option<&Value>) {
         // Also after a failure: the types count for every value.
         self.exact = value.is_some_and(|value| self.sum.include(value)) && self.exact;
     }
@@ -111,8 +112,28 @@ impl AddedRows {
         Self {
             rows: 0,
             blocks: Default::default(),
+            runs: Default::default(),
+            unordered: None,
             writers: None,
             values,
+        }
+    }
+
+    fn add_to_runs(
+        &mut self,
+        (id, ts, sum): (u64, u64, f64),
+        spec: &crate::storage::timeseries::HypertableSpec,
+    ) {
+        let rows = UnpackedRows::one(id, ts);
+        let runs = self.runs.entry(spec.chunk_start(ts)).or_default();
+        RowRun::push(runs, RowRun { rows, sum });
+    }
+
+    fn sort_into_runs(&mut self, spec: &crate::storage::timeseries::HypertableSpec) {
+        let mut parts = self.unordered.take().unwrap_or_default();
+        parts.sort_unstable_by_key(|(id, ..)| *id);
+        for part in parts {
+            self.add_to_runs(part, spec);
         }
     }
 
@@ -130,6 +151,11 @@ impl AddedRows {
         }
         let row = UnpackedRows::one(entity.id.raw(), ts);
         self.rows += 1;
+        let part = (entity.id.raw(), ts, plain_row_value(entity));
+        match &mut self.unordered {
+            Some(parts) => parts.push(part),
+            None => self.add_to_runs(part, spec),
+        }
         self.blocks
             .entry(spec.chunk_start(ts))
             .and_modify(|known| known.join(&row))
@@ -502,6 +528,8 @@ impl RedDBRuntime {
                 blocks: Vec::with_capacity(chunks.len()),
                 unsealed_windows: Vec::new(),
                 unpacked: Default::default(),
+                runs: Default::default(),
+                packed: Default::default(),
                 values: None,
             });
         let mut sum = ExactSumBound::new();
@@ -742,6 +770,8 @@ impl RedDBRuntime {
                 continue;
             };
             let mut added = AddedRows::after(proof.values);
+            // The rows in memory are in no order.
+            added.unordered = Some(Vec::new());
             let complete = manager.visit_rows_beside_base(revision, proof.rows, |entity| {
                 (entity.xmin != 0 && left_out.contains(&entity.xmin)) || added.add(entity, &spec)
             });
@@ -753,6 +783,7 @@ impl RedDBRuntime {
                 now.iter().any(|xid| *xid <= max && !left_out.contains(xid))
             });
             if complete && !unfinished {
+                added.sort_into_runs(&spec);
                 found.push(SavedRows {
                     name: spec.name,
                     proof,
@@ -2063,19 +2094,6 @@ pub(super) fn read_saved_rows<S>(
     complete
 }
 
-/// The ID ranges to read for `rows`, sorted by the first ID. Each row is in one
-/// of them only.
-pub(super) fn id_ranges(rows: impl IntoIterator<Item = UnpackedRows>) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    for rows in rows {
-        match ranges.last_mut() {
-            Some(range) if rows.ids.0 <= range.1 => range.1 = range.1.max(rows.ids.1),
-            _ => ranges.push(rows.ids),
-        }
-    }
-    ranges
-}
-
 impl RedDBRuntime {
     /// Memory to sort `rows` into time blocks and to pack the largest block.
     fn reserve_time_block_rows(
@@ -2667,6 +2685,8 @@ fn verified_projection(
         blocks: Vec::with_capacity(sealed_chunks.len()),
         unsealed_windows,
         unpacked: Default::default(),
+        runs: Default::default(),
+        packed: Default::default(),
         values: None,
     };
     let sealed_blocks: Vec<_> = sealed_chunks
@@ -2797,6 +2817,8 @@ fn verified_projection(
             proof.blocks.push(Arc::downgrade(block.block));
             while let Some((&start, _)) = all.blocks.range(times.clone()).next() {
                 all.blocks.remove(&start);
+                all.runs.remove(&start);
+                proof.packed.insert(start);
             }
         }
     }
@@ -2814,6 +2836,7 @@ fn verified_projection(
     }
     // Every row that isn't in a block is listed here.
     proof.unpacked = all.blocks;
+    proof.runs = all.runs;
     let same_base = proof.backing_revision == base.map(|(revision, _, _)| revision);
     // A seal doesn't list these rows. It knows only the blocks without a pack,
     // so a row of a block that was removed from the list would get lost.
