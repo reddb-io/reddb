@@ -538,3 +538,125 @@ fn a_process_killed_inside_the_checkpoint_leaves_what_was_committed() {
         );
     }
 }
+
+/// The log references of the changed rows are gone, as when they pass their
+/// limit: the next checkpoint copies the table.
+fn forget_the_log_references(store: &RedDBRuntime) {
+    let store: Arc<UnifiedStore> = store.db().store();
+    *store.checkpoint_durable_rows.write() = Default::default();
+}
+
+/// One copy of the table while a transaction is open that replaced and deleted
+/// rows. The checkpoints after it write changes only, whether it stays open,
+/// commits or rolls back, and a kill at any point of them loses nothing. The
+/// point `cut` of the copy is between its publication and its installation.
+fn one_copy_beside_it(end: &'static str) {
+    let base = tempfile::tempdir().expect("temporary directory");
+    let live = base.path().join("live");
+    std::fs::create_dir(&live).expect("directory");
+    let store = open(&live.join("data.rdb"), true);
+    let mut rows = rows_since_the_last_checkpoint(&store);
+    transaction(&store);
+    let unfinished = unfinished(&store);
+    let kills = Rc::new(RefCell::new(Vec::<Rows>::new()));
+    let checkpoint = |rows: &Rows, what: &str, kill: bool| {
+        at_checkpoint_points(Some(Box::new({
+            let (kills, rows) = (Rc::clone(&kills), rows.clone());
+            let (live, base) = (live.clone(), base.path().to_owned());
+            move |point: &str| {
+                if kill && POINTS.contains(&point) {
+                    let number = kills.borrow().len();
+                    as_a_kill_leaves_it(&live, &base.join(format!("kill-{number}")));
+                    kills.borrow_mut().push(rows.clone());
+                }
+            }
+        })));
+        copies_of_the_table();
+        store
+            .checkpoint()
+            .unwrap_or_else(|error| panic!("{end}, {what}: {error}"));
+        at_checkpoint_points(None);
+        check(&store, rows, &format!("{end}, {what}"));
+        copies_of_the_table()
+    };
+
+    forget_the_log_references(&store);
+    let first = checkpoint(&rows, "the copy", true);
+    assert_eq!(first.len(), 1, "{end}: the copy that is wanted: {first:?}");
+    let marked = nothing_unfinished_is_published(&store, &unfinished, end);
+    assert_eq!(marked, 43, "{end}: rows it changed");
+
+    // Rows of the copy and rows that came after it.
+    for turn in 0..3_i64 {
+        let from = 700 + 20 * turn;
+        for (sql, change) in [
+            (
+                format!(
+                    "UPDATE scores SET score = score + 100 WHERE id >= {from} AND id < {}",
+                    from + 10
+                ),
+                0,
+            ),
+            (
+                format!(
+                    "DELETE FROM scores WHERE id >= {} AND id < {}",
+                    from + 10,
+                    from + 15
+                ),
+                1,
+            ),
+            (
+                format!(
+                    "INSERT INTO scores (id, score, payload) VALUES ({}, 3, 'late')",
+                    30_000 + turn
+                ),
+                2,
+            ),
+        ] {
+            run(&store, 1, &sql);
+            match change {
+                0 => rows
+                    .range_mut(from..from + 10)
+                    .for_each(|(_, score)| *score += 100),
+                1 => rows.retain(|id, _| !(from + 10..from + 15).contains(id)),
+                _ => {
+                    rows.insert(30_000 + turn, 3);
+                }
+            }
+        }
+        let what = format!("checkpoint {turn} after the copy");
+        let copies = checkpoint(&rows, &what, turn == 0);
+        assert_eq!(copies, Vec::<String>::new(), "{end}, {what}");
+        nothing_unfinished_is_published(&store, &unfinished, &format!("{end}, {what}"));
+    }
+
+    run(&store, WRITER, end);
+    if end == "COMMIT" {
+        rows = after_its_commit(&rows);
+    }
+    check(&store, &rows, &format!("{end}, after its end"));
+    let copies = checkpoint(&rows, "checkpoint after its end", false);
+    assert_eq!(copies, Vec::<String>::new(), "{end}, after its end");
+    let copies = checkpoint(&rows, "last checkpoint", false);
+    assert_eq!(copies, Vec::<String>::new(), "{end}, last checkpoint");
+    store.graceful_shutdown(false).expect("stop");
+    drop(store);
+    starts_with(&live, true, &rows, end);
+    let kills = kills.borrow();
+    // Nothing is compared before the copy: three points, then four.
+    assert_eq!(kills.len(), 7, "{end}: kills");
+    for (number, rows) in kills.iter().enumerate() {
+        let directory = base.path().join(format!("kill-{number}"));
+        starts_with(&directory, true, rows, &format!("{end}, kill {number}"));
+    }
+}
+
+#[test]
+fn one_copy_beside_a_transaction_that_commits_is_the_only_one() {
+    one_copy_beside_it("COMMIT");
+}
+
+#[test]
+fn one_copy_beside_a_transaction_that_rolls_back_is_the_only_one() {
+    one_copy_beside_it("ROLLBACK");
+}
