@@ -206,8 +206,8 @@ pub fn all_commands() -> Vec<CommandDef> {
     },
     CommandDef {
       name: "status",
-      summary: "Show replication status",
-      usage: "red status [--bind 0.0.0.0:6380]",
+      summary: "Show the uptime and size of a server or of a local file",
+      usage: "red status [--bind 127.0.0.1:5000 | --path ./data.rdb]",
       flags: status_flags(),
     },
     CommandDef {
@@ -230,8 +230,8 @@ pub fn all_commands() -> Vec<CommandDef> {
     },
     CommandDef {
       name: "auth",
-      summary: "Manage authentication (users, tokens, roles)",
-      usage: "red auth <subcommand>",
+      summary: "Manage the users and logins of a running server",
+      usage: "red auth <bootstrap|create-user|list-users|login> [--bind 127.0.0.1:5000]",
       flags: auth_flags(),
     },
     CommandDef {
@@ -780,8 +780,7 @@ fn query_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of a running server"),
         FlagSchema::new("path").with_description("Open a local .rdb file in embedded mode"),
         FlagSchema::new("param")
             .with_short('p')
@@ -968,7 +967,13 @@ fn salvage_flags() -> Vec<FlagSchema> {
 }
 
 fn status_flags() -> Vec<FlagSchema> {
-    data_target_flags(Some('p'))
+    let mut flags = data_target_flags(Some('p'));
+    flags.push(
+        FlagSchema::new("token")
+            .with_short('t')
+            .with_description("Login token (env: RED_ADMIN_TOKEN)"),
+    );
+    flags
 }
 
 fn inspect_flags() -> Vec<FlagSchema> {
@@ -1055,8 +1060,11 @@ fn auth_flags() -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of the server")
+            .with_default("127.0.0.1:5000"),
+        FlagSchema::new("token")
+            .with_short('t')
+            .with_description("Login token of an administrator (env: RED_ADMIN_TOKEN)"),
         FlagSchema::new("password")
             .with_short('p')
             .with_description("User password"),
@@ -1064,12 +1072,9 @@ fn auth_flags() -> Vec<FlagSchema> {
             .with_short('r')
             .with_description("User role")
             .with_choices(&["read", "write", "admin"]),
-        FlagSchema::new("name")
-            .with_short('n')
-            .with_description("API key name"),
         FlagSchema::new("user")
             .with_short('u')
-            .with_description("Target username"),
+            .with_description("Username"),
     ]
 }
 
@@ -1092,6 +1097,14 @@ fn admin_flags() -> Vec<FlagSchema> {
             .with_description("Skip destructive-command confirmation"),
         FlagSchema::boolean("if-exists")
             .with_description("Suppress errors for a missing collection"),
+        FlagSchema::new("limit-entries").with_description("Most entries of one cache sweep"),
+        FlagSchema::new("limit-millis").with_description("Most milliseconds of one cache sweep"),
+        FlagSchema::new("namespace").with_description("Cache namespace of compare-and-set"),
+        FlagSchema::new("key").with_description("Cache key of compare-and-set"),
+        FlagSchema::new("value").with_description("File with the new value of compare-and-set"),
+        FlagSchema::new("new-version").with_description("New version of compare-and-set"),
+        FlagSchema::new("expected-version")
+            .with_description("Write only if the cache has this version (compare-and-set)"),
     ]
 }
 
@@ -1122,8 +1135,7 @@ fn data_target_flags(path_short: Option<char>) -> Vec<FlagSchema> {
     vec![
         FlagSchema::new("bind")
             .with_short('b')
-            .with_description("Server address")
-            .with_default("0.0.0.0:6380"),
+            .with_description("HTTP address of a running server"),
         path,
     ]
 }

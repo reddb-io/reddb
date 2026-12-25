@@ -1389,7 +1389,18 @@ fn run_data_command(
             eprintln!("{command}: failed to build async runtime: {err}");
             std::process::exit(1);
         });
-    let uri = data_connection_uri(flags, args);
+    let uri = data_connection_uri(flags, args).unwrap_or_else(|| {
+        // A query can do without stored data; a stored row can't.
+        if command != "query" {
+            data_usage_error(
+                command,
+                &format!("red {command} needs a database: add --path <file> or --bind <host:port>"),
+                json_mode,
+            );
+        }
+        eprintln!("note: no --path or --bind, so this runs in an empty database that isn't saved");
+        "memory://".to_string()
+    });
     // `--path` resolves the storage profile/packaging flags + env exactly like
     // the pre-driver `open_local_runtime` did; other targets go through the
     // driver's URI connect.
@@ -1452,8 +1463,8 @@ fn run_data_command(
             if remaining.len() < 2 {
                 data_usage_error_with_example(
                     "insert",
-                    "Usage: red insert [--path file] <collection> <json>",
-                    "Example: red insert users '{\"name\": \"Alice\"}'",
+                    "Usage: red insert <collection> <json> --path <file>",
+                    "Example: red insert users '{\"name\": \"Alice\"}' --path ./data.rdb",
                     json_mode,
                 );
             }
@@ -1509,8 +1520,8 @@ fn run_data_command(
             if remaining.len() < 2 {
                 data_usage_error_with_example(
                     "get",
-                    "Usage: red get [--path file] <collection> <id>",
-                    "Example: red get users 42",
+                    "Usage: red get <collection> <id> --path <file>",
+                    "Example: red get users 42 --path ./data.rdb",
                     json_mode,
                 );
             }
@@ -1529,8 +1540,8 @@ fn run_data_command(
             if remaining.len() < 2 {
                 data_usage_error_with_example(
                     "delete",
-                    "Usage: red delete [--path file] <collection> <id>",
-                    "Example: red delete users 42",
+                    "Usage: red delete <collection> <id> --path <file>",
+                    "Example: red delete users 42 --path ./data.rdb",
                     json_mode,
                 );
             }
@@ -1588,18 +1599,19 @@ fn run_data_command(
     }
 }
 
-fn data_connection_uri(flags: &HashMap<String, FlagValue>, args: &[String]) -> String {
+/// The database that `--path` or `--bind` names.
+fn data_connection_uri(flags: &HashMap<String, FlagValue>, args: &[String]) -> Option<String> {
     if let Some(path) = flag_string(flags, "path").filter(|path| !path.is_empty()) {
-        return format!("file://{path}");
+        return Some(format!("file://{path}"));
     }
     if cli_flag_supplied(args, "bind", 'b') {
         let bind = flag_string(flags, "bind").unwrap_or_else(|| "127.0.0.1:5000".to_string());
         if bind.contains("://") {
-            return bind;
+            return Some(bind);
         }
-        return format!("http://{bind}");
+        return Some(format!("http://{bind}"));
     }
-    "memory://".to_string()
+    None
 }
 
 fn cli_flag_supplied(args: &[String], long: &str, short: char) -> bool {
@@ -2339,6 +2351,10 @@ fn run_cli() {
 
         "status" => {
             let json_mode = wants_json(&result.flags);
+            if flag_string(&result.flags, "path").is_none_or(|path| path.is_empty()) {
+                run_server_status_command(&result.flags, json_mode);
+                return;
+            }
             let rt = open_local_runtime(&result.flags).unwrap_or_else(|err| {
                 if json_mode {
                     json_error("status", &err);
@@ -2476,116 +2492,7 @@ fn run_cli() {
         }
 
         "auth" => {
-            let json_mode = wants_json(&result.flags);
-            let subcommand = result
-                .positionals
-                .first()
-                .map(|s| s.as_str())
-                .unwrap_or("help");
-            let _rt = reddb::RedDBRuntime::in_memory().expect("failed to create runtime");
-            let auth_store = std::sync::Arc::new(reddb::auth::store::AuthStore::new(
-                reddb::auth::AuthConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
-            ));
-
-            match subcommand {
-                "bootstrap" => {
-                    let user = result
-                        .flags
-                        .get("user")
-                        .map(|v| v.as_str_value())
-                        .unwrap_or_else(|| "admin".to_string());
-                    let password = result
-                        .flags
-                        .get("password")
-                        .map(|v| v.as_str_value())
-                        .unwrap_or_else(|| {
-                            if json_mode {
-                                json_error(
-                                    "auth.bootstrap",
-                                    "--password is required for bootstrap",
-                                );
-                            }
-                            eprintln!("error: --password is required for bootstrap");
-                            std::process::exit(1);
-                        });
-
-                    match auth_store.bootstrap(&user, &password) {
-                        Ok(br) => {
-                            if json_mode {
-                                let cert_json = br
-                                    .certificate
-                                    .as_ref()
-                                    .map(|c| format!("\"{}\"", json_escape(c)))
-                                    .unwrap_or_else(|| "null".to_string());
-                                json_ok(
-                                    "auth.bootstrap",
-                                    &format!(
-                                        "{{\"username\":\"{}\",\"role\":\"{}\",\"api_key\":\"{}\",\"certificate\":{}}}",
-                                        json_escape(&br.user.username),
-                                        json_escape(br.user.role.as_str()),
-                                        json_escape(&br.api_key.key),
-                                        cert_json
-                                    ),
-                                );
-                            } else {
-                                println!(
-                                    "Admin user '{}' created (role: {})",
-                                    br.user.username,
-                                    br.user.role.as_str()
-                                );
-                                println!("API Key: {}", br.api_key.key);
-
-                                if let Some(cert) = br.certificate {
-                                    println!();
-                                    println!(
-                                        "CERTIFICATE (save this — required to unseal the vault):"
-                                    );
-                                    println!("  {}", cert);
-                                    println!();
-                                    println!("Without this certificate, the vault cannot be decrypted after restart.");
-                                } else {
-                                    println!();
-                                    println!("Save this API key — it will not be shown again.");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            if json_mode {
-                                json_error("auth.bootstrap", &format!("{e}"));
-                            }
-                            eprintln!("error: {e}");
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                _ => {
-                    if json_mode {
-                        json_ok(
-                            "auth",
-                            "{\"subcommands\":[\"bootstrap\",\"create-user\",\"list-users\",\"login\"],\"message\":\"use a subcommand, e.g. red auth bootstrap --password s3cret!\"}",
-                        );
-                    } else {
-                        println!("Usage: red auth <subcommand>");
-                        println!();
-                        println!("Subcommands:");
-                        println!(
-                            "  bootstrap    Create the first admin user (only when no users exist)"
-                        );
-                        println!("  create-user  Create a new user (requires admin)");
-                        println!("  list-users   List all users");
-                        println!("  login        Login and get a session token");
-                        println!();
-                        println!("Examples:");
-                        println!("  red auth bootstrap --password s3cret!");
-                        println!(
-                            "  red auth create-user --user alice --password pass --role write"
-                        );
-                    }
-                }
-            }
+            run_auth_command(&result.flags, remaining);
         }
 
         "connect" => {
@@ -5808,6 +5715,135 @@ impl OperatorClient {
     }
 }
 
+/// `red auth`: users and logins of a running server, over its HTTP endpoints.
+fn run_auth_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
+    const USAGE: &str = "Usage: red auth <subcommand> [--bind <host:port>] [--token <token>]
+
+Subcommands:
+  bootstrap    Create the first administrator (needs --password)
+  create-user  Create a user (needs --user and --password; --role is read, write or admin)
+  list-users   List the users
+  login        Get a login token (needs --user and --password)
+
+Examples:
+  red auth login --user admin --password s3cret! --bind 127.0.0.1:5000
+  red auth create-user --user alice --password pass --role write --token <token>";
+    let json_mode = wants_json(flags);
+    let subcommand = remaining.first().map_or("help", String::as_str);
+    let command = format!("auth.{subcommand}");
+    let required = |name: &str| {
+        flag_string(flags, name)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                admin_usage_error(&command, &format!("--{name} is required"), USAGE, json_mode)
+            })
+    };
+    let account = |user: String| {
+        vec![
+            ("username", JsonValue::string(user)),
+            ("password", JsonValue::string(required("password"))),
+        ]
+    };
+    let (path, body) = match subcommand {
+        "bootstrap" => {
+            let user = flag_string(flags, "user").unwrap_or_else(|| "admin".to_string());
+            ("/auth/bootstrap", Some(account(user)))
+        }
+        "create-user" => {
+            let mut body = account(required("user"));
+            if let Some(role) = flag_string(flags, "role") {
+                body.push(("role", JsonValue::string(role)));
+            }
+            ("/auth/users", Some(body))
+        }
+        "list-users" => ("/auth/users", None),
+        "login" => ("/auth/login", Some(account(required("user")))),
+        "help" if json_mode => {
+            json_ok(
+                "auth",
+                "{\"subcommands\":[\"bootstrap\",\"create-user\",\"list-users\",\"login\"]}",
+            );
+            return;
+        }
+        "help" => {
+            println!("{USAGE}");
+            return;
+        }
+        other => admin_usage_error(
+            "auth",
+            &format!("unknown subcommand `{other}`"),
+            USAGE,
+            json_mode,
+        ),
+    };
+    let bind = flag_string(flags, "bind").unwrap_or_else(|| "127.0.0.1:5000".to_string());
+    let client = OperatorClient::new(&bind, admin_token_from_flags_or_env(flags).as_deref());
+    let (runtime, http) = client.get(&command, json_mode);
+    let answer = match body {
+        Some(body) => runtime.block_on(http.post_json(path, &JsonValue::object(body))),
+        None => runtime.block_on(http.get_text(path)),
+    };
+    match answer {
+        Ok(body) if json_mode => json_ok(&command, body.trim_end()),
+        Ok(body) => println!("{}", body.trim_end()),
+        Err(err) => {
+            if json_mode {
+                json_error(&command, &err.to_string());
+            }
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `red status` for a running server, from its `GET /stats`.
+fn run_server_status_command(flags: &HashMap<String, FlagValue>, json_mode: bool) {
+    let fail = |message: String| -> ! {
+        if json_mode {
+            json_error("status", &message);
+        }
+        eprintln!("error: {message}");
+        std::process::exit(1);
+    };
+    let bind = flag_string(flags, "bind").unwrap_or_else(|| "127.0.0.1:5000".to_string());
+    let client = OperatorClient::new(&bind, admin_token_from_flags_or_env(flags).as_deref());
+    let (runtime, http) = client.get("status", json_mode);
+    let body = runtime
+        .block_on(http.get_text("/stats"))
+        .unwrap_or_else(|err| fail(format!("{bind}: {err}")));
+    let stats: reddb::json::Value = reddb::json::from_str(&body)
+        .unwrap_or_else(|err| fail(format!("{bind} answered with invalid JSON: {err}")));
+    let number = |value: Option<&reddb::json::Value>| value.and_then(|value| value.as_u64());
+    let store = stats.get("store");
+    let (Some(started), Some(collections), Some(entities)) = (
+        number(stats.get("started_at_unix_ms")),
+        number(store.and_then(|store| store.get("collection_count"))),
+        number(store.and_then(|store| store.get("total_entities"))),
+    ) else {
+        fail(format!(
+            "{bind} answered without the numbers of a RedDB server"
+        ));
+    };
+    let uptime_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|now| (now.as_millis() as u64).saturating_sub(started))
+        .unwrap_or(0);
+    if json_mode {
+        json_ok(
+            "status",
+            &format!(
+                "{{\"server\":\"{}\",\"uptime_ms\":{uptime_ms},\"collections\":{collections},\"entities\":{entities}}}",
+                json_escape(&bind)
+            ),
+        );
+    } else {
+        println!("server:      {bind}");
+        println!("uptime_ms:   {uptime_ms}");
+        println!("collections: {collections}");
+        println!("entities:    {entities}");
+    }
+}
+
 fn run_admin_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let json_mode = wants_json(flags);
     let bind = flag_string(flags, "bind").unwrap_or_else(|| "127.0.0.1:5000".to_string());
@@ -5817,12 +5853,13 @@ fn run_admin_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
     let client = OperatorClient::new(&bind, token.as_deref());
 
     match subcommand {
-        "cache" => run_admin_cache_command(&client, json_mode, &args),
+        "cache" => run_admin_cache_command(flags, &client, json_mode, &args),
         "collections" => run_admin_collections_command(flags, &client, json_mode, &args),
         "indices" => run_admin_indices_command(flags, &client, json_mode, &args),
         "policies" => run_admin_policies_command(flags, &client, json_mode, &args),
         "query" => run_admin_query_command(flags, &client, json_mode, &args),
         _ => {
+            reject_unknown_subcommand("admin", subcommand, json_mode);
             if json_mode {
                 json_ok(
                     "admin",
@@ -5943,6 +5980,7 @@ fn run_admin_collections_command(
             );
         }
         _ => {
+            reject_unknown_subcommand("admin.collections", subcommand, json_mode);
             if json_mode {
                 json_ok(
                     "admin.collections",
@@ -6069,6 +6107,18 @@ fn admin_usage_error(command: &str, message: &str, usage: &str, json_mode: bool)
     eprintln!("error: {message}");
     eprintln!("{usage}");
     std::process::exit(1);
+}
+
+/// Help is the answer to no subcommand, not to a misspelled one.
+fn reject_unknown_subcommand(command: &str, subcommand: &str, json_mode: bool) {
+    if subcommand != "help" {
+        admin_usage_error(
+            command,
+            &format!("unknown subcommand `{subcommand}`"),
+            &format!("run `red {} help`", command.replace('.', " ")),
+            json_mode,
+        );
+    }
 }
 
 fn sql_string_literal(value: &str) -> String {
@@ -6265,10 +6315,28 @@ fn admin_execute_ddl_command(
         }
     }
 }
-fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&str]) {
+
+fn run_admin_cache_command(
+    flags: &HashMap<String, FlagValue>,
+    client: &OperatorClient,
+    json_mode: bool,
+    args: &[&str],
+) {
     let subcommand = args.first().copied().unwrap_or("help");
     let sub_args = args.get(1..).unwrap_or_default();
     let command = format!("admin.cache.{subcommand}");
+    let number = |name: &str| -> Option<u64> {
+        flag_string(flags, name).map(|text| {
+            text.parse().unwrap_or_else(|_| {
+                admin_usage_error(
+                    &command,
+                    &format!("--{name} must be a whole number, got `{text}`"),
+                    "run `red admin cache help`",
+                    json_mode,
+                )
+            })
+        })
+    };
     // Text mode announces what happened before echoing the server body.
     let mut prelude: Option<String> = None;
     let result = match subcommand {
@@ -6292,86 +6360,56 @@ fn run_admin_cache_command(client: &OperatorClient, json_mode: bool, args: &[&st
             runtime.block_on(http.post_json("/admin/blob_cache/flush_namespace", &body))
         }
         "sweep" => {
-            let value = |name: &str| {
-                sub_args
-                    .windows(2)
-                    .find(|pair| pair[0] == name)
-                    .and_then(|pair| pair[1].parse::<u64>().ok())
-            };
             let mut fields = Vec::new();
-            if let Some(limit) = value("--limit-entries") {
-                fields.push(("limit_entries", JsonValue::number(limit as f64)));
-            }
-            if let Some(limit) = value("--limit-millis") {
-                fields.push(("limit_millis", JsonValue::number(limit as f64)));
+            for (flag, field) in [
+                ("limit-entries", "limit_entries"),
+                ("limit-millis", "limit_millis"),
+            ] {
+                if let Some(limit) = number(flag) {
+                    fields.push((field, JsonValue::number(limit as f64)));
+                }
             }
             prelude = Some("sweep complete".to_string());
             let (runtime, http) = client.get(&command, json_mode);
             runtime.block_on(http.post_json("/admin/blob_cache/sweep", &JsonValue::object(fields)))
         }
         "compare-and-set" => {
-            let value = |name: &str| {
-                sub_args
-                    .windows(2)
-                    .find(|pair| pair[0] == name)
-                    .map(|pair| pair[1])
+            let required = |name: &str| {
+                flag_string(flags, name)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| {
+                        admin_usage_error(
+                            &command,
+                            &format!("--{name} is required"),
+                            "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE [--expected-version N]",
+                            json_mode,
+                        )
+                    })
             };
-            let namespace = value("--namespace").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--namespace is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let key = value("--key").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--key is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let new_version = value("--new-version")
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or_else(|| {
-                    admin_usage_error(
-                        "admin.cache.compare-and-set",
-                        "--new-version (u64) is required",
-                        "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                        json_mode,
-                    )
-                });
-            let value_path = value("--value").unwrap_or_else(|| {
-                admin_usage_error(
-                    "admin.cache.compare-and-set",
-                    "--value FILE is required",
-                    "usage: red admin cache compare-and-set --namespace NS --key KEY --new-version N --value FILE",
-                    json_mode,
-                )
-            });
-            let bytes = std::fs::read(value_path).unwrap_or_else(|err| {
+            let namespace = required("namespace");
+            let key = required("key");
+            required("new-version");
+            let new_version = number("new-version").unwrap_or_default();
+            let expected_version = number("expected-version");
+            let value_path = required("value");
+            let bytes = std::fs::read(&value_path).unwrap_or_else(|err| {
                 if json_mode {
-                    json_error(
-                        "admin.cache.compare-and-set",
-                        &format!("failed to read {value_path}: {err}"),
-                    );
+                    json_error(&command, &format!("failed to read {value_path}: {err}"));
                 }
                 eprintln!("error: failed to read {value_path}: {err}");
                 std::process::exit(1);
             });
-            let expected_version =
-                value("--expected-version").and_then(|value| value.parse::<u64>().ok());
             let (runtime, http) = client.get(&command, json_mode);
             runtime.block_on(http.blob_cache_compare_and_set(
-                namespace,
-                key,
+                &namespace,
+                &key,
                 &bytes,
                 new_version,
                 expected_version,
             ))
         }
         _ => {
+            reject_unknown_subcommand("admin.cache", subcommand, json_mode);
             if json_mode {
                 json_ok(
                     "admin.cache",
