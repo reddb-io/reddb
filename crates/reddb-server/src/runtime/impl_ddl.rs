@@ -2495,10 +2495,7 @@ impl RedDBRuntime {
                 }
                 crate::storage::EntityData::TimeSeries(ts) => {
                     for col in &query.columns {
-                        if let Some(value) =
-                            super::index_store::index_field_value_from(col, |name| {
-                                ts.fields.get(name)
-                            })
+                        if let Some(value) = super::index_store::index_field_value_of_point(ts, col)
                         {
                             push_field(col, value.as_ref());
                         }
@@ -2559,7 +2556,7 @@ impl RedDBRuntime {
                         })
                     }
                     crate::storage::EntityData::TimeSeries(ts) => {
-                        super::index_store::index_field_value_from(col, |name| ts.fields.get(name))
+                        super::index_store::index_field_value_of_point(ts, col)
                     }
                     _ => None,
                 }?;

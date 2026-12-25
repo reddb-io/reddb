@@ -628,7 +628,7 @@ fn a_kill_after_the_check_leaves_right_answers() {
     same_answers(&runtime, "after a kill");
 }
 
-/// A point keeps its tags outside of the fields that an index reads.
+/// A point keeps its metric, time, value and tags outside of its other fields.
 #[test]
 fn an_index_of_a_time_series_changes_no_answer() {
     const COLUMNS: [&str; 10] = [
@@ -684,15 +684,19 @@ fn an_index_of_a_time_series_changes_no_answer() {
         })
     };
     let mut wrong = Vec::new();
-    for on_disk in [false, true] {
-        let store = Store::new();
-        let mut runtime = match on_disk {
-            true => store.open(),
-            false => RedDBRuntime::in_memory().expect("runtime"),
+    for place in ["memory", "a file, all rows in memory", "a file"] {
+        let on_disk = place != "memory";
+        let mut store = Store::new();
+        store.options = store.options.with_bounded_disk_residency(false);
+        let open = |store: &Store| match place {
+            "memory" => RedDBRuntime::in_memory().expect("runtime"),
+            "a file" => store.open(),
+            _ => RedDBRuntime::with_options(store.options.clone()).expect("open"),
         };
+        let mut runtime = open(&store);
         run(&runtime, "CREATE TIMESERIES plain");
         let mut indexed = Vec::new();
-        for method in ["BTREE", "HASH"] {
+        for method in ["BTREE", "HASH", "BITMAP"] {
             for column in COLUMNS {
                 let series = format!("s{}", indexed.len());
                 run(&runtime, &format!("CREATE TIMESERIES {series}"));
@@ -727,17 +731,17 @@ fn an_index_of_a_time_series_changes_no_answer() {
             }
             if on_disk && when == "after a restart" {
                 drop(runtime);
-                runtime = store.open();
+                runtime = open(&store);
                 check_old_indexes(&runtime);
             }
             for condition in CONDITIONS {
                 let right = answer(&runtime, "plain", condition);
-                println!("disk {on_disk}, {when}, {condition}: {right:?}");
+                println!("{place}, {when}, {condition}: {right:?}");
                 for (series, index) in &indexed {
                     let found = answer(&runtime, series, condition);
                     if found != right {
                         wrong.push(format!(
-                            "disk {on_disk}, {when}, {index}, {condition}: {found:?}, not {right:?}"
+                            "{place}, {when}, {index}, {condition}: {found:?}, not {right:?}"
                         ));
                     }
                 }

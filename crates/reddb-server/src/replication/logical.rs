@@ -2027,7 +2027,7 @@ impl LogicalChangeApplier {
                         indexes.index_entity_delete(
                             &record.collection,
                             entity.id,
-                            &crate::application::ports::entity_row_fields_snapshot(entity),
+                            &crate::runtime::index_fields_snapshot(entity),
                         )?;
                     }
                     let current = match record.operation {
@@ -2053,7 +2053,7 @@ impl LogicalChangeApplier {
                         indexes.index_entity_insert(
                             &record.collection,
                             entity.id,
-                            &crate::application::ports::entity_row_fields_snapshot(entity),
+                            &crate::runtime::index_fields_snapshot(entity),
                         )?;
                     }
                     Ok(())
@@ -3565,6 +3565,67 @@ mod tests {
             assert_eq!(applier.last_applied_lsn(), 0);
             assert!(store.range_cursor("samples", 4).unwrap().is_none());
             assert!(store.get("samples", point.id).is_none());
+        }
+    }
+
+    #[test]
+    fn a_replica_finds_the_points_through_an_index() {
+        let point = |id: u64, metric: &str| {
+            UnifiedEntity::new(
+                EntityId::new(id),
+                EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
+                    series: "samples".into(),
+                    metric: metric.into(),
+                })),
+                EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
+                    metric: metric.into(),
+                    series_id: None,
+                    timestamp_ns: id * 100,
+                    value: id as f64,
+                    tags: Default::default(),
+                    fields: std::collections::HashMap::from([(
+                        "region".to_string(),
+                        reddb_types::Value::text(format!("r{id}")),
+                    )]),
+                })),
+            )
+        };
+        let points = [point(41, "cpu"), point(42, "ram"), point(43, "cpu")];
+        let conditions = ["metric = 'cpu'", "timestamp_ns > 4150", "region = 'r42'"];
+        let indexes = [
+            "",
+            "metric) USING BTREE",
+            "metric) USING HASH",
+            "timestamp_ns) USING BTREE",
+            "region) USING HASH",
+        ];
+        for index in indexes {
+            let replica = crate::RedDBRuntime::in_memory().unwrap();
+            replica.execute_query("CREATE TIMESERIES samples").unwrap();
+            if !index.is_empty() {
+                let sql = format!("CREATE INDEX i ON samples ({index}");
+                replica.execute_query(&sql).unwrap();
+            }
+            let db = replica.db();
+            let applier = LogicalChangeApplier::new(0);
+            for (lsn, point) in (1..).zip(&points) {
+                let change = change_record_from_entity(
+                    lsn,
+                    1,
+                    ChangeOperation::Insert,
+                    "samples",
+                    "row",
+                    point,
+                    db.store().format_version(),
+                    None,
+                );
+                applier.apply(&db, &change, ApplyMode::Replica).unwrap();
+            }
+            let found = conditions.map(|condition| {
+                let sql = format!("SELECT metric FROM samples WHERE {condition}");
+                replica.execute_query(&sql).unwrap().result.records.len()
+            });
+            assert_eq!(found, [2, 2, 1], "index ({index}");
         }
     }
 

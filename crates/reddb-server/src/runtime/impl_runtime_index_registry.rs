@@ -24,7 +24,11 @@ fn for_each_index_row(
     let schema = manager.column_schema();
     let mut failure = None;
     manager.try_for_each_entity(read_bytes_max, |entity| {
-        if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. }) {
+        if !matches!(
+            entity.kind,
+            crate::storage::EntityKind::TableRow { .. }
+                | crate::storage::EntityKind::TimeSeriesPoint(_)
+        ) {
             return true;
         }
         let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
@@ -33,6 +37,22 @@ fn for_each_index_row(
                 "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
             )));
             return false;
+        }
+        if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+            let columns = columns.iter();
+            let fields: Vec<_> = columns
+                .filter_map(|column| {
+                    let value = super::index_store::index_field_value_of_point(point, column)?;
+                    Some((column.clone(), value.into_owned()))
+                })
+                .collect();
+            return match visit(entity.id, &fields) {
+                Ok(()) => true,
+                Err(error) => {
+                    failure = Some(error);
+                    false
+                }
+            };
         }
         let crate::storage::EntityData::Row(row) = &entity.data else {
             return true;
@@ -824,9 +844,13 @@ mod tests {
             crate::api::RedDBOptions::in_memory().with_memory_budget(256 * MIB),
         )
         .unwrap();
-        runtime.execute_query("CREATE TABLE t (id INTEGER)").unwrap();
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .unwrap();
         for part in 0..50 {
-            let rows: Vec<_> = (0..1000).map(|i| format!("({})", part * 1000 + i)).collect();
+            let rows: Vec<_> = (0..1000)
+                .map(|i| format!("({})", part * 1000 + i))
+                .collect();
             runtime
                 .execute_query(&format!("INSERT INTO t (id) VALUES {}", rows.join(",")))
                 .unwrap();
