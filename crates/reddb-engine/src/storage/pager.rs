@@ -1448,7 +1448,20 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
     /// Write a page (cache-aware)
     pub fn write_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
-        self.write_page_inner(page_id, page, None)
+        self.write_page_inner(page_id, page, None, false)
+    }
+
+    /// Write a page whose checksum its caller has calculated.
+    pub fn write_prepared_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
+        self.write_page_inner(page_id, page, None, true)
+    }
+
+    /// Record the image of a page that is about to be replaced, if the
+    /// ownership epoch needs it and does not have it yet.
+    pub fn keep_old_image(&self, page_id: u32) -> Result<(), PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        self.ensure_writeback_available()?;
+        self.capture_page_before_write(page_id)
     }
 
     /// Write a page using a bounded [`RingBufferContext`] (`16 MiB` `BulkWrite`
@@ -1460,7 +1473,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         page: Page,
         strategy: &mut RingBufferContext,
     ) -> Result<(), PagerError> {
-        self.write_page_inner(page_id, page, Some(strategy))
+        self.write_page_inner(page_id, page, Some(strategy), false)
     }
 
     fn write_page_inner(
@@ -1468,6 +1481,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         page_id: u32,
         mut page: Page,
         strategy: Option<&mut RingBufferContext>,
+        checksum_is_ready: bool,
     ) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
@@ -1487,8 +1501,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         self.capture_page_before_write(page_id)?;
 
-        // Update checksum
-        page.update_checksum();
+        if checksum_is_ready {
+            debug_assert!(page.verify_checksum().is_ok());
+        } else {
+            page.update_checksum();
+        }
 
         // Add to cache and mark dirty. If the cache had to evict one or more
         // dirty entries, write them through immediately — evicted dirty pages

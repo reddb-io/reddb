@@ -1350,6 +1350,9 @@ mod reclaim;
 
 mod page_proofs;
 
+#[path = "btree/staged.rs"]
+pub mod staged;
+
 #[path = "btree/lehman_yao.rs"]
 pub mod lehman_yao;
 #[cfg(test)]
