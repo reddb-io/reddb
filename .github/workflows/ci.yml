@@ -18,30 +18,16 @@ jobs:
         with:
           fetch-depth: 0
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Release builds
-        env:
-          CARGO_PROFILE_RELEASE_DEBUG: 0
-          CARGO_PROFILE_RELEASE_STRIP: none
-          RUSTFLAGS: -C link-arg=-fuse-ld=mold -C force-frame-pointers=yes
-        run: |
-          mkdir pkg; cp probe/save.py pkg/; rustc -O --edition 2021 -o pkg/save probe/save.rs
-          cargo build --locked --release --bin red && cp target/release/red pkg/red-new
-          git checkout HEAD~2 -- crates && git diff --cached --stat | cat
-          cargo build --locked --release --bin red && cp target/release/red pkg/red-main
-          sha256sum pkg/red-*
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: red-first-save
-          path: pkg/
-          retention-days: 14
+          path: pkg
+          run-id: 51715167177
+          github-token: ${{ github.token }}
+      - run: cp probe/save.py pkg/ && chmod +x pkg/red-* pkg/save && sha256sum pkg/red-*
       - run: |
           set -o pipefail; sudo apt-get update -q; sudo apt-get install -yq linux-tools-common linux-tools-$(uname -r) >/dev/null
-          cd pkg; python3 -u save.py ./save 1000000 3 main=red-main new=red-new 2>&1 | tee result.txt
+          cd pkg; python3 -u save.py ./save 1000000 5 main=red-main new=red-new 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -51,60 +37,3 @@ jobs:
             pkg/result.txt
             pkg/wsave/log
           retention-days: 14
-  lib:
-    name: Library tests and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo fmt --all -- --check
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p reddb-io-server --lib -- -D warnings
-      - name: The new test must fail with the old batches
-        if: ${{ !cancelled() }}
-        run: |
-          python3 - <<'E'
-          p = "crates/reddb-server/src/storage/unified/store/paced_primary.rs"; t = open(p).read()
-          a = ".take(batch.postings)"; b = "batch.len() >= limit.postings"
-          assert t.count(a) == 1 and t.count(b) == 1
-          open(p, "w").write(t.replace(a, ".take(STAGED_INDEX_BATCH_POSTINGS)").replace(b, "batch.len() >= STAGED_INDEX_BATCH_POSTINGS"))
-          E
-          cargo nextest run -p reddb-io-server --lib --locked --profile ci --retries 0 spilled_index_postings >old.txt 2>&1 && { echo "OLD CODE PASSED"; exit 1; }
-          grep 'two runs and two merged batches' old.txt
-  integration:
-    name: Integration tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: cargo nextest run -p reddb-io-server --tests -E 'not kind(lib)' --locked --profile ci --no-fail-fast

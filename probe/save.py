@@ -32,7 +32,13 @@ def sums(table):
     look(json.loads(b)); assert s == 200 and "c" in found, b[:400]; return int(found["c"]), int(float(found.get("n") or 0))
 def run(name, memory, stop_after=None, stacks=False):
     red = os.path.abspath(PROGRAMS[name]); subprocess.run(["sudo", "rm", "-rf", W]); os.makedirs(W); p, pid, _ = start(red, memory); r = {"program": name, "memory": memory}
-    t = time.time(); subprocess.run([CLIENT, f"127.0.0.1:{P+2}", "fill", str(ROWS), "4"], check=True); r["load_s"] = round(time.time() - t, 1); r["rss_before_mb"] = status(pid, "VmRSS") // 1024
+    t = time.time(); filled = subprocess.run([CLIENT, f"127.0.0.1:{P+2}", "fill", str(ROWS), "4"], stderr=subprocess.DEVNULL).returncode == 0
+    if not filled:  # the server ended, or it refused a row
+        time.sleep(1); kernel = [l for l in subprocess.run(["sudo", "dmesg"], capture_output=True, text=True, errors="replace").stdout.splitlines() if f"rocess {pid} " in l]
+        r |= {"load_failed_after_s": round(time.time() - t, 1), "server_ended": p.poll() is not None, "exit": p.poll(), "kernel": [l[-200:] for l in kernel], "last_lines": [l[-220:] for l in said()[-3:]]}
+        if p.poll() is None: kill(p, pid)
+        print(json.dumps(r), flush=True); return None
+    r["load_s"] = round(time.time() - t, 1); r["rss_before_mb"] = status(pid, "VmRSS") // 1024
     mark = len(said()); open(f"/proc/{pid}/clear_refs", "w").write("5"); io = written(pid)
     c = subprocess.Popen([CLIENT, f"127.0.0.1:{P+2}", "pulse", str(ROWS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); assert c.stdout.readline() == "ON\n"
     if stacks: perf = subprocess.Popen(["sudo", "perf", "record", "-q", "-p", str(pid), "-e", "syscalls:sys_enter_fdatasync,syscalls:sys_enter_fsync,syscalls:sys_enter_sync_file_range", "--call-graph", "fp", "-o", "sync.data"], stderr=subprocess.DEVNULL); time.sleep(1)
@@ -67,7 +73,10 @@ def run(name, memory, stop_after=None, stacks=False):
 found = {}
 for turn in range(ROUNDS):
     for name in list(PROGRAMS)[:: 1 if turn % 2 == 0 else -1]:
-        for memory in ("2G", "768M"): found.setdefault((name, memory), []).append(run(name, memory))
+        for memory in ("2G", "768M"):
+            if memory == "768M" or turn < 3: found.setdefault((name, memory), []).append(run(name, memory))
+for (name, memory), v in found.items(): print(f"LOADS THAT ENDED {name} {memory}: {v.count(None)} of {len(v)}", flush=True)
+found = {k: [x for x in v if x] for k, v in found.items()}; found = {k: v for k, v in found.items() if v}
 for name in PROGRAMS:
     for part in (.15, .33, .5, .66, .85): run(name, "2G", max(.3, sorted(x["save_s"] for x in found[name, "2G"])[len(found[name, "2G"]) // 2] * part))
 print("\n| program | memory | load, s | save, s | publications | longest wait t, ms | longest wait s, ms | p99 t, ms | memory before / peak, MB | written, MB | file, MB | start, s |"); print("|" + "---|" * 12)
