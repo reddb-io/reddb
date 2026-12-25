@@ -554,7 +554,9 @@ impl<V: Vfs> WalWriter<V> {
         }
         if found.records_end > header_len {
             // It must not need free space: a start has to work on a full disk.
-            return self.mark_end(false);
+            // Behind a dropped end there is no other way: the next write would
+            // be judged by the mark of the write that was cut.
+            return self.mark_end(found.dropped_end);
         }
         if found.end > header_len {
             // Nothing but marks: an empty log.

@@ -169,7 +169,9 @@ fn a_wave_with_another_one_behind_it_is_never_dropped() {
             assert_eq!(read(&log.0), (vec![1, 2, 3, 4, 5], None));
             for lost in 1..1 << blocks(&wave) {
                 let image = without_blocks(&log.0, &wave, lost);
-                let mark_lost = image[wave.start] == 0;
+                // The mark is all that tells such a wave from an old one.
+                let mark = wave.start..wave.start + WAL_WAVE_MARK_BYTES;
+                let mark_lost = image[mark.clone()] != log.0[mark];
                 if image != log.0 && (marked || !mark_lost) {
                     let end = read(&image).1;
                     assert_eq!(end, Some(InvalidData), "{offset}, {marked}, {lost:b}");
