@@ -504,15 +504,22 @@ fn replace_document_row_body(
     Ok(())
 }
 
-fn document_merge_patch_payload(payload: &JsonValue) -> &JsonValue {
+fn document_merge_patch_payload(payload: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
+    use std::borrow::Cow;
     if let JsonValue::Object(object) = payload {
         if object.len() == 1 {
             if let Some(body) = object.get("body") {
-                return body;
+                return Cow::Borrowed(body);
             }
         }
+        // `fields` holds the fields to change. It is no field of its own.
+        if matches!(object.get("fields"), Some(JsonValue::Object(_))) {
+            let mut rest = object.clone();
+            rest.remove("fields");
+            return Cow::Owned(JsonValue::Object(rest));
+        }
     }
-    payload
+    Cow::Borrowed(payload)
 }
 
 fn apply_document_json_merge_patch(body: &mut JsonValue, patch: &JsonValue) -> RedDBResult<()> {
@@ -786,7 +793,7 @@ impl RedDBRuntime {
                     let previous_body = body.clone();
                     apply_document_json_merge_patch(
                         &mut body,
-                        document_merge_patch_payload(&payload),
+                        &document_merge_patch_payload(&payload),
                     )?;
                     if body != previous_body {
                         context_index_dirty = true;

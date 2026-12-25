@@ -341,3 +341,32 @@ fn a_patch_of_fields_body_changes_the_document() {
         assert_eq!(body(&documents), expected);
     }
 }
+
+#[test]
+fn a_patch_of_fields_stores_no_field_called_fields() {
+    for binary in [true, false] {
+        let documents = runtime(binary, START);
+        patch(&documents, r#"{"fields": {"note": "b"}}"#, vec![]).expect("patch");
+        patch(&documents, r#"{"fields": {}}"#, vec![]).expect("patch");
+        patch(
+            &documents,
+            r#"{"fields": {"n": 2}, "extra": "new"}"#,
+            vec![],
+        )
+        .expect("patch");
+        let expected = json(
+            r#"{"id": 1, "note": "b", "extra": "new", "n": 2, "pay": {"net": 5, "gross": 7}}"#,
+        );
+        assert_eq!(body(&documents), expected);
+
+        // A document can still have such a field, and lose it again.
+        patch(&documents, r#"{"body": {"fields": {"a": 1}}}"#, vec![]).expect("patch");
+        assert_eq!(text(&documents, "fields.a"), "1");
+        patch(&documents, r#"{"fields": {"note": "c"}}"#, vec![]).expect("patch");
+        assert_eq!(text(&documents, "fields.a"), "1");
+        assert_eq!(text(&documents, "fields.note"), Value::Null.to_string());
+        patch(&documents, r#"{"fields": null}"#, vec![]).expect("patch");
+        let gone = body(&documents);
+        assert!(matches!(gone, Json::Object(body) if !body.contains_key("fields")));
+    }
+}
