@@ -427,6 +427,11 @@ impl UnifiedStore {
         self.volume_deltas.begin_checkpoint_phase_accum();
         let outcome =
             self.write_delta_slice(name, manager, delta, rows, changed, &pending_vault)?;
+        #[cfg(test)]
+        if super::impl_pages::checkpoint_kill_is_armed("exchange") {
+            pager.flush_some_dirty(3).expect("a part of the pages");
+            super::impl_pages::checkpoint_kill_point("exchange");
+        }
         let resumed = self.volume_deltas.begin_prewrite_streaming(epoch);
         debug_assert!(resumed, "the publication lock keeps other epochs out");
         self.volume_deltas.finish_prewrite_streaming(epoch, pages);

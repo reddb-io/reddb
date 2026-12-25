@@ -273,7 +273,8 @@ static CHECKPOINT_KILL_POINT: parking_lot::Mutex<Option<&'static str>> =
 /// is published, `published` once it is and before the WAL is cut (or kept),
 /// `cut` after that. `compared:<collection>` comes before them, once a delta
 /// has compared the rows of the collection with the log and before it writes
-/// the first page.
+/// the first page. `exchange` is the next slice of a delta, with
+/// the writers stopped, its pages in the cache and a part of them in the file.
 #[cfg(test)]
 pub(crate) fn arm_checkpoint_kill(point: Option<&'static str>) {
     *CHECKPOINT_KILL_POINT.lock() = point;
@@ -290,13 +291,18 @@ pub(crate) fn at_checkpoint_points(watch: Option<AtCheckpointPoint>) {
 }
 
 #[cfg(test)]
+pub(super) fn checkpoint_kill_is_armed(point: &str) -> bool {
+    *CHECKPOINT_KILL_POINT.lock() == Some(point)
+}
+
+#[cfg(test)]
 pub(super) fn checkpoint_kill_point(point: &str) {
     AT_CHECKPOINT_POINT.with(|slot| {
         if let Some(watch) = slot.borrow_mut().as_mut() {
             watch(point);
         }
     });
-    if *CHECKPOINT_KILL_POINT.lock() == Some(point) {
+    if checkpoint_kill_is_armed(point) {
         eprintln!("checkpoint killed at {point}");
         // SAFETY: sends a signal to this process; touches no memory.
         #[cfg(unix)]
