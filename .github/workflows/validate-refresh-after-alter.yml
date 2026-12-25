@@ -1,0 +1,141 @@
+name: Validate refresh after alter
+on:
+  push:
+    branches: [validate/refresh-after-alter]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.job }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [library]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - name: Views, ALTER TABLE and replication in the library
+        if: matrix.job == 'library'
+        run: |
+          cargo test --locked --no-fail-fast -p reddb-io-server --lib -- view_name_tests
+      - name: Format and lint
+        if: always() && matrix.job == 'library'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --bin red -- -D warnings
+      - name: Files of published versions
+        if: matrix.job == 'older-files'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cargo build --locked --bin red
+          for v in v1.62.23 v1.62.26; do
+            gh release download $v -p red-linux-x86_64-static -O "$RUNNER_TEMP/red-$v"
+            chmod +x "$RUNNER_TEMP/red-$v"
+          done
+          cat > "$RUNNER_TEMP/files.py" <<'EOF'
+          import importlib.util, pathlib, sys, tempfile
+          spec = importlib.util.spec_from_file_location("c", "scripts/check-release-behaviour.py")
+          c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
+          new, old, oldest = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:4])
+          c.BINARY, c.ROOT = new, tempfile.mkdtemp()
+          wrong = []
+
+          def rows(s, name):
+              return sorted(row["id"] for row in s.sql(f"SELECT id FROM {name}"))
+
+          def refused(s, sql):
+              try:
+                  s.sql(sql)
+              except c.Refused as error:
+                  return str(error)
+              return ""
+
+          def expect(what, got, wanted):
+              print(("ok   " if got == wanted else "WRONG"), what, got)
+              if got != wanted:
+                  wrong.append(what)
+
+          # Views altered by v1.62.26.
+          s = c.Server(binary=old)
+          s.sql("CREATE TABLE t (id INT, n INT)")
+          s.sql("INSERT INTO t (id, n) VALUES (1, 5), (2, 6)")
+          operations = ["ADD COLUMN extra INT", "SET DESCRIPTION 'x'", "ENABLE ROW LEVEL SECURITY"]
+          for i, operation in enumerate(operations):
+              for kind in ("filled", "empty"):
+                  view = f"{kind}{i}"
+                  s.sql(f"CREATE MATERIALIZED VIEW {view} AS SELECT id, n FROM t")
+                  if kind == "filled":
+                      s.sql(f"REFRESH MATERIALIZED VIEW {view}")
+                  s.sql(f"CREATE POLICY p ON {view} USING (id > 1)")
+                  s.sql(f"ALTER TABLE {view} {operation}")
+                  assert "existed first" in refused(s, f"REFRESH MATERIALIZED VIEW {view}")
+          s.sql("CREATE MATERIALIZED VIEW written AS SELECT id, n FROM t")
+          s.sql("REFRESH MATERIALIZED VIEW written")
+          s.sql("ALTER TABLE written ADD COLUMN extra INT")
+          s.sql("INSERT INTO written (id, n) VALUES (9, 9)")
+          s.sql("CREATE MATERIALIZED VIEW reused AS SELECT id, n FROM t")
+          s.sql("DROP TABLE reused")
+          s.sql("INSERT INTO reused (id, n) VALUES (7, 7)")
+          s.sql("ALTER TABLE reused ADD COLUMN extra INT")
+          s.restart(binary=new)
+          for restart in (False, True):
+              s.sql(f"INSERT INTO t (id, n) VALUES ({4 if restart else 3}, 7)")
+              if restart:
+                  s.restart()
+              everything = [1, 2, 3, 4] if restart else [1, 2, 3]
+              for i, operation in enumerate(operations):
+                  for kind in ("filled", "empty"):
+                      view = f"{kind}{i}"
+                      expect(f"{view} refresh", refused(s, f"REFRESH MATERIALIZED VIEW {view}"), "")
+                      wanted = [id for id in everything if id > 1 or "ROW LEVEL" not in operation]
+                      expect(f"{view} rows", rows(s, view), wanted)
+                      expect(f"{view} takes no writes", "takes no writes" in refused(s, f"INSERT INTO {view} (id) VALUES (8)"), True)
+              for table, wanted in (("written", [1, 2, 9]), ("reused", [7])):
+                  expect(f"{table} is not refreshed", "existed first" in refused(s, f"REFRESH MATERIALIZED VIEW {table}"), True)
+                  expect(f"{table} rows", rows(s, table), wanted)
+          s.sql("DROP MATERIALIZED VIEW filled0")
+          expect("a dropped view is gone", "not found" in refused(s, "SELECT * FROM filled0"), True)
+          s.sql("DROP MATERIALIZED VIEW reused")
+          expect("the table reused is still there", rows(s, "reused"), [7])
+          s.stop()
+
+          # A table from before the view, stored by v1.62.23 and altered by v1.62.26.
+          s = c.Server(binary=oldest)
+          s.sql("INSERT INTO source (id) VALUES (1)")
+          s.sql("INSERT INTO kept (id) VALUES (10), (11)")
+          s.sql("CREATE MATERIALIZED VIEW kept AS SELECT * FROM source")
+          s.sql("INSERT INTO emptied (id) VALUES (20)")
+          s.sql("CREATE MATERIALIZED VIEW emptied AS SELECT * FROM source")
+          s.sql("DELETE FROM emptied")
+          s.sql("INSERT INTO emptied (id) VALUES (21)")
+          s.restart(binary=old)
+          for table in ("kept", "emptied"):
+              s.sql(f"ALTER TABLE {table} ADD COLUMN extra INT")
+          s.restart(binary=new)
+          for _ in range(2):
+              for table, wanted in (("kept", [10, 11]), ("emptied", [21])):
+                  expect(f"{table} is not refreshed", "existed first" in refused(s, f"REFRESH MATERIALIZED VIEW {table}"), True)
+                  expect(f"{table} rows", rows(s, table), wanted)
+              s.restart()
+          s.stop()
+          sys.exit(f"wrong: {wrong}" if wrong else 0)
+          EOF
+          python3 "$RUNNER_TEMP/files.py" target/debug/red "$RUNNER_TEMP/red-v1.62.26" "$RUNNER_TEMP/red-v1.62.23"
