@@ -636,7 +636,37 @@ enum PrewriteEpochState {
 struct ListedForSlices {
     /// Another number for every pass.
     list: u64,
+    /// Slices written so far, and the share of the list they had.
+    slices: u64,
+    written: f64,
+    /// Bytes of WAL references when the list was made.
+    references: usize,
     behind: Arc<RowsBehindSlices>,
+}
+
+/// How far the slices of a list are.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SliceProgress {
+    list: u64,
+    slices: u64,
+    pub(super) written: f64,
+    references: usize,
+}
+
+/// The part of the room for the next delta that is open when the slices of
+/// this one begin.
+const ROOM_OPEN_AT_FIRST: f64 = 0.25;
+
+/// The part of that room that is open when `written` of the list is in the
+/// base.
+///
+/// With all of it open at once, writers that are faster than the slices filled
+/// it and then stood still until the last slice, up to two seconds. Now they
+/// wait for the next slice, again and again. They wait as long together, but
+/// never long at a time. Writers that would not have filled the room before
+/// the last slice don't wait at all, unless most of them come at the start.
+fn room_open_beside_slices(written: f64) -> f64 {
+    ROOM_OPEN_AT_FIRST + (1.0 - ROOM_OPEN_AT_FIRST) * written.clamp(0.0, 1.0)
 }
 
 /// Counted under a lock of its own: that reads thousands of changes, and the
@@ -749,11 +779,14 @@ impl VolumeDeltaCoordinator {
 
     /// The slices take the rows changed before `since`. Writers count from
     /// here. Called with the writers stopped.
-    pub(super) fn begin_list(&self, collection: &str, since: Vec<(u64, u64)>) {
+    pub(super) fn begin_list(&self, collection: &str, since: Vec<(u64, u64)>, references: usize) {
         let mut state = self.state.lock();
         state.lists += 1;
         let list = ListedForSlices {
             list: state.lists,
+            slices: 0,
+            written: 0.0,
+            references,
             behind: Arc::new(RowsBehindSlices {
                 since,
                 counted: parking_lot::Mutex::new((0, 0)),
@@ -763,6 +796,29 @@ impl VolumeDeltaCoordinator {
         self.slices_count
             .store(state.slices.len(), std::sync::atomic::Ordering::Release);
         self.changed.notify_all();
+    }
+
+    /// `written` of the `listed` rows are in the base now.
+    pub(super) fn note_slice(&self, collection: &str, written: usize, listed: usize) {
+        let mut state = self.state.lock();
+        if let Some(list) = state.slices.get_mut(collection) {
+            list.slices += 1;
+            list.written = written as f64 / listed.max(1) as f64;
+            self.changed.notify_all();
+        }
+    }
+
+    pub(super) fn slice_progress(&self, collection: &str) -> Option<SliceProgress> {
+        if !self.has_slices() {
+            return None;
+        }
+        let state = self.state.lock();
+        state.slices.get(collection).map(|listed| SliceProgress {
+            list: listed.list,
+            slices: listed.slices,
+            written: listed.written,
+            references: listed.references,
+        })
     }
 
     pub(super) fn end_slices(&self, collection: &str) {
@@ -812,6 +868,16 @@ impl VolumeDeltaCoordinator {
     fn wait_for_slices(&self, collection: &str, max_wait: std::time::Duration) {
         self.wait_while(max_wait, |state| {
             state.in_flight.contains(collection) && !state.slices.contains_key(collection)
+        });
+    }
+
+    /// Wait until one more slice than in `seen` is written, or its list ends.
+    fn wait_for_slice(&self, collection: &str, seen: SliceProgress, max_wait: std::time::Duration) {
+        self.wait_while(max_wait, |state| {
+            state
+                .slices
+                .get(collection)
+                .is_some_and(|listed| (listed.list, listed.slices) == (seen.list, seen.slices))
         });
     }
 
@@ -1365,7 +1431,6 @@ impl VolumeDeltaCoordinator {
         if !busy(&state) {
             return;
         }
-        state.telemetry.handoff_headroom_waits += 1;
         let started = std::time::Instant::now();
         let deadline = started + max_wait;
         while busy(&state) {
@@ -1379,7 +1444,35 @@ impl VolumeDeltaCoordinator {
                 break;
             }
         }
-        state.telemetry.note_headroom_wait(started.elapsed());
+        let waited = started.elapsed();
+        if WAITED_FOR_ROOM.with(|total| {
+            total
+                .get()
+                .map(|before| total.set(Some(before + waited)))
+                .is_none()
+        }) {
+            state.telemetry.handoff_headroom_waits += 1;
+            state.telemetry.note_headroom_wait(waited);
+        }
+    }
+
+    /// Run `wait`, and count all it waits for as one wait.
+    fn as_one_wait(&self, wait: impl FnOnce()) {
+        struct Running;
+        impl Drop for Running {
+            fn drop(&mut self) {
+                WAITED_FOR_ROOM.with(|total| total.set(None));
+            }
+        }
+        let _running = Running;
+        WAITED_FOR_ROOM.with(|total| total.set(Some(std::time::Duration::ZERO)));
+        wait();
+        let waited = WAITED_FOR_ROOM.with(|total| total.get().unwrap_or_default());
+        if !waited.is_zero() {
+            let mut state = self.state.lock();
+            state.telemetry.handoff_headroom_waits += 1;
+            state.telemetry.note_headroom_wait(waited);
+        }
     }
 
     pub(super) fn note_whole_copy(&self, reason: &'static str) {
@@ -1392,6 +1485,9 @@ impl VolumeDeltaCoordinator {
 }
 
 thread_local! {
+    /// What this thread has waited so far in `as_one_wait`.
+    static WAITED_FOR_ROOM: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
     /// What the statement of this thread has announced.
     static ANNOUNCED_ROWS: std::cell::RefCell<Option<AnnouncedRows>> =
         const { std::cell::RefCell::new(None) };
@@ -2923,7 +3019,8 @@ impl UnifiedStore {
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
-                self.wait_for_delta_room(&name, &manager, max_wait);
+                self.volume_deltas
+                    .as_one_wait(|| self.wait_for_delta_room(&name, &manager, max_wait));
             }
         }
         if self.volume_deltas.has_in_flight_staging() {
@@ -2952,26 +3049,31 @@ impl UnifiedStore {
             }
             looked = true;
             let writers_wait = self.delta_room(name).writers_wait;
-            let references = || {
-                self.checkpoint_durable_rows
-                    .read()
-                    .references
-                    .memory_bytes()
-            };
-            if let Some((list, rows)) =
-                self.volume_deltas
-                    .rows_behind_slices(name, manager, writers_wait)
-            {
+            // Looked at before the rows are counted: a slice that ends
+            // meanwhile ends the wait too.
+            if let Some(seen) = self.volume_deltas.slice_progress(name) {
+                let open = room_open_beside_slices(seen.written);
+                let rows_open = (writers_wait as f64 * open) as usize;
                 // The log references of both deltas are kept until the
                 // checkpoint ends. Past their limit all of them are dropped.
-                if rows < writers_wait && references() < (self.row_references_limit() / 4) * 3 {
+                let most = (self.row_references_limit() / 4) * 3;
+                let listed = seen.references.min(most);
+                let references_open = listed + ((most - listed) as f64 * open) as usize;
+                let Some((_, rows)) = self
+                    .volume_deltas
+                    .rows_behind_slices(name, manager, rows_open)
+                else {
+                    // The last slice was written meanwhile.
+                    continue;
+                };
+                if rows < rows_open && self.row_reference_bytes() < references_open {
                     return;
                 }
-                self.volume_deltas.wait_for_list(name, list, left);
+                self.volume_deltas.wait_for_slice(name, seen, left);
                 continue;
             }
             let full = self.checkpoint_mutations(name, manager) >= writers_wait as u64
-                && (references() >= (self.row_references_planned() / 4) * 3
+                && (self.row_reference_bytes() >= (self.row_references_planned() / 4) * 3
                     || self
                         .checkpoint_row_bound_with(name, manager, |segments| {
                             manager.checkpoint_row_bound_beside_base(segments)
@@ -2988,14 +3090,17 @@ impl UnifiedStore {
         }
     }
 
-    /// Rows changed behind the slices of `name`, as a share of their room.
+    /// Rows changed behind the slices of `name`, as a share of the room that is
+    /// open for them.
     pub(super) fn room_used_behind_slices(&self, name: &str, manager: &SegmentManager) -> f64 {
-        let writers_wait = self.delta_room(name).writers_wait.max(1);
+        let Some(progress) = self.volume_deltas.slice_progress(name) else {
+            return 0.0;
+        };
+        let open =
+            self.delta_room(name).writers_wait as f64 * room_open_beside_slices(progress.written);
         self.volume_deltas
-            .rows_behind_slices(name, manager, writers_wait)
-            .map_or(0.0, |(_, rows)| {
-                (rows as f64 / writers_wait as f64).min(1.0)
-            })
+            .rows_behind_slices(name, manager, open as usize)
+            .map_or(0.0, |(_, rows)| (rows as f64 / open.max(1.0)).min(1.0))
     }
 
     pub(crate) fn record_publication_lock_timings(&self, wait_us: u64, hold_us: u64) {
@@ -3499,8 +3604,18 @@ impl UnifiedStore {
             .map(|snapshots| snapshots.checkpoint_excluded_state().1)
             .unwrap_or_default();
         let missing = without_proof(&missing, &excluded);
-        (!self.published_as_they_are(collection, manager, &missing, &excluded))
-            .then_some("a changed row has no retained WAL record")
+        if self.published_as_they_are(collection, manager, &missing, &excluded) {
+            return None;
+        }
+        tracing::info!(
+            collection = %collection,
+            missing = missing.len(),
+            changed = changed.len(),
+            reference_bytes = self.row_reference_bytes(),
+            limit = self.row_references_limit(),
+            "changed rows have no retained WAL record"
+        );
+        Some("a changed row has no retained WAL record")
     }
 
     /// Whether the published tree already has these rows as this checkpoint
@@ -3595,6 +3710,14 @@ impl UnifiedStore {
     fn row_references_planned(&self) -> usize {
         (self.checkpoint_rows_budget() / 2)
             .max(self.delta_rows_planned() * ROW_REFERENCES_PLANNED_BYTES_PER_ROW)
+    }
+
+    /// Bytes of WAL references kept at the moment.
+    pub(super) fn row_reference_bytes(&self) -> usize {
+        self.checkpoint_durable_rows
+            .read()
+            .references
+            .memory_bytes()
     }
 
     /// Bytes of WAL references kept for the next delta.

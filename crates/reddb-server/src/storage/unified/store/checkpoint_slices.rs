@@ -223,6 +223,7 @@ impl UnifiedStore {
                     next = end;
                     refused = None;
                     slices += 1;
+                    self.volume_deltas.note_slice(name, next, delta.rows.len());
                     #[cfg(test)]
                     SLICES_WRITTEN.with(|written| written.set(written.get() + 1));
                 }
@@ -320,7 +321,8 @@ impl UnifiedStore {
             return None;
         }
         let revisions = manager.checkpoint_revisions();
-        self.volume_deltas.begin_list(name, revisions.clone());
+        self.volume_deltas
+            .begin_list(name, revisions.clone(), self.row_reference_bytes());
         Some(ListedDelta {
             previous_segments,
             previous_deferred,

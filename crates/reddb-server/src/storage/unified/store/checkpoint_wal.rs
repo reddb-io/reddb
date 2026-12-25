@@ -401,11 +401,25 @@ impl WalRowReferences {
         self.collections.get(collection)?.get(&id).copied()
     }
 
+    /// The next checkpoint copies every large table whose references go now.
+    fn say_dropped(&self, limit: usize, incomplete: bool) {
+        if self.total_rows > 0 {
+            tracing::info!(
+                rows = self.total_rows,
+                bytes = self.bytes,
+                limit,
+                incomplete,
+                "the log references of changed rows are dropped"
+            );
+        }
+    }
+
     /// Record a batch of WAL row proofs. Returns `true` when every row in the
     /// batch was retained (i.e. not incomplete and no eviction dropped rows
     /// from the batch).
     pub(super) fn remember(&mut self, batch: CheckpointWalBatch, limit: usize) -> bool {
         if batch.incomplete || self.bytes > limit {
+            self.say_dropped(limit, batch.incomplete);
             *self = Self::default();
             return false;
         }
@@ -430,6 +444,7 @@ impl WalRowReferences {
                 .get(row.collection.as_ref())
                 .is_some_and(|bucket| bucket.contains_key(&row.id));
             if !already_present && self.bytes.saturating_add(cost) > limit {
+                self.say_dropped(limit, false);
                 if let Some(evicted) = self.collections.remove(row.collection.as_ref()) {
                     self.total_rows = self.total_rows.saturating_sub(evicted.len());
                     self.bytes = self
