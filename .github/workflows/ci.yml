@@ -29,8 +29,9 @@ jobs:
           cargo test --locked -p reddb-io-server --lib -- checkpoint_slices > new.txt 2>&1
           grep -E -A8 "^test |panicked at|test result|^error" new.txt | grep -v duration_ms | cut -c1-500 | head -120
           for i in 1 2 3; do cargo test --locked -p reddb-io-server --lib -- checkpoint_slices 2>&1 | grep "test result\|FAILED" | cut -c1-300 | sed "s/^/again $i: /"; done
-          cargo test --locked -p reddb-io-server --lib -- checkpoint_overlap killed_ small_tables_alone a_load_into > late.txt 2>&1
+          cargo test --locked -p reddb-io-server --lib -- checkpoint_overlap killed_ small_tables_alone a_load_into undo a_statement_larger_than > late.txt 2>&1
           grep -E -A8 "^test |panicked at|test result|^error" late.txt | grep -v duration_ms | cut -c1-500 | head -120
+          cargo test --locked -p reddb-io-engine --test portable 2>&1 | grep -E -A8 "FAILED|panicked at|test result|^error" | head -60
           P=crates/reddb-server/src/storage/unified/store
           sed -i 's/\.store(self\.wal_bytes(), Ordering::Release);/.store(0, Ordering::Release);/' $P/impl_pages.rs
           sed -i 's/let changed = rows\.partition_point(.*$/let changed = rows.len();/' $P/checkpoint_slices.rs; git diff --stat -- $P
@@ -123,13 +124,13 @@ jobs:
         run: |
           set -euo pipefail
           for n in red-slices red-main; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n $n; chmod +x $n; done; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
-          python3 -u slices_updates.py main=./red-main late=./red-slices,REDDB_TRIAL_SLICES=0,REDDB_TRIAL_CHECKPOINT_ROWS=65536 slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=65536
+          python3 -u slices_updates.py main=./red-main slices32=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=32768 slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=65536
   stall:
     name: Slices, where writers stand still (${{ matrix.clients }} clients)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     needs: [crash, build]
-    strategy: { fail-fast: false, matrix: { clients: [8, 48] } }
+    strategy: { fail-fast: false, matrix: { clients: [48] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - shell: bash
@@ -138,4 +139,4 @@ jobs:
           set -euo pipefail
           sudo apt-get update -q > /dev/null; sudo apt-get install -y gdb > /dev/null
           gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices
-          python3 -u slices_stall.py slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=65536
+          python3 -u slices_stall.py slices32=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=32768 slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=65536

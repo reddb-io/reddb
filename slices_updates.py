@@ -17,6 +17,14 @@ def update(k, end, q):
     quiet(); w = Wire(); w.s.settimeout(300); r = random.Random(k); out = []
     while time.time() < end: s = f"UPDATE t SET n = n + 1 WHERE id = {r.randrange(ROWS)}"; t = time.time(); w.query(frame(s)); out.append(time.time() - t)
     q.put(out)
+def hit(k, seed, q):
+    # Until the server is killed: every answered UPDATE has to be there afterwards.
+    quiet(); r = random.Random(seed); done = 0
+    try:
+        w = Wire(); w.s.settimeout(300)
+        while True: w.query(frame(f"UPDATE t SET n = n + 1 WHERE id = {r.randrange(ROWS)}")); done += 1
+    except (OSError, EOFError): pass
+    q.put(done)
 def run(ps):
     for x in ps: x.start()
 def start(red, extra, D):
@@ -42,7 +50,7 @@ def turn(number, name, red, extra):
         q = mp.Queue(); end = time.time() + SECONDS; many = [mp.Process(target=update, args=(k, end, q)) for k in range(CLIENTS)]; run(many); lat = sorted(x for _ in many for x in q.get(timeout=SECONDS + 300)); [x.join() for x in many]
         n = len(lat); wrote, used, rss, top = io(p.pid) - wrote, cpu(p.pid) - used, status(p.pid, "VmRSS"), status(p.pid, "VmHWM"); before = total(w)
         text = re.sub(r"\x1b\[[0-9;]*m", "", open(D + "/log", errors="replace").read()[mark:]); held = [int(x) for x in re.findall(r"checkpoint held writers.*?held_ms=(\d+)", text)]
-        late = [(int(a), int(b)) for a, b in re.findall(r"written_ms=(\d+) cut_ms=(\d+)", text)]; copies = len(re.findall("whole collection", text))
+        late = [(int(a), int(b)) for a, b in re.findall(r"written_ms=(\d+).*?cut_ms=(\d+)", text)]; copies = len(re.findall("whole collection", text))
         cuts = [(int(r), int(o), int(k), round(float(m), 1), int(h), int(t)) for r, o, k, m, h, t in re.findall(r"rows=(\d+) left_out=(\d+) slices=(\d+) held_max_ms=([\d.]+) held_total_ms=(\d+) took_ms=(\d+)", text)]; early = re.findall(r"the slices of a delta end early.*|a reader ends the slices.*", text); phases = re.findall(r"checkpoint held writers.*", text)
         print(chr(10).join(l[:400] for l in early[:3] + phases[-2:]), flush=True)
         p.kill(); p.wait(); killed = os.path.getsize(D + "/log"); files = {f: os.path.getsize(D + "/" + f) >> 10 for f in os.listdir(D) if f != "log" and os.path.isfile(D + "/" + f)}
@@ -50,7 +58,15 @@ def turn(number, name, red, extra):
         print("START", name, round(again, 1), "s, files KiB", files, flush=True)
         if again > 1:
             with open(D + "/log", errors="replace") as f: f.seek(killed); print(chr(10).join("  " + re.sub(r"\x1b\[[0-9;]*m", "", l.rstrip())[11:300] for l in f.readlines()[:45]), flush=True)
-        print("TRIAL", json.dumps(dict(turn=number, program=name, updates_per_s=round(n / SECONDS), wait_p50_ms=round(lat[n // 2] * 1e3, 2), wait_p99_ms=round(lat[n * 99 // 100] * 1e3, 1), wait_p999_ms=round(lat[n * 999 // 1000] * 1e3, 1), wait_max_ms=round(lat[-1] * 1e3), over_20_ms=sum(x > .02 for x in lat), over_100_ms=sum(x > .1 for x in lat), all_checkpoints=len(late), kb_per_update=round(wrote / n / 1024, 1), cpu_us=round(used * 1e6 / n), checkpoints=len(held), held_ms_mean=round(sum(held) / max(1, len(held))), held_ms_max=max(held, default=0), late=late[:4], copies=copies, slices=cuts[-6:], slice_max_ms=max((c[3] for c in cuts), default=0), early=len(early), rss_mib=rss, peak_mib=top, load_s=round(loaded, 1), first_save_s=round(saved, 1), restart_s=round(again, 1), right=before == n and after == n)), flush=True)
+        under, fine, known = [], after == n, after
+        for k in range(4):
+            q = mp.Queue(); many = [mp.Process(target=hit, args=(c, number * 1000 + k * 100 + c, q)) for c in range(CLIENTS)]; run(many)
+            time.sleep(random.Random(number * 10 + k).uniform(5, 14)); wal = sum(os.path.getsize(D + "/" + f) for f in os.listdir(D) if "uwal" in f) >> 20
+            p.kill(); p.wait(); done = sum(q.get(timeout=60) for _ in many); [x.join() for x in many]
+            p, w, took = start(red, extra, D); now = total(w); ok = known + done <= now <= known + done + CLIENTS; fine &= ok; known = now
+            under.append((wal, round(took, 1), ok)); print("UNDERLOAD", name, "log MiB", wal, "start s", round(took, 1), "answered", done, "right", ok, flush=True)
+        after = n if fine else -1; slow = sum(x for x in lat if x > .1) / (CLIENTS * SECONDS); moment = sum(x * x for x in lat) / 2 / (CLIENTS * SECONDS)
+        print("TRIAL", json.dumps(dict(turn=number, kills=under, time_in_waits_over_100_ms_pct=round(slow * 100, 1), mean_wait_at_a_random_moment_ms=round(moment * 1e3, 1), program=name, updates_per_s=round(n / SECONDS), wait_p50_ms=round(lat[n // 2] * 1e3, 2), wait_p99_ms=round(lat[n * 99 // 100] * 1e3, 1), wait_p999_ms=round(lat[n * 999 // 1000] * 1e3, 1), wait_max_ms=round(lat[-1] * 1e3), over_20_ms=sum(x > .02 for x in lat), over_100_ms=sum(x > .1 for x in lat), all_checkpoints=len(late), kb_per_update=round(wrote / n / 1024, 1), cpu_us=round(used * 1e6 / n), checkpoints=len(held), held_ms_mean=round(sum(held) / max(1, len(held))), held_ms_max=max(held, default=0), late=late[:4], copies=copies, slices=cuts[-6:], slice_max_ms=max((c[3] for c in cuts), default=0), early=len(early), rss_mib=rss, peak_mib=top, load_s=round(loaded, 1), first_save_s=round(saved, 1), restart_s=round(again, 1), right=before == n and after == n)), flush=True)
         if number == 1: print("\n".join(l[:260] for l in open(D + "/log", errors="replace") if "TRIAL" in l), flush=True)
         return before == n and after == n
     except Exception as e:
