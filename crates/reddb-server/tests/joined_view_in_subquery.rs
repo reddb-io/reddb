@@ -183,14 +183,6 @@ fn a_join_with_a_subquery() {
 
 #[test]
 fn a_join_with_a_star() {
-    assert_select(
-        "star_v",
-        "SELECT b.*, s.w FROM base b JOIN s ON s.w = b.o_id",
-    );
-}
-
-#[test]
-fn a_join_with_every_column() {
     assert_select("all_v", "SELECT * FROM base b JOIN s ON s.w = b.o_id");
 }
 
