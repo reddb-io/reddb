@@ -58,7 +58,7 @@ mod queue;
 mod search_commands;
 mod table;
 pub(crate) use table::is_aggregate_function;
-pub use table::is_computed_array_aggregate;
+pub use table::{for_each_column, is_computed_array_aggregate};
 mod timeseries;
 mod tree;
 mod vector;
