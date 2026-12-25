@@ -4163,7 +4163,8 @@ impl LiveClusterCoordinator {
         Err(RedDBError::CommitUncertain {
             lsn,
             detail: format!(
-                "the result is unknown, because the lease for {collection}/{range_id} ended                  before the write was confirmed"
+                "the result is unknown, because the lease for {collection}/{range_id} ended \
+                 before the write was confirmed"
             ),
         })
     }

@@ -687,7 +687,7 @@ impl SupervisorNode {
         // comes back may have been replaced and waits for the leader.
         let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster
             && inventory_id.is_none()
-            && control_log.last_index().unwrap_or(0) == 0
+            && matches!(control_log.last_index(), Ok(0))
         {
             Some(
                 now + Duration::from_millis(

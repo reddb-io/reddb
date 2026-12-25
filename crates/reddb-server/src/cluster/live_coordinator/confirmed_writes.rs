@@ -195,7 +195,8 @@ impl Cluster {
     }
 
     /// Open the files of a node, new or not, and serve them at its address.
-    async fn start_node(&mut self, i: usize, listener: std::net::TcpListener) {
+    /// True if it could write at once, before it heard from anybody.
+    async fn start_node(&mut self, i: usize, listener: std::net::TcpListener) -> bool {
         let path = self.dir.path().join(format!("{}.rdb", NODES[i]));
         let options = crate::RedDBOptions::persistent(path)
             .with_durability_mode(DurabilityMode::WalDurableGrouped)
@@ -246,6 +247,7 @@ impl Cluster {
             sup_cfg.election_timeout_base_ms = silence_ms;
         }
         let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let has_lease = sup.has_valid_cluster_lease();
         let mut cfg = ClusterConfig::new(
             "confirmed-writes",
             NODES[i],
@@ -284,6 +286,7 @@ impl Cluster {
         self.runtimes.insert(i, rt);
         self.coords.insert(i, coord);
         self.sups.insert(i, sup);
+        has_lease
     }
 
     /// Put the table into the log of decisions, where a restarted node finds it.
@@ -302,7 +305,8 @@ impl Cluster {
     }
 
     /// Stop these nodes, all of them, and only then start them again.
-    async fn restart(&mut self, nodes: &[usize]) {
+    /// True if one of them could write before it heard from anybody.
+    async fn restart(&mut self, nodes: &[usize]) -> bool {
         for coord in &self.coords {
             coord.clear_mirror_shippers();
         }
@@ -336,6 +340,7 @@ impl Cluster {
                 link.reset();
             }
         }
+        let mut has_lease = false;
         for &i in nodes {
             let deadline = Instant::now() + Duration::from_secs(20);
             let listener = loop {
@@ -345,8 +350,9 @@ impl Cluster {
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                 }
             };
-            self.start_node(i, listener).await;
+            has_lease |= self.start_node(i, listener).await;
         }
+        has_lease
     }
 
     /// A client at this node repeats its write until one is confirmed. The
@@ -835,11 +841,8 @@ async fn a_restart_of_all_nodes(owner_comes_back: bool) {
             cluster.servers[2].abort();
             cluster.heartbeats.hold();
         }
-        cluster.restart(alive).await;
+        assert!(!cluster.restart(alive).await, "a lease from before");
         cluster.writes.release();
-        for sup in &cluster.sups[..alive.len()] {
-            assert!(!sup.has_valid_cluster_lease(), "a lease from before");
-        }
         cluster.start_loops();
         let closed_ms = cluster
             .write_until_confirmed(0, 1_000, &mut confirmed)
@@ -990,7 +993,7 @@ async fn a_write_that_is_stored_after_the_lease_is_not_confirmed() {
     let Err(RedDBError::CommitUncertain { detail, .. }) = answer else {
         panic!("{answer:?}");
     };
-    assert!(detail.contains("the result is unknown"), "{detail}");
+    assert!(detail.ends_with("ended before the write was confirmed"), "{detail}");
     cluster.stop().await;
 }
 
@@ -1160,7 +1163,8 @@ async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
         let missing = cluster.missing(&confirmed);
         println!(
             "ROUND {round} load held_ms={held_ms} owner={owner} epoch={epoch} confirmed={} \
-             refused={} first_refused={:?} settled={settled} at_the_end={:?}              missing={missing:?}",
+             refused={} first_refused={:?} settled={settled} at_the_end={:?} \
+             missing={missing:?}",
             confirmed.len(),
             refused.len(),
             refused.first(),
