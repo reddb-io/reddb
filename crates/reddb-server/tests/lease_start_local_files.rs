@@ -32,12 +32,22 @@ enum Kind {
     /// What a default server with a vault has: a paged file and a write log.
     EmbeddedPaged,
     Serverless,
+    /// The same with an archived write log. The window is so long that only a
+    /// checkpoint and a clean stop publish anything.
+    Archive,
     /// A primary, also one that was promoted and starts again. It owns its data
     /// folder and never uses the copy that `HEAD.json` names.
     Primary,
 }
 
-const KINDS: [Kind; 3] = [Kind::Embedded, Kind::EmbeddedPaged, Kind::Serverless];
+const KINDS: [Kind; 4] = [
+    Kind::Embedded,
+    Kind::EmbeddedPaged,
+    Kind::Serverless,
+    Kind::Archive,
+];
+/// The server with this name calls its data file `main.rdb`.
+const OTHER_NAME: &str = "other-name";
 
 struct Store {
     root: tempfile::TempDir,
@@ -70,7 +80,25 @@ impl Store {
     }
 
     fn data(&self, server: &str) -> PathBuf {
-        self.root.path().join(server).join("data.rdb")
+        let name = if server == OTHER_NAME {
+            "main.rdb"
+        } else {
+            "data.rdb"
+        };
+        self.root.path().join(server).join(name)
+    }
+
+    fn generations(&self) -> usize {
+        fn manifests(path: &Path) -> usize {
+            if path.is_dir() {
+                return fs::read_dir(path)
+                    .expect("remote folder")
+                    .map(|entry| manifests(&entry.expect("entry").path()))
+                    .sum();
+            }
+            usize::from(path.ends_with("MANIFEST.json"))
+        }
+        manifests(&self.root.path().join("remote"))
     }
 
     /// Start a server, run `steps` and end it without a clean stop.
@@ -95,7 +123,14 @@ impl Store {
             .env("RED_LEASE_REQUIRED", "true")
             .env("RED_LEASE_TTL_SECS", LEASE_SECONDS)
             .env("RED_LEASE_PREFIX", "leases/")
+            .env_remove("RED_SERVERLESS_WAL_ARCHIVE")
             .env_remove(CRASH);
+        if matches!(self.kind, Kind::Archive) {
+            command
+                .env("RED_SERVERLESS_WAL_ARCHIVE", "true")
+                .env("RED_WAL_ARCHIVE_INTERVAL_MS", "600000")
+                .env("RED_WAL_ARCHIVE_PAUSE_ON_LAG_SECS", "0");
+        }
         for (name, value) in env {
             command.env(name, value);
         }
@@ -206,7 +241,7 @@ fn copy_tree(from: &Path, to: &Path) {
 fn options(kind: Kind, data: &Path) -> RedDBOptions {
     let preset = match kind {
         Kind::Embedded | Kind::EmbeddedPaged => StorageDeployPreset::Embedded,
-        Kind::Serverless => StorageDeployPreset::Serverless,
+        Kind::Serverless | Kind::Archive => StorageDeployPreset::Serverless,
         Kind::Primary => StorageDeployPreset::PrimaryReplicaDev,
     };
     let options = RedDBOptions::persistent(data)
@@ -255,6 +290,7 @@ fn lease_start_child() -> ExitCode {
         Some("Embedded") => Kind::Embedded,
         Some("EmbeddedPaged") => Kind::EmbeddedPaged,
         Some("Serverless") => Kind::Serverless,
+        Some("Archive") => Kind::Archive,
         Some("Primary") => Kind::Primary,
         _ => return ExitCode::SUCCESS,
     };
@@ -306,7 +342,8 @@ fn lease_start_child() -> ExitCode {
             }
             "checkpoint" => runtime.checkpoint().expect("publish"),
             "stop" => {
-                runtime.graceful_shutdown(false).expect("clean stop");
+                // The server tries to make a backup too, unless told otherwise.
+                runtime.graceful_shutdown(true).expect("clean stop");
             }
             "kill" => {}
             // Stay open until the test allows the end.
@@ -441,9 +478,13 @@ fn kill_at_any_step(kind: Kind, upgrade: bool) {
         "data_set_aside",
         "set_aside_noted",
         "sidecars_removed",
+        "sidecar_installed",
         "installed",
         "done",
     ] {
+        if point == "sidecar_installed" && !matches!(kind, Kind::Archive) {
+            continue; // The other copies are one file.
+        }
         let case = format!("{kind:?} upgrade={upgrade} {point}");
         let store = Store::new(kind);
         store.killed_with_unpublished_rows();
@@ -501,6 +542,176 @@ fn a_kill_at_any_step_leaves_one_complete_history_serverless() {
 #[test]
 fn a_kill_at_any_step_leaves_one_complete_history_serverless_upgrade() {
     kill_at_any_step(Kind::Serverless, true);
+}
+
+#[test]
+fn a_kill_at_any_step_leaves_one_complete_history_archive() {
+    kill_at_any_step(Kind::Archive, false);
+}
+
+#[test]
+fn a_kill_at_any_step_leaves_one_complete_history_archive_upgrade() {
+    kill_at_any_step(Kind::Archive, true);
+}
+
+/// Up to v1.62.26 a start with an archive always loaded the remote copy into a
+/// temporary folder, so it never saw the rows of the crash before it.
+#[test]
+fn an_archive_keeps_the_rows_of_every_crash() {
+    let store = Store::new(Kind::Archive);
+    store
+        .run(
+            "a",
+            &[
+                "CREATE TABLE t (id INTEGER, v TEXT)",
+                "INSERT INTO t (id, v) VALUES (1, 'A')",
+                "checkpoint",
+                "INSERT INTO t (id, v) VALUES (2, 'A')",
+            ],
+        )
+        .ok();
+    let mut expected = "1=A 2=A".to_string();
+    for id in 3..6 {
+        let insert = format!("INSERT INTO t (id, v) VALUES ({id}, 'A')");
+        let start = store.run("a", &["rows", &insert]).ok();
+        assert_eq!(start.rows, [expected.as_str()], "{}", start.log);
+        assert!(start.log.contains("s ago"), "{}", start.log);
+        expected.push_str(&format!(" {id}=A"));
+    }
+    // The start itself has published what it found.
+    let other = store.run("b", &["rows"]).ok();
+    assert_eq!(other.rows, ["1=A 2=A 3=A 4=A"], "{}", other.log);
+}
+
+/// After a crash the start uploads the local files. Until all of them are
+/// there and the head names them, the former generation is the valid one.
+#[test]
+fn a_kill_during_the_upload_leaves_the_former_generation_valid() {
+    let upload = [(CRASH, "generation_partly_uploaded")];
+    let store = Store::new(Kind::Archive);
+    store.killed_with_unpublished_rows();
+    let head_path = store
+        .root
+        .path()
+        .join(format!("{REMOTE}.serverless/HEAD.json"));
+    let head = fs::read(&head_path).expect("head");
+    for _ in 0..3 {
+        let killed = store.run_with("a", &["rows"], &upload);
+        assert_eq!(killed.code, Some(CRASHED), "{}", killed.log);
+        assert_eq!(fs::read(&head_path).expect("head"), head);
+    }
+    let back = store.run("a", &["rows"]).ok();
+    assert_eq!(back.rows, [ROWS_OF_A], "{}", back.log);
+    assert!(store.set_aside("a").is_empty(), "{}", back.log);
+    assert_eq!(store.run("b", &["rows"]).ok().rows, [ROWS_OF_A]);
+
+    // The first disk is lost after such kills.
+    let store = Store::new(Kind::Archive);
+    store.killed_with_unpublished_rows();
+    for _ in 0..3 {
+        let killed = store.run_with("a", &["rows"], &upload);
+        assert_eq!(killed.code, Some(CRASHED), "{}", killed.log);
+    }
+    fs::remove_dir_all(store.root.path().join("a")).expect("lose the disk");
+    let other = store.run("b", &["rows"]).ok();
+    assert_eq!(other.rows, ["1=start 2=start 3=start"], "{}", other.log);
+}
+
+/// One folder for each time that rows were on this disk only.
+#[test]
+fn a_set_aside_folder_is_never_replaced() {
+    let store = Store::new(Kind::Archive);
+    store.killed_with_unpublished_rows();
+    for (round, folders) in [(1, 1), (2, 2)] {
+        store.run("b", &["rows", "stop"]).ok();
+        let own = format!("INSERT INTO t (id, v) VALUES (4{round}, 'own')");
+        let back = store.run("a", &["rows", &own]).ok();
+        assert_eq!(store.set_aside("a").len(), folders, "{}", back.log);
+        assert!(back.log.contains(" bytes)"), "{}", back.log);
+    }
+    // Takeovers after clean stops add none.
+    store.run("a", &["stop"]).ok();
+    for _ in 0..2 {
+        store.run("b", &["rows", "stop"]).ok();
+        store.run("a", &["rows", "stop"]).ok();
+    }
+    assert_eq!(store.set_aside("a").len(), 2);
+}
+
+#[test]
+fn a_clean_restart_continues_the_archive() {
+    let store = Store::new(Kind::Archive);
+    store
+        .run(
+            "a",
+            &[
+                "CREATE TABLE t (id INTEGER, v TEXT)",
+                "INSERT INTO t (id, v) VALUES (1, 'A')",
+                "stop",
+            ],
+        )
+        .ok();
+    let generations = store.generations();
+    let mut expected = "1=A".to_string();
+    for id in 2..4 {
+        let insert = format!("INSERT INTO t (id, v) VALUES ({id}, 'A')");
+        let start = store.run("a", &["rows", &insert, "stop"]).ok();
+        assert_eq!(start.rows, [expected.as_str()], "{}", start.log);
+        expected.push_str(&format!(" {id}=A"));
+    }
+    assert_eq!(store.generations(), generations, "no upload of everything");
+    // A server that calls its data file something else reads all parts.
+    let other = store
+        .run(
+            OTHER_NAME,
+            &["rows", "INSERT INTO t (id, v) VALUES (4, 'A')"],
+        )
+        .ok();
+    assert_eq!(other.rows, [expected.as_str()], "{}", other.log);
+    let again = store.run(OTHER_NAME, &["rows"]).ok();
+    assert_eq!(again.rows, [format!("{expected} 4=A")], "{}", again.log);
+    // Nothing was lost by the first one, so it keeps no second copy.
+    let back = store.run("a", &["rows"]).ok();
+    assert_eq!(back.rows, [format!("{expected} 4=A")], "{}", back.log);
+    assert!(store.set_aside("a").is_empty(), "{}", back.log);
+}
+
+/// The head stays the same while its writer archives more.
+#[test]
+fn a_loaded_copy_is_loaded_again_when_more_was_archived() {
+    let store = Store::new(Kind::Archive);
+    store
+        .run(
+            "a",
+            &[
+                "CREATE TABLE t (id INTEGER, v TEXT)",
+                "INSERT INTO t (id, v) VALUES (1, 'A')",
+                "stop",
+            ],
+        )
+        .ok();
+    let ttl = [("RED_LEASE_TTL_SECS", "60")];
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            store.run_with(
+                "a",
+                &["INSERT INTO t (id, v) VALUES (2, 'A')", "hold", "stop"],
+                &ttl,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !store.root.path().join("holding").exists() {
+            assert!(Instant::now() < deadline && !writer.is_finished());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let loaded = store.run_with("b", &["rows"], &[(CRASH, "done")]);
+        fs::write(store.root.path().join("release"), "").expect("release");
+        assert_eq!(loaded.code, Some(CRASHED), "{}", loaded.log);
+        writer.join().expect("writer").ok();
+    });
+    let start = store.run("b", &["rows"]).ok();
+    assert_eq!(start.rows, ["1=A 2=A"], "{}", start.log);
+    assert!(store.set_aside("b").is_empty(), "{}", start.log);
 }
 
 #[test]
@@ -604,9 +815,11 @@ fn without_room_only_a_serverless_server_starts_elsewhere() {
             let before = fs::read(store.data("a")).expect("local data");
             let blocked = store.root.path().join("a").join("data.rdb.lease-incoming");
             fs::create_dir(&blocked).expect("block the download");
+            let blocked_files = store.root.path().join("a/data.rdb.lease-incoming-files");
+            fs::write(&blocked_files, "").expect("block a download of several files");
             let start = store.run("a", &["rows", "health"]);
             match (kind, takeover) {
-                (Kind::Serverless, _) => {
+                (Kind::Serverless | Kind::Archive, _) => {
                     let start = start.ok();
                     let data = store.data("a").display().to_string();
                     assert_eq!(start.rows, [published, &data], "{case}: {}", start.log);
@@ -621,9 +834,10 @@ fn without_room_only_a_serverless_server_starts_elsewhere() {
                 (_, false) => assert_eq!(start.ok().rows, [ROWS_OF_A, "nothing waits"], "{case}"),
             }
             assert!(store.set_aside("a").is_empty(), "{case}");
-            if takeover || matches!(kind, Kind::Serverless) {
+            if takeover || matches!(kind, Kind::Serverless | Kind::Archive) {
                 assert_eq!(fs::read(store.data("a")).expect("local data"), before);
                 fs::remove_dir(&blocked).expect("make room");
+                fs::remove_file(&blocked_files).expect("make room");
                 let back = store.run("a", &["rows"]).ok();
                 assert_eq!(back.rows, [published], "{case}: {}", back.log);
                 assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
@@ -651,7 +865,12 @@ fn a_kill_during_a_claim_is_not_a_takeover() {
             let killed = store.run_with("b", &["rows"], &[(CRASH, point)]);
             assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
             let new = store.run("b", &["rows"]).ok();
-            assert_eq!(new.rows, ["1=start 2=start 3=start"], "{case}");
+            // With the archive, the start above has published every row.
+            let published = match kind {
+                Kind::Archive => ROWS_OF_A,
+                _ => "1=start 2=start 3=start",
+            };
+            assert_eq!(new.rows, [published], "{case}");
             assert!(store.set_aside("b").is_empty(), "{case}");
             // Now it has taken over from the first one.
             store.run("a", &["rows"]).ok();

@@ -454,21 +454,22 @@ pub use scrub::{
 };
 #[cfg(feature = "full")]
 pub use serverless::{
-    choose_serverless_start, decode_serverless_snapshot_head_json,
+    arrange_serverless_incoming, choose_serverless_start, decode_serverless_snapshot_head_json,
     decode_serverless_writer_lease_json, encode_serverless_snapshot_head_json,
-    encode_serverless_writer_lease_json, install_serverless_copy, serverless_incoming_path,
-    serverless_local_crash_point, serverless_local_stamp, serverless_local_state_path,
-    serverless_snapshot_head_key, serverless_snapshot_key, serverless_writer_lease_key,
-    serverless_writer_lease_temp_path, ServerlessBootIndex, ServerlessBootIndexEntry,
-    ServerlessBootPlan, ServerlessCacheEntry, ServerlessCacheEvictionPlan, ServerlessCachePolicy,
-    ServerlessContentHash, ServerlessExtentIndex, ServerlessExtentRef, ServerlessFilePlan,
-    ServerlessGenerationPointer, ServerlessHydratedRange, ServerlessHydrationPlan,
-    ServerlessHydrationRequest, ServerlessLocalCache, ServerlessLocalState, ServerlessManifest,
+    encode_serverless_writer_lease_json, install_serverless_copy, serverless_incoming_dir,
+    serverless_incoming_path, serverless_local_crash_point, serverless_local_stamp,
+    serverless_local_state_path, serverless_snapshot_head_key, serverless_snapshot_key,
+    serverless_writer_lease_key, serverless_writer_lease_temp_path, ServerlessBootIndex,
+    ServerlessBootIndexEntry, ServerlessBootPlan, ServerlessCacheEntry,
+    ServerlessCacheEvictionPlan, ServerlessCachePolicy, ServerlessContentHash,
+    ServerlessExtentIndex, ServerlessExtentRef, ServerlessFilePlan, ServerlessGenerationPointer,
+    ServerlessHydratedRange, ServerlessHydrationPlan, ServerlessHydrationRequest,
+    ServerlessIncoming, ServerlessLocalCache, ServerlessLocalState, ServerlessManifest,
     ServerlessManifestEntry, ServerlessPackKind, ServerlessReplacement, ServerlessSecondaryIndex,
     ServerlessSecondaryIndexEntry, ServerlessSetAside, ServerlessSnapshotHead, ServerlessStart,
-    ServerlessWriterLease, ServerlessWriterLeaseTempFile, SERVERLESS_LOCAL_CRASH_ENV,
-    SERVERLESS_LOCAL_CRASH_POINTS, SERVERLESS_SNAPSHOT_HEAD_FORMAT_VERSION,
-    SERVERLESS_WRITER_LEASE_DEFAULT_TERM,
+    ServerlessStreamPosition, ServerlessWriterLease, ServerlessWriterLeaseTempFile,
+    SERVERLESS_LOCAL_CRASH_ENV, SERVERLESS_LOCAL_CRASH_POINTS,
+    SERVERLESS_SNAPSHOT_HEAD_FORMAT_VERSION, SERVERLESS_WRITER_LEASE_DEFAULT_TERM,
 };
 #[cfg(feature = "full")]
 pub use serverless::{
