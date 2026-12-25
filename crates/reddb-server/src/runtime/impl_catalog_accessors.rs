@@ -30,6 +30,15 @@ fn checkpoint_phase(started: std::time::Instant, phase: &'static str) {
 /// holds waits at most `DEFERRING_READER_PATIENCE` (see
 /// `checkpoint_deferring_read_collections`).
 const CHECKPOINT_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often a checkpoint goes back to its preparation because the writers
+/// changed too much meanwhile.
+const SECOND_LOOKS_MAX: usize = 4;
+
+/// How long a checkpoint that somebody asked for waits for a copy that is on
+/// its way. Over HTTP the request would answer 503 after 30 s.
+const RUNNING_COPY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+const RUNNING_COPY_PATIENCE_HTTP: std::time::Duration = std::time::Duration::from_secs(20);
 /// What a checkpoint that may defer waits for scans, before it holds writers,
 /// once the WAL has stayed uncut for long enough: well inside the 30 s an HTTP
 /// handler gets by default.
@@ -211,6 +220,7 @@ impl RedDBRuntime {
             (Default::default(), CHECKPOINT_READER_PATIENCE)
         };
         let db = self.db();
+        db.store().wait_for_copies(RUNNING_COPY_PATIENCE_HTTP);
         db.store().await_readers_of_changed_collections(patience);
         let _admission = self.index_store_ref().admit_checkpoint();
         db.flush_local_only_with(deferral)?;
@@ -290,15 +300,25 @@ impl RedDBRuntime {
         {
             None
         } else {
+            // Beside a copy that another checkpoint makes, this one would find
+            // no memory for its own, and copy the same tables with the writers
+            // waiting. After it, there is little left to write.
+            if !is_volume_delta {
+                checkpoint_phase(started, "wait_for_a_running_copy");
+                let patience =
+                    if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
+                        RUNNING_COPY_PATIENCE_HTTP
+                    } else {
+                        RUNNING_COPY_PATIENCE
+                    };
+                store.wait_for_copies(patience);
+            }
             self.try_reserve_query_buffer(staging_budget)
         };
         checkpoint_phase(started, "prepare_primary");
-        let (prepared, _reservation) = match staged {
-            Some(guard) => match store.prepare_paced_primary(staging_budget)? {
-                Some(prepared) => (Some(prepared), Some(guard)),
-                None => (None, None),
-            },
-            None => (None, None),
+        let mut prepared = match &staged {
+            Some(_) => store.prepare_paced_primary(staging_budget)?,
+            None => None,
         };
         // Scans of the tables this checkpoint will write are waited for here,
         // while nobody waits on the checkpoint. A caller that already holds
@@ -331,7 +351,24 @@ impl RedDBRuntime {
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
         checkpoint_phase(started, "wait_for_admission");
-        let _admission = self.index_store_ref().admit_checkpoint();
+        let mut looks = if staged.is_some() {
+            SECOND_LOOKS_MAX
+        } else {
+            0
+        };
+        let _admission = loop {
+            let admission = self.index_store_ref().admit_checkpoint();
+            // One statement may have changed more rows of another table than
+            // its journal holds, while these were copied. Nobody is held yet:
+            // rather go back than copy it with everybody waiting.
+            if looks == 0 || !store.preparation_is_behind(prepared.as_ref()) {
+                break admission;
+            }
+            looks -= 1;
+            drop(admission);
+            checkpoint_phase(started, "prepare_primary_again");
+            prepared = store.prepare_paced_primary_again(staging_budget, prepared.take())?;
+        };
         checkpoint_phase(started, "wait_for_publication");
         let already_owned = store.vault_publication_lock.is_owned_by_current_thread();
         let lock_wait_started = std::time::Instant::now();
