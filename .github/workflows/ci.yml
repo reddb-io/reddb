@@ -69,20 +69,6 @@ jobs:
           cp target/release/red ./red-slices; sha256sum red-slices
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: red-slices, path: red-slices }
-  speed:
-    name: Slices, updates (${{ matrix.clients }} clients)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    needs: [crash, build]
-    strategy: { fail-fast: false, matrix: { clients: [8, 48] } }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "${{ matrix.clients }}" }
-        run: |
-          set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
-          python3 -u slices_updates.py p16late=./red-slices,REDDB_TRIAL_SLICES=0,REDDB_TRIAL_CHECKPOINT_ROWS=16384 p16slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=16384 p64late=./red-slices,REDDB_TRIAL_SLICES=0,REDDB_TRIAL_CHECKPOINT_ROWS=65536 p64slices=./red-slices,REDDB_TRIAL_SLICES=1,REDDB_TRIAL_CHECKPOINT_ROWS=65536
   kill:
     name: Slices, killed inside a pass
     runs-on: ubuntu-24.04
