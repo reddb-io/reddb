@@ -763,6 +763,67 @@ fn no_slice_begins_while_a_reader_holds_a_tree() {
     store.graceful_shutdown(false).expect("shutdown");
 }
 
+/// A checkpoint writes a few hundred changed rows of one table itself. The same
+/// number in each of many tables goes in pieces: together they are a long stop.
+#[test]
+fn many_tables_share_the_rows_left_to_the_checkpoint() {
+    use super::checkpoint_slices::SLICES_WRITTEN;
+    const TABLES: usize = 8;
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("slices.rdb");
+    let store = open(&path);
+    let sql = |store: &RedDBRuntime, sql: &str| {
+        let answer = store.execute_query(sql);
+        answer
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .result
+            .records
+    };
+    for table in 0..TABLES {
+        sql(
+            &store,
+            &format!("CREATE TABLE many{table} (id INTEGER PRIMARY KEY, score INTEGER)"),
+        );
+        let rows: Vec<_> = (0..1_000).map(|id| format!("({id}, 0)")).collect();
+        let rows = rows.join(",");
+        sql(
+            &store,
+            &format!("INSERT INTO many{table} (id, score) VALUES {rows}"),
+        );
+    }
+    store.checkpoint().expect("first checkpoint");
+    let written = |tables: usize| {
+        for table in 0..tables {
+            sql(
+                &store,
+                &format!("UPDATE many{table} SET score = score + 1 WHERE id < 200"),
+            );
+        }
+        SLICES_WRITTEN.with(|written| written.set(0));
+        store.checkpoint().expect("checkpoint");
+        SLICES_WRITTEN.with(|written| written.get())
+    };
+    assert_eq!(written(1), 0, "one table");
+    assert!(written(TABLES) >= TABLES, "all tables");
+
+    let check = |store: &RedDBRuntime| {
+        for table in 0..TABLES {
+            for (score, rows) in [(0, 800), (1 + i64::from(table == 0), 200)] {
+                let found = sql(
+                    store,
+                    &format!("SELECT id FROM many{table} WHERE score = {score}"),
+                );
+                assert_eq!(found.len(), rows, "table {table}, score {score}");
+            }
+        }
+    };
+    check(&store);
+    store.graceful_shutdown(false).expect("shutdown");
+    drop(store);
+    assert_file_is_clean(&path);
+    check(&open(&path));
+}
+
 /// Rows that nobody changes are found over each of their keys, every time,
 /// while checkpoints write changes of their neighbours that split and merge
 /// the pages of the table and of its indexes.
