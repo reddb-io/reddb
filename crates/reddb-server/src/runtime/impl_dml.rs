@@ -3944,7 +3944,7 @@ impl RedDBRuntime {
             } else {
                 String::new()
             };
-            lock_entries.push((lock_key, logical_id, rmw_lock));
+            lock_entries.push((lock_key, logical_id, rmw_lock, *id));
         }
 
         let _row_reservations = self.reserve_table_rows(
@@ -3963,14 +3963,14 @@ impl RedDBRuntime {
         let stored = StoredRows::of(&self.db(), &query.table);
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
-        for (_, logical_id, _) in &lock_entries {
+        for (_, logical_id, _, selected) in &lock_entries {
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
                 &query.table,
                 super::index_store::MutationTestPhase::DmlPostImageCandidate,
             );
             super::query_budget::charge(1)?;
-            let Some(entity) = pre_images.read(*logical_id)? else {
+            let Some(entity) = pre_images.read(*logical_id, *selected)? else {
                 continue;
             };
             if let Some(filter) = effective_filter {
