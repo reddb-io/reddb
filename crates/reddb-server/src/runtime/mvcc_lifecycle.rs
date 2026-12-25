@@ -21,6 +21,7 @@
 use super::execution_context::current_connection_id;
 use super::memory_admission::CheckpointBoundary;
 use super::*;
+use crate::replication::cdc::ChangeRecord;
 
 thread_local! {
     #[cfg(test)]
@@ -29,6 +30,7 @@ thread_local! {
     static GRAPH_INSERT_WRITER: std::cell::Cell<Option<(usize, u64, u64)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_OWNER: std::cell::Cell<Option<(usize, u64, bool)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_GRAPH_WRITER: std::cell::RefCell<Option<GraphInsertWriter>> = const { std::cell::RefCell::new(None) };
+    static DML_CAPTURE_RECORDS: std::cell::RefCell<Vec<ChangeRecord>> = const { std::cell::RefCell::new(Vec::new()) };
     static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -245,7 +247,17 @@ impl DeferredUpdates {
         Self
     }
 
-    fn commit(self) {
+    /// Their versions are in the log. The caller still holds the fence under
+    /// which they were logged.
+    fn note_logged(&self, snapshots: &crate::storage::transaction::snapshot::SnapshotManager) {
+        DEFERRED_UPDATES.with(|slot| {
+            for pending in slot.borrow().as_ref().expect("update WAL scope") {
+                snapshots.note_logged(pending.update.xid);
+            }
+        });
+    }
+
+    fn commit(&self) {
         DEFERRED_UPDATES.with(|slot| {
             for mut pending in slot.borrow_mut().take().expect("update WAL scope") {
                 let update = &pending.update;
@@ -335,6 +347,9 @@ struct DmlWalCapture(bool);
 
 struct CapturedDmlWal {
     actions: crate::storage::unified::DeferredStoreWalActions,
+    /// What the statement sends to the replicas. Logged together with
+    /// `actions`, so a crash keeps both or neither (B-452).
+    records: Vec<ChangeRecord>,
     graph_writer: Option<GraphInsertWriter>,
 }
 
@@ -351,6 +366,7 @@ impl DmlWalCapture {
                 .is_none());
         });
         UnifiedStore::begin_deferred_store_wal_capture();
+        DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().clear());
         Self(true)
     }
 
@@ -359,6 +375,7 @@ impl DmlWalCapture {
         DML_CAPTURE_OWNER.with(|slot| slot.set(None));
         CapturedDmlWal {
             actions: UnifiedStore::take_deferred_store_wal_capture(),
+            records: DML_CAPTURE_RECORDS.with(|slot| std::mem::take(&mut *slot.borrow_mut())),
             graph_writer: DML_CAPTURE_GRAPH_WRITER.with(|slot| slot.borrow_mut().take()),
         }
     }
@@ -369,12 +386,29 @@ impl Drop for DmlWalCapture {
         if self.0 {
             DML_CAPTURE_OWNER.with(|slot| slot.set(None));
             let _ = UnifiedStore::take_deferred_store_wal_capture();
+            DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().clear());
             DML_CAPTURE_GRAPH_WRITER.with(|slot| drop(slot.borrow_mut().take()));
         }
     }
 }
 
 impl RedDBRuntime {
+    /// Keeps `records` until the rows of the running autocommit statement are
+    /// logged. Returns `false`, and leaves them alone, if no such statement
+    /// collects its writes on this connection.
+    pub(super) fn keep_records_for_statement(&self, records: &mut Vec<ChangeRecord>) -> bool {
+        let statement = (
+            std::sync::Arc::as_ptr(&self.inner) as usize,
+            current_connection_id(),
+            false,
+        );
+        if DML_CAPTURE_OWNER.with(|slot| slot.get()) != Some(statement) {
+            return false;
+        }
+        DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().append(records));
+        true
+    }
+
     /// Refresh an autocommit state mutation after acquiring its publication
     /// fence. Explicit transactions retain their original read snapshot.
     pub(super) fn vcs_state_write_snapshot(
@@ -520,6 +554,7 @@ impl RedDBRuntime {
         let result = f();
         let CapturedDmlWal {
             actions,
+            records,
             mut graph_writer,
         } = capture.finish();
         if result.is_err() {
@@ -545,6 +580,7 @@ impl RedDBRuntime {
                 && matches!(self.vcs_is_versioned(&query.table), Ok(false))
         });
         let mut pending = None;
+        let mut last_lsn = 0;
         let published = deletions
             .publish(self, || {
                 updates.prepare()?;
@@ -562,9 +598,8 @@ impl RedDBRuntime {
                     updates.commit();
                     return Ok(());
                 }
-                store
-                    .append_deferred_store_wal_actions(actions)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                let logged = self.log_rows_and_records(actions, records, 0)?;
+                last_lsn = self.finish_logged_records(logged)?;
                 self.publish_turbo_batch(connection_id);
                 if let Some(writer) = &mut graph_writer {
                     writer.commit();
@@ -588,7 +623,9 @@ impl RedDBRuntime {
                 Ok(())
             });
         self.flush_deferred_cache_invalidation();
+        let sent = self.send_logged_records(last_lsn);
         published?;
+        sent?;
         result
     }
 
@@ -754,6 +791,7 @@ impl RedDBRuntime {
         let CapturedDmlWal {
             actions,
             graph_writer,
+            ..
         } = capture.finish();
         if graph_writer.is_some() {
             return Err(RedDBError::InvalidOperation(
@@ -819,15 +857,29 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_deferred_store_wal(capture_autocommit_events, CheckpointBoundary::Statement, f)
+        let mut last_lsn = 0;
+        let result = self.with_deferred_store_wal(
+            capture_autocommit_events,
+            CheckpointBoundary::Statement,
+            &mut last_lsn,
+            f,
+        );
+        let sent = self.send_logged_records(last_lsn);
+        let value = result?;
+        sent?;
+        Ok(value)
     }
 
     /// One chunk of a statement that is already running. The statement took
     /// its checkpoint by volume, if one was due, before it began; between its
     /// chunks only memory can ask for another, unless the statement said the
     /// collection is one a checkpoint should not be left to copy.
+    ///
+    /// Sets `last_lsn` to the last record that was logged with the chunk. The
+    /// statement sends the records after its indexes have the new rows.
     pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
         &self,
+        last_lsn: &mut u64,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let boundary = if CHUNKS_CHECKPOINT_BY_VOLUME.with(|allowed| allowed.get()) {
@@ -835,7 +887,7 @@ impl RedDBRuntime {
         } else {
             CheckpointBoundary::Growth
         };
-        self.with_deferred_store_wal(true, boundary, f)
+        self.with_deferred_store_wal(true, boundary, last_lsn, f)
     }
 
     /// Decide, for the chunks a statement is about to write, whether a
@@ -854,6 +906,7 @@ impl RedDBRuntime {
         &self,
         capture_autocommit_events: bool,
         boundary: CheckpointBoundary,
+        last_lsn: &mut u64,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
@@ -872,26 +925,49 @@ impl RedDBRuntime {
         let result = f();
         let CapturedDmlWal {
             actions,
+            records,
             mut graph_writer,
         } = capture.finish();
-        if result.is_err() && (deletions.has_pending() || graph_writer.is_some()) {
+        let has_private_rows = deletions.has_pending() || graph_writer.is_some();
+        // A chunk that fails has not handed over its records. Take its rows
+        // back too, or the replicas would miss them.
+        let chunk_without_records =
+            boundary != CheckpointBoundary::Statement && self.primary_replication().is_some();
+        if result.is_err() && (has_private_rows || chunk_without_records) {
             self.flush_deferred_cache_invalidation();
             return result;
         }
-        let published = deletions.publish(self, || {
-            updates.prepare()?;
-            self.inner
-                .db
-                .snapshot()
-                .store()
-                .append_deferred_store_wal_actions(actions)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if let Some(writer) = &mut graph_writer {
-                writer.commit();
-            }
-            updates.commit();
-            Ok(())
-        });
+        let waits_inside = has_private_rows || records.is_empty();
+        let mut waiting = None;
+        let published = deletions
+            .publish(self, || {
+                updates.prepare()?;
+                let logged = self.log_rows_and_records(actions, records, 0)?;
+                if waits_inside {
+                    *last_lsn = self.finish_logged_records(logged)?;
+                    if let Some(writer) = &mut graph_writer {
+                        writer.commit();
+                    }
+                    updates.commit();
+                } else {
+                    updates.note_logged(&self.snapshot_manager());
+                    waiting = Some(logged);
+                }
+                Ok(())
+            })
+            .and_then(|()| {
+                // Without the fence, so that other writers share the disk write.
+                if let Some(logged) = waiting {
+                    *last_lsn = self.finish_logged_records(logged)?;
+                    #[cfg(test)]
+                    self.index_store_ref().mutation_test_hook(
+                        "",
+                        crate::runtime::MutationTestPhase::LoggedBeforeCommit,
+                    );
+                    updates.commit();
+                }
+                Ok(())
+            });
         self.flush_deferred_cache_invalidation();
         published?;
         result

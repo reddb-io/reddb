@@ -53,7 +53,7 @@ impl RedDBRuntime {
         Ok(Some(key))
     }
 
-    fn latest_metadata_for(
+    pub(super) fn latest_metadata_for(
         &self,
         collection: &str,
         entity_id: u64,
@@ -472,40 +472,97 @@ impl RedDBRuntime {
         );
 
         if self.primary_replication().is_some() {
-            let store = self.inner.db.snapshot().store();
-            let record = ChangeRecord {
-                term: self.current_replication_term(),
+            let record = self.prebuilt_record(
                 lsn,
-                timestamp: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
                 operation,
-                collection: collection.to_string(),
-                entity_id: entity.id.raw(),
-                entity_kind: entity_kind.to_string(),
-                entity_bytes: Some(UnifiedStore::serialize_entity(
-                    entity,
-                    store.format_version(),
-                )),
-                metadata: metadata
-                    .map(metadata_to_json)
-                    .map(server_json_to_wire_json)
-                    .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
-                publication: None,
-                old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
-                    self.published_old_key(collection, previous_fields)?
-                } else {
-                    None
-                },
-                refresh_records: None,
-                range_id: None,
-                ownership_epoch: None,
-            };
+                collection,
+                entity,
+                entity_kind,
+                metadata,
+                previous_fields,
+            )?;
             self.stage_or_publish_logical_record(record)?;
         }
 
         Ok(lsn)
+    }
+
+    /// What a replica gets for `entity` as it is now.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prebuilt_record(
+        &self,
+        lsn: u64,
+        operation: crate::replication::cdc::ChangeOperation,
+        collection: &str,
+        entity: &UnifiedEntity,
+        entity_kind: &str,
+        metadata: Option<&crate::storage::Metadata>,
+        previous_fields: &[(String, reddb_types::Value)],
+    ) -> RedDBResult<ChangeRecord> {
+        let store = self.inner.db.snapshot().store();
+        Ok(ChangeRecord {
+            term: self.current_replication_term(),
+            lsn,
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            operation,
+            collection: collection.to_string(),
+            entity_id: entity.id.raw(),
+            entity_kind: entity_kind.to_string(),
+            entity_bytes: Some(UnifiedStore::serialize_entity(
+                entity,
+                store.format_version(),
+            )),
+            metadata: metadata
+                .map(metadata_to_json)
+                .map(server_json_to_wire_json)
+                .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
+            publication: None,
+            old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
+                self.published_old_key(collection, previous_fields)?
+            } else {
+                None
+            },
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        })
+    }
+
+    /// What replicas get for rows of `collection` that a statement deletes.
+    pub(super) fn deletion_records(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        old_keys: &HashMap<EntityId, Vec<(String, String)>>,
+    ) -> Vec<ChangeRecord> {
+        let term = self.current_replication_term();
+        let timestamp = crate::utils::now_unix_millis();
+        let mut records: Vec<_> = ids
+            .iter()
+            .map(|id| ChangeRecord {
+                term,
+                lsn: 0,
+                timestamp,
+                operation: crate::replication::cdc::ChangeOperation::Delete,
+                collection: collection.to_string(),
+                entity_id: id.raw(),
+                entity_kind: "entity".into(),
+                entity_bytes: None,
+                metadata: self.latest_metadata_for(collection, id.raw()),
+                publication: None,
+                old_key: old_keys.get(id).cloned(),
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            })
+            .collect();
+        for record in &mut records {
+            self.capture_publication(record);
+        }
+        records
     }
 
     pub(crate) fn cdc_emit_prebuilt_batch<'a, I>(
