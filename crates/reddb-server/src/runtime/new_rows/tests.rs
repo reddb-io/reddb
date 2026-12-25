@@ -109,7 +109,8 @@ fn a_statement_whose_write_fails_leaves_nothing() {
                 "{when}: {setup:?} {statement}"
             );
         };
-        let fail = &runtime.db().store().test_fail_deferred_wal_append;
+        let store = runtime.db().store();
+        let fail = &store.test_fail_deferred_wal_append;
         fail.store(true, Ordering::Release);
         let error = runtime
             .execute_query(statement)
@@ -117,6 +118,8 @@ fn a_statement_whose_write_fails_leaves_nothing() {
             .to_string();
         assert!(error.contains("injected"), "{statement}: {error}");
         assert!(!fail.load(Ordering::Acquire));
+        // The next start needs the lock of the files.
+        drop(store);
         nothing(&runtime, "after the error");
 
         // The server goes on, and the same keys are free.
