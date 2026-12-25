@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {kind: idle, turns: 6, old: "ce8ea9a74edf0241fb48c41e45c94961bd43cfd0", new: "79198fcde396fb24730d735e8ed33d205e8a0a17"}
+          - {kind: profile, turns: 2, old: "15d7a0074c00e3729b311ada5e53f6b9919806b6", new: "5a6b75c612131037726e820eda563c5cf733e1e4", first: "5a6b75c612131037726e820eda563c5cf733e1e4"}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -29,17 +29,25 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           rustup show active-toolchain || rustup toolchain install
           mkdir "$RUNNER_TEMP/pkg"; cp .github/large.py "$RUNNER_TEMP/pkg/"
-          for x in old=${{ matrix.old }} new=${{ matrix.new }}; do
+          export CARGO_PROFILE_RELEASE_FAST_STRIP=none RUSTFLAGS="-C force-frame-pointers=yes"
+          cp .github/first.py "$RUNNER_TEMP/first.py"
+          for x in old=${{ matrix.old }} new=${{ matrix.new }} first=${{ matrix.first }}; do
             git checkout -q --detach ${x#*=}
+            # "first" is "new" with the oldest writer read from the start of the ordered set.
+            [ "${x%%=*}" != first ] || python3 "$RUNNER_TEMP/first.py"
             cargo build --locked --profile release-fast -p reddb-io --bin red
             cp target/release-fast/red "$RUNNER_TEMP/pkg/red-${x%%=*}"; echo "$x" >> "$RUNNER_TEMP/pkg/source.txt"
           done
           cd "$RUNNER_TEMP/pkg" && sha256sum red-* | tee SHA256SUMS
+      - name: perf
+        run: |
+          sudo apt-get update -q; sudo apt-get install -y -q linux-tools-common linux-tools-azure "linux-tools-$(uname -r)" || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0; perf version
       - run: |
           cd "$RUNNER_TEMP/pkg"
           { lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; free -m | sed -n 2p; df -T . | tail -1; } | tee machine.txt
           set -o pipefail
-          python3 -u large.py ${{ matrix.kind }} ${{ matrix.turns }} old=$PWD/red-old new=$PWD/red-new 2>&1 | tee result.txt
+          python3 -u large.py ${{ matrix.kind }} ${{ matrix.turns }} old=$PWD/red-old new=$PWD/red-new first=$PWD/red-first 2>&1 | tee result.txt
           grep -q '^END' result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

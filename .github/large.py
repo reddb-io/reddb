@@ -163,6 +163,43 @@ def lock(program, turn, name, show):
         process.wait()
 
 
+def profile(program, turn, name, show):
+    """Where the time of the large UPDATE goes, and what it leaves on the disk."""
+    rows = 1_000_000
+    process = start(program, "file", 4)
+    connection = fill(rows)
+    for k in range(3):
+        data = f"perf-{name}-{k}.data"
+        recorder = subprocess.Popen(["sudo", "perf", "record", "-q", "-e", "cpu-clock", "-F", "199", "-g", "-p",
+                                     str(process.pid), "-o", data], stderr=subprocess.DEVNULL)
+        peak, stop = [0, 0], threading.Event()
+
+        def watch():
+            while not stop.wait(.5):
+                peak[0] = max(peak[0], memory(process))
+                peak[1] = max(peak[1], sum(e.stat().st_size for e in os.scandir(WORK) if e.is_file()) >> 20)
+
+        other = threading.Thread(target=watch)
+        other.start()
+        used, began = cpu(process), time.perf_counter()
+        connection.query("UPDATE t SET v = v + 1")
+        took, used = time.perf_counter() - began, cpu(process) - used
+        stop.set()
+        other.join()
+        subprocess.run(["sudo", "pkill", "-INT", "-x", "perf"])
+        recorder.wait()
+        show(f"statement {k}", 0, dict(statement_ms=took * 1e3, cpu_ms=used * 1e3, peak_mb=peak[0], files_mb=peak[1]))
+        for kind, more in (("self", ["--no-children"]), ("total", ["--children"])):
+            text = subprocess.run(["sudo", "perf", "report", "-i", data, "--stdio", "-g", "none", "--sort", "symbol",
+                                   "--percent-limit", "0.3", *more], capture_output=True, text=True).stdout
+            open(f"report-{turn}-{name}-{k}-{kind}.txt", "w").write(text)
+        subprocess.run(["sudo", "rm", "-f", data])
+        http("/checkpoint", {})
+    check(rows, rows * 3)
+    process.kill()
+    process.wait()
+
+
 def idle(program, turn, name, show):
     rows = 250_000
     process = start(program, "file", 4)
@@ -204,11 +241,15 @@ def main(kind, turns, programs):
     for what, found in results.items():
         keys = sorted({(t, k) for t, k, _ in found})
         for field in next(iter(found.values())):
-            old, new = ([found[t, k, name][field] for t, k in keys] for name in ("old", "new"))
-            pairs = [100 * (b / a - 1) if a else 0 for a, b in zip(old, new)]
-            print(f"{what:38}{field:18}{statistics.median(old):10.3f}{statistics.median(new):10.3f}"
-                  f"{statistics.median(pairs):8.2f}%  " + " ".join(f"{p:5.1f}" for p in pairs))
+            old = [found[t, k, "old"][field] for t, k in keys]
+            for name, _ in programs:
+                if name == "old":
+                    continue
+                new = [found[t, k, name][field] for t, k in keys]
+                pairs = [100 * (b / a - 1) if a else 0 for a, b in zip(old, new)]
+                print(f"{what:38}{field:18}{name:6}{statistics.median(old):12.3f}{statistics.median(new):12.3f}"
+                      f"{statistics.median(pairs):8.2f}%  " + " ".join(f"{p:5.1f}" for p in pairs))
     print("END", flush=True)
 
 
-main({"lock": lock, "idle": idle}[sys.argv[1]], int(sys.argv[2]), [a.split("=", 1) for a in sys.argv[3:]])
+main({"lock": lock, "idle": idle, "profile": profile}[sys.argv[1]], int(sys.argv[2]), [a.split("=", 1) for a in sys.argv[3:]])
