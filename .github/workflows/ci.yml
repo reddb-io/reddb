@@ -9,151 +9,95 @@ env:
   CARGO_TERM_COLOR: never
   RUST_MIN_STACK: 8388608
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+  BASE: 12c65990034c6745fff51fba6dc70bbc83ca04e2
+  BESIDE: 1fd2e6e7da6d1550ea78e9fb7e7cf895f9fafe75
+  HEAD: 9f51b186c9d412bb7711b7fee72bae07d9b3f7a8
+defaults:
+  run:
+    shell: bash
 jobs:
-  crash:
-    name: Slices, crash tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
-        run: |
-          set +e
-          cargo test --locked -p reddb-io-server --lib -- checkpoint_slices > new.txt 2>&1
-          grep -E -A8 "^test |panicked at|test result|^error" new.txt | grep -v duration_ms | cut -c1-500 | head -120
-          for i in 1 2 3; do cargo test --locked -p reddb-io-server --lib -- checkpoint_slices > again$i.txt 2>&1; grep "test result\|FAILED" again$i.txt | cut -c1-300 | sed "s/^/again $i: /"; done
-          cargo test --locked -p reddb-io-server --lib -- checkpoint_overlap killed_ small_tables_alone a_load_into undo a_statement_larger_than > late.txt 2>&1
-          grep -E -A8 "^test |panicked at|test result|^error" late.txt | grep -v duration_ms | cut -c1-500 | head -120
-          cargo test --locked -p reddb-io-engine --test portable > engine.txt 2>&1
-          grep -E -A8 "FAILED|panicked at|test result|^error" engine.txt | head -60
-          cargo test --locked -p reddb-io-server --lib -- storage::wal:: store::commit:: > log.txt 2>&1
-          grep -E -A8 "^test .*FAILED|panicked at|test result|^error" log.txt | cut -c1-500 | head -60
-          cargo test --locked -p reddb-io-server --lib -- --ignored --nocapture measure_the_validation 2>&1 | grep -E "VALIDATION|panicked at|test result|^error"
-          P=crates/reddb-server/src/storage/unified/store
-          sed -i 's/\.store(self\.wal_bytes(), Ordering::Release);/.store(0, Ordering::Release);/' $P/impl_pages.rs
-          sed -i 's/let changed = rows\.partition_point(.*$/let changed = rows.len();/' $P/checkpoint_slices.rs; git diff --stat -- $P
-          cargo test --locked -p reddb-io-server --lib -- a_long_log_asks a_load_is_not_written > old.txt 2>&1
-          grep -E -A4 "^test |panicked at|test result|^error" old.txt | cut -c1-300 | sed 's/^/without: /'
-          # Pages told apart by their first 64 bytes alone: the test with half-written pages must fail.
-          git checkout -q -- $P
-          sed -i 's/page\.as_bytes() != image\.as_bytes()/page.as_bytes()[..64] != image.as_bytes()[..64]/' crates/reddb-engine/src/storage/pager.rs; git diff --stat
-          cargo test --locked -p reddb-io-server --lib -- a_kill_between_the_slices > torn.txt 2>&1
-          grep -E -A4 "^test |panicked at|test result|^error" torn.txt | cut -c1-300 | sed 's/^/header only: /'
-          # The three repairs of the review, each taken out: its test must fail.
-          git checkout -q -- crates
-          sed -i '/fn create_named_export/,/copy_physical_export/{/lock_publication_for_pages/d}' crates/reddb-server/src/storage/unified/devx/reddb/impl_registry.rs
-          sed -i '/fn truncate_behind_writers/,/^    }/s/ == 2 {/ == 9 {/' $P/commit.rs
-          sed -i 's/if already_owned || !store\.writes_late_pages() {/if true {/; s/let publication = store\.vault_publication_lock\.lock();$/let publication = store.lock_publication_for_pages();/' crates/reddb-server/src/runtime/impl_catalog_accessors.rs; git diff --stat
-          cargo test --locked -p reddb-io-server --lib -- no_checkpoint_changes_the_file a_definition_before_the_cut comes_to_the_gate_too_late > review.txt 2>&1
-          grep -E -A4 "^test |panicked at|test result|^error" review.txt | cut -c1-300 | sed 's/^/without the review: /'
-          # A step that shows a failed test must not end green.
-          bad=0
-          for f in new again1 again2 again3 late engine log; do
-            if ! grep -qE "test result: ok. [1-9]" $f.txt || grep -qE "test result: FAILED|^error" $f.txt; then echo "NOT GREEN: $f"; bad=1; fi
-          done
-          grep -q "test result: FAILED. 0 passed; [2-9] failed" old.txt || { echo "NOT GREEN: a test passes without its repair"; bad=1; }
-          grep -q "test result: FAILED. 0 passed; 1 failed" torn.txt && grep -q "half-written pages: true" torn.txt || { echo "NOT GREEN: half-written pages are not noticed"; bad=1; }
-          grep -q "test result: FAILED. 0 passed; 3 failed" review.txt || { echo "NOT GREEN: a test passes without its repair of the review"; bad=1; }
-          exit $bad
-  wide:
-    name: Slices, checkpoint tests
+  tests:
+    name: Key ranges beside others, tests
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
+        with: { components: "clippy, rustfmt" }
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
+      - run: git checkout -q "$HEAD" && cargo fmt --all -- --check
+      - name: Large statements, three times
+        if: ${{ !cancelled() }}
         run: |
-          set +e
-          cargo test --locked -p reddb-io-server --lib -- checkpoint memory_admission mvcc_maintenance control_events_retention backing index_store::tests::checkpoint paced_primary > wide.txt 2>&1
-          grep -E -A6 "^test .*FAILED|panicked at|test result|^error" wide.txt | grep -v duration_ms | cut -c1-500 | head -200
-          cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings 2>&1 | grep -E -A12 "^(error|warning)|Finished" | head -80
-          grep -q "test result: ok" wide.txt && ! grep -qE "test result: FAILED|^error" wide.txt && cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings > /dev/null 2>&1
+          for i in 1 2 3; do
+            cargo test --locked -p reddb-io-server --lib -- large_update_tests a_range_is_found_over_its_keys cold_update checkpoint_slices > new$i.txt 2>&1 || bad=1
+            grep -E -A8 "^test .*FAILED|panicked at|test result|^error" new$i.txt | cut -c1-500 | head -80
+          done
+          grep -E "^test " new1.txt | cut -c1-200
+          for t in a_key_range_is_found_over_the_key_while_others_write a_key_range_with_rows_of_an_open_transaction key_ranges_beside_other_changes_and_checkpoints_lose_nothing; do
+            grep -q "$t ... ok" new1.txt || bad=1
+          done
+          [ -z "${bad:-}" ]
+      - name: Control, the first new test without the new search
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/            [.]key_range_targets()?/            .key_range_targets().map(|_| None)?/' crates/reddb-server/src/runtime/impl_dml.rs
+          git diff --stat; ! git diff --quiet
+          cargo test --locked -p reddb-io-server --lib -- a_key_range_is_found_over_the_key_while_others_write > old.txt 2>&1 || true
+          grep -E -A4 "panicked at|test result|^error" old.txt | cut -c1-300
+          git checkout -q -- crates
+          grep -q "test result: FAILED. 0 passed; 1 failed" old.txt
+      - name: Checkpoints, memory, keys and foreign keys
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p reddb-io-server --lib -- checkpoint memory_admission mvcc_maintenance backing announced paged_hash_index paged_btree_index dml_target_scan impl_dml impl_fast_path statement_frame query_budget concurrent_end undone_writers unique_index mutation_index_topology row_reservation foreign_key > wide.txt 2>&1 || bad=1
+          grep -E -A8 "^test .*FAILED|panicked at|test result|^error" wide.txt | grep -v duration_ms | cut -c1-500 | head -150
+          grep -qE "test result: ok. [1-9]" wide.txt || bad=1
+          [ -z "${bad:-}" ]
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p reddb-io-engine -p reddb-io-server -- -D warnings
   build:
-    name: Slices, build
+    name: Build ${{ matrix.side }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy: { fail-fast: false, matrix: { side: [base, beside, all] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: clippy }
+        with: { components: "clippy, rustfmt" }
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - shell: bash
-        run: |
+      - run: |
+          set -euo pipefail
+          case ${{ matrix.side }} in
+            base) git checkout -q "$BASE" ;;
+            beside) git checkout -q "$BESIDE" ;;
+            all) git checkout -q "$HEAD" ;;
+          esac
+          git log --oneline -1
           CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release --bin red
-          cp target/release/red ./red-slices; sha256sum red-slices
+          cp target/release/red red-${{ matrix.side }}; sha256sum red-${{ matrix.side }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: red-slices, path: red-slices }
-  kill:
-    name: Slices, killed inside a pass
+        with: { name: "red-${{ matrix.side }}", path: "red-${{ matrix.side }}" }
+  load:
+    name: UPDATEs of ${{ matrix.rows }} rows beside one-row ones, turn ${{ matrix.turn }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     needs: [build]
+    strategy: { fail-fast: false, matrix: { rows: [2000, 10000], turn: [1, 2] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}" }
+      - env: { GH_TOKEN: "${{ github.token }}", STATEMENT_ROWS: "${{ matrix.rows }}" }
         run: |
-          set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices
-          gh release download v1.62.26 -R reddb-io/reddb -p red-linux-x86_64; mv red-linux-x86_64 red-old; chmod +x red-old; ./red-old --version
-          python3 -u slices_kill.py ./red-slices ./red-old
-  speed:
-    name: Slices, updates (${{ matrix.clients }} clients)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    needs: [crash, build, kill]
-    strategy: { fail-fast: false, matrix: { clients: [8, 48] } }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "${{ matrix.clients }}" }
-        run: |
-          set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; gh run download 51766547688 -R reddb-io/reddb -n red-main; chmod +x red-slices red-main; sha256sum red-slices red-main; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
-          python3 -u slices_updates.py group=./red-main slices=./red-slices
-  long:
-    name: Slices, rows of 1 KB, starts after a kill
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    needs: [crash, build, kill]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "8", ROWS: "400000", NOTE_BYTES: "1024", TURNS: "2", KILLS: "8" }
-        run: |
-          set -euo pipefail
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; gh run download 51766547688 -R reddb-io/reddb -n red-main; chmod +x red-slices red-main; sha256sum red-slices red-main; lscpu | grep "Model name"; free -m | head -2; df -hT /tmp
-          python3 -u slices_updates.py group=./red-main slices=./red-slices
-  stall:
-    name: Slices, where writers stand still (${{ matrix.clients }} clients)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [crash, build]
-    strategy: { fail-fast: false, matrix: { clients: [48] } }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - shell: bash
-        env: { GH_TOKEN: "${{ github.token }}", CLIENTS: "${{ matrix.clients }}" }
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q > /dev/null; sudo apt-get install -y gdb > /dev/null
-          gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-slices; chmod +x red-slices
-          python3 -u slices_stall.py slices=./red-slices
+          for s in base beside all; do gh run download ${{ github.run_id }} -R reddb-io/reddb -n red-$s; done; chmod +x red-*; sha256sum red-*; lscpu | grep "Model name"; free -m | head -2
+          order="base beside all"; [ ${{ matrix.turn }} = 1 ] || order="all beside base"
+          python3 -u b1016_open_load.py $(for s in $order; do echo "$s=./red-$s"; done)
