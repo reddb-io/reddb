@@ -39,6 +39,10 @@ fn conditions(kind: u64, id: u64, v: u64, owner: u64) -> (String, String) {
             format!("v = {v} AND owner > {owner}"),
             format!("v + 0 = {v} AND owner > {owner}"),
         ),
+        3 => (
+            format!("v = {v} AND org = 'org{owner}'"),
+            format!("v + 0 = {v} AND org = 'org{owner}'"),
+        ),
         _ => (
             format!("v >= {v} AND v < {}", v + 3),
             format!("v + 0 >= {v} AND v + 0 < {}", v + 3),
@@ -93,7 +97,7 @@ fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id
             break;
         }
         for _ in 0..2 {
-            let (by_index, by_scan) = conditions(random.below(4), id, to, random.below(4));
+            let (by_index, by_scan) = conditions(random.below(5), id, to, random.below(4));
             let before = rows(server, connection, &by_scan);
             let found = rows(server, connection, &by_index);
             let after = rows(server, connection, &by_scan);

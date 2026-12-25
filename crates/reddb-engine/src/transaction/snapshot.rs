@@ -732,7 +732,11 @@ impl SnapshotManager {
         collection: &str,
         max: usize,
     ) -> Option<Vec<EntityId>> {
-        if self.replays_changes.load(Ordering::Acquire) {
+        let opened_at = self.opened_at.load(Ordering::Acquire);
+        if self.replays_changes.load(Ordering::Acquire)
+            // Nothing is known about changes from before the start.
+            || (opened_at != u64::MAX && snapshot.xid.saturating_add(1) < opened_at)
+        {
             return None;
         }
         // The first number that a needed entry can have. An entry's number is
@@ -2336,6 +2340,12 @@ mod tests {
         assert!(m.closed_in_this_run(xid));
         m.rollback(xid);
         assert!(!m.closed_in_this_run(xid));
+        let first = Snapshot {
+            xid: 50,
+            in_progress: HashSet::new(),
+        };
+        assert_eq!(closed(&m, &first, &[]), Some(vec![]));
+        assert_eq!(closed(&m, &Snapshot { xid: 49, ..first }, &[]), None);
     }
 
     #[test]

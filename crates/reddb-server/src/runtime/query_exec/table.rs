@@ -1438,7 +1438,7 @@ fn execute_candidate_scan(
     let mut scan = |rows: CandidateRows| {
         records.clear();
         matches.clear();
-        crate::runtime::function_budget::try_scan(
+        crate::runtime::function_budget::try_scan_result(
             |visit| match rows {
                 CandidateRows::ById => {
                     manager.try_for_each_sorted_id(candidates, usize::MAX, |_, entity| {
@@ -1456,10 +1456,10 @@ fn execute_candidate_scan(
                 if matches!(rows, CandidateRows::Candidates)
                     && candidates.binary_search(&entity.id).is_err()
                 {
-                    return true;
+                    return Ok(true);
                 }
                 if !db.entity_visible_at_read(&query.table, entity) {
-                    return true;
+                    return Ok(true);
                 }
                 let hydrated = stored.read(entity);
                 if !cluster_scatter_read_accepts(
@@ -1467,45 +1467,30 @@ fn execute_candidate_scan(
                     hydrated.as_ref(),
                     schema.as_deref().map(Vec::as_slice),
                 ) {
-                    return true;
+                    return Ok(true);
                 }
                 let hydrated = crate::runtime::masking::mask_entity_cow(
                     table_name,
                     hydrated,
                     schema.as_deref().map(Vec::as_slice),
                 );
-                // Most candidates that do not match need no record. Only the
-                // full filter, below, knows the metadata of a vector.
-                if !matches!(hydrated.data, crate::storage::EntityData::Vector(_))
-                    && matches!(
-                        compiled.try_evaluate(hydrated.as_ref()),
-                        Ok(super::CompiledEntityFilterDecision::Reject)
-                    )
-                {
-                    return true;
+                // The same test as in a read of the whole table.
+                if !compiled_entity_filter_matches(
+                    db,
+                    &compiled,
+                    hydrated.as_ref(),
+                    filter,
+                    table_name,
+                    table_alias,
+                )? {
+                    return Ok(true);
                 }
                 if needs_plan {
                     matches.push(entity.id);
-                    return true;
+                } else {
+                    records.extend(runtime_table_record_from_entity(hydrated.into_owned()));
                 }
-                let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
-                    return true;
-                };
-                let Ok(Some(complete)) =
-                    super::helpers::with_vector_metadata(db, &record, table_name)
-                else {
-                    return true;
-                };
-                if super::super::join_filter::evaluate_runtime_filter_with_db(
-                    Some(db),
-                    &complete,
-                    filter,
-                    Some(table_name),
-                    Some(table_alias),
-                ) {
-                    records.push(record);
-                }
-                true
+                Ok(true)
             },
         )
     };

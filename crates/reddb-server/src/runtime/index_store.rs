@@ -2682,6 +2682,9 @@ pub struct IndexStore {
     /// Collections whose physical candidate artifacts are not authoritative.
     /// Reconciled from the catalog lifecycle outside query hot paths.
     non_queryable_collections: RwLock<HashSet<String>>,
+    /// The collections among them whose indexes lack entries of stored rows.
+    /// They stay unusable until the next start builds them from the rows.
+    incomplete_collections: Mutex<HashSet<String>>,
     /// Lock-free count of `non_queryable_collections` so point lookups skip the
     /// `RwLock::read()` entirely when all collections are queryable (`M-14`).
     non_queryable_count: AtomicUsize,
@@ -2988,6 +2991,7 @@ impl IndexStore {
             has_paged_btrees: std::sync::atomic::AtomicBool::new(false),
             registry: RwLock::new(HashMap::new()),
             non_queryable_collections: RwLock::new(HashSet::new()),
+            incomplete_collections: Mutex::new(HashSet::new()),
             non_queryable_count: AtomicUsize::new(0),
             lifecycle_transition: Mutex::new(()),
             topology: RwLock::new(HashMap::new()),
@@ -3017,6 +3021,7 @@ impl IndexStore {
         self.paged_btrees.write().clear();
         self.has_paged_btrees.store(false, Ordering::Release);
         self.registry.write().clear();
+        self.incomplete_collections.lock().clear();
         self.non_queryable_collections.write().clear();
         self.non_queryable_count.store(0, Ordering::Release);
         self.topology.write().clear();
@@ -3297,11 +3302,32 @@ impl IndexStore {
         self.non_queryable_count.store(set.len(), Ordering::Release);
     }
 
+    /// Stored rows of `collection` could not get their index entries.
+    pub(crate) fn mark_collection_incomplete(&self, collection: &str) {
+        self.incomplete_collections
+            .lock()
+            .insert(collection.to_string());
+        self.mark_collection_non_queryable(collection);
+    }
+
+    /// `collection` is dropped. A new one of that name begins with new indexes.
+    pub(crate) fn forget_incomplete_collection(&self, collection: &str) {
+        if self.non_queryable_count.load(Ordering::Acquire) == 0
+            || !self.incomplete_collections.lock().remove(collection)
+        {
+            return;
+        }
+        let mut set = self.non_queryable_collections.write();
+        set.remove(collection);
+        self.non_queryable_count.store(set.len(), Ordering::Release);
+    }
+
     pub(crate) fn replace_non_queryable_collections(
         &self,
         collections: impl IntoIterator<Item = String>,
     ) -> bool {
-        let next = collections.into_iter().collect();
+        let mut next: HashSet<String> = collections.into_iter().collect();
+        next.extend(self.incomplete_collections.lock().iter().cloned());
         let mut current = self.non_queryable_collections.write();
         if *current == next {
             return false;

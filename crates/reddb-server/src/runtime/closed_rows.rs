@@ -106,7 +106,9 @@ pub(super) fn candidates(
         table,
         (rows / 8).max(64),
     )?;
-    if indexes.unlisted_mutation_generation(table) != Some(generation) {
+    if indexes.unlisted_mutation_generation(table) != Some(generation)
+        || !indexes.collection_indexes_queryable(table)
+    {
         return None;
     }
     let mut ids = Vec::with_capacity(found.len() + closed.len());

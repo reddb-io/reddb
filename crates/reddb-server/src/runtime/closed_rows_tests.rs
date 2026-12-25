@@ -3,7 +3,7 @@
 //! which way the read has to go.
 
 use super::closed_rows::LISTED_READS;
-use super::impl_dml_batch::UPDATE_COMMITTED;
+use super::impl_dml_batch::{FAIL_INDEX_ENTRY, UPDATE_COMMITTED};
 use super::transaction_index_tests::{first_rows, Server, SETUPS};
 use super::transaction_writers_tests::rows;
 use std::sync::mpsc::channel;
@@ -208,4 +208,89 @@ fn an_emptied_table_is_not_read_through_the_list() {
         server.run(1, "COMMIT");
         assert_eq!(read(&server, 1, "v = 5").0, [5], "{method}: {on_disk}");
     }
+}
+
+/// The new version of a stored UPDATE has no index entries, and its statement
+/// reports an error. Nobody may look for rows in these indexes then.
+#[test]
+fn an_index_that_lacks_a_stored_row_is_not_used() {
+    for (method, on_disk) in SETUPS {
+        let server = Server::start(method, on_disk);
+        let step = format!("{method}, on disk: {on_disk}");
+        server.run(2, "BEGIN");
+        server.run(2, "UPDATE items SET v = 50 WHERE id = 65");
+        FAIL_INDEX_ENTRY.set(true);
+        let error = server.try_run(1, "UPDATE items SET v = 5 WHERE id IN (6, 7)");
+        assert!(error.is_err(), "{step}");
+        server.run(1, "BEGIN");
+        let mut now = first_rows(5);
+        now.splice(1..1, [6, 7]);
+        for _ in 0..2 {
+            assert_eq!(read(&server, 1, "v = 5"), (now.clone(), false), "{step}");
+            // The list of unusable indexes is made again.
+            server.runtime.refresh_runtime_index_queryability();
+        }
+        server.run(1, "COMMIT");
+        server.run(2, "ROLLBACK");
+        now.push(300);
+        server.run(1, "INSERT INTO items (id, v, owner) VALUES (300, 5, 1)");
+        assert_eq!(read(&server, 1, "v = 5").0, now, "{step}: later");
+    }
+}
+
+/// The row matches the index and its secret can't be read. A full read reports
+/// that, so a read with the list does too.
+#[test]
+fn an_error_in_a_candidate_is_an_error_of_the_query() {
+    use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    use reddb_types::Value;
+
+    let runtime = crate::RedDBRuntime::with_options(
+        crate::RedDBOptions::in_memory().with_memory_budget(128 * 1024),
+    )
+    .expect("runtime");
+    let auth = std::sync::Arc::new(crate::auth::AuthStore::new(
+        crate::auth::AuthConfig::default(),
+    ));
+    auth.ensure_vault_secret_key();
+    let key = auth.vault_secret_key().expect("key");
+    runtime.set_auth_store(auth);
+    // Small when it is stored, and larger than the memory limit when read.
+    let encoded = Value::text("x".repeat(512 * 1024)).to_bytes();
+    let nonce = [7u8; 12];
+    let mut secret = nonce.to_vec();
+    secret.extend(crate::crypto::aes_gcm::aes256_gcm_encrypt(
+        &key,
+        &nonce,
+        b"reddb.secret.value",
+        &encoded,
+    ));
+    let run = |connection: u64, sql: &str, values: &[Value]| {
+        set_current_connection_id(71_900 + connection);
+        let result = runtime.execute_query_with_params(sql, values);
+        clear_current_connection_id();
+        result
+    };
+    for sql in [
+        "CREATE TABLE sealed (id INTEGER, v INTEGER, note SECRET)",
+        "CREATE INDEX sealed_v ON sealed (v)",
+    ] {
+        run(1, sql, &[]).expect(sql);
+    }
+    run(
+        1,
+        "INSERT INTO sealed (id, v, note) VALUES (1, 5, $1), (2, 6, $1)",
+        &[Value::Secret(secret)],
+    )
+    .expect("rows");
+    let query = "SELECT id FROM sealed WHERE v = 5 AND note IN ('x', 'y')";
+    run(1, "BEGIN", &[]).expect("BEGIN");
+    for listed in [false, true] {
+        let before = LISTED_READS.get();
+        let error = run(1, query, &[]).expect_err(query).to_string();
+        assert!(error.contains("read memory limit"), "{error}");
+        assert_eq!(LISTED_READS.get() > before, listed, "{query}");
+        run(2, "UPDATE sealed SET v = 7 WHERE id = 2", &[]).expect("UPDATE");
+    }
+    run(1, "COMMIT", &[]).expect("COMMIT");
 }

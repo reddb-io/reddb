@@ -21,6 +21,9 @@ thread_local! {
     /// leaves the fast way of other statements on.
     pub(super) static UPDATE_COMMITTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// The next refresh of the index entries of this thread fails.
+    pub(super) static FAIL_INDEX_ENTRY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
@@ -644,9 +647,21 @@ impl RedDBRuntime {
             );
         }
 
+        // The rows are stored. If one of them can't get its entries, the
+        // others still do, and nobody may ask these indexes any more.
+        let mut refreshed = Ok(());
         for item in applied {
-            self.refresh_update_secondary_indexes(item)?;
+            if let Err(error) = self.refresh_update_secondary_indexes(item) {
+                self.index_store_ref()
+                    .mark_collection_incomplete(&item.collection);
+                refreshed = refreshed.and(Err(error));
+            }
         }
+        if refreshed.is_err() {
+            self.invalidate_plan_cache();
+            self.invalidate_result_cache();
+        }
+        refreshed?;
 
         drop(topology_guard);
         #[cfg(test)]
@@ -826,6 +841,10 @@ impl RedDBRuntime {
     }
 
     fn refresh_update_secondary_indexes(&self, applied: &AppliedEntityMutation) -> RedDBResult<()> {
+        #[cfg(test)]
+        if FAIL_INDEX_ENTRY.take() {
+            return Err(RedDBError::Internal("injected index failure".to_string()));
+        }
         if applied.pre_mutation_fields.is_empty() {
             return Ok(());
         }

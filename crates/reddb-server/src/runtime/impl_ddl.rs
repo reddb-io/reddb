@@ -3253,6 +3253,7 @@ impl RedDBRuntime {
         for index_name in &orphaned_indices {
             self.inner.index_store.drop_index(index_name, name);
         }
+        self.inner.index_store.forget_incomplete_collection(name);
         self.snapshot_manager().forget_closed(name);
 
         self.clear_dropped_rls_definitions(name)?;
