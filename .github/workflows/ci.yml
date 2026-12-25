@@ -15,22 +15,14 @@ env:
 
 jobs:
   repeat:
-    name: One test, 60 times on ${{ matrix.name }}
+    name: One test, main and branch in turn
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: main
-            ref: c2660dad7dc4086c895b5a6c08da967bf9ca32cb
-          - name: branch
-            ref: perf/b931-one-walk
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ matrix.ref }}
+          fetch-depth: 0
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -41,16 +33,23 @@ jobs:
         with:
           shared-key: ubuntu-tests-nodebug-v2
           save-if: "false"
-      - name: Repeat
+      - name: In turn
         shell: bash
         run: |
           test=runtime::mutation_index_topology_tests::concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable
-          bin=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json | jq -r 'select(.executable != null and .target.kind[0] == "lib") | .executable' | tail -1)
-          failed=0
-          cd crates/reddb-server
-          for n in $(seq 60); do
-            "$bin" --exact "$test" > out.txt 2>&1 || failed=$((failed + 1))
-            grep -q "1 passed\|1 failed" out.txt || { cat out.txt; exit 1; }
-            grep -o "issued [0-9]* fsyncs for [0-9]* commits" out.txt || true
+          for x in main=c2660dad7dc4086c895b5a6c08da967bf9ca32cb branch=1a3cd96f9; do
+            git checkout -qf --detach ${x#*=}
+            bin=$(cargo test --locked -p reddb-io-server --lib --no-run --message-format=json | jq -r 'select(.executable != null and .target.kind[0] == "lib") | .executable' | tail -1)
+            cp "$bin" "$RUNNER_TEMP/${x%%=*}"
           done
-          echo "RESULT ${{ matrix.name }}: $failed of 60 failed"
+          cmp "$RUNNER_TEMP/main" "$RUNNER_TEMP/branch" && exit 1
+          cd crates/reddb-server
+          declare -A failed=([main]=0 [branch]=0)
+          for n in $(seq 200); do
+            order="main branch"; [ $((n % 2)) = 0 ] && order="branch main"
+            for x in $order; do
+              "$RUNNER_TEMP/$x" --exact "$test" > out.txt 2>&1 || failed[$x]=$((failed[$x] + 1))
+              grep -q "1 passed\|1 failed" out.txt || { cat out.txt; exit 1; }
+            done
+          done
+          echo "RESULT of 200 each: main ${failed[main]} failed, branch ${failed[branch]} failed"
