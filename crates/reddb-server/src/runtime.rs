@@ -1339,6 +1339,7 @@ struct RuntimeInner {
     /// of the budget above, and the live usage they report into it.
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
+    memory_count: memory_accounting::LastCount,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -2351,6 +2352,8 @@ pub(crate) mod materialization_limit;
 pub mod memory_accounting;
 pub(crate) mod memory_admission;
 pub(crate) mod memory_buffers;
+#[cfg(test)]
+mod memory_count_tests;
 pub(crate) mod metric_descriptor_catalog;
 pub(crate) mod mutation;
 #[cfg(test)]
@@ -2430,6 +2433,8 @@ mod text_comparison;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
 mod unique_index_admission;
+#[cfg(test)]
+pub(crate) use unique_index_admission::{KEY_IS_FREE, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;

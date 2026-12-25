@@ -39,6 +39,14 @@ thread_local! {
     /// the versions that hold the key and before the first of them is read.
     static KEY_HOLDERS_FOUND: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Called once in an `INSERT` of one row by this thread, after the index
+    /// ruled its key out and before the row is stored. The key is locked.
+    pub(crate) static KEY_IS_FREE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    /// Called once in an `INSERT` by this thread, after it looked its keys up
+    /// in the saved index and before it locks them.
+    pub(crate) static SAVED_KEYS_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl RedDBRuntime {
@@ -801,7 +809,7 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::super::impl_dml_batch::UPDATE_COMMITTED;
-    use super::KEY_HOLDERS_FOUND;
+    use super::{KEY_HOLDERS_FOUND, KEY_IS_FREE, SAVED_KEYS_READ};
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
     use std::sync::{mpsc, Arc};
@@ -1061,6 +1069,22 @@ mod tests {
         (directory, Arc::new(runtime))
     }
 
+    /// Run `f` as a user who may write. No fast path takes its statements.
+    fn as_writer<T>(f: impl FnOnce() -> T) -> T {
+        use crate::runtime::execution_context::{
+            clear_current_auth_identity, set_current_auth_identity,
+        };
+        set_current_auth_identity("writer".to_string(), crate::auth::Role::Write);
+        let result = f();
+        clear_current_auth_identity();
+        result
+    }
+
+    fn insert_ids(ids: std::ops::Range<i64>) -> String {
+        let rows: Vec<_> = ids.map(|id| format!("({id}, 'batch', 0)")).collect();
+        format!("INSERT INTO keyed (id, val, n) VALUES {}", rows.join(", "))
+    }
+
     fn insert_seven(runtime: &RedDBRuntime) -> Result<(), String> {
         let row = [Value::Integer(7), Value::text("again"), Value::Integer(100)];
         runtime
@@ -1110,7 +1134,7 @@ mod tests {
     }
 
     /// The `INSERT` stops after it asked the index, and the `UPDATE` runs.
-    fn insert_stops_for_an_update(saved: bool, update: &'static str, engine: &str) {
+    fn insert_stops_for_an_update(saved: bool, login: bool, update: &'static str, engine: &str) {
         let (directory, runtime) = keyed_table(saved);
         let (to_test, from_pause) = mpsc::channel();
         let writer = Arc::clone(&runtime);
@@ -1126,7 +1150,11 @@ mod tests {
             let in_between = is_finished.recv_timeout(Duration::from_secs(3)).is_ok();
             to_test.send((update, in_between)).expect("test waits");
         })));
-        let insert = insert_seven(&runtime);
+        let insert = if login {
+            as_writer(|| insert_seven(&runtime))
+        } else {
+            insert_seven(&runtime)
+        };
         let (update, in_between) = from_pause
             .try_recv()
             .expect("the INSERT did not stop where this test needs it");
@@ -1182,12 +1210,12 @@ mod tests {
 
     #[test]
     fn an_insert_beside_a_fast_update_of_its_key_is_refused() {
-        insert_stops_for_an_update(false, FAST_UPDATE, "runtime-dml-fast");
+        insert_stops_for_an_update(false, false, FAST_UPDATE, "runtime-dml-fast");
     }
 
     #[test]
     fn an_insert_beside_a_normal_update_of_its_key_is_refused() {
-        insert_stops_for_an_update(false, NORMAL_UPDATE, "runtime-dml");
+        insert_stops_for_an_update(false, false, NORMAL_UPDATE, "runtime-dml");
     }
 
     #[test]
@@ -1196,9 +1224,571 @@ mod tests {
     }
 
     #[test]
+    fn an_insert_with_a_login_beside_an_update_of_its_key_is_refused() {
+        insert_stops_for_an_update(false, true, FAST_UPDATE, "runtime-dml-fast");
+        insert_stops_for_an_update(false, true, NORMAL_UPDATE, "runtime-dml");
+    }
+
+    #[test]
+    fn a_literal_insert_with_a_login_keeps_its_rules() {
+        let (_directory, runtime) = keyed_table(true);
+        as_writer(|| {
+            let run = |sql: &str| runtime.execute_query(sql);
+            assert_eq!(
+                run("INSERT INTO keyed (id, val, n) VALUES (100, 'new', -1)")
+                    .expect("a new key")
+                    .affected_rows,
+                1
+            );
+            for refused in [
+                "INSERT INTO keyed (id, val, n) VALUES (100, 'again', 0)",
+                "INSERT INTO keyed (id, val, n) VALUES (7, 'again', 0)",
+                "INSERT INTO keyed (id, val, n) VALUES (NULL, 'no key', 0)",
+                "INSERT INTO keyed (id, val, n) VALUES (101, 'no number', 'x')",
+            ] {
+                assert!(run(refused).is_err(), "{refused}");
+            }
+            // Not every column, so this one goes the other way.
+            run("INSERT INTO keyed (id) VALUES (102)").expect("a key alone");
+        });
+        assert_eq!(
+            values(&runtime, "SELECT id FROM keyed WHERE id >= 100", "id").len(),
+            2
+        );
+    }
+
+    /// Eight users insert ten rows per statement. A statement that kept the
+    /// table while it waited for the disk would need a flush of its own (B-798).
+    #[test]
+    fn batches_with_a_login_share_their_flushes() {
+        const USERS: i64 = 8;
+        const STATEMENTS: i64 = 12;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let runtime = Arc::new(
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join("batches.rdb"))
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                    .with_group_commit_window_ms(5)
+                    .with_group_commit_max_statements(32),
+            )
+            .expect("open runtime"),
+        );
+        runtime
+            .execute_query("CREATE TABLE keyed (id BIGINT PRIMARY KEY, val TEXT, n BIGINT)")
+            .expect("create table");
+        let store = runtime.db().store();
+        let before = store.wal_fsync_count();
+        let start = Arc::new(std::sync::Barrier::new(USERS as usize));
+        let users: Vec<_> = (0..USERS)
+            .map(|user| {
+                let (runtime, start) = (Arc::clone(&runtime), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    for statement in 0..STATEMENTS {
+                        let first = (user * STATEMENTS + statement) * 10;
+                        let sql = insert_ids(first..first + 10);
+                        let result = as_writer(|| runtime.execute_query(&sql)).expect("batch");
+                        assert_eq!((result.engine, result.affected_rows), ("runtime-dml", 10));
+                    }
+                })
+            })
+            .collect();
+        for user in users {
+            user.join().expect("user");
+        }
+        let flushes = store.wal_fsync_count() - before;
+        let statements = (USERS * STATEMENTS) as u64;
+        assert!(flushes > 0, "nothing was flushed, so this shows nothing");
+        assert!(
+            flushes * 2 < statements,
+            "{flushes} flushes, {statements} statements"
+        );
+        let ids = values(&runtime, "SELECT id FROM keyed", "id");
+        assert_eq!(ids.len() as u64, statements * 10);
+    }
+
+    /// Two batches that share keys: one of them is stored, and all of it.
+    #[test]
+    fn one_of_two_batches_with_the_same_keys_is_stored() {
+        for saved in [false, true] {
+            let (_directory, runtime) = keyed_table(saved);
+            for round in 0..12 {
+                let first = 1000 + round * 100;
+                let start = Arc::new(std::sync::Barrier::new(2));
+                let batches: Vec<_> = [first..first + 10, first + 5..first + 15]
+                    .into_iter()
+                    .map(|ids| {
+                        let (runtime, start) = (Arc::clone(&runtime), Arc::clone(&start));
+                        std::thread::spawn(move || {
+                            start.wait();
+                            as_writer(|| runtime.execute_query(&insert_ids(ids))).is_ok()
+                        })
+                    })
+                    .collect();
+                let stored = batches
+                    .into_iter()
+                    .map(|batch| batch.join().expect("batch"))
+                    .filter(|stored| *stored)
+                    .count();
+                assert_eq!(stored, 1, "round {round}, saved {saved}");
+                let sql = format!("SELECT id FROM keyed WHERE id >= {first}");
+                assert_eq!(values(&runtime, &sql, "id").len(), 10, "round {round}");
+            }
+        }
+    }
+
+    /// Its key is after the saved ones, so the index can tell without the disk
+    /// that it is new. After a restart it reads the disk before it locks. The
+    /// `UPDATE` is where a slow disk would hold it.
+    #[test]
+    fn an_insert_of_a_new_key_does_not_wait_for_an_update_of_a_saved_table() {
+        for restart in [false, true] {
+            insert_beside_an_update_of_a_saved_table(false, 1, restart);
+            insert_beside_an_update_of_a_saved_table(false, 10, restart);
+        }
+    }
+
+    #[test]
+    fn an_insert_with_a_login_does_not_wait_for_an_update_of_a_saved_table() {
+        for restart in [false, true] {
+            insert_beside_an_update_of_a_saved_table(true, 1, restart);
+            insert_beside_an_update_of_a_saved_table(true, 10, restart);
+        }
+    }
+
+    fn insert_beside_an_update_of_a_saved_table(login: bool, rows: i64, restart: bool) {
+        let (directory, mut runtime) = keyed_table(true);
+        if restart {
+            drop(runtime);
+            runtime = Arc::new(open_keyed(&directory));
+        }
+        let (committed, is_committed) = mpsc::channel();
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        let writer = Arc::clone(&runtime);
+        let update = std::thread::spawn(move || {
+            UPDATE_COMMITTED.set(Some(Box::new(move || {
+                committed.send(()).expect("test waits");
+                let _ = may_go_on.recv_timeout(Duration::from_secs(60));
+            })));
+            writer.execute_query(NORMAL_UPDATE)
+        });
+        is_committed
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the UPDATE did not stop where this test needs it");
+        let writer = Arc::clone(&runtime);
+        let (inserted, is_inserted) = mpsc::channel();
+        let insert = std::thread::spawn(move || {
+            let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
+            let insert = || match rows {
+                1 => writer.execute_query_with_params(INSERT_KEYED, &row),
+                rows => writer.execute_query(&insert_ids(100..100 + rows)),
+            };
+            let result = if login { as_writer(insert) } else { insert() };
+            let _ = inserted.send(());
+            result.map(|result| (result.engine, result.affected_rows))
+        });
+        let in_between = is_inserted.recv_timeout(Duration::from_secs(5)).is_ok();
+        go_on.send(()).expect("the UPDATE waits");
+        update.join().expect("update thread").expect("update");
+        let engine = if login {
+            "runtime-dml"
+        } else {
+            "runtime-dml-fast"
+        };
+        assert_eq!(
+            insert.join().expect("insert thread").expect("insert"),
+            (engine, rows as u64)
+        );
+        assert!(
+            in_between,
+            "the INSERT waited for the UPDATE of another row, restart {restart}"
+        );
+        assert!(insert_seven(&runtime).is_err(), "restart {restart}");
+        assert_eq!(
+            values(&runtime, "SELECT id FROM keyed", "id").len() as i64,
+            20 + rows
+        );
+    }
+
+    #[test]
     fn inserts_beside_updates_of_a_saved_table_are_refused() {
-        insert_stops_for_an_update(true, FAST_UPDATE, "runtime-dml-fast");
-        insert_stops_for_an_update(true, NORMAL_UPDATE, "runtime-dml");
+        for login in [false, true] {
+            insert_stops_for_an_update(true, login, FAST_UPDATE, "runtime-dml-fast");
+            insert_stops_for_an_update(true, login, NORMAL_UPDATE, "runtime-dml");
+        }
         update_stops_for_two_inserts(true);
+    }
+
+    /// Only the disk can tell that these keys are new. The `INSERT` reads it
+    /// before it locks, so it does not need the table either.
+    #[test]
+    fn an_insert_of_any_new_key_does_not_wait_for_an_update_of_a_saved_table() {
+        fn uuid(n: usize) -> String {
+            format!("00000000-0000-4000-8000-0000000000{n:02}")
+        }
+        for since in [
+            Since::Save,
+            Since::Restart,
+            Since::NewColumn { named: true },
+            Since::NewColumn { named: false },
+        ] {
+            any_key_beside_an_update(since, "TEXT", |n| Value::text(format!("k{n}")));
+            any_key_beside_an_update(since, "UUID", |n| Value::text(uuid(n)));
+            // Between the saved ones.
+            any_key_beside_an_update(since, "BIGINT", |n| Value::Integer((n as i64 * 7) % 25));
+        }
+    }
+
+    /// What happened after the save and before the `INSERT`.
+    #[derive(Clone, Copy, Debug)]
+    enum Since {
+        Save,
+        Restart,
+        /// The saved index belongs to the definition before `ADD COLUMN`. The
+        /// `INSERT` names the new column or leaves it out.
+        NewColumn {
+            named: bool,
+        },
+    }
+
+    /// Keys 0 to 19 are saved, 20 is new.
+    fn any_key_beside_an_update(since: Since, kind: &str, key: fn(usize) -> Value) {
+        let when = format!("{kind}, {since:?}");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut runtime = Arc::new(open_keyed(&directory));
+        runtime
+            .execute_query(&format!(
+                "CREATE TABLE named (name {kind} PRIMARY KEY, n BIGINT)"
+            ))
+            .expect("create table");
+        let insert_into = move |runtime: &RedDBRuntime, n: usize, extra: bool| {
+            let row = [key(n), Value::Integer(0)];
+            let sql = if extra {
+                "INSERT INTO named (name, n, extra) VALUES ($1, $2, 'x')"
+            } else {
+                "INSERT INTO named (name, n) VALUES ($1, $2)"
+            };
+            runtime
+                .execute_query_with_params(sql, &row)
+                .map(|result| result.affected_rows)
+        };
+        let named = matches!(since, Since::NewColumn { named: true });
+        let insert = move |runtime: &RedDBRuntime, n: usize| insert_into(runtime, n, named);
+        for n in 0..20 {
+            assert_eq!(insert_into(&runtime, n, false).expect("row"), 1, "{when}");
+        }
+        runtime.checkpoint().expect("publish the table");
+        runtime.checkpoint().expect("publish its index");
+        match since {
+            Since::Save => {}
+            Since::Restart => {
+                drop(runtime);
+                runtime = Arc::new(open_keyed(&directory));
+            }
+            Since::NewColumn { .. } => {
+                runtime
+                    .execute_query("ALTER TABLE named ADD COLUMN extra TEXT")
+                    .expect("add column");
+            }
+        }
+        // What an UPDATE of one row holds while it waits for the disk.
+        let lock = crate::application::collection_contract_enforcer::row_constraint_lock(
+            &runtime, "named",
+        )
+        .expect("the key has a lock");
+        let update = lock.lock_for_point_update().expect("no other lock");
+        let writer = Arc::clone(&runtime);
+        let (inserted, is_inserted) = mpsc::channel();
+        let new = std::thread::spawn(move || {
+            let result = insert(&writer, 20);
+            let _ = inserted.send(());
+            result
+        });
+        let in_between = is_inserted.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(update);
+        assert_eq!(new.join().expect("thread").expect("INSERT"), 1, "{when}");
+        // An `INSERT` that leaves out a column locks the table.
+        let left_out = matches!(since, Since::NewColumn { named: false });
+        assert!(
+            in_between || left_out,
+            "{when}: the INSERT waited for the UPDATE"
+        );
+        let check = |runtime: &RedDBRuntime| {
+            for n in [3, 7, 20] {
+                assert!(insert(runtime, n).is_err(), "{when}: key {n} again");
+            }
+            let all = values(runtime, "SELECT name FROM named", "name");
+            assert_eq!(all.len(), 21, "{when}");
+            if named {
+                let new = "SELECT name FROM named WHERE extra = 'x'";
+                assert_eq!(values(runtime, new, "name").len(), 1, "{when}");
+            }
+        };
+        check(&runtime);
+        drop(lock);
+        drop(runtime);
+        check(&open_keyed(&directory));
+    }
+
+    /// The `INSERT` looked its key up on the disk. Before it locks the key,
+    /// another one stores it and a checkpoint moves it into the saved index.
+    #[test]
+    fn a_key_saved_between_the_look_and_the_lock_is_refused() {
+        for rows in [1, 10] {
+            let (directory, runtime) = keyed_table(true);
+            drop(runtime);
+            let runtime = Arc::new(open_keyed(&directory));
+            let (to_test, from_pause) = mpsc::channel();
+            let writer = Arc::clone(&runtime);
+            SAVED_KEYS_READ.set(Some(Box::new(move || {
+                let (finished, is_finished) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let row = [Value::Integer(105), Value::text("won"), Value::Integer(1)];
+                    let result = writer
+                        .execute_query_with_params(INSERT_KEYED, &row)
+                        .and_then(|_| writer.checkpoint())
+                        .and_then(|()| writer.checkpoint())
+                        .map_err(|error| error.to_string());
+                    drop(writer);
+                    let _ = finished.send(result);
+                });
+                let result = is_finished.recv_timeout(Duration::from_secs(60));
+                to_test.send(result).expect("test waits");
+            })));
+            let first = if rows == 1 { 105 } else { 100 };
+            let late = runtime.execute_query(&insert_ids(first..first + rows));
+            from_pause
+                .try_recv()
+                .expect("the INSERT did not stop where this test needs it")
+                .expect("the other INSERT and the checkpoint did not finish")
+                .expect("the other INSERT and the checkpoint");
+            assert!(late.is_err(), "{rows} rows: {late:?}");
+            let check = |runtime: &RedDBRuntime| {
+                let sql = "SELECT id, val FROM keyed WHERE id >= 100";
+                assert_eq!(values(runtime, sql, "val"), [Value::text("won")], "{rows}");
+            };
+            check(&runtime);
+            drop(runtime);
+            check(&open_keyed(&directory));
+        }
+    }
+
+    /// The first `INSERT` stops with its key locked. A second one of this key
+    /// waits and is refused. Those of other keys go on, unless they share the
+    /// lock of this key: there are 64 for all keys.
+    #[test]
+    fn only_an_insert_of_the_same_key_waits_for_an_insert() {
+        for saved in [false, true] {
+            let (directory, runtime) = keyed_table(saved);
+            let shared = Arc::clone(&runtime);
+            let insert = move |id: i64| {
+                let writer = Arc::clone(&shared);
+                let (finished, is_finished) = mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    let row = [Value::Integer(id), Value::text("new"), Value::Integer(0)];
+                    let result = writer.execute_query_with_params(INSERT_KEYED, &row).is_ok();
+                    let _ = finished.send(());
+                    result
+                });
+                (thread, is_finished)
+            };
+            let (to_test, from_pause) = mpsc::channel();
+            KEY_IS_FREE.set(Some(Box::new(move || {
+                let (same, same_is_finished) = insert(100);
+                let others: Vec<_> = (101..109).map(insert).collect();
+                let went_on = others
+                    .iter()
+                    .filter(|(_, finished)| finished.recv_timeout(Duration::from_secs(2)).is_ok())
+                    .count();
+                let waited = same_is_finished
+                    .recv_timeout(Duration::from_millis(200))
+                    .is_err();
+                let others: Vec<_> = others.into_iter().map(|(thread, _)| thread).collect();
+                to_test
+                    .send((same, others, waited, went_on))
+                    .expect("test waits");
+            })));
+            let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
+            runtime
+                .execute_query_with_params(INSERT_KEYED, &row)
+                .expect("the first INSERT");
+            let (same, others, waited, went_on) = from_pause
+                .try_recv()
+                .expect("the INSERT did not stop where this test needs it");
+            assert!(waited, "saved {saved}: two INSERTs had the same key");
+            assert!(went_on >= 5, "saved {saved}: only {went_on} of 8 went on");
+            assert!(
+                !same.join().expect("same key"),
+                "saved {saved}: stored twice"
+            );
+            assert!(others
+                .into_iter()
+                .all(|other| other.join().expect("other key")));
+            let check = |runtime: &RedDBRuntime, when: &str| {
+                let sql = "SELECT id FROM keyed WHERE id >= 100";
+                assert_eq!(values(runtime, sql, "id").len(), 9, "saved {saved}, {when}");
+            };
+            check(&runtime, "running");
+            drop(runtime);
+            check(&open_keyed(&directory), "after a restart");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn copy_files(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).expect("directory of the copy");
+        for entry in std::fs::read_dir(from).expect("files of the database") {
+            let entry = entry.expect("file");
+            let to = to.join(entry.file_name());
+            if entry.file_type().expect("type of the file").is_dir() {
+                copy_files(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).expect("copy of a file");
+            }
+        }
+    }
+
+    /// The files as a kill leaves them, before the row is stored and after the
+    /// answer. The key is free in the first and taken in the second.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kill_beside_an_insert_leaves_its_key_free_or_taken() {
+        for saved in [false, true] {
+            let (directory, runtime) = keyed_table(saved);
+            let before = tempfile::tempdir().expect("first copy");
+            let (files, copy) = (directory.path().to_owned(), before.path().to_owned());
+            let (copied, is_copied) = mpsc::channel();
+            KEY_IS_FREE.set(Some(Box::new(move || {
+                copy_files(&files, &copy);
+                copied.send(()).expect("test waits");
+            })));
+            let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
+            runtime
+                .execute_query_with_params(INSERT_KEYED, &row)
+                .expect("INSERT");
+            is_copied
+                .try_recv()
+                .expect("the INSERT did not stop where this test needs it");
+            let after = tempfile::tempdir().expect("second copy");
+            copy_files(directory.path(), after.path());
+            for (copy, stored) in [(before, 0), (after, 1)] {
+                let killed = open_keyed(&copy);
+                let sql = "SELECT id FROM keyed";
+                assert_eq!(
+                    values(&killed, sql, "id").len(),
+                    20 + stored,
+                    "saved {saved}"
+                );
+                let again = killed.execute_query_with_params(INSERT_KEYED, &row);
+                assert_eq!(again.is_ok(), stored == 0, "saved {saved}: {again:?}");
+                assert_eq!(values(&killed, sql, "id").len(), 21, "saved {saved}");
+            }
+        }
+    }
+
+    /// Eight clients insert, change, delete and roll back rows of twelve keys.
+    /// For each key, the stored rows less the deleted ones must be there: one
+    /// or none.
+    #[test]
+    fn mixed_writers_never_store_a_key_twice() {
+        use crate::runtime::execution_context::{
+            clear_current_connection_id, set_current_connection_id,
+        };
+        use std::sync::atomic::{AtomicI64, Ordering};
+        const KEYS: usize = 12;
+        for saved in [false, true] {
+            let (directory, runtime) = keyed_table(saved);
+            // Six of the keys are there from the start.
+            let first = 14;
+            let rows: Arc<Vec<AtomicI64>> = Arc::new(
+                (0..KEYS)
+                    .map(|key| AtomicI64::from(i64::from(key < 6)))
+                    .collect(),
+            );
+            let clients: Vec<_> = (0..8u64)
+                .map(|client| {
+                    let (runtime, rows) = (Arc::clone(&runtime), Arc::clone(&rows));
+                    std::thread::spawn(move || {
+                        set_current_connection_id(77_000 + client);
+                        let mut state = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(client + 1);
+                        let mut next = |below: u64| {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            state % below
+                        };
+                        for step in 0..250_u64 {
+                            let key = next(KEYS as u64) as usize;
+                            let id = first + key as i64;
+                            let affected = |sql: &str| {
+                                runtime
+                                    .execute_query(sql)
+                                    .map_or(0, |result| result.affected_rows as i64)
+                            };
+                            let insert =
+                                format!("INSERT INTO keyed (id, val, n) VALUES ({id}, 'x', 0)");
+                            match next(10) {
+                                0..=2 => {
+                                    let row =
+                                        [Value::Integer(id), Value::text("p"), Value::Integer(0)];
+                                    let stored = runtime
+                                        .execute_query_with_params(INSERT_KEYED, &row)
+                                        .map_or(0, |result| result.affected_rows as i64);
+                                    rows[key].fetch_add(stored, Ordering::SeqCst);
+                                }
+                                3 | 4 => {
+                                    let stored = as_writer(|| affected(&insert));
+                                    rows[key].fetch_add(stored, Ordering::SeqCst);
+                                }
+                                5 | 6 => {
+                                    let gone =
+                                        affected(&format!("DELETE FROM keyed WHERE id = {id}"));
+                                    rows[key].fetch_sub(gone, Ordering::SeqCst);
+                                }
+                                7 | 8 => {
+                                    affected(&format!(
+                                        "UPDATE keyed SET n = n + 1 WHERE id = {id}"
+                                    ));
+                                }
+                                _ => {
+                                    runtime.execute_query("BEGIN").expect("BEGIN");
+                                    affected(&insert);
+                                    runtime.execute_query("ROLLBACK").expect("ROLLBACK");
+                                }
+                            }
+                            if client == 0 && step % 100 == 99 {
+                                runtime.checkpoint().expect("checkpoint");
+                            }
+                        }
+                        clear_current_connection_id();
+                    })
+                })
+                .collect();
+            for client in clients {
+                client.join().expect("client");
+            }
+            let check = |runtime: &RedDBRuntime, when: &str| {
+                let all = values(runtime, "SELECT id FROM keyed WHERE id >= 14", "id");
+                for (key, expected) in rows.iter().enumerate() {
+                    let id = first + key as i64;
+                    let expected = expected.load(Ordering::SeqCst);
+                    let by_key = format!("SELECT id FROM keyed WHERE id = {id}");
+                    let in_all = all
+                        .iter()
+                        .filter(|value| {
+                            matches!(value, Value::Integer(n) | Value::BigInt(n) if *n == id)
+                        })
+                        .count() as i64;
+                    let found = values(runtime, &by_key, "id").len() as i64;
+                    assert!(
+                        (0..=1).contains(&expected) && found == expected && in_all == expected,
+                        "saved {saved}, {when}, key {id}: {expected} stored, {found} by key, {in_all} in all rows"
+                    );
+                }
+            };
+            check(&runtime, "running");
+            drop(runtime);
+            check(&open_keyed(&directory), "after a restart");
+        }
     }
 }

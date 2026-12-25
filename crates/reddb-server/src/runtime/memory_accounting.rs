@@ -22,20 +22,123 @@
 //! Query buffers are the exception: their owned reservations charge capacity
 //! before allocation and return it after the last owner drops. Never overwrite
 //! that pool with a sampled estimate.
+//!
+//! While there is plenty of room, an admission takes the last count instead of
+//! a new one: see [`RedDBRuntime::last_count_will_do`].
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::runtime::RedDBRuntime;
 use crate::storage::memory_pools::MemoryPool;
 
+/// When the pools were counted last. Whoever holds the lock counts them.
+pub(super) struct LastCount {
+    counting: parking_lot::Mutex<()>,
+    epoch: Instant,
+    /// Milliseconds after `epoch`, plus one. 0: not counted yet.
+    began: AtomicU64,
+    /// How many counts have begun.
+    counts: AtomicU64,
+}
+
+impl Default for LastCount {
+    fn default() -> Self {
+        Self {
+            counting: parking_lot::Mutex::new(()),
+            epoch: Instant::now(),
+            began: AtomicU64::new(0),
+            counts: AtomicU64::new(0),
+        }
+    }
+}
+
+impl LastCount {
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64 + 1
+    }
+
+    fn is_younger_than(&self, age: Duration) -> bool {
+        let began = self.began.load(Ordering::Acquire);
+        began != 0 && self.now().saturating_sub(began) < age.as_millis() as u64
+    }
+}
+
 impl RedDBRuntime {
+    /// Whether an admission of `bytes` may use the last count of the pools.
+    /// Only while a quarter of the budget stays free, and never in a small
+    /// container: near the limit every admission counts, as it always did.
+    ///
+    /// What an old count can miss is little. Buffers of answers and the growth
+    /// of writes are booked at once, before they are allocated, and what a
+    /// write booked stays until a count has seen its rows. Only the caches grow
+    /// without booking, each up to its share. So one caller counts again every
+    /// 10 ms while the others go on, and all wait once 100 ms have passed.
+    pub(super) fn last_count_will_do(&self, bytes: u64) -> bool {
+        const COUNT_AGAIN: Duration = Duration::from_millis(10);
+        const TOO_OLD: Duration = Duration::from_millis(100);
+        if !self.memory_accounting().has_plenty_of_room(bytes) {
+            return false;
+        }
+        let last = &self.inner.memory_count;
+        if last.is_younger_than(COUNT_AGAIN) {
+            return true;
+        }
+        if !last.is_younger_than(TOO_OLD) {
+            return false;
+        }
+        if let Some(_counting) = last.counting.try_lock() {
+            if !last.is_younger_than(COUNT_AGAIN) {
+                self.count_memory();
+                return self.memory_accounting().has_plenty_of_room(bytes);
+            }
+        }
+        true
+    }
+
+    /// Nobody can count until the answer is dropped. The last count stays
+    /// recent for the test, however slow the machine is.
+    #[cfg(test)]
+    pub(super) fn hold_the_memory_count_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
+        let last = &self.inner.memory_count;
+        let counting = last.counting.lock();
+        last.began.store(last.now() + 3_600_000, Ordering::Release);
+        counting
+    }
+
+    /// Whether the last count is still exact: no write is booked and no pool
+    /// has changed.
+    pub(super) fn nothing_changed_since_last_count(&self) -> bool {
+        if self
+            .inner
+            .accounting_has_pending_reservations
+            .load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let last = self
+            .inner
+            .last_accounting_fingerprint
+            .load(Ordering::Acquire);
+        last != 0 && last == self.accounting_state_fingerprint()
+    }
+
     /// Sample every governed pool and store its footprint into the shared
     /// accounting. Called before the `red.stats` budget section is rendered.
     ///
     /// Samples store/segment inventories without scanning entity payloads.
     /// Maintenance publication can delay a sample. Output admission must call
     /// this outside storage callbacks and use the short ledger during a scan.
+    ///
+    /// Callers that wait together share a count: one that began after a caller
+    /// asked is as fresh as its own would be.
     pub fn refresh_memory_accounting(&self) {
-        let mut reservations = self.inner.memory_reservations.lock();
-        self.refresh_memory_accounting_with_reservations(&mut reservations);
+        let last = &self.inner.memory_count;
+        let asked = last.counts.load(Ordering::Acquire);
+        let _counting = last.counting.lock();
+        if last.counts.load(Ordering::Acquire) == asked {
+            self.count_memory();
+        }
     }
 
     /// Lock-free atomic fingerprint of every non-query storage/cache pool.
@@ -43,7 +146,6 @@ impl RedDBRuntime {
     /// pending, the last exact accounting sample is guaranteed still valid.
     #[inline]
     pub(super) fn accounting_state_fingerprint(&self) -> u64 {
-        use std::sync::atomic::Ordering;
         let store = self.db().store();
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, v: u64| {
@@ -67,18 +169,23 @@ impl RedDBRuntime {
         }
     }
 
-    /// Caller holds the reservation mutex across sampling and publication. A
-    /// completed guard cannot return headroom until this sample sees its writes;
-    /// an older sampler cannot overwrite this sample after headroom is returned.
-    pub(super) fn refresh_memory_accounting_with_reservations(
-        &self,
-        reservations: &mut super::memory_admission::MemoryReservations,
-    ) {
-        use std::sync::atomic::Ordering;
-        #[cfg(test)]
-        {
-            reservations.samples += 1;
-        }
+    /// Caller holds the lock of `memory_count`, so an older count cannot
+    /// overwrite this one. A reservation returns its headroom only if it was
+    /// completed before the count began: only then the count has surely seen
+    /// its writes. Writers book and complete meanwhile, without waiting.
+    fn count_memory(&self) {
+        let last = &self.inner.memory_count;
+        let began = last.now();
+        last.counts.fetch_add(1, Ordering::AcqRel);
+        let seen_bytes = {
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut reservations = self.inner.memory_reservations.lock();
+            #[cfg(test)]
+            {
+                reservations.samples += 1;
+            }
+            reservations.completed_bytes
+        };
         let fingerprint_before = self.accounting_state_fingerprint();
         let accounting = self.memory_accounting();
         let store = self.db().store();
@@ -102,12 +209,13 @@ impl RedDBRuntime {
         // and retain no live WAL buffer between mutations.
         accounting.report(MemoryPool::WalBuffers, store.wal_buffer_bytes_in_use());
         accounting.observe_total_used(accounting.total_used_bytes());
+        let mut reservations = self.inner.memory_reservations.lock();
         assert!(
             reservations.completed_bytes <= reservations.reserved_bytes,
             "invariant: only completed reservations can be reconciled"
         );
-        reservations.reserved_bytes -= reservations.completed_bytes;
-        reservations.completed_bytes = 0;
+        reservations.reserved_bytes -= seen_bytes;
+        reservations.completed_bytes -= seen_bytes;
         let non_query = crate::storage::memory_pools::MEMORY_POOLS
             .iter()
             .filter(|pool| **pool != MemoryPool::QueryBuffers)
@@ -117,6 +225,7 @@ impl RedDBRuntime {
         self.inner
             .accounting_has_pending_reservations
             .store(reservations.reserved_bytes != 0, Ordering::Release);
+        drop(reservations);
         let fingerprint_after = self.accounting_state_fingerprint();
         let published = if fingerprint_before == fingerprint_after {
             fingerprint_after
@@ -126,5 +235,6 @@ impl RedDBRuntime {
         self.inner
             .last_accounting_fingerprint
             .store(published, Ordering::Release);
+        last.began.store(began, Ordering::Release);
     }
 }
