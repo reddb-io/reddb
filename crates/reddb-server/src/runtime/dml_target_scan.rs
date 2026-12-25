@@ -113,6 +113,23 @@ fn integer_range<'a>(filter: &'a Filter, table: &str) -> Option<(&'a str, RangeI
     }
 }
 
+/// How often a search over a key range starts again because a version went
+/// away between the index and the row.
+const KEY_RANGE_ATTEMPTS: usize = 3;
+/// How long it waits for the writer of one row. A statement of its own ends
+/// well inside this; for a transaction that does not, the general search
+/// answers.
+const KEY_RANGE_WRITER_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What the versions that an index names for a key range lead to.
+enum KeyRangeRows {
+    Found(Vec<EntityId>),
+    /// A version went away after the index named it: another one is listed
+    /// under its key now.
+    Again,
+    Unknown,
+}
+
 impl<'a> DmlTargetScan<'a> {
     pub(super) fn new(
         runtime: &'a RedDBRuntime,
@@ -747,6 +764,137 @@ impl<'a> DmlTargetScan<'a> {
             combined.dedup();
         }
         Ok(Some(combined.into()))
+    }
+
+    /// The rows of an autocommit `UPDATE` whose `WHERE` is a range of integer
+    /// primary keys, found over their keys while others write to the table.
+    ///
+    /// A general search trusts an index only while nobody writes: an entry can
+    /// already name a version that the snapshot does not show, or still name
+    /// one that was replaced. Here both are enough. The key of a row does not
+    /// change while the caller holds the table open, some version of each row is
+    /// always listed under its key, and the caller reads and tests each row again
+    /// under its lock, by the identity that all its versions share. So a row
+    /// that is chosen once too often is dropped there, and only an `INSERT` that
+    /// the snapshot does not show is left out here.
+    ///
+    /// `None` when the general search has to answer.
+    pub(super) fn key_range_targets(&self) -> RedDBResult<Option<Vec<EntityId>>> {
+        let Some(filter) = self.filter else {
+            return Ok(None);
+        };
+        let db = self.runtime.db();
+        let store = db.store();
+        let Some(manager) = store.get_collection(self.table) else {
+            return Ok(None);
+        };
+        let index_store = self.runtime.index_store_ref();
+        if integer_range(filter, self.table).is_none()
+            || !manager.has_backing()
+            || self.runtime.vcs_is_versioned(self.table)?
+            || !query_exec::runtime_indexes_queryable(self.table, index_store)
+            || db.collection_has_timed_visibility(self.table)
+            || super::function_budget::stored_function_active()
+        {
+            return Ok(None);
+        }
+        let Some(statement) = crate::runtime::impl_core::capture_current_snapshot() else {
+            return Ok(None);
+        };
+        if statement.branch.is_some()
+            || statement.serializable_reader.is_some()
+            || !statement.own_xids.is_empty()
+            || statement.manager.replays_changes()
+        {
+            return Ok(None);
+        }
+        for _ in 0..KEY_RANGE_ATTEMPTS {
+            let snapshot = crate::runtime::impl_core::SnapshotContext {
+                snapshot: statement.manager.fresh_read_snapshot(),
+                manager: std::sync::Arc::clone(&statement.manager),
+                branch: None,
+                own_xids: Default::default(),
+                requires_index_fallback: false,
+                hidden_writers_only: false,
+                serializable_reader: None,
+            };
+            if !index_store.await_insert_publications(self.table, Some(&snapshot.snapshot)) {
+                return Ok(None);
+            }
+            let Some(candidates) = self.try_integer_primary_key_range(filter, manager.count())?
+            else {
+                return Ok(None);
+            };
+            match self.rows_of_key_candidates(&store, &manager, &snapshot, &candidates)? {
+                KeyRangeRows::Found(ids) => return Ok(Some(ids)),
+                KeyRangeRows::Again => {}
+                KeyRangeRows::Unknown => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn rows_of_key_candidates(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::SegmentManager,
+        snapshot: &crate::runtime::impl_core::SnapshotContext,
+        candidates: &[EntityId],
+    ) -> RedDBResult<KeyRangeRows> {
+        // Whether the snapshot shows that the version was written, whoever has
+        // replaced or deleted it since.
+        let written = |entity: &crate::storage::UnifiedEntity| {
+            let mut entity = entity.clone();
+            entity.set_xmax(0);
+            self.candidate_visible(Some(snapshot), &entity)
+        };
+        let mut ids = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            super::query_budget::charge(1)?;
+            let Some(entity) = manager.try_get(*id, usize::MAX)? else {
+                return Ok(KeyRangeRows::Again);
+            };
+            if !self.matches_update_target(&entity)
+                || crate::runtime::ai::moderation::entity_moderation_hidden(&entity)
+            {
+                continue;
+            }
+            if self.candidate_visible(Some(snapshot), &entity) {
+                ids.push(*id);
+                continue;
+            }
+            let row = entity.logical_id();
+            // The version that its writer has put in place of the one that the
+            // snapshot shows.
+            let latest = if entity.xmax != 0 && written(&entity) {
+                // Without a hint only a walk of the table finds it, or finds
+                // that the row was deleted.
+                match store.try_live_table_row_head(self.table, row)? {
+                    Some(latest) => latest,
+                    None => return Ok(KeyRangeRows::Unknown),
+                }
+            } else if row != entity.id
+                && manager
+                    .try_get(row, usize::MAX)?
+                    .is_none_or(|first| written(&first))
+            {
+                entity
+            } else {
+                // Added after the snapshot.
+                continue;
+            };
+            // A version whose writer rolls back disappears, and then the row
+            // would have to be looked for under its lock.
+            let writers = &snapshot.manager;
+            if !writers.await_finished(latest.xmin, KEY_RANGE_WRITER_WAIT) {
+                return Ok(KeyRangeRows::Unknown);
+            }
+            if writers.is_aborted(latest.xmin) {
+                return Ok(KeyRangeRows::Again);
+            }
+            ids.push(latest.id);
+        }
+        Ok(KeyRangeRows::Found(ids))
     }
 
     fn try_integer_primary_key_range(
