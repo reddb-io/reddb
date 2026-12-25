@@ -838,6 +838,10 @@ impl RedDBRuntime {
         let id = store
             .insert_auto(SKETCHES_STATE_COLLECTION, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        #[cfg(test)]
+        if recovery_tests::STOP_BEFORE_THE_RECORD.with(|stop| stop.get()) {
+            return Ok(());
+        }
         self.cdc_emit(
             crate::replication::cdc::ChangeOperation::Insert,
             SKETCHES_STATE_COLLECTION,
@@ -2367,6 +2371,80 @@ fn probabilistic_projection_form(projection: &ProbabilisticReadProjection) -> &'
 #[cfg(test)]
 mod recovery_tests {
     use crate::{RedDBOptions, RedDBRuntime};
+
+    thread_local! {
+        pub(super) static STOP_BEFORE_THE_RECORD: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn main_after_a_kill_between_row_and_record() {
+        use crate::replication::cdc::ChangeRecord;
+        use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
+        let directories = [(); 2].map(|_| tempfile::tempdir().expect("directory"));
+        let options_in = |directory: &tempfile::TempDir| {
+            RedDBOptions::persistent(directory.path().join("data.rdb"))
+                .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("profile")
+        };
+        let options = options_in(&directories[0])
+            .with_replication(crate::replication::ReplicationConfig::primary());
+        let open = || RedDBRuntime::with_options(options.clone()).expect("primary");
+        let open_replica = || {
+            let options = options_in(&directories[1]).with_background_work(false);
+            let runtime = RedDBRuntime::with_options(options).expect("replica");
+            let primary_addr = "127.0.0.1:1".to_string();
+            let role = crate::replication::ReplicationRole::Replica { primary_addr };
+            runtime.write_gate().set_role(role);
+            runtime
+        };
+        let follow = |primary: &RedDBRuntime, replica: &RedDBRuntime| {
+            let applier = LogicalChangeApplier::new(0);
+            let log = primary.primary_replication().expect("primary");
+            for (_, bytes) in log.wal_buffer.read_since(0, usize::MAX) {
+                let change = ChangeRecord::decode(&bytes).expect("record");
+                applier
+                    .apply(&replica.db(), &change, ApplyMode::Replica)
+                    .expect("apply");
+                super::super::impl_replica_loop::sync_replicated_change_aux_state(replica, &change);
+            }
+        };
+        let count = |runtime: &RedDBRuntime| match runtime
+            .execute_query("SKETCH COUNT frequencies 'red'")
+        {
+            Ok(answer) => answer.result.records[0]
+                .get("estimate")
+                .expect("estimate")
+                .display_string(),
+            Err(error) => error.to_string(),
+        };
+        let primary = open();
+        let replica = open_replica();
+        for sql in [
+            "CREATE SKETCH frequencies",
+            "SKETCH ADD frequencies 'red' 1",
+        ] {
+            primary.execute_query(sql).expect(sql);
+        }
+        STOP_BEFORE_THE_RECORD.with(|stop| stop.set(true));
+        primary
+            .execute_query("SKETCH ADD frequencies 'red' 5")
+            .expect("add");
+        STOP_BEFORE_THE_RECORD.with(|stop| stop.set(false));
+        follow(&primary, &replica);
+        let mut seen = vec![("replica, running", count(&replica))];
+        drop(primary);
+        drop(replica);
+        let replica = open_replica();
+        seen.push(("replica, started again", count(&replica)));
+        let primary = open();
+        seen.push(("primary, started again", count(&primary)));
+        primary.checkpoint().expect("checkpoint");
+        follow(&primary, &replica);
+        seen.push(("replica, after the checkpoint", count(&replica)));
+        // The answers are the result of this test.
+        panic!("MAIN: {seen:?}");
+    }
 
     #[test]
     fn probabilistic_checkpoint_serializes_concurrent_mutations() {
