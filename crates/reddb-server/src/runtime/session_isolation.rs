@@ -1,5 +1,5 @@
-//! `SET`, `SHOW` and `RESET` of the isolation level for the transactions that a
-//! connection begins without naming one.
+//! `SET`, `SHOW` and `RESET` of what a transaction begins with, its isolation
+//! level and access mode, and `SET TRANSACTION` for the open one.
 
 use super::execution_context::current_connection_id;
 use super::request_connection::is_request_connection;
@@ -7,17 +7,31 @@ use super::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::transaction::IsolationLevel;
 use crate::{RedDBError, RedDBResult};
+use reddb_engine::transaction::state::CharacteristicsError;
 use reddb_rql::{Lexer, Token};
 use reddb_types::Value;
 
 const DEFAULT_LEVEL: &str = "default_transaction_isolation";
 const CURRENT_LEVEL: &str = "transaction_isolation";
+const DEFAULT_ACCESS: &str = "default_transaction_read_only";
+const CURRENT_ACCESS: &str = "transaction_read_only";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IsolationCommand {
     /// `None` is `DEFAULT` or `RESET`.
     Choose {
         level: Option<IsolationLevel>,
+        local: bool,
+    },
+    /// Change the open transaction. `None` keeps what it has.
+    Open {
+        level: Option<IsolationLevel>,
+        read_only: Option<bool>,
+    },
+    /// Whether the connection can write. `None` is what it began with. Only a
+    /// PostgreSQL connection has this setting.
+    ReadOnlySession {
+        read_only: Option<bool>,
         local: bool,
     },
     ShowDefault,
@@ -31,7 +45,10 @@ impl IsolationCommand {
         match self {
             Self::ShowDefault => Some(DEFAULT_LEVEL),
             Self::ShowCurrent => Some(CURRENT_LEVEL),
-            Self::Choose { .. } | Self::ResetAll => None,
+            Self::Choose { .. }
+            | Self::Open { .. }
+            | Self::ReadOnlySession { .. }
+            | Self::ResetAll => None,
         }
     }
 }
@@ -48,6 +65,10 @@ pub(crate) fn level_name(level: IsolationLevel) -> &'static str {
 
 /// The level with this name, in the words that `BEGIN ISOLATION LEVEL` takes.
 pub(crate) fn parse_level(name: &str) -> RedDBResult<IsolationLevel> {
+    parse_level_of(DEFAULT_LEVEL, name)
+}
+
+fn parse_level_of(parameter: &str, name: &str) -> RedDBResult<IsolationLevel> {
     let words: Vec<_> = name.split_ascii_whitespace().collect();
     match words.join(" ").to_ascii_lowercase().as_str() {
         "read uncommitted" => Ok(IsolationLevel::ReadUncommitted),
@@ -55,7 +76,7 @@ pub(crate) fn parse_level(name: &str) -> RedDBResult<IsolationLevel> {
         "repeatable read" | "snapshot" => Ok(IsolationLevel::SnapshotIsolation),
         "serializable" => Ok(IsolationLevel::Serializable),
         _ => Err(RedDBError::Query(format!(
-            "invalid value for parameter \"{DEFAULT_LEVEL}\": \"{name}\". Use 'read uncommitted', \
+            "invalid value for parameter \"{parameter}\": \"{name}\". Use 'read uncommitted', \
              'read committed', 'repeatable read' or 'serializable'"
         ))),
     }
@@ -97,14 +118,26 @@ pub(crate) fn parse_isolation_command(query: &str) -> RedDBResult<Option<Isolati
                 level: None,
                 local: false,
             })
+        } else if is(&words, &[DEFAULT_ACCESS]) {
+            Some(IsolationCommand::ReadOnlySession {
+                read_only: None,
+                local: false,
+            })
         } else if is(&words, &["ALL"]) {
             Some(IsolationCommand::ResetAll)
         } else {
             None
         });
     }
-    if starts(&words, &["SESSION", "CHARACTERISTICS", "AS", "TRANSACTION"]) {
-        return session_characteristics(&words[4..]);
+    if starts(&words, &["SESSION", "CHARACTERISTICS"]) {
+        if !starts(&words, &["SESSION", "CHARACTERISTICS", "AS", "TRANSACTION"]) {
+            return Err(syntax("SET SESSION CHARACTERISTICS"));
+        }
+        return session_characteristics(&words[4..]).map(Some);
+    }
+    if starts(&words, &["TRANSACTION"]) {
+        let (level, read_only) = modes(&words[1..], "SET TRANSACTION")?;
+        return Ok(Some(IsolationCommand::Open { level, read_only }));
     }
     let local = starts(&words, &["LOCAL"]);
     let words = if local || starts(&words, &["SESSION"]) {
@@ -115,18 +148,52 @@ pub(crate) fn parse_isolation_command(query: &str) -> RedDBResult<Option<Isolati
     let [name, separator, value @ ..] = words else {
         return Ok(None);
     };
-    if !name.eq_ignore_ascii_case(DEFAULT_LEVEL)
-        || !(*separator == "=" || separator.eq_ignore_ascii_case("TO"))
-    {
+    let Some(name) = [DEFAULT_LEVEL, CURRENT_LEVEL, DEFAULT_ACCESS, CURRENT_ACCESS]
+        .into_iter()
+        .find(|known| name.eq_ignore_ascii_case(known))
+    else {
         return Ok(None);
+    };
+    if !(*separator == "=" || separator.eq_ignore_ascii_case("TO")) {
+        return Err(syntax(&format!("SET {name}")));
     }
     let value = value.join(" ");
-    let level = if value.eq_ignore_ascii_case("DEFAULT") {
-        None
-    } else {
-        Some(parse_level(&value)?)
-    };
-    Ok(Some(IsolationCommand::Choose { level, local }))
+    let default = value.eq_ignore_ascii_case("DEFAULT");
+    Ok(Some(match name {
+        DEFAULT_LEVEL if default => IsolationCommand::Choose { level: None, local },
+        DEFAULT_LEVEL => IsolationCommand::Choose {
+            level: Some(parse_level(&value)?),
+            local,
+        },
+        DEFAULT_ACCESS => IsolationCommand::ReadOnlySession {
+            read_only: (!default)
+                .then(|| parse_switch(DEFAULT_ACCESS, &value))
+                .transpose()?,
+            local,
+        },
+        CURRENT_LEVEL => IsolationCommand::Open {
+            level: Some(parse_level_of(CURRENT_LEVEL, &value)?),
+            read_only: None,
+        },
+        _ => IsolationCommand::Open {
+            level: None,
+            read_only: Some(parse_switch(CURRENT_ACCESS, &value)?),
+        },
+    }))
+}
+
+fn syntax(command: &str) -> RedDBError {
+    RedDBError::Query(format!("invalid {command} command"))
+}
+
+fn parse_switch(name: &str, value: &str) -> RedDBResult<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(RedDBError::Query(format!(
+            "invalid value for parameter \"{name}\": \"{value}\". Use on or off"
+        ))),
+    }
 }
 
 fn starts(words: &[&str], expected: &[&str]) -> bool {
@@ -141,36 +208,72 @@ fn is(words: &[&str], expected: &[&str]) -> bool {
     words.len() == expected.len() && starts(words, expected)
 }
 
-/// What follows `SET SESSION CHARACTERISTICS AS TRANSACTION`. Without a level
-/// it is not for this module.
-fn session_characteristics(modes: &[&str]) -> RedDBResult<Option<IsolationCommand>> {
-    let modes: Vec<&str> = modes.iter().copied().filter(|word| *word != ",").collect();
-    let Some(start) =
-        (0..modes.len()).find(|&start| starts(&modes[start..], &["ISOLATION", "LEVEL"]))
-    else {
-        return Ok(None);
-    };
-    let level = &modes[start + 2..];
-    let length = if starts(level, &["SERIALIZABLE"]) || starts(level, &["SNAPSHOT"]) {
-        1
-    } else {
-        level.len().min(2)
-    };
-    let (level, after) = level.split_at(length);
-    let level = parse_level(&level.join(" "))?;
-    for rest in [&modes[..start], after] {
+/// What follows `SET SESSION CHARACTERISTICS AS TRANSACTION`.
+fn session_characteristics(words: &[&str]) -> RedDBResult<IsolationCommand> {
+    let command = "SET SESSION CHARACTERISTICS";
+    match modes(words, command)? {
+        (None, None) => Err(syntax(command)),
+        (None, read_only) => Ok(IsolationCommand::ReadOnlySession {
+            read_only,
+            local: false,
+        }),
         // Every transaction is `READ WRITE` unless its session says otherwise.
-        if !rest.is_empty() && !is(rest, &["READ", "WRITE"]) {
+        (level, None | Some(false)) => Ok(IsolationCommand::Choose {
+            level,
+            local: false,
+        }),
+        (Some(_), Some(true)) => Err(RedDBError::Query(format!(
+            "{command} does not support READ ONLY together with ISOLATION LEVEL. Send two \
+             statements"
+        ))),
+    }
+}
+
+/// The modes of a transaction, in any order and with or without commas. The
+/// last one of each kind counts.
+fn modes(words: &[&str], command: &str) -> RedDBResult<(Option<IsolationLevel>, Option<bool>)> {
+    let (mut level, mut read_only, mut found) = (None, None, false);
+    let mut rest = words;
+    while !rest.is_empty() {
+        rest = if let Some(name) = after(rest, &["ISOLATION", "LEVEL"]) {
+            let length = if starts(name, &["SERIALIZABLE"]) || starts(name, &["SNAPSHOT"]) {
+                1
+            } else {
+                name.len().min(2)
+            };
+            let (name, rest) = name.split_at(length);
+            level = Some(parse_level_of(CURRENT_LEVEL, &name.join(" "))?);
+            rest
+        } else if let Some(rest) = after(rest, &["READ", "ONLY"]) {
+            read_only = Some(true);
+            rest
+        } else if let Some(rest) = after(rest, &["READ", "WRITE"]) {
+            read_only = Some(false);
+            rest
+        } else if let Some(rest) = after(rest, &["NOT", "DEFERRABLE"]) {
+            rest
+        } else {
             return Err(RedDBError::Query(format!(
-                "SET SESSION CHARACTERISTICS does not support {} together with ISOLATION LEVEL",
+                "{command} does not support {}",
                 rest.join(" ")
             )));
+        };
+        found = true;
+        if let [",", more @ ..] = rest {
+            if more.is_empty() {
+                return Err(syntax(command));
+            }
+            rest = more;
         }
     }
-    Ok(Some(IsolationCommand::Choose {
-        level: Some(level),
-        local: false,
-    }))
+    if !found {
+        return Err(syntax(command));
+    }
+    Ok((level, read_only))
+}
+
+fn after<'a, 'b>(words: &'b [&'a str], expected: &[&str]) -> Option<&'b [&'a str]> {
+    starts(words, expected).then(|| &words[expected.len()..])
 }
 
 impl RedDBRuntime {
@@ -213,6 +316,9 @@ impl RedDBRuntime {
                 notice: None,
             });
         }
+        if let IsolationCommand::Open { level, read_only } = command {
+            return self.change_open_transaction(query, level, read_only);
+        }
         if is_request_connection(connection) {
             return Err(RedDBError::InvalidOperation(
                 "a session setting has no effect here: it ends with its connection, and each HTTP \
@@ -221,17 +327,27 @@ impl RedDBRuntime {
                     .to_string(),
             ));
         }
-        let IsolationCommand::Choose { level, local } = command else {
-            state.choose_isolation(connection, None);
-            // A login that belongs to a tenant keeps it.
-            if self.check_set_tenant_privilege(None).is_ok() {
-                super::execution_context::clear_current_tenant();
+        let (level, local) = match command {
+            IsolationCommand::Choose { level, local } => (level, local),
+            IsolationCommand::ReadOnlySession { .. } => {
+                return Err(RedDBError::InvalidOperation(
+                    "only a connection to the PostgreSQL port can be read-only. Send BEGIN READ \
+                     ONLY for one transaction"
+                        .to_string(),
+                ));
             }
-            return Ok(RuntimeQueryResult::ok_message(
-                query.to_string(),
-                "session settings reset",
-                "reset_settings",
-            ));
+            _ => {
+                state.choose_isolation(connection, None);
+                // A login that belongs to a tenant keeps it.
+                if self.check_set_tenant_privilege(None).is_ok() {
+                    super::execution_context::clear_current_tenant();
+                }
+                return Ok(RuntimeQueryResult::ok_message(
+                    query.to_string(),
+                    "session settings reset",
+                    "reset_settings",
+                ));
+            }
         };
         if !local {
             state.choose_isolation(connection, level);
@@ -253,6 +369,39 @@ impl RedDBRuntime {
             } else {
                 "set_setting"
             },
+        ))
+    }
+
+    /// `SET TRANSACTION`: as if the transaction had begun with these.
+    fn change_open_transaction(
+        &self,
+        query: &str,
+        level: Option<IsolationLevel>,
+        read_only: Option<bool>,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let state = &self.inner.transaction_state;
+        state
+            .set_characteristics(current_connection_id(), level, read_only)
+            .map_err(|error| {
+                RedDBError::Query(
+                    match error {
+                        CharacteristicsError::NoTransaction => {
+                            "SET TRANSACTION requires an active transaction"
+                        }
+                        CharacteristicsError::Used => {
+                            "SET TRANSACTION must be called before any query of the transaction"
+                        }
+                        CharacteristicsError::InSavepoint => {
+                            "SET TRANSACTION must not be called after SAVEPOINT"
+                        }
+                    }
+                    .to_string(),
+                )
+            })?;
+        Ok(RuntimeQueryResult::ok_message(
+            query.to_string(),
+            "transaction changed",
+            "set_setting",
         ))
     }
 }
@@ -384,6 +533,69 @@ mod tests {
         set_current_connection_id(0);
     }
 
+    /// Two transactions read both rows and each changes another one. As
+    /// `SERIALIZABLE` one of them must fail.
+    #[test]
+    fn set_transaction_changes_the_level_of_the_open_transaction() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let run = |connection: u64, sql: &str| {
+            set_current_connection_id(connection);
+            runtime.execute_query(sql).map(|_| ())
+        };
+        let (first, second) = (1_069_001, 1_069_002);
+        run(
+            first,
+            "CREATE TABLE duty (id INTEGER PRIMARY KEY, n INTEGER)",
+        )
+        .expect("table");
+        run(first, "INSERT INTO duty (id, n) VALUES (1, 1), (2, 1)").expect("rows");
+        for (level, both) in [("REPEATABLE READ", true), ("SERIALIZABLE", false)] {
+            for connection in [first, second] {
+                run(connection, "BEGIN").expect("begin");
+                let set = format!("SET TRANSACTION ISOLATION LEVEL {level}");
+                run(connection, &set).expect(&set);
+                run(connection, "SELECT id, n FROM duty").expect("read");
+            }
+            run(first, "UPDATE duty SET n = 2 WHERE id = 1").expect("first");
+            run(second, "UPDATE duty SET n = 2 WHERE id = 2").expect("second");
+            let done = [run(first, "COMMIT").is_ok(), run(second, "COMMIT").is_ok()];
+            assert_eq!(done == [true, true], both, "{level}: {done:?}");
+            for connection in [first, second] {
+                let _ = run(connection, "ROLLBACK");
+            }
+        }
+        set_current_connection_id(0);
+    }
+
+    #[test]
+    fn a_setting_without_effect_is_an_error() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        set_current_connection_id(1_069_003);
+        for sql in [
+            // No transaction.
+            "SET TRANSACTION READ ONLY",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET transaction_read_only = on",
+            // Only for the PostgreSQL port.
+            "SET default_transaction_read_only = on",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+            // Not known.
+            "SET TRANSACTION",
+            "SET TRANSACTION READ",
+            "SET TRANSACTION READ ONLY,",
+            "SET TRANSACTION DEFERRABLE",
+            "SET TRANSACTION SNAPSHOT '1'",
+            "SET SESSION CHARACTERISTICS READ ONLY",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION NOT DEFERRABLE",
+            "SET transaction_read_only = perhaps",
+            "SET transaction_isolation 'serializable'",
+        ] {
+            runtime.execute_query(sql).expect_err(sql);
+        }
+        runtime.end_connection(1_069_003);
+        set_current_connection_id(0);
+    }
+
     #[test]
     fn a_request_without_a_session_refuses_the_setting() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -401,9 +613,8 @@ mod tests {
         for sql in [
             "SET CONFIG red.transaction_isolation = 'x'",
             "SET TENANT 'default_transaction_isolation'",
-            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
-            "SET default_transaction_read_only = on",
+            "SET TRANSACTIONS = 'x'",
+            "SET CONFIG red.transaction_read_only = 'on'",
             "SHOW CONFIG default_transaction_isolation",
             "SHOW TABLES",
             "RESET TENANT",

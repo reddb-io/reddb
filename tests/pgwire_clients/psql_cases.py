@@ -292,6 +292,64 @@ CASES = [
     ("session_isolation_level_wrong_value", """
         SET default_transaction_isolation = 'chaos';
     """, "22023"),
+    ("read_only_session", """
+        SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+        SHOW default_transaction_read_only;
+        BEGIN;
+        SHOW transaction_read_only;
+        COMMIT;
+        SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;
+        SHOW default_transaction_read_only;
+        CREATE TABLE matrix_session_write (id INTEGER PRIMARY KEY);
+        INSERT INTO matrix_session_write VALUES (1);
+        SELECT id FROM matrix_session_write;
+    """),
+    ("read_only_session_insert", """
+        CREATE TABLE matrix_session_insert (id INTEGER PRIMARY KEY);
+        SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+        INSERT INTO matrix_session_insert VALUES (1);
+    """, "25006"),
+    ("set_transaction_modes", """
+        BEGIN;
+        SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY;
+        SHOW transaction_isolation;
+        SHOW transaction_read_only;
+        COMMIT;
+        BEGIN;
+        SET LOCAL transaction_isolation = 'read committed';
+        SHOW transaction_isolation;
+        SELECT 1 AS used;
+        SET TRANSACTION READ ONLY;
+        SHOW transaction_read_only;
+        COMMIT;
+        SHOW transaction_read_only;
+    """),
+    ("read_only_set_transaction_insert", """
+        CREATE TABLE matrix_set_insert (id INTEGER PRIMARY KEY);
+        BEGIN;
+        SET TRANSACTION READ ONLY;
+        INSERT INTO matrix_set_insert VALUES (1);
+    """, "25006"),
+    ("set_transaction_isolation_after_a_query", """
+        BEGIN;
+        SELECT 1 AS used;
+        SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+    """, "25001"),
+    ("read_only_set_transaction_back_after_a_query", """
+        BEGIN READ ONLY;
+        SELECT 1 AS used;
+        SET TRANSACTION READ WRITE;
+    """, "25001"),
+    ("session_isolation_level_savepoint", """
+        SET default_transaction_isolation = 'read committed';
+        BEGIN;
+        SAVEPOINT a;
+        SET default_transaction_isolation = 'serializable';
+        ROLLBACK TO SAVEPOINT a;
+        SHOW default_transaction_isolation;
+        COMMIT;
+        SHOW default_transaction_isolation;
+    """),
     ("read_only_transaction_insert", """
         CREATE TABLE matrix_snapshot_write (id INTEGER PRIMARY KEY);
         BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;

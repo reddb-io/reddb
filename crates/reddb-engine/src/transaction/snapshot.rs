@@ -7,7 +7,7 @@
 //! Moving this state into the shared engine does not itself provide durability.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::IsolationLevel;
@@ -84,6 +84,30 @@ pub struct TxnContext {
     /// separately from `savepoints` so their names are gone (cannot be
     /// rolled back or released again) while their xids remain trackable.
     pub released_sub_xids: Vec<Xid>,
+    pub(crate) used: UsedMark,
+}
+
+/// Whether a statement of the transaction asked for its snapshot or its number.
+/// Until then its isolation level can still change.
+#[derive(Debug, Default)]
+pub(crate) struct UsedMark(AtomicBool);
+
+impl UsedMark {
+    pub(crate) fn set(&self) {
+        if !self.get() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Clone for UsedMark {
+    fn clone(&self) -> Self {
+        Self(AtomicBool::new(self.get()))
+    }
 }
 
 impl TxnContext {
@@ -979,6 +1003,11 @@ impl SnapshotManager {
 
     pub fn begin_serializable(&self, xid: Xid) {
         self.state.write().serializable.entry(xid).or_default();
+    }
+
+    /// For a transaction that has read and written nothing.
+    pub(crate) fn leave_serializable(&self, xid: Xid) {
+        self.state.write().serializable.remove(&xid);
     }
 
     pub fn record_serializable_read(&self, reader: Xid, collection: &str, logical_id: EntityId) {
