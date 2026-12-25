@@ -234,6 +234,13 @@ impl<R: Read + Seek> WalFrames<R> {
         Some(self.waves?.last?.start)
     }
 
+    /// Where the last wave ends, if it has a mark. All its space was in the
+    /// file before it was written, so a file that ends earlier was cut later,
+    /// and the wave can have been confirmed.
+    pub fn last_wave_end(&self) -> Option<u64> {
+        Some(self.waves?.last?.end)
+    }
+
     pub fn reader_mut(&mut self) -> &mut R {
         &mut self.reader
     }
