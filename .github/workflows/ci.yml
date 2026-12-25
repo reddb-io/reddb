@@ -74,7 +74,8 @@ jobs:
       - run: git checkout -q "$EXCHANGE" && cargo fmt --all -- --check
       - run: cargo test --locked -p reddb-io-engine --lib -- staged btree page_proofs > engine.txt 2>&1 || { tail -40 engine.txt; exit 1; }
       - name: Build
-        run: cargo test --locked -p reddb-io-server --lib --no-run 2>&1 | grep -E -A14 "^(error|warning: unused)|Finished|Executable" | head -300; exit ${PIPESTATUS[0]}
+        run: |
+          cargo test --locked -p reddb-io-server --lib --no-run 2>&1 | grep -E -A14 "^(error|warning: unused)|Finished|Executable" | head -300; exit ${PIPESTATUS[0]}
         shell: bash
       - name: Statements beside the pieces, three times
         if: ${{ !cancelled() }}
