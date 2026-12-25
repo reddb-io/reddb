@@ -14,7 +14,8 @@ fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> crate::runtime::Runtime
 }
 
 /// What another connection finds in the queue: the kind of each event and the
-/// `id` of its row.
+/// `id` of its row. The event of an update of a table has only the changed
+/// columns.
 fn events(rt: &RedDBRuntime) -> Vec<String> {
     let found = run(rt, 2, "QUEUE PEEK q 100").result.records;
     found
@@ -25,6 +26,9 @@ fn events(rt: &RedDBRuntime) -> Vec<String> {
             };
             let event: JsonValue = crate::json::from_slice(bytes).expect("payload");
             let op = event.get("op").and_then(JsonValue::as_str).expect("op");
+            if op == "update" {
+                return op.to_string();
+            }
             let id = ["after", "before"].into_iter().find_map(|side| {
                 let row = event.get(side)?;
                 let id = row.get("id").or_else(|| row.get("body")?.get("id"))?;
@@ -84,7 +88,7 @@ fn insert(documents: bool, id: u64) -> String {
 fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
     for documents in [false, true] {
         let new = insert(documents, 9);
-        let cases: Vec<(Vec<&str>, Vec<&str>, usize)> = vec![
+        let mut cases: Vec<(Vec<&str>, Vec<&str>, usize)> = vec![
             (vec!["DELETE FROM t WHERE id = 1"], vec!["delete 1"], 1),
             (
                 vec!["DELETE FROM t"],
@@ -96,7 +100,7 @@ fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
                     "UPDATE t SET name = 'b' WHERE id = 2",
                     "DELETE FROM t WHERE id = 2",
                 ],
-                vec!["update 2", "delete 2"],
+                vec!["update", "delete 2"],
                 1,
             ),
             (
@@ -124,11 +128,6 @@ fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
                 1,
             ),
             (
-                vec!["DELETE FROM t USING other o WHERE t.id = o.id"],
-                vec!["delete 1"],
-                1,
-            ),
-            (
                 vec!["DELETE FROM t WHERE id = 2 RETURNING id"],
                 vec!["delete 2"],
                 1,
@@ -139,6 +138,15 @@ fn a_delete_in_a_transaction_sends_its_events_with_the_commit() {
                 1,
             ),
         ];
+        if !documents {
+            // The server refuses `t.id` here for documents, in and out of a
+            // transaction.
+            cases.push((
+                vec!["DELETE FROM t USING other o WHERE t.id = o.id"],
+                vec!["delete 1"],
+                1,
+            ));
+        }
         for (statements, expected, deleted) in cases {
             for end in ["COMMIT", "ROLLBACK"] {
                 let state = format!("documents={documents} {statements:?} {end}");
@@ -182,4 +190,50 @@ fn an_event_of_a_delete_in_a_transaction_survives_a_restart() {
     assert_eq!(events(&rt), ["delete 1"]);
     let left = run(&rt, 2, "SELECT id FROM t").result.records.len();
     assert_eq!(left, 2);
+}
+
+#[test]
+fn a_replica_gets_the_delete_and_its_event() {
+    let directory = tempfile::tempdir().expect("directory");
+    let open = |name: &str| RedDBOptions::persistent(directory.path().join(name));
+    let primary =
+        open("primary.rdb").with_replication(crate::replication::ReplicationConfig::primary());
+    let primary = RedDBRuntime::with_options(primary).expect("primary");
+    let replica = RedDBRuntime::with_options(open("replica.rdb")).expect("replica");
+    for rt in [&primary, &replica] {
+        run(rt, 2, "CREATE QUEUE q");
+        run(rt, 2, "CREATE TABLE t (id INT, name TEXT) WITH EVENTS TO q");
+    }
+    run(
+        &primary,
+        2,
+        "INSERT INTO t (id, name) VALUES (1, 'a'), (2, 'a') SUPPRESS EVENTS",
+    );
+    for (delete, end) in [(1, "ROLLBACK"), (2, "COMMIT")] {
+        run(&primary, 1, "BEGIN");
+        run(&primary, 1, &format!("DELETE FROM t WHERE id = {delete}"));
+        run(&primary, 1, end);
+    }
+    let plan = primary.primary_replica_file_plan().expect("file plan");
+    let records = reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1))
+        .expect("logical log")
+        .records;
+    let applier = crate::replication::logical::LogicalChangeApplier::new(0);
+    for record in records {
+        let change =
+            crate::replication::cdc::ChangeRecord::decode(&record.payload).expect("record");
+        applier
+            .apply(
+                replica.db().as_ref(),
+                &change,
+                crate::replication::logical::ApplyMode::Replica,
+            )
+            .expect("apply");
+    }
+    for rt in [&primary, &replica] {
+        let left = run(rt, 2, "SELECT id FROM t").result.records;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].get("id"), Some(&Value::Integer(1)));
+        assert_eq!(events(rt), ["delete 2"]);
+    }
 }
