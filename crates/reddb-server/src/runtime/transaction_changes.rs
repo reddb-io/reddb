@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use super::execution_context::current_connection_id;
-use super::RedDBRuntime;
+use super::{OpenXid, RedDBRuntime};
 use crate::replication::cdc::ChangeOperation;
 
 struct PendingChange {
@@ -69,7 +69,7 @@ impl RedDBRuntime {
         entity_kind: &str,
         ids: impl ExactSizeIterator<Item = u64>,
     ) -> Vec<u64> {
-        let Some(xid) = self.current_xid() else {
+        let Some(xid) = self.current_xid().map(OpenXid::for_bookkeeping) else {
             return self.inner.cdc.emit_batch_same_collection(
                 operation,
                 collection,
@@ -92,7 +92,7 @@ impl RedDBRuntime {
         id: u64,
         changed_columns: Option<Vec<String>>,
     ) -> u64 {
-        let Some(xid) = self.current_xid() else {
+        let Some(xid) = self.current_xid().map(OpenXid::for_bookkeeping) else {
             return self.inner.cdc.emit_with_columns(
                 operation,
                 collection,

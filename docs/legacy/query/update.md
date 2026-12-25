@@ -108,11 +108,32 @@ RETURNING rid, from_rid, to_rid, weight
 > [!WARNING]
 > Without a `WHERE` clause, all items in the selected target are updated.
 
+### Updating nullable values
+
+Use an ordinary assignment to keep a missing value unknown.
+
+```sql
+CREATE TABLE t (id INT, a INT, b INT, s TEXT, v TEXT);
+INSERT INTO t (id, a, b, s) VALUES (1, 7, 2, 'one'), (2, NULL, 2, NULL);
+INSERT INTO t (id) VALUES (3);
+UPDATE t SET v = a + 1 RETURNING id, v;
+```
+
+Row 1 stores `'8'` in the text column. Rows 2 and 3 store SQL `NULL`.
+The same expression gives `NULL` when a document lacks the field. A
+`NOT NULL` destination still rejects that result. A misspelled column
+in a table with a fixed schema is still an error.
+
+To count a missing value as zero, use `COALESCE(a, 0) + 1` in the same
+assignment. The values of `v` would be `'8'`, `'1'` and `'1'`.
+For text, see [Concatenating nullable values](scalar-functions.md#concatenating-nullable-values).
+For a constant or parameter, see [Converting a value before a write](insert.md#converting-a-value-before-a-write).
+
 ### Compound Assignment
 
-Compound assignment is equivalent to assigning from the pre-image field value.
-All right-hand sides in the same statement read the item state before the
-update starts.
+A short assignment such as `a += 1` requires an existing, non-null numeric
+value. It fails if `a` is `NULL`. Use `a = a + 1` to preserve `NULL`.
+All right-hand sides read the item as it was before the update.
 
 ```sql
 UPDATE accounts

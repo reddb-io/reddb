@@ -129,8 +129,10 @@ await insertAccounts(Array.from({ length: 5000 }, (_, i) => ({ id: i + 3, owner:
 
 ## Process jobs
 
-A queue gives each job to one worker. The worker confirms the job when your function ends. If the
-function throws an error, the job is delivered again.
+A `WORK` queue gives a job to one worker at a time. The worker sends an ACK when
+your function succeeds. If the function throws while the worker holds the lease,
+the worker sends a NACK with the current `delivery_id`. The server decides
+whether to deliver the job again.
 
 ```js
 await db.query('CREATE QUEUE emails_failed')
@@ -143,7 +145,10 @@ const worker = db.queue('emails').consumer({
   concurrency: 4,
   waitMs: 5000,
   async handleMessage(message) {
-    if (!message.payload.to) throw new Error('no address')
+    if (!message.payload.to) {
+      console.log('missing address, delivery', message.delivery_count)
+      throw new Error('no address')
+    }
     console.log('send an email to', message.payload.to)
   },
   onError(error, message) {
@@ -158,8 +163,11 @@ await db.queue('emails').push({ subject: 'Hello' })
 
 - **Write the function so that it can run twice for the same job.** After an error or a crash, a job
   can be delivered again.
-- **Jobs that keep failing go to `emails_failed`.** Look there from time to time. Without
-  `WITH DLQ`, they are deleted.
+- The job without an address fails on every delivery. With `MAX_ATTEMPTS 5` and a
+  successful NACK each time, expect the handler to log deliveries 1 through 5.
+  The log shows when the handler received the job. After the fifth NACK succeeds,
+  use `QUEUE PEEK emails_failed 2` to check that the payload appears once.
+  Without `WITH DLQ`, the fifth NACK drops the job.
 - `concurrency: 4` handles four jobs at the same time. Over `red://`, use `concurrency: 1`.
 - Give each worker its own `consumer` name. Use only letters, digits and `_`.
 - After a server restart, the HTTP worker in this example resumes automatically.

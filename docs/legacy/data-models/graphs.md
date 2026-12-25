@@ -2,11 +2,6 @@
 
 RedDB includes a first-class graph engine for nodes, edges, traversals, pathfinding, and analytics. The graph model is fully integrated with the query engine and shares the same storage layer as tables and vectors.
 
-> [!WARNING]
-> Don't create hundreds of graphs. With about 300 graphs that have edges, a server started with
-> `--role primary` can stop saving, and **after the next stop it doesn't start again**. See the
-> [known issue](../reference/limitations.md#known-issues).
-
 ## SQL First
 
 Graph usage in RedDB is not an afterthought. The query engine has graph-native commands, so the shortest explanation is with query examples:
@@ -367,11 +362,6 @@ Under ADR 0087, `CollectionModel::Graph` supports two typed profiles surfaced in
 
 - **`standard`** (`CREATE GRAPH <name>`): general property graph with nodes, directed weighted edges, traversals, pathfinding, and graph analytics.
 - **`tree`** (`CREATE TREE <name> IN <graph> ROOT LABEL <label> MAX_CHILDREN <n>`): hierarchical tree profile over the same graph storage core.
-
-> [!WARNING]
-> **Tree commands stop working after a restart** with the default or the `embedded` storage
-> preset. No data is lost. After each start, run two `UPDATE` statements before you use a
-> tree. See the [known issue](../reference/limitations.md#known-issues).
 
 Graph collections participate in Universal TTL (`WITH TTL` / `WITH EXPIRES AT`). When a `GraphNode` expires, the deadline sweeper automatically cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate. In cluster mode, sweeps run strictly on the Range Owner and replicate node + cascaded edge deletes to hot mirrors.
 

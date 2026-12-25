@@ -515,7 +515,7 @@ pub fn text_search_bm25_scoped(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let _row_policies =
         crate::runtime::rls_injection::admitted(runtime.prepare_read_policies(None));
-    let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
+    let snapshot = scope.snapshot_context(runtime);
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
     let store = runtime.inner.db.snapshot().store();
 
@@ -534,7 +534,7 @@ pub fn text_search_bm25_scoped(
                 scope,
                 &hit.collection,
                 &entity,
-                snap_ctx.as_ref(),
+                &snapshot,
                 &mut rls_cache,
             ) {
                 return None;
@@ -904,7 +904,7 @@ pub fn vector_search_scoped(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let _row_policies =
         crate::runtime::rls_injection::admitted(runtime.prepare_read_policies(None));
-    let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
+    let snapshot = scope.snapshot_context(runtime);
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
     let store = runtime.inner.db.snapshot().store();
     for collection in &candidates.collections {
@@ -926,7 +926,7 @@ pub fn vector_search_scoped(
                         scope,
                         collection,
                         &entity,
-                        snap_ctx.as_ref(),
+                        &snapshot,
                         &mut rls_cache,
                     ) {
                         continue;
@@ -1098,7 +1098,7 @@ pub fn filter_values(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let _row_policies =
         crate::runtime::rls_injection::admitted(runtime.prepare_read_policies(None));
-    let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
+    let snapshot = scope.snapshot_context(runtime);
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
     'collection: for collection in &candidates.collections {
@@ -1129,7 +1129,7 @@ pub fn filter_values(
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
-        for entity in manager.scan(snap_ctx.as_ref(), |_| true) {
+        for entity in manager.scan(Some(&snapshot), |_| true) {
             if !ask_scanned_entity_allowed(runtime, scope, collection, &entity, &mut rls_cache) {
                 continue;
             }
@@ -1160,7 +1160,7 @@ fn ask_entity_allowed(
     scope: &EffectiveScope,
     collection: &str,
     entity: &UnifiedEntity,
-    snap_ctx: Option<&crate::runtime::impl_core::SnapshotContext>,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
     rls_cache: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
 ) -> bool {
     if scope
@@ -1169,7 +1169,7 @@ fn ask_entity_allowed(
     {
         return false;
     }
-    runtime.search_entity_allowed(collection, entity, snap_ctx, rls_cache)
+    runtime.search_entity_allowed(collection, entity, snapshot, rls_cache)
 }
 
 fn ask_scanned_entity_allowed(

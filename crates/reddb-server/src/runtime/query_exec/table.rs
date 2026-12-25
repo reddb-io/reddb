@@ -21,7 +21,7 @@ use super::indexed_scan::{
 };
 use super::*;
 use crate::runtime::record_search::StoredRows;
-use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
+use crate::runtime::table_row_mvcc_resolver::{OtherRowVersions, TableRowMvccReadResolver};
 use crate::storage::unified::manager::SegmentScanStats;
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
@@ -982,6 +982,21 @@ fn visit_index_candidates(
     Ok(())
 }
 
+/// The rows that these index entries belong to. An entry whose version is gone
+/// stands for the row with its own id.
+fn rows_of_entries(
+    manager: &crate::storage::unified::SegmentManager,
+    ids: &[EntityId],
+    rows: Option<&[UnifiedEntity]>,
+) -> RedDBResult<roaring::RoaringTreemap> {
+    let mut wanted: roaring::RoaringTreemap = ids.iter().map(|id| id.raw()).collect();
+    visit_index_candidates(manager, ids, rows, |_, entity| {
+        wanted.insert(entity.logical_id().raw());
+        true
+    })?;
+    Ok(wanted)
+}
+
 fn indexed_table_records_from_rows(
     db: &RedDB,
     table: &str,
@@ -1015,6 +1030,7 @@ fn indexed_table_records_from_rows(
         None
     };
     let resolver = TableRowMvccReadResolver::current_statement();
+    let mut other_versions = OtherRowVersions::new(&resolver, &store, table);
     let mut records = Vec::with_capacity(entity_ids.len().min(limit));
     let mut seen_logical_ids = std::collections::HashSet::<EntityId>::new();
     let mut failure = None;
@@ -1120,7 +1136,17 @@ fn indexed_table_records_from_rows(
             }
             let logical_id = unresolved.or_else(|| (!found).then_some(*id));
             if let Some(logical_id) = logical_id {
-                let entity = resolver.try_resolve_logical_id(&store, table, logical_id)?;
+                let entity = other_versions.resolve(logical_id, |walks| {
+                    // The limit may need only a few entries: look a little
+                    // ahead, and further with each walk.
+                    let ahead = 1024usize.saturating_mul(8usize.saturating_pow(walks));
+                    let end = position.saturating_add(ahead).min(entity_ids.len());
+                    rows_of_entries(
+                        &manager,
+                        &entity_ids[position..end],
+                        rows.map(|rows| &rows[position..end]),
+                    )
+                })?;
                 if entity.is_none() && !found {
                     return Ok(None);
                 }
@@ -1172,11 +1198,17 @@ fn indexed_table_records_from_rows(
                 .map(|(position, _)| (position, entity_ids[position], true)),
         );
         unresolved.sort_unstable_by_key(|(position, _, _)| *position);
-        for (position, logical_id, missing_posting) in unresolved {
+        for &(position, logical_id, missing_posting) in &unresolved {
             if seen_logical_ids.contains(&logical_id) {
                 continue;
             }
-            let entity = resolver.try_resolve_logical_id(&store, table, logical_id)?;
+            let entity = other_versions.resolve(logical_id, |_| {
+                Ok(unresolved
+                    .iter()
+                    .filter(|(_, row, _)| !seen_logical_ids.contains(row))
+                    .map(|(_, row, _)| row.raw())
+                    .collect())
+            })?;
             if entity.is_none() && missing_posting {
                 return Ok(None);
             }
@@ -1592,15 +1624,16 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
         return execute_runtime_canonical_table_query_indexed(db, query, index_store);
     }
     let deadline = std::time::Instant::now() + TABLE_WRITERS_WAIT;
+    let mut writers_ended = true;
     loop {
         if let Some(result) = try_indexed_table_query(db, query, store, snapshot.clone()) {
             return result;
         }
         let now = std::time::Instant::now();
-        if now >= deadline {
+        if now >= deadline || !writers_ended {
             break;
         }
-        snapshot
+        writers_ended = snapshot
             .manager
             .await_real_writers_of(&query.table, deadline - now);
         snapshot.snapshot = snapshot.manager.fresh_read_snapshot();
@@ -1644,7 +1677,15 @@ fn try_indexed_table_query(
     {
         return None;
     }
+    #[cfg(test)]
+    index_store.mutation_test_hook(
+        &query.table,
+        crate::runtime::MutationTestPhase::IndexedReadChecked,
+    );
     let result = execute_runtime_canonical_table_query_inner(db, query, Some(index_store));
+    // The writers come last. An open transaction reports its first change of
+    // the table before it touches an index entry (`write_xid`), so a change
+    // that this read met is reported by now, whatever the generation says.
     if index_store.indexed_mutation_active_for(&query.table)
         || start != index_store.indexed_mutation_generation_for(&query.table)
         || snapshot_index_is_stale(&snapshot, &query.table)
@@ -5825,6 +5866,66 @@ mod tests {
     }
 
     #[test]
+    fn index_entries_of_deleted_rows_cost_one_walk_for_all() {
+        use crate::storage::unified::store::ROW_VERSION_WALKS;
+        let runtime = rt();
+        exec(
+            &runtime,
+            "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
+        );
+        exec(&runtime, "CREATE TABLE gone (id INTEGER, v INTEGER)");
+        exec(&runtime, "CREATE INDEX gone_v ON gone (v) USING BTREE");
+        let rows: Vec<String> = (0..600).map(|id| format!("({id}, {id})")).collect();
+        exec(
+            &runtime,
+            &format!("INSERT INTO gone (id, v) VALUES {}", rows.join(", ")),
+        );
+        // Two entries for one row, and both versions have ended.
+        exec(&runtime, "UPDATE gone SET v = v + 1000 WHERE id < 200");
+        exec(&runtime, "DELETE FROM gone WHERE id < 200");
+        exec(&runtime, "DELETE FROM gone WHERE id >= 200 AND id < 400");
+        // These rows live on under a value that one of the reads leaves out.
+        exec(
+            &runtime,
+            "UPDATE gone SET v = v + 2000 WHERE id >= 400 AND id < 500",
+        );
+        // What a start does: every stored version gets an entry.
+        runtime
+            .rebuild_runtime_indexes_for_table("gone")
+            .expect("rebuild");
+        let read = |sql: &str| {
+            runtime.invalidate_result_cache();
+            ROW_VERSION_WALKS.with(|walks| walks.set(0));
+            let result = runtime.execute_query(sql).expect("read");
+            let mut ids: Vec<i64> = result
+                .result
+                .records
+                .iter()
+                .map(|record| match record.get("id") {
+                    Some(Value::Integer(id)) => *id,
+                    other => panic!("id: {other:?}"),
+                })
+                .collect();
+            ids.sort_unstable();
+            (ids, ROW_VERSION_WALKS.with(|walks| walks.get()))
+        };
+        let live: Vec<i64> = (400..600).collect();
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000");
+        assert_eq!(ids, live);
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 1500");
+        assert_eq!(ids, live[100..]);
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 1000 AND v < 2000");
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000 LIMIT 150");
+        assert_eq!(ids.len(), 150);
+        assert!(ids.iter().all(|id| live.contains(id)), "{ids:?}");
+        assert!((1..=2).contains(&walks), "{walks} walks");
+    }
+
+    #[test]
     fn indexed_queries_follow_stale_mvcc_postings_to_the_visible_head() {
         let runtime = rt();
         for (table, method) in [("stale_hash", "HASH"), ("stale_btree", "BTREE")] {
@@ -6842,6 +6943,88 @@ mod tests {
         let rows = attempt().expect("retry should use the index").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
+    }
+
+    #[test]
+    fn b700_an_open_transaction_blocks_only_the_indexes_of_tables_it_changed() {
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INT, marker TEXT)",
+            "CREATE TABLE others (id INT, marker TEXT)",
+            "INSERT INTO items (id, marker) VALUES (1, 'match'), (2, 'none')",
+            "INSERT INTO others (id, marker) VALUES (1, 'match')",
+            "CREATE INDEX items_marker ON items (marker) USING HASH",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = {
+            let runtime = runtime.clone();
+            move |sql: &'static str| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    set_current_connection_id(7_001);
+                    exec(&runtime, sql);
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+            }
+        };
+        let sql = "SELECT * FROM items WHERE marker = 'match'";
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected a table query")
+        };
+        let db = runtime.db();
+        let store = runtime.index_store_ref();
+        let snapshot = || {
+            let (mut context, retention) = runtime.native_read_snapshot().unwrap();
+            let hides = context
+                .manager
+                .snapshot_hides_real_writers(&context.snapshot);
+            context.requires_index_fallback = hides;
+            context.hidden_writers_only = hides;
+            (context, retention)
+        };
+        let by_index = |context: &crate::runtime::impl_core::SnapshotContext| {
+            super::try_indexed_table_query(&db, &query, store, context.clone())
+                .map(|rows| rows.unwrap().len())
+        };
+        let rows = || runtime.execute_query(sql).unwrap().result.records.len();
+
+        transaction("BEGIN");
+        assert_eq!(by_index(&snapshot().0), Some(1), "nothing changed yet");
+        transaction("UPDATE others SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&snapshot().0), Some(1), "another table changed");
+
+        // The change comes after the snapshot and before the read.
+        let earlier = snapshot();
+        transaction("SAVEPOINT s");
+        transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), None);
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("ROLLBACK TO SAVEPOINT s");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), Some(1), "the change is undone");
+
+        // The change comes while the read runs.
+        let running = snapshot();
+        let change = std::sync::Mutex::new(Some(transaction.clone()));
+        *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
+            if table == "items" && phase == crate::runtime::MutationTestPhase::IndexedReadChecked {
+                if let Some(transaction) = change.lock().unwrap().take() {
+                    transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+                }
+            }
+        }));
+        assert_eq!(by_index(&running.0), None);
+        *store.mutation_hook.lock() = None;
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("COMMIT");
+        assert_eq!(rows(), 0);
+        assert_eq!(by_index(&snapshot().0), Some(0));
+        assert_eq!(by_index(&earlier.0), None, "it still sees the old value");
     }
 
     #[test]

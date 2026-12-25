@@ -233,11 +233,13 @@ impl BatchBuilder {
             if guarded {
                 return runtime
                     .with_versioned_graph_insert(|| {
-                        self.with_graph_xmin(
-                            runtime.current_xid().or_else(|| runtime.graph_insert_xid()),
-                        )
-                        .execute_inner()
-                        .map_err(crate::RedDBError::from)
+                        let mut transaction = None;
+                        for (collection, ..) in self.nodes.iter().chain(&self.edges) {
+                            transaction = runtime.write_xid(collection);
+                        }
+                        self.with_graph_xmin(transaction.or_else(|| runtime.graph_insert_xid()))
+                            .execute_inner()
+                            .map_err(crate::RedDBError::from)
                     })
                     .map_err(|error| DevXError::Storage(error.to_string()));
             }

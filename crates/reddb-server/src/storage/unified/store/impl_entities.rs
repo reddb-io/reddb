@@ -2233,6 +2233,17 @@ impl UnifiedStore {
         &self,
         collection: &str,
         logical_id: EntityId,
+        visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_version_of_rows(collection, |row| row == logical_id, visit)
+    }
+
+    /// Reads the collection once for the versions of all rows that `wanted`
+    /// accepts.
+    pub(crate) fn try_for_each_version_of_rows(
+        &self,
+        collection: &str,
+        wanted: impl Fn(EntityId) -> bool,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let Some(manager) = self.get_collection(collection) else {
@@ -2252,7 +2263,7 @@ impl UnifiedStore {
             let row = entity.logical_id();
             let live_elsewhere =
                 entity.id != row && entity.xmax == 0 && entity.branch_version().is_none();
-            if row != logical_id {
+            if !wanted(row) {
                 if live_elsewhere && walked.len() < SegmentManager::WALKED_LIVE_ROW_VERSIONS_MAX {
                     walked.push((row, entity.id));
                 }
@@ -2260,7 +2271,7 @@ impl UnifiedStore {
             }
             // The walk just paid for this; spare the next reader.
             if live_elsewhere {
-                manager.remember_live_row_version(logical_id, entity.id);
+                manager.remember_live_row_version(row, entity.id);
             }
             visit(entity)
         });
@@ -2375,6 +2386,28 @@ impl UnifiedStore {
             }
         }
         manager.try_hinted_live_row_version(logical_id, usize::MAX)
+    }
+
+    /// [`Self::try_live_table_row_head`] for a caller that already knows a
+    /// physical version of the row, usually from an index or a scan. `None`
+    /// when that version was replaced since; it needs no hint otherwise.
+    pub(crate) fn try_live_table_row_at(
+        &self,
+        collection: &str,
+        physical_id: EntityId,
+        logical_id: EntityId,
+    ) -> Result<Option<UnifiedEntity>, StoreError> {
+        if !self.vcs_never_used() {
+            return Ok(None);
+        }
+        Ok(self
+            .try_get(collection, physical_id, usize::MAX)?
+            .filter(|entity| {
+                matches!(entity.kind, EntityKind::TableRow { .. })
+                    && entity.logical_id() == logical_id
+                    && entity.xmax == 0
+                    && entity.branch_version().is_none()
+            }))
     }
 
     pub(crate) fn try_get_table_row_by_logical_id(

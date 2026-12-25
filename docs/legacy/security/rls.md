@@ -207,17 +207,12 @@ it, every statement on the protected table gives `403`.
   the policy, but every `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table then gives an
   error.
 
-Up to v1.62.23, a policy with `IN (SELECT ...)` hides every row of a table, a document
-collection or a time series, and refuses every `INSERT`. List the values there, or compare a
-column with `CURRENT_TENANT()` or `CURRENT_USER()`.
-
 The predicate evaluates against the entity's native fields —
 `metadata` for vectors, `payload` JSON for queue messages, `tags`
 for timeseries points. For nodes and edges, name the property
 directly, such as `owner`: with `properties.owner`, `MATCH` works but
-`SELECT` returns no rows. For vectors, a policy on `metadata` works with
-`VECTOR SEARCH`, but `SELECT * FROM articles` returns no rows. Dotted
-paths work on any of them (same resolver as
+`SELECT` returns no rows. Dotted paths work
+on any of them (same resolver as
 [Multi-Tenancy dotted paths](multi-tenancy.md#dotted-paths--json-native-tenancy)).
 
 Legacy `TABLE` policies on the same collection still apply to
@@ -285,10 +280,6 @@ point. [Serverless WAL archive and RPO](../deployment/serverless.md#wal-archive-
   the proposed row before publication. For a state transition such as
   `ready` to `claimed`, authorize both states and select the source state
   in the query. There is no separate `WITH CHECK` clause yet.
-- A `LEFT`, `RIGHT` or `FULL JOIN` with a table that has a policy can leave out the
-  rows without a match. See the
-  [known issues](../reference/limitations.md#known-issues) for a second statement
-  that finds them.
 - `BYPASSRLS` privilege for admin users is planned.
 
 ## See also

@@ -45,10 +45,36 @@ mod sorted_rows;
 mod through_index;
 use sorted_rows::SortedRows;
 
+/// The select list of a join has no window functions yet: they would all be
+/// NULL (B-885). Remove this check when they are computed.
+fn refuse_window_functions(query: &JoinQuery) -> RedDBResult<()> {
+    let mut found = query
+        .return_
+        .iter()
+        .any(|item| matches!(item, Projection::Window { .. }));
+    for item in &query.return_items {
+        if let SelectItem::Expr { expr, .. } = item {
+            visit_expr(expr, &mut |part| {
+                found |= matches!(part, Expr::WindowFunctionCall { .. });
+            });
+        }
+    }
+    if found {
+        return Err(RedDBError::Query(
+            "NOT_YET_SUPPORTED: a window function in the select list of a JOIN; write the \
+             JOIN in FROM (SELECT ... JOIN ...) AS q, and the window function in the SELECT \
+             around it"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<UnifiedResult> {
+    refuse_window_functions(query)?;
     let using_layout = join_using_layout(&runtime.inner.db.snapshot(), query)?;
     let records = execute_runtime_canonical_join_query(runtime, query)?;
     let effective_projections = effective_join_projections(query);

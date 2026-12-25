@@ -87,7 +87,7 @@ impl RedDBRuntime {
         };
         // Lock order remains topology, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
-        let active_xid = self.current_xid();
+        let active_xid = self.write_xid(collection);
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
         let published = self.primary_replication().is_some()
@@ -897,6 +897,7 @@ impl RedDBRuntime {
                         applied.entity.id,
                         &old_index_fields,
                         &new_index_fields,
+                        || self.snapshot_manager().is_active(applied.entity.xmin),
                     )
                     .map_err(crate::RedDBError::Internal)?;
             }
