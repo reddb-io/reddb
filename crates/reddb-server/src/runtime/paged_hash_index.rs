@@ -1621,7 +1621,18 @@ impl PagedHashIndex for RuntimeHashIndex {
                 Ok(Unfenced::Found(postings)) if postings.len() <= key_count - ids.len() => {
                     ids.extend(postings);
                 }
-                Ok(_) | Err(HashIndexError::ReadLimit { .. }) => return Ok(None),
+                other @ (Ok(_) | Err(HashIndexError::ReadLimit { .. })) => {
+                    let why = match other {
+                        Ok(Unfenced::Found(postings)) => format!("{} versions", postings.len()),
+                        Ok(_) => "not answered".to_string(),
+                        Err(_) => "read limit".to_string(),
+                    };
+                    tracing::info!(
+                        "B1016 range gave up: {why}, keys={key_count} found={}",
+                        ids.len()
+                    );
+                    return Ok(None);
+                }
                 Err(error) => return Err(error),
             }
         }

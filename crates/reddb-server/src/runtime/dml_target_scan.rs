@@ -283,6 +283,17 @@ impl<'a> DmlTargetScan<'a> {
                 ctx.manager
                     .real_writer_of_began_after(&ctx.snapshot, self.table)
             });
+        tracing::info!(
+            "B1016 way scan_required={scan_required} can_retry={can_retry} hidden={} active={} later={}",
+            snapshot
+                .as_ref()
+                .is_some_and(|ctx| snapshot_requires_index_fallback_for(ctx, self.table)),
+            index_store.indexed_mutation_active_for(self.table),
+            snapshot.as_ref().is_some_and(|ctx| {
+                ctx.manager
+                    .real_writer_of_began_after(&ctx.snapshot, self.table)
+            })
+        );
         if scan_required {
             if self.target.is_none() && can_retry {
                 if let (Some(ctx), Some(compiled)) = (snapshot.as_ref(), compiled_filter.as_ref()) {
@@ -345,6 +356,7 @@ impl<'a> DmlTargetScan<'a> {
             }
         }
 
+        tracing::info!("B1016 reads the whole table");
         let mut ids = Vec::new();
         let mut predicate_failure = None;
         if let Some(filter) = self.filter {

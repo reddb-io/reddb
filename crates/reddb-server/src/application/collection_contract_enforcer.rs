@@ -1131,7 +1131,15 @@ impl RowConstraintLock {
     }
 
     pub(crate) fn lock_for_point_update(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
-        (!self.serial.is_owned_by_current_thread()).then(|| self.updates.read())
+        (!self.serial.is_owned_by_current_thread()).then(|| {
+            let from = std::time::Instant::now();
+            let guard = self.updates.read();
+            let waited = from.elapsed().as_millis() as u64;
+            if waited >= 5 {
+                tracing::info!("B1016 one waited_ms={waited}");
+            }
+            guard
+        })
     }
 
     pub(crate) fn protects(&self, gate: &std::sync::Arc<parking_lot::RwLock<()>>) -> bool {
