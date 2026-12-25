@@ -105,24 +105,44 @@ impl Server {
         ids
     }
 
+    /// Every row as (id, v), read without an index.
+    fn all(&self) -> Vec<(i64, i64)> {
+        let answer = self.run(1, "SELECT id, v FROM items").expect("all rows");
+        let number =
+            |row: &crate::storage::query::unified::UnifiedRecord, name: &str| match row.get(name) {
+                Some(Value::Integer(number) | Value::BigInt(number)) => *number,
+                other => panic!("{name}: {other:?}"),
+            };
+        let rows = answer.result.records.iter();
+        rows.map(|row| (number(row, "id"), number(row, "v")))
+            .collect()
+    }
+
     /// What is wrong with row `id` and the row that an UPDATE of its id makes.
     fn faults(&self, id: usize) -> Vec<String> {
+        self.faults_beside(id, &self.all())
+    }
+
+    /// [`faults`](Self::faults), where `all` are the rows of the table.
+    fn faults_beside(&self, id: usize, all: &[(i64, i64)]) -> Vec<String> {
         let mut faults = Vec::new();
         for id in [id, id + MOVED] {
-            let rows = self.ids(1, &format!("id + 0 = {id}")).len();
+            let rows = all.iter().filter(|(row, _)| *row == id as i64).count();
             let found = self.ids(1, &format!("id = {id}")).len();
             if rows > 1 || found != rows {
                 faults.push(format!("id {id}: {rows} rows, {found} by the index"));
             }
         }
-        for v in [1, id % 30, 200] {
-            let of_row = |condition: String| {
-                let mut ids = self.ids(1, &condition);
-                ids.retain(|found| *found as usize % MOVED == id);
-                ids
-            };
-            let rows = of_row(format!("v + 0 = {v}"));
-            let found = of_row(format!("v = {v}"));
+        for v in [1, id as i64 % 30, 200] {
+            let of_row = |row: &i64| *row as usize % MOVED == id;
+            let mut rows: Vec<i64> = all
+                .iter()
+                .filter(|(row, value)| *value == v && of_row(row))
+                .map(|(row, _)| *row)
+                .collect();
+            rows.sort_unstable();
+            let mut found = self.ids(1, &format!("v = {v}"));
+            found.retain(of_row);
             if rows != found {
                 faults.push(format!("v {v}: rows {rows:?}, {found:?} by the index"));
             }
@@ -222,8 +242,9 @@ fn two_writers(key: &str, method: &str, on_disk: bool) {
     );
     let mut check = |server: &Server, when: &str| {
         let mut now = 0;
+        let all = server.all();
         for (id, story) in stories.iter().enumerate() {
-            let faults = server.faults(id);
+            let faults = server.faults_beside(id, &all);
             if !faults.is_empty() {
                 now += 1;
                 println!("PAIR {when} {story}: {faults:?}");
@@ -313,8 +334,9 @@ fn key_of_an_open_writer(key: &str, method: &str, on_disk: bool) {
     );
     server.runtime.flush().expect("checkpoint");
     let server = server.restart();
+    let all = server.all();
     for (id, story) in stories.iter().enumerate() {
-        let faults = server.faults(id);
+        let faults = server.faults_beside(id, &all);
         if !faults.is_empty() {
             wrong += 1;
             println!("OPEN after a restart {story}: {faults:?}");
