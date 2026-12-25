@@ -82,12 +82,14 @@ fn other_writes_go_on_while_a_queue_command_waits_for_the_disk() {
     let rt = open(directory.path());
     run(&rt, 1, "CREATE QUEUE q").expect("queue");
     run(&rt, 1, "CREATE TABLE other (id INTEGER)").expect("table");
+    // The first row of a table also creates an index and waits for that.
+    run(&rt, 1, "INSERT INTO other (id) VALUES (1)").expect("first row");
     let store = rt.db().store();
     let disk = store.test_hold_wal();
     let push = ask(&rt, 2, "QUEUE PUSH q 'a'");
     wait_for_rows(&rt, "q", 1);
-    let insert = ask(&rt, 3, "INSERT INTO other (id) VALUES (1)");
-    wait_for_rows(&rt, "other", 1);
+    let insert = ask(&rt, 3, "INSERT INTO other (id) VALUES (2)");
+    wait_for_rows(&rt, "other", 2);
     let second = ask(&rt, 4, "QUEUE PUSH q 'b'");
     wait_for_rows(&rt, "q", 2);
     for answer in [&push, &insert, &second] {
@@ -99,7 +101,7 @@ fn other_writes_go_on_while_a_queue_command_waits_for_the_disk() {
     }
     drop((store, rt));
     let rt = open(directory.path());
-    assert_eq!((rows(&rt, "q"), rows(&rt, "other")), (2, 1));
+    assert_eq!((rows(&rt, "q"), rows(&rt, "other")), (2, 2));
 }
 
 /// "This message is stored already" must not be said of one that a crash
