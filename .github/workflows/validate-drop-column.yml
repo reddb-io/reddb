@@ -1,0 +1,51 @@
+name: Validate drop column
+on:
+  push:
+    branches: [validate/drop-column]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.job }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [integration, library, time, time2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - name: Tests of the change
+        if: matrix.job == 'integration'
+        run: |
+          cargo test --locked --no-fail-fast -p reddb-io-server --test drop_column_values --test denied_columns --test row_policy_typed_columns --test concurrent_ddl_issue_2376 --test added_column_reads --test administrator_work --test group_by_after_restart
+          cargo test --locked --no-fail-fast --test grouped_sql_core
+      - name: Tests in the library
+        if: matrix.job == 'library'
+        run: |
+          cargo test --locked --no-fail-fast -p reddb-io-server --lib -- drop_column alter_ impl_ddl access_rules index_ engine_config_keys lock
+      - name: Format and lint
+        if: always() && matrix.job == 'library'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --bin red -- -D warnings
+      - name: A million rows
+        if: startsWith(matrix.job, 'time')
+        run: |
+          cargo test --release --locked -p reddb-io-server --test drop_column_time -- --nocapture
