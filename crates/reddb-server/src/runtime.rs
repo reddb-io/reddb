@@ -2196,6 +2196,7 @@ mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
 pub(crate) mod chunk_list;
+pub(crate) mod closed_rows;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;
@@ -2353,6 +2354,8 @@ pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
 #[cfg(test)]
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
+mod closed_rows_tests;
+#[cfg(test)]
 mod cold_keyed_models;
 #[cfg(test)]
 mod concurrent_end_tests;
@@ -2399,6 +2402,10 @@ mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
+#[cfg(test)]
+mod transaction_index_tests;
+#[cfg(test)]
+mod transaction_writers_tests;
 pub use mvcc_lifecycle::OpenXid;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
@@ -2416,6 +2423,8 @@ pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
 #[cfg(test)]
 mod session_policy_index_tests;
+#[cfg(test)]
+mod shared_commit_tests;
 #[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;

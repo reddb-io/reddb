@@ -2170,8 +2170,14 @@ impl RedDBRuntime {
                             .any(|contract| contract.graph_contract.is_some());
                         let has_foreign_keys = self.db().has_foreign_keys(None);
                         // A COMMIT that fails undoes its updates while it holds the
-                        // keys and the store lock.
-                        let updated = self.topologies_of_updates(conn_id);
+                        // keys and the store lock. One that waits for the disk
+                        // without the store lock keeps the definitions of all its
+                        // tables until it is visible.
+                        let only_rows = self.commit_writes_only_rows(conn_id);
+                        let updated = self.topologies_of_commit(
+                            conn_id,
+                            committed_collections.iter().filter(|_| only_rows),
+                        );
                         let updated: Vec<_> = updated.iter().map(|lock| lock.read()).collect();
                         let written_keys = self.lock_written_keys(conn_id);
                         let _vault_guard =
@@ -2189,91 +2195,71 @@ impl RedDBRuntime {
                                 return Err(error);
                             }
                         }
-                        let context = self.inner.transaction_state.commit(conn_id, |ctx| {
-                            let mut own_xids = std::collections::HashSet::new();
-                            own_xids.insert(ctx.xid);
-                            for (_, sub) in &ctx.savepoints {
-                                own_xids.insert(*sub);
-                            }
-                            for sub in &ctx.released_sub_xids {
-                                own_xids.insert(*sub);
-                            }
-                            // Autocommit publishes under this same fence. Keep it from
-                            // conflict validation through WAL append and xid visibility.
-                            // Undo takes index topology first and must run outside it.
-                            let publication = store.vault_publication_lock.lock();
-                            if let Err(err) = self
-                                .check_table_row_write_conflicts(
-                                    conn_id,
-                                    &ctx.snapshot,
-                                    &own_xids,
-                                    ctx.isolation,
-                                )
-                                .and_then(|()| {
+                        let context = self.inner.transaction_state.commit_when_written(
+                            conn_id,
+                            |ctx, commit| {
+                                let mut own_xids = std::collections::HashSet::new();
+                                own_xids.insert(ctx.xid);
+                                for (_, sub) in &ctx.savepoints {
+                                    own_xids.insert(*sub);
+                                }
+                                for sub in &ctx.released_sub_xids {
+                                    own_xids.insert(*sub);
+                                }
+                                let written = (|| {
+                                    // Autocommit publishes under this same fence. Keep
+                                    // it from conflict validation through WAL append,
+                                    // and through xid visibility unless whoever wants
+                                    // one of these rows waits for this transaction.
+                                    let publication = store.vault_publication_lock.lock();
+                                    self.check_table_row_write_conflicts(
+                                        conn_id,
+                                        &ctx.snapshot,
+                                        &own_xids,
+                                        ctx.isolation,
+                                    )?;
                                     self.check_key_write_conflicts(
                                         &written_keys,
                                         &ctx.snapshot,
                                         &own_xids,
-                                    )
+                                    )?;
+                                    self.check_queue_dedup_write_conflicts(
+                                        conn_id,
+                                        &ctx.snapshot,
+                                        &own_xids,
+                                    )?;
+                                    self.prepare_pending_vault_writes(conn_id, ctx)?;
+                                    self.restore_pending_write_stamps(conn_id);
+                                    if only_rows
+                                        && committed_collections
+                                            .iter()
+                                            .all(|name| self.may_commit_unlocked(name))
+                                    {
+                                        self.write_transaction_unlocked(
+                                            conn_id,
+                                            ctx,
+                                            publication,
+                                            commit,
+                                        )
+                                    } else {
+                                        self.flush_pending_store_wal_actions(conn_id)?;
+                                        #[cfg(test)]
+                                        self.index_store_ref().mutation_test_hook(
+                                            "",
+                                            super::index_store::MutationTestPhase::TransactionWalCommitted,
+                                        );
+                                        commit();
+                                        Ok(())
+                                    }
+                                })();
+                                // Undo takes index topology first and must run
+                                // outside the fence.
+                                written.map_err(|error| match self.undo_failed_commit(conn_id) {
+                                    Ok(()) => error,
+                                    Err(undo) => undo,
                                 })
-                            {
-                                drop(publication);
-                                let undo = self.revive_pending_versioned_updates(conn_id);
-                                self.revive_pending_tombstones(conn_id);
-                                self.discard_pending_kv_watch_events(conn_id);
-                                self.discard_pending_queue_wakes(conn_id);
-                                self.discard_pending_store_wal_actions(conn_id);
-                                self.release_pending_claim_locks(conn_id);
-                                undo?;
-                                return Err(err);
-                            }
-                            if let Err(err) = self.check_queue_dedup_write_conflicts(
-                                conn_id,
-                                &ctx.snapshot,
-                                &own_xids,
-                            ) {
-                                drop(publication);
-                                let undo = self.revive_pending_versioned_updates(conn_id);
-                                self.revive_pending_tombstones(conn_id);
-                                self.discard_pending_queue_dedup(conn_id);
-                                self.discard_pending_kv_watch_events(conn_id);
-                                self.discard_pending_queue_wakes(conn_id);
-                                self.discard_pending_store_wal_actions(conn_id);
-                                self.release_pending_claim_locks(conn_id);
-                                undo?;
-                                return Err(err);
-                            }
-                            if let Err(err) = self.prepare_pending_vault_writes(conn_id, ctx) {
-                                drop(publication);
-                                let undo = self.revive_pending_versioned_updates(conn_id);
-                                self.revive_pending_tombstones(conn_id);
-                                self.discard_pending_queue_dedup(conn_id);
-                                self.discard_pending_kv_watch_events(conn_id);
-                                self.discard_pending_queue_wakes(conn_id);
-                                self.discard_pending_store_wal_actions(conn_id);
-                                self.release_pending_claim_locks(conn_id);
-                                undo?;
-                                return Err(err);
-                            }
-                            self.restore_pending_write_stamps(conn_id);
-                            if let Err(err) = self.flush_pending_store_wal_actions(conn_id) {
-                                drop(publication);
-                                let undo = self.revive_pending_versioned_updates(conn_id);
-                                self.revive_pending_tombstones(conn_id);
-                                self.discard_pending_queue_dedup(conn_id);
-                                self.discard_pending_kv_watch_events(conn_id);
-                                self.discard_pending_queue_wakes(conn_id);
-                                self.release_pending_claim_locks(conn_id);
-                                undo?;
-                                return Err(err);
-                            }
-                            #[cfg(test)]
-                            self.index_store_ref().mutation_test_hook(
-                                "",
-                                super::index_store::MutationTestPhase::TransactionWalCommitted,
-                            );
-                            Ok(publication)
-                        });
+                            },
+                        );
                         if context.is_err() {
                             self.discard_pending_vault_writes(conn_id)?;
                         }

@@ -405,6 +405,13 @@ impl PublicationFence {
         exclusive_depth > 0
     }
 
+    /// True when releasing one guard of the current thread frees the global
+    /// exclusive barrier for others.
+    #[inline]
+    pub(crate) fn is_exclusively_owned_once_by_current_thread(&self) -> bool {
+        self.thread_state().0 == 1
+    }
+
     /// True when the current thread holds a per-collection shared publication
     /// fence (and not the global exclusive barrier).
     #[inline]

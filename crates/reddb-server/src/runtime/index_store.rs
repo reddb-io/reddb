@@ -2647,6 +2647,8 @@ pub(crate) enum MutationTestPhase {
     StoragePublished,
     BeforeResultCacheInvalidation,
     TransactionWalCommitted,
+    /// A COMMIT has released the lock of the store and waits for the disk.
+    WaitingForDisk,
     /// The log record of a change is on disk, its xid is still open.
     LoggedBeforeCommit,
     ResultCacheFormatCheckpointed,
@@ -2685,6 +2687,9 @@ pub struct IndexStore {
     /// Collections whose physical candidate artifacts are not authoritative.
     /// Reconciled from the catalog lifecycle outside query hot paths.
     non_queryable_collections: RwLock<HashSet<String>>,
+    /// The collections among them whose indexes lack entries of stored rows.
+    /// They stay unusable until the next start builds them from the rows.
+    incomplete_collections: Mutex<HashSet<String>>,
     /// Lock-free count of `non_queryable_collections` so point lookups skip the
     /// `RwLock::read()` entirely when all collections are queryable (`M-14`).
     non_queryable_count: AtomicUsize,
@@ -2718,12 +2723,21 @@ pub struct IndexStore {
 pub(crate) struct IndexedMutationGuard<'a>(
     &'a IndexStore,
     std::sync::Arc<CollectionMutationState>,
-    /// The inserting xid when this only covers the window in which an
-    /// inserted row is stored but not yet indexed.
-    Option<u64>,
+    Interval,
     /// Released after the interval has been closed.
     MutationAdmission,
 );
+
+enum Interval {
+    /// Entries can leave the indexes. `listed`: every row version whose
+    /// entries leave is in the list of
+    /// [`will_close`](crate::storage::transaction::snapshot::SnapshotManager::will_close).
+    Mutation { listed: bool },
+    /// The rows inserted by this xid are stored and not all indexed.
+    Insert(u64),
+    /// The same for the new versions of an autocommit UPDATE.
+    Update(u64),
+}
 
 /// How long a checkpoint waits for the statements that are publishing rows
 /// before it goes ahead without the gate.
@@ -2874,15 +2888,71 @@ const UNSCOPED_MUTATION: &str = "\0unscoped";
 pub(crate) struct CollectionMutationState {
     active: AtomicUsize,
     generation: AtomicU64,
-    /// Lock-free count of in-flight insert publications (`inserting.len()`),
-    /// eliminating mutex contention on `has_pending_insert_publications`.
-    inserting_count: std::sync::atomic::AtomicU32,
-    /// Xids of the inserts between publishing their row and publishing its
-    /// index entries. `0` stands for an insert whose xid is not known here.
-    inserting: parking_lot::Mutex<Vec<u64>>,
-    /// Condition variable signaled when an insert publication completes so
-    /// `await_insert_publications` wakes in microseconds instead of sleeping.
-    inserting_cv: parking_lot::Condvar,
+    /// `active` and `generation` of the mutations that list nothing.
+    unlisted_active: AtomicUsize,
+    unlisted_generation: AtomicU64,
+    /// The inserts between publishing their row and publishing its index
+    /// entries.
+    inserting: Publications,
+    /// The autocommit UPDATEs that commit their new versions before they
+    /// publish the index entries. Kept apart, because readers that do not use
+    /// the list of closed versions see an UPDATE as a mutation.
+    updating: Publications,
+}
+
+/// Statements whose rows can be visible before their index entries are there.
+#[derive(Default)]
+struct Publications {
+    /// The length of `open`, to read without the lock.
+    count: std::sync::atomic::AtomicU32,
+    /// Xids. `0` stands for one that is not known here.
+    open: parking_lot::Mutex<Vec<u64>>,
+    /// Signaled when one ends, so that a reader wakes in microseconds.
+    ended: parking_lot::Condvar,
+}
+
+impl Publications {
+    fn begin(&self, xid: u64) {
+        let mut open = self.open.lock();
+        open.push(xid);
+        self.count.store(open.len() as u32, Ordering::Release);
+    }
+
+    fn end(&self, xid: u64) {
+        let mut open = self.open.lock();
+        if let Some(position) = open.iter().position(|other| *other == xid) {
+            open.swap_remove(position);
+        }
+        self.count.store(open.len() as u32, Ordering::Release);
+        self.ended.notify_all();
+    }
+
+    /// Waits, briefly, for those that `snapshot` can see. Returns whether none
+    /// of them is left.
+    fn await_visible(
+        &self,
+        snapshot: Option<&crate::storage::transaction::snapshot::Snapshot>,
+    ) -> bool {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let visible = |open: &[u64]| {
+            open.iter().any(|xid| {
+                *xid == 0
+                    || snapshot.is_none_or(|snapshot| {
+                        *xid <= snapshot.xid && !snapshot.in_progress.contains(xid)
+                    })
+            })
+        };
+        let deadline = std::time::Instant::now() + INSERT_PUBLICATION_WAIT;
+        let mut open = self.open.lock();
+        while visible(&open) {
+            if self.ended.wait_until(&mut open, deadline).timed_out() {
+                return !visible(&open);
+            }
+        }
+        true
+    }
 }
 
 impl CollectionMutationState {
@@ -2893,7 +2963,7 @@ impl CollectionMutationState {
 
     #[inline]
     pub(crate) fn has_pending_inserts(&self) -> bool {
-        self.inserting_count.load(Ordering::Acquire) != 0
+        self.inserting.count.load(Ordering::Acquire) != 0
     }
 
     #[inline]
@@ -2904,16 +2974,14 @@ impl CollectionMutationState {
 
 impl Drop for IndexedMutationGuard<'_> {
     fn drop(&mut self) {
-        if let Some(xid) = self.2 {
-            let mut inserting = self.1.inserting.lock();
-            if let Some(position) = inserting.iter().position(|open| *open == xid) {
-                inserting.swap_remove(position);
+        match self.2 {
+            Interval::Insert(xid) => return self.1.inserting.end(xid),
+            Interval::Update(xid) => return self.1.updating.end(xid),
+            Interval::Mutation { listed: true } => {}
+            Interval::Mutation { listed: false } => {
+                self.1.unlisted_generation.fetch_add(1, Ordering::SeqCst);
+                self.1.unlisted_active.fetch_sub(1, Ordering::SeqCst);
             }
-            self.1
-                .inserting_count
-                .store(inserting.len() as u32, Ordering::Release);
-            self.1.inserting_cv.notify_all();
-            return;
         }
         self.1.generation.fetch_add(1, Ordering::SeqCst);
         self.1.active.fetch_sub(1, Ordering::SeqCst);
@@ -2941,6 +3009,7 @@ impl IndexStore {
             tree_copies: RwLock::new(()),
             registry: RwLock::new(HashMap::new()),
             non_queryable_collections: RwLock::new(HashSet::new()),
+            incomplete_collections: Mutex::new(HashSet::new()),
             non_queryable_count: AtomicUsize::new(0),
             lifecycle_transition: Mutex::new(()),
             topology: RwLock::new(HashMap::new()),
@@ -2970,6 +3039,7 @@ impl IndexStore {
         self.paged_btrees.write().clear();
         self.has_paged_btrees.store(false, Ordering::Release);
         self.registry.write().clear();
+        self.incomplete_collections.lock().clear();
         self.non_queryable_collections.write().clear();
         self.non_queryable_count.store(0, Ordering::Release);
         self.topology.write().clear();
@@ -3070,6 +3140,18 @@ impl IndexStore {
     }
 
     pub(crate) fn begin_indexed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
+        self.begin_mutation(collection, false)
+    }
+
+    /// [`begin_indexed_mutation`](Self::begin_indexed_mutation) for a change of
+    /// table rows that lists every version whose index entries leave, or
+    /// whose rollback they come back by. A reader that takes the list into
+    /// account does not have to give up the indexes because of it.
+    pub(crate) fn begin_listed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
+        self.begin_mutation(collection, true)
+    }
+
+    fn begin_mutation(&self, collection: &str, listed: bool) -> IndexedMutationGuard<'_> {
         let admission = self.admit_mutation();
         let state = self.collection_mutation_state(collection);
         self.indexed_mutations_active.fetch_add(1, Ordering::SeqCst);
@@ -3077,7 +3159,11 @@ impl IndexStore {
             .fetch_add(1, Ordering::SeqCst);
         state.active.fetch_add(1, Ordering::SeqCst);
         state.generation.fetch_add(1, Ordering::SeqCst);
-        IndexedMutationGuard(self, state, None, admission)
+        if !listed {
+            state.unlisted_active.fetch_add(1, Ordering::SeqCst);
+            state.unlisted_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        IndexedMutationGuard(self, state, Interval::Mutation { listed }, admission)
     }
 
     /// The window in which the rows inserted by `xid` are in storage and
@@ -3097,14 +3183,23 @@ impl IndexStore {
     ) -> IndexedMutationGuard<'_> {
         let admission = self.admit_mutation();
         let state = self.collection_mutation_state(collection);
-        {
-            let mut inserting = state.inserting.lock();
-            inserting.push(xid);
-            state
-                .inserting_count
-                .store(inserting.len() as u32, Ordering::Release);
-        }
-        IndexedMutationGuard(self, state, Some(xid), admission)
+        state.inserting.begin(xid);
+        IndexedMutationGuard(self, state, Interval::Insert(xid), admission)
+    }
+
+    /// The window in which the new versions of an autocommit UPDATE can be
+    /// committed and their index entries are not there yet. `xid` is the first
+    /// one the statement commits. Unlike the mutation it is a part of, it only
+    /// concerns readers whose snapshot sees `xid`.
+    pub(crate) fn begin_update_publication(
+        &self,
+        collection: &str,
+        xid: u64,
+    ) -> IndexedMutationGuard<'_> {
+        let admission = self.admit_mutation();
+        let state = self.collection_mutation_state(collection);
+        state.updating.begin(xid);
+        IndexedMutationGuard(self, state, Interval::Update(xid), admission)
     }
 
     /// Waits, briefly, for the inserts `snapshot` can see to finish
@@ -3119,31 +3214,38 @@ impl IndexStore {
         let Some(state) = self.collection_mutations.read().get(collection).cloned() else {
             return true;
         };
-        if state.inserting_count.load(Ordering::Acquire) == 0 {
-            return true;
-        }
-        let deadline = std::time::Instant::now() + INSERT_PUBLICATION_WAIT;
-        let mut inserting = state.inserting.lock();
-        while inserting.iter().any(|xid| {
-            *xid == 0
-                || snapshot.is_none_or(|snapshot| {
-                    *xid <= snapshot.xid && !snapshot.in_progress.contains(xid)
-                })
-        }) {
-            if state
-                .inserting_cv
-                .wait_until(&mut inserting, deadline)
-                .timed_out()
-            {
-                return !inserting.iter().any(|xid| {
-                    *xid == 0
-                        || snapshot.is_none_or(|snapshot| {
-                            *xid <= snapshot.xid && !snapshot.in_progress.contains(xid)
-                        })
-                });
+        state.inserting.await_visible(snapshot)
+    }
+
+    /// [`await_insert_publications`](Self::await_insert_publications) for the
+    /// new versions of autocommit UPDATEs.
+    pub(crate) fn await_update_publications(
+        &self,
+        collection: &str,
+        snapshot: &crate::storage::transaction::snapshot::Snapshot,
+    ) -> bool {
+        let state = self.collection_mutations.read().get(collection).cloned();
+        state.is_none_or(|state| state.updating.await_visible(Some(snapshot)))
+    }
+
+    /// The generation of the mutations of `collection` that list nothing, or
+    /// `None` while one is active. If two answers are the same, none was
+    /// active in between.
+    pub(crate) fn unlisted_mutation_generation(&self, collection: &str) -> Option<u64> {
+        let states = self.collection_mutations.read();
+        let mut generation = 0u64;
+        for key in [collection, UNSCOPED_MUTATION] {
+            if let Some(state) = states.get(key) {
+                // The generation first: a mutation that begins in between is
+                // then active, or it has moved the generation once more.
+                generation =
+                    generation.wrapping_add(state.unlisted_generation.load(Ordering::SeqCst));
+                if state.unlisted_active.load(Ordering::SeqCst) != 0 {
+                    return None;
+                }
             }
         }
-        true
+        Some(generation)
     }
 
     /// A mutation whose collections are not known up front (replicated
@@ -3168,7 +3270,7 @@ impl IndexStore {
         self.collection_mutations
             .read()
             .get(collection)
-            .is_some_and(|state| state.inserting_count.load(Ordering::Acquire) != 0)
+            .is_some_and(|state| state.has_pending_inserts())
     }
 
     /// Changes whenever a mutation of `collection` starts or finishes.
@@ -3224,12 +3326,34 @@ impl IndexStore {
         self.non_queryable_count.store(set.len(), Ordering::Release);
     }
 
+    /// Stored rows of `collection` could not get their index entries.
+    pub(crate) fn mark_collection_incomplete(&self, collection: &str) {
+        self.incomplete_collections
+            .lock()
+            .insert(collection.to_string());
+        self.mark_collection_non_queryable(collection);
+    }
+
+    /// `collection` is dropped. A new one of that name begins with new indexes.
+    pub(crate) fn forget_incomplete_collection(&self, collection: &str) {
+        if self.non_queryable_count.load(Ordering::Acquire) == 0
+            || !self.incomplete_collections.lock().remove(collection)
+        {
+            return;
+        }
+        let mut set = self.non_queryable_collections.write();
+        set.remove(collection);
+        self.non_queryable_count.store(set.len(), Ordering::Release);
+    }
+
     pub(crate) fn replace_non_queryable_collections(
         &self,
         collections: impl IntoIterator<Item = String>,
     ) -> bool {
-        let next = collections.into_iter().collect();
+        let mut next: HashSet<String> = collections.into_iter().collect();
         let mut current = self.non_queryable_collections.write();
+        // With the write lock held, so that no new mark is overwritten.
+        next.extend(self.incomplete_collections.lock().iter().cloned());
         if *current == next {
             return false;
         }
