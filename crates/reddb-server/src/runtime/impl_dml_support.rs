@@ -626,6 +626,34 @@ pub(super) fn find_timeseries_timestamp_ns(
     Ok(found)
 }
 
+/// The `value` of a point, `None` if the statement leaves it out. Text is taken
+/// as a `FLOAT` column takes it, because some clients send numbers as text.
+pub(super) fn find_timeseries_value(
+    columns: &[String],
+    values: &[Value],
+    metric: &str,
+) -> RedDBResult<Option<f64>> {
+    let place = columns.iter().position(|c| c.eq_ignore_ascii_case("value"));
+    let Some(value) = place.map(|place| &values[place]) else {
+        return Ok(None);
+    };
+    let number = match value {
+        Value::Float(number) => Some(*number),
+        Value::Integer(number) | Value::BigInt(number) => Some(*number as f64),
+        Value::UnsignedInteger(number) => Some(*number as f64),
+        Value::Text(text) => text.parse().ok(),
+        Value::Decimal(_) | Value::DecimalText(_) => value.display_string().parse().ok(),
+        _ => None,
+    };
+    number.map(Some).ok_or_else(|| {
+        RedDBError::Query(format!(
+            "the value of metric '{metric}' must be a number, not {} '{}'",
+            value.data_type(),
+            value.display_string()
+        ))
+    })
+}
+
 pub(super) fn find_timeseries_tags(
     columns: &[String],
     values: &[Value],

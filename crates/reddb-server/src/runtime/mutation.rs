@@ -1620,15 +1620,17 @@ impl<'rt> MutationEngine<'rt> {
             }
             if let Some((pub_guard, capture)) = metadata_wal_capture {
                 let captured = capture.finish();
-                let pending = self
-                    .store
-                    .enqueue_deferred_store_wal_actions(captured)
-                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                let pending = self.store.enqueue_deferred_store_wal_actions(captured);
                 drop(pub_guard);
-                if let Some((mut wal_pending, fallback)) = pending {
-                    self.store
-                        .complete_grouped_actions(&mut wal_pending, &fallback)
-                        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                let stored = pending.and_then(|pending| match pending {
+                    Some((mut wal_pending, fallback)) => self
+                        .store
+                        .complete_grouped_actions(&mut wal_pending, &fallback),
+                    None => Ok(()),
+                });
+                if let Err(error) = stored {
+                    self.store.remove_refused_rows(&collection, &ids);
+                    return Err(RedDBError::Internal(error.to_string()));
                 }
             }
             Ok(ids)

@@ -296,6 +296,9 @@ pub(crate) use reddb_engine::storage::store_wal::StoreWalAction;
 #[derive(Debug, Default)]
 pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
+    /// Rows that `actions` adds. They already stand in memory, so they must
+    /// go again if the log refuses the actions.
+    inserted: Vec<(String, Vec<EntityId>)>,
 }
 
 impl DeferredStoreWalActions {
@@ -364,13 +367,50 @@ impl DeferredStoreWalActions {
         self.actions.is_empty()
     }
 
+    pub(crate) fn take_inserted(&mut self) -> Vec<(String, Vec<EntityId>)> {
+        std::mem::take(&mut self.inserted)
+    }
+
+    /// Leave out the rows that a failed statement added and return them. The
+    /// rows of `keep` stay.
+    pub(crate) fn leave_out_inserted(&mut self, keep: &str) -> Vec<(String, Vec<EntityId>)> {
+        let mut inserted = self.take_inserted();
+        inserted.retain(|(collection, _)| collection != keep);
+        let mut added = std::collections::HashMap::<&str, std::collections::HashSet<u64>>::new();
+        for (collection, ids) in &inserted {
+            let ids = ids.iter().map(|id| id.raw());
+            added.entry(collection).or_default().extend(ids);
+        }
+        let is_added = |collection: &str, record: &[u8]| {
+            let id = StoreCommitCoordinator::record_entity_id(record);
+            added
+                .get(collection)
+                .zip(id)
+                .is_some_and(|(ids, id)| ids.contains(&id))
+        };
+        self.actions.retain_mut(|action| match action {
+            StoreWalAction::UpsertEntityRecord { collection, record } => {
+                !is_added(collection, record)
+            }
+            StoreWalAction::BulkUpsertEntityRecords {
+                collection,
+                records,
+            } => {
+                records.retain(|record| !is_added(collection, record));
+                !records.is_empty()
+            }
+            _ => true,
+        });
+        inserted
+    }
+
     pub(crate) fn extend(&mut self, other: Self) {
         self.actions.extend(other.actions);
     }
 }
 
 thread_local! {
-    static DEFERRED_STORE_WAL_ACTIONS: RefCell<Option<Vec<StoreWalAction>>> =
+    static DEFERRED_STORE_WAL_ACTIONS: RefCell<Option<DeferredStoreWalActions>> =
         const { RefCell::new(None) };
 }
 
@@ -378,7 +418,23 @@ fn begin_deferred_store_wal_capture() {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
         debug_assert!(guard.is_none());
-        *guard = Some(Vec::new());
+        *guard = Some(DeferredStoreWalActions::default());
+    });
+}
+
+/// Remember rows that were added to memory while their log record waits.
+pub(super) fn note_deferred_insert(collection: &str, ids: &[EntityId]) {
+    DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(pending) = guard.as_mut() else {
+            return;
+        };
+        match pending.inserted.last_mut() {
+            Some((last, rows)) if last == collection => rows.extend_from_slice(ids),
+            _ => pending
+                .inserted
+                .push((collection.to_string(), ids.to_vec())),
+        }
     });
 }
 
@@ -386,7 +442,7 @@ fn capture_deferred_store_wal_actions(actions: Vec<StoreWalAction>) -> bool {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
         if let Some(pending) = guard.as_mut() {
-            pending.extend(actions);
+            pending.actions.extend(actions);
             true
         } else {
             false
@@ -399,9 +455,7 @@ fn deferred_store_wal_capture_active() -> bool {
 }
 
 fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
-    DEFERRED_STORE_WAL_ACTIONS.with(|cell| DeferredStoreWalActions {
-        actions: cell.borrow_mut().take().unwrap_or_default(),
-    })
+    DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow_mut().take().unwrap_or_default())
 }
 
 #[derive(Debug)]
@@ -5134,7 +5188,7 @@ impl UnifiedStore {
     /// in the unit until the `COMMIT`, an old one lands after a newer one of
     /// another session and takes back what that session has confirmed.
     pub(crate) fn outside_deferred_capture<T>(f: impl FnOnce() -> T) -> T {
-        struct Unit(Option<Vec<StoreWalAction>>);
+        struct Unit(Option<DeferredStoreWalActions>);
         impl Drop for Unit {
             fn drop(&mut self) {
                 DEFERRED_STORE_WAL_ACTIONS.with(|cell| *cell.borrow_mut() = self.0.take());
