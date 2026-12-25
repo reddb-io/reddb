@@ -438,6 +438,10 @@ fn patch_payload(
 fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
     for sealed in [false, true] {
         let runtime = seeded_runtime(4 * 1024 * 1024, false);
+        // Every 200 ms it would remove the versions that this test counts.
+        runtime
+            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
+            .expect("no automatic cleaning");
         let manager = runtime
             .db()
             .store()
@@ -457,7 +461,7 @@ fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
         patch_payload(&runtime, id, "small").expect("shrink");
         assert!(
             manager.resident_bytes() >= grown,
-            "sealed={sealed}: an older transaction can still read the large version"
+            "sealed={sealed}: the large version stays until a VACUUM"
         );
         runtime.execute_query("VACUUM growth").expect("vacuum");
         assert!(
