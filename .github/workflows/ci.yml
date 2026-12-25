@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  long:
-    name: Long read beside definitions
+  full:
+    name: All server and engine tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: b70fbed59ddeb7f4f42914c6d81f3c39ac6609c9
+          ref: 25455ba89655512a31842e936ddf036500f66992
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -40,60 +40,6 @@ jobs:
       - name: More time
         if: always()
         run: sed -i '/^\[profile.ci\]/,/^retries/ s/terminate-after = 2/terminate-after = 4/' .config/nextest.toml; git diff --stat | cat
-      - name: Fences and names
+      - name: Tests
         if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(fence_tests) | test(named_tables) | test(lock_manager) | test(known_functions)' 2>&1 | grep -aE -A2 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert|left|right|SELECT|WITH|UPDATE' | cut -c1-600
-      - name: Views without the repair must fail
-        if: always()
-        run: sed -i 's/^        QueryExpr::RefreshMaterializedView(query)/        QueryExpr::CreateView(query) => \&query.name,\n        QueryExpr::DropView(query) => \&query.name,\n&/' crates/reddb-server/src/runtime/named_tables.rs; git diff crates | cat; test $(git diff crates | grep -c '^+ .*View(query)') = 2; cargo test --locked -p reddb-io-server --lib a_definition_of_a_view_waits 2>&1 | tee ../views.txt | tail -30; git checkout crates; grep -q 'did not wait' ../views.txt
-      - name: Functions
-        if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-rql --lib -E 'test(known_functions)' 2>&1 | grep -aE -A2 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert|left|right|SELECT|WITH|UPDATE' | cut -c1-600
-      - name: Three times
-        if: always()
-        run: set -o pipefail; bad=0; for i in 1 2 3; do cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --no-capture -E 'test(a_long_read_does_not_stop)' 2>&1 | grep -aE -A2 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert|left|right|SELECT|WITH|UPDATE' | cut -c1-600 || bad=1; done; exit $bad
-      - name: A minute
-        if: always()
-        run: set -o pipefail; REDDB_DEFINITIONS_SECONDS=60 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test definitions_beside_statements --no-capture 2>&1 | grep -aE -A2 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert|left|right|SELECT|WITH|UPDATE' | cut -c1-600
-      - name: A minute, old code
-        if: always()
-        run: set -o pipefail; cp crates/reddb-server/tests/definitions_beside_statements.rs ../t.rs; git fetch -q --depth 1 origin 19d136de7167155aff03dc862a4e1d6f21e692f5; git checkout -q 19d136de7167155aff03dc862a4e1d6f21e692f5; cp ../t.rs crates/reddb-server/tests/definitions_beside_statements.rs; REDDB_DEFINITIONS_SECONDS=60 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test definitions_beside_statements --no-capture 2>&1 | grep -aE -A2 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert|left|right|SELECT|WITH|UPDATE' | cut -c1-600; git checkout -q -f b70fbed59ddeb7f4f42914c6d81f3c39ac6609c9
-      - name: A minute again
-        if: always()
-        run: set -o pipefail; REDDB_DEFINITIONS_SECONDS=60 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test definitions_beside_statements --no-capture 2>&1 | grep -aE -A2 'client [0-9]|beside the read|the read took|rows, a read|PASS|FAIL|TIMEOUT|panicked|Summary|^error|^ +-->|refused|assert|left|right|SELECT|WITH|UPDATE' | cut -c1-600
-  wide:
-    name: Locks, views and definitions
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: b70fbed59ddeb7f4f42914c6d81f3c39ac6609c9
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: More time
-        if: always()
-        run: sed -i '/^\[profile.ci\]/,/^retries/ s/terminate-after = 2/terminate-after = 4/' .config/nextest.toml; git diff --stat | cat
-      - name: Inside
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(view) | test(refresh) | test(lock) | test(access_rules) | test(definition) | test(ddl) | test(transaction) | test(policy) | test(hotfix) | test(cache) | test(statement)'
-      - name: From outside
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io -E 'kind(test) & (test(lock) | test(ddl) | test(view) | test(concurr) | test(definition))'
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -p reddb-io-engine
