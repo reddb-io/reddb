@@ -9,6 +9,8 @@ The clients and the comparison are those of `check-replica-kinds.py`. New here:
   - in half of the rounds the replica was up to date and stopped before the clients wrote;
   - after each round that counts, a new replica copies the primary too, and gets one more row;
   - no word is in two rows.
+With `--preload slow-files.so`, writes to these files wait up to 300 ms, as on a slow disk. Without it the
+files are almost never behind at the kill (1 round of 247 on 25 December).
 """
 import argparse
 import collections
@@ -127,6 +129,7 @@ class Main(kinds.Main):
                         self.problem("harness", fault)
                 missing, age, confirmed, size = self.behind(server.folder, states, killed)
                 counts = bool(missing)
+                refreshes = sum(1 for client in clients if (client.doubt or {}).get("kind") == "refresh")
                 self.counted += counts
                 self.missed.update(kinds.WORD.match(word)[1] for word in missing)
                 server.launch()
@@ -135,7 +138,10 @@ class Main(kinds.Main):
                 if stopped:
                     replica.launch()
                     replica.wait_ready().close()
+                found = len(self.problems)
                 self.compare(server, replica, states, known)
+                if len(self.problems) > found:
+                    print(f"round {self.round}: {refreshes} REFRESH without an answer at the kill", flush=True)
                 self.twice(server.http)
                 if counts:
                     new = base.Server(o, folder / f"new{self.round}", logs, f"new{self.round}", role)
@@ -184,11 +190,13 @@ def main():
     parser.add_argument("--enough", type=int, default=20)
     parser.add_argument("--clients", type=int, default=8)
     parser.add_argument("--no-minimum", action="store_true", help="for a version that writes the files before it answers")
+    parser.add_argument("--preload", help="a library for the primary and the replicas")
+    parser.add_argument("--without", action="append", default=[], help="leave out this kind of write; can be repeated")
     parser.add_argument("--seed", type=int, default=random.SystemRandom().randrange(1 << 31))
     parser.add_argument("--dir", default="crash-safety")
     parser.add_argument("--env", action="append", default=[], help="NAME=value for the server")
     options = parser.parse_args()
-    options.preload, options.only, options.kills, options.must_find = None, KINDS, 0, False
+    options.only, options.kills, options.must_find = [kind for kind in KINDS if kind not in options.without], 0, False
     options.binary = str(pathlib.Path(options.binary).resolve())
     check = Main(options)
     check.run()

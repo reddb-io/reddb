@@ -10,7 +10,7 @@ on:
       minutes:
         default: '10'
       cases:
-        default: '["one"]'
+        default: '["slow1","slow2","slow3","views","views-slow","before-views"]'
 permissions:
   contents: read
   actions: read
@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: ${{ matrix.case != 'before' }}
+        if: ${{ !startsWith(matrix.case, 'before') }}
         with:
           name: ${{ inputs.artifact }}
           path: bin
@@ -39,7 +39,13 @@ jobs:
           MINUTES: ${{ inputs.minutes }}
         run: |
           more=()
-          if [ "$CASE" = before ]; then
+          gcc -shared -fPIC -O1 -Wall -o slow-files.so scripts/slow-files.c -ldl
+          case "$CASE" in
+            *slow*) more+=(--preload "$PWD/slow-files.so") ;;
+            *) more+=(--no-minimum) ;;
+          esac
+          case "$CASE" in *views*) ;; *) more+=(--without refresh) ;; esac
+          if [[ "$CASE" == before* ]]; then
             mkdir -p bin; gh release download v1.62.27 -R reddb-io/reddb -p red-linux-x86_64 -O bin/red; more+=(--no-minimum)
           fi
           find bin -type f | head -20
