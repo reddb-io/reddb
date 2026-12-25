@@ -18,6 +18,10 @@ const FEW_ROWS: usize = 64;
 /// a condition on other columns, no more than one row in this many is looked up
 /// before two of them match, so a page without a match stays almost as fast.
 const ROWS_PER_LOOKUP_WITHOUT_MATCH: usize = 512;
+/// After a page that was looked up in vain, as many pages with conditions on
+/// the same columns are read without a lookup.
+const PAGES_WITHOUT_LOOKUP: u8 = 7;
+const CONDITIONS_KEPT_MAX: usize = 64;
 /// Attempts to prove that an index has every row, for as long as it is open.
 const PROOF_ATTEMPTS_MAX: u64 = 3;
 
@@ -42,6 +46,10 @@ fn sorts_alone(key: &[u8]) -> bool {
     }
 }
 
+/// The conditions under which one end of an index had hardly a match, and how
+/// many pages with them are still read without a lookup.
+pub(super) type EndsInVain = std::collections::HashMap<u64, u8>;
+
 /// One end of one index, chosen for a statement.
 pub(in crate::runtime) struct OrderedEnd {
     index: Arc<RuntimeBtreeIndex>,
@@ -54,6 +62,8 @@ pub(in crate::runtime) struct OrderedEnd {
     pub(in crate::runtime) start_at_limit: bool,
     /// Postings to read at most while hardly any row matches the WHERE.
     pub(in crate::runtime) unmatched_max: usize,
+    /// Names the other columns of the WHERE, if it has any, and the end.
+    conditions: Option<u64>,
     /// The WHERE excludes every row outside `range`.
     filtered: bool,
     /// NULLs come after every value, or the WHERE excludes them.
@@ -97,6 +107,34 @@ impl OrderedEnd {
 
     pub(in crate::runtime) fn spent(&self) -> usize {
         self.budget.spent
+    }
+
+    /// Whether this page is read without a lookup, because one like it was
+    /// looked up in vain. Asked once for each statement.
+    pub(in crate::runtime) fn passes(&self) -> bool {
+        let Some(conditions) = self.conditions else {
+            return false;
+        };
+        let mut in_vain = self.index.ends_in_vain.lock();
+        let Some(pages) = in_vain.get_mut(&conditions) else {
+            return false;
+        };
+        *pages -= 1;
+        if *pages == 0 {
+            in_vain.remove(&conditions);
+        }
+        true
+    }
+
+    /// Hardly any row at this end met the WHERE.
+    pub(in crate::runtime) fn looked_in_vain(&self) {
+        if let Some(conditions) = self.conditions {
+            let mut in_vain = self.index.ends_in_vain.lock();
+            if in_vain.len() >= CONDITIONS_KEPT_MAX {
+                in_vain.clear();
+            }
+            in_vain.insert(conditions, PAGES_WITHOUT_LOOKUP);
+        }
     }
 
     /// Whether the postings that may still be read, up to `target`, promise
@@ -548,7 +586,13 @@ impl IndexStore {
         } else {
             usize::MAX
         };
+        let conditions = residual.then(|| {
+            let mut hasher = DefaultHasher::new();
+            (filter_columns, ascending).hash(&mut hasher);
+            hasher.finish()
+        });
         Some(OrderedEnd {
+            conditions,
             generation: index.generation.load(Ordering::Acquire),
             revision,
             budget: PostingBudget {

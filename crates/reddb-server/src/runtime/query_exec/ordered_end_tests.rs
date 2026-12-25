@@ -13,6 +13,9 @@ thread_local! {
     /// Give up early while hardly any row matches, as the server does. `open`
     /// turns it off, so that small tables reach every interval.
     pub(super) static STOP_WITHOUT_MATCHES: Cell<bool> = const { Cell::new(true) };
+    /// Read the pages after one that was looked up in vain as before, as the
+    /// server does.
+    pub(super) static REMEMBERS: Cell<bool> = const { Cell::new(false) };
 }
 
 fn open(directory: &tempfile::TempDir) -> RedDBRuntime {
@@ -781,6 +784,42 @@ fn a_reverse_page_without_a_match_stops_at_its_limit() {
             }
         }
     }
+}
+
+/// Without that, every such page paid for its lookups.
+#[test]
+fn a_page_without_a_match_spares_the_next_ones_the_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = without_id_index(&dir, 20_000);
+    STOP_WITHOUT_MATCHES.set(true);
+    REMEMBERS.set(true);
+    let page = |condition: &str, spent: &[usize]| {
+        let sql = format!("SELECT id, at FROM t WHERE {condition} ORDER BY at DESC LIMIT 10");
+        start(Trace::default());
+        let (_, used) = same(&db, &sql, condition);
+        assert_disjoint(&finish(), spent);
+        used
+    };
+    for _ in 0..2 {
+        assert!(!page("kind = 5", &[18, 39]));
+        for value in 6..13 {
+            assert!(!page(&format!("kind = {value}"), &[]));
+        }
+    }
+    // Other conditions, and none, are not affected.
+    assert!(!page("kind = 5", &[18, 39]));
+    assert!(!page("kind = 5 AND id > 0", &[18, 39]));
+    assert!(
+        same(
+            &db,
+            "SELECT id, at FROM t ORDER BY at DESC LIMIT 10",
+            "no condition"
+        )
+        .1
+    );
+    assert!(page("id > 0", &[18]));
+    assert!(page("id > 0", &[18]));
+    REMEMBERS.set(false);
 }
 
 #[test]

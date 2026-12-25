@@ -110,6 +110,14 @@ fn unmatched_max(end: &OrderedEnd) -> usize {
     end.unmatched_max
 }
 
+fn remembers() -> bool {
+    #[cfg(test)]
+    if !tests::REMEMBERS.get() {
+        return false;
+    }
+    true
+}
+
 fn seen_bytes(capacity: usize) -> usize {
     capacity.saturating_mul(2 * std::mem::size_of::<EntityId>())
 }
@@ -156,6 +164,9 @@ pub(super) fn try_read(
     let Some((mut end, top)) = plan(db, query, indexes) else {
         return Ok(None);
     };
+    if remembers() && end.passes() {
+        return Ok(None);
+    }
     let table_name = query.table.as_str();
     let generation = indexes.indexed_mutation_generation_for(table_name);
     let stable = || {
@@ -186,6 +197,7 @@ pub(super) fn try_read(
         };
         target = target.min(most);
         if target <= end.spent() {
+            end.looked_in_vain();
             return Ok(None);
         }
         let next = end.read(target);
@@ -239,6 +251,7 @@ pub(super) fn try_read(
             // A boundary tie can cover one or more later targets.
             while top.saturating_add(spare) <= end.spent() {
                 if spare == SPARE_MAX {
+                    end.looked_in_vain();
                     return Ok(None);
                 }
                 spare = (spare * SPARE_GROWTH).clamp(SPARE_MIN, SPARE_MAX);

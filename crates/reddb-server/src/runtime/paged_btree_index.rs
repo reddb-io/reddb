@@ -473,6 +473,7 @@ pub(super) struct RuntimeBtreeIndex {
     subtree_summary: parking_lot::Mutex<Option<subtree_summary::SubtreeSummaryTree>>,
     /// Attempts so far to prove [`OverlayBtree::every_row_posted`].
     proof_attempts: parking_lot::Mutex<u64>,
+    ends_in_vain: parking_lot::Mutex<ordered_end::EndsInVain>,
 }
 
 /// Attempts of a range read without the publication lock before it takes it.
@@ -5424,6 +5425,7 @@ impl RedDBRuntime {
                 certified_complete_root: parking_lot::RwLock::new(None),
                 subtree_summary: parking_lot::Mutex::new(None),
                 proof_attempts: parking_lot::Mutex::new(0),
+                ends_in_vain: Default::default(),
             }),
         );
         prepared.has_paged_btrees.store(true, Ordering::Release);
