@@ -1089,6 +1089,13 @@ impl crate::RedDBRuntime {
         if let Some((collection, ..)) = without_room {
             store.note_room_event(collection, "takes the checkpoint itself");
         }
+        // At the other boundaries the statement is in the middle of its rows.
+        if matches!(
+            boundary,
+            CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+        ) {
+            self.remove_dead_versions_before_checkpoint(true);
+        }
         let by_volume = outgrowing.is_some();
         let is_volume_delta = outgrowing.as_ref().is_some_and(|t| !t.first_publication);
         let result = if is_volume_delta {
@@ -1267,10 +1274,7 @@ impl crate::RedDBRuntime {
                 );
             }
         }
-        // The save writes every changed table, not only those that asked.
-        for collection in store.collections_changed_since_checkpoint() {
-            self.remove_dead_versions_before_checkpoint(&collection);
-        }
+        self.remove_dead_versions_before_checkpoint(false);
         // Release the `VolumeDeltaHandoff` leases inside `finish_cut()` as soon
         // as the paged snapshot commits and `vault_publication_lock` unlocks —
         // BEFORE post-cut cleanup, memory accounting refresh, or allocator trim

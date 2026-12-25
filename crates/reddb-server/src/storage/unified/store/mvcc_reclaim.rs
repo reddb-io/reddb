@@ -9,6 +9,10 @@ use reddb_engine::storage::secondary_index_read::{SecondaryRangeCursor, SECONDAR
 /// for versions to remove. About half of them are, after updates.
 const CHECKPOINT_ROWS_PER_SLICE: usize = 256;
 
+/// How long the removal waits for a read of the collection while a checkpoint
+/// holds every writer. Long enough for a read of one row, not for a scan.
+const STOPPED_WRITERS_WALK_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
+
 // These generation pins exist only within one fenced tick.
 enum ColdInventory {
     Payloads(BTreeCursor),
@@ -660,9 +664,14 @@ impl UnifiedStore {
     /// its end, it costs its leaf and its index entries once now and once more
     /// when it is removed. Removed first, one checkpoint does both. The rows
     /// are in the checkpoint's list already, so this doesn't make it longer.
+    ///
+    /// With `writers_stopped` the caller holds the publication lock and
+    /// everybody waits for it: one log record for each collection, and a scan
+    /// isn't waited for and keeps its versions.
     pub(crate) fn remove_dead_versions_before_checkpoint(
         &self,
         collection: &str,
+        writers_stopped: bool,
         snapshots: &SnapshotManager,
         mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
         mut never_committed: impl FnMut(&str, &[EntityId]),
@@ -676,11 +685,14 @@ impl UnifiedStore {
             .read()
             .get(collection)
             .and_then(|version| manager.checkpoint_mutations_since(&version.segments));
+        let changed = changed.unwrap_or_default();
+        let (slice, walk_wait) = if writers_stopped {
+            (changed.len().max(1), STOPPED_WRITERS_WALK_WAIT)
+        } else {
+            (CHECKPOINT_ROWS_PER_SLICE, MAINTENANCE_WALK_WAIT)
+        };
         let mut removed = 0;
-        for ids in changed
-            .unwrap_or_default()
-            .chunks(CHECKPOINT_ROWS_PER_SLICE)
-        {
+        for ids in changed.chunks(slice) {
             let Some(publication) = self.maintenance_fence() else {
                 break;
             };
@@ -705,7 +717,7 @@ impl UnifiedStore {
             });
             if !dead.is_empty() {
                 let before = self.mutations_since_checkpoint(collection);
-                let deleted = self.delete_batch_between_walks(collection, &dead)?;
+                let deleted = self.delete_batch_waiting(collection, &dead, Some(walk_wait))?;
                 report_never_committed(collection, aborted, &deleted, &mut never_committed);
                 self.charge_maintenance(collection, deleted.len(), before);
                 removed += deleted.len();

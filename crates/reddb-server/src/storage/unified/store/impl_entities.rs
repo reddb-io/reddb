@@ -2895,7 +2895,7 @@ impl UnifiedStore {
         )
     }
 
-    fn delete_batch_waiting(
+    pub(super) fn delete_batch_waiting(
         &self,
         collection: &str,
         ids: &[EntityId],

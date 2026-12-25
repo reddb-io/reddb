@@ -171,16 +171,43 @@ impl RedDBRuntime {
             && self.config_bool("runtime.mvcc.autovacuum.enabled", true)
     }
 
-    /// Removes dead versions from the rows the next checkpoint writes. Called
-    /// before it by the background worker, with no lock held.
-    pub(super) fn remove_dead_versions_before_checkpoint(&self, collection: &str) {
+    /// Removes dead versions from the rows the next checkpoint writes, of every
+    /// table: it writes them all, not only the one that asked for it.
+    ///
+    /// The background worker calls this twice: before the checkpoint with no
+    /// lock held, which does most of the work beside the writers, and with
+    /// `writers_stopped` for what they replaced in the meantime. A statement
+    /// that takes the checkpoint itself calls it only then. A version that is
+    /// written once leaves the list of changes, and only the slow walk over
+    /// whole tables finds it again.
+    pub(super) fn remove_dead_versions_before_checkpoint(&self, writers_stopped: bool) {
         if !self.may_reclaim_history() {
             return;
         }
         let store = self.inner.db.snapshot().store();
         let started = Instant::now();
+        let mut removed = 0;
+        for collection in store.collections_changed_since_checkpoint() {
+            removed += self.remove_dead_versions_of(&store, &collection, writers_stopped);
+        }
+        tracing::debug!(
+            target: "reddb::checkpoint",
+            removed,
+            writers_stopped,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "dead versions removed before the checkpoint"
+        );
+    }
+
+    fn remove_dead_versions_of(
+        &self,
+        store: &crate::storage::UnifiedStore,
+        collection: &str,
+        writers_stopped: bool,
+    ) -> usize {
         match store.remove_dead_versions_before_checkpoint(
             collection,
+            writers_stopped,
             &self.snapshot_manager(),
             |collection| {
                 self.mvcc_vacuum_cutoff_xid_for(collection)
@@ -191,15 +218,11 @@ impl RedDBRuntime {
                     .paged_btree_forget_rows(collection, rows)
             },
         ) {
-            Ok(removed) => tracing::debug!(
-                collection,
-                removed,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "dead versions removed before the checkpoint"
-            ),
+            Ok(removed) => removed,
             // The checkpoint writes them with the mark of their end instead.
             Err(error) => {
                 tracing::warn!(%error, collection, "dead versions stay for a later checkpoint");
+                0
             }
         }
     }

@@ -338,6 +338,12 @@ impl RedDBRuntime {
         let publication = store.vault_publication_lock.lock();
         let lock_wait_us = lock_wait_started.elapsed().as_micros() as u64;
         let lock_hold_started = std::time::Instant::now();
+        // A caller that brought the lock can be in the middle of a statement
+        // and removes them itself where it isn't.
+        if !already_owned {
+            checkpoint_phase(started, "remove_dead_versions");
+            self.remove_dead_versions_before_checkpoint(true);
+        }
         checkpoint_phase(started, "snapshot_indexes");
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         // Collections created since startup need the compact visibility

@@ -345,6 +345,38 @@ mod tests {
         );
     }
 
+    /// Versions replaced after the worker looked, or before a save that isn't
+    /// the worker's, are removed while the writers wait.
+    #[test]
+    fn a_save_by_hand_writes_no_replaced_version() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = two_saved_tables(directory.path());
+        change_both(&runtime, 1);
+        runtime.checkpoint().expect("save");
+        assert_eq!(versions(&runtime, "a"), 3_000);
+        assert_eq!(versions(&runtime, "b"), 3_000);
+        assert_eq!(total(&runtime, "a"), "15600");
+    }
+
+    /// Without the worker, and with it when memory is short, a statement
+    /// takes the save itself. These saves wrote every replaced version, and
+    /// the file grew with each `UPDATE`.
+    #[test]
+    fn a_save_that_a_statement_takes_writes_no_replaced_version() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = two_saved_tables(directory.path());
+        for value in 1..=40 {
+            change_both(&runtime, value);
+        }
+        // 36,000 replaced versions of each table, and a save at the latest
+        // when a list of 16,384 changes is full.
+        for table in ["a", "b"] {
+            let left = versions(&runtime, table);
+            assert!(left < 3_000 + 16_384, "{left} versions of {table}");
+            assert_eq!(total(&runtime, table), "50700");
+        }
+    }
+
     /// A transaction that began before the changes reads the old values of
     /// both tables before, during and after the save.
     #[test]
