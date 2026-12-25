@@ -1,0 +1,418 @@
+//! A write that the client saw confirmed, and a change of the range's owner
+//! at the same moment. Three nodes over real connections: `n1` leads the
+//! cluster and holds a mirror, `n2` holds the other mirror, `n3` is the owner.
+
+use super::*;
+use crate::api::DurabilityMode;
+use crate::auth::{AuthConfig, AuthStore};
+use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+use crate::replication::FailoverProfile;
+use std::sync::atomic::AtomicI64;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+
+const NODES: [&str; 3] = ["n1", "n2", "n3"];
+const TABLE: &str = "kept";
+
+/// The network from one node to another. A held link keeps the bytes and
+/// delivers them later, as a slow network or a busy node does.
+struct Link {
+    url: String,
+    open: watch::Sender<bool>,
+}
+
+impl Link {
+    async fn to(target: String) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (open, gate) = watch::channel(true);
+        tokio::spawn(async move {
+            while let Ok((near, _)) = listener.accept().await {
+                let Ok(far) = tokio::net::TcpStream::connect(&target).await else {
+                    continue;
+                };
+                let _ = near.set_nodelay(true);
+                let _ = far.set_nodelay(true);
+                let (near_read, near_write) = near.into_split();
+                let (far_read, far_write) = far.into_split();
+                tokio::spawn(pass(near_read, far_write, gate.clone()));
+                tokio::spawn(pass(far_read, near_write, gate.clone()));
+            }
+        });
+        Self { url, open }
+    }
+
+    fn hold(&self) {
+        self.open.send_replace(false);
+    }
+
+    fn release(&self) {
+        self.open.send_replace(true);
+    }
+}
+
+async fn pass(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    mut gate: watch::Receiver<bool>,
+) {
+    let mut buffer = vec![0; 64 * 1024];
+    while let Ok(n) = from.read(&mut buffer).await {
+        if n == 0 || gate.wait_for(|open| *open).await.is_err() {
+            break;
+        }
+        if to.write_all(&buffer[..n]).await.is_err() {
+            break;
+        }
+    }
+}
+
+struct Cluster {
+    runtimes: Vec<RedDBRuntime>,
+    coords: Vec<Arc<LiveClusterCoordinator>>,
+    sups: Vec<Arc<SupervisorNode>>,
+    servers: Vec<tokio::task::JoinHandle<()>>,
+    /// Heartbeats of the leader to the owner.
+    heartbeats: Link,
+    /// Writes of the owner to the leader's mirror.
+    writes: Link,
+    _dir: tempfile::TempDir,
+}
+
+impl Cluster {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let listeners: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addrs: Vec<_> = listeners
+            .iter()
+            .map(|l| l.local_addr().unwrap().to_string())
+            .collect();
+        let urls: Vec<_> = addrs.iter().map(|a| format!("http://{a}")).collect();
+        let heartbeats = Link::to(addrs[2].clone()).await;
+        let writes = Link::to(addrs[0].clone()).await;
+
+        let mut cluster = Self {
+            runtimes: Vec::new(),
+            coords: Vec::new(),
+            sups: Vec::new(),
+            servers: Vec::new(),
+            heartbeats,
+            writes,
+            _dir: dir,
+        };
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let path = cluster._dir.path().join(format!("{}.rdb", NODES[i]));
+            let rt = RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(path)
+                    .with_durability_mode(DurabilityMode::WalDurableGrouped)
+                    .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut voters = urls.clone();
+            let mut members = urls.clone();
+            if i == 0 {
+                voters[2] = cluster.heartbeats.url.clone();
+            }
+            if i == 2 {
+                members[0] = cluster.writes.url.clone();
+            }
+            let sup = SupervisorNode::new_data(
+                rt.clone(),
+                SupervisorConfig::from_failover_profile(
+                    NODES[i],
+                    &urls[i],
+                    (0..3)
+                        .map(|n| SupervisorPeer::data(NODES[n], &voters[n]))
+                        .collect(),
+                    FailoverProfile::AGGRESSIVE,
+                )
+                .with_mode(SupervisorMode::ShardedCluster),
+            );
+            let mut cfg = ClusterConfig::new(
+                "confirmed-writes",
+                NODES[i],
+                &urls[i],
+                "",
+                "",
+                (0..3)
+                    .map(|n| ClusterPeerInfo::data(NODES[n], &members[n], "", ""))
+                    .collect(),
+            );
+            cfg.default_commit_policy = CommitPolicy::Quorum;
+            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+            coord
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .unwrap();
+            let server = RedDBGrpcServer::with_options(
+                rt.clone(),
+                GrpcServerOptions {
+                    bind_addr: addrs[i].clone(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    require_auth: false,
+                    ..AuthConfig::default()
+                })),
+            )
+            .with_supervisor(Arc::clone(&sup));
+            cluster.servers.push(tokio::spawn(async move {
+                let _ = server.serve_on(listener).await;
+            }));
+            cluster.runtimes.push(rt);
+            cluster.coords.push(coord);
+            cluster.sups.push(sup);
+        }
+
+        let event = ClusterCatalogEvent::EstablishCollection {
+            collection: TABLE.into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![WireRangeOwnership {
+                collection: TABLE.into(),
+                range_id: 1,
+                slot_start: 0,
+                slot_end: PRODUCTION_HASH_SLOT_COUNT,
+                owner_id: "n3".into(),
+                hot_mirror_replicas: vec!["n1".into(), "n2".into()],
+                replication_factor: 3,
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_key_mode: "hash".into(),
+            }],
+            time_bucket_ns: None,
+        };
+        for (coord, rt) in cluster.coords.iter().zip(&cluster.runtimes) {
+            coord.apply_catalog_event(event.clone());
+            let _local = LocalExecGuard::enter();
+            rt.execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
+                .unwrap();
+        }
+
+        let _ = cluster.sups[0].run_election_round().await;
+        assert!(cluster.sups[0].is_control_leader());
+        for _ in 0..3 {
+            cluster.sups[0].broadcast_heartbeat_once().await;
+        }
+        assert!(cluster.sups[2].has_valid_cluster_lease());
+        cluster
+    }
+
+    /// One INSERT at the first owner, on the way of every client query.
+    async fn insert(&self, id: i64) -> RedDBResult<()> {
+        let coord = Arc::clone(&self.coords[2]);
+        tokio::task::spawn_blocking(move || insert(&coord, id))
+            .await
+            .unwrap()
+    }
+
+    fn ids(&self, node: usize) -> BTreeSet<i64> {
+        let _local = LocalExecGuard::enter();
+        self.runtimes[node]
+            .execute_query(&format!("SELECT id FROM {TABLE}"))
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .map(|record| match record.get("id") {
+                Some(Value::Integer(id)) => *id,
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn owner(&self) -> (String, u64) {
+        let catalog = self.coords[0].catalog.read();
+        let range = catalog
+            .range(&CollectionId::new(TABLE).unwrap(), RangeId::new(1))
+            .unwrap();
+        (node_id_from_identity(range.owner()), range.epoch().value())
+    }
+
+    /// Wait until the three nodes hold the same rows and stay that way.
+    async fn settle(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut quiet = 0;
+        while Instant::now() < deadline {
+            let first = self.ids(0);
+            if first == self.ids(1) && first == self.ids(2) {
+                quiet += 1;
+                if quiet == 5 {
+                    return true;
+                }
+            } else {
+                quiet = 0;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        false
+    }
+
+    /// The confirmed rows that a node does not have, for each node.
+    fn missing(&self, confirmed: &BTreeSet<i64>) -> [Vec<i64>; 3] {
+        std::array::from_fn(|node| {
+            let held = self.ids(node);
+            confirmed.difference(&held).copied().collect()
+        })
+    }
+
+    fn start_loops(&self) {
+        for sup in &self.sups {
+            sup.start_background_loop(&tokio::runtime::Handle::current());
+        }
+    }
+
+    async fn stop(self) {
+        self.heartbeats.release();
+        self.writes.release();
+        for sup in &self.sups {
+            sup.stop();
+        }
+        for server in &self.servers {
+            server.abort();
+        }
+        for rt in &self.runtimes {
+            rt.detach_cluster_coordinator();
+            let _ = rt.graceful_shutdown(false);
+        }
+    }
+}
+
+fn insert(coord: &Arc<LiveClusterCoordinator>, id: i64) -> RedDBResult<()> {
+    let sql = format!("INSERT INTO {TABLE} (id) VALUES ({id})");
+    coord
+        .intercept_query(&sql, &[], Some(CommitPolicy::Quorum), 0, false)
+        .map(|result| assert!(result.is_some(), "the cluster did not take the INSERT"))
+}
+
+fn rounds() -> usize {
+    std::env::var("CONFIRMED_WRITE_ROUNDS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1)
+}
+
+/// The leader hears the position of `n2`, then `n3` confirms five more rows
+/// with `n2` alone, then the leader replaces `n3`. With `heard_again` the
+/// leader hears the position once more before that.
+async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
+    let mut lost = 0;
+    for round in 1..=rounds() {
+        let cluster = Cluster::start().await;
+        let mut confirmed = BTreeSet::new();
+        for id in 1..=20 {
+            cluster.insert(id).await.unwrap();
+            confirmed.insert(id);
+        }
+        assert!(cluster.settle().await, "the first rows did not arrive");
+        for _ in 0..2 {
+            cluster.sups[0].broadcast_heartbeat_once().await;
+        }
+
+        cluster.heartbeats.hold();
+        cluster.writes.hold();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        cluster.sups[0].broadcast_heartbeat_once().await;
+        for id in 21..=25 {
+            cluster.insert(id).await.unwrap();
+            confirmed.insert(id);
+        }
+        if heard_again {
+            cluster.sups[0].broadcast_heartbeat_once().await;
+        }
+        let changed = cluster.coords[0].failover_unreachable_member("n3").await;
+        let (owner, epoch) = cluster.owner();
+        let at_once = cluster.missing(&confirmed);
+
+        cluster.heartbeats.release();
+        cluster.writes.release();
+        cluster.start_loops();
+        let settled = cluster.settle().await;
+        let missing = cluster.missing(&confirmed);
+        println!(
+            "ROUND {round} heard_again={heard_again} changed={changed} owner={owner} \
+             epoch={epoch} confirmed={} missing_at_once={at_once:?} settled={settled} \
+             missing={missing:?}",
+            confirmed.len(),
+        );
+        assert_eq!(changed, 1);
+        lost += usize::from(missing.iter().any(|ids| !ids.is_empty()));
+        cluster.stop().await;
+    }
+    println!("SUM heard_again={heard_again}: {lost} rounds lost confirmed rows");
+    lost
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_owner_has_every_confirmed_write() {
+    assert_eq!(owner_replaced_after_a_write(false).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_owner_heard_again_has_every_confirmed_write() {
+    assert_eq!(owner_replaced_after_a_write(true).await, 0);
+}
+
+/// Nothing is forced here except one late heartbeat to a healthy owner that
+/// goes on writing to both mirrors for eight clients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
+    let mut lost = 0;
+    for round in 1..=rounds() {
+        let cluster = Cluster::start().await;
+        cluster.start_loops();
+        let next = Arc::new(AtomicI64::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let clients: Vec<_> = (0..8)
+            .map(|_| {
+                let coord = Arc::clone(&cluster.coords[2]);
+                let (next, stop) = (Arc::clone(&next), Arc::clone(&stop));
+                tokio::task::spawn_blocking(move || {
+                    let (mut confirmed, mut refused) = (Vec::new(), Vec::new());
+                    while !stop.load(Ordering::Acquire) {
+                        let id = next.fetch_add(1, Ordering::Relaxed);
+                        match insert(&coord, id) {
+                            Ok(()) => confirmed.push(id),
+                            Err(error) => refused.push(error.to_string()),
+                        }
+                    }
+                    (confirmed, refused)
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        cluster.heartbeats.hold();
+        let held = Instant::now();
+        while cluster.owner().1 == 1 && held.elapsed() < Duration::from_secs(8) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let held_ms = held.elapsed().as_millis();
+        cluster.heartbeats.release();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.store(true, Ordering::Release);
+        let mut confirmed = BTreeSet::new();
+        let mut refused = Vec::new();
+        for client in clients {
+            let (ok, not_ok) = client.await.unwrap();
+            confirmed.extend(ok);
+            refused.extend(not_ok);
+        }
+        let (owner, epoch) = cluster.owner();
+        let settled = cluster.settle().await;
+        let missing = cluster.missing(&confirmed);
+        println!(
+            "ROUND {round} load held_ms={held_ms} owner={owner} epoch={epoch} confirmed={} \
+             refused={} first_refused={:?} settled={settled} missing={missing:?}",
+            confirmed.len(),
+            refused.len(),
+            refused.first(),
+        );
+        lost += usize::from(missing.iter().any(|ids| !ids.is_empty()));
+        cluster.stop().await;
+    }
+    println!("SUM load: {lost} rounds lost confirmed rows");
+    assert_eq!(lost, 0);
+}

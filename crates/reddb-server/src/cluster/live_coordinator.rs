@@ -106,6 +106,8 @@ use crate::storage::{EntityId, UnifiedStore};
 mod batch_insert;
 pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skipped_row};
 #[cfg(test)]
+mod confirmed_writes;
+#[cfg(test)]
 pub(crate) mod deterministic_sim;
 mod failure_domains;
 mod managed;
