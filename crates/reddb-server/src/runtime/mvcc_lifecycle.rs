@@ -931,7 +931,12 @@ impl RedDBRuntime {
         if self.inner.transaction_state.in_transaction(conn_id) {
             return self.with_deferred_store_wal_if_transaction(f);
         }
+        let b1016_chunk = boundary != CheckpointBoundary::Statement;
+        let b1016 = std::time::Instant::now();
         self.checkpoint_when_due(0, boundary)?;
+        if b1016_chunk {
+            tracing::info!("B1016 checkpoint us={}", b1016.elapsed().as_micros() as u64);
+        }
         if !capture_autocommit_events {
             return f();
         }
@@ -962,7 +967,11 @@ impl RedDBRuntime {
                 updates.prepare()?;
                 let logged = self.log_rows_and_records(actions, records, 0)?;
                 if waits_inside {
+                    let b1016 = std::time::Instant::now();
                     *last_lsn = self.finish_logged_records(logged)?;
+                    if b1016_chunk {
+                        tracing::info!("B1016 disk us={}", b1016.elapsed().as_micros() as u64);
+                    }
                     if let Some(writer) = &mut graph_writer {
                         writer.commit();
                     }
@@ -976,7 +985,11 @@ impl RedDBRuntime {
             .and_then(|()| {
                 // Without the fence, so that other writers share the disk write.
                 if let Some(logged) = waiting {
+                    let b1016 = std::time::Instant::now();
                     *last_lsn = self.finish_logged_records(logged)?;
+                    if b1016_chunk {
+                        tracing::info!("B1016 disk us={}", b1016.elapsed().as_micros() as u64);
+                    }
                     #[cfg(test)]
                     self.index_store_ref().mutation_test_hook(
                         "",
