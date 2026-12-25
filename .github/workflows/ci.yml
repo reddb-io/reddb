@@ -1308,7 +1308,7 @@ jobs:
 
   nightly-report:
     name: Open an issue when the night is red
-    needs: [gate, platforms, serialization-lint, version-integrity, contract-matrix, driver-wire-conformance, docs-matrix, helm-chart, afk-validation-sidecar, quality, serverless-wal-archive, rql-conformance, drivers-python-build, drivers-node, client-size-budget, test-shards, tests, chaos]
+    needs: [gate, platforms, serialization-lint, version-integrity, contract-matrix, driver-wire-conformance, docs-matrix, helm-chart, afk-validation-sidecar, quality, serverless-wal-archive, rql-conformance, drivers-python-build, drivers-node, client-size-budget, test-shards, tests, chaos, kill-check]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
