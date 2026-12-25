@@ -2785,12 +2785,14 @@ impl SupervisorNode {
         }) {
             return 0;
         }
-        let lease_duration_ms =
-            if activating || (self.inventory_id.is_some() && !self.has_valid_cluster_lease()) {
-                0
-            } else {
-                self.config.lease_window_ms
-            };
+        // A leader without a majority gives nobody the right to write: the other
+        // members may have a new leader, which can't reach these owners.
+        let in_cluster = self.config.mode == SupervisorMode::ShardedCluster;
+        let lease_duration_ms = if activating || (in_cluster && !self.has_valid_cluster_lease()) {
+            0
+        } else {
+            self.config.lease_window_ms
+        };
 
         let peers = self.remote_peers();
         // Raft §5.6: a single dead or slow peer must never stall leader lease
@@ -4203,6 +4205,58 @@ mod tests {
             _ = std::future::ready(()) => panic!("placement still blocked after commit"),
         }
         assert!(proposal.await.committed);
+        server.abort();
+    }
+
+    /// Two of five members still reach each other. The other three can elect a
+    /// leader and replace an owner that this leader keeps alive.
+    #[tokio::test]
+    async fn a_leader_without_a_majority_gives_no_right_to_write() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let nobody = "http://127.0.0.1:1";
+        let node = |id: &str| {
+            let others = ["a", "b", "c", "d", "e"].into_iter().filter(|o| *o != id);
+            let peer = |other: &str| {
+                let addr = if other == "b" { &addr } else { nobody };
+                SupervisorPeer::data(other, addr)
+            };
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                nobody,
+                others.map(peer).collect(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg)
+        };
+        let (leader, owner) = (node("a"), node("b"));
+        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&owner));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        // Not the leases of the start.
+        owner.tracker.lock().cluster_lease_deadline = None;
+        {
+            let mut tracker = leader.tracker.lock();
+            tracker.is_control_leader = true;
+            tracker.cluster_lease_deadline = None;
+        }
+
+        // The first heartbeat brings the answer that a lease starts from.
+        for _ in 0..3 {
+            assert_eq!(leader.broadcast_heartbeat_once().await, 2);
+            assert!(!owner.has_valid_cluster_lease());
+        }
+
+        // While its own lease lasts, the leader had a majority just now.
+        let lease = Instant::now() + Duration::from_secs(60);
+        leader.tracker.lock().cluster_lease_deadline = Some(lease);
+        assert_eq!(leader.broadcast_heartbeat_once().await, 2);
+        assert!(owner.has_valid_cluster_lease());
         server.abort();
     }
 
