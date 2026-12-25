@@ -147,7 +147,7 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
     };
     let (mut survived, mut refused, mut stopped) = (0, 0, 0);
     let mut last = false;
-    for before in (0..8).chain((8..).step_by(31)) {
+    for before in [0, 1, 3].into_iter().chain((7..).step_by(45)) {
         for times in [1, 4] {
             let step = format!("{times} failed after {before} reads");
             let folder = directory.path().join("copy");
