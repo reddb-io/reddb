@@ -1392,6 +1392,7 @@ struct RuntimeInner {
     started_at_unix_ms: u128,
     probabilistic: probabilistic_store::ProbabilisticStore,
     index_store: index_store::IndexStore,
+    scan_door: scan_door::ScanDoor,
     cdc: crate::replication::cdc::CdcBuffer,
     pub(crate) checkpoint_projection_stats: CheckpointProjectionStats,
     pub(crate) scrub_state: parking_lot::Mutex<ScrubRuntimeState>,
@@ -2253,6 +2254,7 @@ mod locked_rows_tests;
 mod row_reservation;
 #[cfg(test)]
 mod rows_after_begin_tests;
+mod scan_door;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
 mod view_select;

@@ -119,9 +119,8 @@ pub(super) fn take_declined() -> Option<Declined> {
 /// to the last that does, that may each defer one as soon as they find a
 /// reader in its way. Every one of them leaves the WAL uncut, whichever
 /// collections it defers. Later ones wait for the readers first: up to
-/// `DEFERRING_READER_PATIENCE` before they hold the writers, and up to
-/// `DUE_READER_WAIT` with them held, during which new readers of the
-/// collection queue behind them.
+/// `DEFERRING_READER_PATIENCE` before they hold the writers. Once the WAL is
+/// nearly full too, new scans wait for the checkpoint; see `scan_door`.
 const UNCUT_CHECKPOINTS_MAX: u32 = 3;
 /// However often checkpoints come, the WAL stays uncut without those waits
 /// for no longer than this.
@@ -139,11 +138,7 @@ const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
 pub(crate) const DEFERRING_READER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 /// What a delta that may be deferred waits, with the writers held, for a
 /// reader of its collection to let go: what a lookup takes, not a scan.
-const DEFERRABLE_READER_WAIT: std::time::Duration = READER_PIN_WAIT;
-/// What a delta waits with the writers held for the readers of a collection
-/// once the WAL has stayed uncut for `UNCUT_CHECKPOINTS_MAX` checkpoints,
-/// before deferring it once more.
-const DUE_READER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const DEFERRABLE_READER_WAIT: std::time::Duration = READER_PIN_WAIT;
 
 #[cfg(test)]
 thread_local! {
@@ -204,6 +199,9 @@ impl PublicationDeferral {
 /// again at the next statement, the checkpoint deferred it again, before
 /// every statement, while a cursor stayed open.
 const VOLUME_CHECKPOINT_DEFERRAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+/// The same once the WAL is nearly full, so that the next checkpoint comes
+/// before it is.
+const FULL_WAL_DEFERRAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a checkpoint by volume may defer a collection a reader holds. On
 /// unless `RED_CHECKPOINT_DEFER_BY_VOLUME=false` (or `REDDB_...`): one that may
@@ -256,7 +254,6 @@ pub struct CheckpointDeferralStats {
 /// handler's 30 s, after up to 20 s of waiting for scans before it holds the
 /// writers, however many collections readers hold.
 const DEFERRABLE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_millis(500);
-const DUE_READER_WAIT_TOTAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The waits for readers left to one deferring checkpoint.
 #[derive(Clone, Copy, Debug)]
@@ -266,15 +263,10 @@ pub(super) struct ReaderWaits {
 }
 
 impl ReaderWaits {
-    pub(super) fn new(due: bool) -> Self {
-        let total = if due {
-            DUE_READER_WAIT_TOTAL
-        } else {
-            DEFERRABLE_READER_WAIT_TOTAL
-        };
+    pub(super) fn new() -> Self {
         Self {
-            step: deferrable_backing_wait(due),
-            until: std::time::Instant::now() + total,
+            step: DEFERRABLE_READER_WAIT,
+            until: std::time::Instant::now() + DEFERRABLE_READER_WAIT_TOTAL,
         }
     }
 
@@ -287,18 +279,6 @@ impl ReaderWaits {
         #[cfg(test)]
         reader_deferral_tests::record_reader_wait(*self, wait);
         wait
-    }
-}
-
-/// How long a delta in progress may wait for the readers of its base: `None`
-/// for as long as copying the collection would be worth (the engine's own
-/// bound), otherwise a lookup's time, or `DUE_READER_WAIT` once the WAL has
-/// stayed uncut for long enough.
-pub(super) fn deferrable_backing_wait(due: bool) -> std::time::Duration {
-    if due {
-        DUE_READER_WAIT
-    } else {
-        DEFERRABLE_READER_WAIT
     }
 }
 
@@ -1881,6 +1861,11 @@ impl UnifiedStore {
         let wal_deferral_half = self.reader_deferral_wal_bytes_max() / 2;
         let segment_bytes = self.segment_memory_bytes();
         let heavy_sorted_cooldown = self.volume_deltas.heavy_sorted_cooldown_active();
+        let backoff = if self.is_reader_wal_nearly_full() {
+            FULL_WAL_DEFERRAL_BACKOFF
+        } else {
+            VOLUME_CHECKPOINT_DEFERRAL_BACKOFF
+        };
         let recently_deferred: std::collections::HashSet<String> = self
             .checkpoint_versions
             .read()
@@ -1889,9 +1874,7 @@ impl UnifiedStore {
                 version
                     .publication_deferral
                     .as_ref()
-                    .is_some_and(|deferral| {
-                        deferral.last.elapsed() < VOLUME_CHECKPOINT_DEFERRAL_BACKOFF
-                    })
+                    .is_some_and(|deferral| deferral.last.elapsed() < backoff)
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2097,6 +2080,26 @@ impl UnifiedStore {
             })
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
             .collect();
+        Self::await_free_backings(&changed, patience)
+    }
+
+    /// The same for `names`, whatever their size.
+    pub(crate) fn await_readers_of(
+        &self,
+        names: &[String],
+        patience: std::time::Duration,
+    ) -> Option<String> {
+        let read: Vec<(String, Arc<SegmentManager>)> = names
+            .iter()
+            .filter_map(|name| Some((name.clone(), self.get_collection(name)?)))
+            .collect();
+        Self::await_free_backings(&read, patience)
+    }
+
+    fn await_free_backings(
+        changed: &[(String, Arc<SegmentManager>)],
+        patience: std::time::Duration,
+    ) -> Option<String> {
         let started = std::time::Instant::now();
         loop {
             let Some((read, _)) = changed
@@ -3296,6 +3299,23 @@ impl UnifiedStore {
     /// for readers before it keeps the WAL once more.
     fn reader_wal_has_room(&self) -> bool {
         self.wal_bytes() < self.reader_deferral_wal_bytes_max()
+    }
+
+    fn is_reader_wal_nearly_full(&self) -> bool {
+        self.wal_bytes() >= self.reader_deferral_wal_bytes_max() / 4 * 3
+    }
+
+    /// The tables for which the WAL has been kept too often, or too long, now
+    /// that it is nearly full. A checkpoint may keep new scans of them out.
+    pub(crate) fn tables_left_too_long(&self, deferral: ReaderDeferral) -> Vec<String> {
+        if self.may_defer_for_reader(deferral)
+            && self.deferral_due()
+            && self.is_reader_wal_nearly_full()
+        {
+            self.checkpoint_deferred_collections()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Whether the WAL has stayed uncut for as many checkpoints, or as long,

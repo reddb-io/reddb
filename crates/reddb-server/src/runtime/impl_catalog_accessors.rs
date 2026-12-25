@@ -306,7 +306,23 @@ impl RedDBRuntime {
         // Scans of the tables this checkpoint will write are waited for here,
         // while nobody waits on the checkpoint. A caller that already holds
         // the publication lock has others waiting on it and does not wait.
+        let mut closed_door = None;
+        let mut has_waited = false;
         if !store.vault_publication_lock.is_owned_by_current_thread() {
+            // New scans wait outside, so that the ones that run are the last.
+            let left = store.tables_left_too_long(deferral);
+            closed_door = self.inner.scan_door.close(left.clone());
+            if closed_door.is_some() {
+                checkpoint_phase(started, "wait_for_last_scans");
+                std::thread::sleep(super::scan_door::PASSING_WAIT);
+                let wait = super::scan_door::LAST_SCANS_WAIT;
+                if store.await_readers_of(&left, wait).is_some() {
+                    closed_door = None;
+                }
+                has_waited = true;
+            }
+        }
+        if !has_waited && !store.vault_publication_lock.is_owned_by_current_thread() {
             // A read is stopped at the store's limit on its duration: a wait
             // a little longer than that outlasts every scan there is.
             let mut patience = self
@@ -367,6 +383,7 @@ impl RedDBRuntime {
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.unsaved.lock().clear();
                     publication.unlock_fair();
+                    drop(closed_door.take());
                     if !already_owned {
                         store.record_publication_lock_timings(
                             lock_wait_us,

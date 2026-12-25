@@ -717,12 +717,7 @@ fn a_scan_that_never_ends_is_deferred_until_it_ends() {
         deadline.step(format!("checkpoint {checkpoint}"));
         let due = runtime.db().store().deferral_due();
         assert_eq!(due, checkpoint > 3);
-        let wait = if due {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_millis(50)
-        };
-        assert_eq!(super::deferrable_backing_wait(due), wait);
+        assert_eq!(super::DEFERRABLE_READER_WAIT, Duration::from_millis(50));
         let started = Instant::now();
         runtime
             .checkpoint_deferring_read_collections()
@@ -740,13 +735,7 @@ fn a_scan_that_never_ends_is_deferred_until_it_ends() {
         );
         assert!(of_ratings(take_republished_collections()).is_empty());
         assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
-        // The first three give up at once; later ones wait a second for the
-        // readers, with new ones queued, before they give up again.
-        let bound = if checkpoint <= 3 {
-            Duration::from_millis(1_500)
-        } else {
-            Duration::from_millis(2_500)
-        };
+        let bound = Duration::from_millis(1_500);
         if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
             assert!(took < bound, "checkpoint {checkpoint} took {took:?}");
             assert!(
@@ -809,8 +798,8 @@ fn a_scan_that_never_ends_is_deferred_until_it_ends() {
 }
 
 /// Scans of a table that overlap without a gap leave no moment in which it is
-/// free. Checkpoints defer it a few times, and then one makes new scans queue
-/// behind it for a moment: the table is published and the WAL cut.
+/// free. Checkpoints defer it a few times. Once the WAL is nearly full, one
+/// keeps new scans waiting: the table is published and the WAL cut.
 #[test]
 fn a_table_that_is_always_read_is_still_saved() {
     let deadline = Deadline::new(
@@ -823,12 +812,13 @@ fn a_table_that_is_always_read_is_still_saved() {
     prepare(&runtime);
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
-    let readers: Vec<_> = [230, 310, 370, 430]
+    let readers: Vec<_> = [460, 620, 740, 860]
         .into_iter()
         .map(|hold| {
             let (runtime, stop, reads) = (runtime.clone(), Arc::clone(&stop), Arc::clone(&reads));
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
+                    drop(runtime.pass_scan_door("SELECT * FROM ratings", None));
                     let HeldScan { release, thread } =
                         HeldScan::start(&runtime, Some(Duration::from_millis(hold)));
                     thread.join().expect("scan");
@@ -845,6 +835,11 @@ fn a_table_that_is_always_read_is_still_saved() {
     let mut deferrals = 0;
     for checkpoint in 1..=8 {
         deadline.step(format!("checkpoint {checkpoint} beside the scans"));
+        if checkpoint == 5 {
+            // Up to here the size of the WAL gave no reason to keep scans out.
+            assert_eq!(deferrals, 4, "saved before the WAL was full");
+            set_reader_deferral_wal_bytes_max_for_test(1);
+        }
         load_scored(&runtime, ROWS + inserted, ROWS + inserted + 20);
         inserted += 20;
         let started = Instant::now();
@@ -862,13 +857,13 @@ fn a_table_that_is_always_read_is_still_saved() {
         }
         deferrals += 1;
     }
+    set_reader_deferral_wal_bytes_max_for_test(0);
     let stats = runtime.db().store().checkpoint_deferral_stats();
     stop.store(true, Ordering::Relaxed);
     for reader in readers {
         reader.join().expect("reader");
     }
-    assert!(deferrals >= 1, "the scans left a gap");
-    assert!(deferrals < 8, "the table was never saved");
+    assert_eq!(deferrals, 4, "the table was not saved at once");
     assert_eq!(stats.retained_wal_bytes, 0, "the WAL was not cut");
     assert_eq!(state(&runtime), expected(inserted));
     drop(runtime);
@@ -2696,10 +2691,8 @@ pub(super) fn record_reader_wait(budget: super::ReaderWaits, wait: Duration) {
     });
 }
 
-/// Once deferral is due, each wait for a reader with the writers held is a
-/// second; one per held table took a checkpoint with many held tables past
-/// the 30 s an HTTP handler has. All of them come out of one budget, and the
-/// tables still held once it is spent are deferred without waiting.
+/// The waits for readers with the writers held come out of one budget of half a
+/// second, however many tables are held and however often they were deferred.
 ///
 /// Discard each table's mutation history after a real update, so its delta
 /// gives up before waiting and the copy must wait for the base reader. This
@@ -2789,16 +2782,13 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     let waits = READER_WAITS.take().unwrap();
     assert!(waits.len() >= TABLES, "{waits:?}");
     let deadline = waits[0].0.until;
-    let total = Duration::from_secs(1);
+    let total = Duration::from_millis(500);
     assert!((started + total..=started + took + total).contains(&deadline));
-    let mut remaining = Duration::from_secs(1);
     for (budget, wait) in waits {
         assert_eq!(budget.until, deadline);
-        assert_eq!(budget.step, Duration::from_secs(1));
-        assert!(wait <= remaining);
-        remaining = wait;
+        assert_eq!(budget.step, Duration::from_millis(50));
+        assert!(wait <= budget.step);
     }
-    assert_eq!(remaining, Duration::ZERO);
     if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
         assert!(
             took < work + Duration::from_millis(1_800),

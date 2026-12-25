@@ -605,6 +605,7 @@ impl RedDBRuntime {
                     .as_millis(),
                 probabilistic: super::probabilistic_store::ProbabilisticStore::new(),
                 index_store: super::index_store::IndexStore::new(),
+                scan_door: Default::default(),
                 cdc: crate::replication::cdc::CdcBuffer::new(
                     options
                         .cdc_buffer_capacity

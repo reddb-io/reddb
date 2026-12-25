@@ -109,18 +109,24 @@ A checkpoint by write volume does it too, unless
 - The next checkpoint writes all of the table's changes since its last
   publication as one delta and cuts the WAL.
 - After three checkpoints in a row (or 15 minutes) that left the WAL uncut,
-  whatever tables they deferred, the next ones wait for the readers first,
-  then one second with writers held and new readers queued, before deferring
-  again, with a warning.
+  whatever tables they deferred, the next ones wait up to 20 seconds for the readers
+  before they hold any writer, and then defer again, with a warning.
 - Every wait for a reader with writers held comes out of one budget per
-  checkpoint (half a second, one second once due): once it is spent, a
+  checkpoint (half a second): once it is spent, a
   table a reader still holds is deferred without waiting. With up to 20
   seconds of waiting for scans before, a checkpoint asked for over HTTP
   answers within the handler's 30 seconds however many tables readers hold,
   unless copying or staging a table takes longer.
 - A table a checkpoint deferred is not the reason for a checkpoint by volume
   for 30 seconds: a cursor left open would otherwise make every statement
-  take one.
+  take one. Once the WAL is nearly full, that is 5 seconds.
+- Scans that overlap without a gap would keep the WAL for ever. After those
+  three checkpoints or 15 minutes, and with three quarters of the WAL limit
+  below used, a checkpoint makes new scans of the deferred tables wait: up to 8
+  seconds for the running scans to end, and until it has written the tables. No
+  scan waits longer than 10 seconds, and scans are kept waiting for at most a
+  tenth of the time. Writes, reads that an index answers and statements inside
+  a transaction never wait for this.
 - Once the WAL reaches 256 MiB or a quarter of the store's resident memory,
   whichever is less, the next checkpoints wait up to 20 seconds for the reader
   before they hold any writer. If it still reads, the table is deferred again

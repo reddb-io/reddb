@@ -3825,7 +3825,7 @@ impl UnifiedStore {
         let due = may_defer && self.deferral_due();
         // Every wait for a reader below comes out of one budget, so that a
         // checkpoint with many collections held stays within its caller's.
-        let reader_waits = may_defer.then(|| super::checkpoint_delta::ReaderWaits::new(due));
+        let reader_waits = may_defer.then(super::checkpoint_delta::ReaderWaits::new);
         let backing_wait = || {
             reader_waits
                 .as_ref()
