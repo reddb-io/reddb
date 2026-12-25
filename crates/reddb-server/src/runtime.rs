@@ -2321,6 +2321,8 @@ pub(crate) use function_validation::validate_statement as validate_statement_eff
 mod foreign_key;
 mod function_access;
 mod graph_contract;
+#[cfg(test)]
+mod graph_update_tests;
 mod hybrid_search;
 pub(crate) use hybrid_search::search_field_value;
 pub(crate) use record_search::StoredRows;
