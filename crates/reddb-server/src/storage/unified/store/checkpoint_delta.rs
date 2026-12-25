@@ -137,9 +137,15 @@ const READER_DEFERRAL_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
 /// because of a collection that has to be copied: the next start reads all of
 /// it.
 const WAL_BYTES_BEFORE_COPY_MAX: u64 = 500 * 1024 * 1024;
-/// Below that size a collection is copied when at least one row in this many
-/// has changed.
+/// With the memory for it used up, but a shorter WAL, a collection is copied
+/// when at least one row in this many has changed.
 const COPY_WORTH_ONE_CHANGE_IN: u64 = 16;
+/// Changes wait for that size, and the collections are then copied, while a
+/// copy of all of them writes at most this many rows for each change the WAL
+/// holds by then. Deltas have to come every ten thousand changes, each with
+/// the writers waiting: 51 of them in a minute of one-row INSERTs, and a third
+/// fewer INSERTs.
+const COPIED_ROWS_FOR_A_CHANGE_MAX: u64 = 2;
 /// Rows a checkpoint copies with the writers waiting, all its collections
 /// together: about 80 milliseconds. Past that the background worker copies
 /// them ahead. Each of 16 collections of 32,700 rows was short enough by
@@ -163,7 +169,19 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// For the checkpoints of this thread; zero restores the default.
+#[cfg(test)]
+thread_local! {
+    static DELTAS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For the statements of this thread: no table waits for a copy.
+#[cfg(test)]
+pub(crate) fn save_by_deltas_only_for_test(only: bool) {
+    DELTAS_ONLY.with(|slot| slot.set(only));
+}
+
+/// For the checkpoints of this thread; zero restores the default. Also the
+/// size at which a collection is copied.
 #[cfg(test)]
 pub(crate) fn set_reader_deferral_wal_bytes_max_for_test(bytes: u64) {
     READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(|max| max.set(bytes));
@@ -2071,6 +2089,14 @@ impl UnifiedStore {
             if mutations < due as u64 {
                 return None;
             }
+            let copy_due = resident_limit.is_some_and(|limit| {
+                wal_bytes >= self.wal_bytes_before_copy_max()
+                    || (segment_bytes >= limit / 4
+                        && mutations.saturating_mul(COPY_WORTH_ONE_CHANGE_IN) >= count)
+            });
+            if !copy_due && self.changes_wait_for_a_copy() {
+                return None;
+            }
             // Metadata can double the revision count. Avoid reconstructing the
             // whole journal on every sample while its bound is below the next
             // decision point. An unknown bound still takes the exact path.
@@ -2123,12 +2149,7 @@ impl UnifiedStore {
             let copies = known_rows.is_none();
             let is_due = match known_rows {
                 Some(rows) => rows >= due,
-                None => {
-                    resident_limit.is_some()
-                        && (wal_bytes >= self.wal_bytes_before_copy_max()
-                            || (wal_bytes >= wal_deferral_half
-                                && mutations.saturating_mul(COPY_WORTH_ONE_CHANGE_IN) >= count))
-                }
+                None => copy_due,
             };
             if !is_due || !manager.backing_is_free() {
                 return None;
@@ -2159,6 +2180,39 @@ impl UnifiedStore {
                 handed_off: false,
             })
         })
+    }
+
+    /// Whether the changed collections are so short, all of them together,
+    /// that one copy at the WAL's limit saves them for less than the deltas
+    /// until then. Not beside a long one: it needs its deltas, and each of
+    /// those checkpoints would copy the others.
+    fn changes_wait_for_a_copy(&self) -> bool {
+        #[cfg(test)]
+        if DELTAS_ONLY.with(std::cell::Cell::get) {
+            return false;
+        }
+        if self.config.resident_memory_bytes_max.is_none() {
+            return false;
+        }
+        let (mut rows, mut changes) = (0u64, 0u64);
+        let collections: Vec<(String, Arc<SegmentManager>)> = self
+            .resident
+            .collections
+            .read()
+            .iter()
+            .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
+            .collect();
+        for (name, manager) in &collections {
+            let changed = self.checkpoint_mutations(name, manager);
+            if changed > 0 {
+                changes = changes.saturating_add(changed);
+                rows = rows.saturating_add(manager.count() as u64);
+            }
+        }
+        // As many as the WAL holds at its limit, if they stay as they are.
+        let at_the_limit = u128::from(changes) * u128::from(self.wal_bytes_before_copy_max())
+            / u128::from(self.wal_bytes().max(1));
+        u128::from(rows) <= at_the_limit * u128::from(COPIED_ROWS_FOR_A_CHANGE_MAX)
     }
 
     /// Whether a checkpoint taken now, without anything prepared, would copy
@@ -2469,7 +2523,7 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection(collection) else {
             return true;
         };
-        if manager.count() as u64 <= MAINTENANCE_PACED_FROM_ROWS {
+        if manager.count() as u64 <= MAINTENANCE_PACED_FROM_ROWS || self.changes_wait_for_a_copy() {
             return true;
         }
         let started = std::time::Instant::now();
@@ -3430,6 +3484,13 @@ impl UnifiedStore {
     /// The WAL size at which a collection is copied however few rows changed;
     /// see `WAL_BYTES_BEFORE_COPY_MAX`.
     pub(crate) fn wal_bytes_before_copy_max(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let bytes = READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(std::cell::Cell::get);
+            if bytes != 0 {
+                return bytes;
+            }
+        }
         self.config
             .resident_memory_bytes_max
             .map_or(WAL_BYTES_BEFORE_COPY_MAX, |limit| {
