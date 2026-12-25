@@ -262,7 +262,9 @@ curl http://primary:5000/replication/status
 
 Replica status includes operational fields beyond role and LSN:
 
-- `state`: `idle`, `connecting`, `healthy`, `stalled_gap`, or `apply_error`
+- `state`: `idle`, `connecting`, `healthy`, `stalled_gap`, `apply_error`, or
+  `update_required` (the primary runs a newer version, and the replica has stopped
+  copying from it. It still answers with its old rows. Update the replica)
 - `last_error`: latest replication failure reason, when present
 - `last_seen_primary_lsn` and `last_seen_oldest_lsn`: the last frontier advertised by the primary
 

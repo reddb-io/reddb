@@ -89,6 +89,30 @@ pub fn cleanup_rebootstrap_artifacts(data_path: impl AsRef<Path>) {
     let _ = fs::remove_file(previous_path);
 }
 
+/// The version of a copy that only a newer release can read. `first_piece` is the
+/// start of the primary's native dump.
+pub fn version_of_newer_copy(first_piece: &[u8]) -> Option<u32> {
+    use crate::native_store::{
+        decode_native_store_header, native_store_magic_matches, STORE_VERSION_CURRENT,
+    };
+    let version = first_piece.get(4..8)?.try_into().ok()?;
+    let version = u32::from_le_bytes(version);
+    (native_store_magic_matches(first_piece)
+        && version > STORE_VERSION_CURRENT
+        && decode_native_store_header(first_piece).is_err())
+    .then_some(version)
+}
+
+/// Free the space of a copy that the replica cannot use. Its own database stays.
+pub fn discard_unusable_rebootstrap_copy(data_path: impl AsRef<Path>) {
+    let data_path = data_path.as_ref();
+    // The marker first: a start fails when it names a copy that is not there.
+    if remove_file_if_exists(&crate::layout::rebootstrap_ready_marker_path(data_path)).is_ok() {
+        let _ = fs::remove_file(crate::layout::rebootstrap_pending_path(data_path));
+        let _ = fs::remove_dir_all(crate::layout::rebootstrap_staging_root(data_path));
+    }
+}
+
 pub fn discard_ready_rebootstrap_marker(data_path: impl AsRef<Path>) -> RdbFileResult<()> {
     let marker_path = crate::layout::rebootstrap_ready_marker_path(data_path.as_ref());
     fs::remove_file(&marker_path)?;
@@ -335,6 +359,43 @@ mod tests {
         assert!(!staging_root.exists());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unusable_copy_leaves_only_the_database() {
+        let (root, data_path) = database_with_two_logs("unusable");
+        let before = fs::read_dir(&root).expect("folder").count();
+        for marker in [false, true] {
+            let staging = crate::layout::rebootstrap_staging_root(&data_path);
+            fs::create_dir_all(&staging).expect("create folder of the pieces");
+            fs::write(staging.join("piece"), b"piece").expect("write piece");
+            fs::write(crate::layout::rebootstrap_pending_path(&data_path), b"new")
+                .expect("write copy");
+            if marker {
+                let path = crate::layout::rebootstrap_ready_marker_path(&data_path);
+                fs::write(path, b"ready").expect("write marker");
+            }
+
+            discard_unusable_rebootstrap_copy(&data_path);
+
+            assert_old_database(&data_path);
+            assert_eq!(fs::read_dir(&root).expect("folder").count(), before);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_a_newer_copy_needs_an_update() {
+        use crate::native_store::{encode_native_store_header, FOREIGN_KEY_SNAPSHOT_VERSION};
+        let version_of = |version| version_of_newer_copy(&encode_native_store_header(version));
+
+        assert_eq!(version_of(1000), Some(1000));
+        for readable in 1..=FOREIGN_KEY_SNAPSHOT_VERSION {
+            assert_eq!(version_of(readable), None);
+        }
+        // Damaged copies are fetched again.
+        assert_eq!(version_of_newer_copy(b"RDST"), None);
+        assert_eq!(version_of_newer_copy(&[0xff; 64]), None);
     }
 
     fn database_with_two_logs(name: &str) -> (PathBuf, PathBuf) {
