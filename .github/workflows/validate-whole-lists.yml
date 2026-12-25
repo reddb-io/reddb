@@ -1,0 +1,53 @@
+name: Validate whole lists
+on:
+  push:
+    branches: [validate/whole-lists]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.job }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [tests]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - name: Format
+        if: matrix.job == 'tests'
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: always() && matrix.job == 'tests'
+        shell: bash
+        run: cargo clippy --locked --all -- -D warnings
+      - name: Library
+        if: always() && matrix.job == 'tests'
+        shell: bash
+        run: cargo test --locked -p reddb-io-server --lib --no-fail-fast -- whole_list list_ bulk grpc handlers_entity rpc_stdio redwire listener insert_admission secret_storage live_coordinator batch_insert transactional_replication entity_payload patch_payload server::routing server::handlers
+      - name: Clients
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin red
+          cargo test --locked -p reddb-io-client --features embedded,redwire,http,grpc --no-fail-fast --test embedded_bulk_insert --test conformance
+      - name: Servers
+        if: always()
+        shell: bash
+        run: cargo test --locked -p reddb-io-server --no-fail-fast --test transactional_replication --test perf_and_space_truth --test commit_ack_durability
