@@ -1688,6 +1688,8 @@ impl RuntimeHashIndex {
             // the revision and waits below for the map of the trees. An index
             // that is dropped or published again raises the epoch, and gives
             // its pages back later.
+            // Pairs with the fence before the last count of the readers, in
+            // `sparse_cold_row_tree`.
             std::sync::atomic::fence(Ordering::SeqCst);
             if manager.backing_revision() == backing_revision
                 && secondary_index_mutation_epoch() == secondary_epoch

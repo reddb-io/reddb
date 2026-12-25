@@ -79,7 +79,8 @@ pub(super) fn readers_leave(wait: std::time::Duration, mut pinned: impl FnMut() 
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
     // Counting owners orders nothing. What the last reader read of the tree is
-    // read before anything is written to it.
+    // read before anything is written to it: pairs with the release of its
+    // `Arc` in `drop`.
     std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     true
 }
