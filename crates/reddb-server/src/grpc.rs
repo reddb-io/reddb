@@ -697,6 +697,15 @@ mod grpc_query_value_tests {
     use super::*;
     use proto::query_value::Kind;
 
+    #[test]
+    fn a_refused_statement_is_no_internal_error() {
+        let code =
+            |message: &str| to_status(crate::api::RedDBError::Query(message.to_string())).code();
+        let refusal = "permission denied: principal=`alice` cannot select table `t`";
+        assert_eq!(code(refusal), tonic::Code::PermissionDenied);
+        assert_eq!(code("column `n` not found"), tonic::Code::Internal);
+    }
+
     fn mutation_field(name: &str, kind: Kind) -> proto::MutationField {
         proto::MutationField {
             name: name.to_string(),
