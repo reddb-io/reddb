@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.62.29
+
+### Patch Changes
+
+- c829df2: A repeated `SELECT` and a definition change at the same moment, such as `CREATE TABLE`, `ALTER TABLE` or `DROP TABLE`, could wait for each other for good. The server then answered nothing until a restart, on a replica also `/health`. This happened easily: an application that repeats its reads while a migration runs is enough, also if the migration changes other tables. The read now asks for the definitions without holding the stored answers.
+- f3a75e9: In a database that is a single file without pages, a transaction no longer takes back definitions of other sessions. If the program was killed soon after the `COMMIT` of a transaction that had written the first row of a new collection, a table or a column that another session had made in the meantime could be missing after the next start. (B-1015)
+- 21233fb: The server says so in its log when the file of the write-ahead log ends before its last write does, for example after a copy that stopped early. The warning has the number of missing bytes and says that this write can have been confirmed. The server still starts, without the rest of the write. (B-1017)
+- 25ed6eb: An `UPDATE` of one row by its key now looks for a newer change before it writes, also when the row was on disk and not yet in memory. Before, it could overwrite a change by row id, such as `PATCH`, that was made at the same moment. (B-1019)
+- 6763570: Queries with an index on a time series find every point again. On a server that keeps all rows in memory, as a primary and its replicas do, an index on the metric, the time or the value had no entries for points stored before `CREATE INDEX`. After a restart, an index on any column of a time series lacked the older points, and on a replica it lacked new ones. A query such as `WHERE metric = 'cpu'` left these points out. The points themselves were never lost, and the indexes are complete after the next start. (B-1032)
+- 60d835c: `CREATE TREE` works in a new database file that a client library makes. Until now it failed with "invalid physical metadata JSON". (B-1033)
+- d48e593: A database that is a single file without pages no longer loses a definition when its log is full. A new table, a new column or a dropped table that arrived at that moment was missing in the file, and if the program was killed before the next change of a definition, it was gone after the next start. (B-1038)
+- bab20c3: `ALTER TABLE … ADD COLUMN … NOT NULL` without a `DEFAULT` is now an error when the table has rows, because they have no value for the new column. The error names the number of these rows. Before, the statement was accepted. Over the PostgreSQL protocol this error and the one of `SET NOT NULL` have the code `23502`. (B-1040)
+- de02de1: `ORDER BY column LIMIT n` now reads only the first or last part of a `BTREE` index on that column, instead of the whole table. This also works with `OFFSET` and with conditions on other columns. In a table with 100,000 rows, the ten newest rows take 0.08 ms instead of 122 ms. If a row without a value comes before all others, as with `DESC`, or if hardly any row meets the conditions, the server reads the table as before. (B-691)
+- d87d220: `DROP`, `TRUNCATE` and `ALTER TABLE` beside writes to the same collection could stop the whole server for good. Then no write to any collection got an answer any more, and only a restart helped. It happened with SQL alone (`DROP KV` beside `KV PUT` and `DELETE`), and with writes over HTTP and gRPC to a document or a table. All of them now take their locks in one order. (B-868)
+- ebbdcab: On a primary, new rows of an `INSERT`, points, nodes, edges, vectors, documents and removed rows now reach the disk together with their records for the replicas, in one write. A crash keeps both or neither, and the statement waits for the disk once instead of twice. (B-886)
+- da01df4: A `BTREE` index now has an entry for every row, also for rows without a value in the indexed column. Until now such rows were left out. A query could then miss them, for example with `WHERE n IS NULL`, `ORDER BY n`, or with an index on several columns of which one has no value. An `UPDATE` or `DELETE` with such a condition missed them too.
+
+  Queries for rows without a value now use the index, which makes them much faster in large tables. A checkpoint takes a little longer if many rows have no value in the column.
+
+  Existing indexes are not rebuilt. The server uses them where they are complete and reads the table where they are not. To get the full speed for an old index with missing rows, drop it and create it again. (B-913)
+
+- 4354f24: A killed primary that was writing to a `SKETCH`, an `HLL` or a `FILTER` starts again, and their changes count once. A `FILTER` that refuses an element because it is full keeps all the others. (B-974, B-975, B-981)
+- cfb1945: A server that stops during `TREE INSERT`, `TREE MOVE`, `TREE DELETE`, `TREE REBALANCE`, `CREATE TREE` or `DROP TREE` no longer leaves a part of the command, on replicas too. Clients that change the same tree at the same time wait for each other. Two clients that create the same tree at the same time no longer both get it. In a tree that a crash has broken before, `TREE MOVE` puts a node without a parent back, `TREE DELETE` removes it, and the other commands work again. (B-996)
+- adb3a50: `ALTER TABLE … ALTER COLUMN … SET NOT NULL` is now an error when rows have no value in the column. The error names the number of these rows. Before, the statement was accepted and the rows stayed without a value. A column that already is `NOT NULL` stays as it is. (B-999)
+- 51ae215: A server killed during a checkpoint starts again when the checkpoint had taken pages at the end of the file and given them back.
+- 3dc95eb: An `UPDATE`, `INSERT` or `SELECT` of one row by its key is now as fast with parameters (`$1`) or as a prepared statement as over RedWire with parameters. This covers HTTP, PostgreSQL drivers, and prepared statements over gRPC, RedWire and stdio. An `UPDATE` with its values in the text, such as `SET n = 5 WHERE id = 7`, is as fast. (B-977)
+- c679efe: On a primary, an `UPDATE` of one row by its primary key now takes the same short way as on a single server. It no longer goes through the full planner. The row and the record for the replicas still reach the disk in one write. (B-942)
+
 ## 1.62.28
 
 ### Patch Changes
