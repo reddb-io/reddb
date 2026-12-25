@@ -106,6 +106,8 @@ use crate::storage::{EntityId, UnifiedStore};
 mod batch_insert;
 pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skipped_row};
 #[cfg(test)]
+mod confirmed_writes;
+#[cfg(test)]
 pub(crate) mod deterministic_sim;
 mod failure_domains;
 mod managed;
@@ -1076,9 +1078,17 @@ pub struct ClusterConfig {
     /// How long a data peer must stay unreachable from the Supervisor leader
     /// before automatic per-range hot-mirror failover promotes its ranges.
     pub failover_unreachable_ms: u64,
+    /// The time from which the leader counts how long it waits before it
+    /// repairs a copy. Without one it is [`Self::failover_unreachable_ms`]. A
+    /// repair moves no range, so it needs no lease to end.
+    pub repair_after_ms: Option<u64>,
 }
 
 impl ClusterConfig {
+    fn repair_after_ms(&self) -> u64 {
+        self.repair_after_ms.unwrap_or(self.failover_unreachable_ms)
+    }
+
     pub fn new(
         cluster_id: impl Into<String>,
         node_id: impl Into<String>,
@@ -1099,6 +1109,7 @@ impl ClusterConfig {
             routing_policy: RoutingPolicy::forwarding(),
             default_commit_policy: CommitPolicy::Quorum,
             failover_unreachable_ms: 600,
+            repair_after_ms: None,
         }
     }
 
@@ -5804,7 +5815,7 @@ impl LiveClusterCoordinator {
             return;
         }
         // Avoid premature churn during initial cluster bootstrap.
-        let min_boot_ms = self.config.failover_unreachable_ms.max(250);
+        let min_boot_ms = self.config.repair_after_ms().max(250);
         let elapsed_ms = self.booted_at.elapsed().as_millis() as u64;
         if elapsed_ms < min_boot_ms {
             return;
@@ -6003,7 +6014,7 @@ impl LiveClusterCoordinator {
                 let grace = if reported.is_none() && self.restart_probe_ready(&range, &rep_id) {
                     Duration::ZERO
                 } else {
-                    active_mirror_stall_grace(rep_lsn, self.config.failover_unreachable_ms)
+                    active_mirror_stall_grace(rep_lsn, self.config.repair_after_ms())
                 };
                 let not_before = {
                     let mut lag = self.lag_first_seen.lock();
@@ -22461,7 +22472,7 @@ fn repair_priority(range: &RangeOwnership, live: &BTreeSet<String>) -> (bool, bo
     (mirrors >= rf / 2, mirrors + 1 >= rf.min(live.len()))
 }
 
-fn active_mirror_stall_grace(rep_lsn: u64, failover_unreachable_ms: u64) -> Duration {
+fn active_mirror_stall_grace(rep_lsn: u64, repair_after_ms: u64) -> Duration {
     if rep_lsn == 0 {
         // Freshly restarted or empty mirror has no live watermark yet and needs
         // rapid snapshot catch-up so contiguous-LSN gating clears quickly.
@@ -22470,7 +22481,7 @@ fn active_mirror_stall_grace(rep_lsn: u64, failover_unreachable_ms: u64) -> Dura
         // An already-active mirror may pause briefly during an automatic `.rdb`
         // checkpoint or heavy coalesced bulk commit; require a sustained period
         // of strictly zero forward progress before firing a full-range reset.
-        Duration::from_millis(failover_unreachable_ms.saturating_mul(3).max(5_000))
+        Duration::from_millis(repair_after_ms.saturating_mul(3).max(5_000))
     }
 }
 
