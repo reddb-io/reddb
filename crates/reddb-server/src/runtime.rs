@@ -2278,6 +2278,8 @@ mod impl_physical;
 mod impl_primary_replica_file;
 mod impl_probabilistic;
 pub(crate) use impl_probabilistic::SKETCHES_STATE_COLLECTION;
+#[cfg(test)]
+mod definitions_order_tests;
 pub mod impl_queue;
 mod impl_ranking;
 mod impl_replica_loop;
@@ -2335,6 +2337,8 @@ mod insert_admission_tests;
 mod repair_secrets_tests;
 #[cfg(test)]
 mod secret_storage_tests;
+#[cfg(test)]
+mod short_write_tests;
 mod side_values;
 pub(crate) use index_store::value_to_bytes_cow;
 mod paged_btree_index;
@@ -2425,6 +2429,8 @@ pub(crate) mod queue_hot_index;
 pub(crate) mod queue_lifecycle;
 mod queue_policies;
 #[cfg(test)]
+mod queue_pop_tests;
+#[cfg(test)]
 mod queue_progress_tests;
 mod queue_records;
 mod queue_storage_index;
@@ -2450,6 +2456,7 @@ mod retention_sweep_recovery;
 pub(crate) mod retention_sweeper;
 mod rls_catalog;
 pub(crate) mod rls_injection;
+mod row_id_name;
 mod rule_columns;
 pub mod schema_diff;
 pub mod schema_vocabulary;
@@ -2473,6 +2480,8 @@ pub mod turbo_crash_inject;
 #[cfg(test)]
 mod undone_writers_tests;
 mod unique_index_admission;
+#[cfg(test)]
+pub(crate) use unique_index_admission::{KEY_IS_FREE, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;

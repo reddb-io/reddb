@@ -631,9 +631,6 @@ DELETE FROM orders WHERE id IN (2, 3);
   `foreign key violation`. Three deleted the parent, and one of those left its child row.
   **Delete the child rows first, then the parent.** Foreign keys without `CASCADE` work as
   described. A single server isn't affected.
-- **`DELETE` and `UPDATE` with `WHERE _entity_id = ...` change nothing,** without an error,
-  although a `SELECT` with this condition finds the row. Use `rid`:
-  `DELETE FROM users WHERE rid = 1029`.
 - **Don't name a table or collection `any`, `_any`, `entity`, `universal` or `mixed`.**
   `SELECT ... FROM mixed` then also returns rows of other tables, while `COUNT(*)` is right.
   **Statements that read from it can delete all rows of another table:** in our test,

@@ -3444,7 +3444,7 @@ impl RedDBRuntime {
     /// Every statement passes here before its rights are checked, so this is
     /// also where a write gets the declared names of its keyword columns.
     pub(super) fn rewrite_view_refs(&self, expr: QueryExpr) -> RedDBResult<QueryExpr> {
-        let expr = self.resolve_keyword_columns(expr);
+        let expr = self.resolve_entity_id(self.resolve_keyword_columns(expr))?;
         let views = self.inner.views.read();
         // Fast path: no views registered → return original expression.
         if views.is_empty() {
