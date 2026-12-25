@@ -11609,9 +11609,7 @@ impl LiveClusterCoordinator {
         let mut merged = local_result;
         for reply in remote_replies {
             let leg = decode_forward_reply_to_runtime_result(sql, reply)?;
-            if merged.result.columns.is_empty() && !leg.result.columns.is_empty() {
-                merged.result.columns = leg.result.columns;
-            }
+            add_columns(&mut merged.result.columns, leg.result.columns);
             merged.result.records.extend(leg.result.records);
         }
         if let Some(ref tq) = parsed_tq {
@@ -13707,9 +13705,7 @@ impl LiveClusterCoordinator {
         let mut merged = local_result;
         for reply in remote_replies {
             let leg = decode_forward_reply_to_runtime_result(sql, reply)?;
-            if merged.result.columns.is_empty() && !leg.result.columns.is_empty() {
-                merged.result.columns = leg.result.columns;
-            }
+            add_columns(&mut merged.result.columns, leg.result.columns);
             merged.result.records.extend(leg.result.records);
         }
         if let Some(ref tq) = parsed_tq {
@@ -19058,6 +19054,24 @@ fn plan_and_inject_scatter_sort_keys(
     }))
 }
 
+/// Add the columns that only the rows of another server have. That happens with
+/// `SELECT *`, whose columns are sorted by name.
+fn add_columns(columns: &mut Vec<String>, more: Vec<String>) {
+    if columns.is_empty() {
+        *columns = more;
+        return;
+    }
+    let known = columns.len();
+    for name in more {
+        if !columns.contains(&name) {
+            columns.push(name);
+        }
+    }
+    if columns.len() > known {
+        columns.sort();
+    }
+}
+
 fn strip_hidden_scatter_sort_columns(
     result: &mut RuntimeQueryResult,
     sort_plan: Option<&ScatterSortPlan>,
@@ -23578,6 +23592,20 @@ fn extract_bloom_entity_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_of_every_server_are_in_the_answer() {
+        let merge = |first: &[&str], second: &[&str]| {
+            let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect();
+            let mut columns: Vec<String> = names(first);
+            add_columns(&mut columns, names(second));
+            columns
+        };
+        assert_eq!(merge(&[], &["b", "a"]), ["b", "a"]);
+        assert_eq!(merge(&["b", "a"], &[]), ["b", "a"]);
+        assert_eq!(merge(&["b", "a"], &["b", "a"]), ["b", "a"]);
+        assert_eq!(merge(&["a", "c"], &["a", "b", "c"]), ["a", "b", "c"]);
+    }
 
     #[test]
     fn replicated_mutations_need_matching_wal_coverage() {

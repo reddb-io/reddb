@@ -3,6 +3,8 @@ use super::field_resolution::{legacy_runtime_system_alias, resolve_runtime_field
 use crate::query::{evaluator::EvalError, unified::UnifiedRecord};
 use reddb_rql::ast::{Expr, FieldRef, Filter, Projection};
 use reddb_types::Value;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Hosts own expression effects, legacy fallback, literal decoding, error
 /// conversion/redaction and secret output policy. Visibility and authorization
@@ -232,67 +234,41 @@ pub fn projected_columns(records: &[UnifiedRecord], projections: &[Projection]) 
         .collect()
 }
 
+/// The columns of `SELECT *`: every one that some record has.
 pub fn collect_visible_columns(records: &[UnifiedRecord]) -> Vec<String> {
-    // Uniform-schema fast path: for table-row result sets every record
-    // carries the same key set. Sample the first record, then spot-check
-    // a few more. If everything matches, return the sampled keys — we
-    // skip iterating the remaining ~thousands of records and their
-    // HashSet churn. This was the dominant cost on SELECT * workloads
-    // (~32% of query time after the cross-index fix).
-    if let Some(first) = records.first() {
-        // column_names() merges columnar side-channel + HashMap so
-        // scan fast-path rows contribute their schema.
-        let first_cols = first.column_names();
-        let mut seen: std::collections::HashSet<String> =
-            std::collections::HashSet::with_capacity(first_cols.len());
-        let mut keys: Vec<String> = Vec::with_capacity(first_cols.len());
-        for key in &first_cols {
-            let k: &str = key;
-            if !k.starts_with('_') && seen.insert(k.to_string()) {
-                keys.push(k.to_string());
-            }
-        }
-
-        let n = records.len();
-        let step = (n / 8).max(1);
-        let mut uniform = true;
-        let mut idx = step;
-        while idx < n {
-            let rec = &records[idx];
-            for key in rec.column_names() {
-                let k: &str = &key;
-                if k.starts_with('_') {
-                    continue;
-                }
-                if !seen.contains(k) {
-                    uniform = false;
-                    break;
-                }
-            }
-            if !uniform {
-                break;
-            }
-            idx += step;
-        }
-
-        if uniform {
-            keys.sort();
-            return keys;
-        }
-    }
-
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut previous: Option<&Arc<Vec<Arc<str>>>> = None;
     for record in records {
-        for key in record.column_names() {
-            let k: &str = &key;
-            if !k.starts_with('_') && !seen.contains(k) {
-                seen.insert(k.to_string());
+        // The records of a scan share their names, so most of them need no look
+        // at the single names.
+        if let Some(schema) = record.columnar_schema() {
+            if !previous.is_some_and(|known| same_names(known, schema)) {
+                seen.extend(schema.iter().map(|name| &**name));
+                previous = Some(schema);
             }
         }
+        seen.extend(
+            record
+                .overflow()
+                .iter()
+                .flat_map(|more| more.keys())
+                .map(|name| &**name),
+        );
     }
-    let mut columns: Vec<String> = seen.into_iter().collect();
+    let mut columns: Vec<String> = seen
+        .into_iter()
+        .filter(|name| !name.starts_with('_'))
+        .map(str::to_owned)
+        .collect();
     columns.sort();
     columns
+}
+
+/// Whether two lists hold the same names. It can say no for names that are only
+/// stored twice.
+fn same_names(a: &Arc<Vec<Arc<str>>>, b: &Arc<Vec<Arc<str>>>) -> bool {
+    Arc::ptr_eq(a, b)
+        || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| Arc::ptr_eq(a, b)))
 }
 
 pub fn visible_value_keys(record: &UnifiedRecord) -> Vec<String> {
