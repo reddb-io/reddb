@@ -9359,6 +9359,10 @@ mod aggregate_numeric_route_parity_tests {
         assert!(error.to_string().contains("must appear in GROUP BY"));
     }
 
+    /// The rule, as in PostgreSQL: a name in `GROUP BY` is a column of the table
+    /// first, and only then a name of the `SELECT` list. `HAVING` follows it
+    /// too. This covers aggregates. Another computed column with the name of a
+    /// real one still wins (B-984).
     #[test]
     fn an_aggregate_with_the_name_of_a_column_does_not_replace_it_in_group_by() {
         let runtime = runtime_with_table("INTEGER");
