@@ -1963,6 +1963,7 @@ impl UnifiedStore {
             recovery_xid_summary: RwLock::new(None),
             checkpoint_versions: RwLock::new(HashMap::new()),
             maintenance_spent: parking_lot::Mutex::new(HashMap::new()),
+            saved_rows_changed: parking_lot::Mutex::new(HashMap::new()),
             delta_sampled_ms: std::sync::atomic::AtomicU64::new(0),
             volume_checkpoint_ms: std::sync::atomic::AtomicU64::new(0),
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
@@ -2244,6 +2245,7 @@ impl UnifiedStore {
             recovery_xid_summary: RwLock::new(None),
             checkpoint_versions: RwLock::new(HashMap::new()),
             maintenance_spent: parking_lot::Mutex::new(HashMap::new()),
+            saved_rows_changed: parking_lot::Mutex::new(HashMap::new()),
             delta_sampled_ms: std::sync::atomic::AtomicU64::new(0),
             volume_checkpoint_ms: std::sync::atomic::AtomicU64::new(0),
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
@@ -4628,6 +4630,7 @@ impl UnifiedStore {
         self.maintenance_spent
             .lock()
             .retain(|name, _| deferred_for_readers.contains(name));
+        self.saved_rows_changed.lock().clear();
 
         let mut unfinished = None;
         if release.is_some() {

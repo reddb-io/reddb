@@ -426,6 +426,58 @@ impl DeltaRoom {
             rows,
         }
     }
+
+    /// This room, but only as far as `saved_rows` changed saved rows may go.
+    ///
+    /// A new row goes to the end of the tree of rows. A changed saved row is
+    /// somewhere in the middle, on a page of its own until all are touched,
+    /// and the writers wait while the checkpoint changes it. So these keep the
+    /// distance of a store with little memory, `nearest`, in the measure of an
+    /// `UPDATE`: two changed rows, one of them saved.
+    fn for_saved_rows(self, nearest: Self, saved_rows: usize) -> Self {
+        let nearer = |far: usize, near: usize| {
+            if saved_rows >= near / 2 {
+                far.min(near)
+            } else {
+                far
+            }
+        };
+        Self {
+            early: nearer(self.early, nearest.early),
+            due: nearer(self.due, nearest.due),
+            pause_ends: nearer(self.pause_ends, nearest.pause_ends),
+            writers_wait: nearer(self.writers_wait, nearest.writers_wait),
+            rows: nearer(self.rows, nearest.rows),
+        }
+    }
+}
+
+/// Changes of a collection after which its changed saved rows are counted
+/// again. A checkpoint may begin that much later than it should.
+const SAVED_ROWS_COUNTED_EVERY: u64 = 512;
+
+/// Saved rows of a collection that changed since its last checkpoint, up to
+/// where they were counted last. Only what came since is read again.
+pub(in crate::storage::unified) struct SavedRowsChanged {
+    /// The checkpoint the count starts from.
+    checkpoint: Vec<(u64, u64)>,
+    /// Where the count ends.
+    counted: Vec<(u64, u64)>,
+    mutations: u64,
+    /// At least the changed ones: a row counts again when it changes again.
+    /// `None` when the journal does not reach back to `counted`.
+    rows: Option<usize>,
+}
+
+impl SavedRowsChanged {
+    fn since(checkpoint: Vec<(u64, u64)>) -> Self {
+        Self {
+            counted: checkpoint.clone(),
+            checkpoint,
+            mutations: 0,
+            rows: Some(0),
+        }
+    }
 }
 
 /// Rows maintenance may always change in one large collection between two
@@ -1592,17 +1644,72 @@ impl UnifiedStore {
 
     /// How many changed rows of `collection` the next checkpoint can write
     /// without copying all of it, and when it has to begin for that.
-    fn delta_room(&self, collection: &str) -> DeltaRoom {
+    fn delta_room(&self, collection: &str, manager: &Arc<SegmentManager>) -> DeltaRoom {
         let trees = self
             .key_indices
             .read()
             .get(collection)
             .map_or(1, |keys| keys.secondary.len() + usize::from(keys.indexed));
         let entry_bytes = self.volume_deltas.entry_bytes(collection);
-        DeltaRoom::of(self.posting_limits().rows(trees, entry_bytes).clamp(
+        let rows = self.posting_limits().rows(trees, entry_bytes).clamp(
             super::impl_pages::CHECKPOINT_BATCH_ROWS,
             delta_rows_planned(self.config.memory_budget_bytes),
-        ))
+        );
+        let room = DeltaRoom::of(rows);
+        let nearest =
+            DeltaRoom::of(rows.min(crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED));
+        if room == nearest {
+            return room;
+        }
+        let saved_rows = self.saved_rows_changed(collection, manager, nearest.early / 2);
+        room.for_saved_rows(nearest, saved_rows)
+    }
+
+    /// How many saved rows of `collection` changed since its last checkpoint,
+    /// or 0 while they are surely fewer than `from`.
+    fn saved_rows_changed(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        from: usize,
+    ) -> usize {
+        // The journal does not have the rows that were removed from the base.
+        let removed = manager.backing_removed_count();
+        let mutations = self.checkpoint_mutations(collection, manager);
+        if mutations.saturating_add(removed as u64) < from as u64 {
+            return 0;
+        }
+        let checkpoint = {
+            let versions = self.checkpoint_versions.read();
+            let Some(previous) = versions.get(collection) else {
+                return 0;
+            };
+            previous.segments.clone()
+        };
+        let mut all = self.saved_rows_changed.lock();
+        let last = all
+            .entry(collection.to_string())
+            .or_insert_with(|| SavedRowsChanged::since(checkpoint.clone()));
+        if last.checkpoint != checkpoint {
+            *last = SavedRowsChanged::since(checkpoint);
+        }
+        if let Some(rows) = last.rows {
+            if mutations.saturating_sub(last.mutations) >= SAVED_ROWS_COUNTED_EVERY {
+                // Before the rows are read: one that changes meanwhile counts
+                // twice.
+                let counted = manager.checkpoint_revisions();
+                let saved_up_to = manager.backing_max_entity_id().unwrap_or(0);
+                last.rows = manager
+                    .checkpoint_mutations_since(&last.counted)
+                    .map(|changed| {
+                        let saved = changed.iter().filter(|id| id.raw() <= saved_up_to);
+                        rows.saturating_add(saved.count())
+                    });
+                last.counted = counted;
+                last.mutations = mutations;
+            }
+        }
+        last.rows.unwrap_or(usize::MAX).saturating_add(removed)
     }
 
     /// Rows of `collection` that background maintenance (version reclaim,
@@ -1676,7 +1783,7 @@ impl UnifiedStore {
         let following = usize::try_from(by_statements)
             .unwrap_or(usize::MAX)
             .saturating_sub(spent);
-        let room = self.delta_room(collection);
+        let room = self.delta_room(collection, &manager);
         let share = |pending: usize| {
             let delta = room
                 .rows
@@ -1813,7 +1920,7 @@ impl UnifiedStore {
             let server_off_lock_headroom =
                 resident_limit.is_some_and(|limit| limit > 512 * 1024 * 1024);
             let count = manager.count() as u64;
-            let room = self.delta_room(&name);
+            let room = self.delta_room(&name, &manager);
             let dirty_bytes_handoff_due = server_off_lock_headroom
                 && mutations >= OFF_LOCK_DELTA_BYTES_MIN_ROWS as u64
                 && self
@@ -2274,7 +2381,7 @@ impl UnifiedStore {
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
-                let writers_wait = self.delta_room(&name).writers_wait;
+                let writers_wait = self.delta_room(&name, &manager).writers_wait;
                 if self.checkpoint_mutations(&name, &manager) >= writers_wait as u64
                     && (self
                         .checkpoint_durable_rows
@@ -3836,6 +3943,102 @@ mod tests {
             let share = memory.map(|bytes| bytes / 5 * 2);
             assert!(delta_fits(rows, 5, PostingLimits::for_memory(share)));
         }
+    }
+
+    #[test]
+    fn new_rows_go_far_and_changed_saved_rows_keep_the_distance() {
+        let full = crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED;
+        let (near, far) = (DeltaRoom::of(full), DeltaRoom::of(4 * full));
+        assert_eq!(far.for_saved_rows(near, 0), far);
+        assert_eq!(far.for_saved_rows(near, usize::MAX), near);
+        // An UPDATE changes the saved row and adds a new one, a DELETE only
+        // changes the saved one. Both reach every point where they did.
+        for changed_rows_per_saved in [2, 1] {
+            for saved in 0..=full {
+                let (rows, room) = (
+                    changed_rows_per_saved * saved,
+                    far.for_saved_rows(near, saved),
+                );
+                for (now, before) in [
+                    (room.early, near.early),
+                    (room.due, near.due),
+                    (room.pause_ends, near.pause_ends),
+                    (room.writers_wait, near.writers_wait),
+                ] {
+                    assert_eq!(rows >= now, rows >= before, "{saved} saved rows");
+                }
+            }
+        }
+        // One changed row beside nine new ones: far, until the changed ones
+        // alone are worth a checkpoint. Writers do not wait at that moment.
+        let saved = near.early / 2;
+        assert_eq!(far.for_saved_rows(near, saved - 1), far);
+        let room = far.for_saved_rows(near, saved);
+        assert_eq!(
+            (room.early, room.writers_wait),
+            (near.early, far.writers_wait)
+        );
+        assert!(near.writers_wait < 10 * saved && 10 * saved < room.writers_wait);
+    }
+
+    /// Rows saved by an earlier delta stay in memory. They count too.
+    #[test]
+    fn a_table_counts_the_saved_rows_that_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("saved-rows.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(8 * 1024 * 1024 * 1024)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0),
+        )
+        .expect("open");
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")
+            .expect("table");
+        let insert = |ids: std::ops::Range<u64>| {
+            for from in ids.clone().step_by(1_000) {
+                let rows: Vec<String> = (from..from + 1_000)
+                    .map(|id| format!("({id}, 0)"))
+                    .collect();
+                rt.execute_query(&format!("INSERT INTO t (id, n) VALUES {}", rows.join(", ")))
+                    .expect("rows");
+            }
+        };
+        let store = rt.db().store();
+        let manager = store.get_collection("t").expect("table");
+        let changed = || store.saved_rows_changed("t", &manager, 1);
+        let far = DeltaRoom::of(DELTA_ROWS_MOST);
+
+        insert(0..40_000);
+        rt.checkpoint().expect("the first checkpoint");
+        assert_eq!(changed(), 0);
+        insert(40_000..60_000);
+        assert_eq!(changed(), 0, "new rows only");
+        assert_eq!(store.delta_room("t", &manager), far);
+        rt.execute_query("UPDATE t SET n = 1 WHERE id < 2000")
+            .expect("saved rows");
+        assert_eq!(changed(), 2_000);
+        rt.execute_query("DELETE FROM t WHERE id >= 2000 AND id < 3000")
+            .expect("saved rows");
+        assert_eq!(changed(), 3_000);
+        rt.execute_query("UPDATE t SET n = 1 WHERE id >= 50000 AND id < 51000")
+            .expect("rows that are not saved");
+        assert_eq!(changed(), 3_000);
+        assert_eq!(store.delta_room("t", &manager), far);
+
+        rt.checkpoint().expect("a delta");
+        assert_eq!(changed(), 0);
+        rt.execute_query("UPDATE t SET n = 2 WHERE id >= 50000 AND id < 51000")
+            .expect("rows of the delta");
+        assert_eq!(changed(), 1_000);
+        rt.execute_query("UPDATE t SET n = 2 WHERE id >= 10000 AND id < 13200")
+            .expect("more saved rows");
+        // 4,200: from 4,096 on a checkpoint begins as early as before.
+        assert_eq!(changed(), 4_200);
+        let near = DeltaRoom::of(crate::storage::unified::segment::CHECKPOINT_ROWS_PLANNED);
+        let room = store.delta_room("t", &manager);
+        assert_eq!((room.early, room.due), (near.early, far.due));
     }
 
     #[test]
