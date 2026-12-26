@@ -40,6 +40,18 @@ fn number(runtime: &RedDBRuntime, sql: &str) -> i64 {
     value.parse().unwrap_or_else(|_| panic!("{sql}: {value}"))
 }
 
+/// No statement holds a slot any more.
+async fn the_slots_are_free(runtime: &RedDBRuntime) {
+    let admission = runtime.execution_admission();
+    for _ in 0..200 {
+        if admission.active() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} slots are still taken", admission.active());
+}
+
 /// The transaction of the closed client is gone: its row has the old value,
 /// and another client can change it.
 async fn the_row_is_free_again(runtime: &RedDBRuntime) {
@@ -181,8 +193,10 @@ async fn a_postgres_read_stops_when_its_client_has_closed_the_connection() {
         until(first, State::Running).await;
         tokio::time::sleep(A_WHILE).await;
         until(first, State::Running).await;
+        assert_eq!(runtime.execution_admission().active(), 1);
         drop(client);
         until(first, State::Stopped).await;
+        the_slots_are_free(&runtime).await;
     }
 }
 
@@ -290,6 +304,7 @@ async fn a_redwire_read_stops_when_its_client_has_closed_the_connection() {
         drop(client);
         until(name, State::Stopped).await;
         session.await.expect("session");
+        the_slots_are_free(&runtime).await;
     }
 }
 
@@ -362,41 +377,97 @@ async fn the_transaction_of_a_closed_redwire_client_is_rolled_back() {
     }
 }
 
+/// Sends `sql` over RedWire, closes the connection `wait` later and returns when
+/// the server is done with it.
+async fn send_and_close(runtime: &Arc<RedDBRuntime>, direct: bool, sql: &str, wait: Duration) {
+    let (mut client, session) = redwire(runtime, direct).await;
+    client
+        .write_all(&request(3, MessageKind::Query, sql))
+        .await
+        .expect("send");
+    tokio::time::sleep(wait).await;
+    drop(client);
+    session.await.expect("session");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_update_of_a_closed_client_changes_every_row_or_none() {
+async fn a_write_of_a_closed_client_is_there_as_a_whole_or_not_at_all() {
     const ROWS: usize = 20_000;
     let runtime = runtime();
-    runtime
-        .execute_query("CREATE TABLE many (id INTEGER PRIMARY KEY, v INTEGER)")
-        .expect("table");
+    for table in ["many", "added", "copied"] {
+        let sql = format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, v INTEGER)");
+        runtime.execute_query(&sql).expect("table");
+    }
     fill(&runtime, "many (id, v)", ROWS, |id| format!("({id}, 0)"));
+    let count = |table: &str| number(&runtime, &format!("SELECT COUNT(*) AS x FROM {table}"));
     let mut outcomes = Vec::new();
-    for (round, wait) in [0, 1, 2, 5, 10, 20, 40, 80, 160, 320]
-        .into_iter()
-        .enumerate()
-    {
-        let (mut client, session) = redwire(&runtime, round % 2 == 0).await;
-        client
-            .write_all(&request(
-                3,
-                MessageKind::Query,
-                "UPDATE many SET v = v + 1 WHERE id >= 0",
-            ))
-            .await
-            .expect("send");
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        drop(client);
-        session.await.expect("session");
+    for (round, wait) in [0, 1, 5, 20, 80, 320, 1_000, 4_000].into_iter().enumerate() {
+        let (direct, wait) = (round % 2 == 0, Duration::from_millis(wait));
+        let update = "UPDATE many SET v = v + 1 WHERE id >= 0";
+        send_and_close(&runtime, direct, update, wait).await;
         let lowest = number(&runtime, "SELECT MIN(v) AS x FROM many");
         let highest = number(&runtime, "SELECT MAX(v) AS x FROM many");
-        assert_eq!(lowest, highest, "after {wait} ms");
-        outcomes.push(highest);
+        assert_eq!(lowest, highest, "UPDATE, closed after {wait:?}");
+
+        let first = round * 5_000;
+        let rows: Vec<_> = (first..first + 5_000)
+            .map(|id| format!("({id}, 1)"))
+            .collect();
+        let insert = format!("INSERT INTO added (id, v) VALUES {}", rows.join(", "));
+        send_and_close(&runtime, direct, &insert, wait).await;
+        assert_eq!(count("added") % 5_000, 0, "INSERT, closed after {wait:?}");
+
+        let first = round * ROWS;
+        let copy = format!("INSERT INTO copied (id, v) SELECT id + {first}, v FROM many");
+        send_and_close(&runtime, direct, &copy, wait).await;
+        let copied = count("copied");
+        assert_eq!(copied % ROWS as i64, 0, "SELECT, closed after {wait:?}");
+        outcomes.push((highest, count("added"), copied));
+
+        send_and_close(&runtime, direct, "DELETE FROM copied WHERE id >= 0", wait).await;
+        let left = count("copied");
+        assert!(left == 0 || left == copied, "{left} of {copied}: {wait:?}");
     }
-    println!("changed after each round: {outcomes:?}");
-    assert_eq!(
-        number(&runtime, "SELECT COUNT(*) AS x FROM many"),
-        ROWS as i64
-    );
+    println!("after each round: {outcomes:?}");
+    assert_eq!(count("many"), ROWS as i64);
+}
+
+/// From here on, an end in the middle would leave a part of the rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_has_started_to_publish_goes_on_to_its_end() {
+    let runtime = runtime();
+    runtime
+        .execute_query("CREATE TABLE many (id INTEGER PRIMARY KEY, note TEXT)")
+        .expect("table");
+    fill(&runtime, "many (id, note)", 5_000, |id| {
+        format!("({id}, '')")
+    });
+    let server = pg_server(&runtime, false).await;
+    for name in [
+        "held_write_pg",
+        "held_write_redwire_direct",
+        "held_write_redwire_full",
+    ] {
+        let sql = format!("UPDATE many SET note = '{name}' WHERE id >= 0");
+        if name.ends_with("pg") {
+            let mut client = server.connect().await;
+            client.write_all(&pg_queries(&[&sql])).await.expect("send");
+            until(name, State::Running).await;
+            drop(client);
+        } else {
+            let (mut client, _) = redwire(&runtime, name.ends_with("direct")).await;
+            let bytes = request(3, MessageKind::Query, &sql);
+            client.write_all(&bytes).await.expect("send");
+            until(name, State::Running).await;
+            drop(client);
+        }
+        tokio::time::sleep(A_WHILE).await;
+        until(name, State::Running).await;
+        release(name);
+        the_slots_are_free(&runtime).await;
+        let sql = format!("SELECT COUNT(*) AS x FROM many WHERE note = '{name}'");
+        assert_eq!(number(&runtime, &sql), 5_000, "{name}");
+    }
 }
 
 // --- Every kind of read ---------------------------------------------------

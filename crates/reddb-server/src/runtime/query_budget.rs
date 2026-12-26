@@ -117,6 +117,8 @@ pub(crate) fn begin_durable_publication() -> RedDBResult<DurablePublicationScope
                 .expect("durable publication scope depth"),
         );
     });
+    #[cfg(test)]
+    held_reads::wait_in_publication();
     Ok(DurablePublicationScope {
         _thread: PhantomData,
     })
@@ -270,8 +272,8 @@ impl QueryCancellationHandle {
         Ok(())
     }
 }
-/// Reads that wait in a test until something stops them, by a name in their
-/// text.
+/// Statements that wait in a test until something stops them, by a name in
+/// their text.
 #[cfg(test)]
 pub(crate) mod held_reads {
     use super::*;
@@ -303,22 +305,36 @@ pub(crate) mod held_reads {
         states.as_ref().and_then(|states| states.get(name).copied())
     }
 
-    /// `SELECT id AS held_read_x …` waits; other statements go on.
-    pub(crate) fn wait_in(sql: &str) {
-        let Some(at) = sql.find("held_read_") else {
-            return;
-        };
-        let name: String = sql[at..]
+    thread_local! { static WRITE: RefCell<Option<String>> = const { RefCell::new(None) }; }
+
+    fn name_in(sql: &str, start: &str) -> Option<String> {
+        let name: String = sql[sql.find(start)?..]
             .chars()
             .take_while(|letter| letter.is_ascii_alphanumeric() || *letter == '_')
             .collect();
-        if get(&name).is_some() {
-            return;
+        get(&name).is_none().then_some(name)
+    }
+
+    /// `SELECT id AS held_read_x …` waits here, and `… SET note =
+    /// 'held_write_x'` when it has started to publish. Others go on.
+    pub(crate) fn wait_in(sql: &str) {
+        WRITE.set(name_in(sql, "held_write_"));
+        if let Some(name) = name_in(sql, "held_read_") {
+            wait(name);
         }
+    }
+
+    pub(super) fn wait_in_publication() {
+        if let Some(name) = WRITE.take() {
+            wait(name);
+        }
+    }
+
+    fn wait(name: String) {
         set(&name, State::Running);
         let started = Instant::now();
         while started.elapsed() < LONGEST {
-            if charge(0).is_err() {
+            if charge(0).is_err() || QueryCancellationHandle::capture().check().is_err() {
                 return set(&name, State::Stopped);
             }
             if get(&name) == Some(State::Released) {
