@@ -96,9 +96,17 @@ impl RedDBRuntime {
         let row_count = i64::try_from(row_count).map_err(|_| {
             RedDBError::Query("identity batch exceeds the sequence capacity".into())
         })?;
-        self.raise_identity_counters(table, columns)?;
         let store = self.db().store();
-        let _publication = store.vault_publication_lock.lock();
+        // The look at the counters is in the same turn at the lock as the
+        // numbers, because all writers queue for it.
+        let _publication = loop {
+            let turn = store.vault_publication_lock.lock();
+            if self.open_counters(columns)?.is_none() {
+                break turn;
+            }
+            drop(turn);
+            self.raise_identity_counters(table, columns)?;
+        };
         let mut ranges = Vec::with_capacity(columns.len());
         for column in columns {
             let key = counter_key(column)?;
@@ -129,9 +137,6 @@ impl RedDBRuntime {
     ///
     /// The caller doesn't hold the publication lock: this can read all rows.
     fn raise_identity_counters(&self, table: &str, columns: &[&ColumnDef]) -> RedDBResult<()> {
-        if self.open_counters(columns)?.is_none() {
-            return Ok(());
-        }
         let _one = COMPARING.lock();
         let Some(HighestNumbers { event, counters }) = self.unchecked_counters(table, columns)?
         else {
