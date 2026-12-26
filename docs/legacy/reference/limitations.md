@@ -240,8 +240,12 @@ DELETE FROM orders WHERE id IN (2, 3);
     an error there. Put its condition into the subquery.
   - A join of a `TEXT` column with a number finds only text that is written like
     the number: `'7'`, but not `'7.0'`.
-  - A join of two `ENUM` columns compares the positions in their lists. Use it
-    only when both lists are the same.
+  - Two `ENUM` columns can be compared, joined, combined (`UNION`, `CASE`,
+    `COALESCE`) or copied from one to the other only when they have the same list
+    of values, or when one list only adds values at the end of the other. Any
+    other pair is an error. To compare them anyway, name the values:
+    `(a.s = 'new' AND b.s = 'new') OR (a.s = 'paid' AND b.s = 'paid')`. A `CAST` to
+    `TEXT` doesn't help, because it gives the place in the list, such as `enum(1)`.
   - `CASE`, `EXISTS`, `MERGE` and `DELETE ... USING` give an error for many pairs
     of different types.
   - `GROUP BY` and `DISTINCT` keep `7` and `7.0` apart in a `DECIMAL_TEXT` column.
@@ -477,9 +481,9 @@ DELETE FROM orders WHERE id IN (2, 3);
   have no value there. If one row of the answer has the column, it is in the list. For the
   same columns in every answer, name them: `SELECT id, phone FROM users`.
 - **`<>` and `NOT` also match rows whose own value is `NULL`.** `tag <> 'a'`,
-  `NOT (tag = 'a')`, `tag NOT IN ('a')` and `tag NOT LIKE 'a%'` include the rows without a
-  `tag`. Standard SQL leaves them out. To leave them out, add `AND tag IS NOT NULL`. A row
-  policy follows the same rule, so
+  `NOT (tag = 'a')`, `tag NOT IN ('a')`, `tag NOT LIKE 'a%'` and `tag NOT BETWEEN 'a' AND 'c'`
+  include the rows without a `tag`. Standard SQL leaves them out. To leave them out, add
+  `AND tag IS NOT NULL`. A row policy follows the same rule, so
   [add the condition there too](../security/rls.md#hide-some-values). `NOT enabled` and
   `NOT ILIKE` leave these rows out.
 - **After `ALTER TABLE ... RENAME COLUMN`, the existing rows show `NULL` under the
