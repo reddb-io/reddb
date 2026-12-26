@@ -561,6 +561,19 @@ impl UnifiedStore {
         )
     }
 
+    /// The counter `key` was compared with its rows after `event`.
+    pub(crate) fn publish_sql_identity_checked(
+        &self,
+        key: &str,
+        event: &str,
+    ) -> Result<(), StoreError> {
+        self.publish_storage_metadata_and_rows(
+            &format!("{key}.checked"),
+            &crate::serde_json::Value::String(event.to_owned()),
+            RowPublication::default(),
+        )
+    }
+
     pub(crate) fn publish_storage_metadata_and_rows(
         &self,
         key: &str,
