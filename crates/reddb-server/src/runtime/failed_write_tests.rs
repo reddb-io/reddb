@@ -233,11 +233,15 @@ fn a_write_that_does_not_fit_changes_nothing_and_can_be_repeated() {
             let refused = runtime.execute_query(statement).map(|_| ());
             store.refuse_rows_for_test(false);
             if let Err(error) = refused {
+                if matches!(error, crate::api::RedDBError::CommitUncertain { .. }) {
+                    panic!("{role} {statement}: uncertain outcome, no retry: {error}");
+                }
                 if error.to_string().contains("INVALID_OPERATION") {
                     continue; // Refused with any disk.
                 }
                 if !error.to_string().contains("the disk is almost full") {
                     note("refused", error.to_string());
+                    continue;
                 }
                 let after = rows(&runtime);
                 if after != before {
@@ -276,6 +280,125 @@ fn a_write_that_does_not_fit_changes_nothing_and_can_be_repeated() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Keep the same-server retry above. Here the file must also be correct if
+/// the process ends after the refusal, before the client retries anything.
+#[test]
+fn a_disk_refusal_survives_reopen_before_the_only_retry() {
+    fn rows(runtime: &RedDBRuntime) -> Vec<(i64, i64)> {
+        use reddb_types::Value::Integer;
+        let answer = runtime
+            .execute_query("SELECT id, n FROM t")
+            .expect("read t");
+        let mut rows: Vec<_> = answer
+            .result
+            .records
+            .iter()
+            .map(|row| match (row.get("id"), row.get("n")) {
+                (Some(Integer(id)), Some(Integer(n))) => (*id, *n),
+                other => panic!("invalid row: {other:?}"),
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    const INSERT: &str = "INSERT INTO t (id, n) VALUES (3, 31), (4, 41)";
+    type Case = (&'static str, bool, u64, &'static [(i64, i64)]);
+    let cases: [Case; 4] = [
+        (INSERT, false, 2, &[(1, 11), (2, 21), (3, 31), (4, 41)]),
+        (
+            "UPDATE t SET n = n + 1 WHERE id = 1",
+            false,
+            1,
+            &[(1, 12), (2, 21)],
+        ),
+        ("DELETE FROM t WHERE id = 1", false, 1, &[(2, 21)]),
+        (INSERT, true, 2, &[(1, 11), (2, 21), (3, 31), (4, 41)]),
+    ];
+    for role in ["single server", "primary"] {
+        for (sql, transaction, affected, expected) in cases {
+            let (directory, runtime) = open(role);
+            let path = directory.path().join("data.rdb");
+            let case = format!("{role}, transaction={transaction}, {sql}");
+            // No unique constraint to hide a duplicated insert on replay.
+            runtime
+                .execute_query("CREATE TABLE t (id INT, n INT)")
+                .expect("table");
+            let seed = runtime
+                .execute_query("INSERT INTO t (id, n) VALUES (1, 11), (2, 21)")
+                .expect("seed");
+            assert_eq!(seed.affected_rows, 2, "{case}");
+            let before = rows(&runtime);
+            assert_eq!(before, [(1, 11), (2, 21)], "{case}");
+            let sent = (role == "primary").then(|| sent_rows(&runtime));
+            let statement = if transaction {
+                runtime.execute_query("BEGIN").expect("begin");
+                assert_eq!(
+                    runtime.execute_query(sql).expect("stage").affected_rows,
+                    affected
+                );
+                "COMMIT"
+            } else {
+                sql
+            };
+            let store = runtime.db().store();
+            // DELETE can proceed without reserving space for new rows. Force
+            // the lower log-space limit for that case only.
+            if sql.starts_with("DELETE") {
+                store.set_free_disk_for_test(Some(1));
+            } else {
+                store.refuse_rows_for_test(true);
+            }
+            let reply = runtime.execute_query(statement);
+            store.set_free_disk_for_test(None);
+            store.refuse_rows_for_test(false);
+            match reply {
+                Err(crate::api::RedDBError::CommitUncertain { lsn, detail }) => {
+                    panic!("{case}: uncertain at {lsn}, no retry: {detail}")
+                }
+                Err(error) if error.to_string().contains("the disk is almost full") => {}
+                Err(error) => panic!("{case}: unexpected failure, no retry: {error}"),
+                Ok(_) => panic!("{case}: unexpectedly acknowledged, no retry"),
+            }
+            assert_eq!(store.write_failure(), None, "{case}");
+            assert_eq!(rows(&runtime), before, "{case}: after refusal");
+            assert_eq!(
+                (role == "primary").then(|| sent_rows(&runtime)),
+                sent,
+                "{case}"
+            );
+            drop((store, runtime));
+
+            let runtime = start(&path, role);
+            assert_eq!(rows(&runtime), before, "{case}: before retry");
+            assert_eq!(
+                (role == "primary").then(|| sent_rows(&runtime)),
+                sent,
+                "{case}: inserts in the log before retry"
+            );
+            if transaction {
+                runtime.execute_query("BEGIN").expect("begin retry");
+            }
+            let reply = runtime
+                .execute_query(sql)
+                .unwrap_or_else(|e| panic!("{case}: retry: {e:?}"));
+            assert_eq!(reply.affected_rows, affected, "{case}");
+            if transaction {
+                runtime
+                    .execute_query("COMMIT")
+                    .unwrap_or_else(|e| panic!("{case}: retry commit: {e:?}"));
+            }
+            assert_eq!(rows(&runtime), expected, "{case}: acknowledged");
+            drop(runtime);
+            assert_eq!(
+                rows(&start(&path, role)),
+                expected,
+                "{case}: after second reopen"
+            );
+        }
+    }
 }
 
 /// The new rows of `t` that a primary sent to its replicas.
