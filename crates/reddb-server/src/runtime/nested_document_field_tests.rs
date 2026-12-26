@@ -541,9 +541,10 @@ fn a_field_of_the_document_itself_keeps_its_index() {
             panic!("{sql}: no table query");
         };
         let filter = query_exec::bound_table_filter(&runtime.db(), &query).expect("filter");
-        let ids = query_exec::try_hash_eq_lookup(&filter, "d", runtime.index_store_ref())
-            .expect("lookup")
-            .map(|ids| ids.len());
+        let ids =
+            query_exec::try_hash_eq_lookup(&runtime.db(), &filter, "d", runtime.index_store_ref())
+                .expect("lookup")
+                .map(|ids| ids.len());
         assert_eq!(ids, found, "{condition}");
     }
 }

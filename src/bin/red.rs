@@ -4050,7 +4050,7 @@ fn run_salvage_paged_indexes_command(flags: &HashMap<String, FlagValue>) -> i32 
             if json_mode {
                 json_ok("salvage-paged-indexes", &report.machine_json());
             } else {
-                println!("Recovered verified trees into a new directory; {} secondary indexes were discarded for rebuilding. See salvage.json.", report.indexes.len());
+                println!("Recovered verified trees into a new directory; {} secondary indexes were discarded for rebuilding, {} pages without an owner were left out. See salvage.json.", report.indexes.len(), report.lost_pages);
             }
             0
         }
@@ -4084,7 +4084,7 @@ fn run_salvage_paged_collections_command(flags: &HashMap<String, FlagValue>) -> 
             if json_mode {
                 json_ok("salvage-paged-collections", &report.machine_json());
             } else {
-                println!("Recovered verified collection records; {} collections had damaged pages. Lost record counts and identity high-water marks are unknown. The output is fenced read-only; export verified data into a new store. See salvage.json.", report.collections.len());
+                println!("Recovered verified collection records; {} collections had damaged pages, {} pages without an owner were left out. Lost record counts and identity high-water marks are unknown. The output is fenced read-only; export verified data into a new store. See salvage.json.", report.collections.len(), report.lost_pages);
             }
             0
         }

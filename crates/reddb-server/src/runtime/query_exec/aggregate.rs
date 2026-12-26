@@ -321,9 +321,18 @@ fn indexed_aggregate_rows<'a>(
             }
         }
     }
-    let ids = match index_store.paged_btree_lookup(table, &filter)? {
+    let equality = super::equality_index::equality_before_btree(db, &filter, table, index_store);
+    let ids = match equality {
+        Some(_) => None,
+        None => index_store.paged_btree_lookup(table, &filter)?,
+    };
+    let by_key = || match equality {
+        Some(found) => found.rows(table, index_store).map(Some),
+        None => super::helpers::try_hash_eq_lookup(db, &filter, table, index_store),
+    };
+    let ids = match ids {
         Some(ids) => Some(ids),
-        None => match super::helpers::try_hash_eq_lookup(&filter, table, index_store)? {
+        None => match by_key()? {
             // No row under the key answers the filter only when the literal
             // has the column's declared type.
             Some(ids)

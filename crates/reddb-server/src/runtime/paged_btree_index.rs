@@ -3028,6 +3028,48 @@ impl IndexStore {
         choices
     }
 
+    pub(crate) fn has_paged_btree_on(&self, collection: &str) -> bool {
+        self.has_paged_btrees.load(Ordering::Acquire)
+            && self
+                .paged_btrees
+                .read()
+                .values()
+                .any(|provider| provider.collection == collection)
+    }
+
+    /// The columns that the BTREE on disk read first for `filter` finds its
+    /// rows by, and whether the last of them has a range.
+    pub(crate) fn paged_btree_first_choice(
+        &self,
+        collection: &str,
+        filter: &Filter,
+    ) -> Option<(Vec<String>, bool)> {
+        let (provider, range) = self
+            .paged_btree_choices(collection, filter)
+            .into_iter()
+            .next()?;
+        let columns = provider.projection.columns[..range.matched_columns].to_vec();
+        Some((columns, range.range_column))
+    }
+
+    /// Whether a BTREE on disk finds the rows of `filter` by all of `columns`,
+    /// which have an equality each, and by another column.
+    pub(crate) fn paged_btree_narrows(
+        &self,
+        collection: &str,
+        filter: &Filter,
+        columns: &[String],
+    ) -> bool {
+        matches!(filter, Filter::And(..))
+            && self.has_paged_btree_on(collection)
+            && self
+                .paged_btree_first_choice(collection, filter)
+                .is_some_and(|(found, _)| {
+                    found.len() > columns.len()
+                        && columns.iter().all(|column| found.contains(column))
+                })
+    }
+
     pub(super) fn paged_btree_checkpoint(&self) -> BtreeCheckpoint {
         let cuts = self
             .paged_btrees
