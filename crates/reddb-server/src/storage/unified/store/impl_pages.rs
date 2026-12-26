@@ -46,6 +46,78 @@ impl Drop for CheckpointPhase<'_> {
     }
 }
 
+/// The map of published trees, as the save that replaces it holds it.
+///
+/// A point read asks the map for one tree and leaves it again. Held for
+/// writing from the first collection to the end, the map made every such read
+/// wait for the whole save, on the network threads as well (B-1083).
+enum PublishedTrees<'a> {
+    /// Reads look trees up while the save works. Nobody else can change the
+    /// map, and the save shuts reads out where it changes a tree in place and
+    /// where it replaces the map.
+    OpenToReads(parking_lot::RwLockUpgradableReadGuard<'a, HashMap<String, Arc<BTree>>>),
+    /// A store that keeps every row in memory: its writers put rows into the
+    /// published trees themselves, under the read side of this lock.
+    Closed(parking_lot::RwLockWriteGuard<'a, HashMap<String, Arc<BTree>>>),
+}
+
+impl<'a> PublishedTrees<'a> {
+    fn hold(trees: &'a RwLock<HashMap<String, Arc<BTree>>>, open_to_reads: bool) -> Self {
+        // For writing first: whoever is reading the map has left it.
+        let held = trees.write();
+        if open_to_reads {
+            Self::OpenToReads(parking_lot::RwLockWriteGuard::downgrade_to_upgradable(held))
+        } else {
+            Self::Closed(held)
+        }
+    }
+
+    /// Run `change` while no read can take a tree out of the map. A change in
+    /// place first makes sure that no reader has the tree: one that came
+    /// after that would read pages while they are written.
+    fn without_reads<R>(&mut self, change: impl FnOnce(&HashMap<String, Arc<BTree>>) -> R) -> R {
+        match self {
+            Self::OpenToReads(trees) => trees.with_upgraded(|trees| change(trees)),
+            Self::Closed(trees) => change(trees),
+        }
+    }
+
+    /// Shut reads out from here on, to replace the map.
+    fn close(self) -> parking_lot::RwLockWriteGuard<'a, HashMap<String, Arc<BTree>>> {
+        match self {
+            Self::OpenToReads(trees) => parking_lot::RwLockUpgradableReadGuard::upgrade(trees),
+            Self::Closed(trees) => trees,
+        }
+    }
+}
+
+impl std::ops::Deref for PublishedTrees<'_> {
+    type Target = HashMap<String, Arc<BTree>>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::OpenToReads(trees) => trees,
+            Self::Closed(trees) => trees,
+        }
+    }
+}
+
+/// Says that a save holds the writers, for as long as it lives.
+struct WritersHeld<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> WritersHeld<'a> {
+    fn from_here(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for WritersHeld<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[path = "paced_primary.rs"]
 pub(super) mod paced_primary;
 use paced_primary::PreparedPrimary;
@@ -314,6 +386,9 @@ pub(super) fn checkpoint_kill_point(point: &str) {
 thread_local! {
     static AT_CHECKPOINT_POINT: std::cell::RefCell<Option<AtCheckpointPoint>> = const { std::cell::RefCell::new(None) };
     static CHECKPOINT_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs when this thread's next checkpoint has shut reads out of the map
+    /// of the trees, before it replaces the map and the versions.
+    pub(super) static TREES_CLOSED_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static AFTER_REGISTRY_ROOTS: std::cell::Cell<Option<fn(&UnifiedStore)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1859,6 +1934,7 @@ impl UnifiedStore {
             volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            save_holds_writers: std::sync::atomic::AtomicBool::new(false),
             reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             range_cursor_ids: parking_lot::RwLock::default(),
@@ -2138,6 +2214,7 @@ impl UnifiedStore {
             volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
+            save_holds_writers: std::sync::atomic::AtomicBool::new(false),
             reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
             config_reads: parking_lot::RwLock::default(),
             range_cursor_ids: parking_lot::RwLock::default(),
@@ -3593,6 +3670,21 @@ impl UnifiedStore {
         })
     }
 
+    /// Whether a save holds the writers now. A read on a network thread that
+    /// met one of its locks would keep every connection of that thread
+    /// waiting, so it goes to a thread that may wait instead.
+    pub(crate) fn save_holds_writers(&self) -> bool {
+        self.save_holds_writers.load(Ordering::Acquire)
+    }
+
+    /// A tree is about to be changed in place: no read may be able to take it.
+    fn assert_trees_shut(&self) {
+        debug_assert!(
+            self.btree_indices.try_read().is_none(),
+            "a read can take a tree while it is changed in place"
+        );
+    }
+
     pub(crate) fn persist_checkpoint(
         &self,
         runtime_snapshots_durable: bool,
@@ -3677,6 +3769,7 @@ impl UnifiedStore {
         let prepared = prepared.or(auto_prepared.as_ref());
         let timing = CheckpointPhase::start("publication_lock", "");
         let _vault_guard = self.vault_publication_lock.lock();
+        let _writers_held = WritersHeld::from_here(&self.save_holds_writers);
         self.volume_deltas.begin_checkpoint_phase_accum();
         drop(timing);
         // Writers wait from here to the end. Each lap is one phase of that
@@ -3792,7 +3885,10 @@ impl UnifiedStore {
             &excluded,
         );
         let collections = self.resident.collections.read();
-        let mut btree_indices = self.btree_indices.write();
+        let mut btree_indices = PublishedTrees::hold(
+            &self.btree_indices,
+            self.config.resident_memory_bytes_max.is_some(),
+        );
         drop(timing);
 
         // Collect collection names and their B-tree root pages
@@ -3937,15 +4033,19 @@ impl UnifiedStore {
                 .and_then(|p| p.get(name))
                 .filter(|_| !repack && !row_blocks.contains_key(name))
             {
-                if let Some(caught_up) = prepared_col.catch_up_in_checkpoint(
-                    self,
-                    manager,
-                    &excluded,
-                    &pending_vault_versions,
-                    untracked_visibility_revision,
-                    references_hidden.contains(name),
-                    &mut version,
-                )? {
+                let caught_up = btree_indices.without_reads(|_| {
+                    self.assert_trees_shut();
+                    prepared_col.catch_up_in_checkpoint(
+                        self,
+                        manager,
+                        &excluded,
+                        &pending_vault_versions,
+                        untracked_visibility_revision,
+                        references_hidden.contains(name),
+                        &mut version,
+                    )
+                })?;
+                if let Some(caught_up) = caught_up {
                     if reader_waits.is_some() {
                         pending_installs.push((name.clone(), true));
                     }
@@ -3959,50 +4059,55 @@ impl UnifiedStore {
                     continue;
                 }
             }
-            if let (Some(previous), Some(tree)) = (
-                previous_versions.get(name).filter(|_| !repack),
-                btree_indices
-                    .get(name)
-                    .filter(|tree| tree.has_page_proofs()),
-            ) {
+            let has_page_proofs = btree_indices
+                .get(name)
+                .is_some_and(|tree| tree.has_page_proofs());
+            if let Some(previous) = previous_versions
+                .get(name)
+                .filter(|_| !repack && has_page_proofs)
+            {
                 if !references_hidden.contains(name)
                     && previous.manager.ptr_eq(&version.manager)
                     && previous.format_version == version.format_version
                 {
                     let prepared_delta = prepared.and_then(|p| p.sparse_delta(name));
-                    let mut sparse = self.sparse_checkpoint_tree(
-                        name,
-                        manager,
-                        tree,
-                        previous,
-                        &mut version,
-                        backing_wait(),
-                        prepared_delta,
-                        adopted_prewrite.as_mut().map(|(e, pages)| (*e, pages)),
-                    )?;
-                    // A reader that left between the delta's wait and the
-                    // question why it gave up leaves the delta possible now.
-                    if sparse.is_none() {
-                        if let Some(declined) = super::checkpoint_delta::take_declined() {
-                            if declined.reason
-                                == reddb_engine::storage::manager::BackingRefusal::ReaderLeft
-                                    .reason()
-                            {
-                                sparse = self.sparse_checkpoint_tree(
-                                    name,
-                                    manager,
-                                    tree,
-                                    previous,
-                                    &mut version,
-                                    backing_wait(),
-                                    prepared_delta,
-                                    adopted_prewrite.as_mut().map(|(e, pages)| (*e, pages)),
-                                )?;
-                            } else {
+                    let sparse = btree_indices.without_reads(|trees| {
+                        self.assert_trees_shut();
+                        let tree = &trees[name];
+                        let sparse = self.sparse_checkpoint_tree(
+                            name,
+                            manager,
+                            tree,
+                            previous,
+                            &mut version,
+                            backing_wait(),
+                            prepared_delta,
+                            adopted_prewrite.as_mut().map(|(e, pages)| (*e, pages)),
+                        )?;
+                        // A reader that left between the delta's wait and the
+                        // question why it gave up leaves the delta possible now.
+                        if sparse.is_none() {
+                            if let Some(declined) = super::checkpoint_delta::take_declined() {
+                                if declined.reason
+                                    == reddb_engine::storage::manager::BackingRefusal::ReaderLeft
+                                        .reason()
+                                {
+                                    return self.sparse_checkpoint_tree(
+                                        name,
+                                        manager,
+                                        tree,
+                                        previous,
+                                        &mut version,
+                                        backing_wait(),
+                                        prepared_delta,
+                                        adopted_prewrite.as_mut().map(|(e, pages)| (*e, pages)),
+                                    );
+                                }
                                 super::checkpoint_delta::refuse(declined);
                             }
                         }
-                    }
+                        Ok::<_, StoreError>(sparse)
+                    })?;
                     if let Some(tree) = sparse {
                         if let Some(deferral) = &previous.publication_deferral {
                             tracing::info!(
@@ -4049,6 +4154,7 @@ impl UnifiedStore {
                         };
                         let kept = self.defer_for_reader(name, manager, previous, reason, due);
                         deferred_for_readers.push(name.clone());
+                        let tree = &btree_indices[name];
                         collection_roots.push((name.clone(), tree.root_page_id()));
                         rebuilt_indices.insert(name.clone(), Arc::clone(tree));
                         checkpoint_versions.insert(name.clone(), kept);
@@ -4436,6 +4542,11 @@ impl UnifiedStore {
                 }
             }
         }
+        let mut btree_indices = btree_indices.close();
+        #[cfg(test)]
+        if let Some(hook) = TREES_CLOSED_HOOK.take() {
+            hook();
+        }
         *btree_indices = rebuilt_indices;
         *self.key_indices.write() = rebuilt_keys;
         drop(previous_versions);
@@ -4742,6 +4853,10 @@ mod checkpoint_open_rows;
 #[cfg(test)]
 #[path = "checkpoint_late_reader_test.rs"]
 mod checkpoint_late_reader;
+
+#[cfg(test)]
+#[path = "checkpoint_open_reads_test.rs"]
+mod checkpoint_open_reads;
 
 #[cfg(test)]
 #[path = "checkpoint_overlap_test.rs"]

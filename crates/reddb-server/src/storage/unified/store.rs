@@ -459,6 +459,8 @@ pub struct UnifiedStore {
     /// Stage 1 (`M-14`) off-lock staging and multi-pass catch-up telemetry.
     paced_primary_telemetry: parking_lot::Mutex<impl_pages::paced_primary::PacedPrimaryTelemetry>,
     checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
+    /// Whether a save holds the writers now, see `save_holds_writers()`.
+    save_holds_writers: std::sync::atomic::AtomicBool,
     /// Collections checkpoints left unpublished because a reader held them,
     /// and the WAL kept for them: see `checkpoint_delta::ReaderDeferrals`.
     reader_deferrals: checkpoint_delta::ReaderDeferrals,

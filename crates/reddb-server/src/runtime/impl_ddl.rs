@@ -3272,6 +3272,7 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(name) else {
             return Ok(0);
         };
+        manager.note_truncation();
         let mut ids = Vec::new();
         let remove_from_indexes = |id, fields: Vec<(String, Value)>| {
             self.inner

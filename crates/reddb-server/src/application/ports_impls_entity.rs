@@ -1812,6 +1812,7 @@ impl RedDBRuntime {
                         item.entity.id,
                         item.entity.xmin,
                         previous_xmax,
+                        crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&old_version, epoch),
                     );
                 }
             } else {

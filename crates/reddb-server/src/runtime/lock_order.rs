@@ -35,7 +35,7 @@ use crate::application::collection_contract_enforcer::{
 };
 use crate::storage::query::nesting::Views;
 use crate::storage::unified::store::publication_fence;
-use crate::storage::unified::UnifiedStore;
+use crate::storage::unified::{SegmentManager, UnifiedStore};
 use crate::RedDBRuntime;
 
 thread_local! {
@@ -272,6 +272,46 @@ impl RedDBRuntime {
     }
 }
 
+/// One collection, and not only its name: after `DROP` and `CREATE`, another one
+/// has that name. It keeps no rows of a dropped collection in memory.
+#[derive(Clone)]
+pub(crate) struct ThisCollection(Arc<parking_lot::ReentrantMutex<()>>);
+
+impl ThisCollection {
+    pub(crate) fn named(store: &UnifiedStore, name: &str) -> Option<Self> {
+        let rows = store.get_collection(name)?;
+        Some(Self(rows.row_constraint_lock()))
+    }
+
+    /// Whether `rows` belong to it. New rows after a `REFRESH` do too.
+    pub(crate) fn has(&self, rows: &SegmentManager) -> bool {
+        Arc::ptr_eq(&self.0, &rows.row_constraint_lock())
+    }
+
+    /// Whether it still has its name in `store`. Only with a lock that keeps
+    /// `DROP` away does the answer stay true.
+    pub(crate) fn is_still(&self, store: &UnifiedStore, name: &str) -> bool {
+        store
+            .get_collection(name)
+            .is_some_and(|rows| self.has(&rows))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_STORING: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// This thread has looked its collection up and stores rows next. A test can
+/// change the collection here, once.
+#[cfg(test)]
+pub(crate) fn before_storing() {
+    if let Some(change) = BEFORE_STORING.take() {
+        change();
+    }
+}
+
 /// The definitions of all views. Whoever changes them holds the store lock and
 /// waits for this one, so nobody may wait for the store lock with this one in
 /// hand. Even a read of a contract can do that.
@@ -364,6 +404,9 @@ fn broken(lock: &str, held: &str) {
 
 #[cfg(test)]
 mod changes_beside_writes;
+
+#[cfg(test)]
+mod dropped_beside_writes;
 
 #[cfg(test)]
 mod tests {
