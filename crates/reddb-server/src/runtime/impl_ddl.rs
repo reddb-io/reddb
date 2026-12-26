@@ -250,6 +250,11 @@ impl RedDBRuntime {
         self.validate_foreign_key_definition(&contract, query.tenant_by.as_deref())?;
         crate::application::collection_contract_enforcer::validate_contract_expressions(&contract)?;
         validate_event_subscriptions(self, &query.name, &contract.subscriptions)?;
+        let undeclared = super::event_filter::check_event_names(
+            &contract,
+            query.tenant_by.as_deref(),
+            &contract.subscriptions,
+        )?;
         if !query.foreign_keys.is_empty() {
             self.db()
                 .fence_contract_capabilities(reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS)
@@ -393,7 +398,7 @@ impl RedDBRuntime {
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
             &format!(
-                "table '{}' created{}{}",
+                "table '{}' created{}{}{undeclared}",
                 query.name, ttl_suffix, tenant_suffix
             ),
             "create",
@@ -1412,6 +1417,21 @@ impl RedDBRuntime {
         apply_alter_operations_to_contract(&mut proposed_contract, &query.operations);
         reddb_engine::catalog::schema::validate_contract_expressions(&proposed_contract)
             .map_err(|err| RedDBError::Query(err.message))?;
+        // With the columns that this statement adds.
+        let undeclared = super::event_filter::check_event_names(
+            &proposed_contract,
+            self.tenant_column(&query.name).as_deref(),
+            query
+                .operations
+                .iter()
+                .filter_map(|operation| match operation {
+                    AlterOperation::EnableEvents(events)
+                    | AlterOperation::AddSubscription {
+                        descriptor: events, ..
+                    } => Some(events),
+                    _ => None,
+                }),
+        )?;
         self.check_rows_have_values(
             &query.name,
             &query.operations,
@@ -2020,7 +2040,11 @@ impl RedDBRuntime {
         let message = if messages.is_empty() {
             format!("table '{}' altered (no operations)", query.name)
         } else {
-            format!("table '{}' altered: {}", query.name, messages.join(", "))
+            format!(
+                "table '{}' altered: {}{undeclared}",
+                query.name,
+                messages.join(", ")
+            )
         };
 
         Ok(RuntimeQueryResult::ok_message(

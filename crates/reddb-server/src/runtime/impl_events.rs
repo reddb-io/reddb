@@ -35,11 +35,14 @@ impl RedDBRuntime {
             })?;
 
         let command_filter = match query.where_filter.as_deref() {
-            Some(text) => Some(super::event_filter::event_filter(
-                &self.db(),
-                &query.collection,
-                text,
-            )?),
+            Some(text) => {
+                let filter =
+                    super::event_filter::event_filter(&self.db(), &query.collection, text)?;
+                if let Ok(written) = reddb_rql::parser::parse_event_filter(text) {
+                    self.check_condition_names(&query.collection, written)?;
+                }
+                Some(filter)
+            }
             None => None,
         };
         // A filter that can't be tested is an error here, never "all rows".

@@ -6,9 +6,11 @@
 
 use super::authz::policy_columns::collect_filter_columns;
 use super::dml_target_scan::DmlTargetScan;
-use super::where_subquery::{any_expr, any_part};
+use super::where_subquery::{any_expr, any_part, is_row_field};
+use super::write_names::unknown_column;
 use super::{RedDB, RedDBRuntime};
-use crate::catalog::{SubscriptionDescriptor, SubscriptionOperation};
+use crate::catalog::{SchemaMode, SubscriptionDescriptor, SubscriptionOperation};
+use crate::physical::CollectionContract;
 use crate::storage::UnifiedEntity;
 use crate::{RedDBError, RedDBResult};
 use reddb_rql::ast::{Expr, Filter};
@@ -39,6 +41,53 @@ pub(super) fn event_filter_error(
     event_filter(db, &subscription.source, text)
         .err()
         .map(|error| error.to_string())
+}
+
+/// Look for names in the conditions of `subscriptions` that `contract` doesn't
+/// declare. A row without the field has `NULL` there, so `NOT (typo = 1)` lets
+/// every row pass. A `STRICT` table refuses such a name. In another table a later
+/// row can have the field, so the answer only says it: a text for the message of
+/// the statement, or nothing.
+pub(super) fn check_event_names<'s>(
+    contract: &CollectionContract,
+    tenant_column: Option<&str>,
+    subscriptions: impl IntoIterator<Item = &'s SubscriptionDescriptor>,
+) -> RedDBResult<String> {
+    let table = &contract.name;
+    let columns = &contract.declared_columns;
+    if !contract.declared_model.is_table() || columns.is_empty() {
+        return Ok(String::new());
+    }
+    let mut names = BTreeSet::new();
+    let texts = subscriptions
+        .into_iter()
+        .filter_map(|subscription| subscription.where_filter.as_deref());
+    for text in texts {
+        // Who tests the condition says what is wrong with it.
+        if let Ok(filter) = reddb_rql::parser::parse_event_filter(text) {
+            collect_filter_columns(&filter, table, None, &mut names);
+        }
+    }
+    names.retain(|name| {
+        let first = name.split('.').next().unwrap_or(name);
+        let is_it = |known: &str| known == name || known == first;
+        let is_known = is_row_field(name)
+            || first == "body"
+            || tenant_column.is_some_and(is_it)
+            || columns.iter().any(|column| is_it(&column.name));
+        !is_known
+    });
+    let Some(first) = names.first() else {
+        return Ok(String::new());
+    };
+    if contract.schema_mode == SchemaMode::Strict {
+        return Err(unknown_column(first, table));
+    }
+    let names: Vec<_> = names.iter().map(|name| format!("'{name}'")).collect();
+    Ok(format!(
+        "; the condition names {}, which '{table}' doesn't declare: a row without it has NULL there",
+        names.join(", ")
+    ))
 }
 
 /// An enabled subscription whose condition is ready to test rows.

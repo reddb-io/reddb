@@ -19,8 +19,8 @@ use std::sync::Arc;
 use reddb_engine::query::parameters::{visit_expr, visit_query_expr};
 use reddb_engine::query::runtime::field_resolution::parse_runtime_document_path;
 use reddb_rql::ast::{
-    BinOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, TableQuery, TableSource, UnaryOp,
-    EXISTS_EXPR,
+    BinOp, DeleteQuery, Expr, FieldRef, Filter, QueryExpr, SelectItem, TableQuery, TableSource,
+    UnaryOp, EXISTS_EXPR,
 };
 use reddb_rql::known_functions::answers_anew;
 use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
@@ -128,7 +128,7 @@ impl UnsureField {
     }
 }
 
-fn unknown_column(name: &str, table: &str) -> RedDBError {
+pub(super) fn unknown_column(name: &str, table: &str) -> RedDBError {
     RedDBError::Query(format!("unknown column '{name}' in table '{table}'"))
 }
 
@@ -557,6 +557,22 @@ impl RedDBRuntime {
             || selects_in_from(query)
                 .into_iter()
                 .any(|select| self.select_has_effect(select, depth + 1))
+    }
+
+    /// Look at the names of a condition that stands in another statement. It
+    /// finds the rows that a DELETE with it would find, so the same is refused.
+    pub(super) fn check_condition_names(&self, table: &str, condition: Filter) -> RedDBResult<()> {
+        let delete = DeleteQuery {
+            table: table.to_string(),
+            source: None,
+            where_expr: None,
+            filter: Some(condition),
+            returning: None,
+            keyword_names: Vec::new(),
+            suppress_events: false,
+        };
+        self.check_write_names(&QueryExpr::Delete(delete))
+            .settle(self)
     }
 
     fn meaning(

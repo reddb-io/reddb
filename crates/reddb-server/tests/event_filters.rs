@@ -156,6 +156,105 @@ fn a_filter_that_cannot_be_tested_is_refused() {
         .is_empty());
 }
 
+/// A row reads an unknown name as `NULL`, so `NOT (typo = 1)` lets it pass.
+#[test]
+fn a_strict_table_refuses_a_condition_with_an_unknown_name() {
+    let db = runtime();
+    run(&db, "CREATE TABLE t (no INT, note JSON) STRICT");
+    let refused = [
+        ("NOT (typo = 1)", "typo"),
+        ("typo = 1", "typo"),
+        ("no = 1 OR LOWER(typo) = 'a'", "typo"),
+        ("no = 1 AND typo.x IS NULL", "typo.x"),
+        // Upper and lower case count in a condition.
+        ("NOT (No = 1)", "No"),
+    ];
+    for (condition, name) in refused {
+        for (table, sql) in [
+            (
+                "u",
+                format!("CREATE TABLE u (no INT) STRICT WITH EVENTS TO q WHERE {condition}"),
+            ),
+            (
+                "t",
+                format!("ALTER TABLE t ENABLE EVENTS TO q WHERE {condition}"),
+            ),
+            (
+                "t",
+                format!("ALTER TABLE t ADD SUBSCRIPTION s TO q WHERE {condition}"),
+            ),
+        ] {
+            let error = db.execute_query(&sql).expect_err(&sql).to_string();
+            let text = format!("unknown column '{name}' in table '{table}'");
+            assert!(error.contains(&text), "{sql}: {error}");
+        }
+    }
+    let subscriptions = run(&db, "SELECT * FROM red.subscriptions");
+    assert!(subscriptions.result.records.is_empty());
+    run(&db, "CREATE TABLE u (no INT)");
+
+    for condition in [
+        "no = 1 AND note.a.b IS NULL",
+        "t.no = 1",
+        "no = 1 AND created_at > 0",
+        "no = 1 AND body IS NULL",
+    ] {
+        let sql = format!("ALTER TABLE t ENABLE EVENTS TO q WHERE {condition}");
+        let message = format!("{:?}", run(&db, &sql).result.records);
+        assert!(!message.contains("doesn't declare"), "{message}");
+    }
+    // The statement brings its own column.
+    run(
+        &db,
+        "ALTER TABLE t ADD COLUMN later INT, ENABLE EVENTS TO q WHERE NOT (later = 1)",
+    );
+    run(&db, "INSERT INTO t (no, later) VALUES (1, 1), (2, 2)");
+    assert_eq!(numbers(&events(&db, "q"), "after"), [2]);
+}
+
+/// A row of another table can have the field, so the answer only says it.
+#[test]
+fn another_table_accepts_the_name_and_says_so() {
+    let db = runtime();
+    let said = |sql: &str, names: &str| {
+        let message = format!("{:?}", run(&db, sql).result.records);
+        let text = format!("the condition names {names}, which 't' doesn't declare");
+        assert!(message.contains(&text), "{sql}: {message}");
+    };
+    said(
+        "CREATE TABLE t (no INT) WITH EVENTS TO q WHERE NOT (extra = 1)",
+        "'extra'",
+    );
+    said(
+        "ALTER TABLE t ENABLE EVENTS TO q WHERE extra = 1 OR more = 1",
+        "'extra', 'more'",
+    );
+    run(&db, "INSERT INTO t (no) VALUES (1)");
+    run(&db, "INSERT INTO t (no, extra) VALUES (2, 1)");
+    assert_eq!(numbers(&events(&db, "q"), "after"), [2]);
+}
+
+/// The rows are there already, so a name that none of them has is refused as in
+/// a DELETE.
+#[test]
+fn a_backfill_refuses_a_name_that_no_row_has() {
+    for mode in ["", "STRICT"] {
+        let db = runtime();
+        run(&db, &format!("CREATE TABLE t (no INT) {mode}"));
+        run(&db, "INSERT INTO t (no) VALUES (1), (2)");
+        run(&db, "ALTER TABLE t ENABLE EVENTS TO q");
+        let sql = "EVENTS BACKFILL t WHERE NOT (typo = 1) TO q";
+        let error = db.execute_query(sql).expect_err(mode).to_string();
+        assert!(
+            error.contains("unknown column 'typo' in table 't'"),
+            "{mode}: {error}"
+        );
+        assert!(events(&db, "q").is_empty(), "{mode}");
+        run(&db, "EVENTS BACKFILL t WHERE NOT (no = 1) TO q");
+        assert_eq!(numbers(&events(&db, "q"), "after"), [2], "{mode}");
+    }
+}
+
 /// Without the column, the condition would let every row pass.
 #[test]
 fn a_column_in_the_condition_is_not_dropped() {
