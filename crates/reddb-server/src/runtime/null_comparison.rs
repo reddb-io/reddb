@@ -144,6 +144,7 @@ mod tests {
             "NOT (n > NULL)",
             "NOT (n IN (10, NULL))",
             "NOT (n BETWEEN NULL AND 5)",
+            "n NOT BETWEEN NULL AND 5",
             "NOT (id = 1 AND n = NULL)",
         ] {
             assert!(

@@ -136,11 +136,10 @@ impl StoreCommitCoordinator {
 
         #[cfg(test)]
         if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_UNDO_IO") {
-            use crate::storage::engine::pager;
             match fault.as_str() {
-                "empty" => pager::test_fail_next_pager_write(None, 0),
-                "partial" => pager::test_fail_next_pager_write(None, 17),
-                "sync" => pager::test_fail_pager_sync_after(0),
+                "empty" => pager.faults.fail_next_write(None, 0),
+                "partial" => pager.faults.fail_next_write(None, 17),
+                "sync" => pager.faults.fail_sync_after(0),
                 _ => panic!("unknown undo recovery I/O fault {fault}"),
             }
         }
