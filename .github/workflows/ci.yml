@@ -3,69 +3,24 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: 0
-  RUST_MIN_STACK: "8388608"
+  actions: read
 jobs:
-  build:
-    name: Build
+  timing:
+    name: Time to rejoin a range
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Build both
-        shell: bash
-        run: |
-          set -o pipefail
-          mkdir /tmp/out && cp .github/*.py /tmp/out/
-          cargo build --locked --profile release-fast --bin red 2>&1 | tail -40
-          cp target/release-fast/red /tmp/out/red-new
-          git checkout -q 644abc3551
-          cargo build --locked --profile release-fast --bin red 2>&1 | tail -3
-          cp target/release-fast/red /tmp/out/red-old
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: programs
-          path: /tmp/out
-          retention-days: 3
-  look:
-    name: Servers that come back, voters ${{ matrix.voters }}
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        voters: [0, 1]
-    steps:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: programs
           path: programs
-      - name: Look
-        shell: bash
+          run-id: 51893062736
+          github-token: ${{ github.token }}
+      - name: Check one range with the same server build
         run: |
-          cd programs && chmod +x red-new red-old
-          python3 start_look.py ./red-new ./red-old ${{ matrix.voters }}
-  copy:
-    name: A former owner of a million rows
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: programs
-          path: programs
-      - name: Copy
-        shell: bash
-        run: |
-          cd programs && chmod +x red-new
-          timeout 2400 python3 cluster_speed.py copy ./red-new 1000000
+          cd programs
+          chmod +x red-new
+          python3 -u ../.github/measure_return.py
