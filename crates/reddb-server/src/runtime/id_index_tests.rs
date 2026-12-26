@@ -1,6 +1,3 @@
-//! The index that the server creates by itself for a column `id` has to know
-//! every row of the table, also one that was there before the index.
-
 use super::index_store::{IndexMethodKind, RegisteredIndex};
 use super::{impl_replica_loop, RedDBRuntime};
 use crate::application::ports::RuntimeEntityPort;
@@ -12,7 +9,6 @@ use reddb_types::Value;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Of the 300 first rows, of what the tests add, and one that is nowhere.
 const SOME_IDS: [i64; 8] = [0, 7, 150, 299, 1_000, 1_001, 1_099, 9_999];
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> u64 {
@@ -35,7 +31,6 @@ fn some_rows(ids: std::ops::Range<i64>) -> String {
     format!("INSERT INTO t (id, n) VALUES {}", rows.join(", "))
 }
 
-/// Compare every kind of statement with `WHERE id = ...` with a full read.
 fn faults(runtime: &RedDBRuntime) -> Vec<String> {
     let all = numbers(runtime, "SELECT id FROM t");
     let mut faults = Vec::new();
@@ -78,7 +73,6 @@ fn has_index(runtime: &RedDBRuntime) -> bool {
     index.is_some()
 }
 
-/// Rows in memory, and rows that a save moves to the disk.
 fn both_modes(path: &Path) -> [(&'static str, RedDBOptions); 2] {
     [
         (
@@ -112,15 +106,12 @@ fn follow(primary: &RedDBRuntime, replica: &RedDBRuntime, applier: &LogicalChang
     }
 }
 
-/// A primary with 300 rows, and its replica, which then became the primary. The
-/// replica received the rows, but no index that the primary made by itself.
 fn promoted_replica(directory: &Path, name: &str, table: &str) -> RedDBRuntime {
     let options = |name: &str, replication| replicated(directory, name, replication);
     let primary = open(&options(
         &format!("{name}-primary.rdb"),
         ReplicationConfig::primary(),
     ));
-    // An empty replica asks its primary for a copy when it starts.
     drop(open(&options(name, ReplicationConfig::standalone())));
     let replica = open(&options(name, ReplicationConfig::replica("127.0.0.1:1")));
     run(&primary, table);
@@ -164,7 +155,6 @@ fn a_replica_that_becomes_the_primary_finds_the_old_rows() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Rows, no index on `id`, and then another insert, over every way to insert.
 #[test]
 fn an_insert_into_a_table_with_rows_hides_none_of_them() {
     let directory = tempfile::tempdir().expect("directory");
@@ -261,8 +251,6 @@ fn an_insert_into_a_table_with_rows_hides_none_of_them() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A database of an earlier version can hold an index with a part of the rows.
-/// Every start fills it from the rows again.
 #[test]
 fn a_start_completes_an_index_that_knows_only_a_part_of_the_rows() {
     let directory = tempfile::tempdir().expect("directory");
@@ -270,7 +258,6 @@ fn a_start_completes_an_index_that_knows_only_a_part_of_the_rows() {
         let name = format!("half-{saved}.rdb");
         let table = "CREATE TABLE t (id INTEGER, n INTEGER)";
         let runtime = promoted_replica(directory.path(), &name, table);
-        // What the first insert did until now.
         let index = RegisteredIndex {
             name: "idx_id".to_string(),
             collection: "t".to_string(),
@@ -310,8 +297,6 @@ fn a_start_completes_an_index_that_knows_only_a_part_of_the_rows() {
     }
 }
 
-/// An emptied table gets the index again. A statement with parameters that was
-/// used before has to keep it, too.
 #[test]
 fn an_emptied_table_gets_the_index_again() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
@@ -345,7 +330,6 @@ fn an_emptied_table_gets_the_index_again() {
     }
 }
 
-/// Several clients store the first rows of a table at the same time.
 #[test]
 fn the_first_rows_of_several_clients_are_all_in_the_index() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");

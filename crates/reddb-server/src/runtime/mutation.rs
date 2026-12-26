@@ -99,11 +99,6 @@ pub(crate) struct MutationEngine<'rt> {
     after_admission: Option<&'rt (dyn Fn() + Sync)>,
 }
 
-/// Whether the next insert may create the index of the `id` column. The index
-/// starts empty, so only for a table without any row: with rows in the table it
-/// would hide them from every `WHERE id = ...`. An insert doesn't build it from
-/// the rows either, all other writers would have to wait; `CREATE INDEX` does.
-/// Asked again under the exclusive lock, where no writer can add a row.
 pub(crate) fn may_create_id_index(store: &UnifiedStore, collection: &str) -> bool {
     store.config().auto_index_id
         && store
@@ -117,9 +112,6 @@ pub(super) enum RowIndexTopologyGuard<'a> {
 }
 
 impl<'a> RowIndexTopologyGuard<'a> {
-    /// Exclusive if the insert has to create the index of the `id` column. A
-    /// caller that already holds the topology shared inserts without it; the
-    /// table then has rows and stays without this index.
     pub(super) fn for_insert(
         topology: &'a crate::runtime::lock_order::CollectionTopology,
         needs_id_index: impl Fn() -> bool,
@@ -1750,10 +1742,6 @@ impl<'rt> MutationEngine<'rt> {
     // `CREATE INDEX ... USING HASH/BTREE`).
     //
     // Opt-out: set `UnifiedStoreConfig::auto_index_id = false`.
-    //
-    // Build cost is zero entities here — the hook fires only for a
-    // table without rows (`may_create_id_index`), so the standard
-    // `index_entity_insert{,_batch}` call that follows populates it.
     fn maybe_auto_index_id(&self, collection: &str, fields: &[(String, Value)]) {
         let index_store = self.runtime.index_store_ref();
         if !index_store.needs_auto_id_index(collection, fields, || {
@@ -1775,10 +1763,6 @@ impl<'rt> MutationEngine<'rt> {
     fn create_auto_id_index(&self, collection: &str) {
         let index_store = self.runtime.index_store_ref();
         let columns = vec!["id".to_string()];
-        // Build with no entities — the caller's per-row index pass
-        // (`index_entity_insert` for single, `index_entity_insert_batch`
-        // for batch) is what populates the index. The table has no rows
-        // yet, see `may_create_id_index`.
         if let Err(err) = index_store.create_index(
             "idx_id",
             collection,

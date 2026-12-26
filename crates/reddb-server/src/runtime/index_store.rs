@@ -3463,7 +3463,6 @@ impl IndexStore {
         self.uuid_columns.read().contains_key(collection)
     }
 
-    /// `may_create` comes last: tables that have the index never ask it.
     pub(crate) fn needs_auto_id_index(
         &self,
         collection: &str,

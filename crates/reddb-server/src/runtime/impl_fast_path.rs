@@ -6042,8 +6042,6 @@ impl RedDBRuntime {
             None
         };
 
-        // Without rows the table may still get the index of `id`, and a kept
-        // plan does not hear of it: such a plan looks at every use.
         let needs_auto_id = idx_store.needs_auto_id_index_for_schema(table, &column_names, || {
             db.store().config().auto_index_id
         });
