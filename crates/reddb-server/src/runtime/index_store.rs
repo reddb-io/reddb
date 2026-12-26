@@ -4646,6 +4646,42 @@ impl IndexStore {
             .cloned()
     }
 
+    /// The indexes whose columns all have one of these equalities, with the key
+    /// under which such rows are filed.
+    pub(crate) fn equality_indexes(
+        &self,
+        collection: &str,
+        equalities: &[(&str, &Value)],
+    ) -> Vec<super::query_exec::EqualityIndex> {
+        self.registry
+            .read()
+            .values()
+            .filter(|index| {
+                index.collection == collection
+                    && match index.columns.len() {
+                        1 => matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree),
+                        _ => index.composite_key_pocket().is_some(),
+                    }
+            })
+            .filter_map(|index| {
+                let mut values = Vec::with_capacity(index.columns.len());
+                for column in &index.columns {
+                    let (_, value) = equalities.iter().find(|(name, _)| name == column)?;
+                    values.push(value_to_bytes(value));
+                }
+                let key = match values.len() {
+                    1 => values.pop()?,
+                    _ => values.iter().fold(Vec::new(), |mut key, value| {
+                        append_composite_key_part(&mut key, value);
+                        key
+                    }),
+                };
+                let index = index.clone();
+                Some(super::query_exec::EqualityIndex { key, index })
+            })
+            .collect()
+    }
+
     /// List all indices for a collection
     pub fn list_indices(&self, collection: &str) -> Vec<RegisteredIndex> {
         let registry = read_unpoisoned(&self.registry);
@@ -6922,13 +6958,16 @@ pub(crate) fn hash_index_key_for_entity(
                 if matches!(value.as_ref(), Value::Null) {
                     return None;
                 }
-                let bytes = value_to_bytes(value.as_ref());
-                key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                key.extend_from_slice(&bytes);
+                append_composite_key_part(&mut key, &value_to_bytes(value.as_ref()));
             }
             Some(key)
         }
     }
+}
+
+fn append_composite_key_part(key: &mut Vec<u8>, value: &[u8]) {
+    key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    key.extend_from_slice(value);
 }
 
 /// Bound composite/debug key expansion before materializing the canonical key.

@@ -351,6 +351,64 @@ fn unjournaled_trunk_rewrite_io_failures_preserve_remaining_ownership() {
     }
 }
 
+// B-1000: a held page is never free and never forgotten, whatever is published.
+#[test]
+fn held_pages_are_listed_until_their_owner_is_known() {
+    use reddb_engine::storage::{
+        page::PageType,
+        pager::{NoWal, Pager, PagerConfig},
+    };
+    let config = PagerConfig::default();
+    let pager = Pager::open_owned(
+        pager::MemoryFile::default(),
+        "held.rdb".into(),
+        config,
+        NoWal,
+        true,
+    )
+    .expect("pager");
+    let new: Vec<u32> = (0..6)
+        .map(|_| {
+            pager
+                .allocate_page(PageType::ColumnBlock)
+                .unwrap()
+                .page_id()
+        })
+        .collect();
+    pager.hold_pages(&new).expect_err("not enabled");
+    pager.enable_deferred_reclamation().unwrap();
+    pager.hold_pages(&new[..5]).unwrap();
+    pager.hold_pages(&new[4..]).expect_err("held twice");
+    pager
+        .hold_pages(&[new[5], new[5]])
+        .expect_err("named twice");
+    pager.hold_pages(&[u32::MAX]).expect_err("outside the file");
+    let deferred = || pager.deferred_reclamation_pages().unwrap();
+    assert_eq!(deferred(), (new[..5].to_vec(), Vec::new()));
+
+    // A catalog that lists them doesn't end the hold.
+    pager.complete_deferred_publication(&new[..5], &[]).unwrap();
+    assert_eq!(pager.held_pages().unwrap(), new[..5]);
+    pager.name_pages(&new[..2]).unwrap();
+    pager.release_pages(&new[2..5]).unwrap();
+    assert_eq!(pager.held_pages().unwrap(), Vec::<u32>::new());
+    assert_eq!(deferred(), (new[2..5].to_vec(), new[2..5].to_vec()));
+    // Nobody holds them any more, so this names nothing.
+    pager.name_pages(&new[2..5]).unwrap();
+    assert_eq!(deferred().0, new[2..5]);
+    pager
+        .complete_deferred_publication(&[], &new[2..5])
+        .unwrap();
+    assert_eq!(deferred(), (Vec::new(), Vec::new()));
+
+    let mut free = pager.reserve_free_pages(9).unwrap();
+    free.sort_unstable();
+    assert_eq!(free, new[2..5]);
+    // The next start asks the rows about everything that was listed.
+    pager.restore_deferred_reclamation(&free).unwrap();
+    assert_eq!(pager.held_pages().unwrap(), free);
+}
+
 #[test]
 fn incremental_test_file_matches_full_image_durability() {
     use reddb_file::VfsFile;

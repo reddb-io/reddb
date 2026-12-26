@@ -5,12 +5,19 @@
 //! `SELECT`, `SELECT *`, `WHERE`, `GROUP BY`, `HAVING`, and `ORDER BY` into
 //! their validated deterministic `SchemaExpression` ASTs (in topological order
 //! so nested virtual-on-virtual references expand cleanly to stored columns).
+//! An `UPDATE` or `DELETE` goes through the same rewrite as a `SELECT` of what it
+//! reads, see [`expand_virtual_columns_in_update`]. So both choose the same rows.
 
 use std::collections::HashMap;
 
-use reddb_rql::ast::{Expr, FieldRef, SelectItem, Span, TableQuery};
+use reddb_rql::ast::{
+    DeleteQuery, Expr, FieldRef, Filter, OrderByClause, ReturningItem, SelectItem, Span,
+    TableQuery, UpdateQuery,
+};
+use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 
 use super::*;
+use reddb_engine::catalog::enforcement::VirtualColumns;
 
 pub(crate) fn contract_has_virtual_generated_columns(
     contract: &crate::physical::CollectionContract,
@@ -161,6 +168,201 @@ pub(crate) fn expand_virtual_generated_columns(
     // `effective_table_projections` re-lowers from the expanded expressions.
     if touched && !table.select_items.is_empty() {
         table.columns.clear();
+    }
+    Ok(())
+}
+
+fn has_virtual_columns(runtime: &RedDBRuntime, table: &str) -> bool {
+    runtime
+        .db()
+        .collection_contract_arc(table)
+        .is_some_and(|contract| contract_has_virtual_generated_columns(&contract))
+}
+
+/// The SELECT of what a write reads from its own table, expanded. `values` are
+/// its select items.
+fn expanded_read(
+    runtime: &RedDBRuntime,
+    table: &str,
+    filter: &Option<Filter>,
+    where_expr: &Option<Expr>,
+    values: impl Iterator<Item = Expr>,
+    order_by: &[OrderByClause],
+) -> RedDBResult<TableQuery> {
+    let mut read = TableQuery::new(table);
+    // The filter decides which rows a write changes, if it has both.
+    read.where_expr = filter
+        .as_ref()
+        .map(filter_to_expr)
+        .or_else(|| where_expr.clone());
+    // Without an item it would be `SELECT *`.
+    read.select_items = std::iter::once(Expr::lit(Value::Null))
+        .chain(values)
+        .map(|expr| SelectItem::Expr { expr, alias: None })
+        .collect();
+    read.order_by = order_by.to_vec();
+    expand_virtual_generated_columns(runtime, &mut read)?;
+    Ok(read)
+}
+
+/// `None` if the table has no virtual column.
+pub(super) fn expand_virtual_columns_in_update(
+    runtime: &RedDBRuntime,
+    query: &UpdateQuery,
+) -> RedDBResult<Option<UpdateQuery>> {
+    if !has_virtual_columns(runtime, &query.table) {
+        return Ok(None);
+    }
+    let values = query.assignment_exprs.iter().map(|(_, expr)| expr.clone());
+    let read = expanded_read(
+        runtime,
+        &query.table,
+        &query.filter,
+        &query.where_expr,
+        values,
+        &query.order_by,
+    )?;
+    let mut expanded = query.clone();
+    expanded.filter = read.where_expr.as_ref().map(expr_to_filter);
+    expanded.where_expr = read.where_expr;
+    expanded.order_by = read.order_by;
+    let targets = expanded.assignment_exprs.iter_mut();
+    for ((_, target), item) in targets.zip(read.select_items.into_iter().skip(1)) {
+        if let SelectItem::Expr { expr, .. } = item {
+            *target = expr;
+        }
+    }
+    Ok(Some(expanded))
+}
+
+/// `None` if the table has no virtual column.
+pub(super) fn expand_virtual_columns_in_delete(
+    runtime: &RedDBRuntime,
+    query: &DeleteQuery,
+) -> RedDBResult<Option<DeleteQuery>> {
+    if !has_virtual_columns(runtime, &query.table) {
+        return Ok(None);
+    }
+    let read = expanded_read(
+        runtime,
+        &query.table,
+        &query.filter,
+        &query.where_expr,
+        std::iter::empty(),
+        &[],
+    )?;
+    let mut expanded = query.clone();
+    expanded.filter = read.where_expr.as_ref().map(expr_to_filter);
+    expanded.where_expr = read.where_expr;
+    Ok(Some(expanded))
+}
+
+/// Read `query`, a plain list of `names`, with the values of virtual columns.
+pub(super) fn expand_named_columns<'n>(
+    runtime: &RedDBRuntime,
+    query: &mut TableQuery,
+    names: impl Iterator<Item = &'n str>,
+) -> RedDBResult<()> {
+    if !has_virtual_columns(runtime, &query.table) {
+        return Ok(());
+    }
+    query.select_items = names
+        .map(|name| SelectItem::Expr {
+            expr: Expr::Column {
+                field: FieldRef::column("", name),
+                span: Span::synthetic(),
+            },
+            alias: Some(name.to_string()),
+        })
+        .collect();
+    query.columns.clear();
+    expand_virtual_generated_columns(runtime, query)
+}
+
+fn is_returned(items: &[ReturningItem], name: &str) -> bool {
+    items.iter().any(|item| match item {
+        ReturningItem::All => true,
+        ReturningItem::Column(column) => column == name,
+    })
+}
+
+/// Add the virtual columns that `items` name to the rows that a write returns.
+/// `failed` decides about a value that cannot be computed: a statement that has
+/// changed rows already must not end with an error.
+pub(super) fn add_virtual_values(
+    runtime: &RedDBRuntime,
+    table: &str,
+    items: &[ReturningItem],
+    rows: &mut [Vec<(String, Value)>],
+    failed: impl Fn(RedDBError) -> RedDBResult<Value>,
+) -> RedDBResult<()> {
+    let Some(contract) = runtime.db().collection_contract_arc(table) else {
+        return Ok(());
+    };
+    let Some(columns) = VirtualColumns::of(&contract)? else {
+        return Ok(());
+    };
+    let or_null = super::masking::active_table_has_masking(table);
+    for name in columns.names().filter(|name| is_returned(items, name)) {
+        for row in &mut *rows {
+            let value = match columns.value(name, &|name| field_of(row, name)) {
+                Ok(value) => value,
+                Err(_) if or_null => Value::Null,
+                Err(error) => failed(error.into())?,
+            };
+            row.retain(|(field, _)| field != name);
+            row.push((name.to_string(), value));
+        }
+    }
+    Ok(())
+}
+
+/// For [`add_virtual_values`] after the change.
+pub(super) fn null_if_failed(_: RedDBError) -> RedDBResult<Value> {
+    Ok(Value::Null)
+}
+
+fn field_of(row: &[(String, Value)], name: &str) -> Option<Value> {
+    let mut fields = row.iter();
+    let field = fields.find(|(field, _)| field == name);
+    field.map(|(_, value)| value.clone())
+}
+
+/// Compute what `DELETE ... RETURNING items` shows of the rows `ids` before the
+/// first of them is gone. A column that was added later can fail for an old row.
+/// Every newer version of a row has passed this when it was written.
+pub(super) fn check_rows_to_return(
+    runtime: &RedDBRuntime,
+    table: &str,
+    items: &[ReturningItem],
+    ids: &[EntityId],
+) -> RedDBResult<()> {
+    if super::masking::active_table_has_masking(table) {
+        return Ok(());
+    }
+    let db = runtime.db();
+    let Some(contract) = db.collection_contract_arc(table) else {
+        return Ok(());
+    };
+    let Some(columns) = VirtualColumns::of(&contract)? else {
+        return Ok(());
+    };
+    let names: Vec<_> = columns
+        .names()
+        .filter(|name| is_returned(items, name))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    for &id in ids {
+        super::query_budget::charge(1)?;
+        let Some(entity) = db.store().try_get(table, id, usize::MAX)? else {
+            continue;
+        };
+        let row = crate::application::ports::entity_row_fields_snapshot(&entity);
+        for name in &names {
+            columns.value(name, &|name| field_of(&row, name))?;
+        }
     }
     Ok(())
 }

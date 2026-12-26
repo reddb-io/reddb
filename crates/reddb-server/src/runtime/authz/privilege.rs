@@ -1301,7 +1301,7 @@ impl RedDBRuntime {
         let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
         let is_name = |list: &&str| list.eq_ignore_ascii_case(name);
         let mut lists = NAME_LISTS.iter().chain(&SERIES_LISTS).chain([&VALUE_LIST]);
-        if lists.any(|list| is_name(list)) && self.closed_stored_lists().iter().any(is_name) {
+        if lists.any(&is_name) && self.closed_stored_lists().iter().any(is_name) {
             return Err(format!(
                 "permission denied: `{name}` shows names or values of many collections, and you may not read all of them"
             ));

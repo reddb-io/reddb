@@ -7,6 +7,7 @@ use crate::storage::engine::{page::CONTENT_SIZE, PageLocation};
 use crate::storage::query::batch::{column_batch_from_block, ColumnVector, BATCH_SIZE};
 use crate::storage::unified::column_block::{write_column_block, ColumnInput};
 use crate::storage::unified::segment_codec::ColumnSemantics;
+use crate::storage::unified::store::{block_page_range, BlockPages};
 use crate::storage::unified::SegmentManager;
 use reddb_engine::storage::collection_read::EncodedRecord;
 use reddb_types::types::DataType;
@@ -16,6 +17,9 @@ const GROUP_BUFFER: usize = 2 << 20;
 const MAX_FRAMES: usize = 32768;
 const MAX_FRAME_BYTES: usize = BATCH_SIZE * 20;
 const MAX_MANIFEST_BYTES: usize = 8 << 20;
+// Blocks written together. The pager's lock is held for one such group.
+const WRITE_GROUP: usize = 64;
+const WRITE_GROUP_BYTES: usize = 1 << 20;
 const VALID: u32 = u32::MAX;
 const EXACT: u64 = 1 << 53;
 
@@ -29,7 +33,7 @@ pub(super) struct ProjectionFrame {
     pub nulls: usize,
     #[serde(default)]
     absolute: u64,
-    // Owned by the old directory until publication. Never discard it on abort.
+    // Owned by the old directory until publication.
     #[serde(skip)]
     reused: bool,
 }
@@ -61,8 +65,22 @@ pub(super) struct Manifest {
     pub columns: Vec<Column>,
 }
 
+pub(crate) const KEY_PREFIX: &str = "table.rdcc.v1.";
+
 pub(crate) fn key(name: &str) -> String {
-    format!("table.rdcc.v1.{}", blake3::hash(name.as_bytes()).to_hex())
+    format!("{KEY_PREFIX}{}", blake3::hash(name.as_bytes()).to_hex())
+}
+
+/// The pages that a stored manifest names.
+pub(crate) fn pages(record: &str) -> Vec<u32> {
+    let Some(manifest) = Manifest::decode(record) else {
+        return Vec::new();
+    };
+    let frames = manifest.columns.iter().flat_map(|column| &column.frames);
+    frames
+        .filter_map(ProjectionFrame::location)
+        .flat_map(block_page_range)
+        .collect()
 }
 
 fn source(db: &RedDB, contract: &CollectionContract, manager: &SegmentManager) -> Option<String> {
@@ -235,6 +253,46 @@ pub(crate) fn verify_table_projection(
     Ok(())
 }
 
+/// Blocks of new frames that have no page yet: their frame says page 0.
+#[derive(Default)]
+struct Unwritten {
+    // Column and position in that column, in the order of `blocks`.
+    frames: Vec<(usize, usize)>,
+    blocks: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Unwritten {
+    fn push(&mut self, column: usize, frame: usize, block: Vec<u8>) {
+        self.bytes += block.len();
+        self.frames.push((column, frame));
+        self.blocks.push(block);
+    }
+
+    fn is_full(&self) -> bool {
+        self.blocks.len() >= WRITE_GROUP || self.bytes >= WRITE_GROUP_BYTES
+    }
+
+    /// `replaced`: pages that only the old directory names.
+    fn write(
+        &mut self,
+        pages: &mut BlockPages<'_>,
+        columns: &mut [Column],
+        replaced: &[u32],
+    ) -> Option<()> {
+        if self.blocks.is_empty() && replaced.is_empty() {
+            return Some(());
+        }
+        let locations = pages.write(&self.blocks, replaced).ok()?;
+        for ((column, frame), location) in self.frames.drain(..).zip(locations) {
+            columns[column].frames[frame].page = location.page_id;
+        }
+        self.blocks.clear();
+        self.bytes = 0;
+        Some(())
+    }
+}
+
 #[derive(Default)]
 struct Buffer {
     values: Vec<u8>,
@@ -265,7 +323,7 @@ impl Buffer {
         Some(())
     }
 
-    fn emit(&mut self, db: &RedDB, col: &mut Column) -> Option<()> {
+    fn emit(&mut self, col: &mut Column) -> Option<Vec<u8>> {
         let (min, max) = self.range.take().unwrap_or_default();
         let bytes = write_column_block(
             col.frames.len() as u64,
@@ -293,10 +351,9 @@ impl Buffer {
         if bytes.len() > MAX_FRAME_BYTES {
             return None;
         }
-        let loc = db.write_column_block_page(&bytes).ok()?;
         col.frames.push(ProjectionFrame {
-            page: loc.page_id,
-            len: loc.length,
+            page: 0,
+            len: u32::try_from(bytes.len()).ok()?,
             hash: blake3::hash(&bytes).to_hex().to_string(),
             min,
             max,
@@ -307,7 +364,7 @@ impl Buffer {
         self.values.clear();
         self.valid.clear();
         self.nulls = 0;
-        Some(())
+        Some(bytes)
     }
 }
 
@@ -362,7 +419,10 @@ impl RedDBRuntime {
                 continue;
             };
             let Some(_scratch) = self.try_reserve_query_buffer(
-                GROUP_BUFFER + columns.len() * MAX_FRAME_BYTES + frames * 1024,
+                GROUP_BUFFER
+                    + WRITE_GROUP_BYTES
+                    + (columns.len() + 1) * MAX_FRAME_BYTES
+                    + frames * 1024,
             ) else {
                 continue;
             };
@@ -394,13 +454,15 @@ impl RedDBRuntime {
                 writers: None,
                 columns,
             };
-            if manifest
-                .build(&db, &manager, &c, reusable, &mut budget)
-                .is_none()
-            {
-                manifest.discard(&db);
+            // Whatever ends this pass early gives the new pages back.
+            let Some(mut pages) = store.block_pages() else {
+                return;
+            };
+            let Some(mut unwritten) =
+                manifest.build(&db, &manager, &c, reusable, &mut budget, &mut pages)
+            else {
                 continue;
-            }
+            };
             let _publication = store.vault_publication_lock.lock();
             // Recheck after the scan. A racing DDL or writer wins.
             if !store
@@ -417,47 +479,48 @@ impl RedDBRuntime {
                 || manager.count() != rows
                 || !eligible(self, &c, rows)
             {
-                manifest.discard(&db);
+                continue;
+            }
+            let replaced = replaced_pages(db.as_ref(), &c.name, Some(&manifest));
+            if unwritten
+                .write(&mut pages, &mut manifest.columns, &replaced)
+                .is_none()
+            {
                 continue;
             }
             let Ok(json) = ::serde_json::to_string(&manifest) else {
-                manifest.discard(&db);
                 continue;
             };
             if json.len() + 65 > MAX_MANIFEST_BYTES {
-                manifest.discard(&db);
-                continue;
-            }
-            let Some(pager) = store.pager() else { continue };
-            if pager.sync().is_err() {
                 continue;
             }
             let record = format!("{}:{json}", blake3::hash(json.as_bytes()).to_hex());
-            // Control metadata follows the same WAL as the catalog. Never
-            // reclaim on an uncertain publication outcome.
-            replace(db.as_ref(), &c.name, record, Some(&manifest));
+            // Control metadata follows the same WAL as the catalog.
+            if let Err(error) = pages.publish(|| store_manifest(db.as_ref(), &c.name, record)) {
+                tracing::warn!(table = %c.name, %error, "could not store the column copy");
+            }
         }
     }
+}
+
+fn store_manifest(
+    db: &RedDB,
+    name: &str,
+    record: String,
+) -> Result<(), crate::storage::StoreError> {
+    let value = crate::serde_json::Value::String(record);
+    db.store().try_set_storage_metadata(&key(name), &value)?;
+    Ok(())
 }
 
 // The caller holds the publication lock. A reader that pinned an old
 // directory verifies the full frame digest before decoding, even if its
 // pages have since been recycled. Never free locations based on an
 // unverified catalog entry (for instance after importing a logical backup).
-fn replace(db: &RedDB, name: &str, record: String, next: Option<&Manifest>) {
-    let store = db.store();
-    let previous = Manifest::stored(db, name);
-    if previous.is_none() && record.is_empty() {
-        return;
-    }
-    if store
-        .try_set_storage_metadata(&key(name), &crate::serde_json::Value::String(record))
-        .is_err()
-    {
-        return;
-    }
-    let Some(previous) = previous else { return };
-    let Some(pager) = store.pager() else { return };
+fn replaced_pages(db: &RedDB, name: &str, next: Option<&Manifest>) -> Vec<u32> {
+    let Some(previous) = Manifest::stored(db, name) else {
+        return Vec::new();
+    };
     let retained: std::collections::HashSet<_> = next
         .iter()
         .flat_map(|m| &m.columns)
@@ -465,29 +528,36 @@ fn replace(db: &RedDB, name: &str, record: String, next: Option<&Manifest>) {
         .filter(|f| f.reused)
         .map(|f| f.page)
         .collect();
-    let mut pages = Vec::new();
+    let mut pages = std::collections::BTreeSet::new();
     for frame in previous.columns.iter().flat_map(|c| &c.frames) {
         if retained.contains(&frame.page) {
             continue;
         }
-        let Some(loc) = frame.location() else { return };
-        let Ok(Some(bytes)) = db.read_column_block_page(loc) else {
-            return;
+        let Some(loc) = frame.location() else {
+            return Vec::new();
         };
-        if blake3::hash(&bytes).to_hex().as_str() != frame.hash {
-            return;
+        let Ok(Some(bytes)) = db.read_column_block_page(loc) else {
+            return Vec::new();
+        };
+        if blake3::hash(&bytes).to_hex().as_str() != frame.hash
+            || !block_page_range(loc).all(|page| pages.insert(page))
+        {
+            return Vec::new();
         }
-        pages.extend(frame.page..frame.page.saturating_add(frame.pages() as u32));
     }
-    if !pages.is_empty() {
-        let _ = pager.free_retired_pages(&pages);
-    }
+    pages.into_iter().collect()
 }
 
 impl RedDB {
     pub(crate) fn remove_table_projection(&self, name: &str) {
-        if self.options().supports_sql_projection() {
-            replace(self, name, String::new(), None);
+        if !self.options().supports_sql_projection() || Manifest::stored(self, name).is_none() {
+            return;
+        }
+        let store = self.store();
+        let pages = replaced_pages(self, name, None);
+        let removed = store.forget_blocks(&pages, || store_manifest(self, name, String::new()));
+        if let Err(error) = removed {
+            tracing::warn!(table = name, %error, "could not remove the column copy");
         }
     }
 }
@@ -502,7 +572,8 @@ impl Manifest {
         contract: &CollectionContract,
         previous: Option<&Manifest>,
         budget: &mut usize,
-    ) -> Option<()> {
+        pages: &mut BlockPages<'_>,
+    ) -> Option<Unwritten> {
         let store = db.store();
         let (base, limit, revision) = {
             let _publication = store.vault_publication_lock.lock();
@@ -539,6 +610,7 @@ impl Manifest {
         bind_schema(&mut seed, contract);
         let mut buffers: Vec<Buffer> = self.columns.iter().map(|_| Buffer::default()).collect();
         let mut pending = Vec::with_capacity(BATCH_SIZE);
+        let mut unwritten = Unwritten::default();
         let mut reused = false;
         for group in 0..self.rows.div_ceil(BATCH_SIZE) {
             let rows = (self.rows - group * BATCH_SIZE).min(BATCH_SIZE);
@@ -595,8 +667,12 @@ impl Manifest {
             }
             *budget = budget.checked_sub(self.columns.len())?;
             self.decode_pending(manager, &mut buffers, &mut pending, version, limit)?;
-            for (buf, col) in buffers.iter_mut().zip(&mut self.columns) {
-                buf.emit(db, col)?;
+            for (column, buffer) in buffers.iter_mut().enumerate() {
+                let block = buffer.emit(&mut self.columns[column])?;
+                unwritten.push(column, group, block);
+                if unwritten.is_full() {
+                    unwritten.write(pages, &mut self.columns, &[])?;
+                }
             }
         }
         if let Some(mut scan) = cursor {
@@ -621,7 +697,7 @@ impl Manifest {
                 .fold(0u64, |total, f| total.saturating_add(f.absolute))
                 <= EXACT;
         }
-        Some(())
+        Some(unwritten)
     }
 
     fn borrow_frames(&mut self, old: &Manifest, group: usize) {
@@ -668,21 +744,5 @@ impl Manifest {
             }
         }
         Some(())
-    }
-
-    // Only newly allocated extents that were never offered for publication.
-    fn discard(&self, db: &RedDB) {
-        let store = db.store();
-        let Some(pager) = store.pager() else { return };
-        for frame in self
-            .columns
-            .iter()
-            .flat_map(|c| &c.frames)
-            .filter(|f| !f.reused)
-        {
-            for page in frame.page..frame.page + frame.pages() as u32 {
-                let _ = pager.free_page(page);
-            }
-        }
     }
 }
