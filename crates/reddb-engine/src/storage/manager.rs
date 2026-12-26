@@ -895,6 +895,9 @@ pub struct SegmentManager {
     /// cross-core MESI cache-line bouncing on concurrent published point reads,
     /// `M-14`).
     backing: ShardedRwLock<Option<backing::BackingRead>>,
+    /// Shut by a save that waits for the walks in progress, so no new one
+    /// begins. Taken before `backing`, and only for the start of a walk.
+    new_walks: RwLock<()>,
     backing_revision: AtomicU64,
     /// Removals whose WAL record was appended while a reader held the backing.
     /// The next holder of the backing lock folds them into its proof.
@@ -919,6 +922,7 @@ impl SegmentManager {
             physical_root_cache: parking_lot::Mutex::new(None),
             opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
             backing: ShardedRwLock::new(None),
+            new_walks: RwLock::new(()),
             backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
             collection: collection.into(),
