@@ -1167,6 +1167,14 @@ impl SupervisorNode {
         self.config.self_fence_on_quorum_loss && !self.is_alone()
     }
 
+    pub(crate) fn has_confirmed_leadership(&self) -> bool {
+        let tracker = self.tracker.lock();
+        let now = Instant::now();
+        tracker.is_control_leader
+            && tracker.lease_deadline.is_some_and(|end| end > now)
+            && tracker.cluster_lease_deadline.is_some_and(|end| end > now)
+    }
+
     pub(crate) fn leader_since(&self) -> Option<Instant> {
         self.tracker.lock().leader_since
     }
