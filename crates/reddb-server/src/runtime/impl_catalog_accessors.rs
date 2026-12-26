@@ -337,7 +337,7 @@ impl RedDBRuntime {
         // Statements that would change rows wait outside from here on: one
         // that waited inside, on the fence, kept its table's readers scanning.
         checkpoint_phase(started, "wait_for_admission");
-        let _admission = self.index_store_ref().admit_checkpoint();
+        let mut admission = self.index_store_ref().admit_checkpoint();
         checkpoint_phase(started, "wait_for_publication");
         let already_owned = store.vault_publication_lock.is_owned_by_current_thread();
         let lock_wait_started = std::time::Instant::now();
@@ -370,6 +370,8 @@ impl RedDBRuntime {
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.unsaved.lock().clear();
                     publication.unlock_fair();
+                    // Nothing below needs the statements to stay outside.
+                    drop(admission.take());
                     if !already_owned {
                         store.record_publication_lock_timings(
                             lock_wait_us,
@@ -1469,6 +1471,47 @@ pub(super) mod checkpoint_cut_test {
                 .with_durability_mode(DurabilityMode::Strict),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn writers_go_on_before_a_save_frees_the_rows_it_replaced() {
+        use crate::storage::unified::store::REPLACED_ROWS_FREED;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = open(&directory.path().join("data.rdb"));
+        db.execute_query("CREATE TABLE t (id INTEGER, v INTEGER)")
+            .unwrap();
+        let rows: Vec<_> = (0..2_000).map(|id| format!("({id}, 0)")).collect();
+        db.execute_query(&format!("INSERT INTO t (id, v) VALUES {}", rows.join(",")))
+            .unwrap();
+        let (ready, cut) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        let saver = db.clone();
+        let save = thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                CUT.set(Some((ready, proceed)));
+                saver.checkpoint().unwrap();
+                REPLACED_ROWS_FREED.take()
+            })
+            .unwrap();
+        cut.recv_timeout(Duration::from_secs(60)).expect("the cut");
+        assert!(!db.index_store_ref().checkpoint_closed_the_gate());
+        db.execute_query("INSERT INTO t (id, v) VALUES (2000, 1)")
+            .unwrap();
+        resume.send(()).unwrap();
+        let freed = save.join().unwrap();
+        assert!(
+            freed.iter().any(|(segments, _)| *segments > 0)
+                && freed.iter().all(|(segments, held)| *segments == 0 || !held),
+            "{freed:?}"
+        );
+        let all = db.execute_query("SELECT id FROM t").unwrap();
+        assert_eq!(all.result.records.len(), 2_001);
+        drop(db);
+        let db = open(&directory.path().join("data.rdb"));
+        let all = db.execute_query("SELECT id FROM t").unwrap();
+        assert_eq!(all.result.records.len(), 2_001);
     }
 
     #[test]
