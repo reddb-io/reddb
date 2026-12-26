@@ -9,7 +9,9 @@ use crate::storage::timeseries::hypertable::{SealedColumnBlock, SqlProjection};
 use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
 use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes};
 
+mod point_times;
 mod series_tags;
+pub(crate) use point_times::PointTimes;
 pub(crate) use series_tags::{kept_series_tags, SeriesTags};
 
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
@@ -1427,6 +1429,8 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
     let Some(tags) = kept_series_tags(store, entity.kind.collection(), series_id) else {
         return std::borrow::Cow::Borrowed(entity);
     };
+    #[cfg(test)]
+    hydration_tests::POINTS_WITH_TAGS.with(|points| points.set(points.get() + 1));
     let mut hydrated = entity.clone();
     if let EntityData::TimeSeries(point) = &mut hydrated.data {
         point.tags = tags;
@@ -2820,6 +2824,11 @@ pub(crate) mod hypertable_block_cache {
 #[cfg(test)]
 mod hydration_tests {
     use super::*;
+
+    thread_local! {
+        /// Points that were copied to get their tags.
+        pub(super) static POINTS_WITH_TAGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 
     /// A row of the list of series by tag, as older versions wrote it.
     fn write_old_posting(runtime: &RedDBRuntime, collection: &str, series_ids: &[u64]) {

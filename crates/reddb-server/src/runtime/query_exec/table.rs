@@ -20,6 +20,7 @@ use super::indexed_scan::{
     lookup_stopped_too_early, try_sorted_index_filtered_by_set, try_sorted_index_lookup,
 };
 use super::*;
+use crate::runtime::impl_timeseries::PointTimes;
 use crate::runtime::record_search::StoredRows;
 use crate::runtime::table_row_mvcc_resolver::{OtherRowVersions, TableRowMvccReadResolver};
 use crate::storage::unified::manager::SegmentScanStats;
@@ -3687,6 +3688,10 @@ fn execute_runtime_canonical_table_query_inner(
             )
         });
         let stored = StoredRows::of(db, table_name);
+        let point_times = PointTimes::of(
+            residual_filter.as_ref().filter(|_| !filter_touches_masked),
+            &[table_name, table_alias],
+        );
         let use_parallel = !manager.has_backing()
             && !stored.are_documents()
             && !scatter_scoped
@@ -3765,7 +3770,7 @@ fn execute_runtime_canonical_table_query_inner(
                         }
                         crate::runtime::observe_timeseries_tag_index_point();
                     }
-                    if !db.entity_visible_at_read(&query.table, entity) {
+                    if point_times.leave_out(entity) || !db.entity_visible_at_read(&query.table, entity) {
                         return Ok(None);
                     }
                     let hydrated = stored.read(entity);
@@ -3966,7 +3971,9 @@ fn execute_runtime_canonical_table_query_inner(
                         if records.len() >= limit {
                             return Ok(false); // stop iteration
                         }
-                        if !db.entity_visible_at_read(&query.table, entity) {
+                        if point_times.leave_out(entity)
+                            || !db.entity_visible_at_read(&query.table, entity)
+                        {
                             return Ok(true);
                         }
                         if let Some(candidates) = tag_series_candidates.as_ref() {
@@ -4735,6 +4742,10 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         Some(table_alias),
                         filter,
                     );
+                let point_times = PointTimes::of(
+                    (!filter_touches_masked).then_some(filter),
+                    &[table_name, table_alias],
+                );
                 crate::runtime::function_budget::try_scan_result(
             |mut visit| {
                 if !filter_touches_masked
@@ -4761,7 +4772,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     if records.len() >= limit {
                         return Ok(false);
                     }
-                    if !db.entity_visible_at_read(&context.query.table, entity) {
+                    if point_times.leave_out(entity)
+                        || !db.entity_visible_at_read(&context.query.table, entity)
+                    {
                         return Ok(true);
                     }
                     let hydrated = stored.read(entity);
