@@ -3740,35 +3740,11 @@ impl RedDBRuntime {
             // the scan or after selection, before we read its logical ID.
             // Select committed row versions under the table lock instead.
             // Keep the transaction's own writes and the pinned view of a branch.
-            let refresh_rows = autocommit_table_update
+            let refresh_targets = autocommit_table_update
                 || (needs_rmw_lock
-                    && query.target == UpdateTarget::Rows
+                    && matches!(query.target, UpdateTarget::Rows | UpdateTarget::Documents)
                     && crate::runtime::impl_core::capture_current_snapshot()
                         .is_none_or(|ctx| ctx.branch.is_none()));
-            // A computed document UPDATE already holds the exclusive lock.
-            // Only advance an ordinary autocommit view overtaken by a writer.
-            // Keep pinned views, claims and policy checks on their original path.
-            let refresh_documents = needs_rmw_lock
-                && query.target == UpdateTarget::Documents
-                && self.current_xid().is_none()
-                && query.claim_limit.is_none()
-                && query.order_by.is_empty()
-                && query.limit.is_none()
-                && !super::function_budget::stored_function_active()
-                && !self.is_rls_enabled(&query.table)
-                && !self
-                    .inner
-                    .db
-                    .snapshot()
-                    .collection_has_timed_visibility(&query.table)
-                && crate::runtime::impl_core::capture_current_snapshot().is_some_and(|ctx| {
-                    ctx.branch.is_none()
-                        && !ctx.requires_index_fallback
-                        && ctx
-                            .manager
-                            .real_writer_of_began_after(&ctx.snapshot, &query.table)
-                });
-            let refresh_targets = refresh_rows || refresh_documents;
             if needs_rmw_lock && !refresh_targets {
                 target_scan = target_scan.with_live_table_rows();
             }
@@ -3792,6 +3768,9 @@ impl RedDBRuntime {
                             serializable_reader: None,
                         }
                     });
+                if self.current_xid().is_some() && ctx.branch.is_none() {
+                    target_scan = target_scan.with_changes_of_transaction(ctx.clone());
+                }
                 // A writer of this table still in flight would be hidden from
                 // the fresh snapshot and force a scan for the targets. It takes
                 // milliseconds; the scan takes far longer.

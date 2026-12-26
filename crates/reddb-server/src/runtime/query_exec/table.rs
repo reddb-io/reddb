@@ -1483,7 +1483,12 @@ fn execute_candidate_scan(
         || effective_projections
             .iter()
             .any(|projection| matches!(projection, Projection::Window { .. }))
-        || runtime_projections_use_document_path(effective_projections, query);
+        || runtime_projections_use_document_path(effective_projections, query)
+        || db
+            .collection_contract_arc(table_name)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::Document
+            });
     let mut records = Vec::new();
     let mut matches = Vec::new();
     let mut scan = |rows: CandidateRows| {
@@ -1916,13 +1921,15 @@ fn try_listed_index_query(
         || !query.grouping_sets.is_empty()
         || !indexed_query_can_retry(db, query, index_store)
         || crate::runtime::function_budget::stored_function_active()
-        || !db.collection_contract_arc(table).is_some_and(|contract| {
-            contract.declared_model == crate::catalog::CollectionModel::TABLE
-        })
         || db.hypertables().get(table).is_some()
     {
         return None;
     }
+    let model = db.collection_contract_arc(table)?.declared_model;
+    if !crate::runtime::closed_rows::lists_versions_of(model) {
+        return None;
+    }
+    let documents = model == crate::catalog::CollectionModel::Document;
     let filter = super::bound_table_filter(db, query)?;
     if runtime_filter_contains_compare_expr(&filter)
         || extract_point_entity_id(&Some(filter.clone())).is_some()
@@ -1943,7 +1950,7 @@ fn try_listed_index_query(
     let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
     let candidates =
         crate::runtime::closed_rows::candidates(index_store, snapshot, table, rows, || {
-            crate::runtime::dml_target_scan::table_index_candidates(&runtime, table, &filter)
+            crate::runtime::dml_target_scan::index_candidates(&runtime, table, documents, &filter)
         })?;
     if cluster_scatter_read_scoped(table) {
         cluster_scatter_read_reset(table);

@@ -31,6 +31,19 @@ pub(super) struct DmlTargetScan<'a> {
     declared_table: bool,
     side_values: super::side_values::SideValues,
     stored: super::record_search::StoredRows,
+    changes: Option<TransactionChanges>,
+}
+
+/// What an open transaction changed itself, for an `UPDATE` that chooses its
+/// rows from what is committed now.
+///
+/// The transaction can have changed or deleted a row as its snapshot shows it,
+/// although another client had already stored a newer version. That one is
+/// committed too, but for this transaction the row is what it made of it.
+struct TransactionChanges {
+    /// What the transaction sees without the refresh.
+    context: super::impl_core::SnapshotContext,
+    rows: std::collections::HashSet<EntityId>,
 }
 
 fn dml_filter_can_retry(filter: &Filter) -> bool {
@@ -99,14 +112,20 @@ fn integer_range<'a>(filter: &'a Filter, table: &str) -> Option<(&'a str, RangeI
     }
 }
 
-/// The entries of the indexes of the declared table `table` that can match
-/// `filter`, or `None` if no index helps.
-pub(super) fn table_index_candidates(
+/// The entries of the indexes of the declared table or of the document
+/// collection `table` that can match `filter`, or `None` if no index helps.
+pub(super) fn index_candidates(
     runtime: &RedDBRuntime,
     table: &str,
+    documents: bool,
     filter: &Filter,
 ) -> RedDBResult<Option<HashCandidates>> {
-    DmlTargetScan::with_update_target(runtime, table, Some(filter), None, UpdateTarget::Rows)
+    let target = if documents {
+        UpdateTarget::Documents
+    } else {
+        UpdateTarget::Rows
+    };
+    DmlTargetScan::with_update_target(runtime, table, Some(filter), None, target)
         .lookup_index(filter)
 }
 
@@ -129,6 +148,7 @@ impl<'a> DmlTargetScan<'a> {
             declared_table: false,
             side_values: Default::default(),
             stored: super::record_search::StoredRows::of(&runtime.db(), table),
+            changes: None,
         }
     }
 
@@ -156,6 +176,7 @@ impl<'a> DmlTargetScan<'a> {
                 }),
             side_values: Default::default(),
             stored: super::record_search::StoredRows::of(&runtime.db(), table),
+            changes: None,
         }
     }
 
@@ -171,6 +192,34 @@ impl<'a> DmlTargetScan<'a> {
         self.live_table_rows = crate::runtime::impl_core::capture_current_snapshot()
             .is_none_or(|context| context.branch.is_none());
         self
+    }
+
+    /// Read the undo journals before scanning. Savepoint rollback can hold a
+    /// journal while waiting for the same backing store that a scan holds.
+    pub(super) fn with_changes_of_transaction(
+        mut self,
+        context: super::impl_core::SnapshotContext,
+    ) -> Self {
+        let rows = self.runtime.rows_changed_by_transaction(
+            crate::runtime::impl_core::current_connection_id(),
+            self.table,
+        );
+        self.changes = (!rows.is_empty()).then_some(TransactionChanges { context, rows });
+        self
+    }
+
+    /// Whether another client stored `entity`, and the open transaction has its
+    /// own version of the row or deleted it.
+    fn changed_by_transaction(&self, entity: &crate::storage::UnifiedEntity) -> bool {
+        let Some(changes) = &self.changes else {
+            return false;
+        };
+        if changes.context.own_xids.contains(&entity.xmin)
+            || changes.context.snapshot.sees(entity.xmin, 0)
+        {
+            return false;
+        }
+        changes.rows.contains(&entity.logical_id())
     }
 
     /// Walk the source collection, apply the (compiled) WHERE clause,
@@ -230,7 +279,11 @@ impl<'a> DmlTargetScan<'a> {
                         .try_resolve_logical_id(&store, self.table, logical_id)?
                 };
                 if let Some(entity) = entity {
-                    return self.target_ids_from_entities([entity], compiled_filter.as_ref());
+                    if !self.changed_by_transaction(&entity) {
+                        return self.target_ids_from_entities([entity], compiled_filter.as_ref());
+                    }
+                    // The version of the transaction itself is another one.
+                    return self.target_ids_from_versions(logical_id, compiled_filter.as_ref());
                 }
                 // Non-table-row entities (e.g. vectors) carry their
                 // physical id as their identity and are invisible to the
@@ -342,17 +395,23 @@ impl<'a> DmlTargetScan<'a> {
 
         // The indexes alone cannot answer. Together with the versions that the
         // writers of this table closed they can.
+        let model = self.listed_model();
         if can_retry
             && !reads_tags
             && self.limit.is_none()
-            && self.declares_table()
+            && !self.live_table_rows
+            && model.is_some()
             && query_exec::runtime_indexes_queryable(self.table, index_store)
         {
             if let (Some(context), Some(filter)) = (snapshot.as_ref(), self.filter) {
                 let rows = manager.count();
                 let candidates =
                     super::closed_rows::candidates(index_store, context, self.table, rows, || {
-                        self.lookup_index(filter)
+                        if model == Some(crate::catalog::CollectionModel::Document) {
+                            self.lookup_document_index(filter)
+                        } else {
+                            self.lookup_index(filter)
+                        }
                     });
                 if let Some(ids) = candidates {
                     return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
@@ -583,30 +642,10 @@ impl<'a> DmlTargetScan<'a> {
         &self,
         filter: &Filter,
     ) -> RedDBResult<Option<crate::storage::unified::hash_index::HashCandidates>> {
-        let index_store = self.runtime.index_store_ref();
         if matches!(self.target, Some(UpdateTarget::Documents)) {
-            if document_hash_key_is_exact(filter) {
-                if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)?
-                {
-                    return Ok(Some(ids));
-                }
-            }
-            if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
-                return Ok(Some(ids));
-            }
-            if let Some(ids) =
-                query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)?
-            {
-                return Ok(Some(ids));
-            }
-            // HASH-only index on a schemaless JSON numeric field: probe both
-            // exact integer and f64 encodings so `WHERE score = 10` matches
-            // both `10` and `10.0` documents without a full scan (`B-41`).
-            if let Some(ids) = self.document_numeric_hash_eq_lookup(filter, index_store)? {
-                return Ok(Some(ids));
-            }
-            return Ok(None);
+            return self.lookup_document_index(filter);
         }
+        let index_store = self.runtime.index_store_ref();
         if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
             return Ok(Some(ids));
         }
@@ -617,6 +656,50 @@ impl<'a> DmlTargetScan<'a> {
             return Ok(Some(ids));
         }
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
+    }
+
+    /// The entries for one equality of `filter` whose key is the only one that
+    /// equal values of a document can have. A document can hold `5` and `'5'`,
+    /// so `n = 5` has more keys.
+    fn lookup_exact_document_key(&self, filter: &Filter) -> RedDBResult<Option<HashCandidates>> {
+        if let Filter::And(left, right) = filter {
+            return match self.lookup_exact_document_key(left)? {
+                Some(ids) => Ok(Some(ids)),
+                None => self.lookup_exact_document_key(right),
+            };
+        }
+        if !document_hash_key_is_exact(filter) {
+            return Ok(None);
+        }
+        query_exec::try_hash_eq_lookup(filter, self.table, self.runtime.index_store_ref())
+    }
+
+    fn lookup_document_index(&self, filter: &Filter) -> RedDBResult<Option<HashCandidates>> {
+        let index_store = self.runtime.index_store_ref();
+        if let Some(ids) = self.lookup_exact_document_key(filter)? {
+            return Ok(Some(ids));
+        }
+        if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+            return Ok(Some(ids));
+        }
+        if !equals_number_or_text(filter) {
+            return query_exec::try_sorted_index_lookup(filter, self.table, index_store, None);
+        }
+        // HASH-only index on a schemaless JSON numeric field: probe both
+        // exact integer and f64 encodings so `WHERE score = 10` matches
+        // both `10` and `10.0` documents without a full scan (`B-41`).
+        if let Some(ids) = self.document_numeric_hash_eq_lookup(filter, index_store)? {
+            return Ok(Some(ids));
+        }
+        // An index in memory names only the number 5 for `n = 5`, and not the
+        // text. Another condition of an `AND` can still answer.
+        let Filter::And(left, right) = filter else {
+            return Ok(None);
+        };
+        match self.lookup_document_index(left)? {
+            Some(ids) => Ok(Some(ids)),
+            None => self.lookup_document_index(right),
+        }
     }
 
     /// `column IN (...)`, alone or as one of the conditions of an `AND`, through
@@ -673,6 +756,12 @@ impl<'a> DmlTargetScan<'a> {
         filter: &Filter,
         index_store: &super::index_store::IndexStore,
     ) -> RedDBResult<Option<HashCandidates>> {
+        if let Filter::And(left, right) = filter {
+            return match self.document_numeric_hash_eq_lookup(left, index_store)? {
+                Some(ids) => Ok(Some(ids)),
+                None => self.document_numeric_hash_eq_lookup(right, index_store),
+            };
+        }
         let Some((column, value)) = extract_document_numeric_eq(filter) else {
             return Ok(None);
         };
@@ -764,17 +853,23 @@ impl<'a> DmlTargetScan<'a> {
         Ok(Some(combined.into()))
     }
 
-    /// Whether the target holds the rows of a declared table and nothing else.
-    fn declares_table(&self) -> bool {
-        matches!(self.target, None | Some(UpdateTarget::Rows))
-            && (self.declared_table
-                || self
-                    .runtime
-                    .db()
-                    .collection_contract_arc(self.table)
-                    .is_some_and(|contract| {
-                        contract.declared_model == crate::catalog::CollectionModel::TABLE
-                    }))
+    /// The model of the collection if the target is all its rows or all its
+    /// documents, and the writers list the versions of them that they close.
+    fn listed_model(&self) -> Option<crate::catalog::CollectionModel> {
+        use crate::catalog::CollectionModel;
+        let model = if self.declared_table {
+            CollectionModel::TABLE
+        } else {
+            let db = self.runtime.db();
+            db.collection_contract_arc(self.table)?.declared_model
+        };
+        let whole = match self.target {
+            None => true,
+            Some(UpdateTarget::Rows) => model == CollectionModel::TABLE,
+            Some(UpdateTarget::Documents) => model == CollectionModel::Document,
+            Some(_) => false,
+        };
+        (whole && super::closed_rows::lists_versions_of(model)).then_some(model)
     }
 
     fn try_integer_primary_key_range(
@@ -917,6 +1012,24 @@ impl<'a> DmlTargetScan<'a> {
         Ok(ids)
     }
 
+    /// Like `target_ids_from_entities`, for every version of one row.
+    fn target_ids_from_versions(
+        &self,
+        row: EntityId,
+        compiled_filter: Option<&query_exec::CompiledEntityFilter>,
+    ) -> RedDBResult<Vec<EntityId>> {
+        let mut versions = Vec::new();
+        self.runtime.db().store().try_for_each_version_of_rows(
+            self.table,
+            |other| other == row,
+            |version| {
+                versions.push(version.clone());
+                true
+            },
+        )?;
+        self.target_ids_from_entities(versions, compiled_filter)
+    }
+
     fn target_ids_from_entities<I>(
         &self,
         entities: I,
@@ -949,6 +1062,9 @@ impl<'a> DmlTargetScan<'a> {
         if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
             return false;
         }
+        if self.changed_by_transaction(entity) {
+            return false;
+        }
         if matches!(entity.kind, EntityKind::TableRow { .. }) {
             if self.live_table_rows {
                 return entity.xmax == 0;
@@ -970,7 +1086,9 @@ impl<'a> DmlTargetScan<'a> {
         snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
         entity: &crate::storage::UnifiedEntity,
     ) -> bool {
-        if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
+        if crate::runtime::ai::moderation::entity_moderation_hidden(entity)
+            || self.changed_by_transaction(entity)
+        {
             return false;
         }
         if self.live_table_rows && matches!(entity.kind, EntityKind::TableRow { .. }) {
@@ -1103,6 +1221,22 @@ fn text_parses_finite_number(s: &str) -> bool {
     !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
+/// Whether a condition in `filter` is an equality that a number and a text can
+/// both satisfy: a document can hold `5` and `'5'`.
+fn equals_number_or_text(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            equals_number_or_text(left) || equals_number_or_text(right)
+        }
+        Filter::Not(inner) => equals_number_or_text(inner),
+        Filter::Compare {
+            op: CompareOp::Eq, ..
+        }
+        | Filter::In { .. } => !document_hash_key_is_exact(filter),
+        _ => false,
+    }
+}
+
 fn document_hash_key_is_exact(filter: &Filter) -> bool {
     match filter {
         Filter::Compare {
@@ -1122,9 +1256,6 @@ fn document_hash_key_is_exact(filter: &Filter) -> bool {
                     Value::Text(s) => !text_parses_finite_number(s),
                     _ => false,
                 })
-        }
-        Filter::And(left, right) => {
-            document_hash_key_is_exact(left) || document_hash_key_is_exact(right)
         }
         _ => false,
     }
@@ -1238,6 +1369,84 @@ mod tests {
             }
         }));
         (probes, visits)
+    }
+
+    #[test]
+    fn checking_a_row_does_not_wait_for_a_savepoint_undo_journal() {
+        use crate::runtime::impl_core::{current_connection_id, SnapshotContext};
+        use crate::runtime::mvcc_lifecycle::ReplacedVersion;
+        use crate::storage::{EntityId, UnifiedEntity};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let context = SnapshotContext {
+            snapshot: rt.current_snapshot(),
+            manager: rt.snapshot_manager(),
+            branch: None,
+            own_xids: Default::default(),
+            requires_index_fallback: false,
+            hidden_writers_only: false,
+            serializable_reader: None,
+        };
+        let mut row = UnifiedEntity::table_row(EntityId::new(1), "items", 1, Vec::new());
+        row.set_xmin(context.snapshot.xid + 1);
+        rt.record_pending_versioned_update(
+            current_connection_id(),
+            "items",
+            row.id,
+            EntityId::new(2),
+            row.xmin + 1,
+            0,
+            ReplacedVersion::of(&row, None),
+        );
+        let mut deleted = UnifiedEntity::table_row(EntityId::new(3), "items", 3, Vec::new());
+        deleted.set_xmin(row.xmin);
+        rt.record_pending_tombstone(
+            current_connection_id(),
+            "items",
+            deleted.id,
+            deleted.xmin + 1,
+            0,
+            None,
+            ReplacedVersion::of(&deleted, None),
+        );
+        let mut untouched = UnifiedEntity::table_row(EntityId::new(4), "items", 4, Vec::new());
+        untouched.set_xmin(row.xmin);
+        let scan = super::DmlTargetScan::new(&rt, "items", None, None)
+            .with_changes_of_transaction(context);
+        std::thread::scope(|scope| {
+            let (locked, ready) = channel();
+            let (release, done) = channel();
+            let runtime = &rt;
+            let undo = scope.spawn(move || {
+                let _updates = runtime
+                    .inner
+                    .pending_versioned_updates
+                    .try_write()
+                    .expect("scan released update journal");
+                let _deletes = runtime
+                    .inner
+                    .pending_tombstones
+                    .try_write()
+                    .expect("scan released delete journal");
+                locked.send(()).expect("scan waits for journals");
+                done.recv_timeout(Duration::from_secs(5))
+            });
+            ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("undo holds both journals");
+            let changed = [
+                scan.changed_by_transaction(&row),
+                scan.changed_by_transaction(&deleted),
+                scan.changed_by_transaction(&untouched),
+            ];
+            let _ = release.send(());
+            undo.join()
+                .expect("undo")
+                .expect("row check waited for undo");
+            assert_eq!(changed, [true, true, false]);
+        });
     }
 
     #[test]
@@ -1445,9 +1654,62 @@ mod tests {
         values
     }
 
+    #[test]
+    fn savepoint_undo_restores_the_set_of_changed_documents() {
+        use crate::runtime::impl_core::current_connection_id;
+
+        let rt = document_counters();
+        let changed = |table| rt.rows_changed_by_transaction(current_connection_id(), table);
+        let update = "UPDATE counters SET n = n + 1 WHERE slot = 1";
+        exec(&rt, "CREATE TABLE others (id INTEGER)");
+        exec(&rt, "INSERT INTO others (id) VALUES (1)");
+        exec(&rt, "BEGIN");
+        assert_eq!(exec(&rt, "DELETE FROM others WHERE id = 1").affected_rows, 1);
+        assert!(changed("counters").is_empty());
+        assert_eq!(exec(&rt, update).affected_rows, 1);
+        let before = changed("counters");
+        assert_eq!(before.len(), 1);
+
+        exec(&rt, "SAVEPOINT first_change");
+        assert_eq!(exec(&rt, update).affected_rows, 1);
+        assert_eq!(changed("counters"), before);
+        exec(&rt, "SAVEPOINT nested_change");
+        exec(&rt, "DELETE FROM counters WHERE slot <= 2");
+        exec(&rt, "UPDATE counters SET n = n + 1 WHERE slot = 3");
+        exec(&rt, "RELEASE SAVEPOINT nested_change");
+        assert_eq!(changed("counters").len(), 3);
+        assert_eq!(document_values(&rt), [(3, 800, 31), (4, 900, 40)]);
+
+        exec(&rt, "ROLLBACK TO SAVEPOINT first_change");
+        assert_eq!(changed("counters"), before);
+        assert_eq!(changed("others").len(), 1);
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 11), (2, 700, 20), (3, 800, 30), (4, 900, 40)]
+        );
+        exec(&rt, "ROLLBACK");
+        assert!(changed("counters").is_empty());
+        assert!(changed("others").is_empty());
+
+        exec(&rt, "BEGIN");
+        assert_eq!(exec(&rt, update).affected_rows, 1);
+        assert_eq!(changed("counters").len(), 1);
+        exec(&rt, "COMMIT");
+        assert!(changed("counters").is_empty());
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 11), (2, 700, 20), (3, 800, 30), (4, 900, 40)]
+        );
+    }
+
     // A peer commits between statement snapshot capture and the exclusive
     // lock. Count discovery only on the waiting connection.
     fn update_waiting_for_peer(rt: &RedDBRuntime, changes: &[&str]) -> (u64, usize, usize) {
+        let sql = "UPDATE counters SET n = n + 1 WHERE id = 700";
+        waiting_for_peer(rt, sql, changes)
+    }
+
+    fn waiting_for_peer(rt: &RedDBRuntime, waiting: &str, changes: &[&str]) -> (u64, usize, usize) {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use std::sync::{mpsc, Mutex};
         use std::time::Duration;
@@ -1482,7 +1744,10 @@ mod tests {
                     MutationTestPhase::DmlTargetSelectionStarted if explicit => {
                         let ctx = crate::runtime::impl_core::capture_current_snapshot()
                             .expect("explicit transaction snapshot");
-                        assert!(ctx.manager.real_writer_of_began_after(&ctx.snapshot, table));
+                        assert!(
+                            !ctx.manager.real_writer_of_began_after(&ctx.snapshot, table),
+                            "the targets are chosen under the lock, from what is committed then"
+                        );
                     }
                     MutationTestPhase::DmlIndexLookupStarted => {
                         lookups.fetch_add(1, Ordering::Relaxed);
@@ -1504,7 +1769,7 @@ mod tests {
                 clear_current_connection_id();
                 done.send(()).unwrap();
             });
-            exec(rt, "UPDATE counters SET n = n + 1 WHERE id = 700").affected_rows
+            exec(rt, waiting).affected_rows
         });
         rt.index_store_ref().set_mutation_test_hook(None);
         (
@@ -1512,6 +1777,49 @@ mod tests {
             probes.load(Ordering::Relaxed),
             visits.load(Ordering::Relaxed),
         )
+    }
+
+    /// The peer changes the first document of the order. The statement changes
+    /// the documents that come first when it has the lock, and never more than
+    /// its limit.
+    #[test]
+    fn waiting_document_update_keeps_order_and_limit() {
+        for explicit in [false, true] {
+            for (tail, change, limit, expected) in [
+                (
+                    "n ASC LIMIT 1",
+                    "n = n + 100 WHERE slot = 1",
+                    1,
+                    [(1, 700, 110), (2, 700, 21), (3, 800, 30), (4, 900, 40)],
+                ),
+                (
+                    "n ASC LIMIT 2",
+                    "n = n + 100 WHERE slot = 1",
+                    2,
+                    [(1, 700, 110), (2, 700, 21), (3, 800, 31), (4, 900, 40)],
+                ),
+                (
+                    "n DESC LIMIT 1",
+                    "n = 5 WHERE slot = 4",
+                    1,
+                    [(1, 700, 10), (2, 700, 20), (3, 800, 31), (4, 900, 5)],
+                ),
+            ] {
+                let rt = document_counters();
+                if explicit {
+                    exec(&rt, "BEGIN");
+                }
+                let sql = format!("UPDATE counters SET n = n + 1 WHERE n > 0 ORDER BY {tail}");
+                let change = format!("UPDATE counters SET {change}");
+                let (affected, ..) = waiting_for_peer(&rt, &sql, &[change.as_str()]);
+                if explicit {
+                    exec(&rt, "COMMIT");
+                }
+                let what = format!("inside of a transaction: {explicit}, {tail}");
+                assert_eq!(affected, limit, "{what}");
+                assert_eq!(document_values(&rt), expected, "{what}");
+            }
+        }
     }
 
     #[test]
@@ -1551,14 +1859,13 @@ mod tests {
     }
 
     #[test]
-    fn b787_explicit_document_update_keeps_its_snapshot_and_rolls_back() {
+    fn b787_explicit_document_update_uses_the_index_and_rolls_back() {
         let rt = document_counters();
         exec(&rt, "BEGIN");
         let (affected, probes, visits) =
             update_waiting_for_peer(&rt, &["UPDATE counters SET n = n + 10 WHERE id = 900"]);
         assert_eq!(affected, 2);
-        assert_eq!(probes, 0);
-        assert!(visits >= 4);
+        assert_eq!((probes, visits), (1, 0));
         exec(&rt, "ROLLBACK");
         assert_eq!(
             document_values(&rt),
@@ -1567,7 +1874,7 @@ mod tests {
     }
 
     #[test]
-    fn b787_active_document_writer_still_forces_a_scan() {
+    fn b787_active_document_writer_does_not_force_a_scan() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         let rt = document_counters();
         set_current_connection_id(787_002);
@@ -1594,7 +1901,7 @@ mod tests {
         exec(&rt, "ROLLBACK");
         clear_current_connection_id();
         assert_eq!(affected, 2);
-        assert!(visits.load(Ordering::Relaxed) >= 4);
+        assert_eq!(visits.load(Ordering::Relaxed), 0);
         assert_eq!(
             document_values(&rt),
             [(1, 700, 11), (2, 700, 21), (3, 800, 30), (4, 900, 40)]

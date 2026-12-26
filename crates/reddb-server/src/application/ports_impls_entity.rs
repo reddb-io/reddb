@@ -1620,6 +1620,82 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// The other versions of the rows of `replaced` that the running
+    /// transaction still sees, by row.
+    ///
+    /// An `UPDATE` that computes works on the last committed version, and that
+    /// one can be newer than the snapshot of the transaction. The snapshot then
+    /// shows a version before it, beside the new one of the transaction itself:
+    /// the row twice. The caller hides these older ones from the transaction.
+    fn versions_seen_beside<'a>(
+        &self,
+        collection: &str,
+        replaced: impl Iterator<Item = &'a crate::storage::UnifiedEntity>,
+    ) -> RedDBResult<
+        std::collections::HashMap<crate::storage::EntityId, Vec<crate::storage::EntityId>>,
+    > {
+        let mut found = std::collections::HashMap::new();
+        if self.current_xid().is_none() {
+            return Ok(found);
+        }
+        // An UPDATE on a branch works on what its snapshot shows.
+        let Some(mut context) = crate::runtime::impl_core::capture_current_snapshot()
+            .filter(|context| context.branch.is_none())
+        else {
+            return Ok(found);
+        };
+        let rows: std::collections::HashSet<_> = replaced
+            .filter(|version| {
+                version.xmin != 0
+                    && !context.own_xids.contains(&version.xmin)
+                    && !context.snapshot.sees(version.xmin, 0)
+            })
+            .map(|version| version.logical_id())
+            .collect();
+        if rows.is_empty() {
+            return Ok(found);
+        }
+        // Somebody closed every version that the snapshot shows of these rows.
+        let closed = context
+            .manager
+            .closed_since(
+                &context.snapshot,
+                &context.own_xids,
+                collection,
+                crate::storage::transaction::snapshot::CLOSED_ROWS_MAX,
+            )
+            .filter(|closed| closed.iter().all(|version| version.row.is_some()));
+        if let Some(closed) = closed {
+            for version in closed {
+                if let Some(row) = version.row.filter(|row| rows.contains(row)) {
+                    found.entry(row).or_insert_with(Vec::new).push(version.id);
+                }
+            }
+            return Ok(found);
+        }
+        // This reads for the server and not for the transaction.
+        context.serializable_reader = None;
+        self.db().store().try_for_each_version_of_rows(
+            collection,
+            |row| rows.contains(&row),
+            |version| {
+                if version.xmax != 0
+                    && crate::runtime::impl_core::entity_visible_with_context(
+                        Some(&context),
+                        version,
+                    )
+                {
+                    found
+                        .entry(version.logical_id())
+                        .or_insert_with(Vec::new)
+                        .push(version.id);
+                }
+                true
+            },
+        )?;
+        Ok(found)
+    }
+
     pub(crate) fn persist_applied_entity_mutations(
         &self,
         applied: &[AppliedEntityMutation],
@@ -1635,6 +1711,13 @@ impl RedDBRuntime {
             applied.iter().map(|item| &item.entity),
         );
         let store = db.store();
+        // Before the lock below: this can read the collection.
+        let older_versions = self.versions_seen_beside(
+            &applied[0].collection,
+            applied
+                .iter()
+                .filter_map(|item| item.replaced_entity.as_ref()),
+        )?;
         // Fence the in-memory change and its WAL append together. Otherwise a
         // checkpoint can copy a new transaction's rows or truncate a concurrent
         // autocommit's WAL before those rows belong to its frozen generation.
@@ -1802,6 +1885,17 @@ impl RedDBRuntime {
                         self.snapshot_manager().record_contested_predecessor(
                             old_version.id,
                             epoch,
+                            item.entity.xmin,
+                        );
+                    }
+                    for older in older_versions
+                        .get(&item.entity.logical_id())
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.snapshot_manager().record_contested_predecessor(
+                            *older,
+                            None,
                             item.entity.xmin,
                         );
                     }

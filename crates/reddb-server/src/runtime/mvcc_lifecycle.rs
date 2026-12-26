@@ -941,6 +941,25 @@ impl RedDBRuntime {
             ));
     }
 
+    /// The rows of `table` that the open transaction of `conn_id` changed or
+    /// deleted, without what a savepoint took back.
+    pub(crate) fn rows_changed_by_transaction(
+        &self,
+        conn_id: u64,
+        table: &str,
+    ) -> HashSet<crate::storage::EntityId> {
+        let mut rows = HashSet::new();
+        if let Some(updates) = self.inner.pending_versioned_updates.read().get(&conn_id) {
+            let updates = updates.iter().filter(|update| update.0 == table);
+            rows.extend(updates.map(|(.., replaced)| replaced.row));
+        }
+        if let Some(deleted) = self.inner.pending_tombstones.read().get(&conn_id) {
+            let deleted = deleted.iter().filter(|deleted| deleted.0 == table);
+            rows.extend(deleted.map(|(.., replaced)| replaced.row));
+        }
+        rows
+    }
+
     pub(crate) fn record_pending_versioned_update(
         &self,
         conn_id: u64,
@@ -2327,7 +2346,8 @@ impl RedDBRuntime {
     }
 
     /// Marks `collection` while one of its writers that lists what it closes
-    /// changes its index entries. Only the rows of a table are listed.
+    /// changes its index entries. Only the versions of rows and documents are
+    /// listed.
     pub(crate) fn begin_row_mutation(
         &self,
         collection: &str,
@@ -2336,9 +2356,7 @@ impl RedDBRuntime {
         if self
             .db()
             .collection_contract_arc(collection)
-            .is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::TABLE
-            })
+            .is_some_and(|contract| super::closed_rows::lists_versions_of(contract.declared_model))
         {
             indexes.begin_listed_mutation(collection)
         } else {
