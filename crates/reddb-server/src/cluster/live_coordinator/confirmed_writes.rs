@@ -1659,7 +1659,9 @@ async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
     let mut cluster = Cluster::start_quiet().await;
     cluster.log_the_table().await;
     cluster.insert(1).await.unwrap();
-    cluster.stop_nodes(&[0]).await;
+    // The gRPC server sends one heartbeat immediately, even with a long interval.
+    // Keep both peers down so the first server cannot have reached a majority.
+    cluster.stop_nodes(&[0, 1, 2]).await;
     cluster.change_disk(0, None);
     cluster.start_stopped(&[0]).await;
     {
@@ -1671,6 +1673,8 @@ async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
             .unwrap();
     }
     assert!(cluster.sups[0].is_control_leader());
+    assert!(!cluster.sups[0].has_confirmed_leadership());
+    assert_eq!(cluster.coords[0].catalog_snapshot().range_count(), 0);
     assert!(!cluster.coords[0].ready_to_route());
     assert!(matches!(
         cluster.read_at(0).await,
