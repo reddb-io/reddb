@@ -376,7 +376,10 @@ message ClusterRangeStreamFrame {
   uint64 term = 4;
   uint64 ownership_epoch = 5;
   string owner_id = 6;
-  // Compact framed binary `RDCB` batch (optionally zstd-compressed).
+  // One RDCB batch (optionally zstd-compressed), or consecutive fragments
+  // of that batch under the same seq and ownership fields. Each fragment
+  // starts with RDCF, total bytes and byte offset (both little-endian u32).
+  // Apply and acknowledge the batch only after the final fragment.
   bytes change_records_binary = 7;
   // Where the epoch of this owner began: the first position it wrote, and the
   // epoch of the position before it. Zero when the owner doesn't know.

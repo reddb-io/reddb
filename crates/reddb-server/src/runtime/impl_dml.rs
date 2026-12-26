@@ -1220,6 +1220,13 @@ impl RedDBRuntime {
                     .iter()
                     .all(|col| resolve_sql_ttl_metadata_key(col).is_none());
 
+            #[cfg(not(target_family = "wasm"))]
+            let capture_ids = (query.on_conflict.is_some()
+                || effective_rows.len()
+                    > crate::cluster::live_coordinator::range_frames::ROWS_PER_PART)
+                && crate::cluster::live_coordinator::capture_insert_ids(query);
+            #[cfg(target_family = "wasm")]
+            let capture_ids = false;
             if can_use_columnar_batch {
                 for row_values in &effective_rows {
                     if row_values.len() != query.columns.len() {
@@ -1247,6 +1254,10 @@ impl RedDBRuntime {
                     given.is_some().then_some(&mut outputs),
                 )?;
                 inserted_count += ids.len() as u64;
+                #[cfg(not(target_family = "wasm"))]
+                if capture_ids {
+                    crate::cluster::live_coordinator::record_insert_ids(ids.iter().copied());
+                }
                 if let (Some(items), Some(given)) = (query.returning.as_deref(), given) {
                     let rows = row_insert_returning_snapshots(&outputs, given);
                     returning_result = Some(build_returning_result(items, &rows, Some(&outputs)));
@@ -1713,11 +1724,6 @@ impl RedDBRuntime {
                     rows,
                     suppress_events: query.suppress_events,
                 };
-                #[cfg(not(target_family = "wasm"))]
-                let capture_ids = query.on_conflict.is_some()
-                    && crate::cluster::live_coordinator::capture_insert_ids(query);
-                #[cfg(target_family = "wasm")]
-                let capture_ids = false;
                 let needs_outputs =
                     returning.is_some() || query.auto_embed.is_some() || capture_ids;
                 let outputs = if select_conflict.is_some()

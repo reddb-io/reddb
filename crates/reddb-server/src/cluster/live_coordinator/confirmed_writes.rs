@@ -404,6 +404,71 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_statement_takeover_between_fragments_rejects_the_old_epoch() {
+    let cluster = Cluster::start_quiet().await;
+    let owner = &cluster.coords[2];
+    let target = &cluster.coords[0];
+    let term = cluster.sups[2].current_term();
+    let mut range =
+        WireRangeOwnership::from_range(owner.catalog_snapshot().entries().next().unwrap());
+    let rows = tokio::task::block_in_place(|| {
+        let _local = LocalExecGuard::enter();
+        let values = (1..=5000)
+            .map(|i| format!("({i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let runtime = &cluster.runtimes[2];
+        runtime
+            .execute_query(&format!("INSERT INTO {TABLE} (id) VALUES {values}"))
+            .unwrap();
+        owner
+            .snapshot_rows(&runtime.db().store(), &range, term)
+            .unwrap()
+    });
+    assert_eq!(rows.len(), 5000);
+    let frame = ClusterRangeStreamFrame {
+        seq: 7,
+        collection: TABLE.to_owned(),
+        range_id: 1,
+        term,
+        ownership_epoch: range.ownership_epoch,
+        owner_id: range.owner_id.clone(),
+        change_records_binary: encode_change_batch_binary(&rows),
+        ..Default::default()
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    range_frames::send(&tx, frame.clone(), 5000, range_frames::MESSAGE_LIMIT)
+        .await
+        .unwrap();
+    drop(tx);
+    let mut incoming = range_frames::Assembly::default();
+    assert!(incoming.push(rx.recv().await.unwrap()).unwrap().is_none());
+    assert_eq!(target.local_range_applied_lsn(TABLE, 1), 0);
+    assert!(cluster.ids(0).is_empty());
+    range.owner_id = NODES[0].to_owned();
+    range.hot_mirror_replicas = vec![NODES[1].to_owned(), NODES[2].to_owned()];
+    range.ownership_epoch += 1;
+    range.catalog_version += 1;
+    target.apply_catalog_event(ClusterCatalogEvent::UpdateRange { range });
+    assert_eq!(cluster.owner(), (NODES[0].to_owned(), 2));
+    let mut acks = Vec::new();
+    while let Some(part) = rx.recv().await {
+        if let Some(complete) = incoming.push(part).unwrap() {
+            assert_eq!(complete, frame);
+            acks.extend(target.handle_replicate_range_stream_batch(vec![complete]));
+        }
+    }
+    assert_eq!(acks.len(), 1);
+    assert!(acks[0].fenced && !acks[0].accepted);
+    assert!(cluster.ids(0).is_empty());
+    assert_eq!(target.local_range_applied_lsn(TABLE, 1), 0);
+    let control = cluster.coords[1].handle_replicate_range_stream_batch(vec![frame]);
+    assert!(control[0].accepted, "{control:?}");
+    assert_eq!(cluster.ids(1), (1..=5000).collect());
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_owner_has_every_confirmed_write() {
     assert_eq!(owner_replaced_after_a_write(false).await, 0);
 }
