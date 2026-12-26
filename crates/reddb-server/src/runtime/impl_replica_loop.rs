@@ -1441,7 +1441,11 @@ async fn wait_if_held(endpoint: &str) {
         .take_if(|held| held.endpoint == endpoint);
     if let Some(held) = held {
         held.reached.add_permits(1);
-        if let Ok(permit) = held.go_on.acquire().await {
+        // Not for ever: the end of a test waits for this thread.
+        let go_on = held.go_on.acquire();
+        if let Ok(Ok(permit)) =
+            tokio::time::timeout(std::time::Duration::from_secs(90), go_on).await
+        {
             permit.forget();
         }
     }
@@ -1898,8 +1902,14 @@ mod tests {
         // of up to four arrive. The primary counts four records at a time, so that a
         // round of nine shifts its chunks by one: in one of four rounds the waiting
         // chunk is full and doesn't fit beside the one that the replica holds.
-        let mut last = first - 1;
+        let mut last = first;
         let rounds = async {
+            // The first question of a replica doesn't wait for more records, so its
+            // stream ends. Only the next one stays open.
+            append(first, 1);
+            while applied() < first {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             for _ in 0..4 {
                 let (reached, go_on) = hold_before_joining(&endpoint);
                 append(last + 1, 1);
