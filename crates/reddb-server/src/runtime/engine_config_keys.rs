@@ -79,6 +79,7 @@ const STATE_FIELDS: &[(&str, &[&str])] = &[
 /// one because an operator may set the others, such as `replication.replica_id`
 /// and `timeline.id`.
 const NODE_STATE: &[&str] = &[
+    "replication.demotion_pending",
     "replication.state",
     "replication.last_error",
     "replication.updated_at_unix_ms",

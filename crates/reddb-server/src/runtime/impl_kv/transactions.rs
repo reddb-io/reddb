@@ -334,6 +334,9 @@ impl RedDBRuntime {
             .remove(&connection_id)
             .unwrap_or_default();
         self.remove_applied_vault_writes(&writes)
+            .inspect_err(|error| {
+                self.note_demotion_undo_failure(connection_id, error);
+            })
     }
 
     pub(crate) fn finalize_pending_vault_writes(&self, connection_id: u64) {

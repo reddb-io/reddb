@@ -1,0 +1,271 @@
+use super::*;
+use crate::replication::ReplicationConfig;
+use crate::runtime::execution_context::{clear_current_connection_id, set_current_connection_id};
+use crate::runtime::index_store::MutationTestPhase;
+use crate::storage::StorageDeployPreset;
+use crate::RedDBOptions;
+use std::path::Path;
+use std::sync::mpsc;
+
+const PRIMARY: &str = "127.0.0.1:1";
+
+fn options(path: &Path, replication: ReplicationConfig) -> RedDBOptions {
+    RedDBOptions::persistent(path)
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+        .expect("replication profile")
+        .with_replication(replication)
+        .with_replica_loop_enabled(true)
+}
+
+fn primary(path: &Path, enable_pull: bool) -> RedDBRuntime {
+    let rt = RedDBRuntime::with_options(
+        options(path, ReplicationConfig::primary()).with_replica_loop_enabled(enable_pull),
+    )
+    .expect("primary");
+    rt.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")
+        .expect("create t");
+    rt.execute_query("INSERT INTO t (id, n) VALUES (1, 0), (2, 0)")
+        .expect("seed committed rows");
+    rt
+}
+
+fn update(rt: &RedDBRuntime, client: u64) {
+    set_current_connection_id(client);
+    rt.execute_query("BEGIN").expect("open transaction");
+    rt.execute_query(&format!("UPDATE t SET n = 1 WHERE id = {client}"))
+        .expect("stage update");
+    clear_current_connection_id();
+}
+
+fn fail_first_undo(rt: &RedDBRuntime) {
+    rt.inner
+        .transaction_turns
+        .fail_next_version_undo
+        .store(true, Ordering::SeqCst);
+}
+
+fn reopened_replica(path: &Path, cursor: u64) {
+    let replica = RedDBRuntime::with_options(
+        options(path, ReplicationConfig::replica(PRIMARY)).with_replica_loop_enabled(false),
+    )
+    .expect("reopen replica");
+    assert!(replica.is_replica());
+    assert_eq!(replica.current_durable_logical_lsn(), cursor);
+    assert_eq!(
+        replica
+            .execute_query("SELECT id FROM t WHERE n = 0")
+            .expect("committed data")
+            .result
+            .records
+            .len(),
+        2
+    );
+}
+
+fn refuse_reopen(path: &Path) {
+    for role in [
+        ReplicationConfig::replica(PRIMARY),
+        ReplicationConfig::primary(),
+    ] {
+        match RedDBRuntime::with_options(options(path, role)) {
+            Ok(_) => panic!("reopened after failed undo"),
+            Err(error) => assert!(
+                error.to_string().contains("incomplete primary demotion"),
+                "{error}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn failed_undo_keeps_the_former_primary_fenced_after_clients_leave() {
+    let dir = tempfile::tempdir().expect("database directory");
+    let path = dir.path().join("former.rdb");
+    let rt = primary(&path, true);
+    let cursor = rt.config_u64("replication.last_applied_lsn", 0);
+    let watermark = rt.inner.replica_watermark_signal.current();
+    assert!(rt.primary_logical_head_lsn() > cursor);
+    let turns = &rt.inner.transaction_turns;
+    update(&rt, 1);
+    update(&rt, 2);
+    assert_eq!(rt.inner.pending_versioned_updates.read().len(), 2);
+
+    let (taken, first) = mpsc::channel();
+    let (waiting, resume) = mpsc::channel();
+    let resume = parking_lot::Mutex::new(resume);
+    let pause = AtomicBool::new(true);
+    let timeout = Duration::from_secs(10);
+    rt.index_store_ref()
+        .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+            if phase == MutationTestPhase::BeforeUndoTopology && pause.swap(false, Ordering::SeqCst)
+            {
+                taken.send(()).expect("notify client");
+                resume
+                    .lock()
+                    .recv_timeout(timeout)
+                    .expect("client tried rollback");
+            }
+        })));
+    fail_first_undo(&rt);
+    let (finished, done) = mpsc::channel();
+    let client = rt.clone();
+    let waiter = std::thread::spawn(move || {
+        first
+            .recv_timeout(timeout)
+            .expect("first journal was taken");
+        assert_eq!(
+            client
+                .db()
+                .store()
+                .try_get_config("replication.demotion_pending")
+                .expect("read control"),
+            Some(reddb_types::Value::Boolean(true))
+        );
+        let id = if client
+            .inner
+            .pending_versioned_updates
+            .read()
+            .contains_key(&1)
+        {
+            2
+        } else {
+            1
+        };
+        let turn = client.inner.transaction_turns.get(id).expect("failed turn");
+        assert!(client.run_turn(id, turn, true).is_none());
+        waiting.send(()).expect("resume undo");
+        client.rollback_connection(id).expect("release failed turn");
+        finished.send(id).expect("report rollback");
+    });
+    let demote = |term| rt.demote_to_replica_in_process(PRIMARY.into(), term);
+    let failure = demote(5).expect_err("must refuse replay").to_string();
+    assert!(
+        failure.contains("injected version undo failure"),
+        "{failure}"
+    );
+    let failed = done.recv_timeout(timeout).expect("rollback must not hang");
+    waiter.join().expect("rollback thread");
+    rt.index_store_ref().set_mutation_test_hook(None);
+    assert!(rt.inner.pending_versioned_updates.read().is_empty());
+    let other = 3 - failed;
+    let turn = turns.get(other).expect("other client");
+    assert!(turn.undo_finished.load(Ordering::SeqCst));
+    rt.rollback_connection(other).expect("release other client");
+    assert!(turns.turns.read().is_empty());
+
+    assert_eq!(demote(6).expect_err("retry").to_string(), failure);
+    let repoint = rt.repoint_replica_primary("127.0.0.1:2".into());
+    assert_eq!(repoint.expect_err("repoint").to_string(), failure);
+    let promote = rt.promote_to_primary_in_process("former", 7, cursor);
+    assert_eq!(promote.expect_err("promote").to_string(), failure);
+    assert!(rt.is_replica());
+    assert!(rt.primary_replication().is_none());
+    assert!(rt
+        .execute_query("INSERT INTO t (id, n) VALUES (3, 0)")
+        .is_err());
+    assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), cursor);
+    assert_eq!(rt.inner.replica_watermark_signal.current(), watermark);
+    assert!(rt.inner.replication_state.replica_loop.lock().is_none());
+    let report = rt.graceful_shutdown(false).expect("graceful shutdown");
+    assert!(report.flushed_wal && report.final_checkpoint);
+    drop(rt);
+    refuse_reopen(&path);
+}
+
+#[test]
+fn failed_undo_survives_process_exit_before_checkpoint() {
+    const CHILD: &str = "REDDB_TEST_FAILED_DEMOTION";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let rt = primary(Path::new(&path), true);
+        rt.checkpoint().expect("checkpoint before update");
+        update(&rt, 1);
+        fail_first_undo(&rt);
+        let error = rt
+            .demote_to_replica_in_process(PRIMARY.into(), 5)
+            .expect_err("failed undo");
+        assert!(
+            error.to_string().contains("injected version undo failure"),
+            "{error}"
+        );
+        std::process::exit(73);
+    }
+    let dir = tempfile::tempdir().expect("database directory");
+    let path = dir.path().join("former.rdb");
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "runtime::transaction_turns::tests::failed_undo_survives_process_exit_before_checkpoint",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .output()
+        .expect("start primary");
+    assert_eq!(
+        child.status.code(),
+        Some(73),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    refuse_reopen(&path);
+}
+
+#[test]
+fn a_verified_copy_rejoins_without_clearing_the_failed_copy() {
+    let dir = tempfile::tempdir().expect("database directory");
+    let path = dir.path().join("former.rdb");
+    let old = primary(&path, true);
+    update(&old, 1);
+    fail_first_undo(&old);
+    old.demote_to_replica_in_process(PRIMARY.into(), 5)
+        .expect_err("failed undo");
+    drop(old);
+    let source = primary(&dir.path().join("source.rdb"), false);
+    let backup = source
+        .create_primary_replica_basebackup(64 * 1024)
+        .expect("backup")
+        .expect("manifest");
+    let parts = source
+        .primary_replica_file_plan()
+        .expect("file plan")
+        .basebackup_dir();
+    let fresh = dir.path().join("fresh.rdb");
+    let cursor = source
+        .materialize_primary_replica_basebackup_snapshot(&backup, parts, &fresh)
+        .expect("verified snapshot");
+    reopened_replica(&fresh, cursor);
+    refuse_reopen(&path);
+}
+
+#[test]
+fn successful_undo_reopens_at_the_committed_cursor() {
+    let dir = tempfile::tempdir().expect("database directory");
+    let path = dir.path().join("former.rdb");
+    let rt = primary(&path, false);
+    let cursor = rt.primary_logical_head_lsn();
+    update(&rt, 1);
+    rt.demote_to_replica_in_process(PRIMARY.into(), 5)
+        .expect("demote");
+    drop(rt);
+    reopened_replica(&path, cursor);
+}
+
+#[test]
+fn an_ordinary_rollback_error_is_not_a_failed_demotion() {
+    let dir = tempfile::tempdir().expect("database directory");
+    let rt = primary(&dir.path().join("primary.rdb"), false);
+    update(&rt, 1);
+    let turns = &rt.inner.transaction_turns;
+    fail_first_undo(&rt);
+    let error = rt.rollback_connection(1).expect_err("injected failure");
+    assert!(
+        error.to_string().contains("injected version undo failure"),
+        "{error}"
+    );
+    assert!(turns.failed_demotion.get().is_none());
+    assert!(rt
+        .db()
+        .store()
+        .try_get_config("replication.demotion_pending")
+        .expect("read control")
+        .is_none());
+}

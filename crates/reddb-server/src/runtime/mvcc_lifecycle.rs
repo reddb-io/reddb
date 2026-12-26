@@ -1944,6 +1944,7 @@ impl RedDBRuntime {
                 previous_xmax,
                 topology_lock.read(),
             ) {
+                self.note_demotion_undo_failure(conn_id, &error);
                 failure.get_or_insert(error);
             }
         }
@@ -1972,6 +1973,15 @@ impl RedDBRuntime {
         previous_xmax: u64,
         _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<()> {
+        #[cfg(test)]
+        if self
+            .inner
+            .transaction_turns
+            .fail_next_version_undo
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(RedDBError::Internal("injected version undo failure".into()));
+        }
         let _indexed_mutation = self.begin_row_mutation(collection);
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();

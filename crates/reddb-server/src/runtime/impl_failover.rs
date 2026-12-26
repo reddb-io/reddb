@@ -256,6 +256,7 @@ impl RedDBRuntime {
         applied_lsn: u64,
     ) -> RedDBResult<HotPromotionOutcome> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
+        self.inner.transaction_turns.check_demotion()?;
         if !self.is_replica() {
             return Err(RedDBError::InvalidOperation(
                 "hot promotion requires current role to be Replica".into(),
@@ -377,6 +378,8 @@ impl RedDBRuntime {
         new_term: u64,
     ) -> RedDBResult<HotDemotionOutcome> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
+        let turns = &self.inner.transaction_turns;
+        turns.check_demotion()?;
         let current_term = self.current_replication_term();
         if new_term < current_term {
             return Err(RedDBError::InvalidOperation(format!(
@@ -388,6 +391,7 @@ impl RedDBRuntime {
         let new_role = ReplicationRole::Replica {
             primary_addr: primary_addr.clone(),
         };
+        let _demotion = turns.begin_demotion();
         self.inner.write_gate.set_role(new_role);
         let new_owner_subject = owner_subject_for_actor(&primary_addr);
         let _ = self
@@ -437,23 +441,30 @@ impl RedDBRuntime {
         if let Some(primary) = old_primary {
             primary.shutdown();
         }
+        let publish = |state: &crate::serde_json::Value| {
+            store.publish_replica_control(None, state).map_err(|error| {
+                turns.fail_demotion(format!("failed to persist primary demotion: {error}"));
+                RedDBError::from(error)
+            })
+        };
+        if db.options().mode.is_persistent() && turns.needs_undo() {
+            publish(&crate::json!({"demotion_pending": true}))?;
+        }
         // Before the first row of the new primary, which can have the row id of
         // one of theirs. A COMMIT that waited for replicas has stopped above.
-        self.end_transactions_of_the_former_primary();
+        self.end_transactions_of_the_former_primary()?;
 
         // Seed the replica's logical replay cursor from the old primary's
         // durable head LSN so when this node starts following the successor
         // primary, it requests records after `demoted_head_lsn` instead of
         // replaying from LSN 0 (which would collide with the successor's
         // WAL floor or re-apply already committed rows).
-        store.set_config_tree(
-            "replication",
-            &crate::json!({
-                "state": "connecting",
-                "last_error": "",
-                "last_applied_lsn": demoted_head_lsn,
-            }),
-        );
+        publish(&crate::json!({
+            "demotion_pending": false,
+            "state": "connecting",
+            "last_error": "",
+            "last_applied_lsn": demoted_head_lsn,
+        }))?;
         self.publish_replica_watermark((demoted_head_lsn > 0).then_some(
             super::impl_replica_loop::ReplicaReplayWatermark {
                 term: adopted_term,
@@ -485,6 +496,7 @@ impl RedDBRuntime {
     /// already pointing at `new_primary_addr`.
     pub fn repoint_replica_primary(&self, new_primary_addr: String) -> RedDBResult<bool> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
+        self.inner.transaction_turns.check_demotion()?;
         match self.replication_role() {
             ReplicationRole::Replica { primary_addr } if primary_addr == new_primary_addr => {
                 return Ok(false);

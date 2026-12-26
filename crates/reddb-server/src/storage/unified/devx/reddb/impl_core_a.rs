@@ -1075,6 +1075,14 @@ impl RedDB {
         embedded_writer_lock: Option<reddb_file::EmbeddedRdbWriterLock>,
         replica_bootstrap: Option<(u64, String)>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        if options.mode.is_persistent()
+            && !matches!(
+                store.try_get_config("replication.demotion_pending")?,
+                None | Some(reddb_types::Value::Boolean(false))
+            )
+        {
+            return Err("incomplete primary demotion. Rebuild the replica from a fresh primary snapshot before rejoining".into());
+        }
         if options.read_only {
             // A tool may read such a store. A server would answer without the
             // settings, so without tenancy.

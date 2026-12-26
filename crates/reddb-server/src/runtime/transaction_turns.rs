@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use super::execution_context::current_connection_id;
@@ -30,8 +30,7 @@ struct Turn {
     running: AtomicUsize,
     /// This server became a replica. No statement may start any more.
     ended: AtomicBool,
-    /// The changes are taken back.
-    undone: AtomicBool,
+    undo_finished: AtomicBool,
 }
 
 #[derive(Default)]
@@ -39,9 +38,38 @@ pub(crate) struct TransactionTurns {
     turns: parking_lot::RwLock<HashMap<u64, Arc<Turn>>>,
     /// How many of them have ended. Statements look only here.
     ended: AtomicUsize,
+    demoting: AtomicBool,
+    failed_demotion: OnceLock<String>,
+    #[cfg(test)]
+    pub(super) fail_next_version_undo: AtomicBool,
 }
 
 impl TransactionTurns {
+    pub(super) fn begin_demotion(&self) -> Demotion<'_> {
+        self.demoting.store(true, Ordering::Release);
+        Demotion(&self.demoting)
+    }
+
+    pub(super) fn needs_undo(&self) -> bool {
+        !self.turns.read().is_empty() || self.failed_demotion.get().is_some()
+    }
+
+    pub(super) fn fail_demotion(&self, reason: String) {
+        self.failed_demotion.get_or_init(|| {
+            tracing::error!(%reason, "incomplete primary demotion prevents replication");
+            reason
+        });
+    }
+
+    pub(super) fn check_demotion(&self) -> RedDBResult<()> {
+        if let Some(reason) = self.failed_demotion.get() {
+            return Err(RedDBError::Internal(format!(
+                "{reason}. Rebuild the replica from a fresh primary snapshot before rejoining"
+            )));
+        }
+        Ok(())
+    }
+
     fn get(&self, connection: u64) -> Option<Arc<Turn>> {
         self.turns.read().get(&connection).cloned()
     }
@@ -62,6 +90,14 @@ impl TransactionTurns {
                 self.ended.fetch_sub(1, Ordering::SeqCst);
             }
         }
+    }
+}
+
+pub(super) struct Demotion<'a>(&'a AtomicBool);
+
+impl Drop for Demotion<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -114,9 +150,18 @@ fn ends_transaction(statement: &StatementIdentity<'_>) -> bool {
 }
 
 impl RedDBRuntime {
+    pub(super) fn note_demotion_undo_failure(&self, connection: u64, error: &RedDBError) {
+        let turns = &self.inner.transaction_turns;
+        if turns.demoting.load(Ordering::Acquire) && turns.get(connection).is_some() {
+            turns.fail_demotion(format!(
+                "transaction rollback failed for connection {connection}: {error}"
+            ));
+        }
+    }
+
     fn run_turn(&self, connection: u64, turn: Arc<Turn>, ends: bool) -> Option<RunningTurn<'_>> {
         turn.running.fetch_add(1, Ordering::SeqCst);
-        if turn.ended.load(Ordering::SeqCst) && !turn.undone.load(Ordering::SeqCst) {
+        if turn.ended.load(Ordering::SeqCst) && !turn.undo_finished.load(Ordering::SeqCst) {
             turn.running.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
@@ -221,7 +266,7 @@ impl RedDBRuntime {
     /// Takes back every open transaction with changes. The role is a replica
     /// already. Statements that run now end first: one can wait for a row of
     /// another transaction, so all of them are looked at again and again.
-    pub(crate) fn end_transactions_of_the_former_primary(&self) {
+    pub(crate) fn end_transactions_of_the_former_primary(&self) -> RedDBResult<()> {
         let turns = &self.inner.transaction_turns;
         let mut left: Vec<(u64, Arc<Turn>)> = {
             let listed = turns.turns.write();
@@ -232,7 +277,7 @@ impl RedDBRuntime {
             }
             listed
                 .iter()
-                .filter(|(_, turn)| !turn.undone.load(Ordering::SeqCst))
+                .filter(|(_, turn)| !turn.undo_finished.load(Ordering::SeqCst))
                 .map(|(connection, turn)| (*connection, Arc::clone(turn)))
                 .collect()
         };
@@ -245,11 +290,11 @@ impl RedDBRuntime {
                 if turns.is_current(*connection, turn) {
                     self.end_transaction_for_its_client(*connection);
                 }
-                turn.undone.store(true, Ordering::SeqCst);
+                turn.undo_finished.store(true, Ordering::SeqCst);
                 false
             });
             if left.is_empty() {
-                return;
+                return turns.check_demotion();
             }
             std::thread::sleep(PAUSE);
         }
@@ -260,7 +305,7 @@ impl RedDBRuntime {
         let isolation = state.characteristics(connection);
         let tenant = state.local_tenant(connection);
         if let Err(error) = self.undo_connection(connection) {
-            tracing::error!(connection, %error, "a transaction of the former primary was not taken back completely");
+            self.note_demotion_undo_failure(connection, &error);
         }
         // Until the client ends it, its next statement must not run on its own.
         if let Some((isolation, _)) = isolation {
@@ -271,3 +316,6 @@ impl RedDBRuntime {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
