@@ -575,6 +575,81 @@ async fn split_inserts_write_to_a_declared_keyword_column() {
     }
 }
 
+/// Every server removes the values from the rows that it holds, also from those
+/// that another server wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_dropped_column_is_gone_on_every_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let run = |sql: String| {
+        let rt = nodes[0].runtime.clone();
+        async move {
+            let answer = tokio::task::spawn_blocking(move || exec_sql(&rt, &sql).map(drop));
+            answer.await.unwrap().map_err(|error| error.to_string())
+        }
+    };
+    let create = "CREATE TABLE staff (id INT PRIMARY KEY, phone TEXT, name TEXT)";
+    run(create.into()).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|n| {
+        n.coordinator.catalog_snapshot().range_count() == 3
+            && n.runtime.db().collection_contract("staff").is_some()
+    }) {
+        assert!(Instant::now() < deadline, "missing ranges or definition");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut keys = Vec::new();
+    for node in &nodes {
+        keys.extend(keys_owned_by(
+            &nodes[0].coordinator,
+            "staff",
+            &node.node_id,
+            1,
+            4,
+        ));
+    }
+    let rows: Vec<String> = keys
+        .iter()
+        .map(|id| format!("({id}, 'secret', 'name')"))
+        .collect();
+    let rows = rows.join(", ");
+    run(format!("INSERT INTO staff (id, phone, name) VALUES {rows}"))
+        .await
+        .unwrap();
+    // How many rows of each server have the value.
+    let with_value = || -> Vec<(usize, usize)> {
+        let stores = nodes.iter().map(|node| node.runtime.db().store());
+        stores
+            .map(|store| {
+                let rows = store.get_collection("staff").unwrap().query_all(|_| true);
+                let texts = rows.iter().map(|row| format!("{row:?}"));
+                let secret = texts.filter(|text| text.contains("secret"));
+                (rows.len(), secret.count())
+            })
+            .collect()
+    };
+    let everywhere = vec![(keys.len(), keys.len()); nodes.len()];
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while with_value() != everywhere {
+        assert!(Instant::now() < deadline, "{:?}", with_value());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    const DROP: &str = "ALTER TABLE staff DROP COLUMN phone";
+    run("CREATE VIEW phones AS SELECT id FROM staff WHERE phone IS NOT NULL".into())
+        .await
+        .unwrap();
+    let error = run(DROP.into()).await.expect_err("a view names it");
+    assert!(error.contains("used by the view 'phones'"), "{error}");
+    assert_eq!(with_value(), everywhere);
+    run("DROP VIEW phones".into()).await.unwrap();
+    run(DROP.into()).await.unwrap();
+    assert_eq!(with_value(), vec![(keys.len(), 0); nodes.len()]);
+    for node in nodes {
+        node.kill();
+    }
+}
+
 fn val_as_i64(val: Option<&Value>) -> Option<i64> {
     match val? {
         Value::Integer(n) | Value::BigInt(n) => Some(*n),

@@ -770,10 +770,11 @@ impl RedDBRuntime {
         let _frame_guards = frame.install(self);
         let _log_span = crate::telemetry::span::query_span(query).entered();
 
+        let names = self.check_write_names(&expr);
         let expr = self.rewrite_view_refs(expr)?;
         let mode = detect_mode(execution_query);
         let control_event_specs = query_control_event_specs(&expr);
-        let _lock_guard = match frame.prepare_dispatch(self, query, &expr) {
+        let _lock_guard = match frame.prepare_dispatch(self, query, &expr, names) {
             Ok(super::statement_frame::DispatchPreparation::Proceed(guard)) => guard,
             Ok(super::statement_frame::DispatchPreparation::ShortCircuit(result)) => {
                 return Ok(result);
@@ -1194,7 +1195,7 @@ impl RedDBRuntime {
         let query_audit_plan = query_audit_plan(&expr);
 
         let query_audit_started = std::time::Instant::now();
-        let _lock_guard = match frame.prepare_dispatch(self, query, &expr) {
+        let mut guards = match frame.prepare_dispatch(self, query, &expr, prepared.names) {
             Ok(super::statement_frame::DispatchPreparation::Proceed(guard)) => guard,
             Ok(super::statement_frame::DispatchPreparation::ShortCircuit(result)) => {
                 if let Some(plan) = &query_audit_plan {
@@ -1592,7 +1593,9 @@ impl RedDBRuntime {
                 self.execute_drop_collection(query, drop_collection)
             }
             QueryExpr::Truncate(ref truncate) => self.execute_truncate(query, truncate),
-            QueryExpr::AlterTable(ref alter) => self.execute_alter_table(query, alter),
+            QueryExpr::AlterTable(ref alter) => {
+                self.execute_alter_table(query, alter, guards.take_lock())
+            }
             QueryExpr::CreateVcsRef(ref create) => self.execute_create_vcs_ref(query, create),
             QueryExpr::DropVcsRef(ref drop_ref) => self.execute_drop_vcs_ref(query, drop_ref),
             QueryExpr::ForkStore(ref fork) => self.execute_fork_store(query, fork),
@@ -3296,6 +3299,7 @@ impl RedDBRuntime {
         // View rewrite (Phase 2.1): substitute any `QueryExpr::Table(tq)`
         // whose `tq.table` matches a registered view with the view's
         // underlying query. Safe to call even when no views are registered.
+        let names = self.check_write_names(&expr);
         let expr = self.rewrite_view_refs(expr)?;
 
         self.validate_model_operations_before_auth(&expr)?;
@@ -3305,6 +3309,7 @@ impl RedDBRuntime {
         if let Err(err) = self.check_query_privilege(&expr) {
             return Err(RedDBError::Query(format!("permission denied: {err}")));
         }
+        names.settle(self)?;
 
         frame.release_snapshot_for_maintenance(&expr);
         let statement = query_expr_name(&expr);

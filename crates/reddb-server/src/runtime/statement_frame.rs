@@ -437,12 +437,21 @@ impl RedDBRuntime {
 pub(super) struct PreparedStatement {
     pub(super) expr: QueryExpr,
     pub(super) mode: QueryMode,
+    /// Told only to a caller who may run the statement.
+    pub(super) names: super::write_names::WriteNames,
 }
 
 /// What a statement holds while it runs. The masks go before the lock.
 pub(super) struct DispatchGuards {
     _masking: Option<super::masking::ActiveMaskingGuard>,
-    _lock: Option<crate::runtime::locking::LockerGuard>,
+    lock: Option<crate::runtime::locking::LockerGuard>,
+}
+
+impl DispatchGuards {
+    /// The lock alone, for a statement that gives it back before its end.
+    pub(super) fn take_lock(&mut self) -> Option<crate::runtime::locking::LockerGuard> {
+        self.lock.take()
+    }
 }
 
 // Every statement returns one by value and matches on it at once, so the size
@@ -682,7 +691,8 @@ impl StatementExecutionFrame {
             hidden_writers_only,
             required_privilege,
             lock_intent,
-            definitions: runtime.ddl_epoch(),
+            definitions: super::row_reservation::definitions_at_start()
+                .unwrap_or_else(|| runtime.ddl_epoch()),
             auth_store,
             db_snapshot,
             visible_collections: std::cell::OnceCell::new(),
@@ -975,9 +985,10 @@ impl StatementExecutionFrame {
         // appears in the expression with its stored body. Runs after
         // parse and before dispatch so the SQL entrypoint gets the
         // same view resolution `execute_query_expr` already does.
+        let names = runtime.check_write_names(&expr);
         let expr = runtime.rewrite_view_refs(expr)?;
 
-        Ok(PreparedStatement { expr, mode })
+        Ok(PreparedStatement { expr, mode, names })
     }
 
     pub(super) fn check_query_privilege(
@@ -1030,8 +1041,10 @@ impl StatementExecutionFrame {
         runtime: &RedDBRuntime,
         raw_query: &str,
         expr: &QueryExpr,
+        names: super::write_names::WriteNames,
     ) -> RedDBResult<DispatchPreparation> {
         self.check_rights(runtime, expr)?;
+        names.settle(runtime)?;
         self.release_snapshot_for_maintenance(expr);
         if let Some(result) = self.try_short_circuit_if_not_exists(runtime, raw_query, expr)? {
             return Ok(DispatchPreparation::ShortCircuit(result));
@@ -1049,11 +1062,12 @@ impl StatementExecutionFrame {
         } else {
             let masking = super::masking::ActiveMaskingGuard::enter_again(runtime);
             self.check_rights(runtime, expr)?;
+            runtime.refuse_lost_names(self.definitions, raw_query, expr)?;
             Some(masking)
         };
         Ok(DispatchPreparation::Proceed(DispatchGuards {
             _masking: masking,
-            _lock: lock,
+            lock,
         }))
     }
 

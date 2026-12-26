@@ -191,8 +191,7 @@ Modify an existing table schema:
 -- Add a column
 ALTER TABLE users ADD COLUMN phone Phone
 
--- Drop a column. Existing rows keep its values, and queries can still read
--- them: see "Known Issues" in reference/limitations.md
+-- Drop a column, its values in the existing rows and the indexes on it
 ALTER TABLE users DROP COLUMN phone
 
 -- Rename a column. Existing rows keep their values under the old name and
@@ -210,6 +209,20 @@ ALTER TABLE events SET APPEND_ONLY = false
 ALTER TABLE users SET VERSIONED = true
 ALTER TABLE sessions SET VERSIONED = false
 ```
+
+Before dropping a column, change any view, event subscription condition,
+row policy or tenant rule that names it. A view that uses only `SELECT *`
+can stay in place.
+
+On an ordinary table, `DROP COLUMN` removes the values in batches and removes
+indexes on the column. Reads and writes can continue between batches. Wait
+for cleanup to finish before reusing the name for a column or indexing it.
+Each batch can wait up to a minute for a conflicting transaction. If cleanup
+is interrupted, repeat the same `ALTER TABLE` to finish it.
+
+Versioned tables, signed rows, hypertables and document collections can keep
+the old values. See [Known Issues](../reference/limitations.md#known-issues)
+before dropping sensitive data.
 
 ## Via HTTP
 

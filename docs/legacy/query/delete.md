@@ -32,6 +32,12 @@ DELETE FROM users WHERE name = $1
 DELETE FROM users WHERE rid = $1 RETURNING rid, name
 ```
 
+On a populated table with an `id` column and no `idd` field,
+`DELETE FROM orders WHERE idd IS NULL` fails with `unknown column`.
+If even one row has an `idd` field, the condition can match all the rows
+that lack it. Check [column names in writes](update.md#column-names-in-writes)
+before deleting rows.
+
 ### Delete by Condition
 
 ```sql

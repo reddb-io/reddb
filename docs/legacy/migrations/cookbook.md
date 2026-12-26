@@ -62,10 +62,10 @@ APPLY MIGRATION drop_user_name;
 `NO ROLLBACK` because values that users wrote to `user_name` after the backfill
 cannot be reconstructed from `display_name` alone.
 
-`DROP COLUMN` alone does not remove the old values from the rows, and queries can
-still show them. The steps in
-[Known Issues](../reference/limitations.md#known-issues) hide them from queries, but
-old values can stay in the database file.
+Change views and event conditions that name `user_name` before applying the
+last migration. On an ordinary table, `DROP COLUMN` removes the values from
+the current rows. Copies can remain in the database file and older backups.
+See [Known Issues](../reference/limitations.md#known-issues).
 
 ---
 

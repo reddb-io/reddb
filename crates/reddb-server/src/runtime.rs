@@ -1648,6 +1648,7 @@ struct RuntimeInner {
     /// cached shape may reference dropped or renamed columns and the
     /// client must re-PREPARE.
     ddl_epoch: std::sync::atomic::AtomicU64,
+    lost_names: waited_write::LostNames,
     /// Public-mutation gate (PLAN.md W1).
     ///
     /// Built once at construction from the immutable subset of
@@ -2221,6 +2222,7 @@ mod delete_publication;
 mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
+mod drop_column;
 mod dump;
 mod durability_setting;
 pub(crate) mod engine_config_keys;
@@ -2259,8 +2261,10 @@ mod row_reservation;
 mod rows_after_begin_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
-#[cfg(not(target_family = "wasm"))]
 mod subquery_tables;
+mod view_columns;
+#[cfg(test)]
+mod view_columns_tests;
 mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
@@ -2375,6 +2379,9 @@ mod side_values;
 mod single_table_fields;
 #[cfg(test)]
 mod unique_update_tests;
+mod waited_write;
+#[cfg(test)]
+mod waited_write_tests;
 pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
 mod not_null_rows;
 mod old_index_entries;
@@ -2547,6 +2554,7 @@ mod whole_list;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;
+mod write_names;
 
 pub use self::allocator_pressure::register_allocator_trim_hook;
 pub(crate) use self::allocator_pressure::release_unused_pages_now;

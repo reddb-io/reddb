@@ -1017,6 +1017,7 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.clear_table_planner_stats(&query.name);
+        self.note_lost_table(&query.name);
         self.invalidate_result_cache();
         // Issue #119: a dropped collection vanishes from every
         // (tenant, role)'s visible-collections set. Auth is optional in
@@ -1263,27 +1264,45 @@ impl RedDBRuntime {
 
     /// Execute ALTER TABLE
     ///
-    /// ADD COLUMN with a default backfills the new field. ALTER operations
-    /// without a backfill update the table's metadata.
-    pub fn execute_alter_table(
+    /// ADD COLUMN with a default backfills the new field, and DROP COLUMN
+    /// removes the values from the rows. The other operations update the
+    /// table's metadata. `lock` keeps every other statement away from the
+    /// table; it ends before the values are removed.
+    pub(super) fn execute_alter_table(
         &self,
         raw_query: &str,
         query: &AlterTableQuery,
+        lock: Option<crate::runtime::locking::LockerGuard>,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.name)?;
         self.check_masked_column_stays(query)?;
+        self.check_no_values_come_back(query)?;
+        let dropped = self.find_dropped_columns(query)?;
         let locks = self.locks_to_change(&query.name);
-        let _held = locks.lock();
+        let held = locks.lock();
         let ddl_store = self.db().store();
+        if let Some(dropped) = &dropped {
+            self.start_to_drop_columns(&query.name, dropped)?;
+        }
         let altered = self.alter_table_locked(raw_query, query);
+        if let (Some(dropped), Err(_)) = (&dropped, &altered) {
+            self.keep_columns(&query.name, dropped)?;
+        }
         // Also after an error: an earlier operation may have changed a rule.
         let published = if ddl_store.get_collection(&query.name).is_some() {
             self.publish_definition(&query.name)
         } else {
             Ok(())
         };
-        altered.and_then(|result| published.map(|()| result))
+        self.note_lost_columns(query);
+        // Other tables can be written while the rows of this one change.
+        drop(held);
+        let result = altered.and_then(|result| published.map(|()| result))?;
+        if let Some(dropped) = dropped {
+            self.remove_dropped_columns(&query.name, dropped, lock)?;
+        }
+        Ok(result)
     }
 
     fn alter_table_locked(
@@ -2328,6 +2347,9 @@ impl RedDBRuntime {
         let named = self.name_index_columns(query)?;
         let query = named.as_ref();
         self.check_index_rights(query)?;
+        for column in &query.columns {
+            self.check_values_are_gone(&query.table, column)?;
+        }
         if query.concurrently {
             return self.create_concurrent_btree(raw_query, query);
         }
@@ -3038,32 +3060,38 @@ impl RedDBRuntime {
             )));
         }
 
-        // Remove from IndexStore
-        self.inner.index_store.drop_index(&query.name, &query.table);
-        self.persist_runtime_index_drop(&query.table, &query.name)?;
-        self.invalidate_plan_cache();
-        self.invalidate_result_cache_process_only();
-        // Issue #120 — keep the schema-vocabulary index entry in sync.
-        self.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::DropIndex {
-            collection: query.table.clone(),
-            index: query.name.clone(),
-        });
-        if self.primary_replication().is_some() {
-            self.replicate_create_index(crate::replication::logical::ReplicatedIndexSpec {
-                name: query.name.clone(),
-                table: query.table.clone(),
-                columns: Vec::new(),
-                method: "drop".to_string(),
-                unique: false,
-                drop: true,
-            })?;
-        }
+        self.remove_index(&query.table, &query.name)?;
 
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
             &format!("index '{}' dropped from '{}'", query.name, query.table),
             "drop",
         ))
+    }
+
+    /// Remove an index here and on the replicas. The caller holds the topology
+    /// lock of the table.
+    pub(super) fn remove_index(&self, table: &str, name: &str) -> RedDBResult<()> {
+        self.inner.index_store.drop_index(name, table);
+        self.persist_runtime_index_drop(table, name)?;
+        self.invalidate_plan_cache();
+        self.invalidate_result_cache_process_only();
+        // Issue #120 — keep the schema-vocabulary index entry in sync.
+        self.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::DropIndex {
+            collection: table.to_string(),
+            index: name.to_string(),
+        });
+        if self.primary_replication().is_some() {
+            self.replicate_create_index(crate::replication::logical::ReplicatedIndexSpec {
+                name: name.to_string(),
+                table: table.to_string(),
+                columns: Vec::new(),
+                method: "drop".to_string(),
+                unique: false,
+                drop: true,
+            })?;
+        }
+        Ok(())
     }
 
     fn execute_drop_typed_collection(
@@ -3350,6 +3378,7 @@ impl RedDBRuntime {
             .remove_collection_contract(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.clear_table_planner_stats(name);
+        self.note_lost_table(name);
         self.invalidate_result_cache();
         if let Some(store) = self.inner.auth_store.read().clone() {
             store.invalidate_visible_collections_cache();
