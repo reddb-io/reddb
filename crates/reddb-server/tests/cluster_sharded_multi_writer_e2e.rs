@@ -4314,7 +4314,8 @@ async fn spawn_node(
     .with_replication_factor(3)
     .with_ranges_per_collection(6)
     .with_default_commit_policy(CommitPolicy::Quorum)
-    .with_failover_unreachable_ms(450);
+    // Above the lease, as a server sets it itself.
+    .with_failover_unreachable_ms(3100);
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), tokio::runtime::Handle::current())

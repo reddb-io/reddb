@@ -133,6 +133,8 @@ message RangeWatermark {
   uint64 applied_epoch = 5;
   // Advisory repair priority only. Never evidence of ownership or progress.
   bool pending_write = 6;
+  // The epoch of the last row that this copy stores. Missing: an older node.
+  optional uint64 row_epoch = 7;
 }
 
 message SupervisorHeartbeatReply {
@@ -147,6 +149,9 @@ message SupervisorHeartbeatReply {
   repeated RangeWatermark peer_range_watermarks = 9;
   // The clock of the answering node. Only that node reads it again.
   uint64 lease_clock_ms = 10;
+  // Copies that no owner has checked since this node started. They can't become
+  // the owner, but they still say how far their rows go.
+  repeated RangeWatermark unchecked_ranges = 11;
 }
 
 message SupervisorSignalMessage {

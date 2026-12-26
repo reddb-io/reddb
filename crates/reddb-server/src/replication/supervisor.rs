@@ -368,10 +368,31 @@ fn lease_clock_instant(clock_ms: u64) -> Option<Instant> {
     Some(start + Duration::from_millis(clock_ms.checked_sub(start_ms)?))
 }
 
+/// How far the rows of one copy go, for the choice of a new owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyPosition {
+    /// The epoch of its last row, `None` from an older node.
+    pub(crate) row_epoch: Option<u64>,
+    pub(crate) lsn: u64,
+    /// No owner has checked this copy since its node started.
+    pub(crate) unchecked: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PeerCopy {
+    term: u64,
+    /// The epoch of the range that the peer knows.
+    applied_epoch: u64,
+    pending_write: bool,
+    position: CopyPosition,
+}
+
 struct SupervisorTracker {
     leader_id: Option<String>,
     leader_addr: Option<String>,
     is_control_leader: bool,
+    /// When this node became the leader of the cluster.
+    leader_since: Option<Instant>,
     last_leader_contact: Instant,
     lease_deadline: Option<Instant>,
     cluster_lease_deadline: Option<Instant>,
@@ -381,7 +402,7 @@ struct SupervisorTracker {
     peer_lease_clock: HashMap<String, u64>,
     heartbeat_seq: u64,
     peer_heartbeat_seq: HashMap<String, u64>,
-    peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
+    peer_copies: HashMap<(String, String, u64), PeerCopy>,
     peer_watermark_requested_at: HashMap<String, Instant>,
     /// Per-peer acknowledged control-plane log progress on the leader:
     /// `peer_id -> (term, matched_last_index)`. Cleared on term/leadership
@@ -509,18 +530,23 @@ impl SupervisorTracker {
         }
         self.peer_watermark_requested_at
             .insert(peer.to_owned(), requested_at);
-        self.peer_range_watermarks
-            .retain(|(id, _, _), _| id != peer);
+        self.peer_copies.retain(|(id, _, _), _| id != peer);
         if reply.accepted && reply.peer_id == peer && reply.peer_term == term {
-            for wm in &reply.peer_range_watermarks {
-                self.peer_range_watermarks.insert(
+            let checked = reply.peer_range_watermarks.iter().map(|wm| (wm, false));
+            let unchecked = reply.unchecked_ranges.iter().map(|wm| (wm, true));
+            for (wm, unchecked) in checked.chain(unchecked) {
+                self.peer_copies.insert(
                     (peer.to_owned(), wm.collection.clone(), wm.range_id),
-                    (
-                        wm.applied_term,
-                        wm.applied_lsn,
-                        wm.applied_epoch,
-                        wm.pending_write,
-                    ),
+                    PeerCopy {
+                        term: wm.applied_term,
+                        applied_epoch: wm.applied_epoch,
+                        pending_write: wm.pending_write,
+                        position: CopyPosition {
+                            row_epoch: wm.row_epoch,
+                            lsn: wm.applied_lsn,
+                            unchecked,
+                        },
+                    },
                 );
             }
         }
@@ -654,16 +680,20 @@ impl SupervisorNode {
                 }
             };
         let now = Instant::now();
-        let initial_cluster_lease =
-            if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
-                Some(
-                    now + Duration::from_millis(
-                        config.lease_window_ms.max(config.lease_safety_margin_ms),
-                    ),
-                )
-            } else {
-                None
-            };
+        // Only a cluster without any decision starts with a lease. A node that
+        // comes back may have been replaced and waits for the leader.
+        let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster
+            && inventory_id.is_none()
+            && matches!(control_log.last_index(), Ok(0))
+        {
+            Some(
+                now + Duration::from_millis(
+                    config.lease_window_ms.max(config.lease_safety_margin_ms),
+                ),
+            )
+        } else {
+            None
+        };
         let mut initial_peer_seen = HashMap::new();
         for peer in &config.peers {
             if peer.id != config.node_id {
@@ -688,6 +718,7 @@ impl SupervisorNode {
                 leader_id: initial_leader_id,
                 leader_addr: initial_leader_addr,
                 is_control_leader,
+                leader_since: is_control_leader.then_some(now),
                 last_leader_contact: now,
                 lease_deadline: None,
                 cluster_lease_deadline: initial_cluster_lease,
@@ -696,7 +727,7 @@ impl SupervisorNode {
                 peer_lease_clock: HashMap::new(),
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
-                peer_range_watermarks: HashMap::new(),
+                peer_copies: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
                 peer_control_match_index: HashMap::new(),
                 peer_delta_rejects: HashMap::new(),
@@ -765,6 +796,7 @@ impl SupervisorNode {
                 leader_id: None,
                 leader_addr: None,
                 is_control_leader: false,
+                leader_since: None,
                 last_leader_contact: Instant::now(),
                 lease_deadline: None,
                 cluster_lease_deadline: None,
@@ -773,7 +805,7 @@ impl SupervisorNode {
                 peer_lease_clock: HashMap::new(),
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
-                peer_range_watermarks: HashMap::new(),
+                peer_copies: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
                 peer_control_match_index: HashMap::new(),
                 peer_delta_rejects: HashMap::new(),
@@ -898,8 +930,15 @@ impl SupervisorNode {
         self.tracker.lock().leader_addr.clone()
     }
 
+    /// A cluster of one server. Nobody else can own its ranges, and it has no
+    /// loop that would renew a lease.
+    fn is_alone(&self) -> bool {
+        let other = |peer: &SupervisorPeer| peer.id != self.config.node_id;
+        !self.config.peers.iter().any(other) && !self.dynamic_peers.lock().iter().any(other)
+    }
+
     pub fn has_valid_cluster_lease(&self) -> bool {
-        if self.config.peers.is_empty() || !self.config.self_fence_on_quorum_loss {
+        if !self.config.self_fence_on_quorum_loss || self.is_alone() {
             return true;
         }
         self.tracker
@@ -908,12 +947,27 @@ impl SupervisorNode {
             .is_some_and(|deadline| Instant::now() < deadline)
     }
 
+    /// Whether a write of `term` that the copies have stored may be confirmed
+    /// now. The lease of a later leader says nothing about it: in between,
+    /// another node may have been the owner.
+    pub(crate) fn may_confirm(&self, term: u64) -> bool {
+        if !self.config.self_fence_on_quorum_loss || self.is_alone() {
+            return true;
+        }
+        let tracker = self.tracker.lock();
+        tracker
+            .cluster_lease_deadline
+            .is_some_and(|deadline| Instant::now() < deadline)
+            && self.adopted_term().is_none_or(|now| now <= term)
+    }
+
     pub fn peer_range_watermarks(&self) -> HashMap<(String, String, u64), (u64, u64)> {
         self.tracker
             .lock()
-            .peer_range_watermarks
+            .peer_copies
             .iter()
-            .map(|(key, &(term, lsn, ..))| (key.clone(), (term, lsn)))
+            .filter(|(_, copy)| !copy.position.unchecked)
+            .map(|(key, copy)| (key.clone(), (copy.term, copy.position.lsn)))
             .collect()
     }
 
@@ -932,9 +986,9 @@ impl SupervisorNode {
             .get(peer)
             .is_some_and(|t| t.elapsed() <= max_age)
             && tracker
-                .peer_range_watermarks
+                .peer_copies
                 .get(&(peer.to_owned(), collection.to_owned(), range_id))
-                .is_some_and(|&(_, _, _, pending)| pending)
+                .is_some_and(|copy| copy.pending_write)
     }
 
     pub(crate) fn peer_promotion_watermark(
@@ -949,12 +1003,88 @@ impl SupervisorNode {
         if tracker.peer_watermark_requested_at.get(peer)?.elapsed() > max_age {
             return None;
         }
-        let &(term, lsn, applied_epoch, _) = tracker.peer_range_watermarks.get(&(
-            peer.to_owned(),
-            collection.to_owned(),
-            range_id,
-        ))?;
-        (applied_epoch == epoch).then_some((term.max(1), lsn))
+        let copy = tracker
+            .peer_copies
+            .get(&(peer.to_owned(), collection.to_owned(), range_id))?;
+        (copy.applied_epoch == epoch && !copy.position.unchecked)
+            .then_some((copy.term.max(1), copy.position.lsn))
+    }
+
+    /// From when on the silent `owner` has confirmed its last write, as long as
+    /// this node leads. Only what a copy says after that counts for a takeover.
+    pub(crate) fn last_lease_end(&self, owner: &str, silence: Duration) -> Option<Instant> {
+        let tracker = self.tracker.lock();
+        if !tracker.is_control_leader {
+            return None;
+        }
+        let silence = silence.max(Duration::from_millis(self.config.lease_window_ms));
+        let seen = tracker.peer_last_seen.get(owner).map(|at| *at + silence);
+        // The leader before this one had its own lease from a majority, which
+        // answered it for the last time before it elected this node. While that
+        // lease lasted, it could still renew the leases of members that this
+        // node does not reach. Only the silence of the former leader itself is
+        // known from before the election.
+        let elected = tracker.leader_since.map(|at| {
+            let seen = tracker.peer_last_seen.get(owner);
+            let mut lease_ms = self.config.lease_safety_margin_ms;
+            if seen.is_none_or(|seen| *seen >= at) {
+                lease_ms += self.config.lease_window_ms;
+            }
+            at + Duration::from_millis(lease_ms)
+        });
+        seen.max(elected)
+    }
+
+    /// What `peer` said about its copy when it was asked at `asked_from` or later.
+    pub(crate) fn peer_copy_position(
+        &self,
+        peer: &str,
+        collection: &str,
+        range_id: u64,
+        epoch: u64,
+        asked_from: Instant,
+    ) -> Option<CopyPosition> {
+        let tracker = self.tracker.lock();
+        if *tracker.peer_watermark_requested_at.get(peer)? < asked_from {
+            return None;
+        }
+        let copy = tracker
+            .peer_copies
+            .get(&(peer.to_owned(), collection.to_owned(), range_id))?;
+        (copy.applied_epoch == epoch).then_some(copy.position)
+    }
+
+    /// Decisions in the log of this node that are not committed.
+    pub(crate) fn open_decisions(&self) -> Vec<DurableControlPlaneEntry> {
+        match self.control_log().summary() {
+            Ok((commit, last, _)) if last > commit => self
+                .control_log()
+                .entries_after(commit)
+                .map(|(_, _, open)| open)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Owners that get no lease, because a takeover may have replaced them.
+    fn owners_being_replaced(&self) -> std::collections::BTreeSet<String> {
+        self.cluster_coordinator()
+            .map(|coord| coord.owners_being_replaced())
+            .unwrap_or_default()
+    }
+
+    /// A decision that did not reach a majority at once, or that a former
+    /// leader left behind, may still be committed with the next one. Finish it.
+    pub(crate) async fn finish_open_decision(self: &Arc<Self>, seen: &mut Option<u64>) {
+        let last = self.open_decisions().pop();
+        let index = last.as_ref().map(|entry| entry.index);
+        // The first time, its proposal may still be on its way.
+        if std::mem::replace(seen, index) != index {
+            return;
+        }
+        if let Some(entry) = last.filter(|entry| entry.term == self.current_term()) {
+            self.confirm_control_leadership(&entry).await;
+        }
     }
 
     pub fn recently_seen_peers(&self, max_age: Duration) -> HashSet<String> {
@@ -1099,6 +1229,16 @@ impl SupervisorNode {
         }
     }
 
+    /// The term of a data node without a look at the disk.
+    fn adopted_term(&self) -> Option<u64> {
+        match &self.profile {
+            SupervisorProfileInner::Data { runtime, .. } => {
+                Some(runtime.current_replication_term())
+            }
+            SupervisorProfileInner::Witness { .. } => None,
+        }
+    }
+
     fn adopt_term(&self, new_term: u64) -> Result<u64, String> {
         let adopted = match &self.profile {
             SupervisorProfileInner::Data { runtime, .. } => {
@@ -1239,7 +1379,7 @@ impl SupervisorNode {
         tracker.commit_watermark_cache
     }
 
-    fn control_log(&self) -> &FileControlPlaneLog {
+    pub(crate) fn control_log(&self) -> &FileControlPlaneLog {
         match &self.profile {
             SupervisorProfileInner::Data { control_log, .. }
             | SupervisorProfileInner::Witness { control_log, .. } => control_log,
@@ -1720,14 +1860,23 @@ impl SupervisorNode {
         drop(ballot);
 
         // Materialize newly committed cluster catalog updates immediately.
-        let peer_range_watermarks = if let Some(coord) = self.cluster_coordinator() {
-            // Replication just refreshed the cached commit index. No second
-            // disk read or JSON decode when the catalog is already current.
-            coord.sync_from_supervisor_log();
-            coord.local_range_watermarks_proto()
-        } else {
-            Vec::new()
-        };
+        let (peer_range_watermarks, unchecked_ranges) =
+            if let Some(coord) = self.cluster_coordinator() {
+                // Replication just refreshed the cached commit index. No second
+                // disk read or JSON decode when the catalog is already current.
+                coord.sync_from_supervisor_log();
+                (
+                    coord.local_range_watermarks_proto(),
+                    coord.unchecked_copies_proto(),
+                )
+            } else {
+                Default::default()
+            };
+        // Without the last decisions this node may not know its successor.
+        let knows_decisions = self
+            .control_log()
+            .summary()
+            .is_ok_and(|(commit, ..)| commit >= req.control_plane_commit_index);
 
         // Catalog publication may outlive this term. Never restore the old
         // leader's lease after a concurrent vote.
@@ -1743,6 +1892,17 @@ impl SupervisorNode {
         let now = Instant::now();
         {
             let mut tracker = self.tracker.lock();
+            // Another call may have brought a newer leader in the meantime.
+            if self.config.mode == SupervisorMode::ShardedCluster
+                && self.adopted_term().is_some_and(|term| term > req.term)
+            {
+                drop(tracker);
+                return SupervisorHeartbeatReply {
+                    peer_term: self.current_term(),
+                    peer_id: self.config.node_id.clone(),
+                    ..Default::default()
+                };
+            }
             tracker.last_leader_contact = now;
             if !req.leader_id.is_empty() {
                 if req.leader_id != self.config.node_id {
@@ -1764,7 +1924,7 @@ impl SupervisorNode {
             if req.lease_duration_ms > 0 {
                 let deadline = now + Duration::from_millis(req.lease_duration_ms);
                 tracker.lease_deadline = Some(deadline);
-                if self.config.mode == SupervisorMode::ShardedCluster {
+                if self.config.mode == SupervisorMode::ShardedCluster && knows_decisions {
                     // The leader counts this node's silence from the last answer
                     // that it got, so the right to write starts when this node
                     // sent that answer. The leader returns the answer's number,
@@ -1826,6 +1986,7 @@ impl SupervisorNode {
             known_leader_addr: req.leader_addr,
             peer_range_watermarks,
             lease_clock_ms: lease_clock_ms(),
+            unchecked_ranges,
         }
     }
 
@@ -1869,6 +2030,16 @@ impl SupervisorNode {
     pub async fn handle_propose_control_plane_entry(
         self: &Arc<Self>,
         req: SupervisorControlPlaneProposal,
+    ) -> SupervisorControlPlaneReply {
+        self.propose_in_term(req, None).await
+    }
+
+    /// A proposal that rests on what this leader saw in `only_term` is worth
+    /// nothing in another term, and must not go to another leader.
+    pub(crate) async fn propose_in_term(
+        self: &Arc<Self>,
+        req: SupervisorControlPlaneProposal,
+        only_term: Option<u64>,
     ) -> SupervisorControlPlaneReply {
         let SupervisorProfileInner::Data { .. } = &self.profile else {
             let tracker = self.tracker.lock();
@@ -1931,6 +2102,13 @@ impl SupervisorNode {
             _ => None,
         };
         let term = self.current_term();
+        if only_term.is_some_and(|only| only != term) {
+            return SupervisorControlPlaneReply {
+                term,
+                error: "not leader in the term of the proposal".into(),
+                ..Default::default()
+            };
+        }
         let entry = match self.control_log().append(term, kind, req.payload) {
             Ok(e) => e,
             Err(err) => {
@@ -2323,6 +2501,7 @@ impl SupervisorNode {
         let mut predecessor: Option<(String, Instant, u64)> = None;
         let mut prepared_contact = None;
         let mut preparation: Option<tokio::task::JoinHandle<()>> = None;
+        let mut open_decision = None;
 
         while !self.shutdown.load(Ordering::Acquire) {
             let started = Instant::now();
@@ -2343,7 +2522,8 @@ impl SupervisorNode {
                             }
                         }
                         let deadline =
-                            now + Duration::from_millis(self.config.lease_safety_margin_ms);
+                            started + Duration::from_millis(self.config.lease_safety_margin_ms);
+                        let replaced = self.owners_being_replaced();
                         {
                             let _ballot = self
                                 .inventory_id
@@ -2354,10 +2534,13 @@ impl SupervisorNode {
                             }
                             let mut tracker = self.tracker.lock();
                             tracker.lease_deadline = Some(deadline);
-                            tracker.cluster_lease_deadline = Some(deadline);
+                            if !replaced.contains(&self.config.node_id) {
+                                tracker.cluster_lease_deadline = Some(deadline);
+                            }
                             tracker.leader_id = Some(self.config.node_id.clone());
                             tracker.leader_addr = Some(self.config.advertise_addr.clone());
                         }
+                        self.finish_open_decision(&mut open_decision).await;
                         // Check for unreachable data members and trigger automatic
                         // per-range hot-mirror failover.
                         if let Some(coord) = self.cluster_coordinator() {
@@ -2791,6 +2974,12 @@ impl SupervisorNode {
             self.config.lease_window_ms
         };
 
+        let replaced = if in_cluster {
+            self.owners_being_replaced()
+        } else {
+            Default::default()
+        };
+
         let peers = self.remote_peers();
         // Raft §5.6: a single dead or slow peer must never stall leader lease
         // renewal past `quorum_grace`, YET a restarting or cross-AZ peer doing
@@ -2811,7 +3000,11 @@ impl SupervisorNode {
                 term,
                 watermark,
                 head_lsn,
-                lease_duration_ms,
+                if replaced.contains(&peer.id) {
+                    0
+                } else {
+                    lease_duration_ms
+                },
                 cp_commit_index,
                 cp_last_index,
                 &mut full_entries_cache,
@@ -2918,9 +3111,16 @@ impl SupervisorNode {
                         if activating {
                             continue;
                         }
-                        let deadline = Instant::now()
-                            + Duration::from_millis(self.config.lease_safety_margin_ms);
-                        if self.config.mode == SupervisorMode::ShardedCluster {
+                        // The voters may elect another leader from the moment
+                        // of their answers, however long these took.
+                        let from = if in_cluster {
+                            requested_at
+                        } else {
+                            Instant::now()
+                        };
+                        let deadline =
+                            from + Duration::from_millis(self.config.lease_safety_margin_ms);
+                        if in_cluster {
                             let _ballot = self
                                 .inventory_id
                                 .as_ref()
@@ -2932,7 +3132,9 @@ impl SupervisorNode {
                             }
                             let mut tracker = self.tracker.lock();
                             tracker.lease_deadline = Some(deadline);
-                            tracker.cluster_lease_deadline = Some(deadline);
+                            if !replaced.contains(&self.config.node_id) {
+                                tracker.cluster_lease_deadline = Some(deadline);
+                            }
                         } else if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
                             if matches!(runtime.replication_role(), ReplicationRole::Primary)
                                 && self.config.self_fence_on_quorum_loss
@@ -3856,18 +4058,22 @@ impl ElectionTransport for GrpcElectionTransport {
             if self.node.current_term() != new_term || self.node.is_stopped() {
                 return;
             }
+            let replaced = self.node.owners_being_replaced();
             let now = Instant::now();
             let mut tracker = self.node.tracker.lock();
             tracker.is_control_leader = true;
+            tracker.leader_since = Some(now);
             tracker.reset_control_sync_for_term(new_term);
             tracker.leader_id = Some(self.node.config.node_id.clone());
             tracker.leader_addr = Some(self.node.config.advertise_addr.clone());
             tracker.lease_deadline = Some(deadline);
-            tracker.cluster_lease_deadline = Some(deadline);
+            if !replaced.contains(&self.node.config.node_id) {
+                tracker.cluster_lease_deadline = Some(deadline);
+            }
             tracker.ownership_epoch = tracker.ownership_epoch.saturating_add(1);
             // Only the leader polls all peers. Time spent as a follower must
             // not count towards the new leader's unreachable-peer deadline.
-            tracker.peer_range_watermarks.clear();
+            tracker.peer_copies.clear();
             for peer in self.node.remote_peers() {
                 tracker
                     .peer_watermark_requested_at
@@ -4834,6 +5040,77 @@ mod tests {
         // A leader that doesn't know the clock yet.
         node.tracker.lock().cluster_lease_deadline = None;
         assert!(may_write_after(None).0);
+
+        // A decision that this node doesn't have may name another owner.
+        node.tracker.lock().cluster_lease_deadline = None;
+        let answer = node.handle_heartbeat(SupervisorHeartbeatRequest {
+            leader_id: "b".into(),
+            term: 1,
+            lease_duration_ms: 2_000,
+            control_plane_commit_index: 3,
+            ..Default::default()
+        });
+        assert!(answer.accepted && !node.has_valid_cluster_lease());
+    }
+
+    #[test]
+    fn the_lease_of_a_new_leader_confirms_no_older_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("a.rdb"))).unwrap();
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            ["b", "c"]
+                .map(|id| SupervisorPeer::data(id, &format!("http://{id}:5001")))
+                .to_vec(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data(runtime, cfg);
+        let lead = |leader: &str, term| {
+            let answer = node.handle_heartbeat(SupervisorHeartbeatRequest {
+                leader_id: leader.into(),
+                term,
+                lease_duration_ms: 2_000,
+                ..Default::default()
+            });
+            assert!(answer.accepted);
+            node.tracker.lock().cluster_lease_deadline =
+                Some(Instant::now() + Duration::from_secs(60));
+        };
+        lead("b", 2);
+        assert!(node.may_confirm(2));
+        lead("c", 3);
+        assert!(node.has_valid_cluster_lease());
+        assert!(!node.may_confirm(2));
+        assert!(node.may_confirm(3));
+        node.tracker.lock().cluster_lease_deadline = None;
+        assert!(!node.may_confirm(3));
+    }
+
+    #[test]
+    fn a_node_that_comes_back_waits_for_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("a.rdb"))).unwrap();
+        let start = || {
+            let cfg = SupervisorConfig::from_failover_profile(
+                "a",
+                "http://a:5001",
+                vec![SupervisorPeer::data("b", "http://b:5001")],
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data(runtime.clone(), cfg)
+        };
+        let first = start();
+        assert!(first.has_valid_cluster_lease(), "a new cluster");
+        first
+            .control_log()
+            .append(1, DurableControlPlaneKind::LeaderConfiguration, vec![1])
+            .unwrap();
+        assert!(!start().has_valid_cluster_lease());
     }
 
     #[test]
@@ -4857,6 +5134,7 @@ mod tests {
                 applied_term: 7,
                 applied_lsn: 20,
                 pending_write: true,
+                row_epoch: Some(2),
             }],
             ..Default::default()
         };
