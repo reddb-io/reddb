@@ -281,6 +281,17 @@ pub(super) fn scan_runtime_table_source_records_matching(
     table: &str,
     offset: usize,
     limit: usize,
+    matches: impl FnMut(&UnifiedRecord) -> RedDBResult<bool>,
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    scan_matching_in_range(db, table, offset, limit, None, matches)
+}
+
+pub(super) fn scan_matching_in_range(
+    db: &RedDB,
+    table: &str,
+    offset: usize,
+    limit: usize,
+    times: Option<&super::impl_timeseries::PointTimes>,
     mut matches: impl FnMut(&UnifiedRecord) -> RedDBResult<bool>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let store = db.store();
@@ -299,7 +310,9 @@ pub(super) fn scan_runtime_table_source_records_matching(
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
         |entity| {
-            if !db.entity_visible_at_read(table, entity) {
+            if times.is_some_and(|range| range.leave_out(entity))
+                || !db.entity_visible_at_read(table, entity)
+            {
                 return Ok(true);
             }
             let hydrated = stored.read(entity);

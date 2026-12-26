@@ -4856,6 +4856,25 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 scan_cap.unwrap_or(usize::MAX),
             );
         }
+        if let Some(filter) = effective_filter.as_ref() {
+            let table = context.table_name;
+            let times = PointTimes::of(Some(filter), &[table, context.table_alias]);
+            if times.bounded()
+                && db.collection_contract(table).is_some_and(|contract| {
+                    contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES
+                })
+                && !crate::runtime::masking::active_table_has_masking(table)
+            {
+                return super::super::record_search::scan_matching_in_range(
+                    db,
+                    table,
+                    0,
+                    usize::MAX,
+                    Some(&times),
+                    |_| Ok(true),
+                );
+            }
+        }
         scan_runtime_table_source_records_limited(db, context.query.table.as_str(), scan_cap)
     }
     fn try_filter_lookup(&self) -> RedDBResult<Option<Vec<UnifiedRecord>>> {

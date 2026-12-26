@@ -15,6 +15,10 @@ impl PointTimes {
         Self(filter.and_then(|filter| point_time_bounds(filter, table_names)))
     }
 
+    pub(crate) fn bounded(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// True for a point that cannot satisfy the condition, whatever its tags
     /// are. Never for a row of another kind.
     #[inline]
@@ -88,11 +92,18 @@ mod tests {
                 format!(
                     "SELECT value AS n FROM seen WHERE tags.host = 'h3' AND timestamp >= {from}"
                 ),
-                14,
+                (1_900..2_000).filter(|point| point % 7 == 3).count(),
             ),
             (
                 format!("SELECT s.value AS n FROM seen AS s WHERE s.timestamp >= {from}"),
                 100,
+            ),
+            (
+                format!(
+                    "SELECT timestamp AS ts, value AS n, tags FROM seen WHERE metric = 'people' \
+                     AND tags.host = 'h3' AND timestamp >= {from} ORDER BY timestamp DESC LIMIT 12000"
+                ),
+                (1_900..2_000).filter(|point| point % 7 == 3).count(),
             ),
             (
                 format!(
