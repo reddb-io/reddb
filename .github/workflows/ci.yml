@@ -1055,6 +1055,16 @@ jobs:
         # every run.
         run: cargo nextest run --locked --test grouped_chaos_drill_persistence --no-fail-fast
 
+  kill-check:
+    name: Kill Check
+    # After the test suite, also when a test in it failed.
+    if: ${{ !cancelled() && !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true' && (github.event_name == 'schedule' || inputs.full_ci)) && (needs.platforms.outputs.linux_x64 == 'true')) }}
+    needs:
+      - gate
+      - tests
+      - platforms
+    uses: ./.github/workflows/kill-check.yml
+
   chaos-floci:
     # PLAN.md Phase 8.4 — chaos suite against an S3-compatible
     # backend (Floci) so the LocalBackend coverage doesn't mask
@@ -1299,7 +1309,7 @@ jobs:
 
   nightly-report:
     name: Open an issue when the night is red
-    needs: [gate, platforms, serialization-lint, version-integrity, contract-matrix, driver-wire-conformance, docs-matrix, helm-chart, afk-validation-sidecar, quality, serverless-wal-archive, rql-conformance, drivers-python-build, drivers-node, client-size-budget, test-shards, tests, chaos]
+    needs: [gate, platforms, serialization-lint, version-integrity, contract-matrix, driver-wire-conformance, docs-matrix, helm-chart, afk-validation-sidecar, quality, serverless-wal-archive, rql-conformance, drivers-python-build, drivers-node, client-size-budget, test-shards, tests, chaos, kill-check]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
