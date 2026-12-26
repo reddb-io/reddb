@@ -444,6 +444,15 @@ impl Cluster {
         node: usize,
         columns: &'static str,
     ) -> RedDBResult<crate::runtime::OwnedQueryResult> {
+        self.start_client_read(node, columns, None).await.unwrap()
+    }
+
+    fn start_client_read(
+        &self,
+        node: usize,
+        columns: &'static str,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> tokio::task::JoinHandle<RedDBResult<crate::runtime::OwnedQueryResult>> {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
         let runtime = self.runtimes[node].clone();
         tokio::task::spawn_blocking(move || {
@@ -451,11 +460,13 @@ impl Cluster {
             // Ok(None) from the router runs the query locally. Replacing that
             // result with an error would hide a successful but empty read.
             let prepared = PreparedRegistry::new();
-            QueryRequestExecutor::new(&runtime, &prepared)
-                .execute(QueryRequest::sql(sql, Vec::new()))
+            let executor = QueryRequestExecutor::new(&runtime, &prepared);
+            let request = QueryRequest::sql(sql, Vec::new());
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            executor.execute(request)
         })
-        .await
-        .unwrap()
     }
 
     /// A client at this node repeats its write until one is confirmed. The
@@ -856,7 +867,15 @@ async fn seed_recovery_rows(cluster: &Cluster, count: i64) -> RecoveryRows {
 }
 
 async fn check_recovery_read(cluster: &Cluster, node: usize, expected: &RecoveryRows) -> bool {
-    match cluster.client_read(node, "id, value").await {
+    recovery_reply(cluster.client_read(node, "id, value").await, node, expected)
+}
+
+fn recovery_reply(
+    reply: RedDBResult<crate::runtime::OwnedQueryResult>,
+    node: usize,
+    expected: &RecoveryRows,
+) -> bool {
+    match reply {
         Ok(result) => {
             let rows = recovery_rows(&result);
             assert_eq!(&rows, expected, "stale successful read at {}", NODES[node]);
@@ -2098,19 +2117,34 @@ async fn promote_second_member(cluster: &mut Cluster, expected: &mut RecoveryRow
     cluster.links[&(2, 0)].reset();
     assert!(!local_recovery_rows(cluster, 0).contains_key(&3));
     let promoted = ("n2".to_owned(), 2);
+    let original = ("n3".to_owned(), 1);
+    let mut served = false;
     for _ in 0..300 {
         let placement = cluster.owner_known_to(1);
         if placement == promoted {
-            first_recovery_read(cluster, 1, expected).await;
-            assert_eq!(cluster.owner_known_to(1), promoted);
-            assert_eq!(cluster.owner_known_to(0), promoted);
-            println!("n2 served the last confirmed row before n3 rejoined");
-            return;
+            if !served {
+                first_recovery_read(cluster, 1, expected).await;
+                assert_eq!(cluster.owner_known_to(1), promoted);
+                served = true;
+                println!("n2 served the last confirmed row before n3 rejoined");
+            }
+            // The two members can apply the same decision on different heartbeats.
+            let peer = cluster.owner_known_to(0);
+            if peer == promoted {
+                println!("n1 and n2 agree on n2 at epoch 2 before n3 rejoined");
+                return;
+            }
+            assert_eq!(peer, original, "unexpected placement on n1");
+        } else {
+            assert!(!served, "n2 lost ownership before n3 returned");
+            assert_eq!(placement, original, "unexpected promotion");
         }
-        assert_eq!(placement, ("n3".to_owned(), 1), "unexpected promotion");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("n2 did not take over: {:?}", cluster.owner());
+    panic!(
+        "takeover incomplete: n2 served={served}, n1 sees {:?}",
+        cluster.owner()
+    );
 }
 
 // A retained copy can already contain all the rows while it is still excluded
@@ -2153,6 +2187,39 @@ async fn verify_rejoined_range(cluster: &Cluster, expected: &RecoveryRows) {
     }
     let rows: [_; 3] = std::array::from_fn(|node| local_recovery_rows(cluster, node));
     panic!("did not converge: {placement:?}, copies={rows:?}, expected={expected:?}");
+}
+
+async fn read_across_reconnection(cluster: &Cluster, node: usize, expected: &RecoveryRows) {
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let mut read = cluster.start_client_read(node, "id, value", Some(started));
+    let dispatched = matches!(
+        tokio::time::timeout(Duration::from_secs(2), ready).await,
+        Ok(Ok(()))
+    );
+    // Borrow the handle. An elapsed observation window says nothing about
+    // the answer, and a second query could hide the first one's stale result.
+    let early = tokio::time::timeout(Duration::from_millis(250), &mut read).await;
+    let (phase, served) = match early {
+        Ok(reply) => {
+            let served = recovery_reply(reply.expect("isolated read task failed"), node, expected);
+            cluster.heal();
+            ("isolated", served)
+        }
+        Err(_) => {
+            println!("{} read still pending at reconnection", NODES[node]);
+            cluster.heal();
+            let reply = tokio::time::timeout(Duration::from_secs(30), read)
+                .await
+                .expect("isolated read unanswered after reconnection")
+                .expect("isolated read task failed");
+            ("after reconnection", recovery_reply(reply, node, expected))
+        }
+    };
+    assert!(
+        dispatched,
+        "could not establish read start during isolation"
+    );
+    println!("{} original read {phase}: served={served}", NODES[node]);
 }
 
 async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
@@ -2216,7 +2283,11 @@ async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
         Disk::Empty => assert!(restored.is_empty(), "unexpected rows: {restored:?}"),
     }
     println!("reopened {} rows={restored:?}", NODES[node]);
-    cluster.heal();
+    if disk == Disk::Kept {
+        cluster.heal();
+    } else {
+        read_across_reconnection(cluster, node, &expected).await;
+    }
     tokio::join!(
         first_recovery_read(cluster, 0, &expected),
         first_recovery_read(cluster, 1, &expected),
