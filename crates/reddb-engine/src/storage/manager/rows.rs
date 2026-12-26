@@ -48,6 +48,7 @@ impl SegmentManager {
 }
 
 impl<'a> Rows<'a> {
+    /// Order resident rows by ID. A disk-backed walk already merges by ID.
     pub fn in_id_order(mut self) -> Self {
         self.ordered = true;
         self
@@ -69,6 +70,8 @@ impl<'a> Rows<'a> {
         self.walk::<false>(|row, _| visit(&row))
     }
 
+    /// As in [Self::each], the visitor must not re-enter or mutate the collection
+    /// while a resident row is borrowed under its segment's read lock.
     pub fn each_with_metadata(
         self,
         mut visit: impl FnMut(&UnifiedEntity, Option<&Metadata>) -> bool,
@@ -76,6 +79,8 @@ impl<'a> Rows<'a> {
         self.walk::<true>(|row, metadata| visit(&row, metadata.as_ref()))
     }
 
+    /// The predicate can run under a segment read lock. Do not re-enter or
+    /// mutate the collection until this call has returned.
     pub fn collect(
         self,
         mut keep: impl FnMut(&UnifiedEntity) -> bool,
@@ -144,6 +149,7 @@ fn in_range(row: &UnifiedEntity, range: SealedTimeFilter<'_>) -> bool {
 }
 
 impl ResidentRows {
+    /// The visitor holds its segment's read lock and must not re-enter the collection.
     pub fn each(self, mut visit: impl FnMut(&UnifiedEntity) -> bool) {
         self.visit(|_, row| visit(row));
     }
