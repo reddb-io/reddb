@@ -503,7 +503,7 @@ fn mutation_memory_late_budget_denial_does_not_publish_earlier_chunks() {
         + runtime.index_store_ref().estimate_insert_growth(
             "growth",
             std::iter::once(fields.as_slice()),
-            false,
+            || false,
         );
     let headroom =
         runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();

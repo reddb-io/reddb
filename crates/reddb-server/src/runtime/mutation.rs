@@ -99,6 +99,18 @@ pub(crate) struct MutationEngine<'rt> {
     after_admission: Option<&'rt (dyn Fn() + Sync)>,
 }
 
+/// Whether the next insert may create the index of the `id` column. The index
+/// starts empty, so only for a table without any row: with rows in the table it
+/// would hide them from every `WHERE id = ...`. An insert doesn't build it from
+/// the rows either, all other writers would have to wait; `CREATE INDEX` does.
+/// Asked again under the exclusive lock, where no writer can add a row.
+pub(crate) fn may_create_id_index(store: &UnifiedStore, collection: &str) -> bool {
+    store.config().auto_index_id
+        && store
+            .get_collection(collection)
+            .is_none_or(|manager| manager.count() == 0)
+}
+
 pub(super) enum RowIndexTopologyGuard<'a> {
     Read(crate::runtime::lock_order::TopologyRead<'a>),
     Write(crate::runtime::lock_order::TopologyWrite<'a>),
@@ -106,8 +118,8 @@ pub(super) enum RowIndexTopologyGuard<'a> {
 
 impl<'a> RowIndexTopologyGuard<'a> {
     /// Exclusive if the insert has to create the index of the `id` column. A
-    /// caller that already holds the topology shared inserts without it, and
-    /// a later insert creates it.
+    /// caller that already holds the topology shared inserts without it; the
+    /// table then has rows and stays without this index.
     pub(super) fn for_insert(
         topology: &'a crate::runtime::lock_order::CollectionTopology,
         needs_id_index: impl Fn() -> bool,
@@ -275,7 +287,7 @@ impl<'rt> MutationEngine<'rt> {
                     self.runtime.index_store_ref().needs_auto_id_index(
                         &collection,
                         &row.fields,
-                        self.store.config().auto_index_id,
+                        || may_create_id_index(&self.store, &collection),
                     )
                 })
             });
@@ -465,12 +477,9 @@ impl<'rt> MutationEngine<'rt> {
         let index_growth_bytes = self
             .runtime
             .index_store_ref()
-            .estimate_columnar_insert_growth(
-                &collection,
-                &schema,
-                &rows,
-                self.store.config().auto_index_id,
-            );
+            .estimate_columnar_insert_growth(&collection, &schema, &rows, || {
+                may_create_id_index(&self.store, &collection)
+            });
         let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
         self.runtime.check_memory_line(&collection, growth_bytes)?;
         let _reservation = self.runtime.admit_non_evictable_growth_lazy(
@@ -964,7 +973,7 @@ impl<'rt> MutationEngine<'rt> {
         let index_growth_bytes = self.runtime.index_store_ref().estimate_insert_growth(
             &collection,
             rows.iter().map(|row| row.fields.as_slice()),
-            self.store.config().auto_index_id,
+            || may_create_id_index(&self.store, &collection),
         );
         let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
         self.runtime.check_memory_line(&collection, growth_bytes)?;
@@ -1742,12 +1751,14 @@ impl<'rt> MutationEngine<'rt> {
     //
     // Opt-out: set `UnifiedStoreConfig::auto_index_id = false`.
     //
-    // Build cost is zero entities here — the hook fires before the
-    // first row is indexed, so the standard
+    // Build cost is zero entities here — the hook fires only for a
+    // table without rows (`may_create_id_index`), so the standard
     // `index_entity_insert{,_batch}` call that follows populates it.
     fn maybe_auto_index_id(&self, collection: &str, fields: &[(String, Value)]) {
         let index_store = self.runtime.index_store_ref();
-        if !index_store.needs_auto_id_index(collection, fields, self.store.config().auto_index_id) {
+        if !index_store.needs_auto_id_index(collection, fields, || {
+            may_create_id_index(&self.store, collection)
+        }) {
             return;
         }
         self.create_auto_id_index(collection);
@@ -1756,7 +1767,9 @@ impl<'rt> MutationEngine<'rt> {
     fn needs_auto_id_index(&self, collection: &str, schema: &[String]) -> bool {
         self.runtime
             .index_store_ref()
-            .needs_auto_id_index_for_schema(collection, schema, self.store.config().auto_index_id)
+            .needs_auto_id_index_for_schema(collection, schema, || {
+                may_create_id_index(&self.store, collection)
+            })
     }
 
     fn create_auto_id_index(&self, collection: &str) {
@@ -1764,8 +1777,8 @@ impl<'rt> MutationEngine<'rt> {
         let columns = vec!["id".to_string()];
         // Build with no entities — the caller's per-row index pass
         // (`index_entity_insert` for single, `index_entity_insert_batch`
-        // for batch) is what populates the index. We cannot back-fill
-        // here because the rows haven't reached the segment yet.
+        // for batch) is what populates the index. The table has no rows
+        // yet, see `may_create_id_index`.
         if let Err(err) = index_store.create_index(
             "idx_id",
             collection,

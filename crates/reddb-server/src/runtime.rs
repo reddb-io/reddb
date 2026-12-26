@@ -2239,6 +2239,8 @@ mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
+#[cfg(test)]
+mod id_index_tests;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;

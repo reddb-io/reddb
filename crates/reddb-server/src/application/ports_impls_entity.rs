@@ -3856,11 +3856,9 @@ impl RedDBRuntime {
         if unique_indexes.len() != 1
             || unique_indexes[0].columns.len() != 1
             || !unique_indexes[0].columns[0].eq_ignore_ascii_case(&pk_rule.columns[0])
-            || idx_store.needs_auto_id_index_for_schema(
-                collection,
-                column_names,
-                store.config().auto_index_id,
-            )
+            || idx_store.needs_auto_id_index_for_schema(collection, column_names, || {
+                crate::runtime::mutation::may_create_id_index(&store, collection)
+            })
         {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
@@ -4128,12 +4126,10 @@ impl RedDBRuntime {
 
         let growth_bytes =
             crate::runtime::memory_admission::estimate_columnar_rows_growth(column_names, &rows);
-        let index_growth_bytes = idx_store.estimate_columnar_insert_growth(
-            collection,
-            column_names,
-            &rows,
-            store.config().auto_index_id,
-        );
+        let index_growth_bytes =
+            idx_store.estimate_columnar_insert_growth(collection, column_names, &rows, || {
+                crate::runtime::mutation::may_create_id_index(&store, collection)
+            });
         let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
         self.check_memory_line(collection, growth_bytes)?;
         let _reservation = self.admit_non_evictable_growth_lazy(
@@ -4263,11 +4259,9 @@ impl RedDBRuntime {
                 || self.needs_constraint_publication(collection)
                 || manager.column_schema_epoch() != schema_epoch
                 || idx_store.hash.topology_generation() != pk_hash_gen
-                || idx_store.needs_auto_id_index_for_schema(
-                    collection,
-                    column_names,
-                    store.config().auto_index_id,
-                )
+                || idx_store.needs_auto_id_index_for_schema(collection, column_names, || {
+                    crate::runtime::mutation::may_create_id_index(&store, collection)
+                })
                 || (is_primary && !self.can_fuse_autocommit_primary_insert());
             if drifted
                 || pk_hash_index.any_key_present_packed_with_precheck(
@@ -4535,7 +4529,12 @@ impl RedDBRuntime {
                             && !self.index_store_ref().needs_auto_id_index_for_schema(
                                 &plan.table,
                                 &plan.column_names,
-                                db.store().config().auto_index_id,
+                                || {
+                                    crate::runtime::mutation::may_create_id_index(
+                                        &db.store(),
+                                        &plan.table,
+                                    )
+                                },
                             );
                         if still_valid {
                             let pk_ref = row_slot
