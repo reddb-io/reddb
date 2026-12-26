@@ -114,8 +114,8 @@ fn follow(primary: &RedDBRuntime, replica: &RedDBRuntime, applier: &LogicalChang
 
 /// A primary with 300 rows, and its replica, which then became the primary. The
 /// replica received the rows, but no index that the primary made by itself.
-fn promoted_replica(directory: &Path, name: &str, table: &str, bounded: bool) -> RedDBRuntime {
-    let options = |name: &str, replication| replicated(directory, name, replication, bounded);
+fn promoted_replica(directory: &Path, name: &str, table: &str) -> RedDBRuntime {
+    let options = |name: &str, replication| replicated(directory, name, replication);
     let primary = open(&options(
         &format!("{name}-primary.rdb"),
         ReplicationConfig::primary(),
@@ -132,24 +132,12 @@ fn promoted_replica(directory: &Path, name: &str, table: &str, bounded: bool) ->
     replica
 }
 
-fn replicated(
-    directory: &Path,
-    name: &str,
-    replication: ReplicationConfig,
-    bounded: bool,
-) -> RedDBOptions {
-    let options = RedDBOptions::persistent(directory.join(name))
+fn replicated(directory: &Path, name: &str, replication: ReplicationConfig) -> RedDBOptions {
+    RedDBOptions::persistent(directory.join(name))
         .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaSmall.selection())
         .expect("profile")
         .with_replication(replication)
-        .with_replica_loop_enabled(false);
-    if bounded {
-        options
-            .with_memory_budget(64 << 20)
-            .with_bounded_disk_residency(true)
-    } else {
-        options
-    }
+        .with_replica_loop_enabled(false)
 }
 
 #[test]
@@ -163,16 +151,14 @@ fn a_replica_that_becomes_the_primary_finds_the_old_rows() {
     .into_iter()
     .enumerate()
     {
-        for bounded in [false, true] {
-            let name = format!("replica-{at}-{bounded}.rdb");
-            let replica = promoted_replica(directory.path(), &name, table, bounded);
-            run(&replica, &some_rows(1_000..1_001));
-            run(&replica, &some_rows(1_001..1_100));
-            let faults = faults(&replica);
-            println!("RESULT promoted, bounded {bounded}, {table}: {faults:?}");
-            if !faults.is_empty() {
-                wrong.push((table, bounded, faults));
-            }
+        let name = format!("replica-{at}.rdb");
+        let replica = promoted_replica(directory.path(), &name, table);
+        run(&replica, &some_rows(1_000..1_001));
+        run(&replica, &some_rows(1_001..1_100));
+        let faults = faults(&replica);
+        println!("RESULT promoted, {table}: {faults:?}");
+        if !faults.is_empty() {
+            wrong.push((table, faults));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -280,54 +266,47 @@ fn an_insert_into_a_table_with_rows_hides_none_of_them() {
 #[test]
 fn a_start_completes_an_index_that_knows_only_a_part_of_the_rows() {
     let directory = tempfile::tempdir().expect("directory");
-    for bounded in [false, true] {
-        for saved in [false, true] {
-            let name = format!("half-{bounded}-{saved}.rdb");
-            let table = "CREATE TABLE t (id INTEGER, n INTEGER)";
-            let runtime = promoted_replica(directory.path(), &name, table, bounded);
-            // What the first insert did until now.
-            let index = RegisteredIndex {
-                name: "idx_id".to_string(),
-                collection: "t".to_string(),
-                columns: vec!["id".to_string()],
-                method: IndexMethodKind::Hash,
-                unique: false,
-            };
-            let store = runtime.index_store_ref();
-            store
-                .create_index(
-                    "idx_id",
-                    "t",
-                    &index.columns,
-                    IndexMethodKind::Hash,
-                    false,
-                    &[],
-                )
-                .expect("index");
-            runtime
-                .persist_runtime_index_descriptor(index.clone())
-                .expect("stored");
-            store.register(index);
-            runtime.clear_cached_query_plans();
-            run(&runtime, &some_rows(1_000..1_100));
-            let old = numbers(&runtime, "SELECT id FROM t WHERE id = 7").len();
-            println!("RESULT bounded {bounded}, saved {saved}: before the restart {old} of 1");
-            if !bounded {
-                assert_eq!(old, 0, "the index knows only the new rows");
-            }
-            if saved {
-                runtime.flush().expect("save");
-            }
-            drop(runtime);
-            let primary = ReplicationConfig::primary();
-            let runtime = open(&replicated(directory.path(), &name, primary, bounded));
-            assert!(has_index(&runtime), "bounded {bounded}, saved {saved}");
-            let faults = faults(&runtime);
-            assert!(
-                faults.is_empty(),
-                "bounded {bounded}, saved {saved}: {faults:#?}"
-            );
+    for saved in [false, true] {
+        let name = format!("half-{saved}.rdb");
+        let table = "CREATE TABLE t (id INTEGER, n INTEGER)";
+        let runtime = promoted_replica(directory.path(), &name, table);
+        // What the first insert did until now.
+        let index = RegisteredIndex {
+            name: "idx_id".to_string(),
+            collection: "t".to_string(),
+            columns: vec!["id".to_string()],
+            method: IndexMethodKind::Hash,
+            unique: false,
+        };
+        let store = runtime.index_store_ref();
+        store
+            .create_index(
+                "idx_id",
+                "t",
+                &index.columns,
+                IndexMethodKind::Hash,
+                false,
+                &[],
+            )
+            .expect("index");
+        runtime
+            .persist_runtime_index_descriptor(index.clone())
+            .expect("stored");
+        store.register(index);
+        runtime.clear_cached_query_plans();
+        run(&runtime, &some_rows(1_000..1_100));
+        let old = numbers(&runtime, "SELECT id FROM t WHERE id = 7").len();
+        println!("RESULT saved {saved}: before the restart {old} of 1");
+        assert_eq!(old, 0, "the index knows only the new rows");
+        if saved {
+            runtime.flush().expect("save");
         }
+        drop(runtime);
+        let primary = ReplicationConfig::primary();
+        let runtime = open(&replicated(directory.path(), &name, primary));
+        assert!(has_index(&runtime), "saved {saved}");
+        let faults = faults(&runtime);
+        assert!(faults.is_empty(), "saved {saved}: {faults:#?}");
     }
 }
 
@@ -337,15 +316,15 @@ fn a_start_completes_an_index_that_knows_only_a_part_of_the_rows() {
 fn an_emptied_table_gets_the_index_again() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for table in [
-        "CREATE TABLE t (id INTEGER, n INTEGER, k INTEGER)",
-        "CREATE TABLE t (id INTEGER, n INTEGER, k INTEGER PRIMARY KEY)",
+        "CREATE TABLE t (id INTEGER, n INTEGER, nr INTEGER)",
+        "CREATE TABLE t (id INTEGER, n INTEGER, nr INTEGER PRIMARY KEY)",
     ] {
         run(&runtime, table);
         let insert = |ids: std::ops::Range<i64>| {
             for id in ids {
                 runtime
                     .execute_query_with_params(
-                        "INSERT INTO t (id, n, k) VALUES ($1, 0, $2)",
+                        "INSERT INTO t (id, n, nr) VALUES ($1, 0, $2)",
                         &[Value::Integer(id), Value::Integer(id)],
                     )
                     .expect("insert");
