@@ -563,6 +563,43 @@ pub struct SupervisorNode {
 pub(crate) enum ForwardQueryError {
     Connect(String),
     Dispatched(String),
+    /// The request or its answer is larger than one message may be. The peer is
+    /// healthy and would say the same again. `sent` is false if it never got the
+    /// request.
+    TooLarge {
+        message: String,
+        sent: bool,
+    },
+}
+
+/// Every client for calls between servers. Tonic alone refuses an answer above
+/// 4 MiB, while the listeners send up to `grpc_max_message_bytes`.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn supervisor_client<T>(channel: T) -> RedDbSupervisorClient<T>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
+    let max_message = crate::transport::grpc_max_message_bytes();
+    RedDbSupervisorClient::new(channel)
+        .max_decoding_message_size(max_message)
+        .max_encoding_message_size(max_message)
+}
+
+/// Both sides report a message above their limit with this code and text.
+pub(crate) fn is_message_too_large(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::OutOfRange
+        && status.message().contains("message length too large")
+}
+
+pub(crate) fn answer_too_large(status: &tonic::Status) -> String {
+    format!(
+        "the answer of another server is too large for one message ({}); ask for fewer rows or \
+         columns, or raise REDDB_GRPC_MAX_MESSAGE_BYTES on every server of the cluster",
+        status.message().trim_start_matches("Error, ")
+    )
 }
 
 impl SupervisorNode {
@@ -3072,7 +3109,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<SupervisorHeartbeatReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(timeout, client.heartbeat(self.decorate_outbound(req))).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(err)) => {
@@ -3112,7 +3149,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<SupervisorVoteReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(timeout, client.request_vote(self.vote_request(req)?)).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(err)) => {
@@ -3133,7 +3170,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<SupervisorSwitchoverReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.coordinated_switchover(self.decorate_outbound(req)),
@@ -3159,7 +3196,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<SupervisorControlPlaneReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.propose_control_plane_entry(self.decorate_outbound(req)),
@@ -3187,7 +3224,9 @@ impl SupervisorNode {
         self.forward_query_with_stage(addr, req, timeout)
             .await
             .map_err(|err| match err {
-                ForwardQueryError::Connect(msg) | ForwardQueryError::Dispatched(msg) => msg,
+                ForwardQueryError::Connect(msg)
+                | ForwardQueryError::Dispatched(msg)
+                | ForwardQueryError::TooLarge { message: msg, .. } => msg,
             })
     }
 
@@ -3209,9 +3248,21 @@ impl SupervisorNode {
         reply_budget: impl FnOnce() -> Option<Duration>,
     ) -> Result<ClusterForwardReply, ForwardQueryError> {
         use http_body_util::BodyExt;
+        use prost::Message;
         use tonic::{body::Body, codegen::http};
         use tower::ServiceExt;
 
+        let size = req.encoded_len();
+        let limit = crate::transport::grpc_max_message_bytes();
+        if size > limit {
+            return Err(ForwardQueryError::TooLarge {
+                message: format!(
+                    "the statement is too large for one message to another server \
+                     ({size} bytes, the limit is {limit} bytes)"
+                ),
+                sent: false,
+            });
+        }
         let channel = self
             .peer_channel(addr, connect_timeout)
             .await
@@ -3232,11 +3283,15 @@ impl SupervisorNode {
                 }))
             })
         });
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         let reply =
             tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await;
         match reply {
             Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) if is_message_too_large(&err) => Err(ForwardQueryError::TooLarge {
+                message: answer_too_large(&err),
+                sent: true,
+            }),
             Ok(Err(err)) => {
                 self.evict_peer_channel(addr);
                 if Arc::try_unwrap(emitted).is_ok_and(|flag| !flag.into_inner()) {
@@ -3260,7 +3315,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterBulkForwardReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.forward_bulk_insert(self.decorate_outbound(req)),
@@ -3286,7 +3341,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterRangeBatchReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.replicate_range_batch(self.decorate_outbound(req)),
@@ -3318,10 +3373,7 @@ impl SupervisorNode {
             .peer_channel(addr, timeout)
             .await
             .map_err(tonic::Status::unavailable)?;
-        let max_message = crate::transport::grpc_max_message_bytes();
-        let mut client = RedDbSupervisorClient::new(channel)
-            .max_decoding_message_size(max_message)
-            .max_encoding_message_size(max_message);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.replicate_range_stream(self.decorate_outbound(outbound)),
@@ -3351,7 +3403,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterRangeWalReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.recover_range_wal(self.decorate_outbound(req)),
@@ -3380,7 +3432,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterDdlSyncReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.replicate_range_ddl(self.decorate_outbound(req)),
@@ -3406,7 +3458,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<(), String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         let response =
             tokio::time::timeout(timeout, client.transfer_range(self.decorate_outbound(req)))
                 .await
@@ -3426,7 +3478,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterBackfillRangeReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(timeout, client.backfill_range(self.decorate_outbound(req)))
             .await
         {
@@ -3449,10 +3501,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterArchiveShardStoreReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let max_msg = crate::transport::grpc_max_message_bytes();
-        let mut client = RedDbSupervisorClient::new(channel)
-            .max_decoding_message_size(max_msg)
-            .max_encoding_message_size(max_msg);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.store_archive_shard(self.decorate_outbound(req)),
@@ -3478,10 +3527,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterArchiveShardFetchReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let max_msg = crate::transport::grpc_max_message_bytes();
-        let mut client = RedDbSupervisorClient::new(channel)
-            .max_decoding_message_size(max_msg)
-            .max_encoding_message_size(max_msg);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.fetch_archive_shard(self.decorate_outbound(req)),
@@ -3507,7 +3553,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterArchiveShardDeleteReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.delete_archive_shard(self.decorate_outbound(req)),
@@ -3533,10 +3579,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterExportRangeArchiveReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let max_msg = crate::transport::grpc_max_message_bytes();
-        let mut client = RedDbSupervisorClient::new(channel)
-            .max_decoding_message_size(max_msg)
-            .max_encoding_message_size(max_msg);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.export_range_archive(self.decorate_outbound(req)),
@@ -3576,7 +3619,7 @@ impl SupervisorNode {
         let timeout = tests::probe_timeout(timeout);
         let status = async {
             let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
-            let mut client = RedDbSupervisorClient::new(channel);
+            let mut client = supervisor_client(channel);
             let mut request = self.decorate_outbound(Default::default());
             let header = if observe {
                 "x-reddb-observe"
@@ -3602,7 +3645,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterTopologyReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.get_cluster_topology(self.decorate_outbound(req)),

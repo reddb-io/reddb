@@ -496,6 +496,82 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
     }
 }
 
+/// A server's part of an answer may be larger than 4 MiB. If it is larger than
+/// one message can be, the reader is told so at once, not that a server is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let runtimes: Vec<_> = nodes.iter().map(|node| node.runtime.clone()).collect();
+    let rt = runtimes[0].clone();
+    tokio::task::spawn_blocking(move || {
+        for table in ["pages", "blobs"] {
+            exec_sql(&rt, &format!("CREATE TABLE {table} (id INT, body TEXT)")).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while nodes[0].coordinator.catalog_snapshot().range_count() != 6 {
+        assert!(Instant::now() < deadline, "missing ranges");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let blobs = keys_owned_by(&nodes[0].coordinator, "blobs", &nodes[1].node_id, 0, 49);
+    tokio::task::spawn_blocking(move || {
+        let first = &runtimes[0];
+        // About 6 MiB on every owner.
+        let body = "x".repeat(12 * 1024);
+        for start in (0..1500).step_by(50) {
+            let rows: Vec<_> = (start..start + 50)
+                .map(|id| format!("({id}, '{body}')"))
+                .collect();
+            let sql = format!("INSERT INTO pages (id, body) VALUES {}", rows.join(","));
+            exec_sql(first, &sql).unwrap();
+        }
+        for rt in &runtimes {
+            let ids = |sql: &str| -> std::collections::BTreeSet<i64> {
+                let answer = exec_sql(rt, sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+                let records = &answer.result.records;
+                assert!(records.iter().all(|row| {
+                    matches!(row.get("body"), Some(Value::Text(text)) if text.len() == body.len())
+                }));
+                let ids: std::collections::BTreeSet<_> = records
+                    .iter()
+                    .filter_map(|row| val_as_i64(row.get("id")))
+                    .collect();
+                assert_eq!(ids.len(), records.len(), "{sql}");
+                ids
+            };
+            assert_eq!(ids("SELECT * FROM pages"), (0..1500).collect());
+            assert_eq!(ids("SELECT * FROM pages LIMIT 1000").len(), 1000);
+        }
+
+        // Every character takes six bytes in an answer: 36 MiB from one owner.
+        let body = "\u{1}".repeat(128 * 1024);
+        for ids in blobs.chunks(7) {
+            let rows: Vec<_> = ids.iter().map(|id| format!("({id}, '{body}')")).collect();
+            let sql = format!("INSERT INTO blobs (id, body) VALUES {}", rows.join(","));
+            exec_sql(first, &sql).unwrap();
+        }
+        let started = Instant::now();
+        let refusal = exec_sql(first, "SELECT * FROM blobs")
+            .expect_err("larger than one message")
+            .to_string();
+        let waited = started.elapsed();
+        assert!(refusal.contains("too large for one message"), "{refusal}");
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
+        // No server counts as lost after that.
+        assert_eq!(read_count_star(first, "blobs"), 49);
+        let answer = exec_sql(first, "SELECT id FROM blobs").unwrap();
+        assert_eq!(answer.result.records.len(), 49);
+    })
+    .await
+    .unwrap();
+    for node in nodes {
+        node.kill();
+    }
+}
+
 /// The server that splits a batch writes new SQL for the others. A declared
 /// column whose name is a keyword must get its values there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
