@@ -4,6 +4,7 @@
 //! runtime graph analytics and search methods, returning results wrapped in
 //! `RuntimeQueryResult`.
 
+use super::spatial_read::SpatialRead;
 use super::*;
 use reddb_rql::ast::GraphCommandOrderBy;
 use std::cmp::Ordering;
@@ -878,6 +879,7 @@ impl RedDBRuntime {
                     ));
                 }
                 use crate::geo::haversine_km;
+                let read = self.spatial_read(collection, column)?;
                 // When the geo column carries an H3 index, gather candidates
                 // from a covering kRing over the disk B-tree cell ids; the
                 // ring is a provable superset of the in-radius rows, so the
@@ -900,7 +902,7 @@ impl RedDBRuntime {
                         *radius_km,
                     )
                 });
-                let entities = scan_collection_with_geo_fallback(
+                let mut entities = scan_collection_with_geo_fallback(
                     &db,
                     &store,
                     collection,
@@ -908,13 +910,12 @@ impl RedDBRuntime {
                     &h3_candidates,
                     geo_region.flatten(),
                 );
+                read.retain_allowed(&mut entities);
 
                 let mut hits: Vec<(u64, f64)> = Vec::new();
                 let mut geo_values_seen = 0usize;
                 for entity in &entities {
-                    if let Some((lat, lon)) =
-                        self.extract_spatial_column(entity, collection, column)
-                    {
+                    if let Some((lat, lon)) = read.position(entity) {
                         geo_values_seen += 1;
                         let dist = haversine_km(*center_lat, *center_lon, lat, lon);
                         if dist <= *radius_km {
@@ -933,6 +934,7 @@ impl RedDBRuntime {
                     result.push(record);
                 }
                 let notice = self.spatial_zero_geo_notice(
+                    &read,
                     collection,
                     column,
                     &entities,
@@ -967,6 +969,7 @@ impl RedDBRuntime {
                             .to_string(),
                     ));
                 }
+                let read = self.spatial_read(collection, column)?;
                 // Cover the bbox with a kRing big enough to enclose its
                 // farthest corner from the centre, scan those cells off the
                 // H3 disk index, then apply the exact bbox filter. The ring
@@ -981,7 +984,7 @@ impl RedDBRuntime {
                         *min_lat, *min_lon, *max_lat, *max_lon,
                     )
                 });
-                let entities = scan_collection_with_geo_fallback(
+                let mut entities = scan_collection_with_geo_fallback(
                     &db,
                     &store,
                     collection,
@@ -989,6 +992,7 @@ impl RedDBRuntime {
                     &h3_candidates,
                     geo_region.flatten(),
                 );
+                read.retain_allowed(&mut entities);
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
@@ -997,9 +1001,7 @@ impl RedDBRuntime {
                     if count >= *limit {
                         break;
                     }
-                    if let Some((lat, lon)) =
-                        self.extract_spatial_column(entity, collection, column)
-                    {
+                    if let Some((lat, lon)) = read.position(entity) {
                         geo_values_seen += 1;
                         if lat >= *min_lat && lat <= *max_lat && lon >= *min_lon && lon <= *max_lon
                         {
@@ -1011,6 +1013,7 @@ impl RedDBRuntime {
                     }
                 }
                 let notice = self.spatial_zero_geo_notice(
+                    &read,
                     collection,
                     column,
                     &entities,
@@ -1042,13 +1045,14 @@ impl RedDBRuntime {
                             .to_string(),
                     ));
                 }
+                let read = self.spatial_read(collection, column)?;
                 let h3_candidates = self.h3_polygon_candidate_ids(collection, column, vertices);
                 let db = self.inner.db.snapshot();
                 let store = db.store();
                 let geo_region = h3_candidates
                     .is_none()
                     .then(|| crate::storage::geo_envelope::GeoQueryRegion::from_polygon(vertices));
-                let entities = scan_collection_with_geo_fallback(
+                let mut entities = scan_collection_with_geo_fallback(
                     &db,
                     &store,
                     collection,
@@ -1056,6 +1060,7 @@ impl RedDBRuntime {
                     &h3_candidates,
                     geo_region.flatten(),
                 );
+                read.retain_allowed(&mut entities);
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
@@ -1063,9 +1068,7 @@ impl RedDBRuntime {
                     if count >= *limit {
                         break;
                     }
-                    if let Some((lat, lon)) =
-                        self.extract_spatial_column(entity, collection, column)
-                    {
+                    if let Some((lat, lon)) = read.position(entity) {
                         if crate::geo::point_in_polygon_even_odd(lat, lon, vertices) {
                             let mut record = UnifiedRecord::new();
                             record.set("entity_id", Value::UnsignedInteger(entity.id.raw()));
@@ -1100,19 +1103,19 @@ impl RedDBRuntime {
                             .to_string(),
                     ));
                 }
+                let read = self.spatial_read(collection, column)?;
                 // Without an H3 index, and when its cells near the point hold
                 // too few rows, every row is measured.
                 let mut entities = Vec::new();
                 let mut hits = self
-                    .h3_nearest_hits(collection, column, *lat, *lon, *k)
+                    .h3_nearest_hits(&read, collection, column, *lat, *lon, *k)
                     .unwrap_or_else(|| {
                         let store = self.inner.db.snapshot().store();
                         entities = scan_collection_with_candidates(&store, collection, &None);
+                        read.retain_allowed(&mut entities);
                         entities
                             .iter()
-                            .filter_map(|entity| {
-                                self.spatial_hit(entity, collection, column, *lat, *lon)
-                            })
+                            .filter_map(|entity| read.hit(entity, *lat, *lon))
                             .collect()
                     });
                 let geo_values_seen = hits.len();
@@ -1127,6 +1130,7 @@ impl RedDBRuntime {
                     result.push(record);
                 }
                 let notice = self.spatial_zero_geo_notice(
+                    &read,
                     collection,
                     column,
                     &entities,
@@ -1376,7 +1380,7 @@ fn parse_components_mode(s: &str) -> RedDBResult<RuntimeGraphComponentsMode> {
 ///
 /// Looks for GeoPoint values in the entity data (row columns or node properties)
 /// or dedicated lat/lon fields. Returns degrees.
-fn extract_geo_from_entity(entity: &UnifiedEntity) -> Option<(f64, f64)> {
+pub(super) fn extract_geo_from_entity(entity: &UnifiedEntity) -> Option<(f64, f64)> {
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(ref named) = row.named {
@@ -1408,7 +1412,7 @@ fn extract_geo_from_entity(entity: &UnifiedEntity) -> Option<(f64, f64)> {
     }
 }
 
-fn entity_field<'a>(entity: &'a UnifiedEntity, name: &str) -> Option<&'a Value> {
+pub(super) fn entity_field<'a>(entity: &'a UnifiedEntity, name: &str) -> Option<&'a Value> {
     match &entity.data {
         EntityData::Row(row) => row.get_field(name),
         EntityData::Node(node) => node.properties.get(name),
@@ -1536,38 +1540,9 @@ fn scan_collection_with_geo_fallback(
 }
 
 impl RedDBRuntime {
-    fn extract_spatial_column(
-        &self,
-        entity: &UnifiedEntity,
-        collection: &str,
-        column: &str,
-    ) -> Option<(f64, f64)> {
-        if let Some(value) =
-            super::index_store::index_field_value_from(column, |name| entity_field(entity, name))
-        {
-            return crate::geo::recognize_geo_value(&value);
-        }
-
-        let is_document_collection = self
-            .inner
-            .db
-            .snapshot()
-            .collection_contract(collection)
-            .is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::Document
-            });
-        if is_document_collection {
-            return None;
-        }
-
-        match entity.data {
-            EntityData::Row(_) | EntityData::Node(_) => extract_geo_from_entity(entity),
-            _ => None,
-        }
-    }
-
     fn spatial_zero_geo_notice(
         &self,
+        read: &SpatialRead<'_>,
         collection: &str,
         column: &str,
         scanned_entities: &[UnifiedEntity],
@@ -1579,13 +1554,11 @@ impl RedDBRuntime {
         }
         let (entity_count, geo_count) = if scanned_entities.is_empty() {
             let store = self.inner.db.snapshot().store();
-            let entities = scan_collection_with_candidates(&store, collection, &None);
+            let mut entities = scan_collection_with_candidates(&store, collection, &None);
+            read.retain_allowed(&mut entities);
             let geo_count = entities
                 .iter()
-                .filter(|entity| {
-                    self.extract_spatial_column(entity, collection, column)
-                        .is_some()
-                })
+                .filter(|entity| read.position(entity).is_some())
                 .count();
             (entities.len(), geo_count)
         } else {
@@ -1880,6 +1853,7 @@ impl RedDBRuntime {
     /// invalid, or the rings hold fewer than `k` rows.
     fn h3_nearest_hits(
         &self,
+        read: &SpatialRead<'_>,
         collection: &str,
         column: &str,
         lat: f64,
@@ -1901,7 +1875,7 @@ impl RedDBRuntime {
         let mut cells_read = std::collections::HashSet::new();
         let mut rows_read = std::collections::HashSet::new();
         let mut hits = Vec::new();
-        let mut read = |mut cells: Vec<u64>, hits: &mut Vec<(u64, f64)>| -> Option<()> {
+        let mut read_cells = |mut cells: Vec<u64>, hits: &mut Vec<(u64, f64)>| -> Option<()> {
             cells.retain(|cell| cells_read.insert(*cell));
             if cells.is_empty() {
                 return Some(());
@@ -1910,17 +1884,29 @@ impl RedDBRuntime {
             // A row that moved can be under two cells.
             ids.retain(|id| rows_read.insert(*id));
             ids.sort_unstable();
+            let mut to_test = Vec::new();
             manager
                 .try_for_each_sorted_id(&ids, usize::MAX, |_, entity| {
                     if crate::storage::unified::SegmentManager::scan_entity_visible(
                         snapshot.as_ref(),
                         entity,
                     ) {
-                        hits.extend(self.spatial_hit(entity, collection, column, lat, lon));
+                        if read.is_limited() {
+                            to_test.push(entity.clone());
+                        } else {
+                            hits.extend(read.hit(entity, lat, lon));
+                        }
                     }
                     true
                 })
-                .ok()
+                .ok()?;
+            read.retain_allowed(&mut to_test);
+            hits.extend(
+                to_test
+                    .iter()
+                    .filter_map(|entity| read.hit(entity, lat, lon)),
+            );
+            Some(())
         };
         // Past this many rings the full scan takes over.
         const MAX_RING: u32 = 64;
@@ -1929,29 +1915,15 @@ impl RedDBRuntime {
             if ring > MAX_RING {
                 return None;
             }
-            read(crate::geo::h3::grid_disk(center, ring), &mut hits)?;
+            read_cells(crate::geo::h3::grid_disk(center, ring), &mut hits)?;
             ring += 1;
         }
         let mut distances: Vec<f64> = hits.iter().map(|hit| hit.1).collect();
         let (_, farthest, _) =
             distances.select_nth_unstable_by(k - 1, |a, b| compare_distance_km(*a, *b));
         let cover = crate::geo::h3::radius_cover_cells(lat, lon, *farthest, resolution)?;
-        read(cover, &mut hits)?;
+        read_cells(cover, &mut hits)?;
         Some(hits)
-    }
-
-    /// The id of a row and the distance from `(lat, lon)` to its point.
-    fn spatial_hit(
-        &self,
-        entity: &UnifiedEntity,
-        collection: &str,
-        column: &str,
-        lat: f64,
-        lon: f64,
-    ) -> Option<(u64, f64)> {
-        let (row_lat, row_lon) = self.extract_spatial_column(entity, collection, column)?;
-        let distance = crate::geo::haversine_km(lat, lon, row_lat, row_lon);
-        Some((entity.id.raw(), distance))
     }
 }
 
@@ -2048,8 +2020,9 @@ mod spatial_cold_reopen_tests {
             assert!(rt
                 .h3_radius_candidate_ids("places", "loc", -23.42, -46.47, 2.0)
                 .is_some());
+            let rights = rt.spatial_read("places", "loc").unwrap();
             assert!(rt
-                .h3_nearest_hits("places", "loc", -23.42, -46.47, 3)
+                .h3_nearest_hits(&rights, "places", "loc", -23.42, -46.47, 3)
                 .is_some());
         }
         rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -2234,7 +2207,8 @@ mod spatial_cold_reopen_tests {
             5,
             "unindexed SEARCH SPATIAL NEAREST after cold reopen must return 5 nearest rows"
         );
-        let h3_near_cands = rt.h3_nearest_hits("places_h3", "loc", -23.42, -46.47, 5);
+        let rights = rt.spatial_read("places_h3", "loc").unwrap();
+        let h3_near_cands = rt.h3_nearest_hits(&rights, "places_h3", "loc", -23.42, -46.47, 5);
         assert!(
             h3_near_cands.as_ref().is_some_and(|s| s.len() >= 5),
             "H3 NEAREST ring expansion must resolve Document geo column after cold reopen"

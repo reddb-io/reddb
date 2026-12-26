@@ -972,6 +972,7 @@ impl SegmentManager {
             self.row_constraint_stripe_gate = previous.row_constraint_stripe_gate();
             self.row_constraint_stripes = previous.row_constraint_stripes();
             self.row_update_gate = previous.row_update_gate();
+            self.truncations = AtomicU64::new(previous.truncations());
         }
         self
     }
