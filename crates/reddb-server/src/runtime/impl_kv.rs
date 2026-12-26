@@ -663,6 +663,10 @@ impl<'a> KvAtomicOps<'a> {
         let (id, value) = (newest.id, kv_value_from_entity(newest));
         let versioned = self.is_versioned_collection(model, collection)?
             || self.runtime.current_xid().is_some();
+        // COMMIT takes the lock of the key, as for one that it stores: another
+        // writer must not go on from the deleted value.
+        self.runtime
+            .record_pending_kv_keys(collection, std::iter::once(key));
         if !self.remove_rows(collection, rows, versioned)? {
             return Ok(false);
         }
@@ -5546,6 +5550,75 @@ mod tests {
             1,
             "exactly one racer may report having inserted the key"
         );
+    }
+
+    fn run_as(rt: &RedDBRuntime, connection: u64, sql: &str) -> Result<(), String> {
+        crate::runtime::mvcc::set_current_connection_id(connection);
+        let result = rt.execute_query(sql);
+        crate::runtime::mvcc::clear_current_connection_id();
+        result.map(drop).map_err(|error| error.to_string())
+    }
+
+    fn counter(rt: &RedDBRuntime) -> Option<Value> {
+        super::KvAtomicOps::new(rt)
+            .get(CollectionModel::KV, "counts", "hits")
+            .expect("counter")
+    }
+
+    /// A counter at 10, and a transaction of connection 2 that deleted it.
+    fn with_deleted_counter(directory: &std::path::Path) -> RedDBRuntime {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(directory.join("data.rdb")))
+            .expect("runtime");
+        for sql in ["CREATE KV counts", "KV PUT counts.hits = 10"] {
+            run_as(&rt, 1, sql).expect(sql);
+        }
+        for sql in ["BEGIN", "KV DELETE counts.hits"] {
+            run_as(&rt, 2, sql).expect(sql);
+        }
+        assert_eq!(counter(&rt), Some(Value::Integer(10)));
+        rt
+    }
+
+    #[test]
+    fn a_counter_does_not_go_on_from_a_value_that_a_commit_deletes() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        const LONG: Duration = Duration::from_secs(30);
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = with_deleted_counter(directory.path());
+        let (logged, in_log) = channel();
+        let (go_on, wait) = channel::<()>();
+        let hook = parking_lot::Mutex::new((logged, wait));
+        rt.index_store_ref()
+            .set_mutation_test_hook(Some(std::sync::Arc::new(move |_, phase| {
+                if phase == crate::runtime::MutationTestPhase::TransactionWalCommitted {
+                    let hook = hook.lock();
+                    let _ = hook.0.send(());
+                    let _ = hook.1.recv_timeout(LONG);
+                }
+            })));
+        std::thread::scope(|scope| {
+            let commit = scope.spawn(|| run_as(&rt, 2, "COMMIT"));
+            in_log.recv_timeout(LONG).expect("the COMMIT is in the log");
+            let increment = scope.spawn(|| run_as(&rt, 3, "KV INCR counts.hits"));
+            // Enough for it to get as far as it can.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!increment.is_finished(), "it did not wait");
+            go_on.send(()).expect("go on");
+            commit.join().expect("COMMIT").expect("deleted");
+            increment.join().expect("INCR").expect("counted");
+        });
+        assert_eq!(counter(&rt), Some(Value::Integer(1)));
+    }
+
+    #[test]
+    fn a_commit_does_not_delete_a_counter_that_somebody_changed_meanwhile() {
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = with_deleted_counter(directory.path());
+        run_as(&rt, 3, "KV INCR counts.hits").expect("counted");
+        let error = run_as(&rt, 2, "COMMIT").expect_err("both changed the key");
+        assert!(error.contains("serialization conflict"), "{error}");
+        assert_eq!(counter(&rt), Some(Value::Integer(11)));
     }
 
     #[test]
