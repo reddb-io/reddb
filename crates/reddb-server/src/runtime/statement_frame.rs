@@ -689,7 +689,8 @@ impl StatementExecutionFrame {
             hidden_writers_only,
             required_privilege,
             lock_intent,
-            definitions: runtime.ddl_epoch(),
+            definitions: super::row_reservation::definitions_at_start()
+                .unwrap_or_else(|| runtime.ddl_epoch()),
             auth_store,
             db_snapshot,
             visible_collections: std::cell::OnceCell::new(),
@@ -1056,6 +1057,7 @@ impl StatementExecutionFrame {
         } else {
             let masking = super::masking::ActiveMaskingGuard::enter_again(runtime);
             self.check_rights(runtime, expr)?;
+            runtime.refuse_lost_names(self.definitions, raw_query, expr)?;
             Some(masking)
         };
         Ok(DispatchPreparation::Proceed(DispatchGuards {

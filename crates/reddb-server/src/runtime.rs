@@ -1649,6 +1649,7 @@ struct RuntimeInner {
     /// cached shape may reference dropped or renamed columns and the
     /// client must re-PREPARE.
     ddl_epoch: std::sync::atomic::AtomicU64,
+    lost_names: waited_write::LostNames,
     /// Public-mutation gate (PLAN.md W1).
     ///
     /// Built once at construction from the immutable subset of
@@ -2376,6 +2377,9 @@ mod side_values;
 mod single_table_fields;
 #[cfg(test)]
 mod unique_update_tests;
+mod waited_write;
+#[cfg(test)]
+mod waited_write_tests;
 pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
 mod not_null_rows;
 mod old_index_entries;

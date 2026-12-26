@@ -1017,6 +1017,7 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.clear_table_planner_stats(&query.name);
+        self.note_lost_table(&query.name);
         self.invalidate_result_cache();
         // Issue #119: a dropped collection vanishes from every
         // (tenant, role)'s visible-collections set. Auth is optional in
@@ -1294,6 +1295,7 @@ impl RedDBRuntime {
         } else {
             Ok(())
         };
+        self.note_lost_columns(query);
         // Other tables can be written while the rows of this one change.
         drop(held);
         let result = altered.and_then(|result| published.map(|()| result))?;
@@ -3376,6 +3378,7 @@ impl RedDBRuntime {
             .remove_collection_contract(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.clear_table_planner_stats(name);
+        self.note_lost_table(name);
         self.invalidate_result_cache();
         if let Some(store) = self.inner.auth_store.read().clone() {
             store.invalidate_visible_collections_cache();

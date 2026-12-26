@@ -297,6 +297,7 @@ impl RedDBRuntime {
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_timeseries_records(store.as_ref(), &query.name);
+        self.note_lost_table(&query.name);
         self.invalidate_result_cache();
         self.inner
             .db
