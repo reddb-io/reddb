@@ -2,6 +2,7 @@
 //! counter as `INSERT` (B-1187).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use reddb_types::Value;
@@ -158,5 +159,64 @@ fn no_number_comes_twice_beside_other_writers() {
         assert_eq!(ids.len(), 3 * 10 * 20 + 3 * 10 * 2, "{table}");
         let different: BTreeSet<_> = ids.iter().collect();
         assert_eq!(different.len(), ids.len(), "{table}");
+    }
+}
+
+/// The servers of a cluster don't share a counter yet (B-1189).
+#[test]
+fn a_load_into_a_cluster_names_the_column() {
+    for table in TABLES {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        run(&runtime, table);
+        let columns = |names: &[&str]| Arc::new(names.iter().map(|n| n.to_string()).collect());
+        let copy = |names: &[&str], rows: Vec<Vec<Value>>| {
+            runtime.create_rows_batch_columnar_count("t".into(), columns(names), rows, false)
+        };
+        let create = |rows: Vec<CreateRowInput>| {
+            runtime.create_rows_batch(CreateRowsBatchInput {
+                collection: "t".into(),
+                rows,
+                suppress_events: false,
+            })
+        };
+        let given = || row(&[("id", Value::Integer(50)), ("x", Value::text("given"))]);
+        let without = || row(&[("x", Value::text("a"))]);
+
+        let cluster = &runtime.inner.has_cluster_coordinator;
+        cluster.store(true, Ordering::Release);
+        let mut refused = Vec::new();
+        for road in ["binary", "prevalidated"] {
+            let answer = load(&runtime, road, &["x"], &words(&["a", "b"]));
+            refused.push((road, answer.expect_err(road)));
+        }
+        let answer = copy(&["x"], vec![vec![Value::text("a")], vec![Value::text("b")]]);
+        refused.push(("COPY", answer.expect_err("COPY").to_string()));
+        let answer = create(vec![given(), without()]);
+        refused.push(("rows", answer.expect_err("rows").to_string()));
+        let answer = runtime.create_row(without());
+        refused.push(("row", answer.expect_err("row").to_string()));
+        for (road, error) in refused {
+            assert!(error.contains("name the column `id`"), "{road}: {error}");
+        }
+
+        // With its numbers, the same load is stored. A stream never is: it
+        // writes on one server only.
+        let number = |id| vec![WireValue::I64(id), WireValue::Text("n".into())];
+        load(&runtime, "stream", &["id", "x"], &[number(62)]).expect_err("stream");
+        for (road, id) in [("binary", 60), ("prevalidated", 61)] {
+            load(&runtime, road, &["id", "x"], &[number(id)]).expect(road);
+        }
+        copy(
+            &["id", "x"],
+            vec![vec![Value::Integer(70), Value::text("n")]],
+        )
+        .expect("COPY");
+        create(vec![given()]).expect("rows");
+
+        // One server alone counts.
+        cluster.store(false, Ordering::Release);
+        load(&runtime, "stream", &["x"], &words(&["alone"])).expect("alone");
+        let ids: Vec<i64> = rows(&runtime).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, [1, 50, 60, 61, 70], "{table}");
     }
 }

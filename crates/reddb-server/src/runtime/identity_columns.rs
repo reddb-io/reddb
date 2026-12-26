@@ -281,6 +281,19 @@ impl RedDBRuntime {
         Ok(values)
     }
 
+    /// Until the servers of a cluster share a counter, each would start at 1
+    /// for the rows that it stores (B-1189).
+    fn check_load_counts(&self, table: &str, column: &ColumnDef) -> RedDBResult<()> {
+        if self.has_cluster_coordinator() {
+            return Err(RedDBError::InvalidOperation(format!(
+                "in a cluster, a load can't number the rows of '{table}': name the column `{}` \
+                 and give its values",
+                column.name
+            )));
+        }
+        Ok(())
+    }
+
     /// The identity columns that a load doesn't name get numbers. Values that
     /// it brings stay, also for `GENERATED ALWAYS`, as with `COPY` in
     /// PostgreSQL.
@@ -306,6 +319,7 @@ impl RedDBRuntime {
         if rows.iter().any(|row| row.len() != names.len()) {
             return Ok(());
         }
+        self.check_load_counts(table, missing[0])?;
         self.check_write(WriteKind::Dml)?;
         self.check_batch_size(rows.len())?;
         // Rows in the order of the table are not sorted again.
@@ -341,6 +355,7 @@ impl RedDBRuntime {
             if count == 0 {
                 continue;
             }
+            self.check_load_counts(table, column)?;
             self.check_write(WriteKind::Dml)?;
             self.check_batch_size(rows.len())?;
             for range in self.allocate_identity_ranges(table, &[column], count)? {
