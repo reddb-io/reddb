@@ -502,7 +502,7 @@ impl UnifiedStore {
 
     /// Why the next save writes all of `collection` again, if it does. Mostly
     /// because more rows changed than it can write one by one.
-    fn why_next_save_copies(&self, collection: &str) -> Option<&'static str> {
+    pub(crate) fn why_next_save_copies(&self, collection: &str) -> Option<&'static str> {
         let manager = self.get_collection(collection)?;
         if manager.checkpoint_revisions().is_empty() {
             return None;

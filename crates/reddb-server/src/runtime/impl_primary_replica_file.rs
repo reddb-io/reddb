@@ -15,6 +15,12 @@ const STAGE_RELAY_BOOKMARK_MAGIC: &[u8; 4] = b"RRP1";
 const STAGE_RELAY_BOOKMARK_LEN: usize = 56;
 const REPLICA_STAGE_WAL_MAGIC: &[u8; 4] = b"RRW1";
 const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
+
+/// How many bytes of the stage file a record takes.
+pub(super) fn staged_len(record: &[u8]) -> u64 {
+    (REPLICA_STAGE_WAL_HEADER_LEN + record.len()) as u64
+}
+
 /// Preallocated staging ring extent (`4 MiB` — comfortably covers a full
 /// 10,000-row / ~3 MiB bulk burst without extending ext4 `i_size` or triggering
 /// journal metadata commits, while steady-state rewinds at `2 MiB`, `B-39`).
