@@ -2439,6 +2439,7 @@ pub(crate) mod mutation;
 mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
+pub(crate) mod metrics_sums;
 pub(crate) mod mvcc_lifecycle;
 #[cfg(test)]
 mod transaction_index_tests;
