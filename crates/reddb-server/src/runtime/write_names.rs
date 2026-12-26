@@ -681,7 +681,8 @@ impl RedDBRuntime {
     /// Whether `relation` is a collection of documents, points or the like.
     fn is_other_collection(&self, relation: &Relation) -> bool {
         relation.table.as_deref().is_some_and(|table| {
-            !self.inner.views.read().contains_key(table)
+            let is_view = self.inner.views.read().contains_key(table);
+            !is_view
                 && self
                     .db()
                     .collection_contract_arc(table)
