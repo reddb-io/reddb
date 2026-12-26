@@ -28,7 +28,9 @@ use std::sync::{Arc, Weak};
 mod join;
 #[path = "paged_hash_key_order.rs"]
 mod key_order;
-pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
+pub(super) use join::{
+    join_hash_key, join_storage_name, without_classes, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX,
+};
 
 /// Number of cache-line-padded shards for the paged HASH overlay (`M-14`).
 const OVERLAY_SHARDS: usize = 64;

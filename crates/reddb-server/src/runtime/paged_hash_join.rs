@@ -147,17 +147,38 @@ fn write_posting_key(value: JoinHashKey, key: &mut [u8]) -> &[u8] {
     }
 }
 
+/// Whether no key of the tree begins with one of these bytes. `None` when it
+/// cannot be read.
+pub(in crate::runtime) fn without_classes(
+    index: &SecondaryIndexRead,
+    classes: &[u8],
+) -> Option<bool> {
+    for class in classes {
+        let next = class.checked_add(1).map(|next| [next]);
+        let end = next
+            .as_ref()
+            .map_or(Bound::Unbounded, |next| Bound::Excluded(&next[..]));
+        let (found, _) = index
+            .highest_postings(Bound::Included(&[*class]), end, 1)
+            .ok()?;
+        if !found.is_empty() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 impl RuntimeHashIndex {
-    /// Whether no published row has a text in the column. The keys of this
-    /// tree begin with their class, so two reads for each `generation` tell.
+    /// Whether no published row has a text in the column. The keys of the
+    /// tree for joins begin with their class, and those of a BTREE too, so
+    /// two reads for each `generation` tell.
     pub(super) fn published_without_text(&self, generation: u64) -> bool {
         use std::sync::atomic::Ordering;
         let known = self.published_texts.load(Ordering::Acquire);
         if known & !1 == generation {
             return known & 1 == 0;
         }
-        let Some(((name, identity), inner)) = self.join_index.as_ref().zip(self.runtime.upgrade())
-        else {
+        let Some(inner) = self.runtime.upgrade() else {
             return false;
         };
         let runtime = RedDBRuntime {
@@ -165,20 +186,25 @@ impl RuntimeHashIndex {
             background_tasks: None,
         };
         let store = runtime.db().store();
-        let Some(index) = store.secondary_index_unfenced(&self.collection, name, identity) else {
+        let without = if let Some((name, identity)) = &self.join_index {
+            store
+                .secondary_index_unfenced(&self.collection, name, identity)
+                .and_then(|index| without_classes(&index, &[UNCOVERED[0], TEXT]))
+        } else {
+            runtime.index_store_ref().published_btree_without_text(
+                &store,
+                &self.collection,
+                &self.name,
+            )
+        };
+        let Some(without) = without else {
             return false;
         };
-        let has_class = |class: u8| {
-            index
-                .highest_postings(Bound::Included(&[class]), Bound::Excluded(&[class + 1]), 1)
-                .map_or(true, |(postings, _)| !postings.is_empty())
-        };
-        let texts = has_class(UNCOVERED[0]) || has_class(TEXT);
         if self.generation.0.load(Ordering::Acquire) == generation {
             self.published_texts
-                .store(generation | u64::from(texts), Ordering::Release);
+                .store(generation | u64::from(!without), Ordering::Release);
         }
-        !texts
+        without
     }
 
     pub(super) fn join_postings(
