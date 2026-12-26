@@ -1654,6 +1654,54 @@ mod tests {
         values
     }
 
+    #[test]
+    fn savepoint_undo_restores_the_set_of_changed_documents() {
+        use crate::runtime::impl_core::current_connection_id;
+
+        let rt = document_counters();
+        let changed = |table| rt.rows_changed_by_transaction(current_connection_id(), table);
+        let update = "UPDATE counters SET n = n + 1 WHERE slot = 1";
+        exec(&rt, "CREATE TABLE others (id INTEGER)");
+        exec(&rt, "INSERT INTO others (id) VALUES (1)");
+        exec(&rt, "BEGIN");
+        assert_eq!(exec(&rt, "DELETE FROM others WHERE id = 1").affected_rows, 1);
+        assert!(changed("counters").is_empty());
+        assert_eq!(exec(&rt, update).affected_rows, 1);
+        let before = changed("counters");
+        assert_eq!(before.len(), 1);
+
+        exec(&rt, "SAVEPOINT first_change");
+        assert_eq!(exec(&rt, update).affected_rows, 1);
+        assert_eq!(changed("counters"), before);
+        exec(&rt, "SAVEPOINT nested_change");
+        exec(&rt, "DELETE FROM counters WHERE slot <= 2");
+        exec(&rt, "UPDATE counters SET n = n + 1 WHERE slot = 3");
+        exec(&rt, "RELEASE SAVEPOINT nested_change");
+        assert_eq!(changed("counters").len(), 3);
+        assert_eq!(document_values(&rt), [(3, 800, 31), (4, 900, 40)]);
+
+        exec(&rt, "ROLLBACK TO SAVEPOINT first_change");
+        assert_eq!(changed("counters"), before);
+        assert_eq!(changed("others").len(), 1);
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 11), (2, 700, 20), (3, 800, 30), (4, 900, 40)]
+        );
+        exec(&rt, "ROLLBACK");
+        assert!(changed("counters").is_empty());
+        assert!(changed("others").is_empty());
+
+        exec(&rt, "BEGIN");
+        assert_eq!(exec(&rt, update).affected_rows, 1);
+        assert_eq!(changed("counters").len(), 1);
+        exec(&rt, "COMMIT");
+        assert!(changed("counters").is_empty());
+        assert_eq!(
+            document_values(&rt),
+            [(1, 700, 11), (2, 700, 20), (3, 800, 30), (4, 900, 40)]
+        );
+    }
+
     // A peer commits between statement snapshot capture and the exclusive
     // lock. Count discovery only on the waiting connection.
     fn update_waiting_for_peer(rt: &RedDBRuntime, changes: &[&str]) -> (u64, usize, usize) {
