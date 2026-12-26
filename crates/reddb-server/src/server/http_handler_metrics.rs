@@ -532,6 +532,35 @@ mod tests {
     }
 
     #[test]
+    fn write_permits_match_the_runtime_and_class_metrics() {
+        use crate::transport::execution_admission::Work;
+
+        let execution = ExecutionAdmission::with_write_slots(2, 2, 1);
+        let _bulk = execution.try_acquire_for(Work::Bulk).unwrap();
+        let _read = execution.try_acquire_for(Work::Short).unwrap();
+        let _write = execution.try_acquire_for(Work::Write).unwrap();
+        let snap = execution.metrics_snapshot();
+        assert_eq!((snap.active_max, snap.queued_max), (3, 2));
+        assert_eq!((snap.analytics.active, snap.oltp.active), (1, 2));
+        let mut body = String::new();
+        HttpHandlerMetrics::new().render_with_execution(
+            &mut body,
+            &HttpConnectionLimiter::new(4),
+            &execution,
+        );
+        for line in [
+            "reddb_execution_active_limit 3",
+            "reddb_execution_active 3",
+            "reddb_execution_queue_limit 2",
+            "reddb_execution_queued 0",
+            "reddb_execution_admission_class_active{class=\"oltp\"} 2",
+            "reddb_execution_admission_class_active{class=\"analytics\"} 1",
+        ] {
+            assert!(body.lines().any(|value| value == line), "{line}");
+        }
+    }
+
+    #[test]
     fn render_includes_cap_and_current_from_limiter() {
         let limiter = HttpConnectionLimiter::new(7);
         let execution = ExecutionAdmission::new(2, 5);

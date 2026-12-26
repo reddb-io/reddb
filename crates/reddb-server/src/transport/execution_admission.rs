@@ -2338,6 +2338,105 @@ mod tests {
     }
 
     #[test]
+    fn writes_share_the_handler_limit_with_reads_and_waiters() {
+        let mut plan = crate::RedDBRuntime::in_memory().unwrap().auto_tuning_plan();
+        plan.io_execution_workers = 16;
+        plan.http_max_handlers = 20;
+        plan.write_execution_workers = 4;
+        for gate in [
+            ExecutionAdmission::from_tuning_plan(&plan),
+            ExecutionAdmission::with_write_slots(16, 4, 4),
+        ] {
+            let reads: Vec<_> = (0..16)
+                .map(|_| gate.try_acquire_for(Work::Short).unwrap())
+                .collect();
+            let mut waiting = Vec::new();
+            for _ in 0..4 {
+                let mut read = Box::pin(gate.acquire_latency());
+                assert!(poll_once(read.as_mut()).is_none());
+                waiting.push(read);
+            }
+            let full = |work| {
+                let mut request = std::pin::pin!(gate.acquire_for(work));
+                assert!(
+                    matches!(
+                        poll_once(request.as_mut()),
+                        Some(Err(ExecutionAdmissionError::QueueFull))
+                    ),
+                    "{work:?}"
+                );
+            };
+            full(Work::Short);
+            full(Work::Write);
+            assert_eq!(
+                (gate.active(), gate.queued(), gate.queued_max()),
+                (16, 4, 4)
+            );
+            let mut writers = Vec::new();
+            for n in 1..=4 {
+                drop(waiting.pop().unwrap());
+                writers.push(gate.try_acquire_for(Work::Write).unwrap());
+                full(Work::Bulk);
+                full(Work::Short);
+                full(Work::Write);
+                let snap = gate.metrics_snapshot();
+                assert_eq!((snap.active_max, snap.queued_max), (20, 4));
+                assert_eq!((snap.oltp.active, snap.oltp.queued), (16 + n, 4 - n));
+                assert_eq!(snap.oltp.cancelled_total, n as u64);
+                assert_eq!(snap.effective_analytics_max, 15);
+            }
+            drop((writers, reads));
+            assert_eq!((gate.active(), gate.queued()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn cancelling_a_waiting_write_returns_one_place_and_keeps_the_next_wakeup() {
+        let gate = ExecutionAdmission::with_write_slots(1, 2, 1);
+        let read = gate.try_acquire_for(Work::Short).unwrap();
+        let running = gate.try_acquire_for(Work::Write).unwrap();
+        let mut next = Box::pin(gate.acquire_for(Work::Write));
+        assert!(poll_once(next.as_mut()).is_none());
+        let mut excess = std::pin::pin!(gate.acquire_latency());
+        assert!(matches!(
+            poll_once(excess.as_mut()),
+            Some(Err(ExecutionAdmissionError::QueueFull))
+        ));
+        drop(next);
+        let mut replacement = std::pin::pin!(gate.acquire_for(Work::Write));
+        assert!(poll_once(replacement.as_mut()).is_none());
+        drop(running);
+        let slot = poll_once(replacement.as_mut()).unwrap().unwrap();
+        let snap = gate.metrics_snapshot();
+        assert_eq!((snap.oltp.active, snap.oltp.queued), (2, 0));
+        assert_eq!(
+            (snap.oltp.cancelled_total, snap.oltp.rejected_total),
+            (1, 1)
+        );
+        drop((slot, read));
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[test]
+    fn extra_write_slots_do_not_extend_the_analytics_queue() {
+        let gate = ExecutionAdmission::with_write_slots(2, 1, 1);
+        let bulk = gate.try_acquire_for(Work::Bulk).unwrap();
+        let mut waiting = std::pin::pin!(gate.acquire());
+        assert!(poll_once(waiting.as_mut()).is_none());
+        let mut more = std::pin::pin!(gate.acquire());
+        assert!(matches!(
+            poll_once(more.as_mut()),
+            Some(Err(ExecutionAdmissionError::QueueFull))
+        ));
+        let reserved = gate.try_acquire_for(Work::Short).unwrap();
+        assert!(gate.try_acquire_for(Work::Write).is_none());
+        drop(bulk);
+        drop(poll_once(waiting.as_mut()).unwrap().unwrap());
+        drop(reserved);
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[test]
     fn only_writes_take_the_slots_beside_the_others() {
         let gate = ExecutionAdmission::with_write_slots(2, 4, 3);
         assert_eq!((gate.active_max(), gate.active_max_with_writes()), (2, 5));

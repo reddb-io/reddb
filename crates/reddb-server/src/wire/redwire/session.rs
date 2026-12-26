@@ -3970,6 +3970,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redwire_and_blocking_requests_share_one_handler_limit() {
+        use crate::transport::execution_admission::ExecutionAdmissionError;
+
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let gate = runtime.configure_execution_admission_with_writes(1, 2, 1, 100);
+        let read = gate.acquire_latency().await.unwrap();
+        let pool = tokio::runtime::Handle::current();
+        let mut waiting = gate.submit(true, &pool, |_| unreachable!()).unwrap();
+        let write = redwire_execution_permit(&runtime, Work::Write)
+            .await
+            .unwrap();
+        assert!(matches!(
+            gate.submit(true, &pool, |_| unreachable!()),
+            Err(ExecutionAdmissionError::QueueFull)
+        ));
+        assert_eq!(
+            redwire_execution_permit(&runtime, Work::Short)
+                .await
+                .unwrap_err()
+                .code(),
+            "execution_queue_full"
+        );
+        assert!(waiting.cancel());
+        assert!(!waiting.cancel());
+        let mut replacement = gate.submit(true, &pool, |_| unreachable!()).unwrap();
+        assert_eq!((gate.active(), gate.queued()), (2, 1));
+        assert!(replacement.cancel());
+        drop((read, write));
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[tokio::test]
     async fn a_write_finds_a_slot_when_reads_hold_all_others() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.configure_execution_admission_with_writes(2, 0, 1, 1);
