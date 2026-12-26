@@ -297,13 +297,22 @@ mod tests {
         "name = 'x' AND n = 5 ORDER BY nr LIMIT 1",
     ];
 
-    fn open(directory: &tempfile::TempDir) -> RedDBRuntime {
+    /// `on_disk`: saved rows and their indexes leave the memory, as in a server.
+    fn open(directory: &tempfile::TempDir, on_disk: bool) -> RedDBRuntime {
         let options = RedDBOptions::persistent(directory.path().join("equal.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
             .expect("profile");
-        RedDBRuntime::with_options(options).expect("open")
+        eprintln!("on disk: {on_disk}");
+        let open = || RedDBRuntime::with_options(options);
+        if on_disk {
+            crate::storage::RedDB::with_disk_residency_for_qualification(open)
+        } else {
+            open()
+        }
+        .expect("open")
     }
 
     fn exec(runtime: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
@@ -349,8 +358,14 @@ mod tests {
     /// an index, with the rows in memory, on disk and after a restart.
     #[test]
     fn an_index_does_not_change_what_equals_a_number_or_a_text() {
+        [false, true]
+            .into_iter()
+            .for_each(an_index_does_not_change_what_equals_a_number_or_a_text_in);
+    }
+
+    fn an_index_does_not_change_what_equals_a_number_or_a_text_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
-        let mut runtime = open(&directory);
+        let mut runtime = open(&directory, on_disk);
         let sets: [(&str, &[(&str, &str)]); 8] = [
             ("plain", &[]),
             ("by_hash", &[("n", "HASH")]),
@@ -372,7 +387,7 @@ mod tests {
                 "saved" => runtime.checkpoint().expect("checkpoint"),
                 "opened again" => {
                     drop(runtime);
-                    runtime = open(&directory);
+                    runtime = open(&directory, on_disk);
                 }
                 _ => {}
             }
@@ -429,8 +444,14 @@ mod tests {
     /// A column that is declared as text and asked for a number.
     #[test]
     fn a_text_column_is_asked_for_a_number() {
+        [false, true]
+            .into_iter()
+            .for_each(a_text_column_is_asked_for_a_number_in);
+    }
+
+    fn a_text_column_is_asked_for_a_number_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
-        let runtime = open(&directory);
+        let runtime = open(&directory, on_disk);
         for (table, method) in [("plain", ""), ("by_hash", "HASH"), ("by_btree", "BTREE")] {
             exec(
                 &runtime,
@@ -481,8 +502,14 @@ mod tests {
     /// A unique index takes `5` and `"5"` for different keys. Both are found.
     #[test]
     fn a_unique_index_finds_the_number_and_the_text() {
+        [false, true]
+            .into_iter()
+            .for_each(a_unique_index_finds_the_number_and_the_text_in);
+    }
+
+    fn a_unique_index_finds_the_number_and_the_text_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
-        let runtime = open(&directory);
+        let runtime = open(&directory, on_disk);
         exec(&runtime, "CREATE DOCUMENT d");
         exec(&runtime, "CREATE UNIQUE INDEX d_n ON d (n) USING HASH");
         for body in [r#"{"nr":1,"n":5}"#, r#"{"nr":2,"n":"5"}"#] {
@@ -502,8 +529,14 @@ mod tests {
     /// Asking for the text beside each number costs no read of the index.
     #[test]
     fn an_index_with_numbers_alone_excludes_a_text_without_a_read() {
+        [false, true]
+            .into_iter()
+            .for_each(an_index_with_numbers_alone_excludes_a_text_without_a_read_in);
+    }
+
+    fn an_index_with_numbers_alone_excludes_a_text_without_a_read_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
-        let runtime = open(&directory);
+        let runtime = open(&directory, on_disk);
         exec(&runtime, "CREATE DOCUMENT d");
         exec(&runtime, "CREATE INDEX d_n ON d (n) USING HASH");
         let known = |key: &[u8]| {
@@ -624,8 +657,14 @@ mod tests {
     /// The keys rely on this: whatever writes `5.0`, the document has `5`.
     #[test]
     fn a_document_keeps_a_decimal_without_a_fraction_as_a_whole_number() {
+        [false, true]
+            .into_iter()
+            .for_each(a_document_keeps_a_decimal_without_a_fraction_as_a_whole_number_in);
+    }
+
+    fn a_document_keeps_a_decimal_without_a_fraction_as_a_whole_number_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
-        let runtime = open(&directory);
+        let runtime = open(&directory, on_disk);
         for table in ["plain", "by_hash", "by_btree"] {
             exec(&runtime, &format!("CREATE DOCUMENT {table}"));
             if let Some(method) = table.strip_prefix("by_") {
@@ -674,6 +713,12 @@ mod tests {
     /// restart too, when nothing else is known about the keys.
     #[test]
     fn an_index_without_texts_is_not_asked_for_the_text_of_a_number() {
+        [false, true]
+            .into_iter()
+            .for_each(an_index_without_texts_is_not_asked_for_the_text_of_a_number_in);
+    }
+
+    fn an_index_without_texts_is_not_asked_for_the_text_of_a_number_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
         let excluded = |runtime: &RedDBRuntime| {
             let indexes = &runtime.index_store_ref().hash;
@@ -689,7 +734,7 @@ mod tests {
             })
         };
         {
-            let runtime = open(&directory);
+            let runtime = open(&directory, on_disk);
             exec(&runtime, "CREATE DOCUMENT d");
             exec(
                 &runtime,
@@ -702,7 +747,7 @@ mod tests {
             assert_eq!(both(&runtime), [1, 1, 2]);
         }
         {
-            let runtime = open(&directory);
+            let runtime = open(&directory, on_disk);
             assert!(excluded(&runtime), "after a restart");
             assert_eq!(both(&runtime), [1, 1, 2]);
             exec(
@@ -715,7 +760,7 @@ mod tests {
             assert!(!excluded(&runtime), "a saved text");
             assert_eq!(both(&runtime), [2, 2, 3]);
         }
-        let runtime = open(&directory);
+        let runtime = open(&directory, on_disk);
         assert!(!excluded(&runtime), "a saved text after a restart");
         assert_eq!(both(&runtime), [2, 2, 3]);
         exec(&runtime, "UPDATE d SET n = 7 WHERE nr = 4");

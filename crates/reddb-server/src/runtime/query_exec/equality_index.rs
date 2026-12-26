@@ -248,13 +248,22 @@ mod tests {
             .affected_rows
     }
 
-    fn open(directory: &tempfile::TempDir) -> RedDBRuntime {
+    /// `on_disk`: saved rows and their indexes leave the memory, as in a server.
+    fn open(directory: &tempfile::TempDir, on_disk: bool) -> RedDBRuntime {
         let options = RedDBOptions::persistent(directory.path().join("choice.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
             .expect("profile");
-        RedDBRuntime::with_options(options).expect("open")
+        eprintln!("on disk: {on_disk}");
+        let open = || RedDBRuntime::with_options(options);
+        if on_disk {
+            crate::storage::RedDB::with_disk_residency_for_qualification(open)
+        } else {
+            open()
+        }
+        .expect("open")
     }
 
     /// `grp` has 10 values, `kind` 300 with 10 rows each, `name` and `code`
@@ -303,8 +312,14 @@ mod tests {
 
     #[test]
     fn the_index_with_the_fewest_rows_is_read_in_every_order() {
+        [false, true]
+            .into_iter()
+            .for_each(the_index_with_the_fewest_rows_is_read_in_every_order_in);
+    }
+
+    fn the_index_with_the_fewest_rows_is_read_in_every_order_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
-        let mut runtime = open(&directory);
+        let mut runtime = open(&directory, on_disk);
         fill(&runtime, "t");
         fill(&runtime, "pair");
         for sql in [
@@ -320,7 +335,7 @@ mod tests {
                 "saved" => runtime.checkpoint().expect("checkpoint"),
                 "opened again" => {
                     drop(runtime);
-                    runtime = open(&directory);
+                    runtime = open(&directory, on_disk);
                 }
                 _ => {}
             }
@@ -444,8 +459,14 @@ mod tests {
 
     #[test]
     fn every_set_of_indexes_gives_the_answers_of_a_table_without_one() {
+        [false, true]
+            .into_iter()
+            .for_each(every_set_of_indexes_gives_the_answers_of_a_table_without_one_in);
+    }
+
+    fn every_set_of_indexes_gives_the_answers_of_a_table_without_one_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
-        let runtime = open(&directory);
+        let runtime = open(&directory, on_disk);
         for (number, indexes) in SETS.iter().enumerate() {
             fill(&runtime, &format!("t{number}"));
             for (at, index) in indexes.iter().enumerate() {
@@ -484,8 +505,14 @@ mod tests {
 
     #[test]
     fn a_document_with_the_number_as_text_is_not_missed() {
+        [false, true]
+            .into_iter()
+            .for_each(a_document_with_the_number_as_text_is_not_missed_in);
+    }
+
+    fn a_document_with_the_number_as_text_is_not_missed_in(on_disk: bool) {
         let directory = tempfile::tempdir().expect("directory");
-        let runtime = open(&directory);
+        let runtime = open(&directory, on_disk);
         exec(&runtime, "CREATE DOCUMENT d");
         exec(
             &runtime,
