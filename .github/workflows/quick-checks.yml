@@ -162,6 +162,48 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: node packages/browser/scripts/check-rust.mjs
 
+  release-checks:
+    # The version PR runs no tests, because all its changes have passed them. But
+    # Windows, arm64 and the packages for crates.io were built only after the tag.
+    # It is checked once: by the run that merges it, or here for a person.
+    name: Release checks (${{ matrix.os }})
+    needs: quick-checks
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref_name == 'changeset-release/main'
+      || github.event_name == 'pull_request' && github.head_ref == 'changeset-release/main'
+      && github.event.pull_request.head.repo.full_name == github.repository && vars.AUTOMATIC_RELEASES != 'on'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        os: [windows-2025, ubuntu-24.04-arm]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # The Node addon is a workspace of its own, but has the same dependencies.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - name: Check the server and the client from their packages for crates.io
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: bash scripts/check-crate-packages.sh
+      - name: Check the server and the client
+        if: matrix.os == 'windows-2025'
+        run: |
+          cargo check --locked -p reddb-io -p reddb-io-ffi
+          cargo check --locked -p reddb-io-client --bin red_client --no-default-features
+      - name: Check the Node addon
+        working-directory: drivers/node
+        run: cargo check --locked
+
   test-suite:
     # The unit and integration tests of the nightly run, once the PR is no draft.
     name: Test suite
@@ -178,7 +220,7 @@ jobs:
       ${{ github.event.pull_request.draft && 'Tests (when ready)'
       || github.event_name == 'workflow_dispatch' && !inputs.tests && github.ref_name != 'changeset-release/main' && 'Tests (not run)'
       || 'Tests' }}
-    needs: [quick-checks, test-suite]
+    needs: [quick-checks, release-checks, test-suite]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -186,8 +228,10 @@ jobs:
       - env:
           QUICK: ${{ needs.quick-checks.result }}
           NEEDED: ${{ inputs.tests || (needs.quick-checks.outputs.tests == 'true' && !github.event.pull_request.draft) }}
+          RELEASE: ${{ needs.release-checks.result }}
           SUITE: ${{ needs.test-suite.result }}
         run: |
-          echo "quick checks: $QUICK, tests needed: $NEEDED, tests: $SUITE"
+          echo "quick checks: $QUICK, release checks: $RELEASE, tests needed: $NEEDED, tests: $SUITE"
           test "$QUICK" = success
+          test "$RELEASE" = success || test "$RELEASE" = skipped
           test "$NEEDED" = false || test "$SUITE" = success
