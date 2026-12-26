@@ -2246,29 +2246,44 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
     }
 }
 
-/// What a server has in `items` and `cache`.
 #[cfg(debug_assertions)]
-fn items_and_keys(runtime: &RedDBRuntime) -> Vec<String> {
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ReplicatedEntry {
+    Item(i64, i64),
+    Key(String, i64),
+}
+
+#[cfg(debug_assertions)]
+fn items_and_keys(runtime: &RedDBRuntime) -> Vec<ReplicatedEntry> {
     let mut all = Vec::new();
-    for (sql, names) in [
-        ("SELECT id, n FROM items", ["id", "n"]),
-        ("SELECT key, value FROM cache", ["key", "value"]),
-    ] {
-        let found = runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
-        let rows = found.result.records.iter();
-        let rows = rows.map(|row| names.map(|name| row.get(name).expect(name).display_string()));
-        all.extend(rows.map(|row| row.join("=")));
+    let items = runtime
+        .execute_query("SELECT id, n FROM items")
+        .expect("items");
+    for row in &items.result.records {
+        let [id, n] = ["id", "n"].map(|name| row.get(name).expect(name).as_integer().expect(name));
+        all.push(ReplicatedEntry::Item(id, n));
+    }
+    let cache = runtime
+        .execute_query("SELECT key, value FROM cache")
+        .expect("cache");
+    for row in &cache.result.records {
+        let key = row.get("key").expect("key").as_text().expect("key text");
+        let value = row
+            .get("value")
+            .expect("value")
+            .as_integer()
+            .expect("value integer");
+        all.push(ReplicatedEntry::Key(key.to_owned(), value));
     }
     all.sort();
     all
 }
 
-/// Lets the replica at `path` follow `primary` until it has everything, and
-/// stops it. Returns what it has then.
 #[cfg(debug_assertions)]
-async fn follow_until_level(primary: &RedDBRuntime, path: std::path::PathBuf) -> Vec<String> {
+async fn follow_until_level(
+    primary: &RedDBRuntime,
+    path: std::path::PathBuf,
+) -> Vec<ReplicatedEntry> {
     use reddb_server::auth::{AuthConfig, AuthStore};
     use reddb_server::{GrpcServerOptions, RedDBGrpcServer};
     use reddb_types::Value;
@@ -2321,12 +2336,11 @@ async fn follow_until_level(primary: &RedDBRuntime, path: std::path::PathBuf) ->
     found
 }
 
-/// B-1208: a replica is away while a primary commits, and the primary stops
-/// between a commit and its sending. After both are back, the replica has
-/// every change, each one once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(debug_assertions)]
 async fn a_replica_that_was_away_gets_the_commits_before_a_restart() {
+    use ReplicatedEntry::{Item, Key};
+
     for point in ["after_wal", "after_projection"] {
         let directory = tempfile::tempdir().expect("temporary directory");
         for name in ["primary", "replica"] {
@@ -2342,12 +2356,12 @@ async fn a_replica_that_was_away_gets_the_commits_before_a_restart() {
                 "CREATE TABLE items (id INT PRIMARY KEY, n INT)",
                 "CREATE KV cache",
                 "INSERT INTO items (id, n) VALUES (0, 0)",
-                "KV PUT cache.first = 0",
+                "KV PUT cache.'first' = 0",
             ] {
                 primary.execute_query(sql).expect(sql);
             }
             let there = follow_until_level(&primary, replica.clone()).await;
-            assert_eq!(there, ["0=0", "first=0"]);
+            assert_eq!(there, [Item(0, 0), Key("first".into(), 0)]);
         }
         let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args(["--exact", "commits_without_a_replica_child", "--nocapture"])
@@ -2363,11 +2377,15 @@ async fn a_replica_that_was_away_gets_the_commits_before_a_restart() {
 
         let primary = RedDBRuntime::with_options(options).expect("primary after the stop");
         let here = items_and_keys(&primary);
-        // 51 rows, the first key, the counter, and the 25 keys not deleted.
-        assert_eq!(here.len(), 78, "{point}: {here:?}");
-        for row in ["0=50", "50=50", "counted=50", "k50=50"] {
-            assert!(here.iter().any(|found| found == row), "{point}: no {row}");
-        }
+        let mut expected = vec![
+            Item(0, 50),
+            Key("first".into(), 0),
+            Key("counted".into(), 50),
+        ];
+        expected.extend((1..=50).map(|id| Item(id, id)));
+        expected.extend((2..=50).step_by(2).map(|id| Key(format!("k{id}"), id)));
+        expected.sort();
+        assert_eq!(here, expected, "primary after {point}");
         let records = every_logical_record(&primary);
         let numbers: Vec<_> = records.iter().map(|record| record.lsn).collect();
         let gap = numbers.windows(2).find(|pair| pair[1] != pair[0] + 1);
@@ -2375,7 +2393,6 @@ async fn a_replica_that_was_away_gets_the_commits_before_a_restart() {
         assert_eq!(numbers.last(), Some(&primary.primary_logical_head_lsn()));
         let there = follow_until_level(&primary, replica).await;
         assert_eq!(there, here, "{point}");
-        // It got the missing records, not a new copy of everything.
         assert_eq!(primary.replication_full_resync_count(), 0, "{point}");
     }
 }
@@ -2391,6 +2408,7 @@ fn commits_without_a_replica_child() {
         RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary");
+    set_current_connection_id(9031);
     for id in 1..=50 {
         for sql in [
             "KV INCR cache.counted",

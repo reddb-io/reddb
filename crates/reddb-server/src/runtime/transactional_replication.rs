@@ -22,14 +22,9 @@ pub(super) const MAX_PENDING_RECORDS: usize = 65_536;
 
 /// In-memory index of durable primary outbox rows eliminating per-commit full
 /// scans of `OUTBOX_COLLECTION` and JSON re-decoding on the steady-state path.
-///
-/// Seeded on boot by `recover_transactional_replication()` and invalidated on
-/// any publication error and by every new collection, so recovery always fails
-/// closed to a full authoritative outbox scan.
 #[derive(Default)]
 pub(super) struct PrimaryOutboxTracker {
     seeded: bool,
-    /// By the position of the first record.
     ready_to_publish: std::collections::BTreeMap<u64, ReadyOutbox>,
     unretired: std::collections::VecDeque<(u64, EntityId)>,
     /// Paged `.rdb` WAL coordinates `(lane_id, wal_generation, target_lsn)` for
@@ -40,9 +35,7 @@ pub(super) struct PrimaryOutboxTracker {
     inflight_wal_coords: std::collections::HashMap<u64, (usize, u64, u64)>,
 }
 
-/// Records that are on disk and wait to be sent to the replicas.
 struct ReadyOutbox {
-    /// The transaction of the records, or 0. They are not sent before it ends.
     xid: u64,
     last_lsn: u64,
     records: Vec<DurableLogicalRecord>,
@@ -2240,8 +2233,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// The removal of outbox rows whose records are on disk in the replication
-    /// log. The caller logs it with its own rows, or invalidates the tracker.
     fn take_retired_outboxes(&self, store: &UnifiedStore) -> Vec<StoreWalAction> {
         let mut retired = Vec::new();
         let Some(primary) = self.primary_replication() else {
@@ -2254,8 +2245,6 @@ impl RedDBRuntime {
         let durable_head = primary.durable_projection_lsn();
         let mut tracker = self.inner.outbox_tracker.lock();
         if tracker.seeded {
-            // Every write adds one row and removes up to 64, so the rows don't
-            // pile up, and no write goes through all of them.
             while retired.len() < 64 {
                 match tracker.unretired.front() {
                     Some(&(lsn, id)) if lsn <= durable_head => retired.push(removal(id)),
@@ -2370,15 +2359,11 @@ impl RedDBRuntime {
             .iter()
             .any(|record| record.catalog_transaction.is_some())
         {
-            // A new collection is sent by `recover_transactional_replication`,
-            // which reads the outbox itself.
             self.inner.outbox_tracker.lock().invalidate();
         }
         outbox.set_xmin(outbox_xid);
         let action =
             StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
-        // The rows of records that were sent go away in the same log batch, so
-        // that no commit needs a second one for them.
         let retired_deletes = self.take_retired_outboxes(&store);
         // The caller holds the checkpoint fence. Install the outbox privately,
         // then persist it together with the transaction's data and any
@@ -2431,7 +2416,6 @@ impl RedDBRuntime {
         self.note_commit_receipt(last);
         replication_crash_point("after_wal");
         // The source transaction's visibility has not been committed yet.
-        // Its records are sent only after that; see `ReadyOutbox::xid`.
         Ok(())
     }
 
@@ -2686,8 +2670,6 @@ impl RedDBRuntime {
                 .unwrap_or(u64::MAX);
             let mut drained = Vec::new();
             while let Some((&first_lsn, next)) = tracker.ready_to_publish.first_key_value() {
-                // A transaction that is still open sends its own records, and
-                // the later ones with them.
                 if next.last_lsn >= min_inflight || self.snapshot_manager().is_active(next.xid) {
                     break;
                 }
@@ -2716,8 +2698,6 @@ impl RedDBRuntime {
         if ready.is_empty() {
             return Ok(());
         }
-        // Transactions don't share a log batch, so they say nothing about how
-        // many single statements arrive together.
         let published_batches = ready.iter().filter(|outbox| outbox.xid == 0).count();
         let mut ready_iter = ready.into_iter();
         loop {
@@ -3640,8 +3620,6 @@ mod receipt_tests {
         assert_eq!(primary.projection_stats().3 - written, 2);
     }
 
-    /// B-1208: no transaction goes through the records that wait for the
-    /// replicas, and these go away again after they were sent.
     #[test]
     fn a_transaction_does_not_go_through_the_waiting_records() {
         let directory = tempfile::tempdir().unwrap();
@@ -3656,7 +3634,6 @@ mod receipt_tests {
         let primary = rt.primary_replication().unwrap();
         let waiting = || rt.inner.outbox_tracker.lock().unretired.len();
         let base = primary.current_logical_lsn();
-        // This row does not exist, so a read of all records would lose it.
         let mark = (u64::MAX, EntityId::new(u64::MAX));
         rt.inner.outbox_tracker.lock().unretired.push_back(mark);
 
@@ -3693,15 +3670,12 @@ mod receipt_tests {
         }
         assert!(waiting() <= 10, "{} records still wait", waiting());
         assert_eq!(primary.current_logical_lsn(), base + 50);
-        // What is left in the table is what the list says.
         let listed = waiting();
         rt.inner.outbox_tracker.lock().invalidate();
         rt.recover_transactional_replication().unwrap();
         assert_eq!(waiting(), listed);
     }
 
-    /// B-1208: the records of a transaction are on disk before others can see
-    /// its rows. Another writer that sends in between has to leave them.
     #[test]
     fn records_of_an_open_transaction_are_not_sent() {
         use crate::runtime::index_store::MutationTestPhase;
