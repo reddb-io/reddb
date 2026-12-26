@@ -7,15 +7,21 @@ PAIRS, ROWS = int(sys.argv[3]), 20000
 PGBENCH = sys.argv[4]
 SCRIPTS = {
     # One row by its key, a value that depends on the row, and a removal.
-    "update": f"\set id random(1, {ROWS})\n\set v random(1, 1000)\nUPDATE items SET n = :v WHERE id = :id;\n",
-    "update-more": f"\set id random(1, {ROWS})\nUPDATE items SET n = n + 1 WHERE id = :id AND n >= 0;\n",
-    "delete": "\set i :i + 1\nDELETE FROM gone WHERE id = :i;\n",
+    "update": f"\\set id random(1, {ROWS})\n\\set v random(1, 1000)\nUPDATE items SET n = :v WHERE id = :id;\n",
+    "update-more": f"\\set id random(1, {ROWS})\nUPDATE items SET n = n + 1 WHERE id = :id AND n >= 0;\n",
+    "delete": "\\set i :i + 1\nDELETE FROM gone WHERE id = :i;\n",
 }
 COUNT = {"update": 30000, "update-more": 30000, "delete": 20000}
+WRITES = "--timed-writes" in sys.argv[5:]
 TIMED = "--timed-update" in sys.argv[5:]
 CELLS = [("update-more", "simple", 1)] if TIMED else [
     (kind, mode, 1) for kind in SCRIPTS for mode in ("simple", "prepared")
 ]
+
+
+if WRITES:
+    del BUILDS["again"]
+    CELLS = [(kind, mode, 1) for kind in ("update", "delete") for mode in ("simple", "prepared")]
 
 
 def processor_seconds(pid):
@@ -60,27 +66,37 @@ def run(binary, scripts):
                 sql(f"INSERT INTO {table} (id, n, name) VALUES " + ", ".join(f"({i}, {i}, 'name {i}')" for i in range(start, start + 1000)))
         fill("items")
         for kind, mode, clients in CELLS:
-            if kind == "delete":
-                fill("gone")
-            post("/checkpoint", {})
-            duration = ["-T", "60", "--random-seed=131"] if TIMED else ["-t", str(COUNT[kind] // clients)]
-            command = [PGBENCH, "-n", "-M", mode, "-c", str(clients), "-j", str(min(clients, 2)), *duration]
-            command += ["-f", scripts[kind], "-h", "127.0.0.1", "-p", str(ports["pg"]), "-U", "t", "-D", "i=0", "t"]
-            before = processor_seconds(server.pid)
-            done = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "PGSSLMODE": "disable"})
-            used = processor_seconds(server.pid) - before
-            tps = re.search(r"tps = ([0-9.]+)", done.stdout)
-            failed = re.search(r"number of failed transactions: ([0-9]+)", done.stdout)
-            if done.returncode or not tps or (failed and failed[1] != "0"):
-                raise SystemExit(f"{kind} {mode} {clients}: {done.stdout}\n{done.stderr[-2000:]}")
-            processed = re.search(r"number of transactions actually processed:\s*(\d+)", done.stdout)
-            if not processed or int(processed[1]) <= 0 or (not TIMED and int(processed[1]) != COUNT[kind]):
-                raise SystemExit(done.stdout)
-            speed[kind, mode, clients] = 1e6 * used / int(processed[1]), float(tps[1])
-            if TIMED:
-                print(os.path.basename(binary), processed[1], "transactions", used, "CPU seconds", flush=True)
-            if kind == "delete":
-                assert b'"n":0' in sql("SELECT COUNT(*) AS n FROM gone").replace(b" ", b"")
+            # Each DELETE must find a row. Measure complete batches and omit
+            # refill and checkpoint time from both CPU and wall time.
+            total = cpu = elapsed = 0
+            timed = (TIMED or WRITES) and kind != "delete"
+            while True:
+                if kind == "delete":
+                    fill("gone")
+                post("/checkpoint", {})
+                duration = ["-T", "60", "--random-seed=131"] if timed else ["-t", str(COUNT[kind] // clients)]
+                command = [PGBENCH, "-n", "-M", mode, "-c", str(clients), "-j", str(min(clients, 2)), *duration]
+                command += ["-f", scripts[kind], "-h", "127.0.0.1", "-p", str(ports["pg"]), "-U", "t", "-D", "i=0", "t"]
+                before = processor_seconds(server.pid)
+                done = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "PGSSLMODE": "disable"})
+                used = processor_seconds(server.pid) - before
+                tps = re.search(r"tps = ([0-9.]+)", done.stdout)
+                failed = re.search(r"number of failed transactions: ([0-9]+)", done.stdout)
+                if done.returncode or not tps or (failed and failed[1] != "0"):
+                    raise SystemExit(f"{kind} {mode} {clients}: {done.stdout}\n{done.stderr[-2000:]}")
+                processed = re.search(r"number of transactions actually processed:\s*(\d+)", done.stdout)
+                if not processed or int(processed[1]) <= 0 or (not timed and int(processed[1]) != COUNT[kind]):
+                    raise SystemExit(done.stdout)
+                total += int(processed[1])
+                elapsed += int(processed[1]) / float(tps[1])
+                cpu += used
+                if kind == "delete":
+                    assert b'"n":0' in sql("SELECT COUNT(*) AS n FROM gone").replace(b" ", b"")
+                if not WRITES or timed or elapsed >= 60:
+                    break
+            speed[kind, mode, clients] = 1e6 * cpu / total, total / elapsed
+            if TIMED or WRITES:
+                print(os.path.basename(binary), kind, mode, total, "transactions", cpu, "CPU seconds", elapsed, "seconds", flush=True)
     except Exception:
         print(open(folder + "/log", errors="replace").read()[-3000:])
         raise
@@ -101,6 +117,8 @@ for pair in range(PAIRS):
     names = list(BUILDS)
     order = names[pair % 3:] + names[:pair % 3]
     order = order if pair % 2 == 0 else order[::-1]
+    if WRITES:
+        order = names if pair % 2 == 0 else names[::-1]
     for name in order:
         for cell, numbers in run(BUILDS[name], scripts).items():
             found[cell][name].append(numbers)
@@ -111,7 +129,7 @@ for part, title in enumerate(("processor microseconds per statement", "statement
     print("##", title)
     for cell, builds in found.items():
         first = [numbers[part] for numbers in builds["main"]]
-        for name in ("branch", "again"):
+        for name in list(BUILDS)[1:]:
             other = [numbers[part] for numbers in builds[name]]
             ratios = [b / a for a, b in zip(first, other)]
             draws = sorted(statistics.median(random.choices(ratios, k=len(ratios))) for _ in range(10000))
