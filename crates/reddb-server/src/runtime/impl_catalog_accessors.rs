@@ -119,7 +119,7 @@ impl RedDBRuntime {
     /// Rewrite a paged append-only SQL collection as native compressed blocks.
     /// A hypertable additionally groups rows by its declared event-time chunk.
     pub fn compact_append_only_history(&self, collection: &str) -> RedDBResult<()> {
-        self.check_write(super::write_gate::WriteKind::Maintenance)?;
+        let _write = self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
             .inner
             .db

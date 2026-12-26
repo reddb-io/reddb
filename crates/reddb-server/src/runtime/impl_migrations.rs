@@ -377,7 +377,7 @@ impl RedDBRuntime {
         raw_query: &str,
         q: &CreateMigrationQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
 

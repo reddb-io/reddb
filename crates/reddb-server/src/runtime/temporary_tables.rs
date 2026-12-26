@@ -81,7 +81,7 @@ impl TemporaryTables {
             if table.partition_by.is_some() {
                 return Err(unsupported("partitioned temporary tables"));
             }
-            primary.check_write(super::write_gate::WriteKind::Ddl)?;
+            let _write = primary.check_write(super::write_gate::WriteKind::Ddl)?;
             primary
                 .check_query_privilege(&QueryExpr::CreateTable(table.clone()))
                 .map_err(RedDBError::Query)?;

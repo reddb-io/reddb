@@ -389,6 +389,19 @@ impl RedDBRuntime {
             primary_addr: primary_addr.clone(),
         };
         self.inner.write_gate.set_role(new_role);
+
+        // What the running statements store still belongs to the log of this
+        // primary. They must not wait for each other here: for replicas, or
+        // for rows of an open transaction.
+        if let Some(primary) = self.primary_replication() {
+            primary.commit_waiter.cancel_all();
+        }
+        // Before the first row of the new primary, which can have the row id of
+        // one of theirs.
+        self.end_transactions_of_the_former_primary();
+        self.inner.write_gate.running().wait_until_ended();
+
+        // Their records carry the owner and the term of this primary.
         let new_owner_subject = owner_subject_for_actor(&primary_addr);
         let _ = self
             .inner
@@ -437,9 +450,6 @@ impl RedDBRuntime {
         if let Some(primary) = old_primary {
             primary.shutdown();
         }
-        // Before the first row of the new primary, which can have the row id of
-        // one of theirs. A COMMIT that waited for replicas has stopped above.
-        self.end_transactions_of_the_former_primary();
 
         // Seed the replica's logical replay cursor from the old primary's
         // durable head LSN so when this node starts following the successor
@@ -478,6 +488,16 @@ impl RedDBRuntime {
             term: adopted_term,
             primary_addr,
         })
+    }
+
+    /// Refuses new writes until the answer is dropped. The writes that run now
+    /// go on: see `running_writes`.
+    pub(crate) fn begin_planned_change_of_the_primary(&self) -> super::write_turns::PlannedChange {
+        super::write_turns::PlannedChange::begin(&self.inner.write_gate)
+    }
+
+    pub(crate) fn running_writes(&self) -> usize {
+        self.inner.write_gate.running().count()
     }
 
     /// Re-point an active replica's background pull loop to a newly elected

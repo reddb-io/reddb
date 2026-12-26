@@ -135,6 +135,10 @@ impl LeaseGateState {
 /// the data-safety plan), and shouldn't be a single-flag decision.
 #[derive(Debug)]
 pub struct WriteGate {
+    /// Statements that may write and have not ended yet.
+    running: super::write_turns::RunningWrites,
+    /// A planned change of the primary waits for them. No others may start.
+    changing_role: AtomicBool,
     /// Operator-set read-only flag. Mutated by `POST /admin/readonly`
     /// and by boot-time resolution (CLI/env/persisted state). Sticky:
     /// the archive-lag auto-pause path (#519) never touches this — only
@@ -194,6 +198,8 @@ impl WriteGate {
         };
         let is_replica = matches!(options.replication.role, ReplicationRole::Replica { .. });
         Self {
+            running: Default::default(),
+            changing_role: AtomicBool::new(false),
             read_only: AtomicBool::new(options.read_only),
             is_replica_role: AtomicBool::new(is_replica),
             role: parking_lot::RwLock::new(options.replication.role.clone()),
@@ -236,11 +242,86 @@ impl WriteGate {
     /// so forgetting to consult the gate becomes a structural
     /// property — not a discipline question.
     pub fn check_consent(&self, kind: WriteKind) -> RedDBResult<crate::application::WriteConsent> {
-        if self.is_replica_role.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is a replica — {} rejected on public surface; run it on the primary",
-                kind.label()
-            )));
+        self.admit(kind, false)?;
+        Ok(crate::application::WriteConsent {
+            kind,
+            _turn: None,
+            _seal: crate::application::WriteConsentSeal::new(),
+        })
+    }
+
+    /// [`Self::check_consent`] for a request. A change of the primary waits
+    /// until the consent is gone.
+    pub(crate) fn consent_for_request(
+        self: &std::sync::Arc<Self>,
+        kind: WriteKind,
+    ) -> RedDBResult<crate::application::WriteConsent> {
+        let turn = super::write_turns::SharedWriteTurn::begin(self);
+        self.admit(kind, false)?;
+        Ok(crate::application::WriteConsent {
+            kind,
+            _turn: Some(std::sync::Arc::new(turn)),
+            _seal: crate::application::WriteConsentSeal::new(),
+        })
+    }
+
+    /// The permission of one statement to write, until it ends. A statement
+    /// can ask again for one of its parts: that part may end too, also when
+    /// this server has become a replica in between.
+    pub(crate) fn begin_write(
+        &self,
+        kind: WriteKind,
+    ) -> RedDBResult<super::write_turns::WriteTurn<'_>> {
+        // Counted before the role is read. `set_role` writes the role before it
+        // counts, so one of the two sees the other.
+        let turn = self.running.begin();
+        self.admit(kind, turn.is_part_of_another())?;
+        Ok(turn)
+    }
+
+    /// The same for a COMMIT, which asks only when it has something to store,
+    /// and for the work of the server itself.
+    pub(crate) fn begin_own_write(&self) -> super::write_turns::WriteTurn<'_> {
+        self.running.begin()
+    }
+
+    pub(crate) fn running(&self) -> &super::write_turns::RunningWrites {
+        &self.running
+    }
+
+    /// Whether this server gives the writes to another one, now or already.
+    pub(crate) fn primary_is_elsewhere(&self) -> bool {
+        self.is_replica_role.load(Ordering::SeqCst) || self.changing_role.load(Ordering::SeqCst)
+    }
+
+    /// Refuses new writes for a planned change of the primary, or takes that
+    /// back when the change doesn't happen.
+    pub(crate) fn set_changing_role(&self, changing: bool) {
+        self.changing_role.store(changing, Ordering::SeqCst);
+    }
+
+    /// The error of a write that this server gives to another one. Nothing of
+    /// the write is stored, so it can be sent again.
+    pub(crate) fn not_the_primary(&self, what: &str) -> RedDBError {
+        if let ReplicationRole::Replica { primary_addr } = self.role() {
+            let place = match primary_addr.trim() {
+                "" => String::new(),
+                address => format!(" at {address}"),
+            };
+            return RedDBError::ReadOnly(format!(
+                "instance is a replica — {what} rejected on public surface, nothing was stored; \
+                 run it on the primary{place}"
+            ));
+        }
+        RedDBError::ReadOnly(format!(
+            "the primary is changing — {what} rejected, nothing was stored; \
+             send it again to the new primary"
+        ))
+    }
+
+    fn admit(&self, kind: WriteKind, running: bool) -> RedDBResult<()> {
+        if !running && self.primary_is_elsewhere() {
+            return Err(self.not_the_primary(kind.label()));
         }
         if self.stopping.load(Ordering::Acquire)
             && matches!(
@@ -259,7 +340,10 @@ impl WriteGate {
                 kind.label()
             )));
         }
-        self.check_ownership(kind)?;
+        // The owner changes together with the role.
+        if !running {
+            self.check_ownership(kind)?;
+        }
         if self.read_only.load(Ordering::Acquire) {
             return Err(RedDBError::ReadOnly(format!(
                 "instance is configured read_only — {} rejected",
@@ -283,10 +367,7 @@ impl WriteGate {
                 kind.label()
             )));
         }
-        Ok(crate::application::WriteConsent {
-            kind,
-            _seal: crate::application::WriteConsentSeal::new(),
-        })
+        Ok(())
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -330,7 +411,7 @@ impl WriteGate {
         let is_replica = matches!(new_role, ReplicationRole::Replica { .. });
         let mut guard = self.role.write();
         *guard = new_role;
-        self.is_replica_role.store(is_replica, Ordering::Release);
+        self.is_replica_role.store(is_replica, Ordering::SeqCst);
     }
 
     /// Issue #826 — borrow the write-admission flow controller. Callers

@@ -280,7 +280,7 @@ impl RedDBRuntime {
         name: &str,
         at_lsn: Option<u64>,
     ) -> RedDBResult<reddb_file::ForkInfo> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let key = key(name)?;
         let parent = self.fork_parent_path()?;
         let store = self.inner.db.snapshot().store();
@@ -416,7 +416,7 @@ impl RedDBRuntime {
     }
 
     fn release_fork(&self, name: &str, state: ForkState) -> RedDBResult<Option<PathBuf>> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if self.current_xid().is_some() {
             return Err(failure(
                 "store forks cannot join an uncommitted transaction",
@@ -460,7 +460,7 @@ impl RedDBRuntime {
     }
 
     pub fn drop_fork_store(&self, name: &str) -> RedDBResult<bool> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if self.current_xid().is_some() {
             return Err(failure(
                 "store forks cannot join an uncommitted transaction",

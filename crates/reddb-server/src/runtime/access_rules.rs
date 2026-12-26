@@ -3246,21 +3246,48 @@ mod tests {
         drop(second);
     }
 
-    /// Clients that send single statements, without a transaction, while the
-    /// role changes. What was answered with OK is on the new primary, and the
-    /// former primary has nothing that the new one doesn't have.
+    /// Clients that write without a transaction while the role changes. What was
+    /// answered with OK is on the new primary, and the former primary has nothing
+    /// that the new one doesn't have.
     #[test]
     fn a_change_of_role_beside_single_statements() {
         const CLIENTS: u64 = 8;
+        const BULK: usize = 300;
+        // Each client writes in its own way, one row after the other.
+        let statement = |writer: u64, id: usize| match writer {
+            0..=3 => some_rows(id, id + 1, 1),
+            4 => some_rows(1_000_000 + id * BULK, 1_000_000 + (id + 1) * BULK, 1),
+            5 => format!("INSERT INTO pairs KV (key, value) VALUES ('k{id}', {id})"),
+            6 => format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"n": {id}}})"#),
+            _ => format!("INSERT INTO net NODE (label, node_type) VALUES ('n{id}', 'x')"),
+        };
+        let table = |writer: u64| match writer {
+            0..=4 => "t",
+            5 => "pairs",
+            6 => "docs",
+            _ => "net",
+        };
         let mut wrong = Vec::new();
-        for round in 0..10_u64 {
+        for round in 0..20_u64 {
             let directory = tempfile::tempdir().expect("directory");
             let (first, second) = two_servers(directory.path());
+            let position = first.primary_logical_head_lsn();
+            for sql in [
+                "CREATE KV pairs",
+                "CREATE DOCUMENT docs",
+                "CREATE GRAPH net",
+            ] {
+                run_as(&first, 1, sql).expect(sql);
+            }
+            follow(&first, &second, &LogicalChangeApplier::new(position));
             let log = first.primary_replication().expect("primary");
             let start = first.primary_logical_head_lsn();
+            let count = |runtime: &RedDBRuntime, name: &str| {
+                answer(runtime, &format!("SELECT * FROM {name}")).len()
+            };
             let stop = std::sync::atomic::AtomicBool::new(false);
-            // For each client: the new rows and the number of updates that
-            // were answered with OK, and the statements that were refused.
+            // For each client: how many of its new rows and of its updates were
+            // answered with OK, and the refused statements.
             let (sent, records) = std::thread::scope(|scope| {
                 let writers: Vec<_> = (0..CLIENTS)
                     .map(|writer| {
@@ -3270,8 +3297,8 @@ mod tests {
                             let (mut rows, mut updates, mut refused) = (Vec::new(), 0_i64, 0);
                             for n in 0.. {
                                 let id = (10_000 + n * CLIENTS + writer) as usize;
-                                match run_as(first, client, &some_rows(id, id + 1, 1)) {
-                                    Ok(_) => rows.push(id as i64),
+                                match run_as(first, client, &statement(writer, id)) {
+                                    Ok(_) => rows.push(id),
                                     Err(_) => refused += 1,
                                 }
                                 let update = format!("UPDATE t SET n = n + 1 WHERE id = {writer}");
@@ -3280,7 +3307,7 @@ mod tests {
                                     Err(_) => refused += 1,
                                 }
                                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                                    return (writer as i64, rows, updates, refused);
+                                    return (writer, rows, updates, refused);
                                 }
                             }
                             unreachable!()
@@ -3310,32 +3337,58 @@ mod tests {
                 impl_replica_loop::sync_replicated_change_aux_state(&second, &record);
             }
             let (new_primary, former) = (table_of(&second), table_of(&first));
-            let mut lost_rows = 0;
-            let mut lost_updates = 0;
-            for (writer, rows, updates, _) in &sent {
-                let there = |id: i64, n: i64| new_primary.contains(&(Some(id), Some(n)));
-                lost_rows += rows.iter().filter(|id| !there(**id, 1)).count();
-                let found = new_primary.iter().find(|row| row.0 == Some(*writer));
-                let found = found.and_then(|row| row.1).unwrap_or(-1);
-                lost_updates += (*updates - found).max(0);
+            let has: std::collections::HashSet<_> = new_primary.iter().collect();
+            let (mut stored, mut updated, mut refused) = (0, 0, 0);
+            let mut faults = Vec::new();
+            for (writer, rows, updates, errors) in &sent {
+                stored += rows.len();
+                updated += updates;
+                refused += errors;
+                let missing = match writer {
+                    0..=3 => rows
+                        .iter()
+                        .filter(|id| !has.contains(&(Some(**id as i64), Some(1))))
+                        .count(),
+                    4 => rows
+                        .iter()
+                        .flat_map(|id| (id * BULK..(id + 1) * BULK).map(|n| 1_000_000 + n as i64))
+                        .filter(|id| !has.contains(&(Some(*id), Some(1))))
+                        .count(),
+                    _ => rows.len().abs_diff(count(&second, table(*writer))),
+                };
+                if missing > 0 {
+                    faults.push(format!("{missing} new rows of client {writer}"));
+                }
+                let found = new_primary.iter().find(|row| row.0 == Some(*writer as i64));
+                let found = found.and_then(|row| row.1);
+                if found != Some(*updates) {
+                    faults.push(format!(
+                        "client {writer}: {updates} updates, found {found:?}"
+                    ));
+                }
             }
-            let missing = |from: &[(Option<i64>, Option<i64>)],
-                           other: &[(Option<i64>, Option<i64>)]| {
-                from.iter().filter(|row| !other.contains(*row)).count()
-            };
-            let more = missing(&former, &new_primary);
-            let less = missing(&new_primary, &former);
-            let stored: usize = sent.iter().map(|client| client.1.len()).sum();
-            let updated: i64 = sent.iter().map(|client| client.2).sum();
-            let refused: i32 = sent.iter().map(|client| client.3).sum();
+            if former != new_primary {
+                faults.push(format!(
+                    "the former primary has {} rows, the new one {}",
+                    former.len(),
+                    new_primary.len()
+                ));
+            }
+            for name in ["pairs", "docs", "net"] {
+                let (new, old) = (count(&second, name), count(&first, name));
+                if new != old {
+                    faults.push(format!(
+                        "{name}: {old} on the former primary, {new} on the new"
+                    ));
+                }
+            }
             println!(
-                "RESULT round {round}: {stored} rows and {updated} updates answered with OK, \
-                 {refused} refused; not on the new primary: {lost_rows} rows, {lost_updates} \
-                 updates; only on the former one: {more}, only on the new one: {less}"
+                "RESULT round {round}: {stored} inserts and {updated} updates answered with OK, \
+                 {refused} refused, faults: {faults:?}"
             );
             assert!(stored > 0 && updated > 0, "the clients changed nothing");
             assert!(refused > 0, "no statement came after the change of role");
-            if lost_rows > 0 || lost_updates > 0 || more > 0 || less > 0 {
+            if !faults.is_empty() {
                 wrong.push(round);
             }
         }

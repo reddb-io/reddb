@@ -868,7 +868,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_commit(&self, input: CreateCommitInput) -> RedDBResult<Commit> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -969,7 +969,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_branch_create(&self, input: CreateBranchInput) -> RedDBResult<Ref> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1005,7 +1005,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_branch_delete(&self, name: &str) -> RedDBResult<()> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1042,7 +1042,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_tag_create(&self, input: CreateTagInput) -> RedDBResult<Ref> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1064,7 +1064,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_tag_delete(&self, name: &str) -> RedDBResult<()> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1180,7 +1180,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_merge(&self, input: MergeInput) -> RedDBResult<MergeOutcome> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1385,7 +1385,7 @@ impl RedDBRuntime {
     /// are on one connection, so there it takes the user who started it, or an
     /// administrator.
     pub fn vcs_merge_abort(&self, connection_id: u64) -> RedDBResult<()> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1422,7 +1422,7 @@ impl RedDBRuntime {
         commit: &str,
         author: Author,
     ) -> RedDBResult<MergeOutcome> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1467,7 +1467,7 @@ impl RedDBRuntime {
         commit: &str,
         author: Author,
     ) -> RedDBResult<Commit> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1499,7 +1499,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_reset(&self, input: ResetInput) -> RedDBResult<()> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
@@ -1756,7 +1756,7 @@ impl RedDBRuntime {
     }
 
     pub fn vcs_conflict_resolve(&self, conflict_id: &str, resolved: JsonValue) -> RedDBResult<()> {
-        self.check_write(WriteKind::History)?;
+        let _write = self.check_write(WriteKind::History)?;
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();
         let row = merge_data::metadata_row(&store, vc::CONFLICTS, conflict_id)?

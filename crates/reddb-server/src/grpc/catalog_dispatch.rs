@@ -788,12 +788,15 @@ fn authorize_binding(
 
     // Replica write gate. Every RPC that used to call `authorize_write` is
     // bound to `GrpcAuthClass::Write`, so the gate covers the same set
-    // regardless of the command's own auth requirement.
+    // regardless of the command's own auth requirement. The body of the call
+    // has not arrived yet, so the command asks again when it writes.
     if binding.auth == GrpcAuthClass::Write {
-        runtime
-            .runtime
-            .check_write(crate::runtime::write_gate::WriteKind::Dml)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        drop(
+            runtime
+                .runtime
+                .check_write(crate::runtime::write_gate::WriteKind::Dml)
+                .map_err(|error| Status::failed_precondition(error.to_string()))?,
+        );
     }
 
     Ok(GrpcDispatchContext {

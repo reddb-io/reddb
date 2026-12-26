@@ -47,6 +47,7 @@ use crate::replication::election::{
     ElectionRequest, ElectionTransport, FileLastVoteStore, LastVote, LastVoteStore, Member,
     MemberKind, RefusalReason, VoteDecision, VoteRequest, Voter,
 };
+use crate::replication::primary::ReplicaState;
 use crate::replication::request_auth::ReplicaRequestAuth;
 use crate::replication::signal_plane::{
     CatalogVersionHint, LivenessObservation, LivenessStatus, LoadBucket, LoadMetricSample,
@@ -310,6 +311,18 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
         }
     }
     Ok(peers)
+}
+
+/// Whether the target of a planned change has every change up to `lsn`. A
+/// replica can have another name in the registry than its node: then every
+/// replica has to be there.
+fn has_every_change(replicas: &[ReplicaState], target: &str, lsn: u64) -> bool {
+    let reached =
+        |replica: &ReplicaState| replica.last_durable_lsn.max(replica.last_acked_lsn) >= lsn;
+    match replicas.iter().find(|replica| replica.id == target) {
+        Some(replica) => reached(replica),
+        None => !replicas.is_empty() && replicas.iter().all(reached),
+    }
 }
 
 /// Empty for an address that can't be used, so that nothing connects to it.
@@ -2094,27 +2107,42 @@ impl SupervisorNode {
             };
         }
 
-        // 1. Freeze new public writes on the current primary before draining
-        //    the final LSN to the target replica so zero writes slip through.
-        runtime.fence_supervisor_lease_loss();
-        let target_lsn = runtime
-            .primary_replication()
-            .map(|p| p.current_logical_lsn())
-            .unwrap_or(0);
+        // 1. Refuse new writes, let the running ones end, and only then read
+        //    the position that the target has to reach. A heartbeat meanwhile
+        //    renews the lease, so the lease can't refuse them. If the target
+        //    doesn't get there in time, this server stays the primary: every
+        //    write that it answered with OK would be missing on the target.
+        let planned = runtime.begin_planned_change_of_the_primary();
         let deadline = Instant::now() + timeout;
-        if target_lsn > 0 {
-            if let Some(primary) = runtime.primary_replication() {
-                while Instant::now() < deadline {
-                    let caught_up = primary
-                        .replica_snapshots()
-                        .iter()
-                        .any(|s| s.last_durable_lsn.max(s.last_acked_lsn) >= target_lsn);
-                    if caught_up {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                }
+        let mut target_lsn = None;
+        loop {
+            if target_lsn.is_none() && runtime.running_writes() == 0 {
+                let primary = runtime.primary_replication();
+                target_lsn = Some(primary.map_or(0, |primary| primary.current_logical_lsn()));
             }
+            let there = target_lsn.is_some_and(|lsn| {
+                lsn == 0
+                    || runtime.primary_replication().is_some_and(|primary| {
+                        has_every_change(&primary.replica_snapshots(), &req.target_node_id, lsn)
+                    })
+            });
+            if there {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let error = match target_lsn {
+                    None => "statements that write did not end in time".to_string(),
+                    Some(lsn) => format!("the target did not reach position {lsn} in time"),
+                };
+                return SupervisorSwitchoverReply {
+                    ok: false,
+                    new_term: self.current_term(),
+                    new_leader_id: String::new(),
+                    new_leader_addr: String::new(),
+                    error: format!("switchover refused, the primary stays: {error}"),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
         // 2. Demote self cleanly in-process BEFORE asking target to promote,
@@ -2130,6 +2158,8 @@ impl SupervisorNode {
                 error: format!("primary demotion failed during switchover: {err}"),
             };
         }
+        // This server is a replica now, which refuses writes by itself.
+        drop(planned);
         {
             let mut tracker = self.tracker.lock();
             tracker.leader_id = None;

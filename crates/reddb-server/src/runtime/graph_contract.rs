@@ -34,7 +34,7 @@ impl RedDBRuntime {
         collection: &str,
         graph: Option<GraphContract>,
     ) -> RedDBResult<()> {
-        self.check_write(super::write_gate::WriteKind::Ddl)?;
+        let _write = self.check_write(super::write_gate::WriteKind::Ddl)?;
         if let (Some(auth), Some((username, role))) = (
             self.inner.auth_store.read().clone(),
             super::execution_context::current_auth_identity(),

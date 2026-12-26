@@ -27,7 +27,7 @@ impl RedDBRuntime {
             vector_metric: None,
             allowed_signers: Vec::new(),
         }))?;
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if crate::runtime::is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }

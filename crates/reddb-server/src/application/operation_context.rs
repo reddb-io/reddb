@@ -39,6 +39,8 @@ pub type Xid = u64;
 #[derive(Debug, Clone)]
 pub struct WriteConsent {
     pub(crate) kind: crate::runtime::write_gate::WriteKind,
+    /// A change of the primary waits for it.
+    pub(crate) _turn: Option<std::sync::Arc<crate::runtime::write_turns::SharedWriteTurn>>,
     pub(crate) _seal: WriteConsentSeal,
 }
 
