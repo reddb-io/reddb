@@ -311,10 +311,139 @@ fn a_transaction_sees_a_row_once_that_another_client_changed_first() {
                     items.checkpoint();
                 }
                 check("after another change", 3);
-                let ended = items.try_run(1, "COMMIT");
-                assert!(ended.is_err(), "the other client changed the row first");
-                let _ = items.try_run(1, "ROLLBACK");
+                refused(&items);
                 check("after the end", 2);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The first client changed a row after another one. Its COMMIT is refused, and
+/// the row has only what the other one stored, for every client.
+fn refused(items: &Items) {
+    let ended = items.try_run(1, "COMMIT").map(|_| "COMMIT");
+    let error = ended.expect_err("the other client was first").to_string();
+    assert!(error.contains("conflict"), "{error}");
+    let _ = items.try_run(1, "ROLLBACK");
+    for connection in [1, 2, 3] {
+        for condition in ["id = 5", "id + 0 = 5"] {
+            assert_eq!(
+                rows(items, connection, condition),
+                [(5, 5, 2)],
+                "client {connection}, {condition}"
+            );
+        }
+    }
+    let change = "UPDATE items SET owner = owner + 1 WHERE id = 5";
+    assert_eq!(items.run(3, change), 1);
+    assert_eq!(rows(items, 1, "id + 0 = 5"), [(5, 5, 3)]);
+}
+
+/// Every kind of statement of the transaction counts such a row once, or not at
+/// all when the transaction deleted it.
+#[test]
+fn every_statement_counts_a_row_once_that_another_client_changed_first() {
+    /// All owners together, before anybody changes one.
+    const OWNERS: i64 = 450;
+    let mut wrong = Vec::new();
+    for (method, on_disk) in SETUPS {
+        for documents in [false, true] {
+            let mut changes = vec![
+                // The change of the first client, and the owner that it stores.
+                (
+                    "UPDATE items SET owner = owner + 1 WHERE id = 5 RETURNING id, owner",
+                    Some(3),
+                ),
+                (
+                    "UPDATE items SET owner = owner + 1 WHERE id + 0 = 5 RETURNING id, owner",
+                    Some(3),
+                ),
+                (
+                    "UPDATE items SET owner = 7 WHERE id = 5 RETURNING id, owner",
+                    Some(7),
+                ),
+                ("DELETE FROM items WHERE id = 5", None),
+                ("DELETE FROM items WHERE id + 0 = 5", None),
+            ];
+            if !documents {
+                changes.push((
+                    "INSERT INTO items (id, v, owner) VALUES (5, 5, 1) \
+                     ON CONFLICT (id) DO UPDATE SET owner = items.owner + 1",
+                    Some(3),
+                ));
+            }
+            for (change, owner) in changes {
+                let items = if documents {
+                    Items::start_documents(method, on_disk)
+                } else {
+                    Items::start(method, on_disk)
+                };
+                let setup =
+                    format!("{method}, on disk: {on_disk}, documents: {documents}, {change}");
+                let mut number = |when: &str, sql: &str, expected: i64| {
+                    let answer = items
+                        .try_run(1, sql)
+                        .unwrap_or_else(|error| panic!("{setup}, {when}, {sql}: {error}"));
+                    let found = answer
+                        .result
+                        .records
+                        .first()
+                        .and_then(|row| row.get("n").map(|value| value.to_string()));
+                    let found = found.and_then(|text| text.parse::<f64>().ok());
+                    if answer.result.records.len() != 1 || found != Some(expected as f64) {
+                        wrong.push(format!("{setup}, {when}, {sql}: {found:?}, not {expected}"));
+                    }
+                };
+                let mut counts = |when: &str, owner: Option<i64>| {
+                    let here = i64::from(owner.is_some());
+                    let owners = OWNERS - 1 + owner.unwrap_or(0);
+                    for (sql, expected) in [
+                        ("SELECT COUNT(*) AS n FROM items", 299 + here),
+                        ("SELECT COUNT(*) AS n FROM items WHERE id = 5", here),
+                        ("SELECT COUNT(*) AS n FROM items WHERE id + 0 = 5", here),
+                        ("SELECT COUNT(*) AS n FROM items WHERE v = 5", 9 + here),
+                        ("SELECT SUM(owner) AS n FROM items", owners),
+                        ("SELECT SUM(owner) AS n FROM items WHERE id >= 0", owners),
+                    ] {
+                        number(when, sql, expected);
+                    }
+                    if let Some(owner) = owner {
+                        let sql = "SELECT v, SUM(owner) AS n FROM items WHERE id = 5 GROUP BY v";
+                        number(when, sql, owner);
+                    }
+                };
+                items.run(1, "BEGIN");
+                counts("at the start", Some(1));
+                items.run(2, "UPDATE items SET owner = owner + 1 WHERE id = 5");
+                counts("after the other client", Some(1));
+
+                let answer = items
+                    .try_run(1, change)
+                    .unwrap_or_else(|error| panic!("{setup}: {error}"));
+                assert_eq!(answer.affected_rows, 1, "{setup}");
+                if change.contains("RETURNING") {
+                    let returned: Vec<_> = answer
+                        .result
+                        .records
+                        .iter()
+                        .map(|row| {
+                            ["id", "owner"].map(|name| row.get(name).map(|value| value.to_string()))
+                        })
+                        .collect();
+                    let expected = ["5".to_string(), owner.expect("an owner").to_string()];
+                    assert_eq!(returned, [expected.map(Some)], "{setup}");
+                }
+                counts("after its own change", owner);
+                if let Some(owner) = owner {
+                    let again = "UPDATE items SET owner = owner + 1 WHERE id = 5";
+                    assert_eq!(items.run(1, again), 1, "{setup}");
+                    counts("after a second change", Some(owner + 1));
+                }
+                let deleted = items.run(1, "DELETE FROM items WHERE id = 5");
+                assert_eq!(deleted, u64::from(owner.is_some()), "{setup}");
+                counts("after a DELETE", None);
+                refused(&items);
             }
         }
     }
