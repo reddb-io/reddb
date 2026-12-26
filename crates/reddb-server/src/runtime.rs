@@ -1741,6 +1741,7 @@ struct RuntimeInner {
     /// runtime-local; persistent accounting belongs in catalog stats.
     kv_stats: KvStatsCounters,
     metrics_ingest_stats: MetricsIngestCounters,
+    last_rollups: parking_lot::Mutex<Option<metrics_sums::LastRollups>>,
     metrics_tenant_activity_stats: MetricsTenantActivityCounters,
     /// Issue #1457 — Concurrent claim counters rendered onto `/metrics`.
     /// Process-local; counters reset on restart by design.
@@ -2436,6 +2437,7 @@ pub(crate) mod memory_buffers;
 mod memory_count_tests;
 pub(crate) mod memory_line;
 pub(crate) mod metric_descriptor_catalog;
+pub(crate) mod metrics_sums;
 pub(crate) mod mutation;
 #[cfg(test)]
 mod mutation_index_topology_tests;

@@ -3,95 +3,6 @@ use super::*;
 /// Expired points that leave with one write to the log.
 const RETENTION_ROWS_PER_WRITE: usize = 1024;
 
-#[derive(Debug, Clone)]
-struct MetricsRetentionRollupPolicy {
-    target: String,
-    aggregation: String,
-    bucket_ns: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct MetricsRollupKey {
-    metric: String,
-    bucket_ns: u64,
-    tags: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone)]
-struct MetricsRollupAccumulator {
-    count: u64,
-    sum: f64,
-    min: f64,
-    max: f64,
-}
-
-impl MetricsRollupAccumulator {
-    fn new(value: f64) -> Self {
-        Self {
-            count: 1,
-            sum: value,
-            min: value,
-            max: value,
-        }
-    }
-
-    fn push(&mut self, value: f64) {
-        self.count = self.count.saturating_add(1);
-        self.sum += value;
-        self.min = self.min.min(value);
-        self.max = self.max.max(value);
-    }
-
-    fn value(&self, aggregation: &str) -> f64 {
-        match aggregation {
-            "sum" => self.sum,
-            "min" => self.min,
-            "max" => self.max,
-            "count" => self.count as f64,
-            _ => self.sum / self.count.max(1) as f64,
-        }
-    }
-}
-
-fn metrics_rollup_policies_for_retention(
-    contract: &crate::physical::CollectionContract,
-) -> Vec<MetricsRetentionRollupPolicy> {
-    contract
-        .metrics_rollup_policies
-        .iter()
-        .filter_map(|spec| {
-            let parsed = crate::storage::timeseries::retention::DownsamplePolicy::parse(spec)?;
-            if parsed.source != "raw"
-                || !matches!(
-                    parsed.aggregation.as_str(),
-                    "avg" | "sum" | "min" | "max" | "count"
-                )
-            {
-                return None;
-            }
-            Some(MetricsRetentionRollupPolicy {
-                target: parsed.target,
-                aggregation: parsed.aggregation,
-                bucket_ns: parsed.bucket_ns,
-            })
-        })
-        .collect()
-}
-
-fn metrics_rollup_collection_for_retention(raw_collection: &str, target: &str) -> String {
-    let sanitized = target
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    format!("red_metrics_rollup_{raw_collection}_{sanitized}")
-}
-
 impl RedDBRuntime {
     pub fn create_export(&self, name: impl Into<String>) -> RedDBResult<ExportDescriptor> {
         self.inner
@@ -419,12 +330,19 @@ impl RedDBRuntime {
             let Some(manager) = store.get_collection(&contract.name) else {
                 continue;
             };
-            let expired = manager.query_all(|entity| match &entity.data {
-                crate::storage::EntityData::TimeSeries(point) => point.timestamp_ns < cutoff_ns,
-                _ => false,
-            });
-            self.materialize_metrics_rollups_for_retention(&contract, &expired)?;
-            let expired: Vec<_> = expired.iter().map(|entity| entity.id).collect();
+            let lock = manager.row_constraint_lock();
+            let _held = lock.lock();
+            let mut expired = Vec::new();
+            let mut tiers = metrics_sums::Rollups::new(&contract);
+            if cutoff_ns > 0 {
+                metrics_sums::visit(&manager, 0, cutoff_ns - 1, |id, point| {
+                    expired.push(id);
+                    for tier in &mut tiers {
+                        tier.touch(point);
+                    }
+                })?;
+            }
+            self.refresh_metrics(&contract.name, tiers, cutoff_ns)?;
             for ids in expired.chunks(RETENTION_ROWS_PER_WRITE) {
                 let (removed, records) = self.remove_rows(&contract.name, "entity", ids)?;
                 for id in &removed {
@@ -434,104 +352,6 @@ impl RedDBRuntime {
             }
             // Also retry projection cleanup if a prior sweep already removed the rows.
             self.prune_expired_sealed_timeseries(&contract.name, cutoff_ns)?;
-        }
-
-        Ok(())
-    }
-
-    fn materialize_metrics_rollups_for_retention(
-        &self,
-        contract: &crate::physical::CollectionContract,
-        raw_points: &[crate::storage::UnifiedEntity],
-    ) -> RedDBResult<()> {
-        if raw_points.is_empty() {
-            return Ok(());
-        }
-        let policies = metrics_rollup_policies_for_retention(contract);
-        if policies.is_empty() {
-            return Ok(());
-        }
-
-        let store = self.inner.db.snapshot().store();
-        for policy in policies {
-            let rollup_collection =
-                metrics_rollup_collection_for_retention(&contract.name, &policy.target);
-            if store.get_collection(&rollup_collection).is_none() {
-                crate::runtime::ddl::polymorphic_resolver::create_if_missing(
-                    &self.inner.db.snapshot(),
-                    &rollup_collection,
-                    crate::catalog::CollectionModel::TIME_SERIES,
-                )?;
-            }
-
-            let mut buckets = BTreeMap::<MetricsRollupKey, MetricsRollupAccumulator>::new();
-            for entity in raw_points {
-                let crate::storage::EntityData::TimeSeries(point) = &entity.data else {
-                    continue;
-                };
-                if !point.value.is_finite() {
-                    continue;
-                }
-                let bucket_ns = (point.timestamp_ns / policy.bucket_ns) * policy.bucket_ns;
-                let mut tags = point
-                    .tags
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect::<Vec<_>>();
-                tags.sort();
-                let key = MetricsRollupKey {
-                    metric: point.metric.clone(),
-                    bucket_ns,
-                    tags,
-                };
-                buckets
-                    .entry(key)
-                    .and_modify(|acc| acc.push(point.value))
-                    .or_insert_with(|| MetricsRollupAccumulator::new(point.value));
-            }
-
-            for (key, accumulator) in buckets {
-                let tags = key.tags.into_iter().collect::<HashMap<_, _>>();
-                if let Some(manager) = store.get_collection(&rollup_collection) {
-                    for entity in manager.query_all(|entity| match &entity.data {
-                        crate::storage::EntityData::TimeSeries(point) => {
-                            point.metric == key.metric
-                                && point.timestamp_ns == key.bucket_ns
-                                && point.tags == tags
-                        }
-                        _ => false,
-                    }) {
-                        store
-                            .delete(&rollup_collection, entity.id)
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                    }
-                }
-
-                let entity = crate::storage::UnifiedEntity::new(
-                    crate::storage::EntityId::new(0),
-                    crate::storage::EntityKind::TimeSeriesPoint(Box::new(
-                        crate::storage::TimeSeriesPointKind {
-                            series: rollup_collection.clone(),
-                            metric: key.metric.clone(),
-                        },
-                    )),
-                    crate::storage::EntityData::TimeSeries(Box::new(
-                        crate::storage::TimeSeriesData {
-                            metric: key.metric,
-                            timestamp_ns: key.bucket_ns,
-                            value: accumulator.value(&policy.aggregation),
-                            tags,
-                            // Rollup outputs keep tags inline; they do not intern
-                            // through the series dictionary.
-                            series_id: None,
-                            fields: std::collections::HashMap::new(),
-                        },
-                    )),
-                );
-                store
-                    .insert_auto(&rollup_collection, entity)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            }
         }
 
         Ok(())
