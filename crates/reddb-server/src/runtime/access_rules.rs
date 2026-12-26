@@ -1063,6 +1063,10 @@ fn apply_definition(
 #[path = "../../tests/support/handoff.rs"]
 mod handoff;
 
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/support/primary_loss.rs"]
+mod primary_loss;
+
 #[cfg(test)]
 mod tests {
     use super::*;
