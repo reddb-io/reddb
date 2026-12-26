@@ -1102,6 +1102,68 @@ mod tests {
     }
 
     #[test]
+    fn forward_error_preserves_bare_and_detailed_scatter_uncertain_outcomes() {
+        let uncertain_messages = [
+            FORWARD_UNCERTAIN.to_string(),
+            format!("{FORWARD_UNCERTAIN}: scatter-write leg on `node-b` failed: connection reset"),
+            format!(
+                "{FORWARD_UNCERTAIN}: scatter-write range ownership drifted on `node-b` (expected [1], served [2])"
+            ),
+            format!("{FORWARD_UNCERTAIN}: duplicate range 2 served during scatter-write"),
+            format!("{FORWARD_UNCERTAIN}: scatter-write covered {{1}} of expected {{1, 2}}"),
+        ];
+        for msg in &uncertain_messages {
+            assert!(is_forward_uncertain_message(msg), "{msg}");
+            let forwarded = forward_error(&RedDBError::Query(msg.clone()));
+            assert_eq!(&forwarded, msg);
+            assert_eq!(forward_error(&RedDBError::Query(forwarded)), *msg);
+        }
+
+        let rejected_messages = [
+            "unknown column 'x'".to_string(),
+            "scatter-write leg on `node-b` rejected: permission denied".to_string(),
+            format!("scatter-write leg on `node-b` rejected: {FORWARD_UNCERTAIN}"),
+            format!("query error: {FORWARD_UNCERTAIN}"),
+            format!("prefix {FORWARD_UNCERTAIN}: scatter-write leg on `node-b` failed: timeout"),
+            format!("{FORWARD_UNCERTAIN} extra"),
+            format!("{FORWARD_UNCERTAIN}!"),
+            format!("{FORWARD_UNCERTAIN}:"),
+            format!("{FORWARD_UNCERTAIN}:no-space"),
+            format!("{FORWARD_UNCERTAIN}: "),
+            format!("{FORWARD_UNCERTAIN}:   "),
+        ];
+        for msg in &rejected_messages {
+            assert!(!is_forward_uncertain_message(msg), "{msg}");
+            let err = RedDBError::Query(msg.clone());
+            assert_eq!(forward_error(&err), err.to_string(), "{msg}");
+        }
+
+        for non_query in [
+            RedDBError::ReadOnly(FORWARD_UNCERTAIN.into()),
+            RedDBError::Internal(FORWARD_UNCERTAIN.into()),
+        ] {
+            assert_eq!(forward_error(&non_query), non_query.to_string());
+        }
+
+        for avail in [
+            RedDBError::ReadOnly(CLUSTER_NOT_READY.into()),
+            RedDBError::Query(OWNER_UNAVAILABLE.into()),
+            RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()),
+            RedDBError::Query(SCATTER_UNAVAILABLE.into()),
+        ] {
+            let forwarded = forward_error(&avail);
+            assert!(!is_forward_uncertain_message(&forwarded), "{forwarded}");
+            assert_ne!(forwarded, avail.to_string());
+        }
+
+        let commit_uncertain = RedDBError::CommitUncertain {
+            lsn: 42,
+            detail: "internal mirror detail".into(),
+        };
+        assert_eq!(forward_error(&commit_uncertain), FORWARD_UNCERTAIN);
+    }
+
+    #[test]
     fn archive_and_duplicate_pending_endpoint_cannot_supply_an_ack() {
         let coord = coordinator();
         let range = range(3, &["b"]).with_compressed_archive_replicas([node_identity_for_id("c")]);

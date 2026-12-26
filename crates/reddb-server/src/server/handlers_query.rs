@@ -428,29 +428,8 @@ impl RedDBServer {
                     object.insert("validation".to_string(), validation.clone());
                     return json_response(422, crate::json::Value::Object(object));
                 }
-                use crate::cluster::live_coordinator::{
-                    owner_start::RANGE_NOT_COMPARED, CLUSTER_NOT_READY, FORWARD_UNCERTAIN,
-                    MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
-                };
-                match &err {
-                    RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
-                        return json_error_code(503, "cluster_unavailable", msg);
-                    }
-                    RedDBError::Query(msg)
-                        if msg.starts_with(RANGE_NOT_COMPARED)
-                            || msg == OWNER_UNAVAILABLE
-                            || msg == MIRROR_QUORUM_UNAVAILABLE
-                            || msg == SCATTER_UNAVAILABLE =>
-                    {
-                        return json_error_code(503, "cluster_unavailable", msg);
-                    }
-                    RedDBError::Query(msg) if msg == FORWARD_UNCERTAIN => {
-                        return json_error_code(504, "forward_uncertain", msg);
-                    }
-                    RedDBError::CommitUncertain { .. } => {
-                        return json_error_code(504, "commit_uncertain", err.to_string());
-                    }
-                    _ => {}
+                if let Some(response) = cluster_query_error_response(&err) {
+                    return response;
                 }
                 if let RedDBError::MovedRedirect(moved) = &err {
                     let encoded_bytes = reddb_wire::encode_moved_redirect(moved);
@@ -2270,6 +2249,33 @@ pub(crate) fn record_rid(record: &crate::storage::query::unified::UnifiedRecord)
 /// of the auth-adjacent code path is the cheaper default.
 pub(crate) fn constant_time_str_eq(a: &str, b: &str) -> bool {
     crate::crypto::constant_time_eq(a.as_bytes(), b.as_bytes())
+}
+
+fn cluster_query_error_response(err: &RedDBError) -> Option<HttpResponse> {
+    use crate::cluster::live_coordinator::{
+        is_forward_uncertain_message, owner_start, CLUSTER_NOT_READY, MIRROR_QUORUM_UNAVAILABLE,
+        OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
+    };
+    match err {
+        RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
+            Some(json_error_code(503, "cluster_unavailable", msg))
+        }
+        RedDBError::Query(msg)
+            if msg.starts_with(owner_start::RANGE_NOT_COMPARED)
+                || msg == OWNER_UNAVAILABLE
+                || msg == MIRROR_QUORUM_UNAVAILABLE
+                || msg == SCATTER_UNAVAILABLE =>
+        {
+            Some(json_error_code(503, "cluster_unavailable", msg))
+        }
+        RedDBError::Query(msg) if is_forward_uncertain_message(msg) => {
+            Some(json_error_code(504, "forward_uncertain", msg))
+        }
+        RedDBError::CommitUncertain { .. } => {
+            Some(json_error_code(504, "commit_uncertain", err.to_string()))
+        }
+        _ => None,
+    }
 }
 
 /// Issue #760 — map a runtime error to a stable NDJSON error code so
@@ -5062,5 +5068,187 @@ mod tests {
         assert_eq!(json_resp.status, 200);
         assert_eq!(json_resp.content_type, "application/json");
         assert!(body_str(&json_resp).starts_with('{'));
+    }
+
+    fn http_query_error(err: &RedDBError) -> HttpResponse {
+        cluster_query_error_response(err).unwrap_or_else(|| {
+            let (status, msg) = map_runtime_error(err);
+            json_error(status, msg)
+        })
+    }
+
+    #[test]
+    fn http_query_error_maps_bare_and_detailed_forward_uncertain_to_504() {
+        use crate::cluster::live_coordinator::{forward_error, FORWARD_UNCERTAIN};
+
+        let cases = [
+            FORWARD_UNCERTAIN.to_string(),
+            format!("{FORWARD_UNCERTAIN}: scatter-write leg on `node-b` failed: connection reset"),
+            format!(
+                "{FORWARD_UNCERTAIN}: scatter-write range ownership drifted on `node-b` (expected [1], served [2])"
+            ),
+            format!("{FORWARD_UNCERTAIN}: duplicate range 2 served during scatter-write"),
+            format!("{FORWARD_UNCERTAIN}: scatter-write covered {{1}} of expected {{1, 2}}"),
+        ];
+
+        for msg in &cases {
+            let direct = RedDBError::Query(msg.clone());
+            let forwarded = RedDBError::Query(forward_error(&direct));
+            for err in [direct, forwarded] {
+                let resp = http_query_error(&err);
+                assert_eq!(resp.status, 504, "{msg}: {}", body_str(&resp));
+                let json: crate::json::Value =
+                    crate::json::from_str(&body_str(&resp)).expect("error json");
+                assert_eq!(json.get("ok"), Some(&JsonValue::Bool(false)));
+                assert_eq!(
+                    json.get("code").and_then(JsonValue::as_str),
+                    Some("forward_uncertain")
+                );
+                assert_eq!(
+                    json.get("error").and_then(JsonValue::as_str),
+                    Some(msg.as_str())
+                );
+                assert_eq!(
+                    json.get("message").and_then(JsonValue::as_str),
+                    Some(msg.as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn http_query_error_rejects_unrelated_and_near_match_query_errors_from_504() {
+        use crate::cluster::live_coordinator::FORWARD_UNCERTAIN;
+
+        let rejected = [
+            "unknown column 'x'".to_string(),
+            "scatter-write leg on `node-b` rejected: constraint violation".to_string(),
+            format!("scatter-write leg on `node-b` rejected: {FORWARD_UNCERTAIN}"),
+            format!("query error: {FORWARD_UNCERTAIN}"),
+            format!("prefix {FORWARD_UNCERTAIN}: scatter-write leg on `node-b` failed: timeout"),
+            format!("{FORWARD_UNCERTAIN} extra"),
+            format!("{FORWARD_UNCERTAIN}!"),
+            format!("{FORWARD_UNCERTAIN}:"),
+            format!("{FORWARD_UNCERTAIN}:no-space"),
+            format!("{FORWARD_UNCERTAIN}: "),
+            format!("{FORWARD_UNCERTAIN}:   "),
+        ];
+
+        for msg in &rejected {
+            let err = RedDBError::Query(msg.clone());
+            assert!(cluster_query_error_response(&err).is_none(), "{msg}");
+            let resp = http_query_error(&err);
+            assert_eq!(resp.status, 400, "{msg}: {}", body_str(&resp));
+            let json: crate::json::Value =
+                crate::json::from_str(&body_str(&resp)).expect("error json");
+            assert_eq!(json.get("code"), None, "{msg}");
+        }
+
+        let readonly = RedDBError::ReadOnly(FORWARD_UNCERTAIN.into());
+        assert!(cluster_query_error_response(&readonly).is_none());
+        assert_eq!(http_query_error(&readonly).status, 403);
+
+        let internal = RedDBError::Internal(FORWARD_UNCERTAIN.into());
+        assert!(cluster_query_error_response(&internal).is_none());
+        assert_eq!(http_query_error(&internal).status, 500);
+    }
+
+    #[test]
+    fn http_query_error_preserves_503_availability_and_distinct_commit_uncertain() {
+        use crate::cluster::live_coordinator::{
+            forward_error, owner_start, CLUSTER_NOT_READY, FORWARD_UNCERTAIN,
+            MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
+        };
+
+        for (err, expected_msg) in [
+            (
+                RedDBError::ReadOnly(CLUSTER_NOT_READY.into()),
+                CLUSTER_NOT_READY,
+            ),
+            (
+                RedDBError::Query(OWNER_UNAVAILABLE.into()),
+                OWNER_UNAVAILABLE,
+            ),
+            (
+                RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()),
+                MIRROR_QUORUM_UNAVAILABLE,
+            ),
+            (
+                RedDBError::Query(SCATTER_UNAVAILABLE.into()),
+                SCATTER_UNAVAILABLE,
+            ),
+        ] {
+            let resp = http_query_error(&err);
+            assert_eq!(resp.status, 503, "{expected_msg}: {}", body_str(&resp));
+            let json: crate::json::Value =
+                crate::json::from_str(&body_str(&resp)).expect("error json");
+            assert_eq!(
+                json.get("code").and_then(JsonValue::as_str),
+                Some("cluster_unavailable")
+            );
+            assert_eq!(
+                json.get("error").and_then(JsonValue::as_str),
+                Some(expected_msg)
+            );
+        }
+
+        let range_closed = format!(
+            "{}: orders/7 on node-b waits for node-a, node-c",
+            owner_start::RANGE_NOT_COMPARED
+        );
+        let direct_closed = RedDBError::Query(range_closed.clone());
+        let forwarded_closed_msg = forward_error(&direct_closed);
+        assert_eq!(forwarded_closed_msg, range_closed);
+        let forwarded_closed = RedDBError::Query(forwarded_closed_msg);
+        for err in [direct_closed, forwarded_closed] {
+            let resp = http_query_error(&err);
+            assert_eq!(resp.status, 503, "{range_closed}: {}", body_str(&resp));
+            let json: crate::json::Value =
+                crate::json::from_str(&body_str(&resp)).expect("range_closed json");
+            assert_eq!(json.get("ok"), Some(&JsonValue::Bool(false)));
+            assert_eq!(
+                json.get("code").and_then(JsonValue::as_str),
+                Some("cluster_unavailable")
+            );
+            assert_eq!(
+                json.get("error").and_then(JsonValue::as_str),
+                Some(range_closed.as_str())
+            );
+            assert_eq!(
+                json.get("message").and_then(JsonValue::as_str),
+                Some(range_closed.as_str())
+            );
+        }
+
+        let commit_err = RedDBError::CommitUncertain {
+            lsn: 7,
+            detail: "observed=0 required=1".into(),
+        };
+        let direct = http_query_error(&commit_err);
+        assert_eq!(direct.status, 504, "{}", body_str(&direct));
+        let direct_json: crate::json::Value =
+            crate::json::from_str(&body_str(&direct)).expect("commit_uncertain json");
+        assert_eq!(
+            direct_json.get("code").and_then(JsonValue::as_str),
+            Some("commit_uncertain")
+        );
+        assert_eq!(
+            direct_json.get("error").and_then(JsonValue::as_str),
+            Some(commit_err.to_string().as_str())
+        );
+
+        let forwarded = RedDBError::Query(forward_error(&commit_err));
+        let fwd_resp = http_query_error(&forwarded);
+        assert_eq!(fwd_resp.status, 504, "{}", body_str(&fwd_resp));
+        let fwd_json: crate::json::Value =
+            crate::json::from_str(&body_str(&fwd_resp)).expect("forwarded commit_uncertain json");
+        assert_eq!(
+            fwd_json.get("code").and_then(JsonValue::as_str),
+            Some("forward_uncertain")
+        );
+        assert_eq!(
+            fwd_json.get("error").and_then(JsonValue::as_str),
+            Some(FORWARD_UNCERTAIN)
+        );
     }
 }

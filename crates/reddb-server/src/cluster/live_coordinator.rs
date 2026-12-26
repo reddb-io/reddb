@@ -156,6 +156,16 @@ pub(crate) const LOCAL_INSTALL_PENDING: &str = "LOCAL_INSTALL_PENDING";
 pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
 pub(crate) const MIRROR_QUORUM_UNAVAILABLE: &str = "insufficient hot mirrors for write quorum";
 pub(crate) const FORWARD_UNCERTAIN: &str = "forwarded query outcome unknown after dispatch";
+
+/// Matches the bare [`FORWARD_UNCERTAIN`] signal or a detailed `"{FORWARD_UNCERTAIN}: <detail>"`
+/// message produced by distributed write paths without allowing loose substring matches.
+pub(crate) fn is_forward_uncertain_message(msg: &str) -> bool {
+    msg == FORWARD_UNCERTAIN
+        || msg
+            .strip_prefix(FORWARD_UNCERTAIN)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .is_some_and(|detail| !detail.trim().is_empty())
+}
 const CATALOG_SYNC_WAIT_MS: u64 = 3_000;
 const LEG_CUT_V1_PREFIX: &str = "__reddb_leg_cut_v1:";
 const LEG_CUT_ANY_PREFIX: &str = "__reddb_leg_cut_v";
@@ -20449,8 +20459,8 @@ fn serde_json_to_value(val: serde_json::Value) -> Value {
 }
 
 // The ingress wraps a forwarded error in Query. Preserve the exact availability
-// signal used by the HTTP handler without changing the wire format.
-fn forward_error(err: &RedDBError) -> String {
+// and uncertainty signals used by the HTTP handler without changing the wire format.
+pub(crate) fn forward_error(err: &RedDBError) -> String {
     match err {
         RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => msg.clone(),
         RedDBError::Query(msg)
@@ -20458,14 +20468,12 @@ fn forward_error(err: &RedDBError) -> String {
                 || msg.starts_with(owner_start::RANGE_NOT_COMPARED)
                 || matches!(
                     msg.as_str(),
-                    MIRROR_QUORUM_UNAVAILABLE
-                        | FORWARD_UNCERTAIN
-                        | OWNER_UNAVAILABLE
-                        | SCATTER_UNAVAILABLE
+                    MIRROR_QUORUM_UNAVAILABLE | OWNER_UNAVAILABLE | SCATTER_UNAVAILABLE
                 ) =>
         {
             msg.clone()
         }
+        RedDBError::Query(msg) if is_forward_uncertain_message(msg) => msg.clone(),
         RedDBError::CommitUncertain { .. } => FORWARD_UNCERTAIN.into(),
         _ => err.to_string(),
     }
