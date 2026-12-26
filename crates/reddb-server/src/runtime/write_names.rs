@@ -19,8 +19,8 @@ use std::sync::Arc;
 use reddb_engine::query::parameters::{visit_expr, visit_query_expr};
 use reddb_engine::query::runtime::field_resolution::parse_runtime_document_path;
 use reddb_rql::ast::{
-    BinOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, TableQuery, TableSource, UnaryOp,
-    EXISTS_EXPR,
+    BinOp, Expr, FieldRef, Filter, OrderByClause, QueryExpr, SelectItem, TableQuery, TableSource,
+    UnaryOp, EXISTS_EXPR,
 };
 use reddb_rql::known_functions::answers_anew;
 use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
@@ -457,6 +457,10 @@ impl RedDBRuntime {
             ),
             _ => return WriteNames::default(),
         };
+        let is_whole = where_expr.is_some() || filter.is_none();
+        if is_whole && self.has_only_own_columns(table, where_expr.as_ref(), set, order_by) {
+            return WriteNames::default();
+        }
         let condition = where_expr
             .clone()
             .or_else(|| filter.as_ref().map(filter_to_expr));
@@ -519,6 +523,42 @@ impl RedDBRuntime {
             unsure,
             ..WriteNames::default()
         }
+    }
+
+    /// Whether a write names only declared columns of its own table. Nearly
+    /// every one does, and then there is nothing to look up for each name.
+    fn has_only_own_columns(
+        &self,
+        table: &str,
+        condition: Option<&Expr>,
+        set: &[(String, Expr)],
+        order_by: &[OrderByClause],
+    ) -> bool {
+        let written = Relation::written(table);
+        let Some((_, contract)) = self.stored_table(&written) else {
+            return false;
+        };
+        let is_own = |field: &FieldRef| match field {
+            FieldRef::TableColumn { table: of, column } => {
+                (of.is_empty() || of == table)
+                    && !column.contains('.')
+                    && contract.declared_columns.iter().any(|c| c.name == *column)
+            }
+            _ => false,
+        };
+        let mut all = order_by
+            .iter()
+            .all(|key| key.expr.is_some() || is_own(&key.field));
+        let keys = order_by.iter().filter_map(|key| key.expr.as_ref());
+        let values = set.iter().map(|(_, value)| value);
+        for expr in condition.into_iter().chain(keys).chain(values) {
+            visit_expr(expr, &mut |part| match part {
+                Expr::Column { field, .. } => all &= is_own(field),
+                Expr::Subquery { .. } => all = false,
+                _ => {}
+            });
+        }
+        all
     }
 
     /// Whether `expr`, or a SELECT in it, calls a function that must not run a
