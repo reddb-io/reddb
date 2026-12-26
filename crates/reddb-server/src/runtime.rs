@@ -1594,11 +1594,10 @@ struct RuntimeInner {
         >,
     >,
     /// Per-connection push idempotency keys written by an open transaction.
-    /// Each entry is `(queue, dedup_key, metadata_entity_id)`. COMMIT checks
-    /// the queue/key subject for first-committer-wins conflicts; ROLLBACK
+    /// COMMIT checks each of them for first-committer-wins conflicts; ROLLBACK
     /// removes the uncommitted metadata row so later producer retries enqueue
     /// normally.
-    pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<(String, String, EntityId)>>>,
+    pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<mvcc_lifecycle::PushedKey>>>,
     /// Per-connection changes to queue deliveries, each with its transaction
     /// or savepoint. ROLLBACK undoes them, the newest first.
     pending_queue_changes:
@@ -2226,6 +2225,7 @@ mod dml_target_scan;
 mod dump;
 mod durability_setting;
 pub(crate) mod engine_config_keys;
+mod enum_lists;
 pub use dump::{RestoredOwners, RowExpiry};
 mod event_filter;
 pub mod evidence_export;
@@ -2374,6 +2374,11 @@ mod short_way_tests;
 mod short_write_tests;
 mod side_values;
 mod single_table_fields;
+mod spatial_read;
+#[cfg(test)]
+mod spatial_read_tests;
+#[cfg(test)]
+mod unique_update_tests;
 pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
 mod not_null_rows;
 mod old_index_entries;
@@ -2543,6 +2548,7 @@ mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
 pub(crate) mod where_subquery;
+mod whole_list;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;

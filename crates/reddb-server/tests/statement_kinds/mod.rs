@@ -185,12 +185,12 @@ kinds!(search, SEARCHES, SearchCommand, {
     Multimodal: User ["SEARCH MULTIMODAL 'hidden' COLLECTION kept"],
     Index: User ["SEARCH INDEX note VALUE 'hidden' COLLECTION kept"],
     Context: User ["SEARCH CONTEXT 'hidden'"],
-    SpatialRadius: User ["SEARCH SPATIAL RADIUS 1 1 5 COLLECTION kept COLUMN note"],
-    SpatialBbox: User ["SEARCH SPATIAL BBOX 1 1 2 2 COLLECTION kept COLUMN note"],
+    SpatialRadius: User ["SEARCH SPATIAL RADIUS 1 1 5 COLLECTION kept COLUMN spot"],
+    SpatialBbox: User ["SEARCH SPATIAL BBOX 0 0 2 2 COLLECTION kept COLUMN spot"],
     SpatialWithinPolygon: User [
-        "SEARCH SPATIAL WITHIN POLYGON ((0 0), (0 1), (1 1)) COLLECTION kept COLUMN note",
+        "SEARCH SPATIAL WITHIN POLYGON ((0 0), (0 2), (2 2), (2 0)) COLLECTION kept COLUMN spot",
     ],
-    SpatialNearest: User ["SEARCH SPATIAL NEAREST 1 1 K 1 COLLECTION kept COLUMN note"],
+    SpatialNearest: User ["SEARCH SPATIAL NEAREST 1 1 K 1 COLLECTION kept COLUMN spot"],
 });
 
 kinds!(probabilistic, PROBABILISTIC, ProbabilisticCommand, {

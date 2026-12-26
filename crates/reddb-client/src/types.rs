@@ -306,7 +306,58 @@ fn parse_record(record: &serde_json::Value, columns: &[String]) -> Vec<(String, 
         .collect()
 }
 
-fn json_to_value_out(value: &serde_json::Value) -> ValueOut {
+/// The largest whole number up to which a JSON number is exact in every client.
+const MAX_JSON_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// A number that the server writes as an object of one text, because a JSON
+/// number can't hold it. It does so only when it has to: `{"$int":"5"}` is a
+/// document of the user.
+fn exact_number(value: &serde_json::Value) -> Option<ValueOut> {
+    let object = value.as_object().filter(|object| object.len() == 1)?;
+    let (form, text) = object.iter().next()?;
+    let text = text.as_str()?;
+    match form.as_str() {
+        "$int" => {
+            let number: i64 = text.parse().ok()?;
+            (number.unsigned_abs() > MAX_JSON_SAFE_INTEGER).then_some(ValueOut::Integer(number))
+        }
+        "$uint" => {
+            let number: u64 = text.parse().ok()?;
+            (number > MAX_JSON_SAFE_INTEGER).then(|| {
+                i64::try_from(number)
+                    .map_or_else(|_| ValueOut::String(number.to_string()), ValueOut::Integer)
+            })
+        }
+        "$decimal" => serde_json::from_str::<serde_json::Number>(text)
+            .is_ok()
+            .then(|| ValueOut::String(text.to_string())),
+        "$float" => match text {
+            "NaN" => Some(ValueOut::Float(f64::NAN)),
+            "Infinity" => Some(ValueOut::Float(f64::INFINITY)),
+            "-Infinity" => Some(ValueOut::Float(f64::NEG_INFINITY)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A list with its exact numbers as plain ones. The server writes no such forms
+/// inside a document, so what looks like one there belongs to the user.
+fn plain_list(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => items.iter().map(plain_list).collect(),
+        value => match exact_number(value) {
+            Some(ValueOut::Integer(number)) => number.into(),
+            Some(ValueOut::String(digits)) => match digits.parse::<u64>() {
+                Ok(number) => number.into(),
+                Err(_) => digits.into(),
+            },
+            _ => value.clone(),
+        },
+    }
+}
+
+pub(crate) fn json_to_value_out(value: &serde_json::Value) -> ValueOut {
     match value {
         serde_json::Value::Null => ValueOut::Null,
         serde_json::Value::Bool(value) => ValueOut::Bool(*value),
@@ -320,8 +371,9 @@ fn json_to_value_out(value: &serde_json::Value) -> ValueOut {
             }
         }
         serde_json::Value::String(value) => ValueOut::String(value.clone()),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            ValueOut::String(value.to_string())
+        serde_json::Value::Array(_) => ValueOut::String(plain_list(value).to_string()),
+        serde_json::Value::Object(_) => {
+            exact_number(value).unwrap_or_else(|| ValueOut::String(value.to_string()))
         }
     }
 }
@@ -346,8 +398,61 @@ pub struct BulkInsertResult {
 
 #[cfg(test)]
 mod query_envelope_tests {
-    use super::QueryResult;
+    use super::{json_to_value_out, QueryResult, ValueOut};
     use serde_json::json;
+
+    /// B-1168: a program got `{"$int":"9007199254740993"}` as a text.
+    #[test]
+    fn numbers_that_json_cannot_hold_are_numbers() {
+        let text = |text: &str| ValueOut::String(text.to_string());
+        for (json, expected) in [
+            (
+                json!({"$int": "9007199254740993"}),
+                ValueOut::Integer(9007199254740993),
+            ),
+            (
+                json!({"$int": i64::MIN.to_string()}),
+                ValueOut::Integer(i64::MIN),
+            ),
+            (
+                json!({"$uint": "9007199254740993"}),
+                ValueOut::Integer(9007199254740993),
+            ),
+            (
+                json!({"$uint": u64::MAX.to_string()}),
+                text("18446744073709551615"),
+            ),
+            (json!({"$decimal": "123.4567"}), text("123.4567")),
+            (
+                json!({"$float": "-Infinity"}),
+                ValueOut::Float(f64::NEG_INFINITY),
+            ),
+            (json!(1e300), ValueOut::Float(1e300)),
+            (
+                json!([1, {"$int": "-9007199254740993"}, [{"$uint": u64::MAX.to_string()}]]),
+                text("[1,-9007199254740993,[18446744073709551615]]"),
+            ),
+        ] {
+            assert_eq!(json_to_value_out(&json), expected, "{json}");
+        }
+        let nan = json_to_value_out(&json!({"$float": "NaN"}));
+        assert!(matches!(nan, ValueOut::Float(number) if number.is_nan()));
+    }
+
+    #[test]
+    fn a_document_that_looks_like_a_number_stays_a_document() {
+        for json in [
+            json!({"$int": "5"}),
+            json!({"$int": "x"}),
+            json!({"$int": 9007199254740993_i64}),
+            json!({"$uint": "7"}),
+            json!({"$int": "9007199254740993", "unit": "m"}),
+            json!({"size": {"$int": "9007199254740993"}}),
+            json!([{"size": {"$int": "9007199254740993"}}, {"$int": "5"}]),
+        ] {
+            assert_eq!(json_to_value_out(&json), ValueOut::String(json.to_string()));
+        }
+    }
 
     #[test]
     fn canonical_dml_retains_verb_and_affected_count() {
