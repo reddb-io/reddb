@@ -19,6 +19,39 @@ struct FirstPublicationQueue {
     notify: parking_lot::Condvar,
 }
 
+/// Asks for the column copies of the tables (see `table_projection`). One
+/// worker builds them. Any number of requests during a pass gives one more.
+#[derive(Default)]
+struct ColumnCopies {
+    state: parking_lot::Mutex<ColumnCopiesState>,
+    notify: parking_lot::Condvar,
+    /// Holds the worker before the next group of rows.
+    #[cfg(test)]
+    hold: AtomicBool,
+    #[cfg(test)]
+    held: AtomicBool,
+}
+
+#[derive(Default)]
+struct ColumnCopiesState {
+    asked: bool,
+    building: bool,
+}
+
+impl ColumnCopies {
+    fn give_up(&self, stopped: &AtomicBool) -> bool {
+        #[cfg(test)]
+        {
+            while self.hold.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) {
+                self.held.store(true, Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.held.store(false, Ordering::Release);
+        }
+        stopped.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RuntimeBackgroundTasks {
     stopped: Arc<AtomicBool>,
@@ -26,6 +59,7 @@ pub(super) struct RuntimeBackgroundTasks {
     workers: parking_lot::Mutex<Vec<JoinHandle<()>>>,
     shutdown_hooks: parking_lot::Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     first_publication_queue: parking_lot::Mutex<Option<Arc<FirstPublicationQueue>>>,
+    column_copies: parking_lot::Mutex<Option<Arc<ColumnCopies>>>,
 }
 
 impl RuntimeBackgroundTasks {
@@ -139,6 +173,76 @@ impl RuntimeBackgroundTasks {
         queue.notify.notify_one();
         Ok(())
     }
+
+    fn ensure_column_copies(&self, inner: &Arc<RuntimeInner>) -> Option<Arc<ColumnCopies>> {
+        let mut slot = self.column_copies.lock();
+        if let Some(existing) = slot.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let copies = Arc::new(ColumnCopies::default());
+        let at_shutdown = Arc::clone(&copies);
+        self.register_shutdown_hook(move || {
+            // Taking the lock first keeps the worker from missing the call.
+            drop(at_shutdown.state.lock());
+            at_shutdown.notify.notify_all();
+        });
+        let mut workers = self.workers.lock();
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let weak = Arc::downgrade(inner);
+        let for_worker = Arc::clone(&copies);
+        let stopped = Arc::clone(&self.stopped);
+        let spawned = Builder::new()
+            .name("reddb-column-copies".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || run_column_copies_worker(weak, for_worker, stopped));
+        match spawned {
+            Ok(worker) => workers.push(worker),
+            Err(err) => {
+                tracing::warn!(%err, "failed to spawn the worker for column copies");
+                return None;
+            }
+        }
+        *slot = Some(Arc::clone(&copies));
+        Some(copies)
+    }
+
+    /// Build the column copies soon, without a wait. `false` when no worker
+    /// can do it.
+    pub(super) fn request_column_copies(&self, inner: &Arc<RuntimeInner>) -> bool {
+        let Some(copies) = self.ensure_column_copies(inner) else {
+            return false;
+        };
+        copies.state.lock().asked = true;
+        copies.notify.notify_all();
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_column_copies(&self, inner: &Arc<RuntimeInner>, hold: bool) {
+        let copies = self.ensure_column_copies(inner).expect("a worker");
+        copies.hold.store(hold, Ordering::Release);
+    }
+
+    /// Whether the worker stands inside of a table, see `hold_column_copies`.
+    #[cfg(test)]
+    pub(super) fn holds_column_copies(&self) -> bool {
+        let copies = self.column_copies.lock();
+        copies
+            .as_ref()
+            .is_some_and(|copies| copies.held.load(Ordering::Acquire))
+    }
+
+    /// Whether a pass is running or asked for.
+    #[cfg(test)]
+    pub(super) fn builds_column_copies(&self) -> bool {
+        self.column_copies.lock().as_ref().is_some_and(|copies| {
+            let state = copies.state.lock();
+            state.asked || state.building
+        })
+    }
+
     pub(super) fn register_shutdown_hook(&self, hook: impl FnOnce() + Send + 'static) {
         if self.stopped.load(Ordering::Acquire) {
             hook();
@@ -244,6 +348,41 @@ fn run_first_publication_worker(
         if !volume_deltas.is_empty() {
             runtime.execute_off_lock_volume_delta(volume_deltas, &stopped);
         }
+    }
+}
+
+fn run_column_copies_worker(
+    weak: Weak<RuntimeInner>,
+    copies: Arc<ColumnCopies>,
+    stopped: Arc<AtomicBool>,
+) {
+    let mut first = true;
+    loop {
+        {
+            let mut state = copies.state.lock();
+            state.building = false;
+            while !state.asked && !stopped.load(Ordering::Acquire) {
+                copies.notify.wait(&mut state);
+            }
+            if stopped.load(Ordering::Acquire) {
+                state.asked = false;
+                return;
+            }
+            state.asked = false;
+            state.building = true;
+        }
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let runtime = super::RedDBRuntime {
+            background_tasks: None,
+            inner,
+        };
+        // Nobody waits for the copies: statements go first.
+        if std::mem::take(&mut first) && runtime.auto_tuning_plan().bg_maintenance_low_priority {
+            let _ = crate::utils::apply_background_thread_priority();
+        }
+        runtime.project_sql_tables(&|| copies.give_up(&stopped));
     }
 }
 

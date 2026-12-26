@@ -369,7 +369,10 @@ impl Buffer {
 }
 
 impl RedDBRuntime {
-    pub(super) fn project_sql_tables(&self) {
+    /// Save the integer columns of the tables a second time, for analytic
+    /// queries. Until then, and for a table that changes meanwhile, they read
+    /// the rows. `give_up` is asked before each group of rows.
+    pub(super) fn project_sql_tables(&self, give_up: &dyn Fn() -> bool) {
         let db = self.db();
         if !db.is_paged() || !db.options().supports_sql_projection() || db.options().read_only {
             return;
@@ -458,9 +461,15 @@ impl RedDBRuntime {
             let Some(mut pages) = store.block_pages() else {
                 return;
             };
-            let Some(mut unwritten) =
-                manifest.build(&db, &manager, &c, reusable, &mut budget, &mut pages)
-            else {
+            let Some(mut unwritten) = manifest.build(
+                &db,
+                &manager,
+                &c,
+                reusable,
+                &mut budget,
+                &mut pages,
+                give_up,
+            ) else {
                 continue;
             };
             let _publication = store.vault_publication_lock.lock();
@@ -496,8 +505,12 @@ impl RedDBRuntime {
             }
             let record = format!("{}:{json}", blake3::hash(json.as_bytes()).to_hex());
             // Control metadata follows the same WAL as the catalog.
-            if let Err(error) = pages.publish(|| store_manifest(db.as_ref(), &c.name, record)) {
-                tracing::warn!(table = %c.name, %error, "could not store the column copy");
+            match pages.publish(|| store_manifest(db.as_ref(), &c.name, record)) {
+                // These columns contain the changes. The next ones start here.
+                Ok(()) => drop(store.take_primary_changes(&c.name)),
+                Err(error) => {
+                    tracing::warn!(table = %c.name, %error, "could not store the column copy");
+                }
             }
         }
     }
@@ -565,6 +578,7 @@ impl RedDB {
 impl Manifest {
     // Fingerprint ordered physical records before decoding. The key, record
     // boundary and MVCC bytes all matter, even for equal-sized replacements.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         &mut self,
         db: &RedDB,
@@ -573,6 +587,7 @@ impl Manifest {
         previous: Option<&Manifest>,
         budget: &mut usize,
         pages: &mut BlockPages<'_>,
+        give_up: &dyn Fn() -> bool,
     ) -> Option<Unwritten> {
         let store = db.store();
         let (base, limit, revision) = {
@@ -592,17 +607,17 @@ impl Manifest {
         };
         // Bind both sides of the delta to their authenticated primary images
         // and the current schema. Missing history falls back to fingerprinting.
-        let changes = store
-            .take_primary_changes(&contract.name)
-            .and_then(|delta| {
-                let old = previous?;
-                (old.format == self.format
-                    && old.ends.len() == old.groups.len()
-                    && old.ends.windows(2).all(|pair| pair[0] < pair[1])
-                    && image_source(contract, delta.before) == old.source
-                    && image_source(contract, delta.after?) == self.source)
-                    .then_some(delta)
-            });
+        // They stay with the store until the new columns are published: a pass
+        // that ends early would otherwise make the next one read every row.
+        let changes = store.primary_changes(&contract.name).and_then(|delta| {
+            let old = previous?;
+            (old.format == self.format
+                && old.ends.len() == old.groups.len()
+                && old.ends.windows(2).all(|pair| pair[0] < pair[1])
+                && image_source(contract, delta.before) == old.source
+                && image_source(contract, delta.after?) == self.source)
+                .then_some(delta)
+        });
         let mut cursor = None;
         let version = self.format;
         let mut seed = blake3::Hasher::new_derive_key("RedDB SQL ordered row group v1");
@@ -613,6 +628,16 @@ impl Manifest {
         let mut unwritten = Unwritten::default();
         let mut reused = false;
         for group in 0..self.rows.div_ceil(BATCH_SIZE) {
+            // A table that has changed can't publish these columns any more.
+            // Going on would only keep the next checkpoint waiting for the scan.
+            if give_up()
+                || !may_be_current(&store, &contract.name, manager)
+                || !store
+                    .get_collection(&contract.name)
+                    .is_some_and(|current| std::ptr::eq(Arc::as_ptr(&current), manager))
+            {
+                return None;
+            }
             let rows = (self.rows - group * BATCH_SIZE).min(BATCH_SIZE);
             let mut candidate = previous.filter(|old| old.groups.get(group).is_some());
             if let (Some(delta), Some(old)) = (&changes, candidate) {

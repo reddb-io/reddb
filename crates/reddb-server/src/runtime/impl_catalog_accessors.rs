@@ -89,6 +89,19 @@ impl RedDBRuntime {
         })
     }
 
+    /// Save everything and answer. The column copies for analytic queries
+    /// follow in the background: they are a second form of rows that are saved
+    /// already, and for a large table they take many times longer than the
+    /// save (B-1196). [`Self::checkpoint`] waits for them too.
+    pub fn checkpoint_without_columns(&self) -> RedDBResult<()> {
+        self.checkpoint_and_publish(None)?;
+        if let Some(tasks) = self.background_tasks.as_ref() {
+            tasks.request_column_copies(&self.inner);
+        }
+        Ok(())
+    }
+
+    /// Save everything, build the column copies and answer after both.
     pub fn checkpoint(&self) -> RedDBResult<()> {
         let started = std::time::Instant::now();
         self.checkpoint_and_publish(None)?;
@@ -99,7 +112,7 @@ impl RedDBRuntime {
         let metadata_rev_before = store
             .get_collection("red.storage.metadata")
             .map(|manager| manager.checkpoint_revisions());
-        self.project_sql_tables();
+        self.project_sql_tables(&|| false);
         checkpoint_phase(started, "sql_tables_complete");
         // `project_sql_tables()` persists disposable RDCC manifests into
         // `red.storage.metadata` after the data cut so it can bind the newly
@@ -172,7 +185,7 @@ impl RedDBRuntime {
     /// and this is the ordinary `checkpoint`: the answer is then `None`.
     pub fn checkpoint_deferring_read_collections(&self) -> RedDBResult<Option<Vec<String>>> {
         if !self.reader_deferral_available() {
-            self.checkpoint()?;
+            self.checkpoint_without_columns()?;
             return Ok(None);
         }
         self.checkpoint_local_with(

@@ -68,7 +68,7 @@ impl RuntimeNativePort for RedDBRuntime {
     }
 
     fn checkpoint(&self) -> RedDBResult<()> {
-        RedDBRuntime::checkpoint(self)
+        RedDBRuntime::checkpoint_without_columns(self)
     }
 
     fn apply_retention_policy(&self) -> RedDBResult<()> {

@@ -3472,6 +3472,14 @@ impl UnifiedStore {
         ))
     }
 
+    pub(crate) fn primary_changes(&self, collection: &str) -> Option<PrimaryChanges> {
+        self.checkpoint_versions
+            .read()
+            .get(collection)?
+            .primary_changes
+            .clone()
+    }
+
     pub(crate) fn take_primary_changes(&self, collection: &str) -> Option<PrimaryChanges> {
         self.checkpoint_versions
             .write()

@@ -10,7 +10,7 @@ impl RedDBRuntime {
     }
 
     pub fn create_snapshot(&self) -> RedDBResult<SnapshotDescriptor> {
-        self.checkpoint()?;
+        self.checkpoint_without_columns()?;
         if let Some(snapshot) = self.inner.db.snapshot().snapshots().last().cloned() {
             return Ok(snapshot);
         }
