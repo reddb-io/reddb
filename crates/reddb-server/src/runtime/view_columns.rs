@@ -51,7 +51,8 @@ struct DroppedColumn<'a> {
 impl RedDBRuntime {
     /// The views that name `column` of `table`, by their names.
     pub(super) fn views_that_name(&self, table: &str, column: &str) -> Vec<String> {
-        let views = self.inner.views.read();
+        // A copy: the walk asks for definitions, and must not hold this lock then.
+        let views = self.inner.views.read().clone();
         let dropped = DroppedColumn {
             runtime: self,
             views: &views,
