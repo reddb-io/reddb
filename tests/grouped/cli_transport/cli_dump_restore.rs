@@ -988,3 +988,45 @@ fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
     let changed = stored(&third, "third.jsonl");
     assert_eq!(changed[1], (2, "changed".to_string(), vectors[1].clone()));
 }
+
+/// Such a number is the object `{"$decimal": "..."}` in an answer. In a dump
+/// that object would take its place (B-1199).
+#[test]
+fn b1199_numbers_with_many_digits_stay_numbers() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE DOCUMENT docs",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"note":"a","n":18446744073709551615,"long":3.14159265358979323846,"own":{"$decimal":"18446744073709551615"}})"#,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT, n DECIMAL)",
+            "INSERT INTO t (id, note, n) VALUES (1, 'a', '18446744073709551615')",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    let output = dump(&source, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let restored = fixture.path("restored.rdb");
+    red_ok("restore", &restored, &["-i", file.to_str().unwrap()]);
+
+    for update in [false, true] {
+        for table in ["docs", "t"] {
+            let columns = if table == "docs" { "n, long, own" } else { "n" };
+            let sql = format!("SELECT {columns} FROM {table} WHERE n = '18446744073709551615'");
+            for database in [&source, &restored] {
+                if update {
+                    let change = format!("UPDATE {table} SET note = 'b' WHERE id = 1");
+                    run(database, &[change.as_str()]);
+                }
+                let found = rows(database, &sql);
+                assert_eq!(found.len(), 1, "{sql}, after an UPDATE: {update}");
+                assert_eq!(
+                    found,
+                    rows(&source, &sql),
+                    "{sql}, after an UPDATE: {update}"
+                );
+            }
+        }
+    }
+}

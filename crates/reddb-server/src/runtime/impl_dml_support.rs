@@ -246,7 +246,7 @@ pub(crate) fn find_document_body_json(
     let val = find_column_value(columns, values, "body")?;
     match val {
         Value::Json(bytes) | Value::Blob(bytes) => {
-            if let Some(body) = crate::document_body::decode_container_to_json(&bytes) {
+            if let Some(body) = crate::document_body::decode_container_to_stored_json(&bytes) {
                 Ok(body)
             } else {
                 crate::json::from_slice(&bytes)
@@ -255,7 +255,7 @@ pub(crate) fn find_document_body_json(
         }
         // A JSON-position array literal parses losslessly into `Value::Array`
         // (issue #1708); resolve it to a JSON array here.
-        Value::Array(_) => Ok(val.to_json()),
+        Value::Array(_) => Ok(val.to_stored_json()),
         // ADR 0067 (#1721): a document body is an inline strict-JSON literal.
         // A runtime string bound through a parameter (`DOCUMENT VALUES ($1)`)
         // is no longer silently coerced — wrap it with `JSON_PARSE(<expr>)`.

@@ -478,6 +478,9 @@ fn encode_value(value: &Value, enum_variants: &[String]) -> JsonValue {
             JsonValue::String(format!("{collection}:{id}"))
         }
         Value::DocRef(collection, id) => JsonValue::String(format!("{collection}#{id}")),
+        // The numbers in a document stay numbers. Those of a column are tagged:
+        // `decode_value` turns only a whole value back.
+        Value::Json(_) => value.to_stored_json(),
         _ => value.to_json(),
     }
 }
@@ -532,6 +535,25 @@ mod tests {
         }
         let nan = decode_value(&encode_value(&Value::Float(f64::NAN), &[]));
         assert!(matches!(nan, Ok(Value::Float(number)) if number.is_nan()));
+    }
+
+    #[test]
+    fn the_numbers_of_a_document_stay_numbers() {
+        let fields = [
+            ("n", Value::DecimalText("18446744073709551615".to_string())),
+            ("safe", Value::Integer(9_007_199_254_740_993)),
+            ("small", Value::Integer(7)),
+        ];
+        let mut body = Vec::new();
+        let named: Vec<_> = fields.iter().map(|(name, value)| (*name, value)).collect();
+        reddb_types::document_body_codec::encode(&named, &mut body).expect("a document");
+
+        let line = encode_value(&Value::Json(body), &[]).to_string_compact();
+        let expected = r#"{"n":18446744073709551615,"safe":9007199254740993,"small":7}"#;
+        assert_eq!(line, expected);
+        let json: JsonValue = reddb::json::from_str(&line).expect("valid JSON");
+        let restored = decode_value(&json).expect("a value");
+        assert_eq!(restored, Value::Json(expected.as_bytes().to_vec()));
     }
 
     #[test]

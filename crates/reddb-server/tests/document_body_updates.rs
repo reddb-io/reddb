@@ -370,3 +370,225 @@ fn a_patch_of_fields_stores_no_field_called_fields() {
         assert!(matches!(gone, Json::Object(body) if !body.contains_key("fields")));
     }
 }
+
+/// The last two are what a user stored, not numbers of the server.
+const NUMBERS: &str = r#"{"id": 1, "note": "a", "n": 18446744073709551615,
+    "long": 3.14159265358979323846, "low": -9223372036854775809, "safe": 9007199254740993,
+    "small": 7, "half": 1.5, "list": [18446744073709551615, 1.5],
+    "pay": {"net": 5, "big": 18446744073709551616},
+    "own": {"$decimal": "18446744073709551615"}, "digits": "18446744073709551615"}"#;
+
+fn numbers(runtime: &RedDBRuntime) -> Vec<Value> {
+    [
+        "n", "long", "low", "safe", "small", "half", "list", "pay.big", "own", "digits",
+    ]
+    .iter()
+    .map(|field| {
+        value(
+            runtime,
+            &format!("SELECT {field} AS x FROM docs WHERE id = 1"),
+            "x",
+        )
+    })
+    .collect()
+}
+
+fn found(runtime: &RedDBRuntime, condition: &str) -> usize {
+    let sql = format!("SELECT id FROM docs WHERE {condition}");
+    let answer = runtime
+        .execute_query(&sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    answer.result.records.len()
+}
+
+/// A number beyond 64 bits, or with many digits, became the object
+/// `{"$decimal": "..."}` when another field of its document changed (B-1199).
+#[test]
+fn numbers_stay_numbers_when_another_field_changes() {
+    type Change = (&'static str, fn(&RedDBRuntime));
+    let changes: [Change; 9] = [
+        ("SET", |rt| {
+            run(rt, "UPDATE docs SET note = 'b' WHERE id = 1");
+        }),
+        ("SET of a nested field", |rt| {
+            run(rt, "UPDATE docs SET pay.net = 6, note = 'b' WHERE id = 1");
+        }),
+        ("SET of a new field", |rt| {
+            run(rt, "UPDATE docs SET seen = 1, note = 'b' WHERE small < 9");
+        }),
+        ("RETURNING", |rt| {
+            run(rt, "UPDATE docs SET note = 'b' WHERE id = 1 RETURNING *");
+        }),
+        ("ON CONFLICT", |rt| {
+            run(
+                rt,
+                r#"INSERT INTO docs DOCUMENT VALUES ({"id": 1, "note": "b"})
+                   ON CONFLICT (id) DO UPDATE SET note = EXCLUDED.note"#,
+            );
+        }),
+        ("UPDATE FROM", |rt| {
+            run(rt, "CREATE TABLE s (id INT, v TEXT)");
+            run(rt, "INSERT INTO s (id, v) VALUES (1, 'b')");
+            run(rt, "UPDATE docs SET note = s.v FROM s WHERE docs.id = s.id");
+        }),
+        ("PATCH", |rt| {
+            patch(rt, r#"{"note": "b"}"#, vec![]).expect("patch");
+        }),
+        ("PATCH of fields", |rt| {
+            patch(rt, r#"{"fields": {"note": "b"}}"#, vec![]).expect("patch");
+        }),
+        ("PATCH with operations", |rt| {
+            let operation = PatchEntityOperation {
+                op: PatchEntityOperationType::Set,
+                path: vec!["fields".into(), "note".into()],
+                value: Some(json(r#""b""#)),
+            };
+            patch(rt, "{}", vec![operation]).expect("patch");
+        }),
+    ];
+    for binary in [true, false] {
+        for (name, change) in changes {
+            let runtime = runtime(binary, NUMBERS);
+            run(&runtime, "CREATE INDEX docs_n ON docs (n) USING HASH");
+            let before = numbers(&runtime);
+            let conditions = [
+                "n = '18446744073709551615'",
+                "small = 7",
+                "safe = 9007199254740993",
+            ];
+            let hits = conditions.map(|condition| found(&runtime, condition));
+            if binary {
+                assert_eq!(before[0], Value::DecimalText("18446744073709551615".into()));
+                assert_eq!(hits, [1, 1, 1]);
+            }
+            // The second change reads what the first one stored.
+            for _ in 0..2 {
+                change(&runtime);
+                if name == "UPDATE FROM" {
+                    run(&runtime, "DROP TABLE s");
+                }
+                assert_eq!(text(&runtime, "note"), "b", "{name}, binary: {binary}");
+                assert_eq!(numbers(&runtime), before, "{name}, binary: {binary}");
+                assert_eq!(
+                    conditions.map(|condition| found(&runtime, condition)),
+                    hits,
+                    "{name}, binary: {binary}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn numbers_stay_numbers_after_a_checkpoint_and_a_restart() {
+    let folder = tempfile::tempdir().expect("folder");
+    let path = folder.path().join("data.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let before = {
+        let runtime = open();
+        fill(&runtime, true, NUMBERS);
+        let before = numbers(&runtime);
+        runtime.checkpoint().expect("checkpoint");
+        before
+    };
+    {
+        let runtime = open();
+        run(&runtime, "UPDATE docs SET note = 'b' WHERE id = 1");
+        assert_eq!(numbers(&runtime), before);
+    }
+    let runtime = open();
+    assert_eq!(text(&runtime, "note"), "b");
+    assert_eq!(numbers(&runtime), before);
+    assert_eq!(found(&runtime, "n = '18446744073709551615'"), 1);
+}
+
+/// The new value of the statement must be a number too.
+#[test]
+fn a_statement_stores_the_number_that_it_gives() {
+    let big = || Value::DecimalText("18446744073709551615".into());
+    let runtime = runtime(true, NUMBERS);
+    for (given, stored) in [
+        (
+            Value::Integer(9_007_199_254_740_993),
+            Value::Integer(9_007_199_254_740_993),
+        ),
+        (Value::Integer(i64::MIN), Value::Integer(i64::MIN)),
+        (Value::UnsignedInteger(5), Value::Integer(5)),
+        (Value::UnsignedInteger(u64::MAX), big()),
+        (big(), big()),
+        (
+            Value::text("18446744073709551615"),
+            Value::text("18446744073709551615"),
+        ),
+    ] {
+        runtime
+            .execute_query_with_params(
+                "UPDATE docs SET x = $1, pay.x = $1 WHERE id = 1",
+                std::slice::from_ref(&given),
+            )
+            .expect("update");
+        assert_eq!(
+            value(&runtime, "SELECT x FROM docs WHERE id = 1", "x"),
+            stored
+        );
+        let nested = value(&runtime, "SELECT pay.x AS x FROM docs WHERE id = 1", "x");
+        assert_eq!(nested.to_string(), stored.to_string());
+    }
+    run(
+        &runtime,
+        "UPDATE docs SET x = 9007199254740993 WHERE id = 1",
+    );
+    assert_eq!(found(&runtime, "x = 9007199254740993"), 1);
+    run(&runtime, "UPDATE docs SET x = n WHERE id = 1");
+    assert_eq!(
+        value(&runtime, "SELECT x FROM docs WHERE id = 1", "x"),
+        big()
+    );
+}
+
+/// The same way through JSON changed the other columns of a table.
+#[test]
+fn a_patch_with_operations_leaves_the_other_columns() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    run(
+        &runtime,
+        "CREATE TABLE t (id INT, note TEXT, price DECIMAL, data BLOB, at TIMESTAMP, big BIGINT)",
+    );
+    run(
+        &runtime,
+        "INSERT INTO t (id, note, price, data, at, big)
+         VALUES (1, 'a', 12.34, 'abc', 1700000000, 9007199254740993)",
+    );
+    let columns = || {
+        ["price", "data", "at", "big"].map(|column| {
+            value(
+                &runtime,
+                &format!("SELECT {column} FROM t WHERE id = 1"),
+                column,
+            )
+        })
+    };
+    let before = columns();
+    let id = match value(&runtime, "SELECT rid FROM t WHERE id = 1", "rid") {
+        Value::UnsignedInteger(id) => id,
+        Value::Integer(id) => id as u64,
+        other => panic!("rid is {other:?}"),
+    };
+    runtime
+        .patch_entity(PatchEntityInput {
+            collection: "t".into(),
+            id: EntityId::new(id),
+            payload: json("{}"),
+            operations: vec![PatchEntityOperation {
+                op: PatchEntityOperationType::Set,
+                path: vec!["fields".into(), "note".into()],
+                value: Some(json(r#""b""#)),
+            }],
+        })
+        .expect("patch");
+    assert_eq!(
+        value(&runtime, "SELECT note FROM t WHERE id = 1", "note"),
+        Value::text("b")
+    );
+    assert_eq!(columns(), before);
+}
