@@ -293,6 +293,11 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
         } else if let Some(cycle) = phase.strip_prefix("cycle-") {
             let cycle: usize = cycle.parse().expect("cycle number");
             let previous = if cycle == 0 {
+                let saved = runtime
+                    .execute_query("SELECT id FROM later")
+                    .expect("read table created after migration");
+                assert_eq!(saved.result.records.len(), 1);
+                assert_eq!(saved.result.records[0].get("id"), Some(&Value::Integer(42)));
                 "committed".to_string()
             } else {
                 format!("cycle-{}", cycle - 1)
@@ -337,13 +342,17 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
             );
         } else {
             assert_rows(&runtime, "committed", true);
-            // Before the save is completed this may be refused, but it must not
-            // stop the writes that the save needs.
-            if let Err(error) = runtime.execute_query("CREATE TABLE later (id INT)") {
-                eprintln!("CREATE TABLE: {error}");
-            }
         }
         runtime.checkpoint().expect("publish migrated generation");
+        if phase == "verify" {
+            runtime
+                .execute_query("CREATE TABLE later (id INT)")
+                .expect("publish a table after migration without restarting");
+            runtime
+                .execute_query("INSERT INTO later (id) VALUES (42)")
+                .expect("write after migration");
+            runtime.checkpoint().expect("save the new table");
+        }
         std::process::exit(0);
     }
     for phase in ["after", "before", "one-slot"] {
