@@ -641,7 +641,22 @@ impl SnapshotManager {
     /// it reports the first change there with [`will_change`](Self::will_change),
     /// so one that only reads slows down nobody.
     pub fn begin_transaction(&self) -> Xid {
+        self.begin_transaction_in(&mut self.state.write())
+    }
+
+    /// [`begin_transaction`](Self::begin_transaction) for a serializable one.
+    /// It takes its number and its place among the commits at once, so one with
+    /// a higher number, which its snapshot hides, never counts as committed
+    /// before it began.
+    pub fn begin_serializable(&self) -> Xid {
         let mut state = self.state.write();
+        let xid = self.begin_transaction_in(&mut state);
+        let began_at = state.serializable_commits;
+        state.serializable.entry(xid).or_default().began_at = began_at;
+        xid
+    }
+
+    fn begin_transaction_in(&self, state: &mut ManagerState) -> Xid {
         let mut pool = self.autocommit_pool.lock();
         pool.next = pool.end;
         let xid = self.next_xid.fetch_add(1, Ordering::Relaxed);
@@ -653,7 +668,7 @@ impl SnapshotManager {
             },
         );
         state.active.insert(xid);
-        self.sync_fast_visibility_atomics(&state);
+        self.sync_fast_visibility_atomics(state);
         self.visibility_revision.fetch_add(1, Ordering::Release);
         xid
     }
@@ -1407,12 +1422,6 @@ impl SnapshotManager {
         }
     }
 
-    pub fn begin_serializable(&self, xid: Xid) {
-        let mut state = self.state.write();
-        let began_at = state.serializable_commits;
-        state.serializable.entry(xid).or_default().began_at = began_at;
-    }
-
     pub fn record_serializable_read(&self, reader: Xid, collection: &str, logical_id: EntityId) {
         let mut state = self.state.write();
         if let Some(ssi) = state.serializable.get_mut(&reader) {
@@ -1903,8 +1912,7 @@ mod tests {
         let m = SnapshotManager::new();
         let kept = || m.state.read().serializable.len();
         let commits = |id| {
-            let xid = m.begin();
-            m.begin_serializable(xid);
+            let xid = m.begin_serializable();
             m.record_serializable_read(xid, "t", EntityId::new(id));
             let changed = HashSet::from([("t".to_string(), EntityId::new(id))]);
             assert!(!m.serializable_commit_would_be_dangerous(xid, &changed));
@@ -1915,12 +1923,10 @@ mod tests {
         commits(1);
         assert_eq!((kept(), m.serializable_bytes()), (0, 0));
 
-        let old = m.begin();
-        m.begin_serializable(old);
+        let old = m.begin_serializable();
         commits(1);
         commits(2);
-        let young = m.begin();
-        m.begin_serializable(young);
+        let young = m.begin_serializable();
         commits(3);
         assert_eq!(kept(), 5);
         // Each of the three committed ones read one row and changed it.
@@ -1935,6 +1941,35 @@ mod tests {
         m.commit(young);
         assert_eq!((kept(), m.serializable_bytes()), (0, 0));
         m.commit(other_isolation);
+    }
+
+    /// A transaction with a higher number is hidden from the snapshot, so its
+    /// COMMIT must never count as one from before the lower number began.
+    #[test]
+    fn serializable_transactions_begin_in_the_order_of_their_numbers() {
+        let m = SnapshotManager::new();
+        let start = std::sync::Barrier::new(4);
+        let begin_and_commit = || {
+            start.wait();
+            let mut begun = Vec::new();
+            for _ in 0..5_000 {
+                let xid = m.begin_serializable();
+                begun.push((xid, m.state.read().serializable[&xid].began_at));
+                m.commit(xid);
+            }
+            begun
+        };
+        let mut begun: Vec<(Xid, u64)> = std::thread::scope(|threads| {
+            let running: Vec<_> = (0..4).map(|_| threads.spawn(begin_and_commit)).collect();
+            running
+                .into_iter()
+                .flat_map(|thread| thread.join().expect("thread"))
+                .collect()
+        });
+        begun.sort_unstable();
+        for pair in begun.windows(2) {
+            assert!(pair[0].1 <= pair[1].1, "{pair:?}");
+        }
     }
 
     #[test]
