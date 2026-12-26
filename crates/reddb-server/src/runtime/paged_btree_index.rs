@@ -3052,6 +3052,33 @@ impl IndexStore {
         Some((columns, range.range_column))
     }
 
+    /// Whether no row on disk has a text in the column of the BTREE that the
+    /// HASH tree `equality` belongs to. `None` when that is not known.
+    pub(super) fn published_btree_without_text(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        collection: &str,
+        equality: &str,
+    ) -> Option<bool> {
+        if !equality.starts_with(EQUALITY_STORAGE) {
+            return None;
+        }
+        let provider = self
+            .paged_btrees
+            .read()
+            .values()
+            .find(|provider| {
+                provider.collection == collection
+                    && provider.projection.columns.len() == 1
+                    && equality_storage_name(&provider.name) == equality
+            })
+            .cloned()?;
+        let identity = provider.published_identity();
+        let index = store.secondary_index_unfenced(collection, &provider.name, &identity)?;
+        let text = *encode_bound(&Value::text(""))?.first()?;
+        super::paged_hash_index::without_classes(&index, &[text, SCAN_REQUIRED])
+    }
+
     /// Whether a BTREE on disk finds the rows of `filter` by all of `columns`,
     /// which have an equality each, and by another column.
     pub(crate) fn paged_btree_narrows(
@@ -5541,9 +5568,11 @@ impl RedDBRuntime {
     }
 }
 
+const EQUALITY_STORAGE: &str = "\0reddb/btree-equality-v1/";
+
 pub(super) fn equality_storage_name(name: &str) -> String {
     format!(
-        "\0reddb/btree-equality-v1/{}",
+        "{EQUALITY_STORAGE}{}",
         hex::encode(Sha256::digest(name.as_bytes()))
     )
 }

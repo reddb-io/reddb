@@ -709,20 +709,28 @@ mod tests {
         }
     }
 
-    /// The tree for joins has numbers and texts apart. It says so after a
-    /// restart too, when nothing else is known about the keys.
+    /// The trees for joins and for ranges have numbers and texts apart. They
+    /// say so after a restart too, when nothing else is known about the keys.
     #[test]
     fn an_index_without_texts_is_not_asked_for_the_text_of_a_number() {
-        [false, true]
-            .into_iter()
-            .for_each(an_index_without_texts_is_not_asked_for_the_text_of_a_number_in);
+        for (method, name) in [("HASH", "d_n"), ("BTREE", "d_n_hash")] {
+            for on_disk in [false, true] {
+                an_index_without_texts_is_not_asked_for_the_text_of_a_number_in(
+                    on_disk, method, name,
+                );
+            }
+        }
     }
 
-    fn an_index_without_texts_is_not_asked_for_the_text_of_a_number_in(on_disk: bool) {
+    fn an_index_without_texts_is_not_asked_for_the_text_of_a_number_in(
+        on_disk: bool,
+        method: &str,
+        name: &str,
+    ) {
         let directory = tempfile::tempdir().expect("directory");
         let excluded = |runtime: &RedDBRuntime| {
             let indexes = &runtime.index_store_ref().hash;
-            indexes.excludes_text("d", "d_n", b"5")
+            indexes.excludes_text("d", name, b"5")
         };
         let both = |runtime: &RedDBRuntime| {
             ["n = 5", "n = '5'", "n IN (5, 6)"].map(|condition| {
@@ -741,9 +749,12 @@ mod tests {
                 r#"INSERT INTO d DOCUMENT VALUES ({"nr":1,"n":5}), ({"nr":2,"n":6}), ({"nr":3})"#,
             );
             runtime.checkpoint().expect("checkpoint");
-            exec(&runtime, "CREATE INDEX d_n ON d (n) USING HASH");
+            exec(
+                &runtime,
+                &format!("CREATE INDEX d_n ON d (n) USING {method}"),
+            );
             runtime.checkpoint().expect("checkpoint");
-            assert!(excluded(&runtime), "made on saved rows");
+            assert!(excluded(&runtime), "{method}, made on saved rows");
             assert_eq!(both(&runtime), [1, 1, 2]);
         }
         {
