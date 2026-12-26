@@ -2064,6 +2064,137 @@ mod tests {
         }
     }
 
+    /// A copy holds rows 4 and 5 of the former owner, restarts, and the next
+    /// owner has given both positions to its own rows. Its row 5 even has the
+    /// same contents, so only the authority in the position proof differs.
+    #[tokio::test]
+    async fn a_restarted_copy_with_rows_of_the_former_owner_takes_no_short_way() {
+        use crate::replication::logical::range_position_hash;
+        let ids: Vec<u64> = (1..)
+            .filter(|id| {
+                hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Integer(*id as i64)))
+                    .value()
+                    < 8192
+            })
+            .take(7)
+            .collect();
+        let row = |id: u64, lsn: u64, epoch: u64| {
+            let mut row = mirror_row(id, epoch);
+            row.lsn = lsn;
+            row.timestamp = lsn;
+            row
+        };
+        let former: Vec<_> = (1..=5)
+            .map(|lsn| row(ids[lsn - 1], lsn as u64, 1))
+            .collect();
+        let own = [row(ids[5], 4, 2), row(ids[4], 5, 2), row(ids[6], 6, 2)];
+        assert_eq!(own[1].entity_bytes, former[4].entity_bytes);
+
+        let dir = tempfile::tempdir().unwrap();
+        for held in [3, 5] {
+            let path = dir.path().join(format!("held-{held}.rdb"));
+            let open =
+                || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            {
+                let rt = open();
+                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                    .unwrap();
+                let authority = RangeAuthority {
+                    range_id: 0,
+                    min_term: 1,
+                    min_ownership_epoch: 1,
+                };
+                LogicalChangeApplier::new(0)
+                    .apply_range_batch(&rt.db(), &former[..held], &authority)
+                    .unwrap();
+                rt.checkpoint().unwrap();
+            }
+            let rt = open();
+            let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+            peer.applied_cp_index.store(1, Ordering::Release);
+            peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .unwrap();
+            peer.supervisor.persist_self_vote_and_term(2).unwrap();
+            let promoted = lower.transfer_to(
+                node_identity_for_id("node-3"),
+                [peer.local_identity.clone()],
+            );
+            peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+                ranges: vec![WireRangeOwnership::from_range(&promoted)],
+            });
+            let position = ClusterRangeWalRequest {
+                by_position: true,
+                target_lsn: 6,
+                term: 2,
+                ownership_epoch: 2,
+                owner_id: "node-3".into(),
+                ..probe()
+            };
+            let offered = peer.handle_recover_range_wal(position.clone());
+            assert_eq!(offered.position_lsn, held as u64);
+
+            // The owner holds rows 1 to 3 of its predecessor, then its own rows,
+            // written one by one or together.
+            for batches in [
+                vec![&own[..1], &own[1..2], &own[2..]],
+                vec![&own[..2], &own[2..]],
+                vec![&own[..]],
+            ] {
+                let mut wal = RecoveryWal::default();
+                let mut retain = |rows: &[ChangeRecord], from_replica| {
+                    let fragments = Arc::new(encode_change_record_fragments(rows));
+                    wal.retain(rows, fragments, from_replica);
+                };
+                retain(&former[..3], true);
+                for rows in batches {
+                    retain(rows, false);
+                }
+                let resumed = wal.since(&position, offered.position_lsn, &offered.position_hash);
+                assert_eq!(resumed.is_some(), held == 3, "copy at {held}");
+            }
+            if held == 3 {
+                continue;
+            }
+
+            // The copy refuses the owner's proof of position 5 as well.
+            let refused = peer.handle_recover_range_wal(ClusterRangeWalRequest {
+                base_lsn: 5,
+                base_digest: range_position_hash(&own[1]).to_vec(),
+                wal: encode_change_batch_binary(&own[2..]),
+                ..position
+            });
+            assert!(!refused.applied);
+            assert!(peer.range_install_incomplete("kv", 0));
+            assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
+
+            // So only a full copy brings it back, without row 4 of the former owner.
+            let rows: Vec<_> = former[..3]
+                .iter()
+                .map(|r| r.clone().with_term(2).with_range_authority(0, 2))
+                .chain(own.iter().cloned())
+                .collect();
+            let copied = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
+                collection: "kv".into(),
+                range_id: 0,
+                term: 2,
+                ownership_epoch: 2,
+                owner_id: "node-3".into(),
+                change_records_binary: encode_change_batch_binary(&rows),
+                is_range_snapshot: true,
+                reset_range_before_apply: true,
+                snapshot_final: true,
+                snapshot_watermark_lsn: 6,
+                ..Default::default()
+            });
+            assert!(copied.accepted, "{}", copied.error);
+            assert!(!peer.range_install_incomplete("kv", 0));
+            let store = rt.db().store();
+            let kept = |id: u64| store.get("kv", EntityId::new(id)).is_some();
+            assert!(!kept(ids[3]));
+            assert!(rows.iter().all(|r| kept(r.entity_id)));
+        }
+    }
+
     #[test]
     fn elected_owner_rechecks_the_actual_suffix_before_reissuing_it() {
         let runtime = RedDBRuntime::in_memory().unwrap();
