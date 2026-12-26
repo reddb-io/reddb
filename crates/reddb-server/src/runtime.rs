@@ -1609,6 +1609,7 @@ struct RuntimeInner {
     pending_kv_keys: parking_lot::RwLock<HashMap<u64, Vec<(u64, String, String)>>>,
     /// Per-connection keys of foreign keys that an open transaction touched.
     touched_foreign_keys: parking_lot::Mutex<HashMap<u64, foreign_key::TouchedKeys>>,
+    later_key_indexes: foreign_key::LaterIndexes,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
     pending_store_wal_actions: parking_lot::RwLock<
         HashMap<u64, Vec<(u64, crate::storage::unified::DeferredStoreWalActions)>>,

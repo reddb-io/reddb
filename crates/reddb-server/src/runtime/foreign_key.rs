@@ -5,7 +5,9 @@ use reddb_engine::transaction::read::{entity_visibility_check, SnapshotContext};
 use reddb_types::{Constraint, ConstraintType, TableDef};
 use std::collections::HashSet;
 
+mod later_index;
 mod touched;
+pub(super) use later_index::LaterIndexes;
 pub(super) use touched::TouchedKeys;
 
 #[cfg(test)]
@@ -61,6 +63,11 @@ pub(super) fn parents_of(
         .filter_map(|key| key.ref_table.clone())
         .filter(|parent| *parent != table.name)
         .collect()
+}
+
+/// The name of the index that the server gives a referenced key.
+fn key_index_name(parent: &str, columns: &[String]) -> String {
+    format!("__key_idx_{parent}_{}", columns.join("_"))
 }
 
 fn keys(contract: &CollectionContract) -> impl Iterator<Item = &Constraint> {
@@ -456,7 +463,7 @@ impl RedDBRuntime {
             }
             let index = reddb_rql::ast::CreateIndexQuery {
                 concurrently: false,
-                name: format!("__key_idx_{parent}_{}", columns.join("_")),
+                name: key_index_name(parent, columns),
                 table: parent.clone(),
                 columns: columns.clone(),
                 keyword_columns: Vec::new(),

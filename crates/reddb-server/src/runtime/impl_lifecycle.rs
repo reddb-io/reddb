@@ -725,6 +725,7 @@ impl RedDBRuntime {
                 pending_kv_watch_events: parking_lot::RwLock::new(HashMap::new()),
                 pending_kv_keys: parking_lot::RwLock::new(HashMap::new()),
                 touched_foreign_keys: parking_lot::Mutex::new(HashMap::new()),
+                later_key_indexes: Default::default(),
                 pending_vault_writes: parking_lot::RwLock::new(HashMap::new()),
                 pending_store_wal_actions: parking_lot::RwLock::new(HashMap::new()),
                 pending_logical_records: parking_lot::Mutex::new(HashMap::new()),

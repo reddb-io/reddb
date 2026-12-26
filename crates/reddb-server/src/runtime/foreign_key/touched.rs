@@ -502,6 +502,7 @@ impl RedDBRuntime {
             }
             return Ok(());
         }
+        self.index_key_later(table, columns, manager.count());
         let (_memory, max_bytes) = self.reserve_index_scan(&manager)?;
         super::super::function_budget::try_scan_result(
             |visit| manager.try_for_each_entity(max_bytes, visit),

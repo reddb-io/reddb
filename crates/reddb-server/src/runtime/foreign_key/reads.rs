@@ -127,6 +127,67 @@ fn a_statement_reads_the_rows_of_its_own_keys() {
     assert!(too_many.is_empty(), "{}", too_many.join("\n"));
 }
 
+/// An older version gave the key of a `UNIQUE` no index.
+#[test]
+fn a_key_of_an_older_table_gets_its_index_beside_the_statements() {
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("older.rdb"));
+    let has_index = |runtime: &RedDBRuntime| {
+        let indexes = runtime.index_store_ref().list_indices("parents");
+        indexes.iter().any(|index| index.columns == ["id"])
+    };
+    let run = |runtime: &RedDBRuntime, sql: &str| {
+        let result = runtime.execute_query(sql);
+        result.unwrap_or_else(|error| panic!("{sql}: {error}"));
+    };
+    let child = |num: i64, parent: i64| {
+        format!("INSERT INTO children (num, parent, note) VALUES ({num}, {parent}, 'new')")
+    };
+    {
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        fill(&runtime, 5_000, "UNIQUE", true);
+        run(&runtime, "DROP INDEX __key_idx_parents_id ON parents");
+        assert!(!has_index(&runtime));
+        // The pass ends at the parent that it looks for.
+        assert!(reads(&runtime, &child(90_001, 4_000)) > 1_000);
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut num = 90_002;
+        while !has_index(&runtime) {
+            assert!(std::time::Instant::now() < until, "no index in 60 seconds");
+            run(&runtime, &child(num, 7));
+            let parent = format!("INSERT INTO parents (id, name) VALUES ({num}, 'beside')");
+            run(&runtime, &parent);
+            num += 1;
+        }
+        let count = reads(&runtime, &child(num, 7));
+        assert!(count <= 2, "{count} reads");
+        // Rows that came during the build are in the index too.
+        for parent in 90_002..num {
+            run(&runtime, &child(100_000 + parent, parent));
+        }
+    }
+    // The thread of the build can hold the file for a moment longer.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let runtime = loop {
+        match RedDBRuntime::with_options(options.clone()) {
+            Ok(runtime) => break runtime,
+            Err(error) => assert!(std::time::Instant::now() < until, "open again: {error}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(has_index(&runtime));
+    let count = reads(&runtime, &child(80_001, 7));
+    assert!(count <= 2, "{count} reads");
+    let error = runtime
+        .execute_query(&child(80_002, 70_000))
+        .expect_err("no parent");
+    assert!(
+        error.to_string().contains("foreign key violation"),
+        "{error}"
+    );
+}
+
 /// Other connections have written both tables and have not committed.
 #[test]
 fn open_transactions_of_others_cost_no_pass() {
