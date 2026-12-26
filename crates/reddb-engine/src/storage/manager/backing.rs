@@ -3196,14 +3196,14 @@ impl SegmentManager {
         // removal as unlogged and publish the whole collection again.
         let Some(mut backing) = self.backing.try_write() else {
             let mut waiting = self.unconfirmed_removals.lock();
-            if waiting.len() + ids.len() <= crate::storage::segment::CHECKPOINT_MUTATIONS_MAX {
+            if waiting.len() + ids.len() <= crate::storage::segment::checkpoint_mutations_max() {
                 waiting.extend_from_slice(ids);
             }
             return;
         };
         if let Some(base) = backing.as_mut() {
             self.fold_unconfirmed_removals(base);
-            if base.removed.len() <= crate::storage::segment::CHECKPOINT_MUTATIONS_MAX {
+            if base.removed.len() <= crate::storage::segment::checkpoint_mutations_max() {
                 base.logged_removals
                     .extend(ids.iter().copied().filter(|id| base.removed.contains(id)));
             }
@@ -3212,7 +3212,7 @@ impl SegmentManager {
 
     fn fold_unconfirmed_removals(&self, base: &mut BackingRead) {
         let waiting = std::mem::take(&mut *self.unconfirmed_removals.lock());
-        if base.removed.len() <= crate::storage::segment::CHECKPOINT_MUTATIONS_MAX {
+        if base.removed.len() <= crate::storage::segment::checkpoint_mutations_max() {
             base.logged_removals
                 .extend(waiting.into_iter().filter(|id| base.removed.contains(id)));
         }

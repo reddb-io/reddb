@@ -39,8 +39,10 @@ const OFF_LOCK_CONVERGED_ROWS: usize = 2_048;
 /// Maximum changed-ID tail allowed to hand off directly to the final cut when
 /// off-lock catch-up hits its time, byte, or non-decreasing pass budget instead
 /// of discarding the staged tree and forcing a full synchronous rebuild.
-const OFF_LOCK_FINAL_CUT_HANDOFF_MAX: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+#[allow(non_snake_case)]
+fn OFF_LOCK_FINAL_CUT_HANDOFF_MAX() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max() / 2
+}
 /// Cumulative wall-clock ceiling for off-lock multi-pass catch-up per
 /// collection so sustained write overload hands off or aborts promptly.
 /// Debug builds allow a wider ceiling so unoptimized test suites don't cut off
@@ -600,11 +602,11 @@ impl PreparedCollection {
             let mut t = store.paced_primary_telemetry.lock();
             t.max_changed_ids = t.max_changed_ids.max(delta_ids.len() as u64);
         }
-        if delta_ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
+        if delta_ids.len() > crate::storage::unified::segment::checkpoint_mutations_max() {
             record_cut_hold();
             let mut t = store.paced_primary_telemetry.lock();
             t.cut_aborted_delta_limit += 1;
-            t.last_fallback_reason = Some("delta exceeded CHECKPOINT_MUTATIONS_MAX at final cut");
+            t.last_fallback_reason = Some("delta exceeded checkpoint_mutations_max() at final cut");
             return Ok(None);
         }
 
@@ -1027,9 +1029,9 @@ impl PreparedCollection {
                     return Ok(true);
                 }
                 let max_pass_ids = if used_drain {
-                    super::super::checkpoint_delta::FIRST_PUB_MAX_DRAINED_IDS
+                    super::super::checkpoint_delta::FIRST_PUB_MAX_DRAINED_IDS()
                 } else {
-                    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+                    crate::storage::unified::segment::checkpoint_mutations_max()
                 };
                 if delta_len > max_pass_ids {
                     let mut t = store.paced_primary_telemetry.lock();
@@ -1042,7 +1044,7 @@ impl PreparedCollection {
                     || cumulative_bytes >= OFF_LOCK_CATCHUP_BYTES_BUDGET
                     || (pass >= 2 && delta_len >= prev_delta_len)
                 {
-                    if delta_len <= OFF_LOCK_FINAL_CUT_HANDOFF_MAX {
+                    if delta_len <= OFF_LOCK_FINAL_CUT_HANDOFF_MAX() {
                         // Tail already fits cleanly within half of
                         // `CHECKPOINT_MUTATIONS_MAX`: hand off directly to
                         // `catch_up_in_checkpoint` instead of discarding the
@@ -1378,7 +1380,7 @@ impl PreparedCollection {
             let mut t = store.paced_primary_telemetry.lock();
             t.max_changed_ids = t.max_changed_ids.max(remaining as u64);
         }
-        if remaining > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
+        if remaining > crate::storage::unified::segment::checkpoint_mutations_max() {
             let mut t = store.paced_primary_telemetry.lock();
             t.cut_aborted_pass_budget += 1;
             t.last_fallback_reason =

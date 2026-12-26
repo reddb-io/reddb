@@ -1,8 +1,10 @@
 //! Exact checkpoint proofs backed by the existing durable WAL, without retaining payloads.
 use super::*;
 
-pub(super) const ROW_REFERENCES_MAX: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+#[allow(non_snake_case)]
+pub(super) fn ROW_REFERENCES_MAX() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max()
+}
 const REFERENCE_BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 /// Both inline (0) and vocabulary-backed (6) table names encode a table row.
@@ -178,7 +180,7 @@ impl CheckpointWalBatch {
         generation: u64,
     ) -> std::io::Result<(Vec<u8>, Self)> {
         let mut batch = Self::default();
-        if actions.len() > ROW_REFERENCES_MAX {
+        if actions.len() > ROW_REFERENCES_MAX() {
             batch.list_only_collections();
         }
         let bytes = reddb_file::encode_main_wal_commit_batch_with_visitor(
@@ -199,7 +201,7 @@ impl CheckpointWalBatch {
         generation: u64,
     ) -> std::io::Result<Self> {
         let mut batch = Self::default();
-        if actions.len() > ROW_REFERENCES_MAX {
+        if actions.len() > ROW_REFERENCES_MAX() {
             for action in actions {
                 match reddb_file::store_wal_entity_record_target(action) {
                     Ok(Some((collection, _))) => batch.leave_out(collection),
@@ -232,7 +234,7 @@ impl CheckpointWalBatch {
         let total_bytes = pre_refs
             .len()
             .saturating_mul(row_reference_bytes(collection));
-        if pre_refs.len() > ROW_REFERENCES_MAX || total_bytes > REFERENCE_BATCH_BYTES_MAX {
+        if pre_refs.len() > ROW_REFERENCES_MAX() || total_bytes > REFERENCE_BATCH_BYTES_MAX {
             let mut batch = Self::default();
             batch.leave_out(collection);
             return Ok(batch);
@@ -347,7 +349,7 @@ impl CheckpointWalBatch {
             return Ok(());
         }
         if self.unlisted != Unlisted::Nothing
-            || self.rows.len().saturating_add(record_count) > ROW_REFERENCES_MAX
+            || self.rows.len().saturating_add(record_count) > ROW_REFERENCES_MAX()
         {
             self.leave_out(collection);
             return Ok(());
@@ -365,7 +367,7 @@ impl CheckpointWalBatch {
                 return Ok(());
             };
             let bytes = row_reference_bytes(collection);
-            if batch.rows.len() == ROW_REFERENCES_MAX
+            if batch.rows.len() == ROW_REFERENCES_MAX()
                 || batch.bytes.saturating_add(bytes) > REFERENCE_BATCH_BYTES_MAX
             {
                 batch.leave_out(collection);

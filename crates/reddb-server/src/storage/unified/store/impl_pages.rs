@@ -1521,7 +1521,7 @@ impl UnifiedStore {
                 .chain(changed)
                 .filter(|id| !removed.contains(id))
                 .collect();
-            if pending.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
+            if pending.len() > crate::storage::unified::segment::checkpoint_mutations_max() {
                 return;
             }
             // GC already applied its deletes to the tree. Carry earlier dirty

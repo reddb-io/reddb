@@ -338,7 +338,8 @@ impl PostingLimits {
     /// 64 MiB (from 2 GiB on).
     pub(super) fn for_memory(limit: Option<u64>) -> Self {
         const MIB: u64 = 1024 * 1024;
-        let bytes = (limit.unwrap_or(0) / 32).clamp(16 * MIB, 64 * MIB) as usize;
+        let bytes = (limit.unwrap_or(0) / 32).clamp(16 * MIB, 64 * MIB) as usize
+            * (crate::storage::unified::segment::checkpoint_mutations_max() / 16_384);
         Self {
             entries: bytes / Self::ENTRY_BYTES,
             bytes,
@@ -357,7 +358,7 @@ impl PostingLimits {
 /// Staging a replacement tree asks the same question, so it copies a
 /// collection only when the delta would have been declined.
 pub(super) fn delta_fits(changed: usize, indexes: usize, limits: PostingLimits) -> bool {
-    changed <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+    changed <= crate::storage::unified::segment::checkpoint_mutations_max()
         && changed.saturating_mul(indexes) <= limits.entries
 }
 
@@ -379,17 +380,17 @@ struct DeltaRoom {
 impl DeltaRoom {
     fn of(rows: usize) -> Self {
         let share = |of_a_full_journal: usize| {
-            rows * of_a_full_journal / crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+            rows * of_a_full_journal / crate::storage::unified::segment::checkpoint_mutations_max()
         };
-        let early = share(OFF_LOCK_DELTA_TRIGGER_ROWS);
+        let early = share(OFF_LOCK_DELTA_TRIGGER_ROWS());
         // Statements running when writers begin to wait change as many rows as
         // ever, however few the delta takes: they keep the same reserve.
-        let reserve = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
-            - DELTA_HANDOFF_HEADROOM_LIMIT;
+        let reserve = crate::storage::unified::segment::checkpoint_mutations_max()
+            - DELTA_HANDOFF_HEADROOM_LIMIT();
         let writers_wait = rows.saturating_sub(reserve).max(early);
         Self {
             early,
-            due: share(DELTA_CHECKPOINT_ROWS).min(writers_wait),
+            due: share(DELTA_CHECKPOINT_ROWS()).min(writers_wait),
             writers_wait,
             rows,
         }
@@ -420,22 +421,30 @@ const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_se
 /// random-key SHA-256 secondary-index leaf rewrites and DWB flushes across 3x
 /// as many rows (`B-35a`) while leaving 4,096 rows of headroom for in-flight
 /// statements and staying well below `3/4 * ROW_REFERENCES_FLOOR_BYTES`.
-pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
+#[allow(non_snake_case)]
+pub(crate) fn DELTA_CHECKPOINT_ROWS() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max() / 4 * 3
+}
 /// Earlier off-lock sparse delta trigger on dedicated server memory budgets
 /// (`> 512 MiB` resident cap): starting off-lock WAL proof verification and
 /// posting projection at `50%` of `CHECKPOINT_MUTATIONS_MAX` (`8,192` rows)
 /// triples the non-blocking runway before `DELTA_HANDOFF_HEADROOM_LIMIT`
 /// (`6,144` rows vs `2,048` rows) and shrinks each published delta lock hold
 /// while keeping `<= 512 MiB` edge devices unchanged at `DELTA_CHECKPOINT_ROWS`.
-pub(crate) const OFF_LOCK_DELTA_TRIGGER_ROWS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+#[allow(non_snake_case)]
+pub(crate) fn OFF_LOCK_DELTA_TRIGGER_ROWS() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max() / 2
+}
 /// Dirty-payload early off-lock trigger on dedicated server memory budgets
 /// (`> 512 MiB` resident cap): large-row bulk loads (e.g. 8 KiB rows) accumulate
 /// tens of MiB in just a few thousand rows — long before reaching
 /// `OFF_LOCK_DELTA_TRIGGER_ROWS` (`8,192`). Firing off-lock prewrite at `32 MiB`
 /// (with at least `OFF_LOCK_DELTA_BYTES_MIN_ROWS` mutated rows) keeps >10,000
 /// rows of non-blocking runway before `DELTA_HANDOFF_HEADROOM_LIMIT` (`B-114c`).
-pub(crate) const OFF_LOCK_DELTA_TRIGGER_BYTES: usize = 32 * 1024 * 1024;
+#[allow(non_snake_case)]
+pub(crate) fn OFF_LOCK_DELTA_TRIGGER_BYTES() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max() * 2048
+}
 pub(crate) const OFF_LOCK_DELTA_BYTES_MIN_ROWS: usize =
     super::impl_pages::CHECKPOINT_BATCH_ROWS * 4;
 /// A collection up to this size is copied by a checkpoint in two or three
@@ -454,8 +463,10 @@ const CHECKPOINT_READER_WAIT_REPORTED_FROM_MS: u64 = 100;
 /// 4,300 rows on a 256 MiB store, less than the delta they prove; a statement
 /// that arrived just under the volume trigger went past it, the collection's
 /// references were dropped and the next checkpoint copied the whole table.
-const ROW_REFERENCES_FLOOR_BYTES: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 256;
+#[allow(non_snake_case)]
+fn ROW_REFERENCES_FLOOR_BYTES() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max() * 256
+}
 /// Checkpoints by volume closer together than this are worth a warning,
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
@@ -465,7 +476,10 @@ const VOLUME_WARNING_EVERY_MS: u64 = 60_000;
 /// On `> 512 MiB` servers with ample WAL and `SegmentArena` headroom, suppress
 /// redundant volume-only deltas for `VOLUME_DELTA_HEAVY_SORTED_COOLDOWN` so
 /// streaming writes do not trigger repeated high-WAF index rewrites (`B-78d`).
-const HEAVY_SORTED_DELTA_POSTINGS_MS: u64 = 200;
+#[allow(non_snake_case)]
+fn HEAVY_SORTED_DELTA_POSTINGS_MS() -> u64 {
+    200 * (crate::storage::unified::segment::checkpoint_mutations_max() / 16_384) as u64
+}
 const VOLUME_DELTA_HEAVY_SORTED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 /// Exponential retry backoff when a first-publication volume checkpoint misses
 /// `vault_publication_lock.try_lock()`: starts at 50 ms and caps at 500 ms so
@@ -478,8 +492,10 @@ const FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS: u64 = 500;
 /// an in-flight off-lock volume delta checkpoint so concurrent multi-thread
 /// bursts (up to ~20 in-flight 100-row batches) never overrun
 /// `CHECKPOINT_MUTATIONS_MAX` into a whole-collection republish.
-pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX - 2_048;
+#[allow(non_snake_case)]
+pub(crate) fn DELTA_HANDOFF_HEADROOM_LIMIT() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max() - 2_048
+}
 
 /// Non-blocking mutation drain threshold while an off-lock first publication is
 /// staging (`M-14` Stage 1B). Once a staged collection accumulates at least
@@ -487,14 +503,18 @@ pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
 /// thread drains `checkpoint_mutations_since` in ~50 us without blocking any
 /// writer, advancing the watermark before the `16,384`-ID segment journal can
 /// overflow into a synchronous full rebuild (`staged_collections=0`).
-pub(crate) const FIRST_PUB_DRAIN_THRESHOLD: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+#[allow(non_snake_case)]
+pub(crate) fn FIRST_PUB_DRAIN_THRESHOLD() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max() / 2
+}
 
 /// Hard upper bound on accumulated EntityIds drained during one off-lock first
 /// publication staging window (`131,072 * 8 B = 1 MiB`) so unbounded sustained
 /// overload fails closed cleanly instead of growing memory without limit.
-pub(crate) const FIRST_PUB_MAX_DRAINED_IDS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 8;
+#[allow(non_snake_case)]
+pub(crate) fn FIRST_PUB_MAX_DRAINED_IDS() -> usize {
+    crate::storage::unified::segment::checkpoint_mutations_max() * 8
+}
 
 fn revisions_delta(current: &[(u64, u64)], before: &[(u64, u64)]) -> u64 {
     current
@@ -714,7 +734,7 @@ impl VolumeDeltaCoordinator {
             entry.journal_lost = true;
             return false;
         };
-        if entry.drained_ids.len().saturating_add(ids.len()) > FIRST_PUB_MAX_DRAINED_IDS {
+        if entry.drained_ids.len().saturating_add(ids.len()) > FIRST_PUB_MAX_DRAINED_IDS() {
             entry.journal_lost = true;
             return false;
         }
@@ -738,7 +758,7 @@ impl VolumeDeltaCoordinator {
             if entry.staging_thread == current_thread {
                 continue;
             }
-            if Self::drain_entry(entry, FIRST_PUB_DRAIN_THRESHOLD) {
+            if Self::drain_entry(entry, FIRST_PUB_DRAIN_THRESHOLD()) {
                 drained_count += 1;
             }
         }
@@ -770,7 +790,7 @@ impl VolumeDeltaCoordinator {
             return None;
         }
         let tail = manager.checkpoint_mutations_since(&entry.watermark_revisions)?;
-        if entry.drained_ids.len().saturating_add(tail.len()) > FIRST_PUB_MAX_DRAINED_IDS {
+        if entry.drained_ids.len().saturating_add(tail.len()) > FIRST_PUB_MAX_DRAINED_IDS() {
             return None;
         }
         let used_drain = !entry.drained_ids.is_empty();
@@ -1113,7 +1133,7 @@ impl VolumeDeltaCoordinator {
         t.sparse_deltas_applied = t.sparse_deltas_applied.saturating_add(1);
         t.sparse_posting_bulk_trees = t.sparse_posting_bulk_trees.saturating_add(bulk_trees);
         t.sparse_posting_sorted_trees = t.sparse_posting_sorted_trees.saturating_add(sorted_trees);
-        if sorted_trees > 0 && postings_ms >= HEAVY_SORTED_DELTA_POSTINGS_MS {
+        if sorted_trees > 0 && postings_ms >= HEAVY_SORTED_DELTA_POSTINGS_MS() {
             state.last_heavy_sorted_delta_at = Some(std::time::Instant::now());
         }
     }
@@ -1433,7 +1453,7 @@ impl StagingFirstPublicationGuard {
     pub(super) fn drain_if_needed(&self) {
         if self
             .coordinator
-            .drain_first_pub_staging_for(self.staging_id, FIRST_PUB_DRAIN_THRESHOLD / 2)
+            .drain_first_pub_staging_for(self.staging_id, FIRST_PUB_DRAIN_THRESHOLD() / 2)
         {
             self.tracker.lock().telemetry.watermark_drains += 1;
         }
@@ -1721,7 +1741,7 @@ impl UnifiedStore {
         let entry_bytes = self.volume_deltas.entry_bytes(collection);
         DeltaRoom::of(self.posting_limits().rows(trees, entry_bytes).clamp(
             super::impl_pages::CHECKPOINT_BATCH_ROWS,
-            crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+            crate::storage::unified::segment::checkpoint_mutations_max(),
         ))
     }
 
@@ -1959,7 +1979,7 @@ impl UnifiedStore {
                     .read()
                     .dirty_bytes_by_collection
                     .get(&name)
-                    .is_some_and(|&bytes| bytes >= OFF_LOCK_DELTA_TRIGGER_BYTES as u64);
+                    .is_some_and(|&bytes| bytes >= OFF_LOCK_DELTA_TRIGGER_BYTES() as u64);
             let ample_server_headroom = server_off_lock_headroom
                 && !references_handoff_due
                 && !dirty_bytes_handoff_due
@@ -2490,7 +2510,7 @@ impl UnifiedStore {
         // Not known at the moment, or the journal is past its end.
         usize::try_from(self.checkpoint_mutations(collection, manager))
             .ok()
-            .filter(|&rows| rows <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX)
+            .filter(|&rows| rows <= crate::storage::unified::segment::checkpoint_mutations_max())
     }
 
     /// Rows of this thread's statement are in the journal now, where the next
@@ -3122,7 +3142,7 @@ impl UnifiedStore {
 
     /// Bytes of WAL references kept for the next delta.
     fn row_references_limit(&self) -> usize {
-        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES)
+        (self.checkpoint_rows_budget() / 2).max(ROW_REFERENCES_FLOOR_BYTES())
     }
 
     /// The WAL records of rows recovery replayed, kept like those of rows
@@ -3175,7 +3195,7 @@ impl UnifiedStore {
             })
             .sum();
         let skip_row_retention =
-            total_records > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+            total_records > crate::storage::unified::segment::checkpoint_mutations_max();
         {
             let mut retained = self.checkpoint_durable_rows.write();
             retained
@@ -3246,7 +3266,7 @@ impl UnifiedStore {
         }
         let limit = self.checkpoint_rows_budget() / 2;
         let skip_row_retention =
-            row_refs.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+            row_refs.len() > crate::storage::unified::segment::checkpoint_mutations_max();
         let mut retained = self.checkpoint_durable_rows.write();
         retained.record_dirty_bytes(collection, action_bytes.len() as u64);
         let retained_all_refs = retained
@@ -3597,7 +3617,7 @@ impl UnifiedStore {
             owned_ids = set;
             &owned_ids
         };
-        if ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
+        if ids.len() > crate::storage::unified::segment::checkpoint_mutations_max() {
             return declined("more changed rows than a delta takes");
         }
         let dense_rows = self.dense_checkpoint_rows(collection);
@@ -3927,7 +3947,7 @@ impl UnifiedStore {
         let apply_preencoded = apply_preencoded_raw;
         let (batch_rows_cap, batch_bytes_cap) = if verified_budget >= 8 * 1024 * 1024 {
             (
-                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                crate::storage::unified::segment::checkpoint_mutations_max(),
                 8 * 1024 * 1024,
             )
         } else {

@@ -2642,7 +2642,7 @@ impl SegmentManager {
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.state().is_writable() {
-                let overflow = ids.len() > super::segment::CHECKPOINT_MUTATIONS_MAX;
+                let overflow = ids.len() > super::segment::checkpoint_mutations_max();
                 let mut touched = false;
                 for &id in ids {
                     if growing.set_xmax_in_place_no_clone(id, stamp, branch_epoch, !overflow) {
@@ -3637,7 +3637,7 @@ impl SegmentManager {
             // zero. A journal exhausted since the question still ends here.
             let revision = previous.get(&segment.id()).copied().unwrap_or(0);
             changed.extend(segment.checkpoint_mutations_since(revision)?);
-            if changed.len() > super::segment::CHECKPOINT_MUTATIONS_MAX {
+            if changed.len() > super::segment::checkpoint_mutations_max() {
                 return None;
             }
         }

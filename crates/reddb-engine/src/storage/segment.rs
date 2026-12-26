@@ -495,6 +495,20 @@ impl FlatRowHeader {
 /// Maximum distinct dirty physical IDs tracked per segment and checkpoint projection.
 pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;
 
+/// Trial only: the same limit, read once from `REDDB_TRIAL_CHECKPOINT_ROWS`.
+pub fn checkpoint_mutations_max() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        let rows = std::env::var("REDDB_TRIAL_CHECKPOINT_ROWS")
+            .ok()
+            .and_then(|rows| rows.parse().ok())
+            .unwrap_or(CHECKPOINT_MUTATIONS_MAX)
+            .max(CHECKPOINT_MUTATIONS_MAX);
+        eprintln!("TRIAL checkpoint_mutations_max={rows}");
+        rows
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Journals this thread read row by row.
@@ -1124,7 +1138,7 @@ impl GrowingSegment {
             return;
         }
         if !self.checkpoint_latest_mutations.contains_key(&id)
-            && self.checkpoint_latest_mutations.len() == CHECKPOINT_MUTATIONS_MAX
+            && self.checkpoint_latest_mutations.len() == checkpoint_mutations_max()
         {
             // Evict the least recently changed ID. A baseline before its last
             // change no longer has complete coverage and must fail closed.
@@ -1138,7 +1152,7 @@ impl GrowingSegment {
         }
         self.checkpoint_latest_mutations
             .insert(id, self.checkpoint_revision);
-        if self.checkpoint_mutations.len() >= 2 * CHECKPOINT_MUTATIONS_MAX - 1 {
+        if self.checkpoint_mutations.len() >= 2 * checkpoint_mutations_max() - 1 {
             // Stale duplicate entries do not spend the distinct-ID budget.
             // Compact before reaching `2 * CHECKPOINT_MUTATIONS_MAX` so the
             // ring buffer never doubles past `2 * CHECKPOINT_MUTATIONS_MAX`.
@@ -1867,20 +1881,20 @@ impl GrowingSegment {
                 .checked_add(n as u64)
                 .expect("segment mutation counter must not overflow");
             self.checkpoint_mutation_floor = self.checkpoint_revision;
-        } else if n > CHECKPOINT_MUTATIONS_MAX {
+        } else if n > checkpoint_mutations_max() {
             let new_rev = self
                 .checkpoint_revision
                 .checked_add(n as u64)
                 .expect("segment mutation counter must not overflow");
-            let keep_start = n - CHECKPOINT_MUTATIONS_MAX;
-            let floor_rev = new_rev - CHECKPOINT_MUTATIONS_MAX as u64;
+            let keep_start = n - checkpoint_mutations_max();
+            let floor_rev = new_rev - checkpoint_mutations_max() as u64;
             self.checkpoint_revision = new_rev;
             self.checkpoint_mutation_floor = self.checkpoint_mutation_floor.max(floor_rev);
             self.checkpoint_mutations.clear();
             self.checkpoint_latest_mutations.clear();
-            self.checkpoint_mutations.reserve(CHECKPOINT_MUTATIONS_MAX);
+            self.checkpoint_mutations.reserve(checkpoint_mutations_max());
             self.checkpoint_latest_mutations
-                .reserve(CHECKPOINT_MUTATIONS_MAX);
+                .reserve(checkpoint_mutations_max());
             for (offset, entity) in entities[keep_start..].iter().enumerate() {
                 let rev = floor_rev + offset as u64 + 1;
                 self.checkpoint_latest_mutations.insert(entity.id, rev);
@@ -3032,21 +3046,21 @@ impl GrowingSegment {
                 .checked_add(entities.len() as u64)
                 .expect("segment mutation counter must not overflow");
             self.checkpoint_mutation_floor = self.checkpoint_revision;
-        } else if entities.len() > CHECKPOINT_MUTATIONS_MAX {
+        } else if entities.len() > checkpoint_mutations_max() {
             let n = entities.len();
             let new_rev = self
                 .checkpoint_revision
                 .checked_add(n as u64)
                 .expect("segment mutation counter must not overflow");
-            let keep_start = n - CHECKPOINT_MUTATIONS_MAX;
-            let floor_rev = new_rev - CHECKPOINT_MUTATIONS_MAX as u64;
+            let keep_start = n - checkpoint_mutations_max();
+            let floor_rev = new_rev - checkpoint_mutations_max() as u64;
             self.checkpoint_revision = new_rev;
             self.checkpoint_mutation_floor = self.checkpoint_mutation_floor.max(floor_rev);
             self.checkpoint_mutations.clear();
             self.checkpoint_latest_mutations.clear();
-            self.checkpoint_mutations.reserve(CHECKPOINT_MUTATIONS_MAX);
+            self.checkpoint_mutations.reserve(checkpoint_mutations_max());
             self.checkpoint_latest_mutations
-                .reserve(CHECKPOINT_MUTATIONS_MAX);
+                .reserve(checkpoint_mutations_max());
             for (offset, entity) in entities[keep_start..].iter().enumerate() {
                 let rev = floor_rev + offset as u64 + 1;
                 self.checkpoint_latest_mutations.insert(entity.id, rev);

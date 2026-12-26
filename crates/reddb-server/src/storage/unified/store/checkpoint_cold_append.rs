@@ -544,7 +544,7 @@ impl UnifiedStore {
                 return Ok(None);
             };
             if mutated.len() < super::impl_pages::CHECKPOINT_BATCH_ROWS
-                || mutated.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+                || mutated.len() > crate::storage::unified::segment::checkpoint_mutations_max()
             {
                 return Ok(None);
             }
@@ -1060,7 +1060,7 @@ impl UnifiedStore {
             tail_ids.dedup();
             if tail_ids.len() < SPARSE_CATCHUP_MIN_ROWS
                 || rows.len().saturating_add(tail_ids.len())
-                    > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+                    > crate::storage::unified::segment::checkpoint_mutations_max()
             {
                 break;
             }
@@ -1329,7 +1329,7 @@ impl UnifiedStore {
         let outcome = manager
             .try_with_unshared_backing_source_delta_within(
                 root_before,
-                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                crate::storage::unified::segment::checkpoint_mutations_max(),
                 wait,
                 |source, removed| {
                     let mut changed_xid_high_water_mark = 0;
@@ -1383,7 +1383,7 @@ impl UnifiedStore {
                         let limits = self.posting_limits();
                         let posting_count = ids.len().saturating_mul(keys.secondary.len());
                         let max_changes =
-                            crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+                            crate::storage::unified::segment::checkpoint_mutations_max();
                         if ids.len() > max_changes || posting_count > limits.entries {
                             return super::checkpoint_delta::declined(
                                 "too many changed rows or index entries for a delta",
@@ -1789,7 +1789,7 @@ impl UnifiedStore {
             .unwrap_or_else(|| {
                 let refusal = manager.backing_delta_refusal(
                     root_before,
-                    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                    crate::storage::unified::segment::checkpoint_mutations_max(),
                 );
                 super::checkpoint_delta::refuse(super::checkpoint_delta::Declined {
                     reason: refusal.reason(),
