@@ -77,8 +77,8 @@ curl -X POST http://127.0.0.1:5000/checkpoint \
 # {"ok":true,"message":"checkpoint completed","deferral_available":true,"deferred_collections":["usage_ratings"]}
 ```
 
-A checkpoint by write volume does it too only with
-`RED_CHECKPOINT_DEFER_BY_VOLUME=true` (off by default). Then:
+A checkpoint by write volume does it too, unless
+`RED_CHECKPOINT_DEFER_BY_VOLUME=false`. Then:
 
 - Before it holds writers it waits up to 5 seconds for scans of the large
   tables it is about to write (10 to 60 seconds for other checkpoints, 20 for
@@ -113,18 +113,20 @@ A checkpoint by write volume does it too only with
   then one second with writers held and new readers queued, before deferring
   again, with a warning.
 - Every wait for a reader with writers held comes out of one budget per
-  checkpoint (half a second, three seconds once due): once it is spent, a
+  checkpoint (half a second, one second once due): once it is spent, a
   table a reader still holds is deferred without waiting. With up to 20
   seconds of waiting for scans before, a checkpoint asked for over HTTP
   answers within the handler's 30 seconds however many tables readers hold,
   unless copying or staging a table takes longer.
 - A table a checkpoint deferred is not the reason for a checkpoint by volume
-  for 30 seconds (when those defer): a cursor left open would otherwise make
-  every statement take one.
-- Nothing is deferred once the WAL reaches 256 MiB or a quarter of the
-  store's resident memory, whichever is less: recovery replays that WAL into
-  memory. The table is then copied as before and the checkpoint waits for its
-  reader (`reddb_checkpoint_forced_publications_total`).
+  for 30 seconds: a cursor left open would otherwise make every statement
+  take one.
+- Once the WAL reaches 256 MiB or a quarter of the store's resident memory,
+  whichever is less, the next checkpoints wait up to 20 seconds for the reader
+  before they hold any writer. If it still reads, the table is deferred again
+  with a warning. The WAL then grows until the read ends: one table left out
+  keeps the records of all of them. Recovery replays that WAL in parts, within
+  the memory limit.
 
 A checkpoint without the flag never defers: an operator's (`POST
 /checkpoint`, gRPC, CLI, shutdown), and the ones a backup, a snapshot or a
@@ -135,8 +137,7 @@ writer lease never defers, since a snapshot of its data file follows every
 checkpoint; its answer to the flag says `"deferral_available": false`.
 
 Metrics: `reddb_checkpoint_reader_deferrals_total`,
-`reddb_checkpoint_deferred_collections`, `reddb_checkpoint_deferred_wal_bytes`,
-`reddb_checkpoint_forced_publications_total`.
+`reddb_checkpoint_deferred_collections`, `reddb_checkpoint_deferred_wal_bytes`.
 
 ## WAL File
 
