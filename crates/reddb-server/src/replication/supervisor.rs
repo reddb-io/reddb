@@ -31,8 +31,8 @@ use reddb_grpc_proto::supervisor::{
     ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterRangeWalReply,
     ClusterRangeWalRequest, ClusterTopologyReply, ClusterTopologyRequest,
     SupervisorControlPlaneEntry, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
-    SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
-    SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
+    SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorLogPlace,
+    SupervisorSignalFrame, SupervisorSignalMessage, SupervisorSignalReply, SupervisorStatusReply,
     SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
     SupervisorVoteRequest,
 };
@@ -372,6 +372,9 @@ fn lease_clock_instant(clock_ms: u64) -> Option<Instant> {
 /// The pause between two heartbeats while a server that has just started waits
 /// for the answers of its copies.
 const ASK_AGAIN: Duration = Duration::from_millis(20);
+/// For so long a decision is brought to the next leader if its own one lost the
+/// majority. An election needs less.
+const PROPOSAL_REPEATS: Duration = Duration::from_secs(5);
 
 /// How far the rows of one copy go, for the choice of a new owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -660,6 +663,11 @@ pub struct SupervisorNode {
     /// queries skip disk I/O (`FileControlPlaneLog::load_state`) whenever no
     /// new control-plane entry has been committed.
     cached_cp_commit_index: AtomicU64,
+    /// The last leader looks for a repeated decision in its log. An older one
+    /// would write it twice.
+    leader_repeats: AtomicBool,
+    /// The last logged reason of each server that did not vote for this one.
+    vote_refusals: Mutex<HashMap<String, (String, Instant)>>,
     outbound_auth: ReplicaRequestAuth,
     shutdown: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -835,6 +843,8 @@ impl SupervisorNode {
             peer_channels: Mutex::new(HashMap::new()),
             dynamic_peers: Mutex::new(Vec::new()),
             cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
+            leader_repeats: AtomicBool::new(false),
+            vote_refusals: Mutex::new(HashMap::new()),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
@@ -916,6 +926,8 @@ impl SupervisorNode {
             peer_channels: Mutex::new(HashMap::new()),
             dynamic_peers: Mutex::new(Vec::new()),
             cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
+            leader_repeats: AtomicBool::new(false),
+            vote_refusals: Mutex::new(HashMap::new()),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
@@ -1272,10 +1284,48 @@ impl SupervisorNode {
         kind: DurableControlPlaneKind,
         payload: Vec<u8>,
     ) -> Result<SupervisorControlPlaneReply, String> {
-        let proposal = SupervisorControlPlaneProposal {
+        let mut proposal = SupervisorControlPlaneProposal {
             kind: u32::from(kind.as_u8()),
             payload,
+            earlier: Vec::new(),
         };
+        let started = Instant::now();
+        loop {
+            let answer = self.propose_until_answered(&proposal).await;
+            // A leader wrote it and then lost its majority. Only the next leader
+            // knows if it stays in the log, so ask that one, with its place.
+            let written = answer.as_ref().ok().filter(|reply| reply.index > 0);
+            let done = match &answer {
+                Ok(reply) if reply.committed => true,
+                Ok(reply) if reply.index == 0 => {
+                    proposal.earlier.is_empty() || !reply.error.contains("not leader")
+                }
+                Ok(_) => false,
+                Err(_) => proposal.earlier.is_empty(),
+            };
+            if done
+                || started.elapsed() >= PROPOSAL_REPEATS
+                || !(self.is_control_leader() || self.leader_repeats.load(Ordering::Acquire))
+            {
+                return answer;
+            }
+            if let Some(reply) = written {
+                let place = SupervisorLogPlace {
+                    index: reply.index,
+                    term: reply.term,
+                };
+                if !proposal.earlier.contains(&place) {
+                    proposal.earlier.push(place);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn propose_until_answered(
+        self: &Arc<Self>,
+        proposal: &SupervisorControlPlaneProposal,
+    ) -> Result<SupervisorControlPlaneReply, String> {
         let timeout = Duration::from_millis(3_000);
         let mut last_reply: Option<SupervisorControlPlaneReply> = None;
         let mut last_err: Option<String> = None;
@@ -1916,7 +1966,12 @@ impl SupervisorNode {
                     || entries.last().map(|e| e.index).unwrap_or(0) < committed_floor
             }
         } else {
-            false
+            // An elected leader has every committed decision. This one started
+            // without its files and leads only because of its name.
+            self.config.mode == SupervisorMode::ShardedCluster
+                && req
+                    .control_plane_last_index
+                    .is_some_and(|last| last < committed_floor)
         };
         if req.term < local_term || !self.is_voter(&req.leader_id) || behind {
             let (known_leader_id, known_leader_addr) = {
@@ -1939,6 +1994,8 @@ impl SupervisorNode {
             };
         }
 
+        self.leader_repeats
+            .store(req.control_plane_last_index.is_some(), Ordering::Release);
         // Adopt newer term durably before updating leader tracking or applying entries.
         let _ = self.adopt_term(req.term);
         let new_watermark = self.advance_watermark(req.commit_watermark);
@@ -2232,6 +2289,35 @@ impl SupervisorNode {
                 };
             }
         };
+
+        // With the same content at the same place it is the same decision. This
+        // leader finishes it with its own ones.
+        for place in &req.earlier {
+            let entry = DurableControlPlaneEntry {
+                index: place.index,
+                term: place.term,
+                kind,
+                payload: req.payload.clone(),
+            };
+            let known = self.control_log().contains_entry(&entry);
+            if known.as_ref().is_ok_and(|known| !known) {
+                continue;
+            }
+            let committed = known.is_ok()
+                && (self.control_log().commit_index()).is_ok_and(|commit| commit >= entry.index);
+            return SupervisorControlPlaneReply {
+                committed,
+                index: entry.index,
+                term: entry.term,
+                error: if committed {
+                    String::new()
+                } else {
+                    "the decision is written, but no majority has it yet".into()
+                },
+                leader_id: self.config.node_id.clone(),
+                leader_addr: self.config.advertise_addr.clone(),
+            };
+        }
 
         let coordinator = self.cluster_coordinator();
         let started = Instant::now();
@@ -3097,6 +3183,7 @@ impl SupervisorNode {
                     .cluster_coordinator()
                     .map(|coord| coord.silent_copies_of(peer_id))
                     .unwrap_or_default(),
+                control_plane_last_index: Some(cp_last_index),
             },
             sent_is_delta,
             sent_matched_base,
@@ -3230,6 +3317,7 @@ impl SupervisorNode {
         let mut acks = usize::from(self.is_voter(self.node_id()));
         let mut reachable = 0u32;
         let mut higher_term: Option<(u64, String)> = None;
+        let mut missing_decisions = None;
         let mut lease_renewed_early = false;
         let mut post_quorum_deadline: Option<Instant> = None;
         let mut completed = 0usize;
@@ -3303,6 +3391,12 @@ impl SupervisorNode {
                             }
                         }
                     }
+                } else if in_cluster
+                    && !reply.accepted
+                    && reply.peer_term == term
+                    && reply.peer_control_plane_last_index > cp_last_index
+                {
+                    missing_decisions = Some(reply.peer_id);
                 } else if reply.peer_term > term {
                     match &higher_term {
                         Some((best, _)) if *best >= reply.peer_term => {}
@@ -3334,7 +3428,36 @@ impl SupervisorNode {
             }
             return 0;
         }
+        if let Some(peer) = missing_decisions {
+            tracing::warn!(target: "reddb::replication::supervisor", %peer,
+                "another server has decisions of this cluster that this one lacks; \
+                 this server stops leading and takes part in an election");
+            let mut tracker = self.tracker.lock();
+            tracker.is_control_leader = false;
+            tracker.leader_id = None;
+            tracker.leader_addr = None;
+            tracker.lease_deadline = None;
+            tracker.cluster_lease_deadline = None;
+            tracker.clear_leader_control_sync();
+            return 0;
+        }
         acks
+    }
+
+    /// Why a server did not vote for this one: at once when the reason changes,
+    /// then every ten seconds.
+    fn log_vote_refusal(&self, peer: &str, address: &str, reason: &str, error: Option<&str>) {
+        let mut logged = self.vote_refusals.lock();
+        if logged
+            .get(peer)
+            .is_some_and(|(last, at)| last == reason && at.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        logged.insert(peer.to_owned(), (reason.to_owned(), Instant::now()));
+        tracing::info!(target: "reddb::replication::supervisor",
+            node_id = %self.config.node_id, %peer, %address, reason, error,
+            "a server did not vote for this one");
     }
 
     /// Execute one full Pre-Vote -> Durable Self-Vote -> Vote -> Hot-Promote
@@ -4054,6 +4177,7 @@ impl GrpcElectionTransport {
                             | "already_voted"
                             | "watermark_not_covered"
                             | "stale_term"
+                            | "control_log_behind"
                             | "not_voter") => r,
                             _ => "other_refusal",
                         },
@@ -4068,6 +4192,10 @@ impl GrpcElectionTransport {
                         elapsed_us = sent.elapsed().as_micros() as u64,
                         "election vote response"
                     );
+                    if reason != "granted" {
+                        let error = response.as_ref().err().map(String::as_str);
+                        n.log_vote_refusal(&peer.id, &peer.addr, reason, error);
+                    }
                     let decision = match response {
                         Ok(reply)
                             if reply.granted
@@ -4564,6 +4692,7 @@ mod tests {
         let proposal = leader.handle_propose_control_plane_entry(SupervisorControlPlaneProposal {
             kind: DurableControlPlaneKind::OwnershipTransition.as_u8().into(),
             payload: payload.clone(),
+            ..Default::default()
         });
         tokio::pin!(proposal);
         // Pause polling the proposal as soon as its post-commit RPC yields.
@@ -5360,6 +5489,99 @@ mod tests {
         let again = start();
         assert!(!again.has_valid_cluster_lease());
         assert!(!again.is_control_leader(), "another one may lead now");
+    }
+
+    /// The leader lost its majority after it had written a decision. The next
+    /// one gets the same decision with that place, and writes it once at most.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_decision_is_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |id: &str, peers: Vec<SupervisorPeer>| {
+            let path = dir.path().join(format!("{id}.rdb"));
+            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
+            let addr = format!("http://{id}.invalid:1");
+            let profile = FailoverProfile::AGGRESSIVE;
+            let config = SupervisorConfig::from_failover_profile(id, addr, peers, profile)
+                .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data(runtime, config)
+        };
+        let decision = |earlier: &[(u64, u64)]| SupervisorControlPlaneProposal {
+            kind: DurableControlPlaneKind::LeaderConfiguration.as_u8().into(),
+            payload: vec![7],
+            earlier: (earlier.iter())
+                .map(|&(index, term)| SupervisorLogPlace { index, term })
+                .collect(),
+        };
+        let count = |node: &Arc<SupervisorNode>| node.control_log_entries().unwrap().1.len();
+
+        // Alone, this leader has its majority.
+        let alone = start("a", Vec::new());
+        let first = alone
+            .handle_propose_control_plane_entry(decision(&[]))
+            .await;
+        assert!(first.committed, "{first:?}");
+        let place = (first.index, first.term);
+        let again = alone
+            .handle_propose_control_plane_entry(decision(&[place]))
+            .await;
+        assert!(again.committed && again.index == first.index, "{again:?}");
+        assert_eq!(count(&alone), 1);
+        // A leader without that entry writes the decision.
+        let other = [(first.index, first.term + 1)];
+        let new = alone
+            .handle_propose_control_plane_entry(decision(&other))
+            .await;
+        assert!(new.committed && new.index == 2, "{new:?}");
+
+        // Without a majority it stays open, however often it is repeated.
+        let peers = ["b", "c", "d"].map(|id| SupervisorPeer::data(id, "http://127.0.0.1:1"));
+        let lonely = start("b", peers.into());
+        assert!(lonely.is_control_leader());
+        let first = lonely
+            .handle_propose_control_plane_entry(decision(&[]))
+            .await;
+        assert!(!first.committed && first.index == 1, "{first:?}");
+        let place = (first.index, first.term);
+        let again = lonely
+            .handle_propose_control_plane_entry(decision(&[place]))
+            .await;
+        assert!(!again.committed && again.index == 1, "{again:?}");
+        assert_eq!(count(&lonely), 1);
+    }
+
+    #[test]
+    fn a_leader_without_a_committed_decision_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.rdb");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
+        let config = SupervisorConfig::from_failover_profile(
+            "b",
+            "http://b:5001",
+            ["a", "b", "c"]
+                .map(|name| SupervisorPeer::data(name, format!("http://{name}:5001")))
+                .into(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data(runtime, config);
+        let kind = DurableControlPlaneKind::OwnershipTransition;
+        let decision = node.control_log().append(1, kind, vec![1]).unwrap();
+        node.control_log().commit_entry(&decision).unwrap();
+        // Written, but maybe never decided: its leader may lack it.
+        node.control_log().append(1, kind, vec![2]).unwrap();
+        let heartbeat = |last| {
+            node.handle_heartbeat(SupervisorHeartbeatRequest {
+                leader_id: "a".into(),
+                term: node.current_term(),
+                control_plane_last_index: last,
+                ..Default::default()
+            })
+        };
+        let refused = heartbeat(Some(0));
+        assert!(!refused.accepted);
+        assert_eq!(refused.peer_control_plane_last_index, 2);
+        assert!(heartbeat(Some(1)).accepted);
+        assert!(heartbeat(None).accepted, "an older leader");
     }
 
     /// "b" was elected while "a" was there. Back again, "a" has the saved term

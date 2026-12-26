@@ -299,6 +299,7 @@ impl Cluster {
         let proposal = SupervisorControlPlaneProposal {
             kind: u32::from(DurableControlPlaneKind::OwnershipTransition.as_u8()),
             payload: serde_json::to_vec(&self.table).unwrap(),
+            ..Default::default()
         };
         let reply = self.sups[0]
             .handle_propose_control_plane_entry(proposal)
@@ -1767,6 +1768,70 @@ async fn an_owner_that_comes_back_after_two_seconds_with_an_old_disk_loses_no_ro
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_owner_that_comes_back_with_its_own_disk_opens_at_once() {
     the_owner_comes_back(Disk::Kept, Duration::ZERO).await;
+}
+
+/// The first server led the cluster and comes back without its files, in the
+/// term of the others. It must not lead without the decisions that they have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_server_does_not_lead_after_the_loss_of_its_files() {
+    let mut bad = 0;
+    for round in 1..=rounds() {
+        let mut cluster = Cluster::start().await;
+        cluster.log_the_table().await;
+        let mut confirmed = BTreeSet::new();
+        for id in 1..=20 {
+            cluster.insert(id).await.unwrap();
+            confirmed.insert(id);
+        }
+        assert!(cluster.settle().await, "the first rows did not arrive");
+        cluster.start_loops();
+        let written = cluster.write_until_confirmed(2, 21, &mut confirmed).await;
+        assert!(written.is_some(), "the owner does not write");
+        let term = cluster.sups[0].current_term();
+        let decisions = cluster.sups[1].control_log_entries().unwrap().1.len();
+
+        cluster.stop_nodes(&[0]).await;
+        cluster.change_disk(0, None);
+        cluster.start_stopped(&[0]).await;
+        {
+            let _local = LocalExecGuard::enter();
+            cluster.runtimes[0]
+                .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
+                .unwrap();
+        }
+        assert!(cluster.sups[0].is_control_leader(), "it starts as before");
+        cluster.runtimes[0].adopt_replication_term(term).unwrap();
+        let back = Instant::now();
+        cluster.sups[0].start_background_loop(&tokio::runtime::Handle::current());
+        let mut left_ms = None;
+        while left_ms.is_none() && back.elapsed() < Duration::from_secs(5) {
+            if !cluster.sups[0].is_control_leader() {
+                left_ms = Some(back.elapsed().as_millis());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let write_ms = cluster
+            .write_until_confirmed(1, 1_000, &mut confirmed)
+            .await;
+        let equal = cluster.settle().await;
+        let missing = cluster.missing(&confirmed);
+        let logs = [0, 1, 2].map(|n| cluster.sups[n].control_log_entries().unwrap().1.len());
+        println!(
+            "ROUND {round} first_server left_ms={left_ms:?} write_ms={write_ms:?} owner={:?} \
+             decisions={decisions} logs={logs:?} equal={equal} missing={missing:?}",
+            cluster.owner(),
+        );
+        bad += usize::from(
+            left_ms.is_none()
+                || write_ms.is_none()
+                || !equal
+                || logs.iter().any(|len| *len < decisions)
+                || missing.iter().any(|ids| !ids.is_empty()),
+        );
+        cluster.stop().await;
+    }
+    println!("SUM first_server: {bad} rounds lost rows or decisions");
+    assert_eq!(bad, 0);
 }
 
 /// A range that never had a row, after a restart of all nodes.

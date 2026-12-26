@@ -128,6 +128,9 @@ message SupervisorHeartbeatRequest {
   bool compares_owners = 10;
   // The servers whose answers a range of this node still waits for.
   repeated string start_waits_for = 11;
+  // The last decision in the leader's log. A node that has a later committed
+  // one refuses this leader. Missing: an older leader.
+  optional uint64 control_plane_last_index = 12;
 }
 
 message RangeWatermark {
@@ -213,6 +216,14 @@ message SupervisorControlPlaneProposal {
   // 1 = MembershipChange, 2 = OwnershipTransition, 3 = LeaderConfiguration
   uint32 kind = 1;
   bytes payload = 2;
+  // Where earlier leaders wrote this same decision without a majority. A leader
+  // that has it at one of these places finishes it and doesn't write it again.
+  repeated SupervisorLogPlace earlier = 3;
+}
+
+message SupervisorLogPlace {
+  uint64 index = 1;
+  uint64 term = 2;
 }
 
 message SupervisorControlPlaneReply {
