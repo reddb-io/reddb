@@ -28,7 +28,7 @@ fn json(text: &str) -> Json {
 /// 5 and 5.0 are the same number here.
 fn whole_numbers(value: Json) -> Json {
     match value {
-        Json::Number(n) if n.fract() == 0.0 => Json::Integer(n as i64),
+        Json::Number(n) if n.fract() == 0.0 => value.as_i64().map_or(value, Json::Integer),
         Json::Object(fields) => Json::Object(
             fields
                 .into_iter()
