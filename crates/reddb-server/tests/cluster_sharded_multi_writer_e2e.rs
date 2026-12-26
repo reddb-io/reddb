@@ -6992,3 +6992,337 @@ async fn writes_without_sql_work_outside_a_cluster() {
         task.abort();
     }
 }
+
+/// How the server gets its copy of a table that was changed since it was made.
+#[derive(Clone, Copy, PartialEq)]
+enum NewCopy {
+    Joins,
+    JoinsAfterRestart,
+    ReplacesAnEmptyOne,
+    WasAway,
+}
+
+/// What one server itself has of `staff`: the definition, the indexes and the
+/// rows by their number.
+fn own_copy_of_staff(
+    node: &GrpcOnlyNode,
+) -> (Vec<String>, std::collections::BTreeMap<i64, String>) {
+    let db = node.runtime.db();
+    let mut definition = Vec::new();
+    if let Some(contract) = db.collection_contract("staff") {
+        for column in &contract.declared_columns {
+            definition.push(format!(
+                "{} {} not_null={} default={:?} primary_key={}",
+                column.name, column.data_type, column.not_null, column.default, column.primary_key
+            ));
+        }
+        let table = contract.table_def.iter().flat_map(|table| &table.columns);
+        let names: Vec<_> = table.map(|column| column.name.as_str()).collect();
+        definition.push(format!("columns of the table: {names:?}"));
+    }
+    let mut indexes: Vec<_> = node
+        .runtime
+        .declared_indexes_for_collection("staff")
+        .into_iter()
+        .map(|index| format!("index {}", index.name))
+        .collect();
+    indexes.sort();
+    definition.extend(indexes);
+    let mut rows = std::collections::BTreeMap::new();
+    if let Some(staff) = db.store().get_collection("staff") {
+        for entity in staff.query_all(|_| true) {
+            let row = entity.data.as_row().unwrap();
+            let fields = ["name", "phone", "level", "city"].map(|name| row.get_field(name));
+            let id = val_as_i64(row.get_field("id")).unwrap();
+            rows.insert(id, format!("{fields:?}"));
+        }
+    }
+    (definition, rows)
+}
+
+/// Waits until each server has the rows of its ranges and no others.
+async fn wait_for_copies_of_staff(nodes: &[GrpcOnlyNode], last: &str, rows: i64) -> Option<String> {
+    let staff = CollectionId::new("staff").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let catalog = nodes[0].coordinator.catalog_snapshot();
+        let mut wrong = Vec::new();
+        for node in nodes {
+            let own = format!("CN={}", node.coordinator.config().node_id);
+            let has = own_copy_of_staff(node).1;
+            let has: Vec<i64> = has.into_keys().collect();
+            let expected: Vec<i64> = (1..=rows)
+                .filter(|id| {
+                    let range = catalog.route_shard_key(&staff, id.to_string().as_bytes());
+                    range.is_some_and(|range| {
+                        let mut copies = range.hot_mirror_replicas().iter();
+                        range.owner().as_str() == own || copies.any(|copy| copy.as_str() == own)
+                    })
+                })
+                .collect();
+            if has != expected || (own.ends_with(last) && has.is_empty()) {
+                wrong.push(format!("{own} has {has:?}, not {expected:?}"));
+            }
+        }
+        if wrong.is_empty() {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            return Some(wrong.join("; "));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The new copy has the definition as it is now, and the same rows as the
+/// others, also after a restart.
+async fn check_new_copy(how: NewCopy) {
+    async fn run(node: &GrpcOnlyNode, sql: String) -> Result<String, String> {
+        let rt = node.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            let answer = exec_sql(&rt, &sql).map_err(|error| error.to_string())?;
+            let records = answer.result.records.iter();
+            let rows = records.map(|row| format!("{:?}", row.iter_fields().collect::<Vec<_>>()));
+            Ok(rows.collect::<Vec<_>>().join("\n"))
+        })
+        .await
+        .unwrap()
+    }
+    async fn again(node: GrpcOnlyNode, empty: bool, peers: &[ClusterPeerInfo]) -> GrpcOnlyNode {
+        let (id, port) = (node.coordinator.config().node_id.clone(), node.grpc_port);
+        let path = node.db_path.clone();
+        node.shutdown().await;
+        if empty {
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        spawn_node(&id, port, listener, path, peers.to_vec()).await
+    }
+    async fn wait_for_a_leader(nodes: &[GrpcOnlyNode]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !nodes.iter().any(|node| {
+            node.supervisor.is_control_leader()
+                && node.supervisor.handle_status().peers_reachable >= 2
+        }) || !nodes.iter().all(|n| n.supervisor.has_valid_cluster_lease())
+        {
+            assert!(Instant::now() < deadline, "no leader");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut listeners: Vec<_> = (0..4).map(|_| bind_free_tcp()).collect();
+    let peer = |i: usize, port: u16| {
+        let addr = format!("http://127.0.0.1:{port}");
+        ClusterPeerInfo::data(format!("node-{}", i + 1), addr, "", "")
+    };
+    let ports = listeners.iter().map(|(_, port)| *port).enumerate();
+    let four: Vec<_> = ports.map(|(i, port)| peer(i, port)).collect();
+    let three = four[..3].to_vec();
+    let path = |id: &str| dir.path().join(id).join("data.rdb");
+    let (fourth, _) = listeners.pop().unwrap();
+    let mut nodes = Vec::new();
+    for ((listener, port), peer) in listeners.into_iter().zip(&three) {
+        let id = &peer.node_id;
+        nodes.push(spawn_node(id, port, listener, path(id), three.clone()).await);
+    }
+    wait_for_a_leader(&nodes).await;
+
+    let insert = |first: i64, columns: &str, values: &str| {
+        let rows: Vec<_> = (first..first + 20)
+            .map(|id| format!("({id}, {values})"))
+            .collect();
+        format!(
+            "INSERT INTO staff (id, {columns}) VALUES {}",
+            rows.join(", ")
+        )
+    };
+    let create = "CREATE TABLE staff (id BIGINT PRIMARY KEY, name TEXT, phone TEXT, \
+                  level INT DEFAULT 1) PARTITION BY HASH (id)";
+    run(&nodes[0], create.into()).await.unwrap();
+    let first = insert(1, "name, phone", "'a', '555'");
+    run(&nodes[0], first).await.unwrap();
+    let mut late = wait_for_copies_of_staff(&nodes, "node-3", 20).await;
+    let mut away = None;
+    if how == NewCopy::WasAway {
+        let node = nodes.pop().unwrap();
+        away = Some((node.grpc_port, node.db_path.clone()));
+        node.shutdown().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let owned_by_it = || {
+            let placement = nodes[0].coordinator.build_topology_reply("staff");
+            placement
+                .ranges
+                .iter()
+                .any(|range| range.owner_id == "node-3")
+        };
+        while owned_by_it() {
+            assert!(Instant::now() < deadline, "its ranges stay");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let changes = [
+        "ALTER TABLE staff ADD COLUMN city TEXT".to_string(),
+        insert(21, "name, phone, city", "'b', '555', 'Lyon'"),
+        "ALTER TABLE staff DROP COLUMN phone".to_string(),
+        insert(41, "name, city", "'c', 'Lyon'"),
+        "ALTER TABLE staff ALTER COLUMN level SET DEFAULT 7".to_string(),
+        "ALTER TABLE staff ALTER COLUMN name SET NOT NULL".to_string(),
+        insert(61, "name, city", "'d', 'Lyon'"),
+        "CREATE INDEX staff_city ON staff (city)".to_string(),
+        insert(81, "name, city", "'e', 'Lyon'"),
+    ];
+    let mut faults = Vec::new();
+    for sql in changes {
+        match run(&nodes[0], sql.clone()).await {
+            // A server that is away can't answer for a definition.
+            Err(error) if away.is_some() => println!("{sql}: {error}"),
+            answer => drop(answer.unwrap()),
+        }
+    }
+
+    let new = match how {
+        NewCopy::Joins => {
+            nodes.push(
+                spawn_node(
+                    "node-4",
+                    port_of_the_fourth(&four),
+                    fourth,
+                    path("node-4"),
+                    four.clone(),
+                )
+                .await,
+            );
+            nodes[0]
+                .coordinator
+                .join_member_with_options(four[3].clone(), true)
+                .await
+                .unwrap();
+            3
+        }
+        NewCopy::JoinsAfterRestart => {
+            late = late.or(wait_for_copies_of_staff(&nodes, "node-3", 100).await);
+            let mut started = Vec::new();
+            let mut stopped = Vec::new();
+            for node in nodes {
+                stopped.push((node.grpc_port, node.db_path.clone()));
+                node.shutdown().await;
+            }
+            for ((port, path), peer) in stopped.into_iter().zip(&three) {
+                let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+                started.push(spawn_node(&peer.node_id, port, listener, path, three.clone()).await);
+            }
+            nodes = started;
+            wait_for_a_leader(&nodes).await;
+            late = late.or(wait_for_copies_of_staff(&nodes, "node-3", 100).await);
+            nodes.push(
+                spawn_node(
+                    "node-4",
+                    port_of_the_fourth(&four),
+                    fourth,
+                    path("node-4"),
+                    four.clone(),
+                )
+                .await,
+            );
+            nodes[0]
+                .coordinator
+                .join_member_with_options(four[3].clone(), true)
+                .await
+                .unwrap();
+            3
+        }
+        NewCopy::ReplacesAnEmptyOne => {
+            let node = nodes.pop().unwrap();
+            nodes.push(again(node, true, &three).await);
+            2
+        }
+        NewCopy::WasAway => {
+            let (port, path) = away.unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            nodes.push(spawn_node("node-3", port, listener, path, three.clone()).await);
+            2
+        }
+    };
+    let name = ["node-3", "node-4"][new - 2];
+    faults.extend(late.map(|late| format!("before the new copy: {late}")));
+
+    for when in ["at first", "after a restart"] {
+        if when == "after a restart" {
+            let node = nodes.pop().unwrap();
+            let peers = if new == 3 { &four } else { &three };
+            nodes.push(again(node, false, peers).await);
+        }
+        wait_for_a_leader(&nodes).await;
+        let late = wait_for_copies_of_staff(&nodes, name, 100).await;
+        faults.extend(late.map(|late| format!("{when}: {late}")));
+        let (definition, rows) = own_copy_of_staff(&nodes[0]);
+        let (new_definition, new_rows) = own_copy_of_staff(&nodes[new]);
+        if new_definition != definition {
+            faults.push(format!(
+                "{when}, definition: {new_definition:#?} instead of {definition:#?}"
+            ));
+        }
+        let others: Vec<_> = nodes[1..new]
+            .iter()
+            .map(|n| own_copy_of_staff(n).1)
+            .collect();
+        let different = new_rows.iter().find_map(|(id, row)| {
+            let mut copies = others.iter().chain([&rows]).filter_map(|rows| rows.get(id));
+            let other = copies.find(|other| *other != row)?;
+            Some(format!("{when}, row {id}: {row} instead of {other}"))
+        });
+        faults.extend(different);
+        let number = |step: i64| step + if when == "at first" { 1000 } else { 2000 };
+        for (step, node) in [(0, &nodes[0]), (100, &nodes[new])] {
+            let id = number(step);
+            let insert = format!("INSERT INTO staff (id, name) VALUES ({id}, 'f')");
+            let select = format!("SELECT level FROM staff WHERE id = {id}");
+            let answer = match run(node, insert).await {
+                Ok(_) => run(node, select).await,
+                error => error,
+            };
+            if !answer.as_ref().is_ok_and(|row| row.contains("(7)")) {
+                faults.push(format!("{when}, default through server {step}: {answer:?}"));
+            }
+            let ids: Vec<_> = (id + 1..id + 13).map(|id| format!("({id}, 'x')")).collect();
+            let insert = format!("INSERT INTO staff (id, city) VALUES {}", ids.join(", "));
+            if run(node, insert).await.is_ok() {
+                faults.push(format!("{when}, no name through server {step}: accepted"));
+            }
+            let delete = "DELETE FROM staff WHERE id >= 1000".to_string();
+            if let Err(error) = run(node, delete).await {
+                faults.push(format!("{when}, delete through server {step}: {error}"));
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    for node in nodes {
+        node.shutdown().await;
+    }
+}
+
+fn port_of_the_fourth(peers: &[ClusterPeerInfo]) -> u16 {
+    let (_, port) = peers[3].grpc_addr.rsplit_once(':').unwrap();
+    port.parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_joining_server_gets_the_table_as_it_is_now() {
+    check_new_copy(NewCopy::Joins).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_server_that_joins_after_a_restart_gets_the_table_as_it_is_now() {
+    check_new_copy(NewCopy::JoinsAfterRestart).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_empty_replacement_gets_the_table_as_it_is_now() {
+    check_new_copy(NewCopy::ReplacesAnEmptyOne).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_server_that_was_away_gets_the_table_as_it_is_now() {
+    check_new_copy(NewCopy::WasAway).await;
+}
