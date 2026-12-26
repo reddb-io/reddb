@@ -1,0 +1,78 @@
+name: Validate names in writes
+on:
+  push:
+    branches: [validate/names-in-writes]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+jobs:
+  test:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [all]
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: "false"
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - name: Prepare
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          echo "TMPDIR=$RUNNER_TEMP/tests" >> "$GITHUB_ENV"
+      - name: With the change
+        shell: bash
+        run: cargo nextest run -p reddb-io-server -p reddb-io-rql -p reddb-io-engine --locked --profile ci --no-fail-fast -E 'test(waited_write) | test(statement_frame) | test(update) | test(delete) | test(alter) | test(drop_column) | test(rename) | test(where_subquery) | test(returning) | test(generated) | test(virtual) | test(lexer) | test(policy) | test(row_level) | binary(virtual_columns_in_writes) | binary(enum_lists) | binary(write_names) | binary(sql_result_parity) | binary(runtime_query_behavior) | test(names) | test(field) | test(join_filter) | test(insert) | test(storage::manager) | test(view) | test(stored_function) | test(follow) | test(replica) | test(schema_diff) | binary(drop_column_values) | binary(event_filters) | test(split_inserts_write) | test(a_dropped_column_is_gone_on_every_server)'
+      - name: Without two parts of the change
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          for p, a, b in [
+              ('runtime/statement_frame.rs', 'super::row_reservation::definitions_at_start()', 'super::row_reservation::definitions_at_start().filter(|_| false)'),
+              ('storage/unified/store/impl_file.rs', 'self.resident.cluster_entity_id_prefix() != 0', 'self.resident.cluster_entity_id_prefix() == u64::MAX'),
+          ]:
+              p = 'crates/reddb-server/src/' + p
+              s = open(p).read()
+              assert s.count(a) == 1, p
+              open(p, 'w').write(s.replace(a, b))
+          PY
+          for name in waited_for_a_locked_row values_of_rows_from_other_servers; do
+            if cargo nextest run -p reddb-io-server --lib --locked --profile ci --no-fail-fast -E "test($name)"; then echo "$name does not see the fault"; exit 1; fi
+          done
+      - name: Format
+        if: always()
+        run: git checkout -q -- crates && cargo fmt --all --check
+      - name: Clippy
+        if: always()
+        shell: bash
+        run: |
+          git checkout -q -- crates
+          cargo clippy --locked --all -- -D warnings
