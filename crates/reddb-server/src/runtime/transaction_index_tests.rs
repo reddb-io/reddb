@@ -324,6 +324,57 @@ fn a_serializable_transaction_reads_the_table() {
 }
 
 #[test]
+fn serializable_transactions_refuse_a_write_skew_whenever_they_read() {
+    for on_disk in [false, true] {
+        for reads_after_the_commit in [false, true] {
+            let setup = format!("on disk: {on_disk}, reads after: {reads_after_the_commit}");
+            let server = Server::start("HASH", on_disk);
+            for connection in [1, 2] {
+                server.run(connection, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+            }
+            let read = |connection| {
+                let ids = server.ids(connection, "id < 2 AND v < 2");
+                assert_eq!(ids, [0, 1], "{setup}");
+            };
+            read(2);
+            if !reads_after_the_commit {
+                read(1);
+            }
+            server.run(2, "UPDATE items SET v = 100 WHERE id = 1");
+            server.run(2, "COMMIT");
+            if reads_after_the_commit {
+                read(1);
+            }
+            server.run(1, "UPDATE items SET v = 100 WHERE id = 0");
+            let error = server.try_run(1, "COMMIT").expect_err(&setup).to_string();
+            assert!(error.contains("serialization conflict"), "{setup}: {error}");
+            assert_eq!(server.ids(3, "id < 2 AND v < 2"), [0], "{setup}");
+        }
+    }
+}
+
+#[test]
+fn serializable_transactions_without_a_circle_commit() {
+    for on_disk in [false, true] {
+        for rolled_back in [false, true] {
+            let server = Server::start("HASH", on_disk);
+            for connection in [1, 2] {
+                server.run(connection, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+            }
+            server.ids(2, "id < 2");
+            server.run(2, "UPDATE items SET v = 100 WHERE id = 1");
+            server.run(2, if rolled_back { "ROLLBACK" } else { "COMMIT" });
+            assert_eq!(server.ids(1, "id < 2 AND v < 2"), [0, 1]);
+            if rolled_back {
+                server.run(1, "UPDATE items SET v = 100 WHERE id = 0");
+            }
+            // It only read, or the change of the other one is gone.
+            server.run(1, "COMMIT");
+        }
+    }
+}
+
+#[test]
 fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
     // Rows of `owner` 1, which is `org1`, with v = 5: 5, 65, 125, 185, 245.
     let first = [5, 65, 125, 185, 245];
