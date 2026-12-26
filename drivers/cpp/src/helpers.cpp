@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -421,6 +423,51 @@ static int64_t affected_from_map(const JsonObject& obj) {
     return 0;
 }
 
+// The server writes a number that JSON can't hold as an object of one text.
+// It does so only when it has to, and never inside a document, so
+// `{"$int":"5"}` is a document of the user. A decimal, and a whole number that
+// doesn't fit into int64_t, come as a string of their digits.
+static JsonValue column_value(const JsonValue& value) {
+    if (value.is_array()) {
+        JsonArray items;
+        items.reserve(value.as_array().size());
+        for (const auto& item : value.as_array()) items.push_back(column_value(item));
+        return JsonValue::make_array(std::move(items));
+    }
+    if (!value.is_object() || value.as_object().size() != 1) return value;
+    const auto& [form, content] = *value.as_object().begin();
+    if (!content.is_string()) return value;
+    const std::string& text = content.as_string();
+    if (form == "$int" || form == "$uint") {
+        static const std::regex whole("-?[0-9]{1,20}");
+        if (!std::regex_match(text, whole)) return value;
+        int64_t number = 0;
+        const char* end = text.data() + text.size();
+        if (std::from_chars(text.data(), end, number).ec != std::errc{}) return content;
+        constexpr int64_t max_json_integer = 9007199254740991;
+        if (number >= -max_json_integer && number <= max_json_integer) return value;
+        return JsonValue::make_int(number);
+    }
+    if (form == "$decimal") {
+        static const std::regex decimal(
+            R"(-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)");
+        return std::regex_match(text, decimal) ? content : value;
+    }
+    if (form == "$float") {
+        constexpr double infinity = std::numeric_limits<double>::infinity();
+        if (text == "NaN") return JsonValue::make_double(std::nan(""));
+        if (text == "Infinity") return JsonValue::make_double(infinity);
+        if (text == "-Infinity") return JsonValue::make_double(-infinity);
+    }
+    return value;
+}
+
+static JsonObject row_values(const JsonObject& row) {
+    JsonObject out;
+    for (const auto& [name, value] : row) out.emplace(name, column_value(value));
+    return out;
+}
+
 std::pair<std::optional<JsonObject>, int64_t> first_row(const std::string& body) {
     auto obj = decode_body(body);
     if (!obj) return {std::nullopt, 0};
@@ -441,7 +488,7 @@ std::pair<std::optional<JsonObject>, int64_t> first_row(const std::string& body)
     }
     if (!rows || rows->empty()) return {std::nullopt, affected};
     if (!(*rows)[0].is_object()) return {std::nullopt, affected};
-    return {(*rows)[0].as_object(), affected};
+    return {row_values((*rows)[0].as_object()), affected};
 }
 
 std::vector<JsonObject> all_rows(const std::string& body) {
@@ -462,7 +509,7 @@ std::vector<JsonObject> all_rows(const std::string& body) {
     std::vector<JsonObject> out;
     out.reserve(rows->size());
     for (const auto& r : *rows) {
-        if (r.is_object()) out.push_back(r.as_object());
+        if (r.is_object()) out.push_back(row_values(r.as_object()));
     }
     return out;
 }

@@ -3,9 +3,14 @@ package dev.reddb.helpers;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /** Pure SQL builders + envelope parsing — unit-testable, no I/O. */
@@ -159,7 +164,7 @@ final class Sql {
         }
         if (rows == null || rows.isEmpty()) return new Object[]{null, affected};
         Object first = rows.get(0);
-        if (first instanceof Map<?, ?> fm) return new Object[]{(Map<String, Object>) fm, affected};
+        if (first instanceof Map<?, ?> fm) return new Object[]{rowValues(fm), affected};
         return new Object[]{null, affected};
     }
 
@@ -175,8 +180,55 @@ final class Sql {
         if (!(raw instanceof List<?> list)) return List.of();
         return list.stream()
             .filter(r -> r instanceof Map<?, ?>)
-            .map(r -> (Map<String, Object>) r)
+            .map(r -> rowValues((Map<?, ?>) r))
             .collect(Collectors.toList());
+    }
+
+    private static final BigInteger MAX_JSON_INTEGER = BigInteger.valueOf(9_007_199_254_740_991L);
+    private static final Pattern WHOLE = Pattern.compile("-?[0-9]{1,20}");
+    private static final Pattern DECIMAL =
+        Pattern.compile("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?");
+
+    private static Map<String, Object> rowValues(Map<?, ?> row) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        row.forEach((name, value) -> out.put((String) name, columnValue(value)));
+        return out;
+    }
+
+    /**
+     * The server writes a number that JSON can't hold as an object of one text.
+     * It does so only when it has to, and never inside a document, so
+     * {@code {"$int":"5"}} is a document of the user.
+     */
+    private static Object columnValue(Object value) {
+        if (value instanceof List<?> items) {
+            List<Object> out = new ArrayList<>(items.size());
+            for (Object item : items) out.add(columnValue(item));
+            return out;
+        }
+        if (!(value instanceof Map<?, ?> form) || form.size() != 1) return value;
+        Map.Entry<?, ?> entry = form.entrySet().iterator().next();
+        if (!(entry.getValue() instanceof String text)) return value;
+        switch ((String) entry.getKey()) {
+            case "$int":
+            case "$uint":
+                if (!WHOLE.matcher(text).matches()) return value;
+                BigInteger number = new BigInteger(text);
+                if (number.abs().compareTo(MAX_JSON_INTEGER) <= 0) return value;
+                if (number.bitLength() < Long.SIZE) return number.longValue();
+                return number;
+            case "$decimal":
+                return DECIMAL.matcher(text).matches() ? new BigDecimal(text) : value;
+            case "$float":
+                return switch (text) {
+                    case "NaN" -> Double.NaN;
+                    case "Infinity" -> Double.POSITIVE_INFINITY;
+                    case "-Infinity" -> Double.NEGATIVE_INFINITY;
+                    default -> value;
+                };
+            default:
+                return value;
+        }
     }
 
     @SuppressWarnings("unchecked")

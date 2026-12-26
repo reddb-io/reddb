@@ -1,8 +1,11 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Reddb;
+using Reddb.Helpers;
 using Xunit;
 
 namespace Reddb.Tests;
@@ -25,6 +28,7 @@ public class EmbeddedTests
                 "SELECT name FROM dotnet_embedded WHERE id = $1",
                 7);
             Assert.Contains("embedded", Encoding.UTF8.GetString(rows.Span));
+            await CheckNumbersAsync(memory);
         }
 
         string directory = Directory.CreateTempSubdirectory("reddb-dotnet-embedded-").FullName;
@@ -55,5 +59,43 @@ public class EmbeddedTests
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    /// <summary>B-1178: the numbers that every client returns the same way.</summary>
+    private static async Task CheckNumbersAsync(IConn db)
+    {
+        using JsonDocument numbers = JsonDocument.Parse(File.ReadAllText(NumbersFile()));
+        foreach (JsonElement statement in numbers.RootElement.GetProperty("setup").EnumerateArray())
+            await db.QueryAsync(statement.GetString()!);
+        ListResult list = await Helpers.Helpers.For(db).Documents().ListAsync(
+            "client_numbers", new DocumentClient.ListOptions { OrderBy = "id" });
+        JsonElement expected = numbers.RootElement.GetProperty("rows");
+        Assert.Equal(expected.GetArrayLength(), list.Items.Count);
+        int at = 0;
+        foreach (JsonElement row in expected.EnumerateArray())
+        {
+            foreach (JsonProperty field in row.EnumerateObject())
+            {
+                object? value = list.Items[at][field.Name];
+                if (field.Value.ValueKind != JsonValueKind.String)
+                {
+                    Assert.Equal(JsonSerializer.Serialize(field.Value), JsonSerializer.Serialize(value));
+                    continue;
+                }
+                if (field.Name is "price" or "loss") Assert.IsType<decimal>(value);
+                else Assert.IsType<long>(value);
+                Assert.Equal(field.Value.GetString(), Convert.ToString(value, CultureInfo.InvariantCulture));
+            }
+            at++;
+        }
+    }
+
+    private static string NumbersFile()
+    {
+        const string name = "testdata/conformance/results/numbers.json";
+        DirectoryInfo? folder = new(AppContext.BaseDirectory);
+        while (folder is not null && !File.Exists(Path.Combine(folder.FullName, name)))
+            folder = folder.Parent;
+        return Path.Combine(folder?.FullName ?? "", name);
     }
 }

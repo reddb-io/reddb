@@ -7,6 +7,31 @@ import 'dart:io';
 import 'package:reddb/reddb.dart';
 import 'package:test/test.dart';
 
+/// B-1178: the numbers that every client returns the same way.
+Future<void> _checkNumbers(Reddb db) async {
+  final numbers = jsonDecode(
+    File('../../testdata/conformance/results/numbers.json').readAsStringSync(),
+  ) as Map<String, Object?>;
+  for (final statement in numbers['setup'] as List) {
+    await db.query(statement as String);
+  }
+  final list = await db.helpers.documents.list('client_numbers', orderBy: 'id');
+  final expected = numbers['rows'] as List;
+  expect(list.items, hasLength(expected.length));
+  for (var at = 0; at < expected.length; at++) {
+    (expected[at] as Map<String, Object?>).forEach((name, digits) {
+      final value = list.items[at][name];
+      if (digits is String) {
+        final isDecimal = name == 'price' || name == 'loss';
+        expect(value, isDecimal ? isA<String>() : isA<int>(), reason: name);
+        expect(value.toString(), digits, reason: name);
+      } else {
+        expect(value, digits, reason: name);
+      }
+    });
+  }
+}
+
 void main() {
   final enabled = Platform.environment['REDDB_EMBEDDED_SMOKE'] == '1';
   if (!enabled) {
@@ -28,6 +53,7 @@ void main() {
         params: [7],
       );
       expect(utf8.decode(rows), contains('embedded'));
+      await _checkNumbers(memory);
     } finally {
       await memory.close();
     }

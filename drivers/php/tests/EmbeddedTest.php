@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Reddb\Tests;
 
 use PHPUnit\Framework\TestCase;
+use Reddb\Conn;
+use Reddb\Helpers\Helpers;
 use Reddb\Reddb;
 use Reddb\RedDBException\EngineError;
 
@@ -26,6 +28,7 @@ final class EmbeddedTest extends TestCase
             'embedded',
             $memory->query('SELECT name FROM php_embedded WHERE id = $1', [7]),
         );
+        $this->checkNumbers($memory);
         $memory->close();
 
         $directory = sys_get_temp_dir() . '/reddb-php-' . bin2hex(random_bytes(8));
@@ -49,6 +52,26 @@ final class EmbeddedTest extends TestCase
         } finally {
             if (is_file($database)) unlink($database);
             if (is_dir($directory)) rmdir($directory);
+        }
+    }
+
+    /** B-1178: the numbers that every client returns the same way. */
+    private function checkNumbers(Conn $db): void
+    {
+        $file = dirname(__DIR__, 3) . '/testdata/conformance/results/numbers.json';
+        $numbers = json_decode((string) file_get_contents($file), true, 512, JSON_THROW_ON_ERROR);
+        foreach ($numbers['setup'] as $statement) $db->query($statement);
+        $list = Helpers::for($db)->documents()->list('client_numbers', ['orderBy' => 'id']);
+        self::assertCount(count($numbers['rows']), $list->items);
+        foreach ($numbers['rows'] as $at => $expected) {
+            foreach ($expected as $name => $digits) {
+                $value = $list->items[$at][$name];
+                if (is_string($digits) && !in_array($name, ['price', 'loss'], true)) {
+                    self::assertIsInt($value, $name);
+                    $value = (string) $value;
+                }
+                self::assertSame($digits, $value, $name);
+            }
         }
     }
 

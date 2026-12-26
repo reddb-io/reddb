@@ -23,6 +23,69 @@ test "embedded memory supports parameterized queries" {
     try conn.ping();
 }
 
+const ConnQuerier = struct {
+    conn: *reddb.Conn,
+
+    fn query(
+        ptr: *anyopaque,
+        allocator: std.mem.Allocator,
+        sql: []const u8,
+        params: []const []const u8,
+    ) anyerror![]u8 {
+        _ = allocator;
+        std.debug.assert(params.len == 0);
+        const self: *ConnQuerier = @ptrCast(@alignCast(ptr));
+        return try self.conn.query(sql, .{});
+    }
+};
+
+// B-1178: the numbers that every client returns the same way.
+test "numbers keep all their digits" {
+    const file = try std.fs.cwd().readFileAlloc(
+        t.allocator,
+        "../../testdata/conformance/results/numbers.json",
+        1 << 16,
+    );
+    defer t.allocator.free(file);
+    const numbers = try std.json.parseFromSlice(std.json.Value, t.allocator, file, .{});
+    defer numbers.deinit();
+
+    const conn = try reddb.connect(t.allocator, "memory://", null);
+    defer destroyConn(t.allocator, conn);
+    for (numbers.value.object.get("setup").?.array.items) |statement| {
+        t.allocator.free(try conn.query(statement.string, .{}));
+    }
+    var querier = ConnQuerier{ .conn = conn };
+    const documents = reddb.helpers.Helpers.init(
+        t.allocator,
+        .{ .ptr = &querier, .queryFn = ConnQuerier.query },
+    ).documents();
+    const list = try documents.list("client_numbers", .{ .order_by = "id" });
+    defer {
+        for (list.items) |row| reddb.helpers.freeClonedJson(t.allocator, row);
+        t.allocator.free(list.items);
+    }
+    const expected = numbers.value.object.get("rows").?.array.items;
+    try t.expectEqual(expected.len, list.items.len);
+    for (expected, list.items) |wanted, row| {
+        var fields = wanted.object.iterator();
+        while (fields.next()) |field| {
+            const name = field.key_ptr.*;
+            const value = row.object.get(name).?;
+            switch (field.value_ptr.*) {
+                .null => try t.expect(value == .null),
+                .object => try t.expectEqualStrings("5", value.object.get("$int").?.string),
+                .string => |digits| if (std.mem.eql(u8, name, "price") or std.mem.eql(u8, name, "loss")) {
+                    try t.expectEqualStrings(digits, value.number_string);
+                } else {
+                    try t.expectEqual(try std.fmt.parseInt(i64, digits, 10), value.integer);
+                },
+                else => return error.UnexpectedValue,
+            }
+        }
+    }
+}
+
 test "embedded file rejects a second writer and reopens as one artifact" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

@@ -1175,7 +1175,7 @@ internal static class Sql
             }
         }
         if (rows is null || rows.Count == 0) return (null, affected);
-        if (rows[0] is Dictionary<string, object?> first) return (first, affected);
+        if (rows[0] is Dictionary<string, object?> first) return (RowValues(first), affected);
         return (null, affected);
     }
 
@@ -1192,8 +1192,59 @@ internal static class Sql
         if (raw is null) return Array.Empty<IReadOnlyDictionary<string, object?>>();
         var rows = new List<IReadOnlyDictionary<string, object?>>(raw.Count);
         foreach (var item in raw)
-            if (item is Dictionary<string, object?> m) rows.Add(m);
+            if (item is Dictionary<string, object?> m) rows.Add(RowValues(m));
         return rows;
+    }
+
+    private static Dictionary<string, object?> RowValues(Dictionary<string, object?> row)
+        => row.ToDictionary(field => field.Key, field => ColumnValue(field.Value));
+
+    /// <summary>
+    /// The server writes a number that JSON can't hold as an object of one text.
+    /// It does so only when it has to, and never inside a document, so
+    /// <c>{"$int":"5"}</c> is a document of the user. A decimal with more digits
+    /// than <see cref="decimal"/> holds comes as text.
+    /// </summary>
+    private static object? ColumnValue(object? value)
+    {
+        const long maxJsonInteger = 9_007_199_254_740_991;
+        const System.Globalization.NumberStyles digits =
+            System.Globalization.NumberStyles.AllowLeadingSign
+            | System.Globalization.NumberStyles.AllowDecimalPoint;
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        if (value is List<object?> items) return items.Select(ColumnValue).ToList();
+        if (value is not Dictionary<string, object?> { Count: 1 } form) return value;
+        var (name, content) = form.First();
+        if (content is not string text) return value;
+        switch (name)
+        {
+            case "$int" when long.TryParse(text, digits, culture, out long signed)
+                && signed is > maxJsonInteger or < -maxJsonInteger:
+                return signed;
+            case "$uint" when ulong.TryParse(text, digits, culture, out ulong unsigned)
+                && unsigned > (ulong)maxJsonInteger:
+                return unsigned <= long.MaxValue ? (object)(long)unsigned : unsigned;
+            case "$decimal" when IsJsonNumber(text):
+                return decimal.TryParse(text, digits, culture, out decimal exact)
+                    && exact.ToString(culture) == text ? (object)exact : text;
+            case "$float" when text is "NaN" or "Infinity" or "-Infinity":
+                return double.Parse(text, culture);
+            default:
+                return value;
+        }
+    }
+
+    private static bool IsJsonNumber(string text)
+    {
+        try
+        {
+            using var number = JsonDocument.Parse(text);
+            return number.RootElement.ValueKind == JsonValueKind.Number;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     public static long AffectedFromBody(ReadOnlySpan<byte> body)
@@ -1212,6 +1263,7 @@ internal static class Sql
         null => null,
         string s => s,
         long l => l.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ulong u => u.ToString(System.Globalization.CultureInfo.InvariantCulture),
         int i => i.ToString(System.Globalization.CultureInfo.InvariantCulture),
         double d => d.ToString(System.Globalization.CultureInfo.InvariantCulture),
         _ => null,

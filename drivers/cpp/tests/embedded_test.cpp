@@ -1,10 +1,13 @@
 #include "reddb/errors.hpp"
+#include "reddb/helpers.hpp"
 #include "reddb/reddb.hpp"
 
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 namespace {
@@ -55,6 +58,47 @@ TEST(Embedded, MemorySupportsParameterizedQueries) {
                                          {reddb::Value::int64(7)});
     EXPECT_NE(rows.find("embedded"), std::string::npos);
     conn->ping();
+    conn->close();
+}
+
+// B-1178: the numbers that every client returns the same way.
+TEST(Embedded, NumbersKeepAllTheirDigits) {
+    using reddb::helpers::JsonValue;
+    const auto root = std::filesystem::path(__FILE__).parent_path() / "../../..";
+    std::ifstream file(root / "testdata/conformance/results/numbers.json");
+    ASSERT_TRUE(file.good());
+    std::stringstream text;
+    text << file.rdbuf();
+    const auto numbers = reddb::helpers::sql::decode_body(text.str());
+    ASSERT_TRUE(numbers.has_value());
+
+    auto conn = reddb::connect("memory://");
+    for (const auto& statement : numbers->at("setup").as_array()) {
+        conn->query(statement.as_string());
+    }
+    reddb::helpers::DocumentClient::ListOptions options;
+    options.order_by = "id";
+    const auto list =
+        reddb::helpers::Helpers::of(conn.get()).documents().list("client_numbers", options);
+    const auto& expected = numbers->at("rows").as_array();
+    ASSERT_EQ(list.items.size(), expected.size());
+    for (size_t at = 0; at < expected.size(); ++at) {
+        for (const auto& [name, digits] : expected[at].as_object()) {
+            const JsonValue& value = list.items[at].at(name);
+            if (digits.is_object()) {
+                ASSERT_TRUE(value.is_object()) << name;
+                EXPECT_EQ(value.as_object().at("$int").as_string(), "5") << name;
+            } else if (digits.is_null()) {
+                EXPECT_TRUE(value.is_null()) << name;
+            } else if (name == "price" || name == "loss") {
+                ASSERT_TRUE(value.is_string()) << name;
+                EXPECT_EQ(value.as_string(), digits.as_string()) << name;
+            } else {
+                ASSERT_TRUE(value.is_int()) << name;
+                EXPECT_EQ(std::to_string(value.as_int()), digits.as_string()) << name;
+            }
+        }
+    }
     conn->close();
 }
 

@@ -982,7 +982,7 @@ pub fn firstRow(allocator: Allocator, body: []const u8) !ParsedFirst {
     const first = rows_opt.?.items[0];
     if (first != .object) return .{ .row = null, .affected = affected };
     // Deep-clone the row so it survives `parsed.deinit()`.
-    const cloned = try cloneJson(allocator, first);
+    const cloned = try cloneRow(allocator, first.object);
     return .{ .row = cloned, .affected = affected };
 }
 
@@ -1008,7 +1008,7 @@ pub fn allRows(allocator: Allocator, body: []const u8) ![]json.Value {
     var out = std.ArrayList(json.Value).init(allocator);
     defer out.deinit();
     for (rows_opt.?.items) |row| {
-        if (row == .object) try out.append(try cloneJson(allocator, row));
+        if (row == .object) try out.append(try cloneRow(allocator, row.object));
     }
     return try out.toOwnedSlice();
 }
@@ -1057,6 +1057,62 @@ pub fn freeClonedJson(allocator: Allocator, value: json.Value) void {
             o.deinit();
         },
     }
+}
+
+fn cloneRow(allocator: Allocator, row: json.ObjectMap) !json.Value {
+    var out = json.ObjectMap.init(allocator);
+    try out.ensureTotalCapacity(@intCast(row.count()));
+    var it = row.iterator();
+    while (it.next()) |entry| {
+        const name = try allocator.dupe(u8, entry.key_ptr.*);
+        try out.put(name, try cloneColumn(allocator, entry.value_ptr.*));
+    }
+    return .{ .object = out };
+}
+
+/// Clones the value of a column. The server writes a number that JSON can't
+/// hold as an object of one text. It does so only when it has to, and never
+/// inside a document, so `{"$int":"5"}` is a document of the user. A decimal,
+/// and a whole number that doesn't fit into an i64, come as `.number_string`.
+fn cloneColumn(allocator: Allocator, value: json.Value) anyerror!json.Value {
+    if (value == .array) {
+        var out = json.Array.init(allocator);
+        try out.ensureTotalCapacity(value.array.items.len);
+        for (value.array.items) |item| {
+            out.appendAssumeCapacity(try cloneColumn(allocator, item));
+        }
+        return .{ .array = out };
+    }
+    if (value == .object and value.object.count() == 1) {
+        const form = value.object.keys()[0];
+        const content = value.object.values()[0];
+        if (content == .string) {
+            if (try exactNumber(allocator, form, content.string)) |number| return number;
+        }
+    }
+    return try cloneJson(allocator, value);
+}
+
+fn exactNumber(allocator: Allocator, form: []const u8, text: []const u8) !?json.Value {
+    const eql = std.mem.eql;
+    if (eql(u8, form, "$int") or eql(u8, form, "$uint")) {
+        const max_json_integer = 9007199254740991;
+        const number = std.fmt.parseInt(i128, text, 10) catch return null;
+        if (number >= -max_json_integer and number <= max_json_integer) return null;
+        if (std.math.cast(i64, number)) |fits| return .{ .integer = fits };
+        return .{ .number_string = try allocator.dupe(u8, text) };
+    }
+    if (eql(u8, form, "$decimal")) {
+        if (text.len == 0 or !(text[0] == '-' or std.ascii.isDigit(text[0]))) return null;
+        if (!(try json.validate(allocator, text))) return null;
+        return .{ .number_string = try allocator.dupe(u8, text) };
+    }
+    if (eql(u8, form, "$float")) {
+        if (eql(u8, text, "NaN")) return .{ .float = std.math.nan(f64) };
+        if (eql(u8, text, "Infinity")) return .{ .float = std.math.inf(f64) };
+        if (eql(u8, text, "-Infinity")) return .{ .float = -std.math.inf(f64) };
+    }
+    return null;
 }
 
 /// Deep-clone a json.Value, transferring ownership of every nested string/

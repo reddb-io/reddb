@@ -16,6 +16,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import java.math.BigDecimal
+import java.math.BigInteger
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
@@ -777,7 +779,7 @@ internal object Sql {
         }
         if (rows.isNullOrEmpty()) return null to affected
         val row = rows[0] as? Map<String, Any?>
-        return row to affected
+        return row?.mapValues { columnValue(it.value) } to affected
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -789,7 +791,42 @@ internal object Sql {
             if (nested != null) raw = nested["rows"] as? List<Any?>
         }
         if (raw == null) return emptyList()
-        return raw.mapNotNull { it as? Map<String, Any?> }
+        return raw.mapNotNull { row ->
+            (row as? Map<String, Any?>)?.mapValues { columnValue(it.value) }
+        }
+    }
+
+    private val maxJsonInteger = BigInteger.valueOf(9_007_199_254_740_991L)
+    private val whole = Regex("-?[0-9]{1,20}")
+    private val decimal = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
+
+    /**
+     * The server writes a number that JSON can't hold as an object of one text.
+     * It does so only when it has to, and never inside a document, so
+     * `{"\$int":"5"}` is a document of the user.
+     */
+    private fun columnValue(value: Any?): Any? {
+        if (value is List<*>) return value.map { columnValue(it) }
+        val (form, content) = (value as? Map<*, *>)?.entries?.singleOrNull() ?: return value
+        val text = content as? String ?: return value
+        return when (form) {
+            "\$int", "\$uint" -> {
+                val number = if (whole.matches(text)) BigInteger(text) else return value
+                when {
+                    number.abs() <= maxJsonInteger -> value
+                    number.bitLength() < Long.SIZE_BITS -> number.toLong()
+                    else -> number
+                }
+            }
+            "\$decimal" -> if (decimal.matches(text)) BigDecimal(text) else value
+            "\$float" -> when (text) {
+                "NaN" -> Double.NaN
+                "Infinity" -> Double.POSITIVE_INFINITY
+                "-Infinity" -> Double.NEGATIVE_INFINITY
+                else -> value
+            }
+            else -> value
+        }
     }
 
     fun affectedFromBody(body: ByteArray): Long {

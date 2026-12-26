@@ -1023,7 +1023,7 @@ String _kvKeySegment(String value) {
 String _kvValueLiteral(Object? value) {
   if (value == null) return 'NULL';
   if (value is bool) return value ? 'true' : 'false';
-  if (value is num) return value.toString();
+  if (value is num || value is BigInt) return value.toString();
   if (value is String) {
     return "'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'";
   }
@@ -1123,7 +1123,7 @@ int _affectedFromMap(Map<String, Object?> obj) {
   }
   if (rows is! List || rows.isEmpty) return (null, affected);
   final first = rows.first;
-  if (first is Map<String, Object?>) return (first, affected);
+  if (first is Map<String, Object?>) return (_rowValues(first), affected);
   return (null, affected);
 }
 
@@ -1138,8 +1138,41 @@ List<Map<String, Object?>> _allRows(Uint8List body) {
   if (raw is! List) return const [];
   return [
     for (final r in raw)
-      if (r is Map<String, Object?>) r,
+      if (r is Map<String, Object?>) _rowValues(r),
   ];
+}
+
+Map<String, Object?> _rowValues(Map<String, Object?> row) =>
+    row.map((name, value) => MapEntry(name, _columnValue(value)));
+
+final _maxJsonInteger = BigInt.from(9007199254740991);
+final _decimalDigits =
+    RegExp(r'^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$');
+
+/// The server writes a number that JSON can't hold as an object of one text.
+/// It does so only when it has to, and never inside a document, so
+/// `{r'$int': '5'}` is a document of the user. A decimal comes as its digits.
+Object? _columnValue(Object? value) {
+  if (value is List) return [for (final item in value) _columnValue(item)];
+  if (value is! Map || value.length != 1) return value;
+  final text = value.values.first;
+  if (text is! String) return value;
+  switch (value.keys.first) {
+    case r'$int' || r'$uint':
+      final number = BigInt.tryParse(text);
+      if (number == null || number.abs() <= _maxJsonInteger) return value;
+      return number.isValidInt ? number.toInt() : number;
+    case r'$decimal' when _decimalDigits.hasMatch(text):
+      return text;
+    case r'$float':
+      return switch (text) {
+        'NaN' => double.nan,
+        'Infinity' => double.infinity,
+        '-Infinity' => double.negativeInfinity,
+        _ => value,
+      };
+  }
+  return value;
 }
 
 int _affectedFromBody(Uint8List body) {
@@ -1158,5 +1191,6 @@ String? _ridString(Object? value) {
     if (value is int) return value.toString();
     return value.toString();
   }
+  if (value is BigInt) return value.toString();
   return null;
 }

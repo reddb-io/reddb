@@ -183,7 +183,7 @@ final class Sql
         if (!is_array($rows) || count($rows) === 0) return [null, $affected];
         $first = $rows[0] ?? null;
         if (!is_array($first)) return [null, $affected];
-        return [$first, $affected];
+        return [array_map(self::columnValue(...), $first), $affected];
     }
 
     /** @return list<array<string,mixed>> */
@@ -199,9 +199,43 @@ final class Sql
         if (!is_array($raw)) return [];
         $out = [];
         foreach ($raw as $r) {
-            if (is_array($r)) $out[] = $r;
+            if (is_array($r)) $out[] = array_map(self::columnValue(...), $r);
         }
         return $out;
+    }
+
+    /**
+     * The server writes a number that JSON can't hold as an object of one text.
+     * It does so only when it has to, and never inside a document, so
+     * `{"$int":"5"}` is a document of the user. A decimal, and a whole number
+     * that doesn't fit into an int, come as their digits.
+     */
+    private static function columnValue(mixed $value): mixed
+    {
+        if (!is_array($value)) return $value;
+        if (array_is_list($value)) return array_map(self::columnValue(...), $value);
+        $form = array_key_first($value);
+        $text = $value[$form];
+        if (count($value) !== 1 || !is_string($text)) return $value;
+        if ($form === '$int' || $form === '$uint') {
+            if (preg_match('/^-?[0-9]+$/D', $text) !== 1) return $value;
+            $number = filter_var($text, FILTER_VALIDATE_INT);
+            if ($number === false) return $text;
+            return abs($number) > 9007199254740991 ? $number : $value;
+        }
+        if ($form === '$decimal') {
+            $decimal = '/^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/D';
+            return preg_match($decimal, $text) === 1 ? $text : $value;
+        }
+        if ($form === '$float') {
+            return match ($text) {
+                'NaN' => NAN,
+                'Infinity' => INF,
+                '-Infinity' => -INF,
+                default => $value,
+            };
+        }
+        return $value;
     }
 
     public static function affectedFromBody(string $body): int
