@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  clippy:
-    name: Documents Clippy
+  numbers:
+    name: Numbers of documents
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,11 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 71f63d5dcac077a0e7fc196aebda0716074ff963
+          ref: 2187f560860e0d958816e0f18a4118695719db3d
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -35,6 +33,22 @@ jobs:
           workspaces: |
             . -> target
             . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: With the repair
+        if: always()
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test document_body_updates 2>&1 | tail -60
+      - name: Other tests of documents, PATCH and dump
+        if: always()
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast --workspace -E 'test(document) | test(patch) | test(dump) | test(decimal) | test(conflict) | test(json) | binary(patches_at_once) | binary(decimal_storage) | test(b1199)' 2>&1 | grep -vE '^ +PASS|Compiling' | tail -80
+      - name: Dump read by an older version
+        if: always()
+        run: set -eo pipefail; cargo build --locked --bin red; echo IyEvYmluL2Jhc2gKIyBvbGRfcmVzdG9yZS5zaCBORVdfUkVEICAgYSBkdW1wIG9mIHRoZSBuZXcgcHJvZ3JhbSwgcmVzdG9yZWQgYnkgdjEuNjIuMzQgKEItMTE5OSkKc2V0IC1lbyBwaXBlZmFpbApuZXc9JDE7IGQ9JChta3RlbXAgLWQpOyBvbGQ9JGQvcmVkLW9sZApjdXJsIC1zU2ZMIC1vICRvbGQgaHR0cHM6Ly9naXRodWIuY29tL3JlZGRiLWlvL3JlZGRiL3JlbGVhc2VzL2Rvd25sb2FkL3YxLjYyLjM0L3JlZC1saW51eC14ODZfNjQtc3RhdGljCmNobW9kICt4ICRvbGQ7ICRvbGQgLS12ZXJzaW9uIHwgaGVhZCAtMTsgJG5ldyAtLXZlcnNpb24gfCBoZWFkIC0xCmJpZz0xODQ0Njc0NDA3MzcwOTU1MTYxNQpmaWxsKCkgewogICQxIHF1ZXJ5IC0tcGF0aCAkMiAiQ1JFQVRFIERPQ1VNRU5UIGRvY3MiID4gL2Rldi9udWxsCiAgJDEgcXVlcnkgLS1wYXRoICQyICJJTlNFUlQgSU5UTyBkb2NzIERPQ1VNRU5UIFZBTFVFUyAoe1wiaWRcIjoxLFwibm90ZVwiOlwiYVwiLFwiblwiOiRiaWd9KSIgPiAvZGV2L251bGwKICAkMSBxdWVyeSAtLXBhdGggJDIgIkNSRUFURSBUQUJMRSB0IChpZCBJTlRFR0VSIFBSSU1BUlkgS0VZLCBub3RlIFRFWFQsIG4gREVDSU1BTCkiID4gL2Rldi9udWxsCiAgJDEgcXVlcnkgLS1wYXRoICQyICJJTlNFUlQgSU5UTyB0IChpZCwgbm90ZSwgbikgVkFMVUVTICgxLCAnYScsICckYmlnJykiID4gL2Rldi9udWxsCn0Kc2hvdygpIHsKICBmb3IgdCBpbiBkb2NzIHQ7IGRvCiAgICBlY2hvICIkMyAkdDogJCgkMSBxdWVyeSAtLXBhdGggJDIgLS1qc29uICJTRUxFQ1QgbiBGUk9NICR0IFdIRVJFIG4gPSAnJGJpZyciIHwgdHIgLWQgJ1xuICcgfCBncmVwIC1vICcicm93cyI6XFtbXl1dKlxdJykiCiAgZG9uZQp9CmZvciBmcm9tIGluIG5ldyBvbGQ7IGRvIGZvciB0byBpbiBuZXcgb2xkOyBkbwogIGE9JGQvJGZyb20tJHRvLWEucmRiOyBiPSRkLyRmcm9tLSR0by1iLnJkYjsgZj0kZC8kZnJvbS0kdG8uanNvbmwKICBmaWxsICR7IWZyb219ICRhCiAgJHshZnJvbX0gZHVtcCAtLXBhdGggJGEgLW8gJGYgPiAvZGV2L251bGwKICBncmVwICciY29sbGVjdGlvbiI6ImRvY3MiJyAkZiB8IGN1dCAtYzEtMjAwIHx8IHRydWUKICAkeyF0b30gcmVzdG9yZSAtLXBhdGggJGIgLWkgJGYgPiAvZGV2L251bGwKICBzaG93ICR7IXRvfSAkYiAiZHVtcCBvZiAkZnJvbSwgcmVzdG9yZWQgYnkgJHRvLCIKZG9uZTsgZG9uZSB8IHRlZSAkZC9vdXQKIyBUaGUgbmV3IGR1bXAgZ2l2ZXMgdGhlIG51bWJlciBiYWNrIGluIGJvdGggcHJvZ3JhbXMuCnRlc3QgJChncmVwIC1jICJeZHVtcCBvZiBuZXcuKnJvd3NcIjpcW3siICRkL291dCkgPSA0CmVjaG8gUkVTVUxUIGRvbmUK | base64 -d > ../rt.sh; bash ../rt.sh $PWD/target/debug/red
+      - name: Before it must fail
+        if: always()
+        run: git fetch -q --depth 2 origin 2187f560860e0d958816e0f18a4118695719db3d; git checkout HEAD~1 -- crates/reddb-server/src crates/reddb-types/src src/bin/dump; git diff --cached --stat | cat; cargo test --locked -p reddb-io-server --test document_body_updates 2>&1 | tee ../red.txt | grep -E '^test |panicked|left|right|test result'; git checkout HEAD -- crates/reddb-server/src crates/reddb-types/src src/bin/dump; grep -q 'numbers_stay_numbers_when_another_field_changes ... FAILED' ../red.txt
       - name: Clippy
         if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
