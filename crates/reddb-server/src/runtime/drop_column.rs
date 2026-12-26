@@ -291,9 +291,9 @@ impl RedDBRuntime {
         Ok(columns_with_values(&store, table)?.contains(column))
     }
 
-    /// Remember that rows of `table` have values of these columns, unless a view
-    /// or a rule needs them. The caller holds the publication lock, so that no
-    /// new one comes in between.
+    /// Remember that rows of `table` have values of these columns, unless a view,
+    /// the condition of its events or a rule needs them. The caller holds the
+    /// publication lock, so that no new one comes in between.
     pub(super) fn start_to_drop_columns(
         &self,
         table: &str,
@@ -315,6 +315,9 @@ impl RedDBRuntime {
                 return Err(RedDBError::Query(format!(
                     "column '{name}' of '{table}' is used by a view that you may not see; an administrator can change it"
                 )));
+            }
+            if let Some(queue) = self.events_that_name(table, name) {
+                return is_used(name, format!("the condition of the events to '{queue}'"));
             }
         }
         if dropped.is_done() {
