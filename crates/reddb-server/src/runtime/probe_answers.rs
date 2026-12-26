@@ -436,6 +436,49 @@ mod tests {
         assert!(!runtime.probe_status_within(LONG).readiness.write);
     }
 
+    /// A definition that is published while the report is made is no fault.
+    #[test]
+    fn health_stays_good_while_tables_are_created_and_dropped() {
+        const TABLES: usize = 200;
+        let (_folder, runtime) = on_disk();
+        let writer = std::thread::spawn({
+            let runtime = runtime.clone();
+            move || {
+                for n in 0..TABLES {
+                    for sql in [
+                        format!("CREATE TABLE t{n} (id INTEGER PRIMARY KEY, name TEXT)"),
+                        format!("INSERT INTO t{n} (id, name) VALUES (1, 'a')"),
+                        format!("DROP TABLE t{n}"),
+                    ] {
+                        runtime.execute_query(&sql).expect(&sql);
+                    }
+                }
+            }
+        });
+        let mut answers = 0;
+        let mut wrong = Vec::new();
+        while !writer.is_finished() {
+            let status = runtime.probe_status_within(LONG);
+            answers += 1;
+            let good = status.health.allows_serving_traffic();
+            let ready = &status.readiness;
+            if !(good && ready.query && ready.query_serverless) {
+                let issues = status.health.issues.iter();
+                let names: Vec<_> = issues.map(|issue| issue.component.as_str()).collect();
+                wrong.push(format!(
+                    "traffic {good}, query {}, serverless {}: {}",
+                    ready.query,
+                    ready.query_serverless,
+                    names.join(", ")
+                ));
+            }
+        }
+        writer.join().expect("tables");
+        println!("{answers} answers, {} wrong", wrong.len());
+        assert!(answers >= 10, "only {answers} answers");
+        assert!(wrong.is_empty(), "{} of {answers}: {wrong:?}", wrong.len());
+    }
+
     /// Nobody asked for a while. The next question must not find a server that
     /// "hangs" since the last one.
     #[test]
