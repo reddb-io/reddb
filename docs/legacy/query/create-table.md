@@ -210,13 +210,19 @@ ALTER TABLE users SET VERSIONED = true
 ALTER TABLE sessions SET VERSIONED = false
 ```
 
-`DROP COLUMN` changes every row that has a value in the column. On a large table this
-takes a while. The table can be read and written in the meantime. A new column or an
-index with the same name is refused until all values are gone. The statement waits for an
-open transaction that changed such rows, at most a minute. If it ends with an error or the
-server stops in between, run it again. A column can't be dropped while a view, the
-condition of an event subscription, a row policy or `TENANT BY` uses it: change that
-first. Some tables [keep the values](../reference/limitations.md#known-issues).
+Before dropping a column, change any view, event subscription condition,
+row policy or tenant rule that names it. A view that uses only `SELECT *`
+can stay in place.
+
+On an ordinary table, `DROP COLUMN` removes the values in batches and removes
+indexes on the column. Reads and writes can continue between batches. Wait
+for cleanup to finish before reusing the name for a column or indexing it.
+Each batch can wait up to a minute for a conflicting transaction. If cleanup
+is interrupted, repeat the same `ALTER TABLE` to finish it.
+
+Versioned tables, signed rows, hypertables and document collections can keep
+the old values. See [Known Issues](../reference/limitations.md#known-issues)
+before dropping sensitive data.
 
 ## Via HTTP
 

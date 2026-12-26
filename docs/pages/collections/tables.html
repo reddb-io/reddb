@@ -43,6 +43,12 @@ ALTER TABLE orders ALTER COLUMN status SET NOT NULL;</code></pre>
 <p>A new <code>NOT NULL</code> column needs a <code>DEFAULT</code> when the table has rows. The existing rows get that value.</p>
 <pre><code class="language-sql">ALTER TABLE orders ADD COLUMN city TEXT NOT NULL DEFAULT 'Lisbon';</code></pre>
 
+<h2 id="drop-column">Remove a column</h2>
+<p>Before dropping <code>city</code> from <code>orders</code>, change any view, event condition, row policy or tenant rule that names it. A view that only uses <code>SELECT *</code> can stay.</p>
+<pre><code class="language-sql">ALTER TABLE orders DROP COLUMN city;</code></pre>
+<p>On an ordinary table, RedDB removes the indexes on the column and clears its values in batches. Reads and writes can continue between batches. If cleanup stops partway through, run the same statement again before reusing the column name.</p>
+<p>Old values can remain in database files and backups. Versioned tables, signed rows, hypertables and document collections can also keep them in the records. See the <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/reference/limitations.md#known-issues">known issues</a> for details.</p>
+
 <h2 id="newest-rows">Read the newest rows</h2>
 <p>Create an index on the column that you sort by. The server then reads only the end of the index, not the whole table.</p>
 <pre><code class="language-sql">CREATE TABLE visits (id INT PRIMARY KEY, page TEXT, seen_at INT NOT NULL);

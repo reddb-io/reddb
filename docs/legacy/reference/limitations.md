@@ -331,29 +331,11 @@ DELETE FROM orders WHERE id IN (2, 3);
   For a `JSON` column in a table, leave out `body.`:
   `SELECT id, orders.info.city AS city FROM orders`. Top-level fields and ordinary columns
   aren't affected.
-- **A table name or alias in another case than in `FROM` isn't recognized. A `DELETE` can
-  then remove every row.**
-  Upper and lower case count. After `FROM orders o`, `O.status` and `Orders.status` have no
-  value, and there is no error. This applies to tables and documents. Both statements
-  delete **every** row, also the orders that are `open` or `paid`:
-
-  ```sql
-  DELETE FROM orders WHERE Orders.status NOT IN ('open', 'paid')
-  ```
-
-  ```sql
-  DELETE FROM orders WHERE id IN (
-    SELECT o.id FROM orders o JOIN customers c ON c.order_id = o.id
-    WHERE O.status NOT IN ('open', 'paid'))
-  ```
-
-  `IS NULL` does the same, and an `UPDATE` with `Orders.status NOT IN (...)` changes every
-  row. In a `JOIN`, `=` and `ON` match nothing, and `ORDER BY O.n LIMIT 1` can return the
-  wrong row.
-
-  **Write the name exactly as in `FROM`,** here `orders.status` or `o.status`. Running a
-  `SELECT` with `Orders.status` first is not a safe check: on a table, it can show no rows,
-  and the `DELETE` still removes all of them.
+- **Match the spelling of each table or alias in `FROM`.** After `FROM orders o`,
+  use `o.status`. In a `SELECT`, `O.status` can read as `NULL` without an error. A
+  join can miss rows and `ORDER BY O.n LIMIT 1` can return the wrong row.
+  A write such as `DELETE FROM orders WHERE Orders.id IS NULL` is refused with
+  `unknown table or alias`. The same check applies to aliases in a subquery.
 - **A column, alias or index name in another case is taken as a new name, without an error.
   A `UNIQUE` index then accepts duplicates.** In a table `users` with the columns `email` and `n`:
 
@@ -367,9 +349,8 @@ DELETE FROM orders WHERE id IN (2, 3);
     row.
   - `DROP INDEX USERS_EMAIL ON users` says that the index was dropped, but `users_email` is
     still there.
-  - In a condition, it has the same effect as a misspelled column name:
-    `DELETE FROM users WHERE Email IS NULL` deletes every row. See the entry "A misspelled
-    column name can match every row".
+  - If the table has both `Email` and `email`, a condition on `Email` reads only
+    that field. Check the spelling even when the statement succeeds.
 
   The same is true for document collections and their fields. **Write every name exactly as
   you created it.** To repair a `UNIQUE` index:
@@ -423,23 +404,21 @@ DELETE FROM orders WHERE id IN (2, 3);
   documents, even when only the outer table has that column. The subquery then finds
   nothing, without an error. Only `EXISTS` and `NOT EXISTS` refuse a name that can
   belong to both.
-- **A misspelled column name can match every row.** There is no error. When the column is `status`,
-  **`DELETE FROM orders WHERE stauts NOT IN ('open', 'paid')` deletes every row.**
-  A column that doesn't exist counts as `NULL`, and these conditions are then true
-  for all rows, in `SELECT`, `UPDATE` and `DELETE`:
-  - `stauts NOT IN (...)`, `stauts NOT LIKE ...` and `stauts IS NULL`;
-  - `NOT (stauts = ...)`, and `NOT` with `>`, `IN` or `BETWEEN`;
-  - the same conditions after `AND`, such as `id > 0 AND stauts NOT IN (...)`.
+- **A misspelled column in a `SELECT` can match every row.** For example, if the
+  column is `status`, `SELECT id FROM orders WHERE stauts IS NULL` can return
+  every order. `SELECT id, stauts` shows `NULL` and `stauts = 'paid'` matches
+  nothing. Check the spelling against `DESCRIBE orders`.
 
-  It also happens inside a subquery. This statement deletes every user with an order:
+  On a table with rows, `DELETE FROM orders WHERE stauts IS NULL` and
+  `UPDATE orders SET status = 'paid' WHERE stauts IS NULL` report
+  `unknown column` when no row or declared column has that name. Neither
+  statement changes a row. A `STRICT` table also checks names when empty.
 
-  ```sql
-  DELETE FROM users WHERE id IN (SELECT user_id FROM orders WHERE stauts IS NULL);
-  ```
-
-  `stauts = ...` and `stauts <> ...` match no row. `SELECT id, stauts` shows `NULL`
-  without an error, so a column that is `NULL` in every row can be a wrong name.
-  Check the names in a `DELETE` or `UPDATE` against the table.
+  In a non-strict table, a field can exist on just one row. `IS NULL` still
+  matches rows without that field. A condition that matches nothing can
+  succeed with zero changes. RedDB skips the extra check for undeclared
+  fields when repeating the condition could have side effects, for example
+  when it calls `EMBED`. See [column names in writes](../query/update.md#column-names-in-writes).
 - **Some comparisons give an error instead of an answer.**
   The message contains `not defined for` or `implicit cast`. Nothing is changed.
 
@@ -507,7 +486,8 @@ DELETE FROM orders WHERE id IN (2, 3);
 
   `AS OF` still shows the old values. To hide them there as well, run
   `ALTER TABLE users SET VERSIONED = false` before `DROP COLUMN`. `AS OF` then gives an
-  error for this table.
+  error for this table. Turning versioning off leaves the history in place.
+  If you turn it back on, `AS OF` can show the old values again.
 
   **Old values can stay in the database file, also after `red compact`, and we have no
   tested way to remove them from it yet.** Backups from before keep them too.
