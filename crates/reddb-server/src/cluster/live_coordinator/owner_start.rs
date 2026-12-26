@@ -146,6 +146,17 @@ impl LiveClusterCoordinator {
         self.owner_start.id
     }
 
+    /// Until the first catalog arrives, an absent placement can mean that the
+    /// local table is an empty or older copy. Check before looking up a range.
+    pub(super) fn has_starting_catalog(&self) -> bool {
+        self.owner_start.joined.load(Ordering::Acquire)
+            || !self.supervisor.asks_copies_at_start()
+            || (self.supervisor.is_control_leader()
+                && self.supervisor.has_valid_cluster_lease()
+                && self.applied_cp_index.load(Ordering::Acquire)
+                    >= self.supervisor.cached_control_plane_commit_index())
+    }
+
     pub(super) fn own_log_was_read(&self) {
         self.owner_start.own_log_read.store(true, Ordering::Release);
         let closed = self.owner_start.unchecked.lock().len();
@@ -308,7 +319,10 @@ impl LiveClusterCoordinator {
         waits_for: Vec<String>,
     ) {
         let start = &self.owner_start;
-        if knows_decisions {
+        if knows_decisions
+            && self.applied_cp_index.load(Ordering::Acquire)
+                >= self.supervisor.cached_control_plane_commit_index()
+        {
             start.joined.store(true, Ordering::Release);
         }
         if compares_owners {
@@ -546,6 +560,11 @@ impl LiveClusterCoordinator {
             return false;
         }
         self.sync_from_supervisor_log();
+        if self.applied_cp_index.load(Ordering::Acquire)
+            < self.supervisor.cached_control_plane_commit_index()
+        {
+            return true;
+        }
         self.owner_start.joined.store(true, Ordering::Release);
         self.close_ranges_behind_a_copy();
         let mut owners = self.supervisor.starting_owners();
