@@ -400,7 +400,11 @@ impl TransactionAdmissionGate {
     /// Auto-size transaction-grain concurrency & admin bypass from
     /// [`crate::utils::AutoTuningPlan`] (`HardwareEnvelope`).
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
-        let active_max = plan.io_execution_workers.clamp(8, 128) + plan.write_execution_workers;
+        let extra = plan.write_execution_workers.min(
+            plan.http_max_handlers
+                .saturating_sub(plan.io_execution_workers.max(1)),
+        );
+        let active_max = plan.io_execution_workers.clamp(8, 128) + extra;
         let queued_max = plan.http_max_handlers.saturating_mul(2).clamp(32, 1024);
         let admin_reserve = (plan.tokio_workers / 2).clamp(4, 8);
         Self::new(active_max, queued_max, admin_reserve)
@@ -1076,8 +1080,7 @@ pub(crate) enum Work {
 struct Inner {
     active_max: usize,
     write_max: usize,
-    write_active: PaddedAtomicUsize,
-    writes_waiting: PaddedAtomicUsize,
+    write_state: PaddedAtomicU64,
     queued_max: usize,
     /// Packed `(waiting: u24 << 40) | (bulk_active: u20 << 20) | (active: u20)`
     /// on a dedicated 128-byte cache line for lock-free uncontended
@@ -1130,6 +1133,7 @@ impl ClassCounters {
 #[derive(Default)]
 struct State {
     bulk_waiting: usize,
+    writes_waiting: usize,
     next_id: u64,
     waiting: VecDeque<Waiter>,
     // Workers starting or returning for another job. They hold no execution permit.
@@ -1188,9 +1192,9 @@ impl Drop for ExecutionPermit {
     fn drop(&mut self) {
         if self.write_slot {
             let inner = &self.admission.inner;
-            let before = inner.write_active.0.fetch_sub(1, Ordering::SeqCst);
-            debug_assert!(before > 0);
-            if inner.writes_waiting.0.load(Ordering::SeqCst) != 0 {
+            let before = inner.write_state.0.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(before & ACTIVE_MASK > 0);
+            if before >= WAITER_BIT {
                 self.admission.progress(inner.state.lock());
             }
             return;
@@ -1297,7 +1301,7 @@ pub(crate) struct ExecutionAdmission {
 impl std::fmt::Debug for ExecutionAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutionAdmission")
-            .field("active_max", &self.active_max())
+            .field("active_max", &self.active_max_with_writes())
             .field("queued_max", &self.queued_max())
             .finish_non_exhaustive()
     }
@@ -1327,10 +1331,9 @@ impl ExecutionAdmission {
         Self {
             inner: Arc::new(Inner {
                 active_max: active,
-                write_max: plan.write_execution_workers,
-                write_active: PaddedAtomicUsize::new(0),
-                writes_waiting: PaddedAtomicUsize::new(0),
-                queued_max: queued.saturating_add(plan.write_execution_workers),
+                write_max: plan.write_execution_workers.min(queued),
+                write_state: PaddedAtomicU64::new(0),
+                queued_max: queued,
                 fast_state: PaddedAtomicU64::new(0),
                 effective_bulk_limit: PaddedAtomicUsize::new(initial_bulk_limit),
                 lent: PaddedAtomicUsize::new(0),
@@ -1351,7 +1354,7 @@ impl ExecutionAdmission {
     }
 
     pub(crate) fn with_write_slots(active_max: usize, queued_max: usize, write_max: usize) -> Self {
-        let queued_max = queued_max.saturating_add(write_max);
+        let write_max = write_max.min(queued_max);
         assert!(
             active_max > 0,
             "execution admission active_max must be positive"
@@ -1361,7 +1364,7 @@ impl ExecutionAdmission {
             "execution admission active_max exceeds packed fast-state width"
         );
         let txn_active = active_max.saturating_add(write_max).max(8);
-        let txn_queued = queued_max.max(txn_active.saturating_mul(2));
+        let txn_queued = queued_max.max(active_max.max(8).saturating_mul(2));
         let pre_auth_active = active_max.clamp(4, 64);
         let pre_auth_queued = queued_max.max(pre_auth_active.saturating_mul(2));
         let initial_bulk_limit =
@@ -1370,8 +1373,7 @@ impl ExecutionAdmission {
             inner: Arc::new(Inner {
                 active_max,
                 write_max,
-                write_active: PaddedAtomicUsize::new(0),
-                writes_waiting: PaddedAtomicUsize::new(0),
+                write_state: PaddedAtomicU64::new(0),
                 queued_max,
                 fast_state: PaddedAtomicU64::new(0),
                 effective_bulk_limit: PaddedAtomicUsize::new(initial_bulk_limit),
@@ -1777,7 +1779,18 @@ impl ExecutionAdmission {
     }
 
     fn write_active(&self) -> usize {
-        self.inner.write_active.0.load(Ordering::Acquire)
+        if self.inner.write_max == 0 {
+            return 0;
+        }
+        (self.inner.write_state.0.load(Ordering::Acquire) & ACTIVE_MASK) as usize
+    }
+
+    fn at_handler_limit(&self, active: usize, state: &State) -> bool {
+        active + self.write_active() + state.waiting.len() >= self.handler_limit()
+    }
+
+    pub(crate) fn handler_limit(&self) -> usize {
+        self.active_max().saturating_add(self.queued_max())
     }
 
     pub(crate) fn active_max_with_writes(&self) -> usize {
@@ -1864,7 +1877,7 @@ impl ExecutionAdmission {
         let oltp_active = active.saturating_sub(bulk_active) + self.write_active();
         let oltp_queued = state.waiting.len().saturating_sub(state.bulk_waiting);
         ExecutionAdmissionMetricsSnapshot {
-            active_max: self.active_max(),
+            active_max: self.active_max_with_writes(),
             queued_max: self.queued_max(),
             effective_analytics_max: state.reserve_policy.effective_bulk_limit(self.active_max()),
             policy: state.reserve_policy,
@@ -1913,8 +1926,9 @@ impl ExecutionAdmission {
             state.bulk_waiting -= 1;
         }
         if waiter.write {
-            self.inner.writes_waiting.0.fetch_sub(1, Ordering::SeqCst);
+            state.writes_waiting -= 1;
         }
+        self.remove_waiter_from_write_state();
         waiter
     }
 
@@ -2032,6 +2046,7 @@ impl ExecutionAdmission {
             let bulk_active = ((cur >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) as usize;
             if active >= active_max
                 || (!latency && bulk_active >= bulk_limit)
+                || (self.inner.write_max != 0 && self.at_handler_limit(active, &state))
                 || self.next(&state, active, bulk_active, bulk_limit).is_some()
             {
                 return None;
@@ -2063,26 +2078,54 @@ impl ExecutionAdmission {
 
     pub(crate) fn try_acquire_for(&self, work: Work) -> Option<ExecutionPermit> {
         match self.try_acquire_classified(work != Work::Bulk) {
-            None if work == Work::Write => self.try_acquire_write_slot(),
+            None if work == Work::Write && self.inner.write_max != 0 => {
+                self.try_acquire_write_slot()
+            }
             permit => permit,
         }
     }
 
     fn try_acquire_write_slot(&self) -> Option<ExecutionPermit> {
-        if self.inner.writes_waiting.0.load(Ordering::SeqCst) != 0 || !self.take_write_slot() {
-            return None;
+        if let Err(current) =
+            self.inner
+                .write_state
+                .0
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                    (value < self.inner.write_max as u64).then_some(value + 1)
+                })
+        {
+            if current & ACTIVE_MASK >= self.inner.write_max as u64 {
+                return None;
+            }
+            let state = self.inner.state.lock();
+            if state.writes_waiting != 0
+                || self.at_handler_limit(self.load_counts().0, &state)
+                || !self.take_write_slot()
+            {
+                return None;
+            }
         }
         self.record_fast_admitted(true);
         Some(self.write_permit(Instant::now(), Duration::ZERO))
     }
 
     fn take_write_slot(&self) -> bool {
-        let slots = &self.inner.write_active.0;
-        slots
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
-                (active < self.inner.write_max).then_some(active + 1)
+        self.inner
+            .write_state
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value & ACTIVE_MASK < self.inner.write_max as u64).then_some(value + 1)
             })
             .is_ok()
+    }
+
+    fn remove_waiter_from_write_state(&self) {
+        if self.inner.write_max != 0 {
+            self.inner
+                .write_state
+                .0
+                .fetch_sub(WAITER_BIT, Ordering::AcqRel);
+        }
     }
 
     fn write_permit(
@@ -2105,7 +2148,7 @@ impl ExecutionAdmission {
         &self,
         state: &mut State,
     ) -> Option<(oneshot::Sender<ExecutionPermit>, ExecutionPermit)> {
-        if self.inner.writes_waiting.0.load(Ordering::SeqCst) == 0 || !self.take_write_slot() {
+        if state.writes_waiting == 0 || !self.take_write_slot() {
             return None;
         }
         let index = state.waiting.iter().position(|waiter| waiter.write);
@@ -2165,7 +2208,7 @@ impl ExecutionAdmission {
 
     fn enqueue(&self, work: Work, target: Target) -> Result<Registration, ExecutionAdmissionError> {
         let latency = work != Work::Bulk;
-        let write = work == Work::Write;
+        let write = work == Work::Write && self.inner.write_max != 0;
         let started = Instant::now();
         let mut state = self.inner.state.lock();
         // Publish our waiter bit BEFORE checking `active` / `bulk_active` so
@@ -2176,14 +2219,21 @@ impl ExecutionAdmission {
             .fast_state
             .0
             .fetch_add(EXEC_WAITING_ONE, Ordering::AcqRel);
+        if self.inner.write_max != 0 {
+            self.inner
+                .write_state
+                .0
+                .fetch_add(WAITER_BIT, Ordering::AcqRel);
+        }
         let (active, bulk_active) = self.load_counts();
         let bulk_limit = self.bulk_limit_locked(&state);
         // Include jobs whose thread has not started, even when the operator
         // has configured zero overflow slots. They are not active calls.
-        if active + state.waiting.len() >= self.active_max().saturating_add(self.queued_max())
+        if self.at_handler_limit(active, &state)
             || (!latency
                 && bulk_active + state.bulk_waiting >= bulk_limit.saturating_add(self.queued_max()))
         {
+            self.remove_waiter_from_write_state();
             self.inner
                 .fast_state
                 .0
@@ -2200,7 +2250,7 @@ impl ExecutionAdmission {
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
         if write {
-            self.inner.writes_waiting.0.fetch_add(1, Ordering::SeqCst);
+            state.writes_waiting += 1;
         }
         state.waiting.push_back(Waiter {
             id,
@@ -2468,70 +2518,88 @@ mod tests {
         assert!(gate.try_acquire_for(Work::Write).is_none());
     }
 
-    #[tokio::test]
-    async fn a_write_that_finds_no_slot_waits_for_the_others() {
-        let gate = ExecutionAdmission::with_write_slots(1, 1, 1);
+    #[test]
+    fn a_reserved_read_cannot_pass_the_shared_handler_limit() {
+        let gate = ExecutionAdmission::with_write_slots(2, 2, 1);
+        let _bulk = gate.try_acquire_for(Work::Bulk).unwrap();
+        let read = gate.try_acquire_for(Work::Short).unwrap();
+        let _write = gate.try_acquire_for(Work::Write).unwrap();
+        drop(read);
+        let mut first = Box::pin(gate.acquire());
+        let mut last = Box::pin(gate.acquire());
+        assert!(poll_once(first.as_mut()).is_none());
+        assert!(poll_once(last.as_mut()).is_none());
+        assert!(gate.try_acquire_for(Work::Short).is_none());
+        drop(last);
+        let _reserved = gate.try_acquire_for(Work::Short).unwrap();
+        assert_eq!((gate.active(), gate.queued()), (3, 1));
+    }
+
+    #[test]
+    fn without_extra_slots_a_write_uses_only_the_general_queue() {
+        let no_queue = ExecutionAdmission::with_write_slots(1, 0, 1);
+        let _read = no_queue.try_acquire_for(Work::Short).unwrap();
+        assert!(no_queue.try_acquire_for(Work::Write).is_none());
+        let baseline = ExecutionAdmission::new(16, 4).shield_snapshot();
+        let writes = ExecutionAdmission::with_write_slots(16, 4, 4).shield_snapshot();
+        assert_eq!(
+            baseline.transaction.queued_max,
+            writes.transaction.queued_max
+        );
+        assert_eq!(baseline.pre_auth.queued_max, writes.pre_auth.queued_max);
+        let gate = ExecutionAdmission::with_write_slots(1, 1, 0);
+        let read = gate.try_acquire_for(Work::Short).unwrap();
+        let mut write = std::pin::pin!(gate.acquire_for(Work::Write));
+        assert!(poll_once(write.as_mut()).is_none());
+        assert_eq!(gate.inner.write_state.0.load(Ordering::Acquire), 0);
+        assert_eq!(gate.inner.state.lock().writes_waiting, 0);
+        assert_eq!((gate.active(), gate.queued()), (1, 1));
+        drop(read);
+        drop(poll_once(write.as_mut()).unwrap().unwrap());
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[test]
+    fn a_write_that_finds_no_slot_waits_for_the_others() {
+        let gate = ExecutionAdmission::with_write_slots(1, 2, 1);
         let read = gate.try_acquire_for(Work::Short).unwrap();
         let write = gate.try_acquire_for(Work::Write).unwrap();
-        let waiting = tokio::spawn({
-            let gate = gate.clone();
-            async move { gate.acquire_for(Work::Write).await }
-        });
-        while gate.queued() == 0 {
-            tokio::task::yield_now().await;
-        }
+        let mut waiting = std::pin::pin!(gate.acquire_for(Work::Write));
+        assert!(poll_once(waiting.as_mut()).is_none());
         drop(read);
-        let next = tokio::time::timeout(Duration::from_secs(20), waiting)
-            .await
-            .expect("the slot went to nobody")
-            .unwrap()
-            .unwrap();
+        let next = poll_once(waiting.as_mut()).unwrap().unwrap();
         assert_eq!((gate.active(), gate.write_active()), (2, 1));
         drop((next, write));
         assert_eq!(gate.active(), 0);
     }
 
-    #[tokio::test]
-    async fn a_free_slot_for_writes_goes_to_the_oldest_write_that_waits() {
-        let gate = ExecutionAdmission::with_write_slots(1, 4, 1);
+    #[test]
+    fn a_free_slot_for_writes_goes_to_the_oldest_write_that_waits() {
+        let gate = ExecutionAdmission::with_write_slots(1, 5, 1);
         let read = gate.try_acquire_for(Work::Short).unwrap();
         let running = gate.try_acquire_for(Work::Write).unwrap();
-        let mut waiting = Vec::new();
-        for (place, work) in [Work::Short, Work::Write, Work::Write, Work::Write]
-            .into_iter()
-            .enumerate()
-        {
-            waiting.push(tokio::spawn({
-                let gate = gate.clone();
-                async move { gate.acquire_for(work).await }
-            }));
-            while gate.queued() == place {
-                tokio::task::yield_now().await;
-            }
-        }
-        let last = waiting.pop().unwrap();
-        let second = waiting.pop().unwrap();
-        let first = waiting.pop().unwrap();
-        let soon = |task: tokio::task::JoinHandle<_>| async move {
-            tokio::time::timeout(Duration::from_secs(20), task)
-                .await
-                .expect("the slot went to nobody")
-                .unwrap()
+        let queue = |work| {
+            let mut waiting = Box::pin(gate.acquire_for(work));
+            assert!(poll_once(waiting.as_mut()).is_none());
+            waiting
         };
+        let mut reader = queue(Work::Short);
+        let mut first = queue(Work::Write);
+        let second = queue(Work::Write);
+        let mut last = queue(Work::Write);
         drop(running);
-        let slot: ExecutionPermit = soon(first).await.unwrap();
-        assert!(!second.is_finished() && !last.is_finished());
+        assert!(gate.try_acquire_for(Work::Write).is_none());
+        let slot = poll_once(first.as_mut()).unwrap().unwrap();
         assert_eq!((gate.queued(), gate.write_active()), (3, 1));
-        second.abort();
-        assert!(second.await.is_err());
+        drop(second);
         assert_eq!(gate.queued(), 2);
         drop(slot);
-        let slot = soon(last).await.unwrap();
+        let slot = poll_once(last.as_mut()).unwrap().unwrap();
         assert_eq!((gate.queued(), gate.write_active()), (1, 1));
         drop(slot);
         drop(gate.try_acquire_for(Work::Write).expect("slot"));
         drop(read);
-        drop(soon(waiting.pop().unwrap()).await.unwrap());
+        drop(poll_once(reader.as_mut()).unwrap().unwrap());
         assert_eq!((gate.active(), gate.queued()), (0, 0));
     }
 
@@ -2562,7 +2630,8 @@ mod tests {
                 .unwrap();
         }
         assert_eq!((gate.active(), gate.queued()), (1, 0));
-        assert_eq!(gate.inner.writes_waiting.0.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.inner.write_state.0.load(Ordering::Acquire), 0);
+        assert_eq!(gate.inner.state.lock().writes_waiting, 0);
         drop(read);
     }
 

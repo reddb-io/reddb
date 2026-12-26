@@ -789,7 +789,7 @@ impl RedDBServer {
         let gate = &self.execution_admission;
         self.reject_capacity_response(
             reason,
-            gate.active_max().saturating_add(gate.queued_max()),
+            gate.handler_limit(),
             gate.active().saturating_add(gate.queued()),
         )
     }
@@ -842,10 +842,7 @@ impl RedDBServer {
                     drop(txn_permit);
                     self.http_metrics
                         .record_reject(transport, HttpRejectReason::ExecutionQueueFull);
-                    let limit = self
-                        .execution_admission
-                        .active_max()
-                        .saturating_add(self.execution_admission.queued_max());
+                    let limit = self.execution_admission.handler_limit();
                     let current = self
                         .execution_admission
                         .active()
@@ -861,10 +858,7 @@ impl RedDBServer {
                     drop(txn_permit);
                     self.http_metrics
                         .record_reject(transport, HttpRejectReason::ExecutionQueueTimeout);
-                    let limit = self
-                        .execution_admission
-                        .active_max()
-                        .saturating_add(self.execution_admission.queued_max());
+                    let limit = self.execution_admission.handler_limit();
                     let current = self
                         .execution_admission
                         .active()

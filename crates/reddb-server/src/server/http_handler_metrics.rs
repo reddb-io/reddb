@@ -350,12 +350,19 @@ impl HttpHandlerMetrics {
             );
             let _ = writeln!(
                 body,
-                "# HELP reddb_execution_queue_limit Runtime-wide bounded execution wait-queue limit."
+                "# HELP reddb_execution_queue_limit Maximum waiting requests when no extra writes are active. Each extra write uses one of these places."
             );
             let _ = writeln!(body, "# TYPE reddb_execution_queue_limit gauge");
             let _ = writeln!(
                 body,
                 "reddb_execution_queue_limit {execution_queue_capacity}"
+            );
+            let _ = writeln!(body, "# HELP reddb_execution_handler_limit Shared limit for running and waiting engine calls across server transports.");
+            let _ = writeln!(body, "# TYPE reddb_execution_handler_limit gauge");
+            let _ = writeln!(
+                body,
+                "reddb_execution_handler_limit {}",
+                execution.handler_limit()
             );
             execution.render_gate_metrics(body);
         }
@@ -550,6 +557,7 @@ mod tests {
         );
         for line in [
             "reddb_execution_active_limit 3",
+            "reddb_execution_handler_limit 4",
             "reddb_execution_active 3",
             "reddb_execution_queue_limit 2",
             "reddb_execution_queued 0",

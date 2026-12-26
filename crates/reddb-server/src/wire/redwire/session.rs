@@ -4004,20 +4004,27 @@ mod tests {
     #[tokio::test]
     async fn a_write_finds_a_slot_when_reads_hold_all_others() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime.configure_execution_admission_with_writes(2, 0, 1, 1);
+        runtime.configure_execution_admission_with_writes(2, 1, 1, 1);
         let admission = runtime.execution_admission();
         let _reads = [
             admission.acquire_latency().await.expect("first slot"),
             admission.acquire_latency().await.expect("second slot"),
         ];
         for work in [Work::Bulk, Work::Short] {
-            assert!(redwire_execution_permit(&runtime, work).await.is_err());
+            assert!(admission.try_acquire_for(work).is_none());
         }
-        let write = redwire_execution_permit(&runtime, Work::Write).await;
-        assert!(write.is_ok());
-        assert!(redwire_execution_permit(&runtime, Work::Write)
+        let _write = redwire_execution_permit(&runtime, Work::Write)
             .await
-            .is_err());
+            .unwrap();
+        for work in [Work::Bulk, Work::Short, Work::Write] {
+            assert_eq!(
+                redwire_execution_permit(&runtime, work)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "execution_queue_full"
+            );
+        }
     }
 
     #[test]
