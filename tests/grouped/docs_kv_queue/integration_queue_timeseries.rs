@@ -1412,23 +1412,13 @@ fn test_timeseries_tag_index_filters_series_for_equality_and_in_after_reopen() {
         "INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.idle', 97.0, {host: 'srv1', region: 'us-east'}, 4)",
     );
 
-    {
-        let store = rt.db().store();
-        let tag_index = store
+    assert!(
+        rt.db()
+            .store()
             .get_collection("red.timeseries.tag_index")
-            .expect("tag index collection should be maintained at series creation");
-        let host_rows = tag_index.query_all(|entity| {
-            entity.data.as_row().is_some_and(|row| {
-                matches!(row.get_field("collection"), Some(Value::Text(name)) if &**name == "cpu_metrics")
-                    && matches!(row.get_field("tag_key"), Some(Value::Text(key)) if &**key == "host")
-            })
-        });
-        assert_eq!(
-            host_rows.len(),
-            3,
-            "one posting list row should exist per distinct host tag value"
-        );
-    }
+            .is_none(),
+        "a new series writes no list of the series of each tag"
+    );
 
     let equal = exec(
         &rt,

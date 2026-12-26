@@ -57,8 +57,43 @@ fn setup() -> RedDBRuntime {
         ] {
             runtime.execute_query(&sql).expect(&sql);
         }
+        write_old_series_list(&runtime, name);
     }
     runtime
+}
+
+/// Files of older versions still have a list of the series of each tag.
+fn write_old_series_list(runtime: &RedDBRuntime, name: &str) {
+    const LIST: &str = "red.timeseries.tag_index";
+    let text = |end: &str| Value::text(format!("{name}_{end}"));
+    let fields = std::collections::HashMap::from([
+        ("collection".to_string(), text("points")),
+        ("tag_key".to_string(), text("tag")),
+        ("tag_value".to_string(), text("place")),
+        (
+            "series_ids".to_string(),
+            Value::Array(vec![Value::UnsignedInteger(0)]),
+        ),
+    ]);
+    let store = runtime.db().store();
+    let _ = store.get_or_create_collection(LIST);
+    store
+        .insert_auto(
+            LIST,
+            crate::storage::UnifiedEntity::new(
+                crate::storage::EntityId::new(0),
+                crate::storage::EntityKind::TableRow {
+                    table: Arc::from(LIST),
+                    row_id: 0,
+                },
+                crate::storage::EntityData::Row(crate::storage::RowData {
+                    columns: Vec::new(),
+                    named: Some(Box::new(fields)),
+                    schema: None,
+                }),
+            ),
+        )
+        .expect("old list of series");
 }
 
 /// Every user may do everything, except what `denied` names.

@@ -761,11 +761,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ),
     ("runtime/impl_timeseries.rs", "intern"),
     ("runtime/impl_timeseries.rs", "intern_timeseries_series"),
-    ("runtime/impl_timeseries.rs", "maintain_tag_index"),
-    (
-        "runtime/impl_timeseries.rs",
-        "maintain_timeseries_tag_index",
-    ),
     ("runtime/impl_timeseries.rs", "save_timeseries_metadata"),
     ("runtime/mvcc_lifecycle.rs", "insert_vcs_state_version"),
     ("runtime/query_audit.rs", "emit"),

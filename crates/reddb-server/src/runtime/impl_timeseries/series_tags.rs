@@ -194,7 +194,10 @@ mod tests {
             ["people", "tags"]
                 .iter()
                 .filter_map(|column| record.get(column))
-                .map(|value| value.to_string())
+                .map(|value| match value {
+                    Value::Json(json) => String::from_utf8_lossy(json).into_owned(),
+                    value => value.to_string(),
+                })
                 .collect()
         };
         result.result.records.iter().map(row).collect()
@@ -305,6 +308,22 @@ mod tests {
             walks += walked;
         }
         assert_eq!(walks, 0);
+    }
+
+    #[test]
+    fn new_series_are_written_without_reading_the_list_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = open(&directory, true);
+        exec(&runtime, "CREATE TIMESERIES seen");
+        add(&runtime, "seen", 0..5, "s");
+        let before = WALKS.with(std::cell::Cell::get);
+        add(&runtime, "seen", 5..1_500, "s");
+        assert_eq!(WALKS.with(std::cell::Cell::get), before);
+        // A save changes where the list is, so it is read once more.
+        runtime.checkpoint().expect("checkpoint");
+        add(&runtime, "seen", 1_500..3_000, "s");
+        assert!(WALKS.with(std::cell::Cell::get) <= before + 1);
+        check(&ask(&runtime, &dashboard("seen")).0, 3_000, "s");
     }
 
     #[test]

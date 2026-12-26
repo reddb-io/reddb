@@ -14,6 +14,8 @@ pub(crate) use series_tags::{kept_series_tags, SeriesTags};
 
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
 pub(super) const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
+/// The series of each tag, in files of older versions. Nothing reads or writes
+/// it: every new series wrote the list of each of its tags again.
 const TIMESERIES_TAG_INDEX_COLLECTION: &str = "red.timeseries.tag_index";
 const TIMESERIES_MAX_SERIES_GLOBAL_CONFIG: &str = "storage.time_series.max_series_per_collection";
 const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
@@ -928,7 +930,7 @@ impl RedDBRuntime {
 }
 
 // query_all only sees resident segments. A checkpoint can move a series
-// dictionary or a tag posting to the paged base while newer rows stay resident.
+// dictionary to the paged base while newer rows stay resident.
 fn series_catalog_rows(
     manager: &crate::storage::SegmentManager,
     matches: impl Fn(&UnifiedEntity) -> bool,
@@ -949,13 +951,11 @@ fn series_catalog_rows(
 /// `LogicalChangeApplier::apply_batch` while `store.vault_publication_lock` is
 /// already held for the entire batch.
 ///
-/// Turns O(N * S) full scans of `red.timeseries.series` + O(S * K * T) full
-/// scans of `red.timeseries.tag_index` + O(S) full scans of `red.config` into
-/// O(1) hash lookups after a single lazy scan per collection.
+/// Turns O(N * S) full scans of `red.timeseries.series` + O(S) full scans of
+/// `red.config` into O(1) hash lookups after a single lazy scan per collection.
 #[derive(Default)]
 pub(crate) struct TimeseriesBatchInterner {
     collections: HashMap<String, CollectionSeriesCache>,
-    tag_index: Option<HashMap<(String, String, String), UnifiedEntity>>,
 }
 
 struct CollectionSeriesCache {
@@ -1079,103 +1079,7 @@ impl TimeseriesBatchInterner {
             .or_default()
             .insert(canonical_tags, series_id);
 
-        if !tags.is_empty() {
-            self.maintain_tag_index(store, collection, series_id, tags)?;
-        }
-
         Ok(series_id)
-    }
-
-    fn maintain_tag_index(
-        &mut self,
-        store: &crate::storage::unified::UnifiedStore,
-        collection: &str,
-        series_id: u64,
-        tags: &HashMap<String, String>,
-    ) -> RedDBResult<()> {
-        let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
-        let manager = store
-            .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-            .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".to_string()))?;
-
-        if self.tag_index.is_none() {
-            let mut loaded = HashMap::new();
-            manager
-                .try_for_each_entity(usize::MAX, |entity| {
-                    if let Some(row) = entity.data.as_row() {
-                        if let (Some(c), Some(k), Some(v)) = (
-                            row_text(row, "collection"),
-                            row_text(row, "tag_key"),
-                            row_text(row, "tag_value"),
-                        ) {
-                            loaded
-                                .entry((c.to_string(), k.to_string(), v.to_string()))
-                                .or_insert_with(|| entity.clone());
-                        }
-                    }
-                    true
-                })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            self.tag_index = Some(loaded);
-        }
-        let tag_index = self.tag_index.as_mut().expect("loaded tag index");
-
-        for (tag_key, tag_value) in tags {
-            let key = (collection.to_string(), tag_key.clone(), tag_value.clone());
-            if let Some(entity) = tag_index.get_mut(&key) {
-                let EntityData::Row(row) = &mut entity.data else {
-                    continue;
-                };
-                let mut ids = row
-                    .get_field("series_ids")
-                    .map(series_ids_from_value)
-                    .unwrap_or_default();
-                if !ids.contains(&series_id) {
-                    ids.push(series_id);
-                    ids.sort_unstable();
-                    set_row_field(row, "series_ids", series_ids_value(&ids));
-                    manager
-                        .update(entity.clone())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                    store
-                        .persist_entity_refs_to_pager_wal_only(
-                            TIMESERIES_TAG_INDEX_COLLECTION,
-                            &[entity],
-                        )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                }
-                continue;
-            }
-
-            let mut fields = HashMap::new();
-            fields.insert(
-                "collection".to_string(),
-                Value::text(collection.to_string()),
-            );
-            fields.insert("tag_key".to_string(), Value::text(tag_key.clone()));
-            fields.insert("tag_value".to_string(), Value::text(tag_value.clone()));
-            fields.insert("series_ids".to_string(), series_ids_value(&[series_id]));
-
-            let mut entity = UnifiedEntity::new(
-                EntityId::new(0),
-                EntityKind::TableRow {
-                    table: Arc::from(TIMESERIES_TAG_INDEX_COLLECTION),
-                    row_id: 0,
-                },
-                EntityData::Row(crate::storage::RowData {
-                    columns: Vec::new(),
-                    named: Some(Box::new(fields)),
-                    schema: None,
-                }),
-            );
-            let inserted_id = store
-                .insert_auto(TIMESERIES_TAG_INDEX_COLLECTION, entity.clone())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            entity.id = inserted_id;
-            tag_index.insert(key, entity);
-        }
-
-        Ok(())
     }
 }
 
@@ -1202,6 +1106,8 @@ fn rebuild_timeseries_series_cache(
     manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
     stamp: crate::storage::unified::store::ConfigStamp,
 ) -> RedDBResult<TimeseriesSeriesCache> {
+    #[cfg(test)]
+    series_tags::WALKS.with(|walks| walks.set(walks.get() + 1));
     let mut collections: HashMap<String, CachedSeriesCollection> = HashMap::new();
     manager
         .try_for_each_entity(usize::MAX, |entity| {
@@ -1331,8 +1237,6 @@ pub(crate) fn intern_timeseries_series(
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
     new_series.added(collection, series_id, tags);
 
-    maintain_timeseries_tag_index(store, collection, series_id, tags)?;
-
     // Update cache in-place and advance its stamp to match the post-insert
     // state so the very next point hits the O(1) read-lock fast path.
     let post_stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
@@ -1425,91 +1329,14 @@ pub(crate) fn strip_indexed_timeseries_tag_filter(filter: &Filter) -> Option<Fil
     }
 }
 
-fn maintain_timeseries_tag_index(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-    series_id: u64,
-    tags: &HashMap<String, String>,
-) -> RedDBResult<()> {
-    let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
-    let manager = store
-        .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-        .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".to_string()))?;
-
-    for (tag_key, tag_value) in tags {
-        let existing = series_catalog_rows(&manager, |entity| {
-            tag_index_row_matches(entity, collection, tag_key, tag_value)
-        })?
-        .into_iter()
-        .next();
-
-        if let Some(mut entity) = existing {
-            let EntityData::Row(row) = &mut entity.data else {
-                continue;
-            };
-            let mut ids = row
-                .get_field("series_ids")
-                .map(series_ids_from_value)
-                .unwrap_or_default();
-            if !ids.contains(&series_id) {
-                ids.push(series_id);
-                ids.sort_unstable();
-                set_row_field(row, "series_ids", series_ids_value(&ids));
-                manager
-                    .update(entity.clone())
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                // The segment update alone disappears on crash. Capture the
-                // expanded posting list in the same WAL as the new series.
-                store
-                    .persist_entity_refs_to_pager_wal_only(
-                        TIMESERIES_TAG_INDEX_COLLECTION,
-                        &[&entity],
-                    )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            }
-            continue;
-        }
-
-        let mut fields = HashMap::new();
-        fields.insert(
-            "collection".to_string(),
-            Value::text(collection.to_string()),
-        );
-        fields.insert("tag_key".to_string(), Value::text(tag_key.clone()));
-        fields.insert("tag_value".to_string(), Value::text(tag_value.clone()));
-        fields.insert("series_ids".to_string(), series_ids_value(&[series_id]));
-
-        store
-            .insert_auto(
-                TIMESERIES_TAG_INDEX_COLLECTION,
-                UnifiedEntity::new(
-                    EntityId::new(0),
-                    EntityKind::TableRow {
-                        table: Arc::from(TIMESERIES_TAG_INDEX_COLLECTION),
-                        row_id: 0,
-                    },
-                    EntityData::Row(crate::storage::RowData {
-                        columns: Vec::new(),
-                        named: Some(Box::new(fields)),
-                        schema: None,
-                    }),
-                ),
-            )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    }
-
-    Ok(())
-}
-
 fn lookup_timeseries_tag_index(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
     tag_key: &str,
     tag_values: &[String],
 ) -> Option<HashSet<u64>> {
-    // Legacy postings may contain only the first series for a shared tag.
-    // There is no completeness marker. Derive candidates once per predicate
-    // from the dictionary, including its paged base, without rewriting it.
+    // Derive candidates once per predicate from the dictionary, including its
+    // paged base. The list of series by tag in older files may miss some.
     let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
     let wanted = tag_values
         .iter()
@@ -1577,48 +1404,6 @@ fn encoded_json_tag_probe(value: &str) -> String {
     encoded.push(crate::runtime::query_exec::TIMESERIES_TAG_JSON_PREFIX);
     encoded.push_str(&crate::json::Value::String(value.to_string()).to_string_compact());
     encoded
-}
-
-fn tag_index_row_matches(
-    entity: &UnifiedEntity,
-    collection: &str,
-    tag_key: &str,
-    tag_value: &str,
-) -> bool {
-    entity.data.as_row().is_some_and(|row| {
-        row_text(row, "collection").is_some_and(|value| value == collection)
-            && row_text(row, "tag_key").is_some_and(|value| value == tag_key)
-            && row_text(row, "tag_value").is_some_and(|value| value == tag_value)
-    })
-}
-
-fn series_ids_value(ids: &[u64]) -> Value {
-    Value::Array(
-        ids.iter()
-            .copied()
-            .map(Value::UnsignedInteger)
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn series_ids_from_value(value: &Value) -> Vec<u64> {
-    let Value::Array(values) = value else {
-        return Vec::new();
-    };
-    values
-        .iter()
-        .filter_map(|value| match value {
-            Value::UnsignedInteger(value) => Some(*value),
-            Value::Integer(value) if *value >= 0 => Some(*value as u64),
-            _ => None,
-        })
-        .collect()
-}
-
-fn set_row_field(row: &mut crate::storage::RowData, name: &str, value: Value) {
-    if let Some(named) = &mut row.named {
-        named.insert(name.to_string(), value);
-    }
 }
 
 /// Ordinary rows and already hydrated points require no owned entity copy.
@@ -3041,24 +2826,47 @@ pub(crate) mod hypertable_block_cache {
 mod hydration_tests {
     use super::*;
 
-    fn host_posting(runtime: &RedDBRuntime) -> UnifiedEntity {
+    /// A row of the list of series by tag, as older versions wrote it.
+    fn write_old_posting(runtime: &RedDBRuntime, collection: &str, series_ids: &[u64]) {
+        let ids = series_ids.iter().copied().map(Value::UnsignedInteger);
+        let fields = HashMap::from([
+            ("collection".to_string(), Value::text(collection)),
+            ("tag_key".to_string(), Value::text("host")),
+            (
+                "tag_value".to_string(),
+                Value::text(encoded_json_tag_probe("a")),
+            ),
+            ("series_ids".to_string(), Value::Array(ids.collect())),
+        ]);
         let store = runtime.db().store();
-        let manager = store
-            .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
+        let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
+        store
+            .insert_auto(
+                TIMESERIES_TAG_INDEX_COLLECTION,
+                UnifiedEntity::new(
+                    EntityId::new(0),
+                    EntityKind::TableRow {
+                        table: Arc::from(TIMESERIES_TAG_INDEX_COLLECTION),
+                        row_id: 0,
+                    },
+                    EntityData::Row(crate::storage::RowData {
+                        columns: Vec::new(),
+                        named: Some(Box::new(fields)),
+                        schema: None,
+                    }),
+                ),
+            )
             .unwrap();
-        let value = encoded_json_tag_probe("a");
-        let mut rows = series_catalog_rows(&manager, |entity| {
-            tag_index_row_matches(entity, "latency", "host", &value)
-        })
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        rows.pop().unwrap()
     }
 
-    fn posted_ids(runtime: &RedDBRuntime) -> Vec<u64> {
-        let posting = host_posting(runtime);
-        let row = posting.data.as_row().unwrap();
-        series_ids_from_value(row.get_field("series_ids").unwrap())
+    fn old_postings(runtime: &RedDBRuntime) -> usize {
+        runtime
+            .db()
+            .store()
+            .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
+            .map_or(0, |manager| {
+                series_catalog_rows(&manager, |_| true).unwrap().len()
+            })
     }
 
     #[test]
@@ -3071,33 +2879,20 @@ mod hydration_tests {
             runtime.execute_query("CREATE TIMESERIES latency").unwrap();
             runtime
                 .execute_query(
-                    r#"INSERT INTO latency (metric,value,tags,timestamp)
-                       VALUES ('cpu',1,{"host":"a"},1796601600000000000)"#,
-                )
-                .unwrap();
-            let partial = host_posting(&runtime);
-            runtime
-                .execute_query(
                     r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
+                       ('cpu',1,{"host":"a"},1796601600000000000),
                        ('io',2,{"host":"a"},1796601601000000000),
                        ('net',3,{"host":"b"},1796601602000000000)"#,
                 )
                 .unwrap();
-            assert_eq!(posted_ids(&runtime), [0, 1]);
-            // Reproduce an old file with only the first posting persisted.
-            let store = runtime.db().store();
-            store
-                .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-                .unwrap()
-                .update(partial.clone())
-                .unwrap();
-            store
-                .persist_entity_refs_to_pager_wal_only(TIMESERIES_TAG_INDEX_COLLECTION, &[&partial])
-                .unwrap();
+            assert_eq!(old_postings(&runtime), 0, "a new series writes no list");
+            // Reproduce an old file with only the first series of the tag.
+            write_old_posting(&runtime, "latency", &[0]);
+            write_old_posting(&runtime, "other", &[0]);
             runtime.checkpoint().unwrap();
         }
         let runtime = open();
-        assert_eq!(posted_ids(&runtime), [0]);
+        assert_eq!(old_postings(&runtime), 2);
         for predicate in ["tags.host = 'a'", "tags.host IN ('a','absent')"] {
             let source = format!("FROM latency WHERE {predicate}");
             let rows = runtime
@@ -3117,7 +2912,6 @@ mod hydration_tests {
                 .unwrap();
             assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(2)));
         }
-        assert_eq!(posted_ids(&runtime), [0]);
     }
 
     #[test]
@@ -3154,7 +2948,6 @@ mod hydration_tests {
                 .unwrap();
         }
         let runtime = open();
-        assert_eq!(posted_ids(&runtime), [0, 1]);
         for query in [
             "SELECT value FROM latency",
             "SELECT value FROM latency WHERE tags.host = 'a'",
@@ -3175,7 +2968,7 @@ mod hydration_tests {
     }
 
     #[test]
-    fn concurrent_series_ids_keep_their_tags_and_index_membership() {
+    fn concurrent_series_ids_keep_their_tags_and_are_found_by_them() {
         let store = crate::storage::UnifiedStore::new();
         let start = std::sync::Barrier::new(8);
         let ids = std::thread::scope(|scope| {
