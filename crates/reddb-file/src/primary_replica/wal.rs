@@ -676,6 +676,14 @@ impl PrimaryReplicaFilePlan {
         })
     }
 
+    /// Total size of this timeline's WAL segments, without planning or running a prune.
+    pub fn wal_bytes_on_disk(&self) -> RdbFileResult<u64> {
+        Ok(self
+            .existing_wal_segments()?
+            .into_iter()
+            .fold(0u64, |total, (_, _, bytes)| total.saturating_add(bytes)))
+    }
+
     fn existing_wal_segments(&self) -> RdbFileResult<Vec<(u64, PathBuf, u64)>> {
         let wal_dir = self.wal_dir();
         let entries = match fs::read_dir(&wal_dir) {
@@ -1009,6 +1017,23 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn wal_bytes_on_disk_counts_only_this_timelines_segments() {
+        let root = temp_root("wal_bytes");
+        let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1));
+        assert_eq!(plan.wal_bytes_on_disk().expect("no WAL yet"), 0);
+
+        write_bytes_atomically(&plan.wal_segment_path(0), b"abc").expect("first segment");
+        write_bytes_atomically(&plan.wal_segment_path(plan.segment_bytes), b"de")
+            .expect("second segment");
+        write_bytes_atomically(&plan.wal_dir().join("unrelated"), b"extra").expect("other file");
+        let other = PrimaryReplicaFilePlan::new(&root, TimelineId(2));
+        write_bytes_atomically(&other.wal_segment_path(0), b"other").expect("other timeline");
+
+        assert_eq!(plan.wal_bytes_on_disk().expect("WAL size"), 5);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

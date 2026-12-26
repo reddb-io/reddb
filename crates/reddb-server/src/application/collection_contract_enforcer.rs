@@ -247,6 +247,48 @@ mod write_adapter {
             Ok(())
         }
 
+        /// Refuse an UPDATE that gives two of its own rows the same key. Each
+        /// item is a new row and the fields that it replaces. The rows are not
+        /// stored yet, so [`Self::enforce_updated_row_uniqueness`] can't see it.
+        pub(crate) fn enforce_updated_rows_differ<'r>(
+            &self,
+            rows: impl Iterator<Item = (&'r crate::storage::UnifiedEntity, &'r [(String, Value)])>,
+        ) -> RedDBResult<()> {
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
+                return Ok(());
+            };
+            if contract.declared_model != crate::catalog::CollectionModel::TABLE {
+                return Ok(());
+            }
+            let mut rules: Vec<_> = resolved_uniqueness_rules(&contract)
+                .into_iter()
+                .map(|rule| (rule, std::collections::HashSet::new()))
+                .collect();
+            for (entity, previous) in rows {
+                let Some(row) = entity.data.as_row() else {
+                    continue;
+                };
+                for (rule, keys) in &mut rules {
+                    // A row that keeps its key takes no key of another row.
+                    let mut kept = true;
+                    let mut key = Vec::with_capacity(rule.columns.len());
+                    for column in &rule.columns {
+                        let value = row.get_field(column);
+                        let previous = previous.iter().find(|(name, _)| name == column);
+                        kept &= value == previous.map(|(_, value)| value);
+                        if let Some(value) = value.filter(|value| **value != Value::Null) {
+                            key.push(value_signature(value));
+                        }
+                    }
+                    let complete = key.len() == rule.columns.len();
+                    if complete && !kept && !keys.insert(key) {
+                        return Err(row_uniqueness_error(rule, self.collection).into());
+                    }
+                }
+            }
+            Ok(())
+        }
+
         pub(crate) fn has_row_uniqueness_target(&self, target: &[String]) -> bool {
             self.runtime.has_unique_target(self.collection, target)
                 || self

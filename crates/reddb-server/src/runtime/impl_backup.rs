@@ -65,7 +65,7 @@ impl RedDBRuntime {
             // Bind the descriptor, immutable bytes, and WAL frontier to one
             // publication cut. The remote upload happens after releasing the
             // fence so slow object storage does not block foreground writes.
-            let (snapshot, snapshot_payload, current_lsn) = {
+            let (snapshot, snapshot_payload, current_lsn, _log_hold) = {
                 let store = self.inner.db.snapshot().store();
                 let _publication = store.vault_publication_lock.lock();
                 let snapshot = self.create_snapshot()?;
@@ -85,7 +85,10 @@ impl RedDBRuntime {
                             .unwrap_or_else(|| repl.wal_buffer.current_lsn())
                     })
                     .unwrap_or_else(|| self.inner.cdc.current_lsn());
-                (snapshot, payload, current_lsn)
+                let log_hold = self
+                    .primary_replication()
+                    .map(|repl| repl.hold_log_for_backup(current_lsn));
+                (snapshot, payload, current_lsn, log_hold)
             };
             let mut uploaded_to = None;
 
@@ -213,7 +216,9 @@ impl RedDBRuntime {
                     )
                     .map_err(|err| RedDBError::Internal(err.to_string()))?
                     {
-                        let _ = primary.prune_retained_wal_through(meta.lsn_end);
+                        if let Err(error) = self.prune_archived_replication_log(meta.lsn_end) {
+                            tracing::warn!(%error, "failed to clean up the replication log after a backup");
+                        }
                         if let Err(err) = self.prune_primary_replica_wal_segments() {
                             tracing::warn!(
                                 error = %err,

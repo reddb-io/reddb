@@ -151,7 +151,23 @@ struct VersionedLease {
 /// of "this backend can enforce CAS" — backends that cannot
 /// (Turso, D1, plain HTTP without ETag) deliberately do not
 /// implement the trait, so wiring them into a `LeaseStore` becomes
-/// a compile error rather than a runtime fail-closed.
+/// a compile error rather than a runtime fail-closed:
+///
+/// ```
+/// use reddb_server::replication::lease::LeaseStore;
+/// use reddb_server::storage::backend::AtomicRemoteBackend;
+/// fn store(backend: std::sync::Arc<dyn AtomicRemoteBackend>) -> LeaseStore {
+///     LeaseStore::new(backend)
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use reddb_server::replication::lease::LeaseStore;
+/// use reddb_server::storage::backend::RemoteBackend;
+/// fn store(backend: std::sync::Arc<dyn RemoteBackend>) -> LeaseStore {
+///     LeaseStore::new(backend)
+/// }
+/// ```
 pub struct LeaseStore {
     backend: Arc<dyn AtomicRemoteBackend>,
     prefix: String,

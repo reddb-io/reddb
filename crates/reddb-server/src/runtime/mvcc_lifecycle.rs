@@ -148,6 +148,12 @@ impl GraphInsertWriter {
         }
     }
 
+    fn keep_for_commit(self) {
+        DML_CAPTURE_GRAPH_WRITER.with(|slot| {
+            assert!(slot.borrow_mut().replace(self).is_none());
+        });
+    }
+
     fn commit(&mut self) {
         self.manager.commit(self.xid);
         self.finished = true;
@@ -234,6 +240,25 @@ impl Drop for EventPushes<'_> {
         {
             self.0.inner.queue_hot_index.flush_txn_dirty(connection);
         }
+    }
+}
+
+/// A `PUSH … DEDUP` of an open transaction.
+#[derive(Clone)]
+pub(crate) struct PushedKey {
+    queue: String,
+    /// With row policies, tenants don't share keys, see `find_queue_duplicate`.
+    tenant: Option<String>,
+    key: String,
+    /// The row that remembers the key.
+    pub(super) row: crate::storage::EntityId,
+    /// The transaction, or its savepoint, that pushed it.
+    writer: crate::storage::transaction::snapshot::Xid,
+}
+
+impl PushedKey {
+    fn name(&self) -> (&str, Option<&str>, &str) {
+        (&self.queue, self.tenant.as_deref(), &self.key)
     }
 }
 
@@ -640,9 +665,7 @@ impl RedDBRuntime {
             }
             let writer = GraphInsertWriter::begin(self);
             let result = f();
-            DML_CAPTURE_GRAPH_WRITER.with(|slot| {
-                assert!(slot.borrow_mut().replace(writer).is_none());
-            });
+            writer.keep_for_commit();
             return result;
         }
         self.checkpoint_before_statement()?;
@@ -850,6 +873,17 @@ impl RedDBRuntime {
                     .snapshot()
                     .collection_contract_arc(&query.table)
                     .is_some_and(|c| c.declared_model.is_timeseries());
+            if batch_multi_row_wal
+                && self.current_xid().is_none()
+                && !self.vcs_is_versioned(&query.table)?
+            {
+                return self.with_deferred_store_wal_for_dml(true, || {
+                    let writer = GraphInsertWriter::begin(self);
+                    let value = f()?;
+                    writer.keep_for_commit();
+                    Ok(value)
+                });
+            }
             self.with_deferred_store_wal_for_dml(
                 self.insert_may_emit_events(query) || batch_multi_row_wal,
                 f,
@@ -936,15 +970,23 @@ impl RedDBRuntime {
         &self,
         conn_id: u64,
         queue: &str,
+        tenant: Option<&str>,
         dedup_key: &str,
         metadata_id: crate::storage::unified::entity::EntityId,
     ) {
+        let writer = self.inner.transaction_state.writer_xid(conn_id);
         self.inner
             .pending_queue_dedup
             .write()
             .entry(conn_id)
             .or_default()
-            .push((queue.to_string(), dedup_key.to_string(), metadata_id));
+            .push(PushedKey {
+                queue: queue.to_string(),
+                tenant: tenant.map(str::to_string),
+                key: dedup_key.to_string(),
+                row: metadata_id,
+                writer: writer.unwrap_or_default(),
+            });
     }
 
     pub(crate) fn with_deferred_store_wal_if_transaction<T>(
@@ -1737,61 +1779,35 @@ impl RedDBRuntime {
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> RedDBResult<()> {
-        let pending = self
-            .inner
-            .pending_queue_dedup
-            .read()
-            .get(&conn_id)
-            .cloned()
-            .unwrap_or_default();
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        let store = self.inner.db.snapshot().store();
-        let Some(manager) = store.get_collection(crate::runtime::impl_queue::QUEUE_META_COLLECTION)
-        else {
-            return Ok(());
-        };
-
-        for (queue, dedup_key, metadata_id) in pending {
-            // With row policies, tenants don't share keys, see
-            // `find_queue_duplicate`.
-            let tenant = |row: &crate::storage::unified::entity::RowData| {
-                crate::runtime::impl_queue::row_text(row, "tenant")
-            };
-            let own_tenant = manager
-                .get(metadata_id)
-                .and_then(|entity| entity.data.as_row().and_then(tenant));
-            for candidate in manager.query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    crate::runtime::impl_queue::row_text(row, "kind").as_deref()
-                        == Some(crate::runtime::impl_queue::KIND_QUEUE_PUSH_DEDUP)
-                        && crate::runtime::impl_queue::row_text(row, "queue").as_deref()
-                            == Some(&queue)
-                        && crate::runtime::impl_queue::row_text(row, "dedup_key").as_deref()
-                            == Some(&dedup_key)
-                        && tenant(row) == own_tenant
-                })
-            }) {
-                if candidate.id == metadata_id
-                    || self
-                        .inner
-                        .transaction_state
-                        .snapshot_manager()
-                        .is_aborted(candidate.xmin)
-                {
-                    continue;
-                }
-                if self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids) {
-                    return Err(RedDBError::Query(format!(
-                        "serialization conflict: queue dedup key {queue}/{dedup_key} was modified by concurrent transaction {}",
-                        candidate.xmin
-                    )));
-                }
+        let pending = self.inner.pending_queue_dedup.read();
+        for pushed in pending.get(&conn_id).into_iter().flatten() {
+            let other = self.snapshot_manager().key_committed_since(
+                snapshot,
+                own_xids,
+                crate::runtime::impl_queue::QUEUE_META_COLLECTION,
+                &pushed.name(),
+            );
+            if let Some(xid) = other {
+                return Err(RedDBError::Query(format!(
+                    "serialization conflict: queue dedup key {}/{} was modified by concurrent transaction {xid}",
+                    pushed.queue, pushed.key
+                )));
             }
         }
         Ok(())
+    }
+
+    /// The transaction `xid` has stored its pushes with a key. Call it before
+    /// anybody can see them.
+    pub(crate) fn note_pushed_keys(&self, conn_id: u64, xid: u64) {
+        let pending = self.inner.pending_queue_dedup.read();
+        if let Some(pushed) = pending.get(&conn_id).filter(|pushed| !pushed.is_empty()) {
+            self.snapshot_manager().note_committed_keys(
+                xid,
+                crate::runtime::impl_queue::QUEUE_META_COLLECTION,
+                pushed.iter().map(PushedKey::name),
+            );
+        }
     }
 
     /// Marks what the transaction replaced and closed as closed by it. Somebody
@@ -1867,10 +1883,10 @@ impl RedDBRuntime {
             return;
         };
         let store = self.inner.db.snapshot().store();
-        for (_queue, _dedup_key, metadata_id) in pending {
+        for pushed in pending {
             let _ = store.delete(
                 crate::runtime::impl_queue::QUEUE_META_COLLECTION,
-                metadata_id,
+                pushed.row,
             );
         }
     }
@@ -2193,6 +2209,10 @@ impl RedDBRuntime {
     /// Returns the number of tuples whose `xmax` was wiped back to 0.
     pub(crate) fn revive_tombstones_since(&self, conn_id: u64, stamper_xid: u64) -> usize {
         self.undo_queue_changes(conn_id, stamper_xid);
+        // A VERSIONED queue keeps the row of the key. The key is free again.
+        if let Some(keys) = self.inner.pending_queue_dedup.write().get_mut(&conn_id) {
+            keys.retain(|key| key.writer < stamper_xid);
+        }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut guard = self.inner.pending_tombstones.write();
