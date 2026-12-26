@@ -138,9 +138,11 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
 /// it copies every table it finds changed and leaves the indexes to be built
 /// again, and the server answers nothing meanwhile. So it is only for a log
 /// that doesn't fit in memory. A quarter stays free for the rows of the first
-/// statements.
+/// statements, and 64 MiB for the save itself. Small rows take more than is
+/// counted for them, so with little memory it is half.
 fn replayed_bytes_before_a_save(resident_memory_bytes_max: u64) -> u64 {
-    (resident_memory_bytes_max / 4 * 3).max(1)
+    let most = (resident_memory_bytes_max / 4 * 3).saturating_sub(64 * 1024 * 1024);
+    most.max(resident_memory_bytes_max / 2).max(1)
 }
 
 /// `before_its_effects` is what the reader of the log says about the write that
@@ -10175,10 +10177,18 @@ mod bounded_wal_replay_tests {
     }
 
     #[test]
+    fn a_start_with_little_memory_saves_at_half_of_it() {
+        const MIB: u64 = 1024 * 1024;
+        let at = |memory: u64| replayed_bytes_before_a_save(memory * MIB) / MIB;
+        assert_eq!([at(4), at(100), at(256)], [2, 50, 128]);
+        assert_eq!([at(400), at(1024), at(8192)], [236, 704, 6080]);
+    }
+
+    #[test]
     fn bounded_streaming_wal_replay_evicts_stays_under_budget_and_is_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("bounded_replay.rdb");
-        let budget: u64 = 4 * 1024 * 1024; // 4 MiB tight cap -> 3 MiB replay watermark
+        let budget: u64 = 4 * 1024 * 1024; // 4 MiB tight cap -> 2 MiB replay watermark
         let config = UnifiedStoreConfig {
             resident_memory_bytes_max: Some(budget),
             page_cache_slots: Some(64),
@@ -10457,7 +10467,7 @@ mod bounded_wal_replay_tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("torn_tail_bounded_replay.rdb");
-        let budget: u64 = 2 * 1024 * 1024; // 2 MiB -> 1.5 MiB watermark
+        let budget: u64 = 2 * 1024 * 1024; // 2 MiB -> 1 MiB watermark
         let config = UnifiedStoreConfig {
             resident_memory_bytes_max: Some(budget),
             page_cache_slots: Some(32),
