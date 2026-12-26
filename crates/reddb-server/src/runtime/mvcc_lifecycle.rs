@@ -246,6 +246,8 @@ pub(crate) struct PushedKey {
     key: String,
     /// The row that remembers the key.
     pub(super) row: crate::storage::EntityId,
+    /// The transaction, or its savepoint, that pushed it.
+    writer: crate::storage::transaction::snapshot::Xid,
 }
 
 impl PushedKey {
@@ -957,6 +959,7 @@ impl RedDBRuntime {
         dedup_key: &str,
         metadata_id: crate::storage::unified::entity::EntityId,
     ) {
+        let writer = self.inner.transaction_state.writer_xid(conn_id);
         self.inner
             .pending_queue_dedup
             .write()
@@ -967,6 +970,7 @@ impl RedDBRuntime {
                 tenant: tenant.map(str::to_string),
                 key: dedup_key.to_string(),
                 row: metadata_id,
+                writer: writer.unwrap_or_default(),
             });
     }
 
@@ -2190,6 +2194,10 @@ impl RedDBRuntime {
     /// Returns the number of tuples whose `xmax` was wiped back to 0.
     pub(crate) fn revive_tombstones_since(&self, conn_id: u64, stamper_xid: u64) -> usize {
         self.undo_queue_changes(conn_id, stamper_xid);
+        // A VERSIONED queue keeps the row of the key. The key is free again.
+        if let Some(keys) = self.inner.pending_queue_dedup.write().get_mut(&conn_id) {
+            keys.retain(|key| key.writer < stamper_xid);
+        }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut guard = self.inner.pending_tombstones.write();
