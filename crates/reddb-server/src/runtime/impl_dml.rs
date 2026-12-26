@@ -256,7 +256,10 @@ impl RedDBRuntime {
                     continue;
                 }
             }
-            for entity in manager.query_all(|_| true) {
+            for entity in manager
+                .rows(crate::storage::Versions::All)
+                .collect(|_| true)?
+            {
                 if let Some(hit) = check_entity(entity, &index.columns, &proposed_key)? {
                     return Ok(Some(hit));
                 }

@@ -944,7 +944,7 @@ impl RedDBRuntime {
         // Queue is preserved; subscription is removed with the contract below.
         let final_count = store
             .get_collection(&query.name)
-            .map(|manager| count_rows(&manager))
+            .map(|manager| manager.count() as u64)
             .unwrap_or(0);
         crate::runtime::mutation::emit_collection_dropped_event_for_collection(
             self,
@@ -2029,7 +2029,7 @@ impl RedDBRuntime {
         let max_rows = materialization_limit::max_materialized_rows(&self.inner.db.snapshot())?;
         let mut entities = Vec::new();
         let mut failure = None;
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             if snapshots.is_aborted(entity.xmin) {
                 return true;
             }
@@ -2574,7 +2574,7 @@ impl RedDBRuntime {
             let mut total_count = 0usize;
             let mut keyed_count = 0usize;
             let mut growth_bytes = 0u64;
-            manager.for_each_entity(|e| {
+            manager.resident_rows().each(|e| {
                 total_count += 1;
                 let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
                 let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns, is_document));
@@ -2608,7 +2608,7 @@ impl RedDBRuntime {
                         method_kind,
                         total_count,
                         |visit| {
-                            manager.for_each_entity(|e| {
+                            manager.resident_rows().each(|e| {
                                 let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
                                 let v1 = col1.and_then(|c| {
                                     resolve_entity_col(e, c, &uuid_columns, is_document)
@@ -2643,28 +2643,16 @@ impl RedDBRuntime {
         let own_xids = self.own_transaction_xids();
         let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =
             Vec::new();
-        if backfill_from_backing {
-            manager
-                .try_for_each_entity(usize::MAX, |e| {
-                    if filter_unique_live
-                        && !snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids)
-                    {
-                        return true;
-                    }
-                    entity_fields.push((e.id, project_index_fields(e)));
-                    true
-                })
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        } else {
-            manager.for_each_entity(|e| {
-                if filter_unique_live
-                    && !snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids)
-                {
-                    return true;
-                }
+        let add = |e: &crate::storage::UnifiedEntity| {
+            if !filter_unique_live || snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids) {
                 entity_fields.push((e.id, project_index_fields(e)));
-                true
-            });
+            }
+            true
+        };
+        if uses_paged_provider {
+            manager.resident_rows().each(add);
+        } else {
+            manager.rows(crate::storage::Versions::All).each(add)?;
         }
 
         if filter_unique_live {
@@ -2680,7 +2668,8 @@ impl RedDBRuntime {
                 let mut seen = std::collections::HashMap::new();
                 let mut duplicate = None;
                 manager
-                    .try_scan_for_each(None, usize::MAX, |entity| {
+                    .rows(crate::storage::Versions::Latest)
+                    .each(|entity| {
                         if !snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids) {
                             return true;
                         }
@@ -2926,7 +2915,6 @@ impl RedDBRuntime {
             && (matches!(method_kind, super::index_store::IndexMethodKind::Hash)
                 || (matches!(method_kind, super::index_store::IndexMethodKind::BTree)
                     && !spec.columns.is_empty()));
-        let backfill_from_backing = manager.has_backing() && !uses_paged_provider;
         let project_replicated_fields =
             |e: &crate::storage::UnifiedEntity| -> Vec<(String, reddb_types::Value)> {
                 match &e.data {
@@ -2941,18 +2929,11 @@ impl RedDBRuntime {
             crate::storage::unified::EntityId,
             Vec<(String, reddb_types::Value)>,
         )> = Vec::new();
-        if backfill_from_backing {
-            manager
-                .try_for_each_entity(usize::MAX, |e| {
-                    entity_fields.push((e.id, project_replicated_fields(e)));
-                    true
-                })
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        } else if !uses_paged_provider {
-            manager.for_each_entity(|e| {
+        if !uses_paged_provider {
+            manager.rows(crate::storage::Versions::All).each(|e| {
                 entity_fields.push((e.id, project_replicated_fields(e)));
                 true
-            });
+            })?;
         }
         self.inner
             .index_store
@@ -3265,7 +3246,7 @@ impl RedDBRuntime {
         } else {
             // One row at a time: a copy of all of them may not fit in memory
             // either, and TRUNCATE is what helps a server at its limit.
-            manager.for_each_entity(|entity| {
+            manager.resident_rows().each(|entity| {
                 ids.push(entity.id);
                 true
             });
@@ -3303,7 +3284,7 @@ impl RedDBRuntime {
         // Queue is preserved; subscription is removed with the contract below.
         let final_count = store
             .get_collection(name)
-            .map(|manager| count_rows(&manager))
+            .map(|manager| manager.count() as u64)
             .unwrap_or(0);
         crate::runtime::mutation::emit_collection_dropped_event_for_collection(
             self,
@@ -3384,15 +3365,6 @@ pub(crate) fn is_system_schema_name(name: &str) -> bool {
 }
 
 /// The rows in memory, without a copy: DROP helps a server at its limit.
-fn count_rows(manager: &crate::storage::SegmentManager) -> u64 {
-    let mut rows = 0;
-    manager.for_each_entity(|_| {
-        rows += 1;
-        true
-    });
-    rows
-}
-
 fn entity_index_fields(data: &EntityData) -> Vec<(String, Value)> {
     match data {
         EntityData::Row(row) => {

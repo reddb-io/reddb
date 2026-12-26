@@ -348,7 +348,7 @@ fn plan_contexts(
         };
         let mut images: [HashMap<u64, Image>; 3] = Default::default();
         let mut visible = Vec::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             if contexts
                 .iter()
                 .any(|context| snapshot_sees_entity(context, entity))
@@ -730,7 +730,7 @@ pub(super) fn stage_end(
 ) -> RedDBResult<()> {
     for collection in [vc::CONFLICTS, vc::MERGE_STATE] {
         if let Some(manager) = store.get_collection(collection) {
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 if entity.data.as_row().is_some_and(|row| {
                     row_text(
                         row,
@@ -759,7 +759,7 @@ pub(super) fn metadata_row(
 ) -> RedDBResult<Option<RowData>> {
     let mut result = None;
     if let Some(manager) = store.get_collection(collection) {
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             if let Some(row) = entity
                 .data
                 .as_row()

@@ -23,7 +23,7 @@ fn for_each_index_row(
 ) -> RedDBResult<()> {
     let schema = manager.column_schema();
     let mut failure = None;
-    manager.try_for_each_entity(read_bytes_max, |entity| {
+    manager.rows(crate::storage::Versions::All).at_most_bytes(read_bytes_max).each(|entity| {
         if !matches!(
             entity.kind,
             crate::storage::EntityKind::TableRow { .. }
@@ -709,69 +709,74 @@ impl RedDBRuntime {
         >::new();
         let mut retained_bytes = 0usize;
         let mut failure = None;
-        manager.try_for_each_entity(read_bytes_max, |entity| {
-            if crate::storage::unified::memory_size::entity_bytes(entity) > read_bytes_max {
-                failure = Some(RedDBError::InvalidOperation(
-                    "index descriptor exceeds the reserved restoration workspace".into(),
-                ));
-                return false;
-            }
-            // A short delimited string can expand to many owned column names.
-            // Bound that expansion before collecting the descriptor's Vec.
-            if let crate::storage::EntityData::Row(row) = &entity.data {
-                if let Some(reddb_types::Value::Text(columns)) = row.get_field("columns") {
-                    let expanded = columns
-                        .split('\u{1f}')
-                        .filter(|part| !part.is_empty())
-                        .map(|column| column.len().saturating_add(64))
-                        .fold(0usize, usize::saturating_add);
-                    if expanded > read_bytes_max {
-                        failure = Some(RedDBError::InvalidOperation(
+        manager
+            .rows(crate::storage::Versions::All)
+            .at_most_bytes(read_bytes_max)
+            .each(|entity| {
+                if crate::storage::unified::memory_size::entity_bytes(entity) > read_bytes_max {
+                    failure = Some(RedDBError::InvalidOperation(
+                        "index descriptor exceeds the reserved restoration workspace".into(),
+                    ));
+                    return false;
+                }
+                // A short delimited string can expand to many owned column names.
+                // Bound that expansion before collecting the descriptor's Vec.
+                if let crate::storage::EntityData::Row(row) = &entity.data {
+                    if let Some(reddb_types::Value::Text(columns)) = row.get_field("columns") {
+                        let expanded = columns
+                            .split('\u{1f}')
+                            .filter(|part| !part.is_empty())
+                            .map(|column| column.len().saturating_add(64))
+                            .fold(0usize, usize::saturating_add);
+                        if expanded > read_bytes_max {
+                            failure = Some(RedDBError::InvalidOperation(
                             "index descriptor columns exceed the reserved restoration workspace"
                                 .into(),
                         ));
-                        return false;
+                            return false;
+                        }
                     }
                 }
-            }
-            let Some((key, descriptor)) = index_descriptor(entity) else {
-                return true;
-            };
-            if latest
-                .get(&key)
-                .is_some_and(|(id, _)| *id >= entity.id.raw())
-            {
-                return true;
-            }
-            let descriptor_bytes =
-                |key: &(String, String), index: &Option<super::index_store::RegisteredIndex>| {
-                    256usize
-                        .saturating_add(key.0.len())
-                        .saturating_add(key.1.len())
-                        .saturating_add(index.as_ref().map_or(0, |index| {
-                            index.name.len()
-                                + index.collection.len()
-                                + index
-                                    .columns
-                                    .iter()
-                                    .map(|column| column.len() + 64)
-                                    .sum::<usize>()
-                        }))
+                let Some((key, descriptor)) = index_descriptor(entity) else {
+                    return true;
                 };
-            let before = latest
-                .get(&key)
-                .map_or(0, |(_, index)| descriptor_bytes(&key, index));
-            let after = descriptor_bytes(&key, &descriptor);
-            retained_bytes = retained_bytes.saturating_sub(before).saturating_add(after);
-            if retained_bytes > read_bytes_max {
-                failure = Some(RedDBError::InvalidOperation(
-                    "index descriptor registry exceeds the reserved restoration workspace".into(),
-                ));
-                return false;
-            }
-            latest.insert(key, (entity.id.raw(), descriptor));
-            true
-        })?;
+                if latest
+                    .get(&key)
+                    .is_some_and(|(id, _)| *id >= entity.id.raw())
+                {
+                    return true;
+                }
+                let descriptor_bytes =
+                    |key: &(String, String),
+                     index: &Option<super::index_store::RegisteredIndex>| {
+                        256usize
+                            .saturating_add(key.0.len())
+                            .saturating_add(key.1.len())
+                            .saturating_add(index.as_ref().map_or(0, |index| {
+                                index.name.len()
+                                    + index.collection.len()
+                                    + index
+                                        .columns
+                                        .iter()
+                                        .map(|column| column.len() + 64)
+                                        .sum::<usize>()
+                            }))
+                    };
+                let before = latest
+                    .get(&key)
+                    .map_or(0, |(_, index)| descriptor_bytes(&key, index));
+                let after = descriptor_bytes(&key, &descriptor);
+                retained_bytes = retained_bytes.saturating_sub(before).saturating_add(after);
+                if retained_bytes > read_bytes_max {
+                    failure = Some(RedDBError::InvalidOperation(
+                        "index descriptor registry exceeds the reserved restoration workspace"
+                            .into(),
+                    ));
+                    return false;
+                }
+                latest.insert(key, (entity.id.raw(), descriptor));
+                true
+            })?;
         if let Some(error) = failure {
             return Err(error);
         }

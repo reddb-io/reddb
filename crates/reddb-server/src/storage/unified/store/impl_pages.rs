@@ -920,42 +920,44 @@ impl UnifiedStore {
         let mut matched = 0;
         let mut builder = None;
         let mut failure = None;
-        manager.for_each_entity_with_metadata_in_id_order(|entity, metadata| {
-            let Some(value) = encode(entity, metadata) else {
-                return true;
-            };
-            let record = (entity.id.raw().to_be_bytes().to_vec(), value);
-            let result = (|| {
-                if builder.is_none() {
-                    if let Some(cursor) = cursor.as_mut() {
-                        if cursor
-                            .next()
-                            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-                            .as_ref()
-                            == Some(&record)
-                        {
-                            matched += 1;
-                            return Ok(());
+        manager
+            .resident_rows()
+            .each_with_metadata_in_id_order(|entity, metadata| {
+                let Some(value) = encode(entity, metadata) else {
+                    return true;
+                };
+                let record = (entity.id.raw().to_be_bytes().to_vec(), value);
+                let result = (|| {
+                    if builder.is_none() {
+                        if let Some(cursor) = cursor.as_mut() {
+                            if cursor
+                                .next()
+                                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+                                .as_ref()
+                                == Some(&record)
+                            {
+                                matched += 1;
+                                return Ok(());
+                            }
                         }
+                        let mut replacement =
+                            CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
+                        if let Some(previous) = previous {
+                            replacement.copy_prefix(previous, matched)?;
+                        }
+                        builder = Some(replacement);
                     }
-                    let mut replacement =
-                        CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
-                    if let Some(previous) = previous {
-                        replacement.copy_prefix(previous, matched)?;
-                    }
-                    builder = Some(replacement);
+                    builder
+                        .as_mut()
+                        .expect("replacement initialized")
+                        .push(record)
+                })();
+                if let Err(error) = result {
+                    failure = Some(error);
+                    return false;
                 }
-                builder
-                    .as_mut()
-                    .expect("replacement initialized")
-                    .push(record)
-            })();
-            if let Err(error) = result {
-                failure = Some(error);
-                return false;
-            }
-            true
-        });
+                true
+            });
         if let Some(error) = failure {
             return Err(error);
         }
@@ -1182,7 +1184,7 @@ impl UnifiedStore {
                         // The publication fence excludes concurrent header mutations.
                         if publishes_rows {
                             for manager in collections.values() {
-                                manager.for_each_entity(|entity| {
+                                manager.resident_rows().each(|entity| {
                                     high = high.max(entity.max_transaction_id());
                                     true
                                 });
@@ -6944,7 +6946,9 @@ mod checkpoint_work_tests {
                 store
                     .get_collection("red.index.registry")
                     .unwrap()
-                    .try_for_each_entity(4 * 1024 * 1024, |entity| {
+                    .rows(crate::storage::Versions::All)
+                    .at_most_bytes(4 * 1024 * 1024)
+                    .each(|entity| {
                         if entity.data.as_row().and_then(|r| r.get_field("name"))
                             == Some(&Value::text("legacy_only"))
                         {

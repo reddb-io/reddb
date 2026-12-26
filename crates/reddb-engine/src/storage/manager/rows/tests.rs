@@ -119,6 +119,55 @@ fn ordered_overlay_visits_each_surviving_id_with_its_own_metadata() {
 }
 
 #[test]
+fn a_physical_cursor_freezes_the_overlay_and_metadata_before_the_first_read() {
+    let manager = collection(true, vec![row(1, 10), row(2, 20), row(3, 30)]);
+    manager.update(row(2, 21)).unwrap();
+    manager.set_metadata(EntityId::new(2), marker(21)).unwrap();
+    assert!(manager.delete(EntityId::new(3)).unwrap());
+    manager.insert(row(4, 40)).unwrap();
+    let cursor = manager.try_paged_physical_cursor().unwrap().unwrap();
+    manager.update(row(2, 22)).unwrap();
+    manager.set_metadata(EntityId::new(2), marker(22)).unwrap();
+    assert!(manager.delete(EntityId::new(4)).unwrap());
+    manager.insert(row(5, 50)).unwrap();
+    let frozen = cursor
+        .map(|entry| {
+            let (row, metadata) = entry.unwrap();
+            let ts = row.data.as_row().unwrap().get_field("ts").cloned();
+            let marker = metadata.and_then(|m| m.get("marker").cloned());
+            (row.id.raw(), ts, marker)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        frozen,
+        [
+            (1, Some(Value::Integer(10)), Some(MetadataValue::Int(1))),
+            (2, Some(Value::Integer(21)), Some(MetadataValue::Int(21))),
+            (4, Some(Value::Integer(40)), None),
+        ]
+    );
+    let mut current = Vec::new();
+    manager
+        .rows(Versions::All)
+        .in_id_order()
+        .each_with_metadata(|row, metadata| {
+            let ts = row.data.as_row().unwrap().get_field("ts").cloned();
+            let marker = metadata.and_then(|m| m.get("marker")).cloned();
+            current.push((row.id.raw(), ts, marker));
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        current,
+        [
+            (1, Some(Value::Integer(10)), Some(MetadataValue::Int(1))),
+            (2, Some(Value::Integer(22)), Some(MetadataValue::Int(22))),
+            (5, Some(Value::Integer(50)), None),
+        ]
+    );
+}
+
+#[test]
 fn snapshot_latest_and_physical_reads_distinguish_versions_and_moderation() {
     let ctx = SnapshotContext {
         branch: None,
@@ -147,6 +196,15 @@ fn snapshot_latest_and_physical_reads_distinguish_versions_and_moderation() {
         assert_eq!(ids(manager.rows(Versions::VisibleTo(&ctx))), [1]);
         assert_eq!(ids(manager.rows(Versions::Latest)), [3]);
         assert_eq!(ids(manager.rows(Versions::All)), [1, 2, 3]);
+        let physical = manager.resident_rows().collect(|_| true);
+        assert_eq!(physical.len(), if paged { 1 } else { 3 });
+        let visible = manager
+            .resident_rows()
+            .collect_visible(Some(&ctx), |_| true);
+        assert_eq!(visible.len(), usize::from(!paged));
+        if let Some(row) = visible.first() {
+            assert_eq!(row.id.raw(), 1);
+        }
     }
 }
 

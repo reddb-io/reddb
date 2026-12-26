@@ -802,7 +802,7 @@ fn each_setting(
 fn stored_settings(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, Value>> {
     let mut settings = BTreeMap::<String, (u64, Value)>::new();
     if let Some(rows) = store.get_collection("red.config") {
-        rows.try_scan_for_each(None, usize::MAX, |entity| {
+        rows.rows(crate::storage::Versions::Latest).each(|entity| {
             let Some(row) = entity.data.as_row() else {
                 return true;
             };

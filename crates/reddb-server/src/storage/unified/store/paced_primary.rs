@@ -1673,7 +1673,7 @@ impl UnifiedStore {
         // Collect only resident EntityIds off-lock (8 bytes per dirty row)
         // instead of buffering all serialized row payloads in RAM.
         let mut resident_ids: Vec<EntityId> = Vec::new();
-        candidate.manager.for_each_entity(|entity| {
+        candidate.manager.resident_rows().each(|entity| {
             resident_ids.push(entity.id);
             true
         });

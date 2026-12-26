@@ -144,6 +144,7 @@ pub use memory_pools::{
     MEMORY_POOL_COUNT,
 };
 pub use profile::{DeployProfile, StorageDeployPreset, StoragePackaging, StorageProfileSelection};
+pub use unified::manager::{ResidentRows, Rows, Versions};
 pub use unified::RedDB;
 
 // =============================================================================

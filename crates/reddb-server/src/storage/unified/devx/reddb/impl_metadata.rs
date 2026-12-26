@@ -406,64 +406,56 @@ impl RedDB {
     /// Clone only the selected value. Legacy positional rows without an
     /// indexed key use their collection schema in the borrowed fallback scan.
     pub fn get_kv(&self, collection: &str, key: &str) -> Option<(Value, EntityId)> {
-        if UnifiedStore::canonical_collection(collection) == "red.config" {
-            let entity = self.store.try_get_config_entity(key).ok().flatten()?;
+        self.try_get_kv(collection, key).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read key-value pair");
+            None
+        })
+    }
+
+    pub fn try_get_kv(
+        &self,
+        collection: &str,
+        key: &str,
+    ) -> Result<Option<(Value, EntityId)>, crate::storage::StoreError> {
+        let project = |entity: &UnifiedEntity| {
             let value = entity
                 .data
                 .as_row()
                 .and_then(|row| row.get_field("value"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            return Some((value, entity.id));
+            (value, entity.id)
+        };
+        if UnifiedStore::canonical_collection(collection) == "red.config" {
+            return Ok(self.store.try_get_config_entity(key)?.as_ref().map(project));
         }
-        let manager = self.store.get_collection(collection)?;
-        if let Some(value) = manager.project_key_entity(key, None, false, |entity| {
-            (
-                entity
-                    .data
-                    .as_row()
-                    .and_then(|row| row.get_field("value"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                entity.id,
-            )
-        }) {
-            return Some(value);
+        let Some(manager) = self.store.get_collection(collection) else {
+            return Ok(None);
+        };
+        let indexed = {
+            let _publication = manager
+                .has_backing()
+                .then(|| self.store.vault_publication_lock.lock());
+            manager.try_project_key_entity(key, None, true, usize::MAX, project)?
+        };
+        if indexed.is_some()
+            || !manager
+                .column_schema()
+                .is_some_and(|columns| columns.iter().any(|name| name == "key"))
+        {
+            return Ok(indexed);
         }
-        let columns = manager.column_schema();
-        let key_index = columns
-            .as_ref()
-            .and_then(|names| names.iter().position(|name| name == "key"));
-        let value_index = columns
-            .as_ref()
-            .and_then(|names| names.iter().position(|name| name == "value"));
         let mut found = None;
-        manager.for_each_entity(|entity| {
-            let EntityData::Row(row) = &entity.data else {
-                return true;
-            };
-            let legacy = row.named.is_none() && row.schema.is_none();
-            let stored_key = row.get_field("key").or_else(|| {
-                if legacy {
-                    key_index.and_then(|index| row.columns.get(index))
-                } else {
-                    None
+        manager.rows(crate::storage::unified::manager::Versions::Latest).each(|entity| {
+            if let Some(row) = entity.data.as_row() {
+                if row.named.is_none() && matches!(row.get_field("key"), Some(Value::Text(stored)) if stored.as_ref() == key) {
+                    found = Some(project(entity));
+                    return false;
                 }
-            });
-            if matches!(stored_key, Some(Value::Text(stored)) if stored.as_ref() == key) {
-                let value = row.get_field("value").or_else(|| {
-                    if legacy {
-                        value_index.and_then(|index| row.columns.get(index))
-                    } else {
-                        None
-                    }
-                });
-                found = Some((value.cloned().unwrap_or(Value::Null), entity.id));
-                return false;
             }
             true
-        });
-        found
+        })?;
+        Ok(found)
     }
 
     /// Delete a key-value pair by key, returning whether it was found and removed
@@ -472,13 +464,15 @@ impl RedDB {
         collection: &str,
         key: &str,
     ) -> Result<bool, super::super::error::DevXError> {
-        let Some((_, id)) = self.get_kv(collection, key) else {
+        let Some((_, id)) = self
+            .try_get_kv(collection, key)
+            .map_err(|err| super::super::error::DevXError::Storage(err.to_string()))?
+        else {
             return Ok(false);
         };
         self.store
             .delete(collection, id)
-            .map_err(|err| super::super::error::DevXError::Storage(format!("{err:?}")))?;
-        Ok(true)
+            .map_err(|err| super::super::error::DevXError::Storage(err.to_string()))
     }
 
     /// Older allocation fences could publish the new header while all native

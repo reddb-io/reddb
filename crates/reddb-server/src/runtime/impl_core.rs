@@ -1990,7 +1990,8 @@ impl RedDBRuntime {
                 // before the last restart was missing from this listing while
                 // the engine still applied it.
                 manager
-                    .try_scan_for_each(None, usize::MAX, |entity| {
+                    .rows(crate::storage::Versions::Latest)
+                    .each(|entity| {
                         let EntityData::Row(ref row) = entity.data else {
                             return true;
                         };

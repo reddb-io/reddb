@@ -228,7 +228,7 @@ pub(super) fn stored_entities(
     filter: impl Fn(&UnifiedEntity) -> bool,
 ) -> RedDBResult<Vec<UnifiedEntity>> {
     let mut found = Vec::new();
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         if filter(entity) {
             found.push(entity.clone());
         }
@@ -245,7 +245,7 @@ fn discover_queue_dlqs(store: &UnifiedStore) -> RedDBResult<HashSet<String>> {
     };
 
     let mut dlqs = HashSet::new();
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         if let Some(row) = entity.data.as_row() {
             if row_text(row, "kind").as_deref() == Some("queue_config") {
                 dlqs.extend(row_text(row, "dlq"));

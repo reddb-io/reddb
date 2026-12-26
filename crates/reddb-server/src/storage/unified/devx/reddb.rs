@@ -321,12 +321,11 @@ impl Drop for RedDB {
     }
 }
 
-/// A cached HNSW index together with the entity count at build time.
-/// When the live entity count diverges the cache is considered stale and
-/// is rebuilt on the next query.
 pub(crate) struct CachedVectorIndex {
     pub index: Arc<RwLock<HnswIndex>>,
-    pub entity_count: usize,
+    pub dimension: usize,
+    pub revision: (u64, Vec<(u64, u64)>),
+    pub backing_revision: u64,
 }
 
 #[derive(Debug, Clone)]

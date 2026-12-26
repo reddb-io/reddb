@@ -1606,7 +1606,7 @@ impl RedDBRuntime {
         if on_branch {
             manager.for_each_entity(visit);
         } else {
-            manager.try_for_each_entity(usize::MAX, visit)?;
+            manager.rows(crate::storage::Versions::All).each(visit)?;
         }
         found.map_or(Ok(()), Err)
     }

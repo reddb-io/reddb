@@ -1,4 +1,6 @@
 use super::*;
+use crate::storage::unified::manager::Versions;
+use crate::storage::StoreError;
 
 pub(crate) struct NativeArtifactBuild {
     pub records: Vec<(NativeVectorArtifactSummary, Vec<u8>)>,
@@ -1202,179 +1204,151 @@ impl RedDB {
     /// back to an exact brute-force scan so that the overhead of building an
     /// index is avoided when it would not pay off.
     pub fn similar(&self, collection: &str, vector: &[f32], k: usize) -> Vec<SimilarResult> {
-        if self.store.get_collection(collection).is_none() {
-            return Vec::new();
-        }
-
-        // Try the HNSW fast path for collections with enough vectors.
-        if let Some(index) = self.get_or_build_hnsw_index(collection, vector.len()) {
-            let hnsw = index.read().unwrap_or_else(|e| e.into_inner());
-            let results = hnsw.search(vector, k);
-            let mapped = self.hnsw_results_to_similar(collection, &results);
-            if !mapped.is_empty() {
-                return mapped;
-            }
-        }
-
-        // Fallback: brute-force scan (small / mixed-type collections).
-        self.similar_brute_force(collection, vector, k)
+        self.try_similar(collection, vector, k)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read vectors");
+                Vec::new()
+            })
     }
 
-    /// Brute-force cosine similarity scan (exact results, O(n)).
-    fn similar_brute_force(
+    pub fn try_similar(
         &self,
         collection: &str,
         vector: &[f32],
         k: usize,
-    ) -> Vec<SimilarResult> {
-        let manager = match self.store.get_collection(collection) {
-            Some(m) => m,
-            None => return Vec::new(),
+    ) -> Result<Vec<SimilarResult>, StoreError> {
+        let Some(manager) = self.store.get_collection(collection) else {
+            return Ok(Vec::new());
         };
-
-        let entities = manager.query_all(|_| true);
-        let mut results: Vec<SimilarResult> = entities
-            .iter()
-            .filter_map(|e| {
-                let score = match &e.data {
-                    EntityData::Vector(v) => cosine_similarity(vector, &v.dense),
-                    _ => e
-                        .embeddings()
-                        .iter()
-                        .map(|emb| cosine_similarity(vector, &emb.vector))
-                        .fold(0.0f32, f32::max),
-                };
-                let distance = (1.0 - score).max(0.0);
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+        if let Some(index) = self.get_or_build_hnsw_index(collection, &manager, vector.len())? {
+            let hits = index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .search(vector, k);
+            for hit in hits {
+                let score = (1.0 - hit.distance).max(0.0);
                 if score > 0.0 {
-                    Some(SimilarResult {
-                        entity_id: e.id,
-                        score,
-                        distance,
-                        entity: e.clone(),
-                    })
-                } else {
-                    None
+                    let entity_id = EntityId::new(hit.id);
+                    if let Some(entity) = manager.try_get(entity_id, usize::MAX)? {
+                        if crate::storage::unified::SegmentManager::scan_entity_visible(
+                            None, &entity,
+                        ) {
+                            results.push(SimilarResult {
+                                entity_id,
+                                score,
+                                distance: hit.distance,
+                                entity,
+                            });
+                        }
+                    }
                 }
-            })
-            .collect();
+            }
+            if !results.is_empty() {
+                return Ok(results);
+            }
+        }
 
+        manager.rows(Versions::Latest).each(|entity| {
+            let score = match &entity.data {
+                EntityData::Vector(v) => cosine_similarity(vector, &v.dense),
+                _ => entity
+                    .embeddings()
+                    .iter()
+                    .map(|emb| cosine_similarity(vector, &emb.vector))
+                    .fold(0.0f32, f32::max),
+            };
+            if score > 0.0 {
+                results.push(SimilarResult {
+                    entity_id: entity.id,
+                    score,
+                    distance: (1.0 - score).max(0.0),
+                    entity: entity.clone(),
+                });
+            }
+            true
+        })?;
         results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         results.truncate(k);
-        results
+        Ok(results)
     }
 
-    /// Return (or lazily build) a per-collection HNSW index.
-    ///
-    /// Returns `None` when the collection has fewer than 100 dense vectors
-    /// (the brute-force path is cheaper for tiny collections) or when there
-    /// is a dimension mismatch with the query vector.
-    ///
-    /// The cached index is automatically invalidated when the live entity
-    /// count in the collection changes, so inserts and deletes are picked up
-    /// transparently without requiring explicit invalidation calls.
     fn get_or_build_hnsw_index(
         &self,
         collection: &str,
-        query_dim: usize,
-    ) -> Option<Arc<RwLock<HnswIndex>>> {
-        let manager = self.store.get_collection(collection)?;
-        let live_count = manager.count();
-
-        // Fast path: check if a fresh index already exists.
+        manager: &crate::storage::unified::SegmentManager,
+        dimension: usize,
+    ) -> Result<Option<Arc<RwLock<HnswIndex>>>, StoreError> {
+        const MIN_VECTORS_FOR_HNSW: usize = 100;
+        if manager.count() < MIN_VECTORS_FOR_HNSW || dimension == 0 {
+            return Ok(None);
+        }
+        let revision = manager.content_revision();
+        let backing_revision = manager.backing_revision();
+        let fresh = |cached: &&CachedVectorIndex| {
+            cached.dimension == dimension
+                && cached.revision == revision
+                && cached.backing_revision == backing_revision
+        };
         {
             let indexes = self
                 .vector_indexes
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = indexes.get(collection) {
-                if cached.entity_count == live_count {
-                    return Some(Arc::clone(&cached.index));
-                }
+            if let Some(cached) = indexes.get(collection).filter(fresh) {
+                return Ok(Some(Arc::clone(&cached.index)));
             }
         }
 
-        // Either no cached index exists or it is stale -- (re)build it.
-        let entities = manager.query_all(|_| true);
-
-        let vectors: Vec<(u64, Vec<f32>)> = entities
-            .iter()
-            .filter_map(|e| match &e.data {
-                EntityData::Vector(v) if !v.dense.is_empty() && v.dense.len() == query_dim => {
-                    Some((e.id.raw(), v.dense.clone()))
+        let mut vectors = Vec::new();
+        manager.rows(Versions::Latest).each(|entity| {
+            if let EntityData::Vector(v) = &entity.data {
+                if v.dense.len() == dimension {
+                    vectors.push((entity.id.raw(), v.dense.clone()));
                 }
-                _ => None,
-            })
-            .collect();
-
-        // Only build the HNSW index when there are enough vectors to justify it.
-        const MIN_VECTORS_FOR_HNSW: usize = 100;
+            }
+            true
+        })?;
         if vectors.len() < MIN_VECTORS_FOR_HNSW {
-            return None;
+            return Ok(None);
         }
-
-        // Build the HNSW index with cosine distance (matching the brute-force path).
         let config = crate::storage::engine::HnswConfig::with_m(16)
             .with_metric(crate::storage::engine::DistanceMetric::Cosine)
             .with_ef_construction(100)
             .with_ef_search(50);
-        let mut hnsw = HnswIndex::new(query_dim, config);
-
-        for (id, vec) in &vectors {
-            hnsw.insert_with_id(*id, vec.clone());
+        let mut hnsw = HnswIndex::new(dimension, config);
+        for (id, vector) in vectors {
+            hnsw.insert_with_id(id, vector);
         }
-
-        let index = Arc::new(RwLock::new(hnsw));
-
-        // Store in the cache (double-check pattern to avoid duplicate builds).
+        if manager.content_revision() != revision || manager.backing_revision() != backing_revision
+        {
+            return Ok(None);
+        }
         let mut indexes = self
             .vector_indexes
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        // Re-check under write lock: another thread may have built in the meantime.
-        if let Some(cached) = indexes.get(collection) {
-            if cached.entity_count == live_count {
-                return Some(Arc::clone(&cached.index));
-            }
+        if let Some(cached) = indexes.get(collection).filter(fresh) {
+            return Ok(Some(Arc::clone(&cached.index)));
         }
+        let index = Arc::new(RwLock::new(hnsw));
         indexes.insert(
             collection.to_string(),
             CachedVectorIndex {
                 index: Arc::clone(&index),
-                entity_count: live_count,
+                dimension,
+                revision,
+                backing_revision,
             },
         );
-        Some(index)
-    }
-
-    /// Convert HNSW `DistanceResult`s back to the DevX `SimilarResult` type.
-    fn hnsw_results_to_similar(
-        &self,
-        collection: &str,
-        results: &[crate::storage::engine::DistanceResult],
-    ) -> Vec<SimilarResult> {
-        results
-            .iter()
-            .filter_map(|dr| {
-                let entity_id = EntityId::new(dr.id);
-                let entity = self.store.get(collection, entity_id)?;
-                // Cosine distance = 1 - similarity.
-                let score = (1.0 - dr.distance).max(0.0);
-                if score > 0.0 {
-                    Some(SimilarResult {
-                        entity_id,
-                        score,
-                        distance: dr.distance,
-                        entity,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect()
+        Ok(Some(index))
     }
 
     /// Invalidate the cached HNSW index for a collection.

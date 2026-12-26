@@ -76,7 +76,7 @@ impl UnifiedStore {
             return Ok(0);
         };
         let mut keys = std::collections::HashSet::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let Some(row) = entity.data.as_row() else {
                 return true;
             };
@@ -125,7 +125,7 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(found);
         };
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let row = entity.data.as_row();
             if let Some(Value::Text(key)) = row.and_then(|row| row.get_field("key")) {
                 let key = canonical_key(key).unwrap_or(key).to_string();
@@ -239,7 +239,7 @@ impl UnifiedStore {
         let mut legacy = BTreeMap::<String, LegacySource>::new();
         let mut deletes = Vec::new();
         let mut invalid_legacy_key = None;
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let Some(row) = entity.data.as_row() else {
                 return true;
             };

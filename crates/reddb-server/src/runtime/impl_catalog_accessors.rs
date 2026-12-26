@@ -675,17 +675,20 @@ impl RedDBRuntime {
                 });
         }
         if entity.is_none() {
-            manager.try_for_each_entity(read_bytes, |candidate| {
-                if candidate.logical_id() == id
-                    && super::impl_core::entity_visible_with_context(Some(&snapshot), candidate)
-                    && entity.as_ref().is_none_or(|selected: &UnifiedEntity| {
-                        (candidate.xmin, candidate.id) > (selected.xmin, selected.id)
-                    })
-                {
-                    entity = Some(candidate.clone());
-                }
-                true
-            })?;
+            manager
+                .rows(crate::storage::Versions::All)
+                .at_most_bytes(read_bytes)
+                .each(|candidate| {
+                    if candidate.logical_id() == id
+                        && super::impl_core::entity_visible_with_context(Some(&snapshot), candidate)
+                        && entity.as_ref().is_none_or(|selected: &UnifiedEntity| {
+                            (candidate.xmin, candidate.id) > (selected.xmin, selected.id)
+                        })
+                    {
+                        entity = Some(candidate.clone());
+                    }
+                    true
+                })?;
         }
         manager.restore_owned_row_schemas(entity.iter_mut());
         let entity = match entity {

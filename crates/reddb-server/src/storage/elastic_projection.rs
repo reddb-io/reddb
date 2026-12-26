@@ -700,6 +700,7 @@ type TestChange = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestHooks {
+    during_build: Mutex<Option<TestChange>>,
     /// Runs once, after the next repair read the change list and before it
     /// reads the rows.
     change_after_cut: Mutex<Option<TestChange>>,
@@ -1051,7 +1052,7 @@ impl ElasticSqlProjectionCache {
                 };
                 let captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
                 let current_revisions = manager.checkpoint_revisions();
-                let current_removed = sorted_dedup_removed(manager);
+                let current_removed = view.removed_identities();
 
                 let existing = {
                     let mut state = self.state.lock();
@@ -1267,9 +1268,34 @@ impl ElasticSqlProjectionCache {
                     return Ok(None);
                 };
                 let build_started = Instant::now();
-                let built = manager.try_with_pinned_backing(|view| {
-                    self.build_generation_pinned(manager, view, &key, request, hides_later_changes)
-                })?;
+                let built = manager.try_walk_pinned_backing(
+                    |view| {
+                        if view.backing_revision() != target_cut.backing_revision {
+                            return Ok(None);
+                        }
+                        Ok(Some((
+                            self.clock.fetch_add(1, Ordering::SeqCst),
+                            manager.checkpoint_revisions(),
+                        )))
+                    },
+                    |view, start| {
+                        let result = self.build_generation_pinned(
+                            manager,
+                            view,
+                            &key,
+                            request,
+                            hides_later_changes,
+                            start,
+                        )?;
+                        if !view.is_installed() {
+                            if let Ok(generation) = result {
+                                self.retire_generation(generation);
+                            }
+                            return Ok(Err(FallbackReason::RacedMutation));
+                        }
+                        Ok(result)
+                    },
+                )?;
                 self.last_build_us.store(
                     build_started.elapsed().as_micros() as u64,
                     Ordering::Relaxed,
@@ -1402,6 +1428,7 @@ impl ElasticSqlProjectionCache {
         key: &SqlProjectionKey,
         request: &ElasticProjectionRequest<'_>,
         hides_later_changes: bool,
+        start: (u64, Vec<(u64, u64)>),
     ) -> Result<Result<Arc<SqlProjectionGeneration>, FallbackReason>, StoreError> {
         let Some(sealed_image) = view.source().sealed_primary_image() else {
             return Ok(Err(FallbackReason::NoSealedImage));
@@ -1416,12 +1443,12 @@ impl ElasticSqlProjectionCache {
         let boundary = key.boundary_tag();
         let limit_bytes = view.read_bytes_max();
 
-        // Capture overlay journal & physical-removal watermarks BEFORE scanning
-        // so any concurrent mutation or MVCC GC deletion during build is caught
-        // and reconciled deterministically.
-        let mut captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
-        let mut revisions_cur = manager.checkpoint_revisions();
-        let mut removed_cur = sorted_dedup_removed(manager);
+        let (mut captured_at, mut revisions_cur) = start;
+        let mut removed_cur = view.removed_identities();
+        #[cfg(test)]
+        if let Some(check) = self.test_hooks.during_build.lock().take() {
+            check();
+        }
 
         // Pre-charge base tiles before scanning.
         let expected_base_rows = usize::try_from(view.total_entities()).unwrap_or(usize::MAX);
@@ -1596,57 +1623,63 @@ impl ElasticSqlProjectionCache {
                 }
                 return Ok(Err(FallbackReason::RacedMutation));
             }
-            for id in delta_ids {
-                let raw_id = id.raw();
-                if let Some((tile_idx, slot)) = locate_slot_in_mut_tiles(
-                    &base_tiles_mut,
-                    &base_tile_max_ids,
-                    base_row_count,
-                    raw_id,
-                ) {
-                    let Some(patched) = resolve_repaired_base_row(
-                        view,
-                        id,
-                        limit_bytes,
-                        request,
-                        &mut text_dict,
-                        &mut all_agg_values_int,
-                    )?
-                    else {
-                        for tile in base_tiles_mut {
-                            self.pool.retire_mut(tile);
-                        }
-                        return Ok(Err(FallbackReason::UnsupportedValue));
-                    };
-                    write_tile_row_at(&mut base_tiles_mut[tile_idx], slot, &patched);
-                } else {
-                    let mut row_opt: Option<CompactProjRow> = None;
-                    let mut row_unsupported = false;
-                    let _ = view.visit_resident(id, limit_bytes, |entity| {
-                        match compact_row_from_entity(
-                            entity,
+            let repaired = manager.try_with_pinned_backing(|current| {
+                if current.backing_revision() != view.backing_revision() {
+                    return Ok(Err(FallbackReason::RacedMutation));
+                }
+                for id in delta_ids {
+                    let raw_id = id.raw();
+                    if let Some((tile_idx, slot)) = locate_slot_in_mut_tiles(
+                        &base_tiles_mut,
+                        &base_tile_max_ids,
+                        base_row_count,
+                        raw_id,
+                    ) {
+                        let Some(patched) = resolve_repaired_base_row(
+                            current,
+                            id,
+                            limit_bytes,
                             request,
                             &mut text_dict,
                             &mut all_agg_values_int,
-                        ) {
-                            Some(row) => row_opt = Some(row),
-                            None => row_unsupported = true,
-                        }
-                        true
-                    })?;
-                    if row_unsupported {
-                        for tile in base_tiles_mut {
-                            self.pool.retire_mut(tile);
-                        }
-                        return Ok(Err(FallbackReason::UnsupportedValue));
-                    }
-                    if let Some(row) = row_opt {
-                        overlay_rows.insert(raw_id, row);
+                        )?
+                        else {
+                            return Ok(Err(FallbackReason::UnsupportedValue));
+                        };
+                        write_tile_row_at(&mut base_tiles_mut[tile_idx], slot, &patched);
                     } else {
-                        overlay_rows.remove(&raw_id);
+                        let mut row_opt: Option<CompactProjRow> = None;
+                        let mut row_unsupported = false;
+                        let _ = current.visit_resident(id, limit_bytes, |entity| {
+                            match compact_row_from_entity(
+                                entity,
+                                request,
+                                &mut text_dict,
+                                &mut all_agg_values_int,
+                            ) {
+                                Some(row) => row_opt = Some(row),
+                                None => row_unsupported = true,
+                            }
+                            true
+                        })?;
+                        if row_unsupported {
+                            return Ok(Err(FallbackReason::UnsupportedValue));
+                        }
+                        if let Some(row) = row_opt {
+                            overlay_rows.insert(raw_id, row);
+                        } else {
+                            overlay_rows.remove(&raw_id);
+                        }
                     }
+                    catchup_rows_total += 1;
                 }
-                catchup_rows_total += 1;
+                Ok(Ok(()))
+            })?;
+            if let Err(reason) = repaired.unwrap_or(Err(FallbackReason::BackingUnpinned)) {
+                for tile in base_tiles_mut {
+                    self.pool.retire_mut(tile);
+                }
+                return Ok(Err(reason));
             }
             captured_at = target_captured_at;
             revisions_cur = target_revisions;
@@ -1923,7 +1956,7 @@ impl ElasticSqlProjectionCache {
         // new generation keeps the cut from before it, the next query applies it.
         if !hides_later_changes
             && (manager.checkpoint_revisions() != expected_revisions
-                || sorted_dedup_removed(manager).as_slice() != expected_removed)
+                || view.removed_identities().as_slice() != expected_removed)
         {
             retire_newly_allocated_base_tiles(&self.pool, &prev.base_tiles, new_base_tiles);
             if !Arc::ptr_eq_tile_slices(&prev.overlay_tiles, &new_overlay_tiles) {
@@ -2973,7 +3006,19 @@ mod tests {
         assert_eq!(stats1.builds, 0);
 
         // Query 2: builds clean projection from pinned base.
+        let cache = rt
+            .memory_accounting()
+            .initialized_sql_projections()
+            .unwrap();
+        let building = Arc::clone(&manager);
+        *cache.test_hooks.during_build.lock() = Some(Box::new(move || {
+            assert!(!building.backing_is_free());
+            assert!(building
+                .reserve_backing(std::time::Duration::ZERO)
+                .is_some());
+        }));
         let run2 = run_group_agg_map(&rt, sql);
+        assert!(cache.test_hooks.during_build.lock().is_none());
         assert_eq!(run2, oracle_initial);
         let stats2 = rt
             .memory_accounting()

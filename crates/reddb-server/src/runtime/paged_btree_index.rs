@@ -5464,7 +5464,7 @@ impl RedDBRuntime {
                 overlay.remove(removed);
             }
             let mut key = [0; SECONDARY_KEY_BYTES_MAX];
-            manager.for_each_entity(|entity| {
+            manager.resident_rows().each(|entity| {
                 match projection.project(entity, &mut key) {
                     Ok(Some(length)) => overlay.insert(key[..length].to_vec(), entity.id),
                     Ok(None) => overlay.remove(entity.id),

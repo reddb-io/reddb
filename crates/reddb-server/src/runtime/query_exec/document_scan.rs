@@ -351,7 +351,7 @@ fn resident_contractless_sample_is_rdoc_document(manager: &SegmentManager) -> bo
         return is_doc;
     }
     let mut is_doc = false;
-    manager.scan_for_each(None, |entity| {
+    manager.resident_rows().each_visible(None, |entity| {
         is_doc = matches!(
             borrow_resident_document_envelope(entity),
             ResidentDocBorrow::Document(_)
@@ -2175,7 +2175,8 @@ fn execute_borrowed_document_select_core(
             let mut abort_err: Option<RedDBError> = None;
             let mut scanned = 0u32;
 
-            manager.scan_for_each(snapshot, |entity| {
+            let read_versions = crate::storage::Versions::from(snapshot);
+            manager.rows(read_versions).each(|entity| {
                 if records.len() >= limit {
                     return false;
                 }
@@ -2207,7 +2208,7 @@ fn execute_borrowed_document_select_core(
                         false
                     }
                 }
-            });
+            })?;
 
             if !manager.has_backing() {
                 if let Some(err) = abort_err {
@@ -3263,7 +3264,8 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             let mut bail = false;
             let mut abort_err: Option<RedDBError> = None;
 
-            manager.scan_for_each(snapshot, |entity| {
+            let read_versions = crate::storage::Versions::from(snapshot);
+            manager.rows(read_versions).each(|entity| {
                 if budget_active {
                     if let Err(err) = crate::runtime::function_budget::charge(1) {
                         abort_err = Some(err);
@@ -3288,7 +3290,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                         false
                     }
                 }
-            });
+            })?;
 
             if !manager.has_backing() {
                 if let Some(err) = abort_err {

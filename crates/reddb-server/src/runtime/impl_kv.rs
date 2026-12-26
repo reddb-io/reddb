@@ -1439,7 +1439,7 @@ impl<'a> KvAtomicOps<'a> {
             // do this on demand, never by materializing the collection at boot.
             let mut keys = std::collections::BTreeSet::new();
             super::function_budget::try_scan(
-                |visit| manager.try_for_each_entity(usize::MAX, visit),
+                |visit| manager.rows(crate::storage::Versions::All).each(visit),
                 |entity| {
                     if let Some(Value::Text(key)) =
                         entity.data.as_row().and_then(|row| row.get_field("key"))
@@ -1796,7 +1796,11 @@ impl<'a> KvAtomicOps<'a> {
             let mut entries: std::collections::BTreeMap<String, crate::storage::UnifiedEntity> =
                 std::collections::BTreeMap::new();
             super::function_budget::try_scan(
-                |visit| manager.try_scan_for_each(Some(&snapshot), usize::MAX, visit),
+                |visit| {
+                    manager
+                        .rows(crate::storage::Versions::VisibleTo(&snapshot))
+                        .each(visit)
+                },
                 |entity| {
                     let Some(reddb_types::Value::Text(key)) =
                         entity.data.as_row().and_then(|row| row.get_field("key"))

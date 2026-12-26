@@ -479,7 +479,7 @@ pub(super) fn subject_rows_store(
         }
     }
     let deliveries = super::queue_transactions::Deliveries::current(store);
-    manager.for_each_entity(|entity| {
+    manager.resident_rows().each(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
@@ -547,7 +547,7 @@ pub(super) fn delivery_rows_store(
         }
     }
     let deliveries = super::queue_transactions::Deliveries::current(store);
-    manager.for_each_entity(|entity| {
+    manager.resident_rows().each(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
@@ -623,7 +623,7 @@ pub(super) fn deadline_rows(
         }
     }
     let deliveries = super::queue_transactions::Deliveries::current(store.as_ref());
-    manager.for_each_entity(|entity| {
+    manager.resident_rows().each(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
@@ -683,9 +683,15 @@ pub(super) fn dedup_rows(
     let index = store.secondary_index(META_COLLECTION, name, &identity(definition));
     if manager.backing_root_page().is_some() && index.is_none() {
         if dedup_key.is_some() {
-            manager.try_scan_for_each(snapshot.as_ref(), read_limit(&manager), &mut visit)?;
+            manager
+                .rows(crate::storage::Versions::from(snapshot.as_ref()))
+                .at_most_bytes(read_limit(&manager))
+                .each(&mut visit)?;
         } else {
-            manager.try_for_each_entity(read_limit(&manager), &mut visit)?;
+            manager
+                .rows(crate::storage::Versions::All)
+                .at_most_bytes(read_limit(&manager))
+                .each(&mut visit)?;
         }
         return Ok(out);
     }
@@ -813,14 +819,16 @@ pub(super) fn capacity_reached(
             }
         }
     }
-    manager.scan_for_each(snapshot.as_ref(), |entity| {
-        if matches!(entity.kind, EntityKind::QueueMessage { .. })
-            && matches!(entity.data, EntityData::QueueMessage(_))
-        {
-            count += 1;
-        }
-        count < limit
-    });
+    manager
+        .resident_rows()
+        .each_visible(snapshot.as_ref(), |entity| {
+            if matches!(entity.kind, EntityKind::QueueMessage { .. })
+                && matches!(entity.data, EntityData::QueueMessage(_))
+            {
+                count += 1;
+            }
+            count < limit
+        });
     Ok(Some(count >= limit))
 }
 
@@ -859,15 +867,17 @@ pub(super) fn ordered_messages(
             out.push((id, position, entity.xmax));
         }
     }
-    manager.scan_for_each(snapshot.as_ref(), |entity| {
-        let EntityKind::QueueMessage { position, .. } = entity.kind else {
-            return true;
-        };
-        if matches!(entity.data, EntityData::QueueMessage(ref data) if !data.acked) {
-            out.push((entity.id, position, entity.xmax));
-        }
-        true
-    });
+    manager
+        .resident_rows()
+        .each_visible(snapshot.as_ref(), |entity| {
+            let EntityKind::QueueMessage { position, .. } = entity.kind else {
+                return true;
+            };
+            if matches!(entity.data, EntityData::QueueMessage(ref data) if !data.acked) {
+                out.push((entity.id, position, entity.xmax));
+            }
+            true
+        });
     out.sort_unstable_by_key(|(id, position, _)| (*position, id.raw()));
     out.dedup_by_key(|(id, _, _)| *id);
     Ok(Some(out))
@@ -892,20 +902,22 @@ pub(super) fn position_boundary(
     };
     let snapshot = super::impl_core::capture_current_snapshot();
     let mut boundary = None;
-    manager.scan_for_each(snapshot.as_ref(), |entity| {
-        if let EntityKind::QueueMessage { position, .. } = entity.kind {
-            if matches!(entity.data, EntityData::QueueMessage(ref data) if !data.acked) {
-                boundary = Some(boundary.map_or(position, |current: u64| {
-                    if right {
-                        current.max(position)
-                    } else {
-                        current.min(position)
-                    }
-                }));
+    manager
+        .resident_rows()
+        .each_visible(snapshot.as_ref(), |entity| {
+            if let EntityKind::QueueMessage { position, .. } = entity.kind {
+                if matches!(entity.data, EntityData::QueueMessage(ref data) if !data.acked) {
+                    boundary = Some(boundary.map_or(position, |current: u64| {
+                        if right {
+                            current.max(position)
+                        } else {
+                            current.min(position)
+                        }
+                    }));
+                }
             }
-        }
-        true
-    });
+            true
+        });
     let mut key = [0; SECONDARY_KEY_BYTES_MAX];
     let mut cursor = index.ordered_range(Bound::Included(&[1]), Bound::Excluded(&[2]))?;
     while let Some((_, id)) = cursor.next_posting(&mut key)? {

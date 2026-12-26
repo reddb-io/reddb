@@ -53,7 +53,7 @@ impl RedDBRuntime {
         let store = self.db().store();
         let mut names = BTreeSet::from([vc::DEFAULT_BRANCH_REF.to_string()]);
         if let Some(manager) = store.get_collection(vc::REFS) {
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 if let Some(name) = entity.data.as_row().and_then(|row| row_text(row, "id")) {
                     if name.starts_with(vc::BRANCH_REF_PREFIX) {
                         names.insert(name);
@@ -209,7 +209,7 @@ fn load_metadata_entity(
     let mut result = None;
     if let Some(manager) = store.get_collection(collection) {
         super::function_budget::try_scan(
-            |visit| manager.try_for_each_entity(usize::MAX, visit),
+            |visit| manager.rows(crate::storage::Versions::All).each(visit),
             |entity| {
                 if entity
                     .data
@@ -538,7 +538,7 @@ fn scan_versioned_collections(
         .then(|| store.vault_publication_lock.lock());
     let mut collections = Vec::new();
     super::function_budget::try_scan(
-        |visit| manager.try_for_each_entity(usize::MAX, visit),
+        |visit| manager.rows(crate::storage::Versions::All).each(visit),
         |entity| {
             if let Some(row) = entity.data.as_row() {
                 if matches!(row.get_field("versioned"), Some(Value::Boolean(true))) {
@@ -557,7 +557,7 @@ fn list_refs_by_prefix(store: &UnifiedStore, prefix: Option<&str>) -> RedDBResul
     let mut refs = Vec::new();
     if let Some(manager) = store.get_collection(vc::REFS) {
         super::function_budget::try_scan_result(
-            |visit| manager.try_for_each_entity(usize::MAX, visit),
+            |visit| manager.rows(crate::storage::Versions::All).each(visit),
             |entity| {
                 let row = entity
                     .data
@@ -692,7 +692,7 @@ fn resolve_short_commit(store: &UnifiedStore, prefix: &str) -> RedDBResult<Optio
     let mut ambiguous = false;
     if let Some(manager) = store.get_collection(vc::COMMITS) {
         super::function_budget::try_scan(
-            |visit| manager.try_for_each_entity(usize::MAX, visit),
+            |visit| manager.rows(crate::storage::Versions::All).each(visit),
             |entity| {
                 if let Some(hash) = entity.data.as_row().and_then(|row| row_text(row, "id")) {
                     if hash.starts_with(prefix) {
@@ -754,7 +754,7 @@ fn for_each_open_position(
     let Some(manager) = store.get_collection(vc::WORKSETS) else {
         return Ok(());
     };
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let row = entity.data.as_row().filter(|row| {
             row_text(row, "branch").as_deref() == Some(branch)
                 && row_text(row, "id")
@@ -837,7 +837,7 @@ impl RedDBRuntime {
         };
         let manager = self.inner.transaction_state.snapshot_manager();
         let mut failure = None;
-        commits.try_for_each_entity(usize::MAX, |entity| {
+        commits.rows(crate::storage::Versions::All).each(|entity| {
             let Some(row) = entity.data.as_row() else {
                 failure = Some(RedDBError::Internal(
                     "vcs: invalid commit record".to_string(),
@@ -1607,7 +1607,7 @@ impl RedDBRuntime {
             self.check_collection_privilege(reddb_rql::ast::PolicyAction::Select, &coll)?;
             let shows_masked = !input.summary_only && self.has_active_masking_for(&coll);
             let mut entities = Vec::new();
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 entities.push(entity.clone());
                 true
             })?;
@@ -1850,7 +1850,7 @@ impl RedDBRuntime {
                 // Find the commit with the greatest timestamp_ms <= ts.
                 let mut best: Option<(i64, UnifiedEntity)> = None;
                 let mut entities = Vec::new();
-                manager.try_for_each_entity(usize::MAX, |entity| {
+                manager.rows(crate::storage::Versions::All).each(|entity| {
                     entities.push(entity.clone());
                     true
                 })?;
@@ -1948,7 +1948,7 @@ impl RedDBRuntime {
         if let Some(manager) = store.get_collection(collection) {
             if !enabled {
                 let mut shared = false;
-                manager.try_for_each_entity(usize::MAX, |entity| {
+                manager.rows(crate::storage::Versions::All).each(|entity| {
                     shared = entity.branch_version().is_some_and(|version| {
                         version.origin != 0 || !version.deletions.is_empty()
                     });
@@ -1959,7 +1959,7 @@ impl RedDBRuntime {
                 }
             }
             let mut ids = Vec::new();
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 if entity.branch_version().is_some() != enabled {
                     ids.push(entity.id);
                 }

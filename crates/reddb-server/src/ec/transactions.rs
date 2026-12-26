@@ -124,7 +124,7 @@ pub fn query_pending_transactions(
 
     let mut results = Vec::new();
 
-    let read = manager.try_for_each_entity(usize::MAX, |entity| {
+    let read = manager.rows(crate::storage::Versions::All).each(|entity| {
         let row = match entity.data.as_row() {
             Some(r) => r,
             None => return true,

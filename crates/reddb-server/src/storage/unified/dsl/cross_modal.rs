@@ -4,6 +4,7 @@ use std::sync::Arc;
 use super::super::entity::{EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
 use super::super::store::UnifiedStore;
 use super::builders::{CrossModalMatch, TraversalDirection};
+use crate::storage::query::unified::ExecutionError;
 
 pub(crate) fn merge_cross_modal_match(
     results: &mut HashMap<EntityId, CrossModalMatch>,
@@ -448,12 +449,15 @@ pub(crate) fn cross_modal_graph_node_matches_ref(entity: &UnifiedEntity, node_re
 pub(crate) fn cross_modal_lookup_graph_nodes_by_ref(
     store: &Arc<UnifiedStore>,
     node_ref: &str,
-) -> Vec<UnifiedEntity> {
+) -> Result<Vec<UnifiedEntity>, ExecutionError> {
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
 
     if let Some(entity_id) = cross_modal_parse_entity_id_token(node_ref) {
-        if let Some((_, entity)) = store.get_any(entity_id) {
+        if let Some((_, entity)) = store
+            .try_get_any(entity_id)
+            .map_err(|error| ExecutionError::new(error.to_string()))?
+        {
             if cross_modal_graph_node_matches_ref(&entity, node_ref) && seen.insert(entity.id) {
                 nodes.push(entity);
             }
@@ -465,8 +469,10 @@ pub(crate) fn cross_modal_lookup_graph_nodes_by_ref(
             continue;
         };
 
-        for entity in
-            manager.query_all(|candidate| matches!(&candidate.kind, EntityKind::GraphNode(_)))
+        for entity in manager
+            .rows(crate::storage::Versions::Latest)
+            .collect(|candidate| matches!(&candidate.kind, EntityKind::GraphNode(_)))
+            .map_err(|error| ExecutionError::new(error.to_string()))?
         {
             if cross_modal_graph_node_matches_ref(&entity, node_ref) && seen.insert(entity.id) {
                 nodes.push(entity);
@@ -474,7 +480,7 @@ pub(crate) fn cross_modal_lookup_graph_nodes_by_ref(
         }
     }
 
-    nodes
+    Ok(nodes)
 }
 
 pub(crate) fn cross_modal_graph_neighbors(
@@ -482,9 +488,12 @@ pub(crate) fn cross_modal_graph_neighbors(
     node_id: EntityId,
     direction: &TraversalDirection,
     edge_label: Option<&str>,
-) -> Vec<UnifiedEntity> {
-    let Some((_, current_node)) = store.get_any(node_id) else {
-        return Vec::new();
+) -> Result<Vec<UnifiedEntity>, ExecutionError> {
+    let Some((_, current_node)) = store
+        .try_get_any(node_id)
+        .map_err(|error| ExecutionError::new(error.to_string()))?
+    else {
+        return Ok(Vec::new());
     };
     let mut seen = HashSet::new();
     let mut neighbors = Vec::new();
@@ -494,8 +503,10 @@ pub(crate) fn cross_modal_graph_neighbors(
             continue;
         };
 
-        for entity in
-            manager.query_all(|candidate| matches!(&candidate.kind, EntityKind::GraphEdge(_)))
+        for entity in manager
+            .rows(crate::storage::Versions::Latest)
+            .collect(|candidate| matches!(&candidate.kind, EntityKind::GraphEdge(_)))
+            .map_err(|error| ExecutionError::new(error.to_string()))?
         {
             let EntityKind::GraphEdge(ref edge) = &entity.kind else {
                 continue;
@@ -535,7 +546,7 @@ pub(crate) fn cross_modal_graph_neighbors(
                 continue;
             };
 
-            for neighbor in cross_modal_lookup_graph_nodes_by_ref(store, neighbor_ref) {
+            for neighbor in cross_modal_lookup_graph_nodes_by_ref(store, neighbor_ref)? {
                 if seen.insert(neighbor.id) {
                     neighbors.push(neighbor);
                 }
@@ -543,7 +554,7 @@ pub(crate) fn cross_modal_graph_neighbors(
         }
     }
 
-    neighbors
+    Ok(neighbors)
 }
 
 pub(crate) fn cross_modal_entity_vectors(entity: &UnifiedEntity) -> Vec<Vec<f32>> {

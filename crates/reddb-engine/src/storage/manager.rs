@@ -3515,7 +3515,7 @@ impl SegmentManager {
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity_in_segments(|_| true, || true, callback);
+        self.resident_rows().each(callback);
     }
 
     /// Read the sealed subtotal and the writable segment under the same topology
@@ -3748,10 +3748,9 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn for_each_entity_with_metadata_in_id_order(
         &self,
-        mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+        visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) {
-        self.resident_rows()
-            .visit_in_id_order(|segment, entity| visit(entity, segment.get_metadata(entity.id)));
+        self.resident_rows().each_with_metadata_in_id_order(visit);
     }
 
     /// Visit borrowed rows with metadata under the same segment read guard.
@@ -3779,44 +3778,6 @@ impl SegmentManager {
         let growing = self.growing.read();
         let sealed = self.sealed.read();
         (growing.clone(), sealed.clone())
-    }
-
-    fn for_each_entity_in_segments<F>(
-        &self,
-        segment_filter: impl Fn(&GrowingSegment) -> bool,
-        mut before_segment: impl FnMut() -> bool,
-        mut callback: F,
-    ) where
-        F: FnMut(&UnifiedEntity) -> bool,
-    {
-        let (growing, sealed) = self.segments_at_once();
-        // Growing segment — direct iteration (no Box<dyn>)
-        // Try non-blocking read first; fall back to blocking only when a writer
-        // is actively holding the write lock (rare in read-heavy workloads).
-        if let Some(growing_arc) = growing {
-            if !before_segment() {
-                return;
-            }
-            let growing = if let Some(g) = growing_arc.try_read() {
-                g
-            } else {
-                growing_arc.read()
-            };
-            if segment_filter(&growing) && !growing.for_each_fast(&mut callback) {
-                return;
-            }
-        }
-
-        // Sealed segments
-        for segment_arc in sealed.iter() {
-            if !before_segment() {
-                return;
-            }
-            let segment = segment_arc.read();
-            if segment_filter(&segment) && !segment.for_each_fast(&mut callback) {
-                return;
-            }
-        }
     }
 
     /// Count resident rows using at most two tasks. A predicate can decline a row.
@@ -4223,7 +4184,7 @@ impl SegmentManager {
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
-        self.query_all(|entity| Self::scan_entity_visible(snapshot, entity) && filter(entity))
+        self.resident_rows().collect_visible(snapshot, filter)
     }
 
     /// Probe each segment's physical key index, retaining MVCC history candidates.
@@ -4343,7 +4304,7 @@ impl SegmentManager {
         snapshot: Option<&SnapshotContext>,
         kind: GraphEntityKind,
     ) -> Vec<UnifiedEntity> {
-        self.query_all_in_segments(
+        self.resident_rows().collect_in_segments(
             |segment| segment.may_contain_graph_kind(kind),
             |entity| Self::scan_entity_visible(snapshot, entity) && kind.matches(&entity.kind),
         )
@@ -4421,10 +4382,10 @@ impl SegmentManager {
     ) where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity_in_segments(
+        self.resident_rows().visit_segments(
             |segment| segment.may_contain_graph_kind(kind),
             before_segment,
-            |entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
+            |_, entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
         );
     }
 
@@ -4432,14 +4393,14 @@ impl SegmentManager {
     /// record, whatever its visibility. A collection without any costs one
     /// check per segment.
     #[doc(hidden)]
-    pub fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
-        self.for_each_entity_in_segments(
+    pub fn for_each_entity_near_graph(&self, mut callback: impl FnMut(&UnifiedEntity) -> bool) {
+        self.resident_rows().visit_segments(
             |segment| {
                 segment.may_contain_graph_kind(GraphEntityKind::Node)
                     || segment.may_contain_graph_kind(GraphEntityKind::Edge)
             },
             || true,
-            callback,
+            |_, entity| callback(entity),
         );
     }
 
@@ -4447,13 +4408,11 @@ impl SegmentManager {
     ///
     /// Returning `false` from `callback` stops the scan early. Hidden entities
     /// never reach the callback and therefore cannot stop the scan.
-    pub fn scan_for_each<F>(&self, snapshot: Option<&SnapshotContext>, mut callback: F)
+    pub fn scan_for_each<F>(&self, snapshot: Option<&SnapshotContext>, callback: F)
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity(|entity| {
-            !Self::scan_entity_visible(snapshot, entity) || callback(entity)
-        });
+        self.resident_rows().each_visible(snapshot, callback);
     }
 
     #[doc(hidden)]
@@ -4707,75 +4666,7 @@ impl SegmentManager {
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
-        let mut entities = self.query_all_in_segments(|_| true, filter);
-        self.restore_owned_row_schemas(entities.iter_mut());
-        entities
-    }
-
-    fn query_all_in_segments<F>(
-        &self,
-        segment_filter: impl Fn(&GrowingSegment) -> bool + Sync,
-        filter: F,
-    ) -> Vec<UnifiedEntity>
-    where
-        F: Fn(&UnifiedEntity) -> bool + Sync,
-    {
-        let mut results = Vec::new();
-
-        // Query growing segment — try non-blocking read first (avoids stalling
-        // behind an in-progress insert; falls back to blocking if writer is active).
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
-            let growing = if let Some(g) = growing_arc.try_read() {
-                g
-            } else {
-                growing_arc.read()
-            };
-            if segment_filter(&growing) {
-                results.extend(growing.iter().filter(|e| filter(e)).cloned());
-            }
-        }
-
-        // Query sealed segments — parallel when multiple exist AND multi-core
-        let use_parallel = sealed.len() > 1 && crate::execution::should_parallelize();
-        if use_parallel {
-            let filter_ref = &filter;
-            let segment_filter_ref = &segment_filter;
-            let segment_results: Vec<Vec<UnifiedEntity>> = std::thread::scope(|s| {
-                sealed
-                    .iter()
-                    .map(|segment| {
-                        s.spawn(move || {
-                            let segment = segment.read();
-                            if segment_filter_ref(&segment) {
-                                segment
-                                    .iter()
-                                    .filter(|e| filter_ref(e))
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            } else {
-                                Vec::new()
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|handle| handle.join().unwrap_or_default())
-                    .collect()
-            });
-            for batch in segment_results {
-                results.extend(batch);
-            }
-        } else {
-            for segment in sealed.iter() {
-                let seg = segment.read();
-                if segment_filter(&seg) {
-                    results.extend(seg.iter().filter(|e| filter(e)).cloned());
-                }
-            }
-        }
-
-        results
+        self.resident_rows().collect(filter)
     }
 
     /// Probe exact segment membership for a key without materializing matching entities.

@@ -125,21 +125,24 @@ impl RedDBRuntime {
         let mut plan = UuidRepairPlan::default();
         let mut finding = None;
         let mut hidden_legacy = false;
-        manager.try_for_each_entity(limit, |entity| {
-            if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own) {
-                finding = plan
-                    .stage_legacy_row(table, columns, entity, &mut workspace)
-                    .err();
-            } else if let Some(row) = entity.data.as_row() {
-                hidden_legacy |= columns.iter().any(|&(offset, name)| {
-                    !matches!(
-                        field(row, offset, name),
-                        None | Some(Value::Null | Value::Uuid(_))
-                    )
-                });
-            }
-            finding.is_none()
-        })?;
+        manager
+            .rows(crate::storage::Versions::All)
+            .at_most_bytes(limit)
+            .each(|entity| {
+                if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own) {
+                    finding = plan
+                        .stage_legacy_row(table, columns, entity, &mut workspace)
+                        .err();
+                } else if let Some(row) = entity.data.as_row() {
+                    hidden_legacy |= columns.iter().any(|&(offset, name)| {
+                        !matches!(
+                            field(row, offset, name),
+                            None | Some(Value::Null | Value::Uuid(_))
+                        )
+                    });
+                }
+                finding.is_none()
+            })?;
         if (finding.is_some() || !plan.replacements.is_empty())
             && !self.db().options().read_only
             && self.db().options().replication.role
@@ -159,24 +162,27 @@ impl RedDBRuntime {
         if finding.is_some() || plan.replacements.is_empty() {
             return Ok(finding);
         }
-        manager.try_for_each_entity(limit, |entity| {
-            if !snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own) {
-                return true;
-            }
-            let Some(row) = entity.data.as_row() else {
-                return true;
-            };
-            for &(offset, name) in columns {
-                let value = field(row, offset, name);
-                if let Some(Value::Uuid(bytes)) = value {
-                    if let Some(&previous) = plan.legacy_keys.get(&(offset, *bytes)) {
-                        finding = Some(collision(table, name, *bytes, previous, entity.id));
-                        return false;
+        manager
+            .rows(crate::storage::Versions::All)
+            .at_most_bytes(limit)
+            .each(|entity| {
+                if !snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own) {
+                    return true;
+                }
+                let Some(row) = entity.data.as_row() else {
+                    return true;
+                };
+                for &(offset, name) in columns {
+                    let value = field(row, offset, name);
+                    if let Some(Value::Uuid(bytes)) = value {
+                        if let Some(&previous) = plan.legacy_keys.get(&(offset, *bytes)) {
+                            finding = Some(collision(table, name, *bytes, previous, entity.id));
+                            return false;
+                        }
                     }
                 }
-            }
-            true
-        })?;
+                true
+            })?;
         if finding.is_some() {
             return Ok(finding);
         }

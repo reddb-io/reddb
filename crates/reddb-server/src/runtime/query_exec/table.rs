@@ -135,7 +135,11 @@ fn scan_cluster_scatter_owned_records(
     let mut remaining_offset = offset;
     let stored = StoredRows::of(db, table);
     crate::runtime::function_budget::try_scan_result(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+        |visit| {
+            manager
+                .rows(crate::storage::Versions::from(snapshot.as_ref()))
+                .each(visit)
+        },
         |entity| {
             if !db.entity_visible_at_read(table, entity) {
                 return Ok(true);
@@ -1499,9 +1503,9 @@ fn execute_candidate_scan(
                         ) || visit(entity)
                     })
                 }
-                CandidateRows::Candidates | CandidateRows::All => {
-                    manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
-                }
+                CandidateRows::Candidates | CandidateRows::All => manager
+                    .rows(crate::storage::Versions::from(snapshot.as_ref()))
+                    .each(visit),
             },
             |entity| {
                 if matches!(rows, CandidateRows::Candidates)

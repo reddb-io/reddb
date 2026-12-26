@@ -252,7 +252,7 @@ impl TurboCollectionState {
         // A snapshot can lag a successfully checkpointed entity. Complete the
         // projection from the durable base.
         if let Some(manager) = store.get_collection(collection) {
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 if let EntityData::Vector(data) = &entity.data {
                     if data.dense.len() == self.dim {
                         index.insert_slice(entity.id, &data.dense);

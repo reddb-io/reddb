@@ -1654,6 +1654,82 @@ fn a_walk_keeps_its_rows_while_saves_take_them_out_of_memory() {
     assert_eq!((after.0, after.1), (300, 296 + 200 + 2_002));
 }
 
+/// A read that decides first how it goes through the table, as the filters of
+/// documents and the time ranges do.
+#[test]
+fn a_planned_walk_sees_the_table_as_its_plan_did() {
+    use reddb_engine::storage::manager::{PinnedBackingView, SegmentManager};
+    use std::collections::BTreeMap;
+
+    // Every row by ID, with its number and who replaced it.
+    fn rows(view: &PinnedBackingView<'_>) -> BTreeMap<u64, (i64, u64)> {
+        let mut rows = BTreeMap::new();
+        let resident = view.resident_identities();
+        assert!(resident.is_sorted(), "{resident:?}");
+        let mut cursor = view.source().cursor().expect("cursor");
+        while let Some(id) = cursor.peek_id().expect("base row") {
+            let record = cursor.next_record(usize::MAX).expect("read").expect("row");
+            if view.is_removed(id) || resident.contains(&id) {
+                continue;
+            }
+            let entity = view.decode_base_record(&record, usize::MAX).expect("row");
+            rows.insert(id.raw(), (number_of(&entity), entity.xmax));
+        }
+        for id in resident {
+            view.visit_resident(id, usize::MAX, |entity| {
+                rows.insert(id.raw(), (number_of(entity), entity.xmax));
+                true
+            })
+            .expect("row in memory")
+            .expect("nothing takes a row away from the walk");
+        }
+        rows
+    }
+
+    let manager = SegmentManager::new("rows");
+    let base = || saved((1..=300).map(|id| numbered(id, 1, 0)));
+    manager.install_backing(base(), 7, 11, 128 * 1024, 300);
+    // Changed since the last save: a removed row, a replaced one and a new one.
+    assert!(manager.delete(EntityId::new(4)).expect("delete"));
+    manager.update(numbered(20, 1, 5)).expect("old version");
+    manager.insert(numbered(301, 100, 0)).expect("new version");
+
+    let seen = manager
+        .try_walk_pinned_backing(
+            |view| Ok(Some((view.backing_revision(), rows(view)))),
+            |view, (revision, planned)| {
+                assert_eq!(rows(view), planned);
+                assert!(view.is_installed());
+                // On this thread, so a lock held by the walk would never end.
+                manager.insert(numbered(302, 1, 0)).expect("insert");
+                assert!(manager.delete(EntityId::new(5)).expect("delete"));
+                manager.update(numbered(30, 1, 9)).expect("update");
+                assert_eq!(rows(view), planned);
+                // A save puts all of it into a new base.
+                manager.install_backing(base(), 8, 11, 128 * 1024, 300);
+                assert_eq!(rows(view), planned, "the walk mixed two states");
+                assert_eq!((view.root_page(), view.total_entities()), (7, 300));
+                assert_eq!(view.backing_revision(), revision);
+                assert!(!view.is_installed());
+                Ok(planned)
+            },
+        )
+        .expect("walk")
+        .expect("planned");
+    assert_eq!(seen.len(), 300);
+    assert_eq!(seen[&20], (1, 5));
+    assert_eq!(seen[&301], (100, 0));
+    assert!(manager.backing_is_free(), "the walk is over");
+
+    let declined = manager
+        .try_walk_pinned_backing(
+            |_| Ok(None::<()>),
+            |_, ()| -> Result<(), StoreError> { panic!("not planned") },
+        )
+        .expect("plan");
+    assert!(declined.is_none());
+}
+
 #[test]
 fn a_walk_holds_up_no_writer_and_only_the_save_that_changes_its_base() {
     use reddb_engine::storage::manager::SegmentManager;
@@ -1695,6 +1771,45 @@ fn a_walk_holds_up_no_writer_and_only_the_save_that_changes_its_base() {
     assert_eq!(rows, 50, "the rows of the moment when the walk began");
     assert!(manager.backing_is_free());
     assert!(in_place().is_some(), "the walk is over");
+}
+
+/// A page behind a large `OFFSET` is a long walk too.
+#[test]
+fn a_page_of_a_table_holds_up_no_writer() {
+    use reddb_engine::storage::manager::SegmentManager;
+
+    let manager = SegmentManager::new("rows");
+    manager.install_backing(
+        saved((1..=50).map(|id| numbered(id, 1, 0))),
+        7,
+        11,
+        128 * 1024,
+        50,
+    );
+    let page = |offset, written: Option<u64>| {
+        let mut first = true;
+        let (total, rows) = manager
+            .try_page_in_id_order_where(offset, 2, 128 * 1024, |_| {
+                if let Some(id) = written.filter(|_| std::mem::take(&mut first)) {
+                    // On this thread, so a lock held by the read would never end.
+                    manager.insert(numbered(id, 1, 0)).expect("insert");
+                    assert!(manager.delete(EntityId::new(48)).expect("delete"));
+                }
+                true
+            })
+            .expect("page");
+        (
+            total,
+            rows.iter().map(|row| row.id.raw()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(page(47, Some(51)), (50, vec![48, 49]), "as it began");
+    assert_eq!(page(47, None), (50, vec![49, 50]), "without 48, with 51");
+    let (total, rows) = manager
+        .try_page_in_id_order(48, 5, 128 * 1024)
+        .expect("page");
+    let ids: Vec<_> = rows.iter().map(|row| row.id.raw()).collect();
+    assert_eq!((total, ids), (50, vec![50, 51]));
 }
 
 /// The save doesn't hold the base's lock while it waits for a walk to end.

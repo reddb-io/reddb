@@ -133,7 +133,12 @@ impl RedDBRuntime {
             let (_scan_memory, read_bytes_max) = self.reserve_index_scan(&manager)?;
             let mut rows = Vec::new();
             super::function_budget::try_scan_result(
-                |visit| manager.try_for_each_entity(read_bytes_max, visit),
+                |visit| {
+                    manager
+                        .rows(crate::storage::Versions::All)
+                        .at_most_bytes(read_bytes_max)
+                        .each(visit)
+                },
                 |entity| {
                     if super::execution_context::entity_visible_with_context(
                         Some(&snapshot),

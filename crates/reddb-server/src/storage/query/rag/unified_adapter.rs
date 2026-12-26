@@ -145,35 +145,37 @@ impl UnifiedStoreAdapter {
                 None => continue,
             };
 
-            // Use query_all to scan entities
-            let entities = manager.query_all(|_| true);
-            for entity in entities {
-                // Check if it's a vector entity
-                if let EntityData::Vector(ref vec_data) = entity.data {
-                    let similarity = cosine_similarity(query_vector, &vec_data.dense);
-                    if similarity > 0.0 {
-                        result.push(MatchedEntity::new(
-                            entity.clone(),
-                            similarity,
-                            MatchSource::VectorSimilarity,
-                        ));
-                        result.stats.vector_comparisons += 1;
+            manager
+                .rows(crate::storage::Versions::Latest)
+                .each(|entity| {
+                    // Check if it's a vector entity
+                    if let EntityData::Vector(ref vec_data) = entity.data {
+                        let similarity = cosine_similarity(query_vector, &vec_data.dense);
+                        if similarity > 0.0 {
+                            result.push(MatchedEntity::new(
+                                entity.clone(),
+                                similarity,
+                                MatchSource::VectorSimilarity,
+                            ));
+                            result.stats.vector_comparisons += 1;
+                        }
                     }
-                }
 
-                // Also check embeddings in any entity type
-                for slot in entity.embeddings() {
-                    let similarity = cosine_similarity(query_vector, &slot.vector);
-                    if similarity > 0.5 {
-                        result.push(MatchedEntity::new(
-                            entity.clone(),
-                            similarity,
-                            MatchSource::VectorSimilarity,
-                        ));
-                        result.stats.vector_comparisons += 1;
+                    // Also check embeddings in any entity type
+                    for slot in entity.embeddings() {
+                        let similarity = cosine_similarity(query_vector, &slot.vector);
+                        if similarity > 0.5 {
+                            result.push(MatchedEntity::new(
+                                entity.clone(),
+                                similarity,
+                                MatchSource::VectorSimilarity,
+                            ));
+                            result.stats.vector_comparisons += 1;
+                        }
                     }
-                }
-            }
+                    true
+                })
+                .map_err(|error| ExecutionError::new(error.to_string()))?;
         }
 
         // Sort by score and take top k
@@ -208,7 +210,11 @@ impl UnifiedStoreAdapter {
             visited.insert(current_id);
 
             // Find the entity
-            if let Some((_, entity)) = self.store.get_any(current_id) {
+            if let Some((_, entity)) = self
+                .store
+                .try_get_any(current_id)
+                .map_err(|error| ExecutionError::new(error.to_string()))?
+            {
                 // Add to results if not the source
                 if current_id != source_id {
                     let matched = MatchedEntity::new(
@@ -285,43 +291,45 @@ impl UnifiedStoreAdapter {
                 None => continue,
             };
 
-            // Use query_all to get entities
-            let entities = manager.query_all(|_| true);
-            for entity in entities {
-                let mut score = 0.0f32;
-                let mut sources = vec![];
+            manager
+                .rows(crate::storage::Versions::Latest)
+                .each(|entity| {
+                    let mut score = 0.0f32;
+                    let mut sources = vec![];
 
-                // Vector similarity score
-                if let Some(&vec_score) = vector_results.get(&entity.id) {
-                    score += vec_score * query.vector_weight.unwrap_or(0.5);
-                    sources.push(MatchSource::VectorSimilarity);
-                }
-
-                // Graph pattern match
-                if graph_matches.contains(&entity.id) {
-                    score += 0.8 * query.graph_weight.unwrap_or(0.3);
-                    sources.push(MatchSource::GraphPattern);
-                }
-
-                // Metadata filter match - check entity properties
-                if let Some(ref filter) = query.metadata_filter {
-                    if self.matches_metadata(&entity, filter) {
-                        score += 0.5 * query.table_weight.unwrap_or(0.2);
-                        sources.push(MatchSource::TableFilter);
+                    // Vector similarity score
+                    if let Some(&vec_score) = vector_results.get(&entity.id) {
+                        score += vec_score * query.vector_weight.unwrap_or(0.5);
+                        sources.push(MatchSource::VectorSimilarity);
                     }
-                }
 
-                // Add if score is above threshold
-                if score >= query.min_score.unwrap_or(0.1) {
-                    let source = if sources.len() > 1 {
-                        MatchSource::Hybrid
-                    } else {
-                        sources.first().copied().unwrap_or(MatchSource::Hybrid)
-                    };
+                    // Graph pattern match
+                    if graph_matches.contains(&entity.id) {
+                        score += 0.8 * query.graph_weight.unwrap_or(0.3);
+                        sources.push(MatchSource::GraphPattern);
+                    }
 
-                    result.push(MatchedEntity::new(entity, score, source));
-                }
-            }
+                    // Metadata filter match - check entity properties
+                    if let Some(ref filter) = query.metadata_filter {
+                        if self.matches_metadata(entity, filter) {
+                            score += 0.5 * query.table_weight.unwrap_or(0.2);
+                            sources.push(MatchSource::TableFilter);
+                        }
+                    }
+
+                    // Add if score is above threshold
+                    if score >= query.min_score.unwrap_or(0.1) {
+                        let source = if sources.len() > 1 {
+                            MatchSource::Hybrid
+                        } else {
+                            sources.first().copied().unwrap_or(MatchSource::Hybrid)
+                        };
+
+                        result.push(MatchedEntity::new(entity.clone(), score, source));
+                    }
+                    true
+                })
+                .map_err(|error| ExecutionError::new(error.to_string()))?;
         }
 
         // Sort by score
@@ -352,7 +360,8 @@ impl UnifiedStoreAdapter {
         // Find the entity first
         let (collection, entity) = self
             .store
-            .get_any(entity_id)
+            .try_get_any(entity_id)
+            .map_err(|error| ExecutionError::new(error.to_string()))?
             .ok_or_else(|| ExecutionError::new(format!("Entity {} not found", entity_id.0)))?;
 
         // Add the entity itself as a chunk
@@ -385,18 +394,13 @@ impl UnifiedStoreAdapter {
 
     /// Check if an entity matches metadata filter by checking properties
     fn matches_metadata(&self, entity: &UnifiedEntity, filter: &MetadataQuery) -> bool {
-        // Extract properties from entity data
-        let properties: HashMap<String, Value> = match &entity.data {
-            EntityData::Node(node) => node.properties.clone(),
-            EntityData::Edge(edge) => edge.properties.clone(),
-            EntityData::Row(row) => row.named.as_deref().cloned().unwrap_or_default(),
-            EntityData::Vector(_) => HashMap::new(),
-            EntityData::TimeSeries(_) => HashMap::new(),
-            EntityData::QueueMessage(_) => HashMap::new(),
-        };
-
         for (key, expected) in &filter.conditions {
-            let prop_val = properties.get(key);
+            let prop_val = match &entity.data {
+                EntityData::Node(node) => node.properties.get(key),
+                EntityData::Edge(edge) => edge.properties.get(key),
+                EntityData::Row(row) => row.get_field(key),
+                _ => None,
+            };
             let matches = match (prop_val, expected) {
                 (Some(Value::Text(s)), QueryCondition::Equals(QueryValue::String(exp))) => {
                     &**s == exp.as_str()
@@ -442,26 +446,29 @@ impl UnifiedStoreAdapter {
                 None => continue,
             };
 
-            let entities = manager.query_all(|_| true);
-            for entity in entities {
-                let is_match = match (&entity.kind, &pattern.node_pattern) {
-                    (EntityKind::GraphNode(ref node), Some(pat)) => {
-                        let label_match = pat.label.as_ref().is_none_or(|l| &node.label == l);
-                        let type_match =
-                            pat.node_type.as_ref().is_none_or(|t| &node.node_type == t);
-                        label_match && type_match
-                    }
-                    (EntityKind::GraphEdge(ref edge), Some(pat)) => {
-                        pat.label.as_ref() == Some(&edge.label)
-                    }
-                    (_, None) => true,
-                    _ => false,
-                };
+            manager
+                .rows(crate::storage::Versions::Latest)
+                .each(|entity| {
+                    let is_match = match (&entity.kind, &pattern.node_pattern) {
+                        (EntityKind::GraphNode(ref node), Some(pat)) => {
+                            let label_match = pat.label.as_ref().is_none_or(|l| &node.label == l);
+                            let type_match =
+                                pat.node_type.as_ref().is_none_or(|t| &node.node_type == t);
+                            label_match && type_match
+                        }
+                        (EntityKind::GraphEdge(ref edge), Some(pat)) => {
+                            pat.label.as_ref() == Some(&edge.label)
+                        }
+                        (_, None) => true,
+                        _ => false,
+                    };
 
-                if is_match {
-                    matches.insert(entity.id);
-                }
-            }
+                    if is_match {
+                        matches.insert(entity.id);
+                    }
+                    true
+                })
+                .map_err(|error| ExecutionError::new(error.to_string()))?;
         }
 
         Ok(())

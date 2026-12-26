@@ -141,10 +141,15 @@ mod tests {
 
     /// Count raw (visibility-bypassing) iteration entry points.
     fn raw_iteration_sites(src: &str) -> usize {
+        let compact = src.split_whitespace().collect::<String>();
         src.matches("query_all(").count()
             + src.matches(".for_each_entity").count()
             + src.matches("fold_entities_parallel(").count()
             + src.matches(".try_for_each_entity(").count()
+            + src.matches("Versions::All").count()
+            + compact.matches(".resident_rows(").count()
+            - compact.matches(".resident_rows().each_visible(").count()
+            - compact.matches(".resident_rows().collect_visible(").count()
             + src.matches(".try_for_each_key_entity(").count()
             + src.matches(".try_paged_physical_cursor(").count()
             + src.matches(".try_paged_key_physical_cursor(").count()
@@ -155,6 +160,9 @@ mod tests {
     fn raw_iteration_gate_counts_fallible_physical_entry_points() {
         for source in [
             "manager.try_for_each_entity(usize::MAX, visit)",
+            "manager.rows(crate::storage::Versions::All).each(visit)",
+            "manager.resident_rows().each(visit)",
+            "manager.resident_rows().each_with_metadata_in_id_order(visit)",
             "manager.try_for_each_key_entity(key, visit)",
             "manager.try_paged_physical_cursor()",
             "manager.try_paged_key_physical_cursor(key)",
@@ -162,6 +170,10 @@ mod tests {
         ] {
             assert_eq!(raw_iteration_sites(source), 1, "{source}");
         }
+        assert_eq!(
+            raw_iteration_sites("manager.resident_rows().each_visible(snapshot, visit)"),
+            0
+        );
         assert_eq!(
             raw_iteration_sites("manager.try_paged_entity_cursor(snapshot)"),
             0
@@ -245,17 +257,14 @@ mod tests {
             (
                 "runtime/impl_graph_commands.rs",
                 include_str!("../../runtime/impl_graph_commands.rs"),
-                2,
-                "documented exception: since #3620 a spatial search also reads the rows \
-                 on disk. Both scans keep a row only if scan_entity_visible admits it; \
-                 native node properties resolve one snapshot-visible, RLS-admitted version",
+                0,
+                "spatial scans use the requested snapshot, including broad H3 covers",
             ),
             (
                 "runtime/graph_dsl.rs",
                 include_str!("../../runtime/graph_dsl.rs"),
-                1,
-                "remaining legacy debt: unused edge-property helper; search expansion \
-                 now uses snapshot visitors and RLS-gated hydration",
+                0,
+                "graph expansion uses snapshot visitors",
             ),
             (
                 "runtime/graph_tvf.rs",
@@ -345,6 +354,96 @@ mod tests {
                  scan_zoned_with_stats, or extend the allowlist with a maintenance \
                  justification."
             );
+        }
+    }
+
+    #[test]
+    fn resident_reads_are_confined_to_reviewed_callers() {
+        use std::path::Path;
+        fn allowed(path: &str) -> usize {
+            match path {
+                "catalog.rs"
+                | "log/store.rs"
+                | "runtime/chunk_list.rs"
+                | "runtime/concurrent_index.rs"
+                | "runtime/impl_search.rs"
+                | "runtime/paged_btree_index.rs"
+                | "runtime/paged_hash_join.rs"
+                | "runtime/query_exec/document_scan.rs"
+                | "runtime/red_schema/catalog_views.rs"
+                | "server/handlers_vector.rs"
+                | "storage/unified/store/count_index.rs"
+                | "storage/unified/store/paced_primary.rs" => 1,
+                "runtime/control_event_index.rs"
+                | "runtime/keyed_spine.rs"
+                | "runtime/paged_hash_index.rs"
+                | "storage/unified/store/impl_pages.rs" => 2,
+                "runtime/impl_ddl.rs" => 4,
+                "storage/unified/store/impl_entities.rs" => 5,
+                "runtime/queue_storage_index.rs" => 6,
+                _ => 0,
+            }
+        }
+        fn exceeds_limit(path: &str, source: &str) -> bool {
+            let compact = source.split_whitespace().collect::<String>();
+            compact.matches(".resident_rows(").count() > allowed(path)
+        }
+        fn inspect(root: &Path, dir: &Path) {
+            for entry in std::fs::read_dir(dir).expect("server sources") {
+                let entry = entry.expect("source entry");
+                let kind = entry.file_type().expect("source type");
+                let file = entry.path();
+                if kind.is_dir() {
+                    inspect(root, &file);
+                } else if kind.is_file() && file.extension().is_some_and(|ext| ext == "rs") {
+                    let path = file
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if path == "storage/unified/manager.rs" {
+                        continue;
+                    }
+                    let source = std::fs::read_to_string(&file).expect("server source");
+                    if source.contains("resident_rows") {
+                        assert!(!exceeds_limit(&path, &source),
+                            "{path} adds a memory-only read. Use rows with explicit visibility or document how the base is covered.");
+                    }
+                }
+            }
+        }
+        let sample = "manager\n  .resident_rows ()\n  .each(visit)";
+        assert!(exceeds_limit("runtime/ask_pipeline.rs", sample));
+        assert!(exceeds_limit("log/store.rs", &sample.repeat(2)));
+        assert!(!exceeds_limit("log/store.rs", sample));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        inspect(&root, &root);
+    }
+
+    #[test]
+    fn embedded_queries_and_ask_do_not_fall_back_to_resident_scans() {
+        for source in [
+            include_str!("../../runtime/ask_pipeline.rs"),
+            include_str!("devx/query.rs"),
+            include_str!("dsl/execution.rs"),
+            include_str!("dsl/builders/kv.rs"),
+            include_str!("dsl/cross_modal.rs"),
+            include_str!("../query/rag/unified_adapter.rs"),
+        ] {
+            let compact = production_source(source)
+                .split_whitespace()
+                .collect::<String>();
+            for call in [
+                ".query_all(",
+                ".scan(",
+                ".for_each_entity(",
+                ".scan_for_each(",
+            ] {
+                assert!(
+                    !compact.contains(call),
+                    "incomplete collection read via {call}"
+                );
+            }
         }
     }
 

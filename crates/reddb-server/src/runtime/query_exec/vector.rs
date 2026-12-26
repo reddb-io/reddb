@@ -2121,7 +2121,8 @@ mod b234_vector_cache_snapshot_tests {
         let manager = rt.db().store().get_collection("v").expect("collection");
         let mut id = None;
         manager
-            .try_for_each_entity(usize::MAX, |entity| {
+            .rows(crate::storage::Versions::All)
+            .each(|entity| {
                 if let EntityData::Vector(data) = &entity.data {
                     if entity.xmax == 0 && data.content.as_deref() == Some(content) {
                         id = Some(entity.id);

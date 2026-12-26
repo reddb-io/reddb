@@ -210,7 +210,12 @@ impl RedDBRuntime {
         let mut rows = Vec::new();
         let mut reservations = Vec::new();
         super::function_budget::try_scan_result(
-            |visit| manager.try_for_each_entity(read_bytes_max, visit),
+            |visit| {
+                manager
+                    .rows(crate::storage::Versions::All)
+                    .at_most_bytes(read_bytes_max)
+                    .each(visit)
+            },
             |entity| {
                 if !removed.contains(&entity.id)
                     && entity_visibility_check(snapshot, entity)

@@ -213,7 +213,12 @@ pub(super) fn read(
     )? {
         let mut accepted = 0usize;
         crate::runtime::function_budget::try_scan_result(
-            |visit| manager.try_scan_for_each(None, read_bytes, visit),
+            |visit| {
+                manager
+                    .rows(crate::storage::Versions::Latest)
+                    .at_most_bytes(read_bytes)
+                    .each(visit)
+            },
             |entity| {
                 if accept(entity)? {
                     accepted += 1;

@@ -1301,7 +1301,7 @@ fn find_row_uniqueness_conflict(
     if runtime.vcs_is_versioned(collection)? {
         let (snapshot, _retention) = runtime.native_read_snapshot()?;
         let mut rows = Vec::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             if reddb_engine::transaction::read::entity_reserves_unique_key(&snapshot, entity) {
                 if let Some(row) = entity.data.as_row() {
                     rows.push(ContractRow {

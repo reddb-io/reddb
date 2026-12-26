@@ -494,7 +494,7 @@ pub(super) fn load_view(store: &UnifiedStore, branch: &str) -> RedDBResult<Optio
     };
     let mut result = None;
     let mut failure = None;
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
@@ -556,7 +556,7 @@ pub(super) fn stage_delete_view(
 ) -> RedDBResult<()> {
     if let Some(manager) = store.get_collection(VIEWS) {
         let mut ids = Vec::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             if entity
                 .data
                 .as_row()
@@ -582,7 +582,7 @@ pub(super) fn stage_metadata(
     fields: HashMap<String, Value>,
 ) -> RedDBResult<()> {
     let manager = store.get_or_create_collection(collection);
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         if entity
             .data
             .as_row()
@@ -713,7 +713,7 @@ pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) 
             continue;
         };
         let mut dirty = false;
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             dirty = snapshot_sees_entity(&live, entity) != snapshot_sees_entity(&committed, entity);
             !dirty
         })?;
@@ -822,7 +822,7 @@ impl RedDBRuntime {
             Some(AsOfSpec::TimestampMs(_)) => {
                 let mut found = None;
                 if let Some(commits) = store.get_collection(vc::COMMITS) {
-                    commits.try_for_each_entity(usize::MAX, |entity| {
+                    commits.rows(crate::storage::Versions::All).each(|entity| {
                         if let Some(row) = entity.data.as_row() {
                             if row_u64(row, "root_xid") == Some(snapshot.xid) {
                                 found = row_text(row, "id");

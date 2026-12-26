@@ -1836,7 +1836,7 @@ impl RedDBRuntime {
             } else {
                 // Older or unproven generations require complete physical
                 // validation, one bounded record at a time, before filtering.
-                manager.try_for_each_entity(usize::MAX, |entity| {
+                manager.rows(crate::storage::Versions::All).each(|entity| {
                     high_water_mark = high_water_mark.max(entity.xmin).max(entity.xmax);
                     true
                 })?;

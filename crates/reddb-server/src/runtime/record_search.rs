@@ -193,7 +193,11 @@ pub(super) fn scan_runtime_table_source_records_limited(
         let mut entities: Vec<crate::storage::unified::entity::UnifiedEntity> =
             Vec::with_capacity(entity_count);
         crate::runtime::function_budget::try_scan(
-            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+            |visit| {
+                manager
+                    .rows(crate::storage::Versions::from(snapshot.as_ref()))
+                    .each(visit)
+            },
             |e| {
                 if db.entity_visible_at_read(table, e) {
                     entities.push(e.clone());
@@ -297,7 +301,11 @@ pub(super) fn scan_runtime_table_source_records_matching(
     let stored = StoredRows::of(db, table);
     let mut remaining_offset = offset;
     crate::runtime::function_budget::try_scan_result(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+        |visit| {
+            manager
+                .rows(crate::storage::Versions::from(snapshot.as_ref()))
+                .each(visit)
+        },
         |entity| {
             if !db.entity_visible_at_read(table, entity) {
                 return Ok(true);
@@ -362,7 +370,11 @@ pub(super) fn scan_runtime_universal_source_records_limited(
             };
             let stored = StoredRows::of(db, collection);
             crate::runtime::function_budget::try_scan(
-                |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+                |visit| {
+                    manager
+                        .rows(crate::storage::Versions::from(snapshot.as_ref()))
+                        .each(visit)
+                },
                 |entity| {
                     if records.len() >= limit.unwrap_or(usize::MAX) {
                         return false;
@@ -517,7 +529,11 @@ pub(crate) fn stream_runtime_table_source_scan(
     }
     let mut entities: Vec<crate::storage::unified::entity::UnifiedEntity> = Vec::new();
     crate::runtime::function_budget::try_scan(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+        |visit| {
+            manager
+                .rows(crate::storage::Versions::from(snapshot.as_ref()))
+                .each(visit)
+        },
         |entity| {
             if db.entity_visible_at_read(table, entity) {
                 entities.push(entity.clone());

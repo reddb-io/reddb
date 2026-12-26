@@ -1194,7 +1194,7 @@ impl RedDBRuntime {
         super::function_budget::try_scan(
             |visit| match key {
                 Some(key) => manager.try_for_each_key_entity(key, visit),
-                None => manager.try_for_each_entity(usize::MAX, visit),
+                None => manager.rows(crate::storage::Versions::All).each(visit),
             },
             |entity| {
                 if let Some((context, _)) = &snapshot {

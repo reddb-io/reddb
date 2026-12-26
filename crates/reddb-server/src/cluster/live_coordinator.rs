@@ -5192,18 +5192,19 @@ impl LiveClusterCoordinator {
             return Ok(0);
         };
         let mut to_delete = Vec::new();
-        coll.try_scan_for_each(None, usize::MAX, |entity| {
-            if let Some(ent_key) =
-                extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
-            {
-                let slot = hash_shard_key_to_slot(&ent_key).value();
-                if slot >= slot_start && slot < slot_end {
-                    to_delete.push(entity.id);
+        coll.rows(crate::storage::Versions::Latest)
+            .each(|entity| {
+                if let Some(ent_key) =
+                    extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
+                {
+                    let slot = hash_shard_key_to_slot(&ent_key).value();
+                    if slot >= slot_start && slot < slot_end {
+                        to_delete.push(entity.id);
+                    }
                 }
-            }
-            true
-        })
-        .map_err(|err| RedDBError::Internal(format!("scan reset {collection}: {err}")))?;
+                true
+            })
+            .map_err(|err| RedDBError::Internal(format!("scan reset {collection}: {err}")))?;
         if to_delete.is_empty() {
             return Ok(0);
         }
@@ -5444,17 +5445,19 @@ impl LiveClusterCoordinator {
         let collection = &range.collection;
         let shard = self.shard_column_for(collection);
         let bucket = self.time_bucket_ns_for(collection);
-        coll.try_scan_for_each(None, usize::MAX, |entity| {
-            let Some(key) = extract_entity_shard_key_for_collection(entity, &shard, bucket) else {
-                return true;
-            };
-            let slot = hash_shard_key_to_slot(&key).value();
-            if (range.slot_start..range.slot_end).contains(&slot) {
-                visit(entity);
-            }
-            true
-        })
-        .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))
+        coll.rows(crate::storage::Versions::Latest)
+            .each(|entity| {
+                let Some(key) = extract_entity_shard_key_for_collection(entity, &shard, bucket)
+                else {
+                    return true;
+                };
+                let slot = hash_shard_key_to_slot(&key).value();
+                if (range.slot_start..range.slot_end).contains(&slot) {
+                    visit(entity);
+                }
+                true
+            })
+            .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))
     }
 
     fn snapshot_metadata(
@@ -6237,20 +6240,21 @@ impl LiveClusterCoordinator {
         let shard_col = self.shard_column_for(collection);
         let time_bucket = self.time_bucket_ns_for(collection);
         let mut count = 0u64;
-        coll.try_scan_for_each(None, usize::MAX, |entity| {
-            if entity.xmax == 0 {
-                if let Some(ent_key) =
-                    extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
-                {
-                    let slot = hash_shard_key_to_slot(&ent_key).value();
-                    if slot >= slot_start && slot < slot_end {
-                        count += 1;
+        coll.rows(crate::storage::Versions::Latest)
+            .each(|entity| {
+                if entity.xmax == 0 {
+                    if let Some(ent_key) =
+                        extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
+                    {
+                        let slot = hash_shard_key_to_slot(&ent_key).value();
+                        if slot >= slot_start && slot < slot_end {
+                            count += 1;
+                        }
                     }
                 }
-            }
-            true
-        })
-        .ok()?;
+                true
+            })
+            .ok()?;
         Some(count)
     }
 
@@ -12132,30 +12136,32 @@ impl LiveClusterCoordinator {
             .map(|(cut, &(_, wgen))| (*cut, wgen, ClusterRangeBloomFilter::new()))
             .collect();
         let mut uncertain_build = false;
-        let scan_res = coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
-            let Some(key_bytes) =
-                extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
-            else {
-                uncertain_build = true;
-                return false;
-            };
-            let slot = hash_shard_key_to_slot(&key_bytes).value();
-            let Some((_, _, filter)) = built
-                .iter_mut()
-                .find(|(cut, _, _)| slot >= cut.slot_start && slot < cut.slot_end)
-            else {
-                return true;
-            };
-            match extract_bloom_entity_value(entity, eq_col) {
-                BloomEntityVal::MissingOrNull => {}
-                BloomEntityVal::Key(bytes) => filter.insert(&bytes),
-                BloomEntityVal::Uncertain => {
+        let scan_res = coll
+            .rows(crate::storage::Versions::VisibleTo(&snapshot_ctx))
+            .each(|entity| {
+                let Some(key_bytes) =
+                    extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
+                else {
                     uncertain_build = true;
                     return false;
+                };
+                let slot = hash_shard_key_to_slot(&key_bytes).value();
+                let Some((_, _, filter)) = built
+                    .iter_mut()
+                    .find(|(cut, _, _)| slot >= cut.slot_start && slot < cut.slot_end)
+                else {
+                    return true;
+                };
+                match extract_bloom_entity_value(entity, eq_col) {
+                    BloomEntityVal::MissingOrNull => {}
+                    BloomEntityVal::Key(bytes) => filter.insert(&bytes),
+                    BloomEntityVal::Uncertain => {
+                        uncertain_build = true;
+                        return false;
+                    }
                 }
-            }
-            true
-        });
+                true
+            });
         if scan_res.is_err()
             || uncertain_build
             || self.collection_read_generation(coll_name) != gen_before
@@ -12999,28 +13005,46 @@ impl LiveClusterCoordinator {
             if shard_col != DOCUMENT_SHARD_COLUMN {
                 let mut cached_schema_ptr: usize = 0;
                 let mut shard_slot: Option<usize> = None;
-                coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
-                    match &entity.data {
-                        crate::storage::EntityData::Row(row) if row.named.is_none() => {
-                            if let Some(schema) = &row.schema {
-                                let ptr = Arc::as_ptr(schema) as usize;
-                                if ptr != cached_schema_ptr {
-                                    cached_schema_ptr = ptr;
-                                    shard_slot = schema
-                                        .iter()
-                                        .position(|c| c.eq_ignore_ascii_case(shard_col));
+                coll.rows(crate::storage::Versions::VisibleTo(&snapshot_ctx))
+                    .each(|entity| {
+                        match &entity.data {
+                            crate::storage::EntityData::Row(row) if row.named.is_none() => {
+                                if let Some(schema) = &row.schema {
+                                    let ptr = Arc::as_ptr(schema) as usize;
+                                    if ptr != cached_schema_ptr {
+                                        cached_schema_ptr = ptr;
+                                        shard_slot = schema
+                                            .iter()
+                                            .position(|c| c.eq_ignore_ascii_case(shard_col));
+                                    }
+                                    let sv = shard_slot
+                                        .and_then(|idx| row.columns.get(idx))
+                                        .or_else(|| row.columns.first());
+                                    if sv.is_some_and(|v| owned_filter.is_value_owned(v)) {
+                                        count += 1;
+                                    }
+                                    return true;
                                 }
-                                let sv = shard_slot
-                                    .and_then(|idx| row.columns.get(idx))
-                                    .or_else(|| row.columns.first());
-                                if sv.is_some_and(|v| owned_filter.is_value_owned(v)) {
-                                    count += 1;
-                                }
-                                return true;
+                            }
+                            _ => {}
+                        }
+                        if let Some(key_bytes) = extract_entity_shard_key_for_collection(
+                            entity,
+                            shard_col,
+                            time_bucket_ns,
+                        ) {
+                            let slot = hash_shard_key_to_slot(&key_bytes).value();
+                            if owned_filter.contains_slot(slot) {
+                                count += 1;
                             }
                         }
-                        _ => {}
-                    }
+                        true
+                    })
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                return Ok(count);
+            }
+            coll.rows(crate::storage::Versions::VisibleTo(&snapshot_ctx))
+                .each(|entity| {
                     if let Some(key_bytes) =
                         extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
                     {
@@ -13032,35 +13056,22 @@ impl LiveClusterCoordinator {
                     true
                 })
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                return Ok(count);
-            }
-            coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
+            return Ok(count);
+        }
+
+        let owned_ranges = owned_ordered.unwrap_or_default();
+        coll.rows(crate::storage::Versions::VisibleTo(&snapshot_ctx))
+            .each(|entity| {
                 if let Some(key_bytes) =
                     extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
                 {
-                    let slot = hash_shard_key_to_slot(&key_bytes).value();
-                    if owned_filter.contains_slot(slot) {
+                    if owned_ranges.iter().any(|r| r.bounds().contains(&key_bytes)) {
                         count += 1;
                     }
                 }
                 true
             })
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            return Ok(count);
-        }
-
-        let owned_ranges = owned_ordered.unwrap_or_default();
-        coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
-            if let Some(key_bytes) =
-                extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
-            {
-                if owned_ranges.iter().any(|r| r.bounds().contains(&key_bytes)) {
-                    count += 1;
-                }
-            }
-            true
-        })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(count)
     }
 
@@ -20331,7 +20342,7 @@ fn evict_range_if_unowned_impl(
     }
     let to_delete: Vec<EntityId> = {
         let mut ids = Vec::new();
-        let scan = coll.try_scan_for_each(None, usize::MAX, |entity| {
+        let scan = coll.rows(crate::storage::Versions::Latest).each(|entity| {
             if let Some(ent_key) =
                 extract_entity_shard_key_for_collection(entity, shard_col, time_bucket)
             {

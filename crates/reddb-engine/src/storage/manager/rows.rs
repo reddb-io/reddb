@@ -15,6 +15,12 @@ pub enum Versions<'a> {
     All,
 }
 
+impl<'a> From<Option<&'a SnapshotContext>> for Versions<'a> {
+    fn from(snapshot: Option<&'a SnapshotContext>) -> Self {
+        snapshot.map_or(Self::Latest, Self::VisibleTo)
+    }
+}
+
 #[must_use]
 pub struct Rows<'a> {
     manager: &'a SegmentManager,
@@ -25,7 +31,8 @@ pub struct Rows<'a> {
 }
 
 #[must_use]
-pub struct ResidentRows {
+pub struct ResidentRows<'a> {
+    manager: &'a SegmentManager,
     growing: Option<Arc<ShardedRwLock<GrowingSegment>>>,
     sealed: Vec<Arc<ShardedRwLock<GrowingSegment>>>,
 }
@@ -41,9 +48,13 @@ impl SegmentManager {
         }
     }
 
-    pub fn resident_rows(&self) -> ResidentRows {
+    pub fn resident_rows(&self) -> ResidentRows<'_> {
         let (growing, sealed) = self.segments_at_once();
-        ResidentRows { growing, sealed }
+        ResidentRows {
+            manager: self,
+            growing,
+            sealed,
+        }
     }
 }
 
@@ -104,7 +115,7 @@ impl<'a> Rows<'a> {
             _ => self.time,
         };
         let schema = self.manager.column_schema();
-        self.manager.walk_collection::<METADATA>(
+        self.manager.walk_collection::<METADATA, true>(
             self.ordered,
             self.limit_bytes,
             prune,
@@ -148,10 +159,121 @@ fn in_range(row: &UnifiedEntity, range: SealedTimeFilter<'_>) -> bool {
     (range.start_ns..=range.end_ns).contains(&timestamp)
 }
 
-impl ResidentRows {
+impl ResidentRows<'_> {
+    /// Collect physical rows from this segment set, restoring positional schemas.
+    pub fn collect(self, filter: impl Fn(&UnifiedEntity) -> bool + Sync) -> Vec<UnifiedEntity> {
+        let manager = self.manager;
+        let mut rows = self.collect_in_segments(|_| true, filter);
+        manager.restore_owned_row_schemas(rows.iter_mut());
+        rows
+    }
+
+    pub fn collect_visible(
+        self,
+        snapshot: Option<&SnapshotContext>,
+        filter: impl Fn(&UnifiedEntity) -> bool + Sync,
+    ) -> Vec<UnifiedEntity> {
+        self.collect(|row| SegmentManager::scan_entity_visible(snapshot, row) && filter(row))
+    }
+
+    pub(super) fn collect_in_segments<F>(
+        self,
+        segment_filter: impl Fn(&GrowingSegment) -> bool + Sync,
+        filter: F,
+    ) -> Vec<UnifiedEntity>
+    where
+        F: Fn(&UnifiedEntity) -> bool + Sync,
+    {
+        let mut results = Vec::new();
+
+        // Query growing segment — try non-blocking read first (avoids stalling
+        // behind an in-progress insert; falls back to blocking if writer is active).
+        let Self {
+            growing, sealed, ..
+        } = self;
+        if let Some(growing_arc) = growing {
+            let growing = if let Some(g) = growing_arc.try_read() {
+                g
+            } else {
+                growing_arc.read()
+            };
+            if segment_filter(&growing) {
+                results.extend(growing.iter().filter(|e| filter(e)).cloned());
+            }
+        }
+
+        // Query sealed segments — parallel when multiple exist AND multi-core
+        let use_parallel = sealed.len() > 1 && crate::execution::should_parallelize();
+        if use_parallel {
+            let filter_ref = &filter;
+            let segment_filter_ref = &segment_filter;
+            let segment_results: Vec<Vec<UnifiedEntity>> = std::thread::scope(|s| {
+                sealed
+                    .iter()
+                    .map(|segment| {
+                        s.spawn(move || {
+                            let segment = segment.read();
+                            if segment_filter_ref(&segment) {
+                                segment
+                                    .iter()
+                                    .filter(|e| filter_ref(e))
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+            for batch in segment_results {
+                results.extend(batch);
+            }
+        } else {
+            for segment in sealed.iter() {
+                let seg = segment.read();
+                if segment_filter(&seg) {
+                    results.extend(seg.iter().filter(|e| filter(e)).cloned());
+                }
+            }
+        }
+
+        results
+    }
+
     /// The visitor holds its segment's read lock and must not re-enter the collection.
     pub fn each(self, mut visit: impl FnMut(&UnifiedEntity) -> bool) {
         self.visit(|_, row| visit(row));
+    }
+
+    /// Use only for the resident half of a read that already accounts for the base.
+    pub fn each_visible(
+        self,
+        snapshot: Option<&SnapshotContext>,
+        mut visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) {
+        self.each(|row| !SegmentManager::scan_entity_visible(snapshot, row) || visit(row));
+    }
+
+    pub fn each_with_metadata_in_id_order(
+        self,
+        mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) {
+        self.visit_in_id_order(|segment, row| visit(row, segment.get_metadata(row.id)));
+    }
+
+    pub(super) fn contains(&self, id: EntityId) -> bool {
+        self.growing
+            .iter()
+            .chain(&self.sealed)
+            .any(|segment| segment.read().get(id).is_some())
     }
 
     pub(super) fn visit_in_id_order(
@@ -178,7 +300,9 @@ impl ResidentRows {
         Vec<Arc<ShardedRwLock<GrowingSegment>>>,
         Vec<(EntityId, usize)>,
     ) {
-        let Self { growing, sealed } = self;
+        let Self {
+            growing, sealed, ..
+        } = self;
         let segments: Vec<_> = growing.into_iter().chain(sealed).collect();
         let mut order = Vec::new();
         for (source, segment) in segments.iter().enumerate() {
@@ -194,18 +318,23 @@ impl ResidentRows {
         (segments, order)
     }
 
-    pub(super) fn visit(self, mut callback: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool) {
-        let Self { growing, sealed } = self;
-        if let Some(growing_arc) = growing {
-            let growing = growing_arc.read();
-            if !growing.for_each_fast(|entity| callback(&growing, entity)) {
-                return;
+    pub(super) fn visit(self, callback: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool) {
+        self.visit_segments(|_| true, || true, callback);
+    }
+
+    pub(super) fn visit_segments(
+        self,
+        include: impl Fn(&GrowingSegment) -> bool,
+        mut before_segment: impl FnMut() -> bool,
+        mut callback: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
+    ) {
+        for segment in self.growing.iter().chain(&self.sealed) {
+            if !before_segment() {
+                break;
             }
-        }
-        for segment_arc in sealed.iter() {
-            let segment = segment_arc.read();
-            if !segment.for_each_fast(|entity| callback(&segment, entity)) {
-                return;
+            let segment = segment.read();
+            if include(&segment) && !segment.for_each_fast(|entity| callback(&segment, entity)) {
+                break;
             }
         }
     }

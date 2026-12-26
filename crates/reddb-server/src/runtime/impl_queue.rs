@@ -4369,7 +4369,7 @@ fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<Queue
         .then(|| store.vault_publication_lock.lock());
     let mut groups = Vec::new();
     super::function_budget::try_scan(
-        |visit| manager.try_for_each_entity(usize::MAX, visit),
+        |visit| manager.rows(crate::storage::Versions::All).each(visit),
         |entity| {
             let Some(row) = entity.data.as_row() else {
                 return true;
@@ -4671,10 +4671,10 @@ fn queue_capacity_reached_by_scan(
         return Ok(limit == 0);
     }
     let mut count = 0usize;
-    manager.try_scan_for_each(
-        snapshot.as_ref(),
-        manager.backing_read_bytes_max().unwrap_or(usize::MAX),
-        |entity| {
+    manager
+        .rows(crate::storage::Versions::from(snapshot.as_ref()))
+        .at_most_bytes(manager.backing_read_bytes_max().unwrap_or(usize::MAX))
+        .each(|entity| {
             if !matches!(entity.kind, EntityKind::QueueMessage { .. })
                 || !matches!(entity.data, EntityData::QueueMessage(_))
             {
@@ -4692,8 +4692,7 @@ fn queue_capacity_reached_by_scan(
                 count += 1;
             }
             count < limit
-        },
-    )?;
+        })?;
     Ok(count >= limit)
 }
 
@@ -4732,10 +4731,10 @@ pub(super) fn load_queue_message_views_with_runtime(
         return Ok(Vec::new());
     }
     let mut views = Vec::new();
-    manager.try_scan_for_each(
-        snap_ctx.as_ref(),
-        manager.backing_read_bytes_max().unwrap_or(usize::MAX),
-        |entity| {
+    manager
+        .rows(crate::storage::Versions::from(snap_ctx.as_ref()))
+        .at_most_bytes(manager.backing_read_bytes_max().unwrap_or(usize::MAX))
+        .each(|entity| {
             if !matches!(entity.kind, EntityKind::QueueMessage { .. }) {
                 return true;
             }
@@ -4752,8 +4751,7 @@ pub(super) fn load_queue_message_views_with_runtime(
             }
             views.extend(queue_message_view_from_entity(entity.clone()));
             true
-        },
-    )?;
+        })?;
     // Not during the scan: it keeps the rows of the queue locked. These reads
     // wait for a write in progress, and that write can wait for those rows.
     let attempts = match runtime {
@@ -5224,18 +5222,20 @@ fn seed_queue_position_bounds(
         .ok_or_else(|| RedDBError::NotFound(format!("queue '{queue}' not found")))?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let mut bounds: Option<(u64, u64)> = None;
-    manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, |entity| {
-        let EntityKind::QueueMessage { position, .. } = &entity.kind else {
-            return true;
-        };
-        if !matches!(entity.data, EntityData::QueueMessage(_)) {
-            return true;
-        }
-        bounds = Some(bounds.map_or((*position, *position), |(lo, hi)| {
-            (lo.min(*position), hi.max(*position))
-        }));
-        true
-    })?;
+    manager
+        .rows(crate::storage::Versions::from(snapshot.as_ref()))
+        .each(|entity| {
+            let EntityKind::QueueMessage { position, .. } = &entity.kind else {
+                return true;
+            };
+            if !matches!(entity.data, EntityData::QueueMessage(_)) {
+                return true;
+            }
+            bounds = Some(bounds.map_or((*position, *position), |(lo, hi)| {
+                (lo.min(*position), hi.max(*position))
+            }));
+            true
+        })?;
     Ok(bounds)
 }
 
@@ -5720,7 +5720,8 @@ pub(crate) fn pending_counts_by_group(
             *counts.entry((queue, group)).or_insert(0) += 1;
         };
     if manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             record_entity(entity, &mut counts, &mut seen_pending);
             true
         })

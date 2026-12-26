@@ -211,59 +211,113 @@ impl BaseWalk {
     }
 }
 
-/// Borrowed view of a collection's pinned immutable backing generation and
-/// live overlay under `self.backing.read()`.
+/// Borrowed view of a collection's pinned immutable backing generation and its
+/// overlay of rows in memory, for a derived accelerator (such as the Frozen
+/// RDOC Document Bitmap-Cache) that learns leaf/row bitmaps or skips empty
+/// leaves while merging the overlay in strict ascending `EntityId` order.
 ///
-/// Holding the backing read lock prevents in-place backing replacement while a
-/// derived accelerator (such as the Frozen RDOC Document Bitmap-Cache) learns
-/// leaf/row bitmaps or skips empty leaves while merging resident overlay rows
-/// in strict ascending `EntityId` order.
+/// Either the caller holds the base's lock (`try_with_pinned_backing`), or the
+/// view is of one moment and holds none (the walk of `try_walk_pinned_backing`).
 pub struct PinnedBackingView<'a> {
     manager: &'a SegmentManager,
-    backing: &'a BackingRead,
+    base: ViewedBase<'a>,
+    root_page: u32,
+    total_entities: u64,
+    backing_revision: u64,
+}
+
+enum ViewedBase<'a> {
+    Locked(&'a BackingRead),
+    Walk(&'a BaseWalk),
+}
+
+impl<'a> PinnedBackingView<'a> {
+    /// Under the base's lock, so the revision is the one of `backing`.
+    fn locked(manager: &'a SegmentManager, backing: &'a BackingRead) -> Self {
+        Self {
+            manager,
+            root_page: backing.root_page,
+            total_entities: backing.total_entities,
+            backing_revision: manager.backing_revision(),
+            base: ViewedBase::Locked(backing),
+        }
+    }
 }
 
 impl PinnedBackingView<'_> {
     #[inline]
     pub fn source(&self) -> &Arc<dyn CollectionRead + Send + Sync> {
-        &self.backing.source
+        match &self.base {
+            ViewedBase::Locked(backing) => &backing.source,
+            ViewedBase::Walk(walk) => &walk.source,
+        }
     }
 
     #[inline]
     pub fn root_page(&self) -> u32 {
-        self.backing.root_page
+        self.root_page
     }
 
     #[inline]
     pub fn total_entities(&self) -> u64 {
-        self.backing.total_entities
+        self.total_entities
     }
 
     #[inline]
     pub fn format_version(&self) -> u32 {
-        self.backing.format_version
+        match &self.base {
+            ViewedBase::Locked(backing) => backing.format_version,
+            ViewedBase::Walk(walk) => walk.format_version,
+        }
     }
 
     #[inline]
     pub fn read_bytes_max(&self) -> usize {
-        self.backing.read_bytes_max
+        match &self.base {
+            ViewedBase::Locked(backing) => backing.read_bytes_max,
+            ViewedBase::Walk(walk) => walk.read_bytes_max,
+        }
     }
 
+    /// The revision of the base that is viewed.
     #[inline]
     pub fn backing_revision(&self) -> u64 {
-        self.manager.backing_revision()
+        self.backing_revision
+    }
+
+    /// Whether the viewed base is still the installed one. What a walk learned
+    /// about an older one is of no use to later reads.
+    #[inline]
+    pub fn is_installed(&self) -> bool {
+        self.backing_revision == self.manager.backing_revision()
     }
 
     #[inline]
     pub fn is_removed(&self, id: EntityId) -> bool {
-        self.backing.removed.contains(&id)
+        match &self.base {
+            ViewedBase::Locked(backing) => backing.removed.contains(&id),
+            ViewedBase::Walk(walk) => walk.removed.contains(&id),
+        }
+    }
+
+    pub fn removed_identities(&self) -> Vec<EntityId> {
+        let removed = match &self.base {
+            ViewedBase::Locked(backing) => &backing.removed,
+            ViewedBase::Walk(walk) => &walk.removed,
+        };
+        let mut ids: Vec<_> = removed.iter().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Sorted, deduplicated resident overlay entity IDs shadowing or augmenting
     /// the published immutable base.
     pub fn resident_identities(&self) -> Vec<EntityId> {
+        if let ViewedBase::Walk(walk) = &self.base {
+            return walk.resident.clone();
+        }
         let mut identities = Vec::new();
-        self.manager.for_each_entity(|entity| {
+        self.manager.resident_rows().each(|entity| {
             identities.push(entity.id);
             true
         });
@@ -281,8 +335,8 @@ impl PinnedBackingView<'_> {
         limit_bytes: usize,
         visit: impl FnOnce(&UnifiedEntity) -> bool,
     ) -> Result<Option<bool>, StoreError> {
-        let effective_limit = limit_bytes.min(self.backing.read_bytes_max);
-        let result = self.manager.get_with(id, |entity| {
+        let effective_limit = limit_bytes.min(self.read_bytes_max());
+        let visit = |entity: &UnifiedEntity| {
             let required_bytes = crate::storage::memory_size::entity_bytes(entity);
             if required_bytes > effective_limit {
                 return Err(StoreError::ReadLimitExceeded {
@@ -291,7 +345,11 @@ impl PinnedBackingView<'_> {
                 });
             }
             Ok(visit(entity))
-        });
+        };
+        let result = match &self.base {
+            ViewedBase::Locked(_) => self.manager.get_with(id, visit),
+            ViewedBase::Walk(walk) => walk.get_with(id, visit),
+        };
         result.transpose()
     }
 
@@ -308,8 +366,8 @@ impl PinnedBackingView<'_> {
         project_borrowed_entity_record(
             payload,
             id,
-            self.backing.format_version,
-            limit_bytes.min(self.backing.read_bytes_max),
+            self.format_version(),
+            limit_bytes.min(self.read_bytes_max()),
             spec,
             vocab_cache,
         )
@@ -322,9 +380,8 @@ impl PinnedBackingView<'_> {
         record: &EncodedRecord,
         limit_bytes: usize,
     ) -> Result<UnifiedEntity, StoreError> {
-        let effective_limit = limit_bytes.min(self.backing.read_bytes_max);
-        let (mut entity, _) =
-            record.decode_with_budget(self.backing.format_version, effective_limit)?;
+        let effective_limit = limit_bytes.min(self.read_bytes_max());
+        let (mut entity, _) = record.decode_with_budget(self.format_version(), effective_limit)?;
         self.manager
             .restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(entity)
@@ -427,29 +484,36 @@ impl SegmentManager {
         limit_bytes: usize,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
-        let backing_guard = self.backing.read();
-        let Some(backing) = backing_guard.as_ref() else {
-            self.for_each_entity(callback);
+        let guard = self.backing_for_a_walk();
+        let resident = self.resident_rows();
+        let Some(base) = guard.as_ref() else {
+            drop(guard);
+            resident.each(callback);
             return Ok(());
         };
-        let limit_bytes = limit_bytes.min(backing.read_bytes_max);
-        let mut cursor = backing.source.cursor()?;
+        let _walk = Arc::clone(&base.walks);
+        let source = Arc::clone(&base.source);
+        let removed = Arc::clone(&base.removed);
+        let format_version = base.format_version;
+        let limit_bytes = limit_bytes.min(base.read_bytes_max);
+        drop(guard);
+        let mut cursor = source.cursor()?;
         while let Some(id) = cursor.peek_id()? {
-            if backing.removed.contains(&id) || self.get_with(id, |_| ()).is_some() {
+            if removed.contains(&id) || resident.contains(id) {
                 cursor.skip_record()?;
                 continue;
             }
             let record = cursor
                 .next_record(limit_bytes)?
                 .expect("invariant: peeked physical row exists");
-            let (mut entity, _) = record.decode_with_budget(backing.format_version, limit_bytes)?;
+            let (mut entity, _) = record.decode_with_budget(format_version, limit_bytes)?;
             self.restore_owned_row_schemas(std::iter::once(&mut entity));
             if !callback(&entity) {
                 return Ok(());
             }
         }
         let mut result = Ok(());
-        self.for_each_entity(|entity| {
+        resident.each(|entity| {
             let required_bytes = crate::storage::memory_size::entity_bytes(entity);
             if required_bytes > limit_bytes {
                 result = Err(StoreError::ReadLimitExceeded {
@@ -473,13 +537,19 @@ impl SegmentManager {
         limit_bytes: usize,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
-        let backing_guard = self.backing.read();
-        let Some(backing) = backing_guard.as_ref() else {
+        if count == 0 {
+            return Ok(());
+        }
+        let guard = self.backing_for_a_walk();
+        let Some(base) = guard.as_ref() else {
             return Ok(());
         };
+        let mut end = base.max_entity_id.map_or(0, |id| id.saturating_add(1));
+        let backing = self.base_walk(base);
+        drop(guard);
+        let backing = backing.in_id_order();
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let mut sealed_cache = Some(SealedBlockCache::default());
-        let mut end = backing.max_entity_id.map_or(0, |id| id.saturating_add(1));
         let mut width = count as u64;
         let mut left = count;
         while left > 0 && end > 0 {
@@ -491,7 +561,7 @@ impl SegmentManager {
                 let Some(id) = cursor.peek_id()?.filter(|id| id.raw() < end) else {
                     break;
                 };
-                if backing.removed.contains(&id) || self.get_with(id, |_| ()).is_some() {
+                if backing.removed.contains(&id) || backing.resident.binary_search(&id).is_ok() {
                     cursor.skip_record()?;
                     continue;
                 }
@@ -573,22 +643,20 @@ impl SegmentManager {
         visible_only: bool,
         key: Option<&str>,
     ) -> Result<Option<PagedEntityCursor>, StoreError> {
-        let Some((format_version, read_bytes_max)) = self
-            .backing
-            .read()
-            .as_ref()
-            .map(|base| (base.format_version, base.read_bytes_max))
-        else {
+        let guard = self.backing_for_a_walk();
+        let Some(base) = guard.as_ref() else {
             return Ok(None);
         };
-        let view = match key {
-            Some(key) => self.current_backing_key_overlay(key)?,
-            None => self.current_backing_overlay(),
+        let pinned = self.pin_segments(base);
+        let schema = self.column_schema();
+        drop(guard);
+        let overlay = match key {
+            Some(key) => {
+                self.freeze_key_overlay(&pinned, key, schema.as_deref().map(Vec::as_slice))?
+            }
+            None => Self::freeze_overlay(&pinned),
         };
-        let Some((base, overlay)) = view else {
-            return Ok(None);
-        };
-        let merged = MergedCollection::new(base.as_ref(), overlay);
+        let merged = MergedCollection::new(pinned.source.as_ref(), overlay);
         let cursor = match key {
             Some(key) => match merged.owned_key_cursor(key)? {
                 Some(cursor) => cursor,
@@ -598,11 +666,11 @@ impl SegmentManager {
         };
         Ok(Some(PagedEntityCursor {
             cursor,
-            format_version,
-            read_bytes_max,
+            format_version: pinned.format_version,
+            read_bytes_max: pinned.read_bytes_max,
             snapshot,
             visible_only,
-            schema: self.column_schema(),
+            schema,
             key: key.map(str::to_owned),
             finished: false,
         }))
@@ -617,22 +685,25 @@ impl SegmentManager {
     /// Everything a walk of the collection reads. The caller holds the base's
     /// lock, so no row is between memory and `removed` at this moment.
     fn base_walk(&self, backing: &BackingRead) -> BaseWalk {
-        let (growing, sealed) = self.segments_at_once();
-        let segments: Vec<_> = growing.into_iter().chain(sealed).collect();
-        let mut resident = Vec::new();
-        for segment in &segments {
+        let mut walk = self.pin_segments(backing);
+        for segment in &walk.segments {
             segment.read().for_each_fast(|entity| {
-                resident.push(entity.id);
+                walk.resident.push(entity.id);
                 true
             });
         }
+        walk
+    }
+
+    fn pin_segments(&self, backing: &BackingRead) -> BaseWalk {
+        let (growing, sealed) = self.segments_at_once();
         BaseWalk {
             source: Arc::clone(&backing.source),
             format_version: backing.format_version,
             read_bytes_max: backing.read_bytes_max,
             removed: Arc::clone(&backing.removed),
-            segments,
-            resident,
+            segments: growing.into_iter().chain(sealed).collect(),
+            resident: Vec::new(),
             _walk: Arc::clone(&backing.walks),
         }
     }
@@ -652,11 +723,41 @@ impl SegmentManager {
         let Some(backing) = guard.as_ref() else {
             return Ok(None);
         };
+        f(&PinnedBackingView::locked(self, backing)).map(Some)
+    }
+
+    /// A read of the collection that `plan` decides on. `plan` runs under the
+    /// base's lock and must be short. `walk` holds the same base and removed
+    /// IDs without the base lock. Visiting a resident row locks its segment.
+    ///
+    /// `Ok(None)` when the collection has no paged backing or `plan` returned
+    /// `None`; only a read that goes on pays for the list of rows in memory.
+    pub fn try_walk_pinned_backing<P, T>(
+        &self,
+        plan: impl FnOnce(&PinnedBackingView<'_>) -> Result<Option<P>, StoreError>,
+        walk: impl FnOnce(&PinnedBackingView<'_>, P) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let guard = self.backing_for_a_walk();
+        let Some(backing) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let view = PinnedBackingView::locked(self, backing);
+        let Some(planned) = plan(&view)? else {
+            return Ok(None);
+        };
+        let (root_page, total_entities, backing_revision) =
+            (view.root_page, view.total_entities, view.backing_revision);
+        let rows = self.base_walk(backing);
+        drop(guard);
+        let rows = rows.in_id_order();
         let view = PinnedBackingView {
             manager: self,
-            backing,
+            base: ViewedBase::Walk(&rows),
+            root_page,
+            total_entities,
+            backing_revision,
         };
-        f(&view).map(Some)
+        walk(&view, planned).map(Some)
     }
 
     /// Identity of the immutable base currently installed by the host.
@@ -872,9 +973,10 @@ impl SegmentManager {
         Some(self.checkpoint_revisions())
     }
 
-    /// The base's lock, held for writing within `wait`: no reader of the base
-    /// is in progress, and none can start until the reservation is used or
-    /// dropped. For a host that installs a new base later in the same
+    /// The base's lock, held for writing within `wait`: nobody else holds it,
+    /// and no reader of the base can start until the reservation is used or
+    /// dropped. Walks that began before go on with the base they have pinned.
+    /// For a host that installs a new base later in the same
     /// publication and must not wait for a reader then.
     pub fn reserve_backing(&self, wait: std::time::Duration) -> Option<BackingReservation<'_>> {
         self.backing
@@ -1602,16 +1704,8 @@ impl SegmentManager {
         time_filter: Option<SealedTimeFilter<'_>>,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
-        let backing_guard = self.backing_for_a_walk();
-        let Some(base) = backing_guard.as_ref() else {
-            self.for_each_entity(callback);
-            return Ok(());
-        };
-        let walk = self.base_walk(base);
-        drop(backing_guard);
-        let backing = &walk.in_id_order();
-        self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |entity| {
-            callback(&entity)
+        self.walk_collection::<false, false>(false, limit_bytes, time_filter, |row, _| {
+            callback(&row)
         })
     }
 
@@ -2566,18 +2660,7 @@ impl SegmentManager {
         let Some(counters) = counters else {
             return self.try_for_each_entity_with_time(limit_bytes, time_filter, visit);
         };
-        let guard = self.backing_for_a_walk();
-        let Some(base) = guard.as_ref() else {
-            self.for_each_entity(|entity| {
-                counters.resident += 1;
-                visit(entity)
-            });
-            return Ok(());
-        };
-        let walk = self.base_walk(base);
-        drop(guard);
-        let backing = &walk.in_id_order();
-        self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |row| {
+        self.walk_collection::<false, false>(false, limit_bytes, time_filter, |row, _| {
             match &row {
                 std::borrow::Cow::Borrowed(_) => counters.resident += 1,
                 std::borrow::Cow::Owned(_) => counters.decoded += 1,
@@ -2604,7 +2687,7 @@ impl SegmentManager {
         )
     }
 
-    pub(super) fn walk_collection<const METADATA: bool>(
+    pub(super) fn walk_collection<const METADATA: bool, const LIMIT_RESIDENT: bool>(
         &self,
         ordered: bool,
         limit_bytes: usize,
@@ -2629,7 +2712,7 @@ impl SegmentManager {
         drop(guard);
         let mut result = Ok(());
         let read = |segment: &GrowingSegment, row: &UnifiedEntity| {
-            if limit_bytes != usize::MAX {
+            if LIMIT_RESIDENT && limit_bytes != usize::MAX {
                 let required_bytes = crate::storage::memory_size::entity_bytes(row);
                 if required_bytes > limit_bytes {
                     result = Err(StoreError::ReadLimitExceeded {
@@ -2791,8 +2874,10 @@ impl SegmentManager {
             items.push(entity.into_owned());
             items.len() < limit
         };
-        if let Some(base) = backing_guard.as_ref() {
-            let backing = &self.base_walk(base).in_id_order();
+        let walk = backing_guard.as_ref().map(|base| self.base_walk(base));
+        if let Some(walk) = walk {
+            drop(backing_guard);
+            let backing = &walk.in_id_order();
             self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
         } else {
             let mut skip = offset;
@@ -2867,8 +2952,10 @@ impl SegmentManager {
             items.push(entity.into_owned());
             true
         };
-        if let Some(base) = backing_guard.as_ref() {
-            let backing = &self.base_walk(base).in_id_order();
+        let walk = backing_guard.as_ref().map(|base| self.base_walk(base));
+        if let Some(walk) = walk {
+            drop(backing_guard);
+            let backing = &walk.in_id_order();
             self.try_for_each_backed_entity(backing, limit_bytes, 0, None, &mut capture)?;
         } else {
             self.for_each_entity_in_id_order(|entity| capture(std::borrow::Cow::Borrowed(entity)));
@@ -3444,35 +3531,44 @@ impl SegmentManager {
     pub fn current_backing_overlay(
         &self,
     ) -> Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)> {
-        let backing = self.backing.read();
-        let backing = backing.as_ref()?;
+        let guard = self.backing.read();
+        let pinned = self.pin_segments(guard.as_ref()?);
+        let overlay = Self::freeze_overlay(&pinned);
+        Some((pinned.source, overlay))
+    }
+
+    fn freeze_overlay(backing: &BaseWalk) -> Arc<FrozenOverlay> {
         let mut overlay: FrozenOverlay = backing.removed.iter().map(|id| (*id, None)).collect();
-        self.for_each_entity_with_metadata(|entity, metadata| {
-            let bytes =
-                serialize_paged_entity_record(entity, metadata.as_ref(), backing.format_version);
-            overlay.insert(entity.id, Some(Arc::from(bytes)));
-            true
-        });
-        Some((Arc::clone(&backing.source), Arc::new(overlay)))
+        for segment in &backing.segments {
+            let segment = segment.read();
+            segment.for_each_fast(|entity| {
+                let metadata = segment.get_metadata(entity.id);
+                let bytes = serialize_paged_entity_record(
+                    entity,
+                    metadata.as_ref(),
+                    backing.format_version,
+                );
+                overlay.insert(entity.id, Some(Arc::from(bytes)));
+                true
+            });
+        }
+        Arc::new(overlay)
     }
 
     /// What memory changes for the rows of `key`: its rows there, and a mask for
     /// each of its saved rows that was removed or replaced. A row renamed away
     /// from the key must still hide its saved version. The cost follows the rows
     /// of this key, not all rows changed since the last checkpoint.
-    fn current_backing_key_overlay(
+    fn freeze_key_overlay(
         &self,
+        backing: &BaseWalk,
         key: &str,
-    ) -> Result<Option<(Arc<dyn CollectionRead + Send + Sync>, Arc<FrozenOverlay>)>, StoreError>
-    {
-        let backing = self.backing.read();
-        let Some(backing) = backing.as_ref() else {
-            return Ok(None);
-        };
+        schema: Option<&[String]>,
+    ) -> Result<Arc<FrozenOverlay>, StoreError> {
         let mut overlay = FrozenOverlay::new();
         if let Some(mut saved) = backing.source.key_cursor(key)? {
             while let Some(id) = saved.peek_id()? {
-                if backing.removed.contains(&id) || self.get_with(id, |_| ()).is_some() {
+                if backing.removed.contains(&id) || backing.get_with(id, |_| ()).is_some() {
                     overlay.insert(id, None);
                 }
                 saved.skip_record()?;
@@ -3482,17 +3578,16 @@ impl SegmentManager {
             self.rows_walked
                 .fetch_add(backing.removed.len() as u64, Ordering::Relaxed);
             overlay.extend(backing.removed.iter().map(|id| (*id, None)));
-            self.resident_rows().visit(|_, entity| {
-                overlay.insert(entity.id, None);
-                true
-            });
+            for segment in &backing.segments {
+                segment.read().for_each_fast(|entity| {
+                    overlay.insert(entity.id, None);
+                    true
+                });
+            }
         }
-        let position = self
-            .column_schema()
-            .and_then(|schema| schema.iter().position(|name| name == "key"));
+        let position = schema.and_then(|names| names.iter().position(|name| name == "key"));
         let mut failure = None;
-        let (growing, sealed) = self.segments_at_once();
-        for segment in growing.iter().chain(&sealed) {
+        for segment in &backing.segments {
             let segment = segment.read();
             segment.for_each_key_entity(key, position, &mut |entity| {
                 if failure.is_some() {
@@ -3518,6 +3613,6 @@ impl SegmentManager {
         if let Some(error) = failure {
             return Err(error);
         }
-        Ok(Some((Arc::clone(&backing.source), Arc::new(overlay))))
+        Ok(Arc::new(overlay))
     }
 }

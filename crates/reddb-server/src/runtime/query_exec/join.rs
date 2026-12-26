@@ -2114,7 +2114,8 @@ fn try_execute_direct_table_radix_join(
     let mut cancel_err: Option<RedDBError> = None;
     let r_schema_len = right_schema.len();
 
-    right_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+    let read_versions = crate::storage::Versions::from(snapshot.as_ref());
+    right_mgr.rows(read_versions).each(|entity| {
         if cancel.is_active() && (right_row_count & 255) == 0 {
             if let Err(err) = cancel.check() {
                 cancel_err = Some(err);
@@ -2161,7 +2162,7 @@ fn try_execute_direct_table_radix_join(
         right_parts[p].push((key, right_row_count));
         right_row_count += 1;
         true
-    });
+    })?;
     if let Some(err) = cancel_err {
         return Err(err);
     }
@@ -2178,7 +2179,8 @@ fn try_execute_direct_table_radix_join(
     let mut left_row_count = 0u32;
     let l_schema_len = left_schema.len();
 
-    left_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+    let read_versions = crate::storage::Versions::from(snapshot.as_ref());
+    left_mgr.rows(read_versions).each(|entity| {
         if cancel.is_active() && (left_row_count & 255) == 0 {
             if let Err(err) = cancel.check() {
                 cancel_err = Some(err);
@@ -2225,7 +2227,7 @@ fn try_execute_direct_table_radix_join(
         left_parts[p].push((key, left_row_count));
         left_row_count += 1;
         true
-    });
+    })?;
     if let Some(err) = cancel_err {
         return Err(err);
     }
@@ -2886,7 +2888,8 @@ fn try_execute_direct_table_join_aggregate(
     let mut scanned_r = 0u32;
     let r_schema_len = right_schema.len();
 
-    right_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+    let read_versions = crate::storage::Versions::from(snapshot.as_ref());
+    right_mgr.rows(read_versions).each(|entity| {
         if cancel.is_active() && (scanned_r & 255) == 0 {
             if let Err(err) = cancel.check() {
                 cancel_err = Some(err);
@@ -2938,7 +2941,7 @@ fn try_execute_direct_table_join_aggregate(
         }
         right_keys.push(key);
         true
-    });
+    })?;
     if let Some(err) = cancel_err {
         return Err(err);
     }
@@ -3131,7 +3134,8 @@ fn try_execute_direct_table_join_aggregate(
     let l_schema_len = left_schema.len();
 
     if !right_keys.is_empty() {
-        left_mgr.scan_for_each(snapshot.as_ref(), |entity| {
+        let read_versions = crate::storage::Versions::from(snapshot.as_ref());
+        left_mgr.rows(read_versions).each(|entity| {
             if cancel.is_active() && (scanned_l & 255) == 0 {
                 if let Err(err) = cancel.check() {
                     cancel_err = Some(err);
@@ -3270,7 +3274,7 @@ fn try_execute_direct_table_join_aggregate(
                 cur = next[pos];
             }
             true
-        });
+        })?;
     }
     if let Some(err) = cancel_err {
         return Err(err);

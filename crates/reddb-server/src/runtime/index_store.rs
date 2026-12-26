@@ -3637,7 +3637,7 @@ impl IndexStore {
         let mut row_count = 0usize;
         let mut failure: Option<crate::api::RedDBError> = None;
 
-        manager.try_for_each_entity(read_bytes_max, |entity| {
+        manager.rows(crate::storage::Versions::All).at_most_bytes(read_bytes_max).each(|entity| {
             if !matches!(
                 entity.kind,
                 crate::storage::EntityKind::TableRow { .. }
@@ -3783,10 +3783,13 @@ impl IndexStore {
         // Only table rows take the short way. A time series has only points,
         // so its first one tells.
         let mut points = false;
-        manager.try_for_each_entity(read_bytes_max, |entity| {
-            points = matches!(entity.kind, crate::storage::EntityKind::TimeSeriesPoint(_));
-            false
-        })?;
+        manager
+            .rows(crate::storage::Versions::All)
+            .at_most_bytes(read_bytes_max)
+            .each(|entity| {
+                points = matches!(entity.kind, crate::storage::EntityKind::TimeSeriesPoint(_));
+                false
+            })?;
         if points {
             return Ok(false);
         }
@@ -3832,7 +3835,7 @@ impl IndexStore {
                     self.hash
                         .with_index_mut(collection, &idx.name, |hash_index| {
                             hash_index.reserve(expected_rows);
-                            if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
+                            if let Err(err) = manager.rows(crate::storage::Versions::All).at_most_bytes(read_bytes_max).each(|entity| {
                                 if !matches!(
                                     entity.kind,
                                     crate::storage::EntityKind::TableRow { .. }
@@ -3898,7 +3901,7 @@ impl IndexStore {
                     let found = self.sorted.with_index_mut(collection, col, |sorted_index| {
                         let hash_res = self.hash.with_index_mut(collection, &pocket, |hash_index| {
                             hash_index.reserve(expected_rows);
-                            if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
+                            if let Err(err) = manager.rows(crate::storage::Versions::All).at_most_bytes(read_bytes_max).each(|entity| {
                                 if !matches!(
                                     entity.kind,
                                     crate::storage::EntityKind::TableRow { .. }
@@ -3960,17 +3963,25 @@ impl IndexStore {
                     }
                     if !found {
                         let mut any_row_has_col = false;
-                        manager.try_for_each_entity(read_bytes_max, |entity| {
-                            if let crate::storage::EntityData::Row(row) = &entity.data {
-                                if resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
+                        manager
+                            .rows(crate::storage::Versions::All)
+                            .at_most_bytes(read_bytes_max)
+                            .each(|entity| {
+                                if let crate::storage::EntityData::Row(row) = &entity.data {
+                                    if resolve_direct_row_field(
+                                        row,
+                                        primary_schema.as_ref(),
+                                        col,
+                                        slot,
+                                    )
                                     .is_some()
-                                {
-                                    any_row_has_col = true;
-                                    return false;
+                                    {
+                                        any_row_has_col = true;
+                                        return false;
+                                    }
                                 }
-                            }
-                            true
-                        })?;
+                                true
+                            })?;
                         if any_row_has_col || saw_value {
                             return Err(crate::api::RedDBError::Internal(format!(
                                 "sorted index for collection '{collection}' column '{col}' was not found"
@@ -3990,7 +4001,7 @@ impl IndexStore {
                     let mut failure: Option<crate::api::RedDBError> = None;
                     self.sorted
                         .with_composite_index_mut(collection, &idx.columns, |comp| {
-                            if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
+                            if let Err(err) = manager.rows(crate::storage::Versions::All).at_most_bytes(read_bytes_max).each(|entity| {
                                 if !matches!(
                                     entity.kind,
                                     crate::storage::EntityKind::TableRow { .. }
@@ -4051,7 +4062,7 @@ impl IndexStore {
                         .and_then(|s| s.iter().position(|c| c == col));
                     let mut failure: Option<crate::api::RedDBError> = None;
                     let mut stack = [0u8; 16];
-                    manager.try_for_each_entity(read_bytes_max, |entity| {
+                    manager.rows(crate::storage::Versions::All).at_most_bytes(read_bytes_max).each(|entity| {
                         if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. }) {
                             return true;
                         }
