@@ -1892,23 +1892,28 @@ async fn wait_for_a_leader(
     let start = Instant::now();
     while start.elapsed() < time {
         for (i, sup) in cluster.sups.iter().enumerate() {
-            // The first node leads for a moment, until it hears that others
-            // know more. It has written nothing then.
-            if sup.is_control_leader() && !matches!(sup.control_log().last_index(), Ok(0)) {
-                let (committed, known) = sup.control_log_entries().unwrap();
-                assert!(
-                    known.starts_with(decisions),
-                    "{} leads without the original decisions: {known:?}",
-                    NODES[i]
-                );
-                assert!(
-                    known[decisions.len()..].iter().any(|entry| {
-                        entry.kind == DurableControlPlaneKind::LeaderConfiguration
-                            && entry.index <= committed
-                    }),
-                    "{} leads without a committed election record: {committed}, {known:?}",
-                    NODES[i]
-                );
+            if !sup.is_control_leader() {
+                continue;
+            }
+            let (committed, known) = sup.control_log_entries().unwrap();
+            // The first server can start as a provisional leader without a lease.
+            if known.is_empty() && !sup.has_valid_cluster_lease() {
+                continue;
+            }
+            // A stale leader is a failure even if it never commits its marker.
+            assert!(
+                known.starts_with(decisions),
+                "{} leads without the original decisions: {known:?}",
+                NODES[i]
+            );
+            // Without a fixed voter list, promotion appends the marker and
+            // finish_open_decision commits it on a later heartbeat round.
+            let term = sup.current_term();
+            if known[decisions.len()..].iter().any(|entry| {
+                entry.kind == DurableControlPlaneKind::LeaderConfiguration
+                    && entry.term == term
+                    && entry.index <= committed
+            }) {
                 return Some(i);
             }
         }
