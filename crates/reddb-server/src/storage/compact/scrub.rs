@@ -55,7 +55,8 @@ pub fn scrub_paged(path: &Path) -> Result<PagedScrubReport> {
     })
 }
 
-pub(super) fn verify_recovery_vector_pages(path: &Path) -> Result<()> {
+/// Returns the number of pages without an owner.
+pub(super) fn verify_recovery_vector_pages(path: &Path) -> Result<u64> {
     let source = Arc::new(Source::open(path)?);
     super::salvage::verify_supported_source(path, &source)?;
     let (trees, catalog) = inspect_all_trees(&source)?;
@@ -69,7 +70,7 @@ pub(super) fn verify_recovery_vector_pages(path: &Path) -> Result<()> {
     assets.physical()?;
     assets.metadata(path, None, internal.document()?)?;
     catalog.claim_retired(&source)?;
-    source.verify_unclaimed_vector_pages()
+    source.lost_pages(super::verified_without)
 }
 
 /// Inspect trees in a closed, checkpointed paged store without writing to it.
