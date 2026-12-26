@@ -216,11 +216,22 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .is_some_and(|certs| !certs.is_empty());
         let peer_authenticated = has_shared_secret || has_mtls_peer_cert;
         let req = request.into_inner();
+        // The other server drops the call of a read whose client is gone. A
+        // write goes on: a lost connection says nothing about its client.
+        let read = req
+            .sql
+            .trim_start()
+            .get(..6)
+            .is_some_and(|word| word.eq_ignore_ascii_case("select"));
+        let cancellation = crate::runtime::query_budget::RequestCancellation::new();
+        let stop = read.then(|| cancellation.stop_on_drop());
         let reply = tokio::task::spawn_blocking(move || {
+            let _cancellation = read.then(|| cancellation.install());
             coord.handle_forward_query_with_auth(req, peer_authenticated)
         })
         .await
         .map_err(|err| Status::internal(format!("forward_query task failed: {err}")))?;
+        drop(stop);
         Ok(Response::new(reply))
     }
 

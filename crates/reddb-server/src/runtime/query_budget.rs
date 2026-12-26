@@ -67,12 +67,35 @@ impl RequestCancellation {
         self.cancelled.looks.load(Ordering::Relaxed)
     }
 
+    /// Cancels when the guard is dropped before [`StopOnDrop::finished`]: an
+    /// asynchronous call is dropped when its client closes the connection.
+    pub(crate) fn stop_on_drop(&self) -> StopOnDrop {
+        StopOnDrop(Some(self.clone()))
+    }
+
     pub(crate) fn install(&self) -> RequestCancellationScope {
         let previous =
             REQUEST_CANCEL.with(|slot| slot.borrow_mut().replace(Arc::clone(&self.cancelled)));
         RequestCancellationScope {
             previous,
             _thread: PhantomData,
+        }
+    }
+}
+
+/// See [`RequestCancellation::stop_on_drop`].
+pub(crate) struct StopOnDrop(Option<RequestCancellation>);
+
+impl StopOnDrop {
+    pub(crate) fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancellation) = &self.0 {
+            cancellation.cancel();
         }
     }
 }
@@ -270,6 +293,20 @@ impl QueryCancellationHandle {
             }
         }
         Ok(())
+    }
+
+    /// Completes when the statement has to stop. For a read that waits for
+    /// another server and does nothing itself.
+    pub(crate) async fn stopped(&self) -> RedDBError {
+        if !self.is_active() {
+            return std::future::pending().await;
+        }
+        loop {
+            if let Err(error) = self.check() {
+                return error;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 /// Statements that wait in a test until something stops them, by a name in

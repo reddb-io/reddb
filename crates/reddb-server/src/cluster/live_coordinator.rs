@@ -3629,6 +3629,19 @@ impl LiveClusterCoordinator {
         Ok(handle.block_on(fut))
     }
 
+    /// Like [`Self::block_on_cluster`] for a read, which stops waiting for the
+    /// other servers when its client is gone.
+    fn block_on_read<F: Future>(&self, fut: F) -> RedDBResult<F::Output> {
+        let cancellation = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        self.block_on_cluster(async {
+            tokio::select! {
+                biased;
+                done = fut => Ok(done),
+                error = cancellation.stopped() => Err(error),
+            }
+        })?
+    }
+
     /// Synchronize the local `ShardOwnershipCatalog` from committed
     /// `FileControlPlaneLog` entries on the attached [`SupervisorNode`].
     ///
@@ -10647,7 +10660,7 @@ impl LiveClusterCoordinator {
         self.forwarded_requests_total
             .fetch_add(1, Ordering::Relaxed);
         let reply = self
-            .block_on_cluster(self.supervisor.send_forward_query_rpc(
+            .block_on_read(self.supervisor.send_forward_query_rpc(
                 &mirror_peer.grpc_addr,
                 req,
                 Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
@@ -10715,7 +10728,7 @@ impl LiveClusterCoordinator {
                 fwd_snap.apply_to(&mut req);
                 self.forwarded_requests_total
                     .fetch_add(1, Ordering::Relaxed);
-                self.block_on_cluster(async {
+                let call = async {
                     let rpc = self.supervisor.forward_query_with_stage(
                         &owner_peer.grpc_addr,
                         req,
@@ -10743,7 +10756,12 @@ impl LiveClusterCoordinator {
                     } else {
                         rpc.await
                     }
-                })
+                };
+                if read_until.is_some() {
+                    self.block_on_read(call)
+                } else {
+                    self.block_on_cluster(call)
+                }
             },
         );
 
@@ -11477,7 +11495,7 @@ impl LiveClusterCoordinator {
             // packets leave immediately, then execute the local leg inline
             // while peers scan in parallel, then await the remote replies.
             let fwd_snap = self.capture_forwarded_identity_snapshot();
-            let round = self.block_on_cluster(async {
+            let round = self.block_on_read(async {
                 let mut set = JoinSet::new();
                 let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
                 for (owner_id, expected_cuts) in remote_owners {
@@ -13661,7 +13679,7 @@ impl LiveClusterCoordinator {
             (Some(res), Vec::new())
         } else {
             let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-            self.block_on_cluster(async {
+            self.block_on_read(async {
                 let mut set = JoinSet::new();
                 for (mirror_id, expected_cuts) in remote_mirrors {
                     let coord = Arc::clone(self);

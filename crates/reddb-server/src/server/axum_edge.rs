@@ -882,7 +882,12 @@ impl RedDBServer {
         };
         let (head_tx, head_rx) = oneshot::channel::<EdgeStreamResponse>();
         let server = self.clone();
+        // The statement ends before the head goes out. Until then only this
+        // future can tell that the client has closed the connection.
+        let cancellation = crate::runtime::query_budget::RequestCancellation::new();
+        let stop = cancellation.stop_on_drop();
         tokio::task::spawn_blocking(move || {
+            let _cancellation = cancellation.install();
             // Connection/principal permits cover the whole stream. The
             // execution and transaction permits are released once engine work
             // finishes, never across idle keep-alive sockets.
@@ -900,7 +905,9 @@ impl RedDBServer {
             );
             sink.finish();
         });
-        match head_rx.await {
+        let head = head_rx.await;
+        stop.finished();
+        match head {
             Ok(response) => stream_response_to_axum(response),
             // The producer dropped the head sender without emitting a
             // complete response head — surface a 500 rather than hang.

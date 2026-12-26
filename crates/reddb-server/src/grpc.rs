@@ -592,8 +592,12 @@ where
         };
     let bundle = crate::runtime::execution_context::snapshot_bundle();
     let runtime = runtime.clone();
+    // The call is dropped when its client ends it or closes the connection.
+    let cancellation = crate::runtime::query_budget::RequestCancellation::new();
+    let _stop = cancellation.stop_on_drop();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _cancellation = cancellation.install();
         let _connection = crate::runtime::request_connection::RequestConnection::enter(&runtime);
         crate::runtime::execution_context::with_snapshot_bundle(&bundle, f)
     })
