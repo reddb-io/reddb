@@ -1060,6 +1060,10 @@ fn apply_definition(
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/handoff.rs"]
+mod handoff;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::store::AuthStore;
@@ -3096,6 +3100,8 @@ mod tests {
         second.primary_logical_head_lsn()
     }
 
+    const PROBED_IDS: [i64; 11] = [0, 49, 199, 200, 299, 399, 1_000, 1_099, 2_000, 5_000, 5_299];
+
     /// The rows by a walk, and some of them by the key.
     fn table_of(runtime: &RedDBRuntime) -> Vec<(Option<i64>, Option<i64>)> {
         let read = |sql: &str| -> Vec<_> {
@@ -3108,7 +3114,7 @@ mod tests {
         };
         let mut rows = read("SELECT id, n FROM t");
         rows.sort();
-        for id in [0, 49, 199, 200, 299, 399, 1_000, 1_099, 2_000, 5_000, 5_299] {
+        for id in PROBED_IDS {
             rows.extend(read(&format!("SELECT id, n FROM t WHERE id = {id}")));
             rows.push((Some(-1), Some(id)));
         }
@@ -3317,13 +3323,8 @@ mod tests {
             6 => format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"n": {id}}})"#),
             _ => format!("INSERT INTO net NODE (label, node_type) VALUES ('n{id}', 'x')"),
         };
-        let table = |writer: u64| match writer {
-            0..=4 => "t",
-            5 => "pairs",
-            6 => "docs",
-            _ => "net",
-        };
         let mut wrong = Vec::new();
+        let mut confirmed_deletes = 0;
         for round in 0..20_u64 {
             let directory = tempfile::tempdir().expect("directory");
             let (first, second) = two_servers(directory.path());
@@ -3338,40 +3339,47 @@ mod tests {
             follow(&first, &second, &LogicalChangeApplier::new(position));
             let log = first.primary_replication().expect("primary");
             let start = first.primary_logical_head_lsn();
-            let count = |runtime: &RedDBRuntime, name: &str| {
-                answer(runtime, &format!("SELECT * FROM {name}")).len()
-            };
             let stop = std::sync::atomic::AtomicBool::new(false);
-            let (sent, records) = std::thread::scope(|scope| {
+            let (sent, records, demotion) = std::thread::scope(|scope| {
                 let writers: Vec<_> = (0..CLIENTS)
                     .map(|writer| {
                         let (first, stop) = (&first, &stop);
                         scope.spawn(move || {
                             let client = 100 + writer;
-                            let (mut rows, mut updates, mut refused) = (Vec::new(), 0_i64, 0);
+                            set_current_connection_id(client);
+                            let (mut rows, mut updates, mut deleted) = (Vec::new(), 0_i64, false);
+                            let mut replies = handoff::Replies::default();
                             for n in 0..768 {
                                 let id = (10_000 + n * CLIENTS + writer) as usize;
-                                match run_as(first, client, &statement(writer, id)) {
-                                    Ok(_) => rows.push(id),
-                                    Err(_) => refused += 1,
+                                if replies.send(first, &statement(writer, id)) {
+                                    rows.push(id);
                                 }
-                                let update = format!("UPDATE t SET n = n + 1 WHERE id = {writer}");
-                                match run_as(first, client, &update) {
-                                    Ok(_) => updates += 1,
-                                    Err(_) => refused += 1,
+                                if replies.incomplete() {
+                                    break;
                                 }
-                                if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                                    return (writer, rows, updates, refused);
+                                if writer == 0 && n == 0 {
+                                    deleted = replies.send(first, "DELETE FROM t WHERE id = 399");
+                                } else {
+                                    let update =
+                                        format!("UPDATE t SET n = n + 1 WHERE id = {writer}");
+                                    if replies.send(first, &update) {
+                                        updates += 1;
+                                    }
                                 }
+                                if stop.load(std::sync::atomic::Ordering::SeqCst)
+                                    || replies.incomplete()
+                                {
+                                    break;
+                                }
+                                replies.exhausted = n == 767;
                             }
-                            panic!("client {writer} exhausted the statement budget")
+                            clear_current_connection_id();
+                            (writer, rows, updates, deleted, replies)
                         })
                     })
                     .collect();
                 std::thread::sleep(std::time::Duration::from_millis(60 + round * 7));
-                first
-                    .demote_to_replica_in_process("127.0.0.1:1".into(), 5)
-                    .expect("becomes a replica");
+                let demotion = first.demote_to_replica_in_process("127.0.0.1:1".into(), 5);
                 let records = log.wal_buffer.read_since(start, usize::MAX);
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3379,7 +3387,7 @@ mod tests {
                     .into_iter()
                     .map(|writer| writer.join().expect("writer"))
                     .collect();
-                (sent, records)
+                (sent, records, demotion)
             });
             let applier = LogicalChangeApplier::new(start);
             for (_, bytes) in &records {
@@ -3389,54 +3397,101 @@ mod tests {
                     .expect("apply");
                 impl_replica_loop::sync_replicated_change_aux_state(&second, &record);
             }
-            let (new_primary, former) = (table_of(&second), table_of(&first));
-            let has: std::collections::HashSet<_> = new_primary.iter().collect();
             let (mut stored, mut updated, mut refused) = (0, 0, 0);
             let mut faults = Vec::new();
-            for (writer, rows, updates, errors) in &sent {
-                stored += rows.len();
-                updated += updates;
-                refused += errors;
-                let missing = match writer {
-                    0..=3 => rows
-                        .iter()
-                        .filter(|id| !has.contains(&(Some(**id as i64), Some(1))))
-                        .count(),
-                    4 => rows
-                        .iter()
-                        .flat_map(|id| (id * BULK..(id + 1) * BULK).map(|n| 1_000_000 + n as i64))
-                        .filter(|id| !has.contains(&(Some(*id), Some(1))))
-                        .count(),
-                    _ => rows.len().abs_diff(count(&second, table(*writer))),
-                };
-                if missing > 0 {
-                    faults.push(format!("{missing} new rows of client {writer}"));
-                }
-                let found = new_primary.iter().find(|row| row.0 == Some(*writer as i64));
-                let found = found.and_then(|row| row.1);
-                if found != Some(*updates) {
-                    faults.push(format!(
-                        "client {writer}: {updates} updates, found {found:?}"
-                    ));
-                }
+            if let Err(error) = demotion {
+                faults.push(format!("demotion failed: {error}"));
             }
-            if former != new_primary {
+            let required = first.current_durable_logical_lsn();
+            let received = records.last().map_or(start, |(lsn, _)| *lsn);
+            let applied = applier.last_applied_lsn();
+            println!("RESULT unplanned round {round} required={required} received={received} applied={applied}");
+            if received != required || applied != required {
                 faults.push(format!(
-                    "the former primary has {} rows, the new one {}",
-                    former.len(),
-                    new_primary.len()
+                    "expected replica at {required}, received {received}, applied {applied}"
                 ));
             }
-            for name in ["pairs", "docs", "net"] {
-                let (new, old) = (count(&second, name), count(&first, name));
-                if new != old {
-                    faults.push(format!(
-                        "{name}: {old} on the former primary, {new} on the new"
-                    ));
+            let mut t: Vec<_> = (0_i64..400).map(|id| (Some(id), Some(0_i64))).collect();
+            let mut pairs = Vec::new();
+            let mut documents = Vec::new();
+            let mut nodes = Vec::new();
+            for (writer, rows, updates, deleted, replies) in &sent {
+                println!("RESULT unplanned round {round}, client {writer}: {replies:?}, delete={deleted}");
+                if replies.incomplete() {
+                    faults.push(format!("incomplete replies from client {writer}"));
+                }
+                stored += rows.len();
+                updated += updates;
+                refused += replies.refused;
+                t[*writer as usize].1 = Some(*updates);
+                if *deleted {
+                    confirmed_deletes += 1;
+                    t.retain(|row| row.0 != Some(399));
+                }
+                for &id in rows {
+                    match *writer {
+                        0..=3 => t.push((Some(id as i64), Some(1))),
+                        4 => t.extend(
+                            (id * BULK..(id + 1) * BULK)
+                                .map(|n| (Some(1_000_000 + n as i64), Some(1))),
+                        ),
+                        5 => pairs.push((Some(format!("k{id}")), Some(id as i64))),
+                        6 => documents.push(Some(id as i64)),
+                        _ => nodes.push((Some(format!("n{id}")), Some(String::from("x")))),
+                    }
                 }
             }
+            t.sort_unstable();
+            let scanned = t.len();
+            for id in PROBED_IDS {
+                if let Some(row) = t[..scanned].iter().find(|row| row.0 == Some(id)).copied() {
+                    t.push(row);
+                }
+                t.push((Some(-1), Some(id)));
+            }
+            pairs.sort_unstable();
+            documents.sort_unstable();
+            nodes.sort_unstable();
+            let check = |name: &str, runtime: &RedDBRuntime, faults: &mut Vec<String>| {
+                handoff::compare(&format!("{name} table"), &t, &table_of(runtime), faults);
+                let text = |cell: &Option<Value>| {
+                    cell.as_ref().and_then(Value::as_text).map(str::to_owned)
+                };
+                let number = |cell: &Option<Value>| cell.as_ref().and_then(Value::as_integer);
+                let mut kv: Vec<_> = answer(runtime, "SELECT key, value FROM pairs")
+                    .iter()
+                    .map(|row| (text(&row[0]), number(&row[1])))
+                    .collect();
+                let mut docs: Vec<_> = answer(runtime, "SELECT n FROM docs")
+                    .iter()
+                    .map(|row| number(&row[0]))
+                    .collect();
+                let mut graph: Vec<_> = answer(runtime, "SELECT label, node_type FROM net")
+                    .iter()
+                    .map(|row| (text(&row[0]), text(&row[1])))
+                    .collect();
+                kv.sort_unstable();
+                docs.sort_unstable();
+                graph.sort_unstable();
+                handoff::compare(&format!("{name} pairs"), &pairs, &kv, faults);
+                handoff::compare(&format!("{name} docs"), &documents, &docs, faults);
+                handoff::compare(&format!("{name} net"), &nodes, &graph, faults);
+            };
+            check("former primary", &first, &mut faults);
+            check("receiving replica", &second, &mut faults);
+            let disks = [
+                ("former primary reopened", handoff::restart_options(&first)),
+                (
+                    "receiving replica reopened",
+                    handoff::restart_options(&second),
+                ),
+            ];
+            drop((log, first, second));
+            for (name, options) in disks {
+                check(name, &handoff::reopen(options), &mut faults);
+            }
             println!(
-                "RESULT round {round}: {stored} inserts and {updated} updates answered with OK, \
+                "RESULT unplanned round {round}: {stored} inserts and {updated} updates answered with OK, \
                  {refused} refused, faults: {faults:?}"
             );
             assert!(stored > 0 && updated > 0, "the clients changed nothing");
@@ -3446,6 +3501,10 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "wrong in the rounds {wrong:?}");
+        assert!(
+            confirmed_deletes > 0,
+            "no acknowledged delete in the unplanned rounds"
+        );
     }
 
     /// Rows of other models that a former primary receives after an undone

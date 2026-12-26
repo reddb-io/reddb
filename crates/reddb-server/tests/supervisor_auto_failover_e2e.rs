@@ -20,7 +20,7 @@ use reddb_grpc_proto::supervisor::{
     SupervisorSwitchoverRequest,
 };
 use reddb_grpc_proto::Empty;
-use reddb_server::api::RedDBOptions;
+use reddb_server::api::{RedDBError, RedDBOptions};
 use reddb_server::auth::{AuthConfig, AuthStore};
 use reddb_server::cluster::{authorize_with_owner_proof, AuthBootstrapInput, BootstrapDisposition};
 use reddb_server::grpc::{GrpcServerOptions, RedDBGrpcServer, WitnessGrpcServer};
@@ -37,6 +37,9 @@ use reddb_server::runtime::RedDBRuntime;
 use reddb_server::storage::DeployProfile;
 use reddb_types::Value;
 use tonic::Request;
+
+#[path = "support/handoff.rs"]
+mod handoff;
 
 fn bind_free_tcp() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral tcp port");
@@ -858,15 +861,18 @@ async fn writes_beside_planned_changes_of_the_primary() {
     wait_for_row_count(&node_b.runtime, "moved", CLIENTS, Duration::from_secs(10)).await;
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writers: Vec<_> = (0..CLIENTS)
         .map(|client| {
             let nodes = [node_a.runtime.clone(), node_b.runtime.clone()];
             let stop = Arc::clone(&stop);
+            let deleted = Arc::clone(&deleted);
             std::thread::spawn(move || {
-                let (mut rows, mut updates, mut refused) = (Vec::new(), 0_i64, 0);
+                let (mut rows, mut updates) = (Vec::new(), 0_i64);
+                let mut replies = handoff::Replies::default();
                 for n in 0_i64..4_096 {
-                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        return (client, rows, updates, refused, false);
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) || replies.incomplete() {
+                        return (client, rows, updates, replies);
                     }
                     let primary = nodes.iter().find(|node| !node.is_replica());
                     let Some(primary) = primary else {
@@ -877,25 +883,35 @@ async fn writes_beside_planned_changes_of_the_primary() {
                     let ids = first..first + if client == 0 { BULK } else { 1 };
                     let values: Vec<_> = ids.clone().map(|id| format!("({id}, 1)")).collect();
                     let insert = format!("INSERT INTO moved (id, n) VALUES {}", values.join(", "));
-                    match primary.execute_query(&insert) {
-                        Ok(_) => rows.extend(ids),
-                        Err(_) => refused += 1,
+                    if replies.send(primary, &insert) {
+                        rows.extend(ids);
                     }
-                    let update = format!("UPDATE moved SET n = n + 1 WHERE id = {client}");
-                    match primary.execute_query(&update) {
-                        Ok(_) => updates += 1,
-                        Err(_) => refused += 1,
+                    if replies.incomplete() {
+                        break;
+                    }
+                    if client == 0 && n == 0 && !rows.is_empty() {
+                        if replies.send(primary, &format!("DELETE FROM moved WHERE id = {first}")) {
+                            rows.retain(|id| *id != first);
+                            deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    } else {
+                        let update = format!("UPDATE moved SET n = n + 1 WHERE id = {client}");
+                        if replies.send(primary, &update) {
+                            updates += 1;
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                (client, rows, updates, refused, true)
+                replies.exhausted = !replies.incomplete();
+                (client, rows, updates, replies)
             })
         })
         .collect();
 
     let mut refused_changes = 0;
     let mut done = 0;
-    while done < CHANGES {
+    let mut faults = Vec::new();
+    'switches: while done < CHANGES {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let (from, to, name, source, target, former) = if node_a.runtime.is_replica() {
             (
@@ -918,17 +934,28 @@ async fn writes_beside_planned_changes_of_the_primary() {
         };
         report_handoff_progress(source, target, name, "before");
         let started = Instant::now();
-        let answer = RedDbSupervisorClient::connect(from.clone())
-            .await
-            .expect("primary")
+        let mut client = match RedDbSupervisorClient::connect(from.clone()).await {
+            Ok(client) => client,
+            Err(error) => {
+                faults.push(format!("cannot contact primary: {error}"));
+                break;
+            }
+        };
+        let answer = match client
             .coordinated_switchover(Request::new(SupervisorSwitchoverRequest {
                 target_node_id: name.into(),
                 target_addr: to.clone(),
                 timeout_ms: 10_000,
             }))
             .await
-            .expect("answer")
-            .into_inner();
+        {
+            Ok(answer) => answer.into_inner(),
+            Err(error) => {
+                report_handoff_progress(source, target, name, "unanswered");
+                faults.push(format!("no switchover reply: {error}"));
+                break;
+            }
+        };
         println!(
             "RESULT change to {name}: {} in {} ms {}",
             answer.ok,
@@ -946,7 +973,10 @@ async fn writes_beside_planned_changes_of_the_primary() {
             }
             let end = Instant::now() + FAILOVER_DEADLINE;
             while node_a.runtime.is_replica() && node_b.runtime.is_replica() {
-                assert!(Instant::now() < end, "no primary");
+                if Instant::now() >= end {
+                    faults.push("no primary after a refused handoff".into());
+                    break 'switches;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
@@ -958,17 +988,34 @@ async fn writes_beside_planned_changes_of_the_primary() {
         .map(|writer| writer.join().expect("client"))
         .collect();
 
-    let table = |node: &LiveDataNode| {
-        let answer = node.runtime.execute_query("SELECT id, n FROM moved");
+    let mut expected = Vec::new();
+    if !deleted.load(std::sync::atomic::Ordering::SeqCst) {
+        faults.push("no acknowledged delete in the planned case".into());
+    }
+    for (client, stored, updates, replies) in &sent {
+        println!(
+            "RESULT planned client {client}: {replies:?}, {} retained inserts, {updates} updates",
+            stored.len()
+        );
+        if stored.is_empty() || replies.incomplete() {
+            faults.push(format!("client {client} incomplete: {replies:?}"));
+        }
+        expected.push((*client, *updates));
+        expected.extend(stored.iter().map(|&id| (id, 1)));
+    }
+    expected.sort_unstable();
+    let table = |node: &RedDBRuntime| {
+        let answer = node.execute_query("SELECT id, n FROM moved");
         let mut rows: Vec<(i64, i64)> = answer
             .expect("rows")
             .result
             .records
             .iter()
             .map(|row| {
-                let cell = |name| match row.get(name) {
-                    Some(Value::Integer(value)) => *value,
-                    other => panic!("{name} is {other:?}"),
+                let cell = |name| {
+                    row.get(name)
+                        .and_then(Value::as_integer)
+                        .expect("integer cell")
                 };
                 (cell("id"), cell("n"))
             })
@@ -977,57 +1024,47 @@ async fn writes_beside_planned_changes_of_the_primary() {
         rows
     };
     let end = Instant::now() + Duration::from_secs(20);
-    while table(&node_a) != table(&node_b) && Instant::now() < end {
+    while table(&node_a.runtime) != table(&node_b.runtime) {
+        if Instant::now() >= end {
+            faults.push("servers did not converge within 20 seconds".into());
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let (of_a, of_b) = (table(&node_a), table(&node_b));
-    let mut faults = Vec::new();
-    for (name, rows) in [("node-a", &of_a), ("node-b", &of_b)] {
-        let has: std::collections::HashMap<i64, i64> = rows.iter().copied().collect();
-        for (client, stored, updates, refused, _) in &sent {
-            let missing = stored.iter().filter(|id| !has.contains_key(*id)).count();
-            println!(
-                "RESULT {name}, client {client}: {} rows and {updates} updates answered with OK, \
-                 {refused} refused; {missing} rows missing, {:?} updates there",
-                stored.len(),
-                has.get(client)
-            );
-            if stored.is_empty() {
-                faults.push(format!("client {client} stored nothing"));
-            }
-            if missing > 0 || has.get(client) != Some(updates) {
-                faults.push(format!("{name}, client {client}"));
-            }
-        }
-    }
-    let answered: usize = sent.iter().map(|client| client.1.len()).sum();
-    println!(
-        "RESULT {} rows on node-a, {} on node-b, {} expected",
-        of_a.len(),
-        of_b.len(),
-        answered + CLIENTS as usize
-    );
-    println!(
-        "RESULT acknowledged writes: faults={faults:?}, tables_equal={}",
-        of_a == of_b
-    );
+    let (of_a, of_b) = (table(&node_a.runtime), table(&node_b.runtime));
+    handoff::compare("node-a live", &expected, &of_a, &mut faults);
+    handoff::compare("node-b live", &expected, &of_b, &mut faults);
+    let disks = [
+        ("node-a reopened", handoff::restart_options(&node_a.runtime)),
+        ("node-b reopened", handoff::restart_options(&node_b.runtime)),
+    ];
+    let runtimes = [node_a.runtime.clone(), node_b.runtime.clone()];
     node_a.kill();
     node_b.kill();
     witness.stop();
+    let shutdown = tokio::task::spawn_blocking(move || {
+        runtimes.map(|runtime| runtime.graceful_shutdown(false))
+    })
+    .await
+    .expect("stop the replica loops");
+    for ((name, options), outcome) in disks.into_iter().zip(shutdown) {
+        if !outcome.is_ok_and(|report| report.flushed_wal && report.final_checkpoint) {
+            faults.push(format!("{name} incomplete shutdown"));
+        }
+        let rows = tokio::task::spawn_blocking(move || table(&handoff::reopen(options)))
+            .await
+            .expect("read reopened node");
+        handoff::compare(name, &expected, &rows, &mut faults);
+    }
+    println!(
+        "RESULT planned ledger: {} expected rows, faults={faults:?}",
+        expected.len()
+    );
     assert!(faults.is_empty(), "{faults:?}");
     assert!(of_a == of_b, "the two servers differ");
-    assert_eq!(
-        of_a.len(),
-        answered + CLIENTS as usize,
-        "a refused row is there"
-    );
     assert!(
         refused_changes < 10,
         "ten handoffs refused after {done} successes"
     );
     assert_eq!(done, CHANGES);
-    assert!(
-        sent.iter().all(|writer| !writer.4),
-        "writer budget exhausted"
-    );
 }
