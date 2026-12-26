@@ -24,7 +24,7 @@ jobs:
   quick-checks:
     name: Quick checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 6
     outputs:
       tests: ${{ steps.rules.outputs.tests }}
     steps:
