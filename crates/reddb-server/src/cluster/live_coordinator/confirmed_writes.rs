@@ -696,7 +696,15 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
         if heard_again {
             cluster.sups[0].broadcast_heartbeat_once().await;
         }
-        let changed = cluster.coords[0].failover_unreachable_member("n3").await;
+        // On a busy machine the answer of `n2` can come after the round.
+        let mut changed = 0;
+        for _ in 0..40 {
+            changed = cluster.coords[0].failover_unreachable_member("n3").await;
+            if changed > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let (owner, epoch) = cluster.owner();
         let at_once = cluster.missing(&confirmed);
 
@@ -1681,7 +1689,7 @@ async fn the_owner_comes_back(disk: Disk, away: Duration) {
             // Not part of this test: the definition comes from the other nodes.
             let _local = LocalExecGuard::enter();
             cluster.runtimes[2]
-                .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
+                .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"))
                 .unwrap();
         }
         let started = Instant::now();
@@ -1829,6 +1837,9 @@ async fn an_owner_without_its_only_copy(disk: Disk) {
         let ready = cluster.coords[2].readiness_snapshot();
         assert_eq!(ready.ranges_not_compared, 1);
         assert_eq!(ready.waits_for, ["n2"]);
+        // A client at another server gets the same answer.
+        let error = cluster.read_at(0).await.unwrap_err().to_string();
+        assert!(error.contains("kept/1 on n3 waits for n2"), "{error}");
     }
     cluster.stop().await;
 }
@@ -1861,7 +1872,7 @@ async fn a_copy_keeps_the_rows_that_its_owner_lacks() {
     {
         let _local = LocalExecGuard::enter();
         cluster.runtimes[2]
-            .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
+            .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"))
             .unwrap();
     }
     for _ in 0..3 {

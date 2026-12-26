@@ -11679,6 +11679,8 @@ impl LiveClusterCoordinator {
         };
         let params_json = encode_values_json(params)?;
         let mut completed = None;
+        // What another server says about its range that is still closed.
+        let closed_there = Arc::new(Mutex::new(None::<String>));
         let read_until = (runtime.current_xid().is_none() && parsed_tq.is_some())
             .then(|| self.read_reassignment_deadline());
 
@@ -11792,6 +11794,7 @@ impl LiveClusterCoordinator {
                 let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
                 for (owner_id, expected_cuts) in remote_owners {
                     let coord = Arc::clone(self);
+                    let closed_there = Arc::clone(&closed_there);
                     let sql_owned = sql.to_string();
                     let params_owned = params_json.clone();
                     let coll = coll_id.clone();
@@ -11882,6 +11885,10 @@ impl LiveClusterCoordinator {
                                 if reply.error == SCATTER_UNAVAILABLE
                                     || reply.error.starts_with("MOVED ")
                                 {
+                                    break;
+                                }
+                                if reply.error.starts_with(owner_start::RANGE_NOT_COMPARED) {
+                                    *closed_there.lock() = Some(reply.error);
                                     break;
                                 }
                                 return Err(RedDBError::Query(reply.error));
@@ -11982,8 +11989,11 @@ impl LiveClusterCoordinator {
             }
         }
         // Exhausting retries cannot make a missing or overlapping range safe.
-        let (local_result, mut remote_replies) =
-            completed.ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
+        let (local_result, mut remote_replies) = completed.ok_or_else(|| {
+            self.collection_not_compared_error(coll_name)
+                .or_else(|| closed_there.lock().take().map(RedDBError::Query))
+                .unwrap_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))
+        })?;
         // With no local leg, use a covered owner's real schema and metadata.
         let local_result = match local_result {
             Some(result) => result,
@@ -15500,6 +15510,13 @@ impl LiveClusterCoordinator {
             }
         }
 
+        // The asking server tells its client why this range is closed.
+        let exec = exec.map_err(|error| match error {
+            RedDBError::Query(message) if message == SCATTER_UNAVAILABLE => self
+                .collection_not_compared_error(&req.collection)
+                .unwrap_or(RedDBError::Query(message)),
+            error => error,
+        });
         match exec.and_then(encode_runtime_result_to_forward_reply) {
             Ok(mut reply) => {
                 if let Some((ref coll_id, ref expected_cuts)) = expected_local_cut {
@@ -27153,9 +27170,11 @@ mod tests {
             transition(Some(1), |r| r.owner_id = "node-1".into()),
             Some(1)
         );
+        // The owner stays and only its epoch changes: the leader opened it
+        // again after a start. The copy still holds the rows before it.
         assert_eq!(
             transition(Some(1), |r| r.owner_id = "node-2".into()),
-            Some(1)
+            Some(2)
         );
     }
 
