@@ -1297,6 +1297,20 @@ impl ClusterConfig {
     }
 }
 
+/// The lowest number that a server gives to a row after a start at `now`,
+/// below its node tag.
+///
+/// The tag is the place of the server in the list of peers. Another list, or a
+/// server that lost its disk, gives a tag to a server that doesn't know which
+/// numbers were used with it. The time keeps it above all of them (B-1176):
+/// each second has room for 262,144 rows, and the numbers last until 2060.
+fn first_row_number_at(now: SystemTime) -> u64 {
+    const START_OF_2026: Duration = Duration::from_secs(1_767_225_600);
+    let since = now.duration_since(UNIX_EPOCH + START_OF_2026);
+    let seconds = since.map_or(0, |since| since.as_secs());
+    seconds.min((1 << 30) - 1) << 18
+}
+
 /// Parse `REDDB_CLUSTER_PEERS`:
 /// - Rich form: `node-1=grpc=http://127.0.0.1:5001;http=http://127.0.0.1:8001;wire=127.0.0.1:7001,node-2=...`
 /// - Simple form: `node-1=http://127.0.0.1:5001,node-2=http://127.0.0.1:5002,witness-1=http://127.0.0.1:5003|witness`
@@ -3215,8 +3229,9 @@ impl LiveClusterCoordinator {
             self.snapshot_installs.load(path)?;
             self.restore_handoff_fences(path)?;
         }
-        let tag = self.config.entity_id_node_tag();
-        runtime.db().store().set_cluster_entity_id_prefix(tag);
+        let store = runtime.db().store();
+        store.observe_cluster_entity_seq(first_row_number_at(SystemTime::now()));
+        store.set_cluster_entity_id_prefix(self.config.entity_id_node_tag());
         let tuning = runtime.auto_tuning_plan();
         self.snapshot_apply_gate
             .set_limit(tuning.snapshot_apply_concurrency);
@@ -24790,6 +24805,49 @@ mod tests {
         assert_eq!(restored.epoch(), range.epoch());
         assert_eq!(restored.version(), range.version());
         assert_eq!(restored.bounds(), range.bounds());
+    }
+
+    /// B-1176: another list of peers moves the tags, and the numbers of the
+    /// server that had the tag before are not known here.
+    #[tokio::test]
+    async fn a_new_list_of_peers_repeats_no_row_number() {
+        use crate::replication::supervisor::SupervisorConfig;
+
+        let number_of = |node: &'static str, list: &[&'static str]| {
+            let rt = RedDBRuntime::in_memory().unwrap();
+            let peers = list
+                .iter()
+                .map(|name| ClusterPeerInfo::data(*name, "127.0.0.1:1", "", ""))
+                .collect();
+            let config = ClusterConfig::new("c", node, "127.0.0.1:1", "", "", peers);
+            let sup = SupervisorNode::new_data(
+                rt.clone(),
+                SupervisorConfig::from_failover_profile(
+                    node,
+                    "http://127.0.0.1:1",
+                    Vec::new(),
+                    crate::replication::FailoverProfile::AGGRESSIVE,
+                ),
+            );
+            LiveClusterCoordinator::new(config, sup)
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .unwrap();
+            rt.db().store().next_entity_id().raw()
+        };
+        let before = number_of("node-1", &["node-1", "node-2"]);
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let after = number_of("node-0", &["node-0", "node-1", "node-2"]);
+        assert_eq!(before >> 48, after >> 48, "the same tag");
+        assert!(after >= before + (1 << 18), "{before} then {after}");
+    }
+
+    #[test]
+    fn row_numbers_grow_with_the_time_and_leave_the_tag_alone() {
+        let at = |seconds| first_row_number_at(UNIX_EPOCH + Duration::from_secs(seconds));
+        assert_eq!(at(0), 0, "a clock that is wrong");
+        assert_eq!(at(1_767_225_601), 1 << 18);
+        assert!(at(1_800_000_000) < at(1_800_000_001));
+        assert!(at(u64::from(u32::MAX) * 4) < 1 << 48);
     }
 
     #[test]
