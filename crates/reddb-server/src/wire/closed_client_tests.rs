@@ -432,6 +432,111 @@ async fn a_write_of_a_closed_client_is_there_as_a_whole_or_not_at_all() {
     assert_eq!(count("many"), ROWS as i64);
 }
 
+// --- gRPC and HTTP/2 ------------------------------------------------------
+
+async fn channel(address: std::net::SocketAddr) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect")
+}
+
+/// A server whose every call is one task: a client that is gone aborts it, and
+/// the server sees the end of the call.
+struct Calls(tonic::transport::Channel);
+
+impl Calls {
+    async fn grpc(runtime: &Arc<RedDBRuntime>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let address = listener.local_addr().expect("address");
+        let auth = crate::auth::AuthConfig {
+            require_auth: false,
+            ..crate::auth::AuthConfig::default()
+        };
+        let server = crate::grpc::RedDBGrpcServer::with_options(
+            runtime.as_ref().clone(),
+            crate::grpc::GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(crate::auth::AuthStore::new(auth)),
+        );
+        tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        Self(channel(address).await)
+    }
+
+    async fn http2(runtime: &Arc<RedDBRuntime>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let address = listener.local_addr().expect("address");
+        crate::server::RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(listener);
+        Self(channel(address).await)
+    }
+
+    fn query(&self, sql: &str) -> tokio::task::JoinHandle<Result<String, String>> {
+        let mut client = crate::grpc::proto::red_db_client::RedDbClient::new(self.0.clone());
+        let request = crate::grpc::proto::QueryRequest {
+            query: sql.to_string(),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            match client.query(request).await {
+                Ok(reply) => Ok(reply.into_inner().result_json),
+                Err(status) => Err(status.to_string()),
+            }
+        })
+    }
+
+    fn post(&self, sql: &str, accept: &str) -> tokio::task::JoinHandle<Result<String, String>> {
+        use http_body_util::{BodyExt, Full};
+        let body = crate::json!({ "query": sql }).to_string();
+        let request = http::Request::post("/query")
+            .header("content-type", "application/json")
+            .header("accept", accept)
+            .body(tonic::body::Body::new(Full::new(bytes::Bytes::from(body))))
+            .expect("request");
+        let answer = tower::ServiceExt::oneshot(self.0.clone(), request);
+        tokio::spawn(async move {
+            let answer = answer.await.map_err(|error| error.to_string())?;
+            assert_eq!(answer.version(), http::Version::HTTP_2);
+            let body = answer.into_body().collect().await;
+            let bytes = body.map_err(|error| error.to_string())?.to_bytes();
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_stops_when_its_grpc_or_http2_call_has_ended() {
+    let runtime = runtime();
+    let grpc = Calls::grpc(&runtime).await;
+    let http = Calls::http2(&runtime).await;
+    let send = |name: &str| match name {
+        _ if name.contains("grpc") => grpc.query(&held(name)),
+        _ if name.contains("lines") => http.post(&held(name), "application/x-ndjson"),
+        _ => http.post(&held(name), "application/json"),
+    };
+    for name in ["held_read_grpc", "held_read_http2", "held_read_http2_lines"] {
+        let call = send(name);
+        until(name, State::Running).await;
+        call.abort();
+        until(name, State::Stopped).await;
+        the_slots_are_free(&runtime).await;
+
+        // The connection still works, and a client that waits gets its answer.
+        let name = format!("{name}_waits");
+        let call = send(&name);
+        until(&name, State::Running).await;
+        tokio::time::sleep(A_WHILE).await;
+        until(&name, State::Running).await;
+        release(&name);
+        let answer = call.await.expect("call").expect("answer");
+        assert!(answer.contains(&name), "{answer}");
+    }
+}
+
 /// From here on, an end in the middle would leave a part of the rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_that_has_started_to_publish_goes_on_to_its_end() {
@@ -443,10 +548,14 @@ async fn a_write_that_has_started_to_publish_goes_on_to_its_end() {
         format!("({id}, '')")
     });
     let server = pg_server(&runtime, false).await;
+    let grpc = Calls::grpc(&runtime).await;
+    let http = Calls::http2(&runtime).await;
     for name in [
         "held_write_pg",
         "held_write_redwire_direct",
         "held_write_redwire_full",
+        "held_write_grpc",
+        "held_write_http2",
     ] {
         let sql = format!("UPDATE many SET note = '{name}' WHERE id >= 0");
         if name.ends_with("pg") {
@@ -454,6 +563,13 @@ async fn a_write_that_has_started_to_publish_goes_on_to_its_end() {
             client.write_all(&pg_queries(&[&sql])).await.expect("send");
             until(name, State::Running).await;
             drop(client);
+        } else if !name.contains("redwire") {
+            let call = match name.ends_with("grpc") {
+                true => grpc.query(&sql),
+                false => http.post(&sql, "application/json"),
+            };
+            until(name, State::Running).await;
+            call.abort();
         } else {
             let (mut client, _) = redwire(&runtime, name.ends_with("direct")).await;
             let bytes = request(3, MessageKind::Query, &sql);

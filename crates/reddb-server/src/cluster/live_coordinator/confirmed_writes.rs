@@ -204,8 +204,10 @@ impl Cluster {
         for (coord, rt) in cluster.coords.iter().zip(&cluster.runtimes) {
             coord.apply_catalog_event(event.clone());
             let _local = LocalExecGuard::enter();
-            rt.execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
-                .unwrap();
+            rt.execute_query(&format!(
+                "CREATE TABLE {TABLE} (id INT PRIMARY KEY, note TEXT)"
+            ))
+            .unwrap();
         }
 
         let _ = cluster.sups[0].run_election_round().await;
@@ -614,4 +616,110 @@ async fn a_healthy_owner_on_a_busy_machine_keeps_its_ranges() {
         .filter(|e| e.contains("lease expired"))
         .count();
     assert_eq!(without_lease, 0);
+}
+
+/// A client of `n1` closes its connection while its statement runs at the
+/// owner `n3`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_read_of_a_closed_client_stops_and_a_write_goes_on() {
+    use crate::runtime::query_budget::held_reads::{release, until, State};
+    use crate::runtime::query_budget::RequestCancellation;
+
+    let cluster = Cluster::start().await;
+    cluster.start_loops();
+    for id in 1..=3 {
+        cluster.insert(id).await.unwrap();
+    }
+    let send = |sql: String| {
+        let (coord, client) = (Arc::clone(&cluster.coords[0]), RequestCancellation::new());
+        let gone = client.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _client = client.install();
+            coord.intercept_query(&sql, &[], None, 0, false)
+        });
+        (gone, task)
+    };
+    for (name, rest) in [
+        ("held_read_forwarded_all", ""),
+        ("held_read_forwarded_one", " WHERE id = 2"),
+    ] {
+        let (gone, task) = send(format!("SELECT id AS {name} FROM {TABLE}{rest}"));
+        until(name, State::Running).await;
+        gone.cancel();
+        until(name, State::Stopped).await;
+        assert!(task.await.unwrap().is_err(), "{name}");
+    }
+
+    let name = "held_write_forwarded";
+    let (gone, task) = send(format!("UPDATE {TABLE} SET note = '{name}' WHERE id = 2"));
+    until(name, State::Running).await;
+    gone.cancel();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    until(name, State::Running).await;
+    assert!(!task.is_finished(), "nobody waits for the write");
+    release(name);
+    println!("the write ended with {:?}", task.await.unwrap().map(|_| ()));
+    let written = {
+        let _local = LocalExecGuard::enter();
+        cluster.runtimes[2]
+            .execute_query(&format!("SELECT id FROM {TABLE} WHERE note = '{name}'"))
+            .unwrap()
+    };
+    assert_eq!(written.result.records.len(), 1);
+    cluster.stop().await;
+}
+
+/// The same when `n1` itself is gone, or no longer waits for the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_connection_to_the_owner_stops_a_read_and_no_write() {
+    use crate::runtime::query_budget::held_reads::{release, until, State};
+
+    let cluster = Cluster::start().await;
+    cluster.start_loops();
+    cluster.insert(1).await.unwrap();
+    let send = |sql: String| {
+        let sup = Arc::clone(&cluster.sups[0]);
+        let address = cluster.heartbeats.url.clone();
+        tokio::spawn(async move {
+            let request = ClusterForwardRequest {
+                sql,
+                collection: TABLE.into(),
+                expected_range_id: 1,
+                expected_epoch: 1,
+                local_only: true,
+                hop: 1,
+                ..Default::default()
+            };
+            sup.send_forward_query_rpc(&address, request, Duration::from_secs(60))
+                .await
+        })
+    };
+    let read = "held_read_lost";
+    let call = send(format!("SELECT id AS {read} FROM {TABLE}"));
+    until(read, State::Running).await;
+    call.abort();
+    until(read, State::Stopped).await;
+
+    let write = "held_write_lost";
+    let call = send(format!("UPDATE {TABLE} SET note = '{write}' WHERE id = 1"));
+    until(write, State::Running).await;
+    call.abort();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    until(write, State::Running).await;
+    release(write);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let written = {
+            let _local = LocalExecGuard::enter();
+            cluster.runtimes[2]
+                .execute_query(&format!("SELECT id FROM {TABLE} WHERE note = '{write}'"))
+                .unwrap()
+        };
+        if written.result.records.len() == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the write is lost");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cluster.stop().await;
 }

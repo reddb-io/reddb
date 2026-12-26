@@ -184,6 +184,9 @@ continue in the next call. Send `BEGIN`, the statements and `COMMIT` in one
 `BatchQuery`. A call that ends with an open transaction is rolled back and
 answers `FAILED_PRECONDITION`. An advisory lock is released when its call ends.
 
+A read stops when its client cancels the call, reaches its deadline or closes the
+connection. A write that has started to store its rows goes on to its end.
+
 `QueryCausal` accepts a SQL `SELECT` or `WITH ... SELECT` together with
 a commit bookmark. It checks the bookmark before acquiring the statement
 snapshot. `wait_timeout_ms` bounds the WAL wait, with a server maximum of

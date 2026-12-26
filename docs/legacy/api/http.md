@@ -108,6 +108,9 @@ tests, `INSERT` and `DELETE` finished and an `UPDATE` changed nothing.
 Better, avoid it: write [at most 10,000 rows at once](../query/insert.md#large-imports), or start
 the server with a longer limit, for example `--http-handler-timeout-ms 600000`.
 
+A read whose client has gone stops at once over HTTP/2. Over HTTP/1.1 it stops at the limit above:
+some clients close their sending side and still wait for the answer.
+
 ## Result Caching
 
 The engine's result cache defaults to a 30-second TTL and 1,000 entries, configured through `runtime.result_cache.ttl_seconds` and `runtime.result_cache.capacity_entries`. Collection GETs can reuse eligible reads when `rest.cache.enabled` is true. Writes to a participating table invalidate its cached reads. Collection responses carry `Cache-Control: no-store` for browsers and proxies, including when the server reports an internal cache hit.
