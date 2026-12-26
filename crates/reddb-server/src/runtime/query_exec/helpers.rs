@@ -936,7 +936,9 @@ pub(crate) fn hash_in_lookup_by_key(
     let keys = values
         .iter()
         .filter_map(|value| EqualKeys::of(holds, value))
-        .flatten();
+        .flat_map(|keys| {
+            keys.without_text(|text| idx_store.hash.excludes_text(table, index_name, text))
+        });
     for key in keys {
         if !seen_keys.insert(key.as_ref().to_vec()) {
             continue;
