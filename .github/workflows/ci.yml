@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  eight:
-    name: Writers of documents
+  columns:
+    name: Answer of a checkpoint
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: fdbb6c8ed314b394620e3fddb31e198b6b8220a3
+          ref: 17f5abc0fdd957cd54d552ccd397ab5385bfd49a
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,9 +37,15 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Build
+      - name: With the repair
         if: always()
-        run: cargo test --locked -p reddb-io-server --lib --no-run
-      - name: Again and again
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'test(column_copies)' 2>&1 | tail -60
+      - name: Neighbours
         if: always()
-        run: echo c2V0IC11CkI9JChscyAtdCAkKGZpbmQgdGFyZ2V0L2RlYnVnL2RlcHMgLW5hbWUgInJlZGRiX3NlcnZlci0qIiAtdHlwZSBmIC1wZXJtIC11K3gpIHwgaGVhZCAtMSk7IGVjaG8gIiRCIgpUPXJ1bnRpbWU6OnRyYW5zYWN0aW9uX3dyaXRlcnNfdGVzdHM6OgokQiAtLWV4YWN0ICR7VH1laWdodF93cml0ZXJzX29mX2RvY3VtZW50c19yZWFkX3doYXRfdGhlaXJfc25hcHNob3RfaG9sZHMgMj4mMSB8IHRhaWwgLTUKb25lKCkgeyBmb3IgaSBpbiAkKHNlcSAkMyk7IGRvIFJVU1RfQkFDS1RSQUNFPTEgdGltZW91dCAyMDAgJEIgLS1leGFjdCAkVCQyIC0tbm9jYXB0dXJlID4gLi4vZS8kMS0kaS5sb2cgMj4mMSAmJiBybSAuLi9lLyQxLSRpLmxvZzsgZG9uZTsgfQpta2RpciAtcCAuLi9lCm9uZSBkIGVpZ2h0X3dyaXRlcnNfb2ZfZG9jdW1lbnRzX3JlYWRfd2hhdF90aGVpcl9zbmFwc2hvdF9ob2xkcyAxNTAKZWNobyAiUkVEIGRvY3VtZW50cyAkKGxzIC4uL2UgfCB3YyAtbCkgb2YgMTUwIgpvbmUgdCBlaWdodF93cml0ZXJzX3JlYWRfd2hhdF90aGVpcl9zbmFwc2hvdF9ob2xkcyAzMAplY2hvICJSRUQgdGFibGVzICQobHMgLi4vZSB8IGdyZXAgLWMgJ150Jykgb2YgMzAiCmZvciBmIGluICQobHMgLi4vZS8qLmxvZyB8IGhlYWQgLTEyKTsgZG8gZWNobyAiPT09ICRmIjsgZ3JlcCAtdkUgIl4gKyhhdCB8WzAtOV0rOiAoc3RkfGNvcmV8X198dGVzdCkpIiAkZiB8IGN1dCAtYzEtMTUwMCB8IGhlYWQgLTYwOyBkb25lClsgLXogIiQobHMgLi4vZSkiIF0K | base64 -d > ../e.sh; bash ../e.sh
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server -E 'binary(sql_table_projection) | binary(/columnar/) | binary(saved_column_readers) | binary(range_count) | test(checkpoint) | test(snapshot) | test(background_tasks) | test(b120) | test(shutdown) | test(projection)' 2>&1 | grep -vE '^ +PASS|Compiling' | tail -80
+      - name: Clippy
+        if: always()
+        run: cargo clippy --locked -p reddb-io-server --all-targets -- -D warnings
+      - name: Before it must fail
+        if: always()
+        run: sed -i 's/tasks.request_column_copies(&self.inner);/drop(tasks); self.project_sql_tables(\&|| false);/' crates/reddb-server/src/application/ports_impls_native.rs crates/reddb-server/src/runtime/impl_catalog_accessors.rs; git diff --stat | cat; cargo test --locked -p reddb-io-server --lib the_answer_comes_before 2>&1 | tee ../red.txt | tail -20; git checkout crates; grep -q '0 passed; 1 failed' ../red.txt
