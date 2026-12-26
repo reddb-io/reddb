@@ -399,7 +399,8 @@ impl OverlayHash {
         }
         for &(start, end) in ranges {
             if end - start != 8 {
-                return false;
+                // Every published key has 8 bytes.
+                continue;
             }
             let slice = &buf[start..end];
             let v = i64::from_le_bytes([
@@ -1556,6 +1557,11 @@ impl PagedHashIndex for RuntimeHashIndex {
     }
 
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
+        // A document is also searched under the text of a number, which an
+        // index with nothing but numbers excludes without a read.
+        if self.try_contains_key(key) == Some(false) {
+            return Ok(Vec::new().into());
+        }
         let inner = self
             .runtime
             .upgrade()
@@ -1584,6 +1590,9 @@ impl PagedHashIndex for RuntimeHashIndex {
     }
 
     fn entries_at_most(&self, key: &[u8], entries_max: usize) -> Option<usize> {
+        if self.try_contains_key(key) == Some(false) {
+            return Some(0);
+        }
         let runtime = self.runtime.upgrade()?;
         let store = runtime.db.snapshot().store();
         let manager = store.get_collection(&self.collection)?;
