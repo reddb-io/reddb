@@ -299,14 +299,30 @@ impl RedDBRuntime {
         table: &str,
         dropped: &DroppedColumns,
     ) -> RedDBResult<()> {
+        let is_used = |name: &str, user: String| {
+            Err(RedDBError::Query(format!(
+                "column '{name}' of '{table}' is used by {user}; change that before dropping the column"
+            )))
+        };
+        // Also if no row here has a value: another server of the cluster can
+        // have one, and all of them must give the same answer.
+        for name in &dropped.names {
+            let views = self.views_that_name(table, name);
+            if let Some(view) = views.iter().find(|v| self.caller_may_list_collection(v)) {
+                return is_used(name, format!("the view '{view}'"));
+            }
+            if !views.is_empty() {
+                return Err(RedDBError::Query(format!(
+                    "column '{name}' of '{table}' is used by a view that you may not see; an administrator can change it"
+                )));
+            }
+        }
         if dropped.is_done() {
             return Ok(());
         }
         for name in &dropped.names {
             if let Some(user) = self.rule_that_reads(table, name) {
-                return Err(RedDBError::Query(format!(
-                    "column '{name}' of '{table}' is used by {user}; change that before dropping the column"
-                )));
+                return is_used(name, user);
             }
         }
         if dropped.names.len() == dropped.unfinished.len() {
@@ -631,7 +647,13 @@ impl RedDBRuntime {
         policies
             .into_iter()
             .find(|(of, _, policy)| self.policy_reads(of, &policy.using, table, column))
-            .map(|(of, name, _)| format!("the row policy '{name}' on '{of}'"))
+            .map(|(of, name, _)| {
+                if of == table || self.caller_may_list_collection(&of) {
+                    format!("the row policy '{name}' on '{of}'")
+                } else {
+                    "a row policy on a table that you may not see".to_string()
+                }
+            })
     }
 
     /// Whether `condition`, a condition on the rows of `of`, may read `column` of

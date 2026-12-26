@@ -113,33 +113,33 @@ impl RedDBRuntime {
         let mut tables = collections_referenced(expr);
         collect_nested_reads(expr, &mut tables);
         for Note { table, column, .. } in lost {
-            if !tables.contains(&table) {
+            if !self.is_table_behind(&table, tables.clone()) {
                 continue;
             }
-            match column {
-                Some(column) if self.may_name(sql, &column) => {
-                    return Err(RedDBError::Query(format!(
-                        "unknown column '{column}' in table '{table}': it was dropped or renamed while this statement waited"
-                    )));
-                }
+            let says = |name: &str| names(sql, |word| is_name_of(word, name));
+            let is_own = tables.contains(&table) && says(&table);
+            let error = match column {
+                Some(column) if is_own && says(&column) => format!(
+                    "unknown column '{column}' in table '{table}': it was dropped or renamed while this statement waited"
+                ),
+                Some(column) if !says(&column) && !self.names_a_view(sql) => continue,
                 // Without a new table the statement says itself what is missing.
-                None if self.db().store().get_collection(&table).is_some() => {
-                    return Err(RedDBError::Query(format!(
-                        "table '{table}' was dropped and created again while this statement waited; run it again"
-                    )));
-                }
-                _ => {}
-            }
+                None if self.db().store().get_collection(&table).is_none() => continue,
+                None if is_own => format!(
+                    "table '{table}' was dropped and created again while this statement waited; run it again"
+                ),
+                // The statement doesn't say these names, so the error doesn't.
+                _ => "a table behind a view of this statement was changed while the statement waited; run it again".to_string(),
+            };
+            return Err(RedDBError::Query(error));
         }
         Ok(())
     }
 
-    /// Whether `sql` names `column`, itself or through a view.
-    fn may_name(&self, sql: &str, column: &str) -> bool {
+    /// Whether `sql` reads a view, which can name columns that `sql` doesn't.
+    fn names_a_view(&self, sql: &str) -> bool {
         let views = self.inner.views.read();
-        names(sql, |word| {
-            is_name_of(word, column) || views.keys().any(|view| is_name_of(word, view))
-        })
+        names(sql, |word| views.keys().any(|view| is_name_of(word, view)))
     }
 }
 

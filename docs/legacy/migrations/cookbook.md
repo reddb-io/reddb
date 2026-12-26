@@ -62,7 +62,8 @@ APPLY MIGRATION drop_user_name;
 `NO ROLLBACK` because values that users wrote to `user_name` after the backfill
 cannot be reconstructed from `display_name` alone.
 
-`DROP COLUMN` also removes the values from the rows. Old values can stay in the
+If a view still names `user_name`, change the view first: until then `DROP COLUMN` is
+refused. `DROP COLUMN` also removes the values from the rows. Old values can stay in the
 database file: see [Known Issues](../reference/limitations.md#known-issues).
 
 ---

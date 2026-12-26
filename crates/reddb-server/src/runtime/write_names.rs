@@ -394,7 +394,7 @@ fn conditions(query: &QueryExpr) -> Vec<Expr> {
 }
 
 /// In GROUP BY, HAVING and ORDER BY a name can also be a column of the answer.
-fn is_output(query: &QueryExpr, field: &FieldRef) -> bool {
+pub(super) fn is_output(query: &QueryExpr, field: &FieldRef) -> bool {
     let FieldRef::TableColumn { table, column } = field else {
         return false;
     };

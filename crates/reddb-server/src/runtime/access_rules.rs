@@ -2281,6 +2281,16 @@ mod tests {
         run("CREATE TABLE staff (id INT, phone TEXT)");
         run("CREATE INDEX by_phone ON staff (phone)");
         run("INSERT INTO staff (id, phone) VALUES (1, 'secret')");
+        run("CREATE VIEW phones AS SELECT id FROM staff WHERE phone IS NOT NULL");
+        let refused = primary.execute_query("ALTER TABLE staff DROP COLUMN phone");
+        let error = refused.expect_err("a view names it").to_string();
+        assert!(error.contains("used by the view 'phones'"), "{error}");
+        run("DROP VIEW phones");
+        run("CREATE VIEW everyone AS SELECT * FROM staff");
+        // A copy does what the primary did, also with such a view of its own.
+        replica
+            .execute_query("CREATE VIEW own AS SELECT id FROM staff WHERE phone IS NOT NULL")
+            .expect("a view");
         run("ALTER TABLE staff DROP COLUMN phone");
 
         let check = |replica: &RedDBRuntime| {

@@ -214,8 +214,8 @@ ALTER TABLE sessions SET VERSIONED = false
 takes a while. The table can be read and written in the meantime. A new column or an
 index with the same name is refused until all values are gone. The statement waits for an
 open transaction that changed such rows, at most a minute. If it ends with an error or the
-server stops in between, run it again. A column that a row policy or `TENANT BY` uses can't be
-dropped: change that rule first. Some tables
+server stops in between, run it again. A column that a view names, or that a row policy or
+`TENANT BY` uses, can't be dropped: change that view or rule first. Some tables
 [keep the values](../reference/limitations.md#known-issues).
 
 ## Via HTTP

@@ -2,9 +2,16 @@
 
 use std::time::{Duration, Instant};
 
+use super::lock_manager::LockMode;
+use super::locking::{LockerGuard, Resource};
+use super::masking::tests::as_user;
 use super::mvcc::set_current_connection_id;
 use super::statement_frame::BEFORE_THE_LOCK;
 use super::*;
+use crate::auth::enforcement_mode::PolicyEnforcementMode;
+use crate::auth::policies::Policy;
+use crate::auth::store::PrincipalRef;
+use crate::auth::{AuthConfig, AuthStore, Role, UserId};
 use crate::RedDBOptions;
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
@@ -112,14 +119,15 @@ fn a_write_that_waited_changes_no_other_row() {
     );
 }
 
-/// Without a column that is gone, the statement runs as ever.
+/// Without a column that is gone, the statement runs as ever. (A condition such
+/// as `id = 2` alone goes another way, without a wait.)
 #[test]
 fn a_write_that_waited_still_changes_its_own_rows() {
     let runtime = table("");
-    let sql = "UPDATE t SET mark = 5 WHERE id = 2";
+    let sql = "UPDATE t SET mark = 5 WHERE id + 0 = 2";
     let answer = run_beside(&runtime, sql, &[], &["ALTER TABLE t DROP COLUMN old"]);
     assert_eq!(answer, Ok(1));
-    let sql = "DELETE FROM t WHERE id IN ($1, $2)";
+    let sql = "DELETE FROM t WHERE id + 0 IN ($1, $2)";
     let ids = [Value::Integer(1), Value::Integer(7)];
     let answer = run_beside(&runtime, sql, &ids, &["ALTER TABLE t ADD COLUMN more TEXT"]);
     assert_eq!(answer, Ok(1));
@@ -145,20 +153,92 @@ fn a_field_that_nobody_declared_is_lost_too() {
 /// The text of the statement names only the view.
 #[test]
 fn a_view_can_name_the_lost_column() {
+    const VIEW: &str = "CREATE VIEW v AS SELECT id FROM u WHERE NOT (gone = 1)";
+    let changes: [&'static [&'static str]; 2] = [
+        &["DROP VIEW v", "ALTER TABLE u DROP COLUMN gone", VIEW],
+        &["ALTER TABLE u RENAME COLUMN gone TO other"],
+    ];
+    for change in changes {
+        // The second view only has a `*`.
+        for view in ["v", "outer_view"] {
+            let runtime = table("");
+            run(&runtime, "CREATE TABLE u (id INTEGER, gone INTEGER)");
+            run(&runtime, "INSERT INTO u (id, gone) VALUES (1, 1), (2, 1)");
+            run(&runtime, VIEW);
+            run(&runtime, "CREATE VIEW outer_view AS SELECT * FROM v");
+            let sql = format!("DELETE FROM t WHERE id IN (SELECT id FROM {view})");
+            let answer = run_beside(&runtime, &sql, &[], change);
+            assert_eq!(rows(&runtime).len(), 3, "{change:?} {sql}: {answer:?}");
+            let error = answer.expect_err("u.gone is gone");
+            assert!(error.contains("a table behind a view"), "{error}");
+            assert!(!error.contains("gone") && !error.contains("'u'"), "{error}");
+        }
+    }
+}
+
+/// `clerk` can't see `u`, and `keeper` can't see `v`.
+fn two_people(runtime: &RedDBRuntime) {
+    let store = Arc::new(AuthStore::new(AuthConfig::default()));
+    for (user, hidden) in [("clerk", "table:u"), ("keeper", "table:v")] {
+        store.create_user(user, "p", Role::Write).expect("user");
+        let policy = format!(
+            r#"{{"id":"{user}","version":1,"statements":[
+                {{"effect":"allow","actions":["*"],"resources":["*"]}},
+                {{"effect":"deny","actions":["*"],"resources":["{hidden}"]}}]}}"#
+        );
+        let policy = Policy::from_json_str(&policy).expect("policy");
+        store.put_policy(policy).expect("stored");
+        store
+            .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+            .expect("attached");
+    }
+    store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+    runtime.set_auth_store(store);
+}
+
+/// An error says no more names than the statement or its sender knows.
+#[test]
+fn the_errors_name_only_what_the_caller_knows() {
     let runtime = table("");
-    run(&runtime, "CREATE TABLE u (id INTEGER, gone INTEGER)");
-    run(&runtime, "INSERT INTO u (id, gone) VALUES (1, 1), (2, 1)");
-    run(
-        &runtime,
+    for sql in [
+        "CREATE TABLE u (id INTEGER, gone INTEGER)",
+        "INSERT INTO u (id, gone) VALUES (1, 1), (2, 1)",
         "CREATE VIEW v AS SELECT id FROM u WHERE NOT (gone = 1)",
+    ] {
+        run(&runtime, sql);
+    }
+    two_people(&runtime);
+
+    let error = as_user("keeper", Role::Write, || {
+        runtime.execute_query("ALTER TABLE u DROP COLUMN gone")
+    })
+    .expect_err("a view names it")
+    .to_string();
+    assert!(
+        error.contains("used by a view that you may not see"),
+        "{error}"
     );
-    let answer = run_beside(
-        &runtime,
-        "DELETE FROM t WHERE id IN (SELECT id FROM v)",
-        &[],
-        &["ALTER TABLE u DROP COLUMN gone"],
-    );
+    assert!(!error.contains("'v'"), "{error}");
+    run(&runtime, "CREATE VIEW w AS SELECT gone FROM u");
+    let error = as_user("keeper", Role::Write, || {
+        runtime.execute_query("ALTER TABLE u DROP COLUMN gone")
+    })
+    .expect_err("two views name it")
+    .to_string();
+    assert!(error.contains("used by the view 'w'"), "{error}");
+
+    let answer = as_user("clerk", Role::Write, || {
+        run_beside(
+            &runtime,
+            "DELETE FROM t WHERE id IN (SELECT id FROM v)",
+            &[],
+            &["ALTER TABLE u RENAME COLUMN gone TO other"],
+        )
+    });
     assert_eq!(rows(&runtime).len(), 3, "{answer:?}");
+    let error = answer.expect_err("a column is gone");
+    assert!(error.contains("a table behind a view"), "{error}");
+    assert!(!error.contains("gone") && !error.contains("'u'"), "{error}");
 }
 
 #[test]
@@ -224,13 +304,16 @@ fn a_write_waits_for_an_alter_table_of_another_connection() {
         // The ALTER TABLE takes the lock of the table first, and stops here.
         let topology = runtime.index_store_ref().collection_topology_lock("t");
         let stop = topology.write();
-        let before = locks();
+        let waiting = locks().waiting;
         let alter = send(1_192_001, "ALTER TABLE t DROP COLUMN old".into());
         reach("the ALTER TABLE has its locks", &|| {
-            locks().active_locks >= before.active_locks + 3
+            let mut look = LockerGuard::new(runtime.inner.lock_manager.clone());
+            let table = Resource::Collection("t".into());
+            look.acquire_within(table, LockMode::IntentShared, Duration::from_millis(1))
+                .is_err()
         });
         let write = send(1_192_002, format!("{write} NOT (old = 1)"));
-        reach("the write waits", &|| locks().waiting == before.waiting + 1);
+        reach("the write waits", &|| locks().waiting == waiting + 1);
         drop(stop);
         alter.join().expect("the thread").expect("ALTER TABLE");
         let error = write.join().expect("the thread").expect_err("old is gone");

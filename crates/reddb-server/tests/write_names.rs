@@ -245,7 +245,7 @@ fn a_dropped_column_is_a_name_that_no_row_has() {
 fn a_dropped_column_stays_dropped_after_a_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
     let open = || {
-        let options = RedDBOptions::persistent(dir.path());
+        let options = RedDBOptions::persistent(dir.path().join("data.rdb"));
         Db(RedDBRuntime::with_options(options).expect("runtime"))
     };
     let db = open();
