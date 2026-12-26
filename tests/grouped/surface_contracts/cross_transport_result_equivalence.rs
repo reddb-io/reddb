@@ -17,8 +17,6 @@
 //! A divergence is reported by naming the offending transport alongside the
 //! baseline (embedded) and the mismatching transport's actual values.
 
-#![cfg(all(feature = "redwire", feature = "embedded"))]
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -853,4 +851,18 @@ async fn cross_transport_bigint_results_are_equivalent() {
             "BIGINT cross-transport result diverged for {name}: embedded={embedded:?}, {name}={actual:?}"
         );
     }
+
+    // A document of the user that looks like such a number stays a document.
+    runtime
+        .execute_query("CREATE TABLE xport_document (id INT, doc JSON)")
+        .expect("create document table");
+    runtime
+        .execute_query(r#"INSERT INTO xport_document (id, doc) VALUES (1, {"$int":"5"})"#)
+        .expect("insert document");
+    let sql = "SELECT doc FROM xport_document";
+    let expected = vec![vec![r#"{"$int":"5"}"#.to_string()]];
+    assert_eq!(drive_http_sql(http_addr, sql).1, expected);
+    assert_eq!(drive_grpc_sql(grpc_port, sql).await.1, expected);
+    let sql = "SELECT doc FROM xport_document WHERE id > $1";
+    assert_eq!(drive_redwire_sql(wire_addr, sql).await.1, expected);
 }

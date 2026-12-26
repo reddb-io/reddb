@@ -1753,6 +1753,7 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
             runtime.execute_query(sql).expect(sql);
         }
         let prefix = std::env::var(CHILD_PREFIX).expect("prefix");
+        let faults = runtime.db().store().pager().expect("pager").faults.clone();
         match std::env::var(CHILD_TARGET).expect("target").as_str() {
             // The catalog is published to a newly allocated root on each generation.
             "catalog" => std::env::set_var("REDDB_TEST_CATALOG_HOME_IO_PREFIX", &prefix),
@@ -1766,15 +1767,12 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
                     .expect("collection")
                     .backing_root_page()
                     .expect("leaf");
-                crate::storage::engine::pager::test_fail_next_pager_write(
+                faults.fail_next_write(
                     Some(u64::from(leaf) * crate::storage::engine::PAGE_SIZE as u64),
                     prefix.parse().expect("prefix bytes"),
                 );
             }
-            "seal" => crate::storage::engine::pager::test_fail_next_pager_write(
-                None,
-                prefix.parse().expect("prefix bytes"),
-            ),
+            "seal" => faults.fail_next_write(None, prefix.parse().expect("prefix bytes")),
             target => panic!("unknown checkpoint target {target}"),
         }
         let error = runtime
@@ -1905,10 +1903,8 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
             .expect("page")
             .parse()
             .expect("page id");
-        crate::storage::engine::pager::test_fail_next_pager_write(
-            Some(page * crate::storage::engine::PAGE_SIZE as u64),
-            17,
-        );
+        let faults = runtime.db().store().pager().expect("pager").faults.clone();
+        faults.fail_next_write(Some(page * crate::storage::engine::PAGE_SIZE as u64), 17);
         let error = runtime
             .checkpoint()
             .expect_err("the torn write must fail the checkpoint");

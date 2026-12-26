@@ -490,6 +490,17 @@ impl RedDBRuntime {
         query: &InsertQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::sql_lowering::is_insert_current_timestamp;
+        let on_conflict = query.on_conflict.as_ref().map(|clause| &clause.action);
+        let updated = match on_conflict {
+            Some(OnConflictAction::DoUpdate { assignments, .. }) => assignments.as_slice(),
+            _ => &[],
+        };
+        let written = query.columns.iter();
+        let written = written.chain(updated.iter().map(|(column, _)| column));
+        if let Err(error) = self.refuse_generated_columns(&query.table, written) {
+            self.check_insert_column_policy(query)?;
+            return Err(error);
+        }
         let mut from_select;
         let query = if let Some(source) = &query.source {
             self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
@@ -2854,6 +2865,36 @@ impl RedDBRuntime {
         Ok(result)
     }
 
+    /// A generated column takes its value only from its expression (B-1172).
+    /// Dumps and exported files name such columns: their value is ignored.
+    pub(super) fn refuse_generated_columns<'a>(
+        &self,
+        table: &str,
+        mut columns: impl Iterator<Item = &'a String>,
+    ) -> RedDBResult<()> {
+        if self.importing_dump(table) || super::copy_from::storing_a_file() {
+            return Ok(());
+        }
+        let Some(contract) = self.db().collection_contract_arc(table) else {
+            return Ok(());
+        };
+        let generated: Vec<&String> = contract
+            .declared_columns
+            .iter()
+            .filter(|column| column.generated.is_some())
+            .map(|column| &column.name)
+            .collect();
+        if generated.is_empty() {
+            return Ok(());
+        }
+        match columns.find(|column| generated.contains(column)) {
+            Some(column) => Err(RedDBError::Query(format!(
+                "generated column '{column}' cannot be assigned"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn check_insert_column_policy(&self, query: &InsertQuery) -> RedDBResult<()> {
         let Some((username, outcome)) =
             self.write_column_outcome("insert", &query.table, || query.columns.clone())
@@ -3181,6 +3222,10 @@ impl RedDBRuntime {
         crate::reserved_fields::ensure_not_moderation_mark(
             query.assignment_exprs.iter().map(|(name, _)| name.as_str()),
             &query.table,
+        )?;
+        self.refuse_generated_columns(
+            &query.table,
+            query.assignment_exprs.iter().map(|(column, _)| column),
         )?;
         if let Some(source) = &query.source {
             return self.execute_joined_update(raw_query, query, source);
@@ -4292,6 +4337,22 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         applied: &[AppliedEntityMutation],
     ) -> RedDBResult<()> {
+        // The rules of `CREATE TABLE`, also over a generated column.
+        if applied.len() > 1
+            && (compiled_plan.row_touches_unique_columns
+                || compiled_plan
+                    .row_contract_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.has_expressions))
+        {
+            let db = self.db();
+            let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, collection);
+            contract.enforce_updated_rows_differ(
+                applied
+                    .iter()
+                    .map(|item| (&item.entity, item.pre_mutation_fields.as_slice())),
+            )?;
+        }
         if !compiled_plan.touches_unique_index {
             return Ok(());
         }
@@ -4426,9 +4487,21 @@ impl RedDBRuntime {
             })
         });
 
+        // A generated column changes with the columns that it is made of.
+        let mut changed_columns = row_modified_columns.clone();
+        if row_contract_plan
+            .as_ref()
+            .is_some_and(|plan| plan.has_expressions)
+        {
+            if let Some(contract) = self.db().collection_contract_arc(&query.table) {
+                let columns = contract.declared_columns.iter();
+                let generated = columns.filter(|column| column.generated.is_some());
+                changed_columns.extend(generated.map(|column| column.name.clone()));
+            }
+        }
         let touches_unique_index = self
             .index_store_ref()
-            .touches_unique_index(&query.table, &row_modified_columns);
+            .touches_unique_index(&query.table, &changed_columns);
 
         if let Some(ttl_ms) = query.ttl_ms {
             static_metadata_assignments
