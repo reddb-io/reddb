@@ -456,11 +456,12 @@ impl RedDBServer {
 
     pub fn with_options(runtime: RedDBRuntime, options: ServerOptions) -> Self {
         let http_limits = HttpLimitsResolved::from_tuning_plan(&runtime.auto_tuning_plan());
-        let execution_admission = runtime.configure_execution_admission(
+        let execution_admission = runtime.configure_execution_admission_with_writes(
             http_limits.execution_workers,
             http_limits
                 .max_handlers
                 .saturating_sub(http_limits.execution_workers),
+            http_limits.write_workers,
             http_limits.handler_timeout_ms,
         );
         Self {
@@ -542,9 +543,10 @@ impl RedDBServer {
     pub fn with_http_limits(mut self, limits: HttpLimitsResolved) -> Self {
         self.http_limiter = HttpConnectionLimiter::new(limits.max_handlers);
         self.buffered_pool = Arc::default();
-        self.execution_admission = self.runtime.configure_execution_admission(
+        self.execution_admission = self.runtime.configure_execution_admission_with_writes(
             limits.execution_workers,
             limits.max_handlers.saturating_sub(limits.execution_workers),
+            limits.write_workers,
             limits.handler_timeout_ms,
         );
         self.handler_timeout = Duration::from_millis(limits.handler_timeout_ms);
