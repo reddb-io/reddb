@@ -155,7 +155,7 @@ fn a_definition_can_change_during_the_pass() {
     for change in [
         "DROP TABLE sales",
         "TRUNCATE TABLE sales",
-        "ALTER TABLE sales ADD COLUMN extra INTEGER",
+        "ALTER TABLE sales ADD COLUMN extra TEXT",
     ] {
         let folder = tempfile::tempdir().expect("folder");
         let path = folder.path().join("data.rdb");
