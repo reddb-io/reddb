@@ -1585,6 +1585,143 @@ mod tests {
         );
     }
 
+    /// With no explicit update target, DELETE still needs both the numeric and
+    /// text keys, and the version the other connection removed from the index.
+    #[test]
+    fn document_delete_matches_a_full_scan_after_rollback_commit_and_reopen() {
+        use crate::runtime::closed_rows::LISTED_READS;
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        type Row = (i64, Value, Value);
+        const TABLES: [&str; 2] = ["plain", "items"];
+        const MATCH: &str = "v = 5 AND org = 'x'";
+
+        fn rows(answer: &crate::runtime::RuntimeQueryResult) -> Vec<Row> {
+            let mut rows: Vec<_> = answer
+                .result
+                .records
+                .iter()
+                .map(|row| {
+                    let v = match row.get("v") {
+                        Some(Value::Text(text)) => Value::Text(text.clone()),
+                        _ => Value::Integer(i64_field(row, "v")),
+                    };
+                    (i64_field(row, "id"), v, row.get("org").unwrap().clone())
+                })
+                .collect();
+            rows.sort_by_key(|row| row.0);
+            rows
+        }
+
+        // Compare each copy with the expected client-visible values, keeping duplicates.
+        fn check(rt: &RedDBRuntime, all: &[Row], matching: &[Row]) {
+            for table in TABLES {
+                let sql = format!("SELECT id, v, org FROM {table}");
+                assert_eq!(rows(&exec(rt, &sql)), all, "{sql}");
+                let sql = format!("{sql} WHERE {MATCH}");
+                assert_eq!(rows(&exec(rt, &sql)), matching, "{sql}");
+            }
+        }
+
+        for (method, on_disk) in [("HASH", false), ("BTREE", true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let options = RedDBOptions::persistent(directory.path().join("documents.rdb"))
+                .with_bounded_disk_residency(on_disk);
+            let open = || {
+                let rt = RedDBRuntime::with_options(options.clone()).unwrap();
+                exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+                rt
+            };
+            let rt = open();
+            for table in TABLES {
+                exec(&rt, &format!("CREATE DOCUMENT {table}"));
+                if table == "items" {
+                    let sql = format!("CREATE INDEX items_v ON items (v) USING {method}");
+                    exec(&rt, &sql);
+                }
+                let sql = format!(
+                    r#"INSERT INTO {table} DOCUMENT VALUES
+                    ({{"id":1,"v":5,"org":"x"}}), ({{"id":2,"v":"5","org":"x"}}),
+                    ({{"id":3,"v":5,"org":"y"}})"#
+                );
+                assert_eq!(exec(&rt, &sql).affected_rows, 3);
+            }
+            rt.checkpoint().unwrap();
+            let mut expected = [
+                (1, Value::Integer(5), Value::Text("x".into())),
+                (2, Value::Text("5".into()), Value::Text("x".into())),
+                (3, Value::Integer(5), Value::Text("y".into())),
+            ];
+            exec(&rt, "BEGIN");
+            check(&rt, &expected, &expected[..2]);
+            set_current_connection_id(121_402);
+            for table in TABLES {
+                let sql = format!("UPDATE {table} SET v = 6 WHERE id = 1");
+                assert_eq!(exec(&rt, &sql).affected_rows, 1);
+            }
+            clear_current_connection_id();
+            check(&rt, &expected, &expected[..2]);
+
+            // RETURNING does a SELECT of its own. Measure the bare DELETE so
+            // its preimage read cannot account for the listed index lookup.
+            exec(&rt, "SAVEPOINT before_delete");
+            for table in TABLES {
+                let sql = format!("DELETE FROM {table} WHERE {MATCH}");
+                let before = LISTED_READS.get();
+                let deleted = exec(&rt, &sql);
+                let listed = LISTED_READS.get() > before;
+                assert_eq!(deleted.affected_rows, 2, "{method} {sql}");
+                assert_eq!(listed, table == "items", "{method} {sql}");
+            }
+            check(&rt, &expected[2..], &[]);
+            exec(&rt, "ROLLBACK TO SAVEPOINT before_delete");
+            check(&rt, &expected, &expected[..2]);
+            for table in TABLES {
+                let sql = format!("DELETE FROM {table} WHERE {MATCH} RETURNING id, v, org");
+                let deleted = exec(&rt, &sql);
+                assert_eq!(deleted.affected_rows, 2, "{sql}");
+                assert_eq!(rows(&deleted), &expected[..2], "{sql}");
+            }
+            check(&rt, &expected[2..], &[]);
+            exec(&rt, "ROLLBACK");
+            expected[0].1 = Value::Integer(6);
+            check(&rt, &expected, &expected[1..2]);
+            rt.graceful_shutdown(false).unwrap();
+            drop(rt);
+
+            let rt = open();
+            check(&rt, &expected, &expected[1..2]);
+            for table in TABLES {
+                let sql = format!("SELECT id, v, org FROM {table} WHERE v = 6");
+                assert_eq!(rows(&exec(&rt, &sql)), &expected[..1], "{sql}");
+            }
+            exec(&rt, "BEGIN");
+            for table in TABLES {
+                let sql = format!("UPDATE {table} SET v = v + 1 WHERE v = 6 AND org = 'x'");
+                assert_eq!(exec(&rt, &sql).affected_rows, 1, "{sql}");
+                let sql = format!("DELETE FROM {table} WHERE {MATCH} RETURNING id, v, org");
+                let deleted = exec(&rt, &sql);
+                assert_eq!(deleted.affected_rows, 1, "{sql}");
+                assert_eq!(rows(&deleted), &expected[1..2], "{sql}");
+            }
+            exec(&rt, "COMMIT");
+            let committed = [
+                (1, Value::Integer(7), Value::Text("x".into())),
+                expected[2].clone(),
+            ];
+            check(&rt, &committed, &[]);
+            rt.graceful_shutdown(false).unwrap();
+            drop(rt);
+            let rt = open();
+            check(&rt, &committed, &[]);
+            for table in TABLES {
+                let sql = format!("SELECT id, v, org FROM {table} WHERE v = 7");
+                assert_eq!(rows(&exec(&rt, &sql)), &committed[..1], "{sql}");
+            }
+            rt.graceful_shutdown(false).unwrap();
+        }
+    }
+
     // A peer commits between statement snapshot capture and the exclusive
     // lock. Count discovery only on the waiting connection.
     fn update_waiting_for_peer(rt: &RedDBRuntime, changes: &[&str]) -> (u64, usize, usize) {
