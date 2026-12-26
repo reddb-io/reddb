@@ -414,6 +414,10 @@ impl RedDBRuntime {
             }),
             (policy, predicate) => policy.or(predicate),
         };
+        if let Some(predicate) = &mut inner.where_expr {
+            let alias = inner.alias.as_deref();
+            super::virtual_columns::expand_condition(self, &inner.table, alias, predicate)?;
+        }
         test_one_row(inner);
         Ok((parameters, None))
     }
@@ -640,6 +644,7 @@ impl<'a> RowExists<'a> {
             args.extend(bindings);
             Ok(true)
         })?;
+        super::virtual_columns::expand_condition(runtime, table, alias, &mut predicate)?;
         if !plan.outer_columns.is_empty() {
             runtime.check_table_column_projection_authz_with_columns(
                 &outer_query,

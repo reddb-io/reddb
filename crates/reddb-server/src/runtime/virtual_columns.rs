@@ -11,13 +11,16 @@
 use std::collections::HashMap;
 
 use reddb_rql::ast::{
-    DeleteQuery, Expr, FieldRef, Filter, OrderByClause, ReturningItem, SelectItem, Span,
-    TableQuery, UpdateQuery,
+    DeleteQuery, Expr, FieldRef, Filter, JoinQuery, OrderByClause, ReturningItem, SelectItem, Span,
+    TableQuery, TableSource, UpdateQuery,
 };
 use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 
 use super::*;
+use crate::physical::CollectionContract;
+use crate::storage::query::unified::UnifiedRecord;
 use reddb_engine::catalog::enforcement::VirtualColumns;
+use reddb_types::catalog::ColumnMaskingFunction;
 
 pub(crate) fn contract_has_virtual_generated_columns(
     contract: &crate::physical::CollectionContract,
@@ -30,15 +33,20 @@ pub(crate) fn contract_has_virtual_generated_columns(
     })
 }
 
-pub(crate) fn expand_virtual_generated_columns(
+type VirtualExpressions = (Arc<CollectionContract>, HashMap<String, Expr>);
+
+/// What stands for each virtual column of `table`, in terms of stored ones.
+/// `None` if it has no virtual column.
+fn virtual_expressions(
     runtime: &RedDBRuntime,
-    table: &mut TableQuery,
-) -> RedDBResult<()> {
-    let Some(contract) = runtime.db().collection_contract_arc(&table.table) else {
-        return Ok(());
+    table: &str,
+    alias: Option<&str>,
+) -> RedDBResult<Option<VirtualExpressions>> {
+    let Some(contract) = runtime.db().collection_contract_arc(table) else {
+        return Ok(None);
     };
     if !contract_has_virtual_generated_columns(&contract) {
-        return Ok(());
+        return Ok(None);
     }
 
     let ordered = reddb_engine::catalog::schema::generated_order(&contract)
@@ -52,17 +60,21 @@ pub(crate) fn expand_virtual_generated_columns(
             continue;
         }
         let mut expanded = schema_expr.expression().clone();
-        rewrite_expr(
-            &mut expanded,
-            &table.table,
-            table.alias.as_deref(),
-            &virtual_exprs,
-        );
+        rewrite_expr(&mut expanded, table, alias, &virtual_exprs);
         virtual_exprs.insert(column.name.clone(), expanded);
     }
-    if virtual_exprs.is_empty() {
+    Ok(Some((contract, virtual_exprs)))
+}
+
+pub(crate) fn expand_virtual_generated_columns(
+    runtime: &RedDBRuntime,
+    table: &mut TableQuery,
+) -> RedDBResult<()> {
+    let Some((contract, virtual_exprs)) =
+        virtual_expressions(runtime, &table.table, table.alias.as_deref())?
+    else {
         return Ok(());
-    }
+    };
 
     let table_name = table.table.clone();
     let table_alias = table.alias.clone();
@@ -362,6 +374,133 @@ pub(super) fn check_rows_to_return(
         let row = crate::application::ports::entity_row_fields_snapshot(&entity);
         for name in &names {
             columns.value(name, &|name| field_of(&row, name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite `predicate`, a condition on the rows of `table`.
+pub(super) fn expand_condition(
+    runtime: &RedDBRuntime,
+    table: &str,
+    alias: Option<&str>,
+    predicate: &mut Expr,
+) -> RedDBResult<()> {
+    if let Some((_, expressions)) = virtual_expressions(runtime, table, alias)? {
+        rewrite_expr(predicate, table, alias, &expressions);
+    }
+    Ok(())
+}
+
+fn is_named_table(table: &TableQuery) -> bool {
+    matches!(table.source, None | Some(TableSource::Name(_)))
+}
+
+/// Whether a join gets the rows of `table` as they are stored.
+fn reads_stored_rows(table: &TableQuery) -> bool {
+    is_named_table(table)
+        && matches!(
+            reddb_rql::sql_lowering::effective_table_projections(table).as_slice(),
+            [] | [Projection::All]
+        )
+}
+
+fn relation(table: &TableQuery) -> &str {
+    table.alias.as_deref().unwrap_or(&table.table)
+}
+
+/// Rewrite what each relation of the current join reads for itself. A relation
+/// that keeps its stored rows gets the values from [`add_to_join_side`].
+pub(super) fn expand_join_sides(runtime: &RedDBRuntime, join: &mut JoinQuery) -> RedDBResult<()> {
+    for side in [join.left.as_mut(), join.right.as_mut()] {
+        match side {
+            QueryExpr::Join(inner) => expand_join_sides(runtime, inner)?,
+            QueryExpr::Table(table) if reads_stored_rows(table) => {
+                let alias = table.alias.as_deref();
+                let Some((_, expressions)) = virtual_expressions(runtime, &table.table, alias)?
+                else {
+                    continue;
+                };
+                if let Some(predicate) = &mut table.where_expr {
+                    rewrite_expr(predicate, &table.table, alias, &expressions);
+                }
+                if let Some(filter) = &mut table.filter {
+                    let mut predicate = filter_to_expr(filter);
+                    if rewrite_expr(&mut predicate, &table.table, alias, &expressions) {
+                        *filter = expr_to_filter(&predicate);
+                    }
+                }
+            }
+            // The columns of a view. One that the join does not name stays as
+            // it is: its expression could fail for a row.
+            QueryExpr::Table(table) if is_named_table(table) => {
+                let items = table.select_items.clone();
+                expand_virtual_generated_columns(runtime, table)?;
+                if items.len() == table.select_items.len() {
+                    let relation = relation(table).to_string();
+                    for (item, unread) in table.select_items.iter_mut().zip(items) {
+                        let SelectItem::Expr { alias, expr } = &unread else {
+                            continue;
+                        };
+                        let name = match (alias, expr) {
+                            (Some(alias), _) => alias,
+                            (
+                                None,
+                                Expr::Column {
+                                    field: FieldRef::TableColumn { column, .. },
+                                    ..
+                                },
+                            ) => column,
+                            _ => continue,
+                        };
+                        if !super::join_own_columns::reads(&relation, name) {
+                            *item = unread;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Add the virtual columns that the current join names to the rows that it read
+/// from `side`.
+pub(super) fn add_to_join_side(
+    runtime: &RedDBRuntime,
+    side: &QueryExpr,
+    rows: &mut [UnifiedRecord],
+) -> RedDBResult<()> {
+    let QueryExpr::Table(table) = side else {
+        return Ok(());
+    };
+    if !reads_stored_rows(table) {
+        return Ok(());
+    }
+    let Some(contract) = runtime.db().collection_contract_arc(&table.table) else {
+        return Ok(());
+    };
+    let Some(columns) = VirtualColumns::of(&contract)? else {
+        return Ok(());
+    };
+    let shown = super::masking::active_plan_for_table(&table.table);
+    let read = |name: &&str| super::join_own_columns::reads(relation(table), name);
+    for name in columns.names().filter(read) {
+        let function = shown.as_ref().and_then(|plan| plan.function_for(name));
+        let is_hidden = matches!(function, Some(ColumnMaskingFunction::Nullify));
+        for row in &mut *rows {
+            let value = if is_hidden {
+                Value::Null
+            } else {
+                match columns.value(name, &|name| row.get(name).cloned()) {
+                    Ok(value) => function.map_or(value.clone(), |f| f.mask_value(&value)),
+                    // The row can hold a mask in place of the value.
+                    Err(_) if shown.is_some() => Value::Null,
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            row.set(name, value);
         }
     }
     Ok(())
