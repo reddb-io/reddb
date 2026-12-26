@@ -254,6 +254,7 @@ impl RedDBRuntime {
         let reclaim_budget = self
             .config_u64("runtime.mvcc.autovacuum.reclaim_rows_per_tick", 1024)
             .clamp(1, 4096) as usize;
+        let started = Instant::now();
         let result = store.reclaim_mvcc_tick_with(
             cursor,
             &self.snapshot_manager(),
@@ -274,6 +275,7 @@ impl RedDBRuntime {
                 state.retry_after = None;
                 if reclaimed > 0 {
                     tracing::debug!(collection = %cursor.collection, reclaimed_versions = reclaimed,
+                        elapsed_us = started.elapsed().as_micros() as u64,
                         "paced MVCC history reclamation");
                 }
                 if cursor.finished() {

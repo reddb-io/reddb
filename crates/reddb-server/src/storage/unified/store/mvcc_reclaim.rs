@@ -30,6 +30,8 @@ pub(crate) struct MvccReclaimCursor {
     invalidated: bool,
     /// Rows this pass met and had to keep.
     kept: u64,
+    /// How many versions the next slice may remove.
+    delete_batch: usize,
 }
 
 impl MvccReclaimCursor {
@@ -94,10 +96,23 @@ const RECLAIM_TOTAL_SLICE_WALL_MAX: std::time::Duration = std::time::Duration::f
 /// time, and re-check every `RECLAIM_SLICE_CHECK_STRIDE` positions to avoid
 /// per-row clock overhead while bounding lock holds on cold B-tree scans.
 const RECLAIM_SLICE_CHECK_STRIDE: usize = 64;
-/// Maximum dead versions deleted under a single `maintenance_fence` slice so
-/// `delete_batch_between_walks` cannot stretch a fence hold while idle bursts
-/// still drain up to the full `reclaim_budget` across consecutive slices.
-const RECLAIM_DELETE_BATCH_MAX: usize = 64;
+/// Dead versions that the first slice of a pass removes under one hold of the
+/// fence. The next slice takes twice as many when all of them were there and
+/// took less than half of `RECLAIM_FENCE_SLICE_MAX`, and half as many when
+/// they took longer. With a fixed number the cleanup lost against every load
+/// that made old versions faster (B-1215).
+const RECLAIM_DELETE_BATCH_MIN: usize = 64;
+const RECLAIM_DELETE_BATCH_MAX: usize = 1024;
+
+fn next_delete_batch(batch: usize, full: bool, held: std::time::Duration) -> usize {
+    if held > RECLAIM_FENCE_SLICE_MAX {
+        (batch / 2).max(RECLAIM_DELETE_BATCH_MIN)
+    } else if full && held * 2 <= RECLAIM_FENCE_SLICE_MAX {
+        (batch * 2).min(RECLAIM_DELETE_BATCH_MAX)
+    } else {
+        batch
+    }
+}
 
 #[cfg(test)]
 mod slice_test_hooks {
@@ -147,6 +162,7 @@ impl UnifiedStore {
             waits_for_checkpoint: false,
             invalidated: false,
             kept: 0,
+            delete_batch: RECLAIM_DELETE_BATCH_MIN,
         })
     }
 
@@ -380,7 +396,7 @@ impl UnifiedStore {
     ///
     /// To prevent multi-thousand-row background scans from stalling foreground
     /// writers behind `vault_publication_lock`, work is sliced into bounded
-    /// lock-hold intervals (`<= RECLAIM_FENCE_SLICE_MAX`, `<= RECLAIM_DELETE_BATCH_MAX`
+    /// lock-hold intervals (`<= RECLAIM_FENCE_SLICE_MAX`, `next_delete_batch`
     /// deletions per slice). Each slice flushes its own validated deletions,
     /// drops all generation pins, and releases the fence with `unlock_fair`
     /// before yielding. When no writer contends for the fence, subsequent slices
@@ -444,7 +460,7 @@ impl UnifiedStore {
                 break;
             }
             let allowance =
-                self.maintenance_allowance_up_to(&cursor.collection, RECLAIM_DELETE_BATCH_MAX);
+                self.maintenance_allowance_up_to(&cursor.collection, cursor.delete_batch);
             // The first pass goes on without removing anything: only at its end
             // is it known whether the table is large, or only its old versions
             // are many.
@@ -457,9 +473,9 @@ impl UnifiedStore {
                 break;
             }
             let slice_reclaim_budget = if counts_only {
-                RECLAIM_DELETE_BATCH_MAX
+                cursor.delete_batch
             } else {
-                reclaim_left.min(allowance).min(RECLAIM_DELETE_BATCH_MAX)
+                reclaim_left.min(allowance).min(cursor.delete_batch)
             };
             let slice_cutoff = match cutoff(&cursor.collection) {
                 Ok(c) => c,
@@ -661,6 +677,11 @@ impl UnifiedStore {
                 total_reclaimed = total_reclaimed.saturating_add(reclaimed);
                 reclaim_left = reclaim_left.saturating_sub(reclaimed);
             }
+            cursor.delete_batch = next_delete_batch(
+                cursor.delete_batch,
+                reclaim.len() >= cursor.delete_batch,
+                slice_started.elapsed(),
+            );
             // A pass that meets many rows says so before its end.
             if cursor.visited_every_position()
                 || manager.rows_in_use().is_some_and(|rows| rows < cursor.kept)
@@ -1690,5 +1711,24 @@ mod tests {
             1,
             "replacement collection row must remain untouched"
         );
+    }
+
+    #[test]
+    fn a_cleanup_step_follows_what_is_waiting_and_its_time() {
+        use std::time::Duration;
+        let quick = RECLAIM_FENCE_SLICE_MAX / 4;
+        let slow = RECLAIM_FENCE_SLICE_MAX + Duration::from_micros(1);
+        let mut batch = RECLAIM_DELETE_BATCH_MIN;
+        for _ in 0..10 {
+            batch = next_delete_batch(batch, true, quick);
+        }
+        assert_eq!(batch, RECLAIM_DELETE_BATCH_MAX);
+        // Nothing more is waiting, or the time is used well.
+        assert_eq!(next_delete_batch(128, false, quick), 128);
+        assert_eq!(next_delete_batch(128, true, RECLAIM_FENCE_SLICE_MAX), 128);
+        for _ in 0..10 {
+            batch = next_delete_batch(batch, true, slow);
+        }
+        assert_eq!(batch, RECLAIM_DELETE_BATCH_MIN);
     }
 }
