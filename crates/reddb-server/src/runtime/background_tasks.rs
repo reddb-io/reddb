@@ -356,7 +356,6 @@ fn run_column_copies_worker(
     copies: Arc<ColumnCopies>,
     stopped: Arc<AtomicBool>,
 ) {
-    let mut first = true;
     loop {
         {
             let mut state = copies.state.lock();
@@ -378,11 +377,12 @@ fn run_column_copies_worker(
             background_tasks: None,
             inner,
         };
-        // Nobody waits for the copies: statements go first.
-        if std::mem::take(&mut first) && runtime.auto_tuning_plan().bg_maintenance_low_priority {
-            let _ = crate::utils::apply_background_thread_priority();
+        // Not with a lower priority: the end of a pass holds the writers for a
+        // moment, and a slow thread would hold them longer.
+        let started = std::time::Instant::now();
+        if let Err(error) = runtime.build_column_copies(started, &|| copies.give_up(&stopped)) {
+            tracing::warn!(%error, "could not save the column copies");
         }
-        runtime.project_sql_tables(&|| copies.give_up(&stopped));
     }
 }
 

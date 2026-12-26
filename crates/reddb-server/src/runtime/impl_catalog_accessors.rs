@@ -108,21 +108,30 @@ impl RedDBRuntime {
         // A pressure flush may run synchronously inside INSERT. Never
         // rescan the growing table on every such flush.
         checkpoint_phase(started, "project_sql_tables");
+        self.build_column_copies(started, &|| false)
+    }
+
+    /// Build the column copies of the saved tables and save what names them.
+    pub(super) fn build_column_copies(
+        &self,
+        started: std::time::Instant,
+        give_up: &dyn Fn() -> bool,
+    ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let metadata_rev_before = store
             .get_collection("red.storage.metadata")
             .map(|manager| manager.checkpoint_revisions());
-        self.project_sql_tables(&|| false);
+        self.project_sql_tables(give_up);
         checkpoint_phase(started, "sql_tables_complete");
         // `project_sql_tables()` persists disposable RDCC manifests into
         // `red.storage.metadata` after the data cut so it can bind the newly
         // sealed primary image. Flush that tiny metadata delta immediately so
         // `checkpoint()` returns with a clean, truncated WAL and catalog-owned
-        // projection extents (`B-120`).
+        // projection extents (`B-120`). A stop of the server does it itself.
         let metadata_rev_after = store
             .get_collection("red.storage.metadata")
             .map(|manager| manager.checkpoint_revisions());
-        if metadata_rev_after != metadata_rev_before {
+        if metadata_rev_after != metadata_rev_before && !give_up() {
             checkpoint_phase(started, "publish_sql_table_projections");
             self.checkpoint_local_metadata_cut(Default::default())?;
         }
