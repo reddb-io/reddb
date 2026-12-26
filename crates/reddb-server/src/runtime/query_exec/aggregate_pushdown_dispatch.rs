@@ -115,7 +115,8 @@ pub(super) fn try_execute_pushdown_aggregate(
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
 
-    let compiled_filter = super::bound_table_filter(db, query)
+    let filter = super::bound_table_filter(db, query);
+    let compiled_filter = filter
         .as_ref()
         .map(|f| CompiledEntityFilter::compile(f, table_name, table_alias));
     if compiled_filter
@@ -251,10 +252,20 @@ pub(super) fn try_execute_pushdown_aggregate(
 
     if !elastic_handled {
         let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
+        let point_times = crate::runtime::impl_timeseries::PointTimes::of(
+            filter.as_ref().filter(|filter| {
+                !crate::runtime::masking::filter_references_masked_column(
+                    table_name,
+                    Some(table_alias),
+                    filter,
+                )
+            }),
+            &[table_name, table_alias],
+        );
         crate::runtime::function_budget::try_scan_result(
             |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
             |entity| {
-                if !db.entity_visible_at_read(table_name, entity) {
+                if point_times.leave_out(entity) || !db.entity_visible_at_read(table_name, entity) {
                     return Ok(true);
                 }
                 let row = stored.read(entity);

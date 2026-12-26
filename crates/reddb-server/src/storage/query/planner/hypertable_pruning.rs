@@ -257,9 +257,36 @@ pub fn necessary_time_bounds(
         Value::UnsignedInteger(n) => Some(i128::from(*n)),
         _ => None,
     };
+    necessary_bounds(filter, &is_time_column, &integer)
+}
+
+/// The times that whole numbers in `filter` leave possible for a point of a
+/// time series. A moment of another type can have another unit, so it gives no
+/// bounds.
+pub(crate) fn point_time_bounds(filter: &Filter, qualifiers: &[&str]) -> Option<(i128, i128)> {
+    let is_time = |field: &FieldRef| match field {
+        FieldRef::TableColumn { table, column } => {
+            matches!(column.as_str(), "timestamp" | "timestamp_ns" | "time")
+                && (table.is_empty() || qualifiers.contains(&table.as_str()))
+        }
+        _ => false,
+    };
+    let integer = |value: &Value| match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(i128::from(*n)),
+        Value::UnsignedInteger(n) => Some(i128::from(*n)),
+        _ => None,
+    };
+    necessary_bounds(filter, &is_time, &integer).map(|bounds| (bounds.low, bounds.high))
+}
+
+fn necessary_bounds(
+    filter: &Filter,
+    is_time: &dyn Fn(&FieldRef) -> bool,
+    integer: &dyn Fn(&Value) -> Option<i128>,
+) -> Option<NecessaryTimeBounds> {
     match filter {
         Filter::Compare { field, op, value } => {
-            if !is_time_column(field) {
+            if !is_time(field) {
                 return None;
             }
             let value = integer(value)?;
@@ -293,7 +320,7 @@ pub fn necessary_time_bounds(
             }
         }
         Filter::Between { field, low, high } => {
-            if !is_time_column(field) {
+            if !is_time(field) {
                 return None;
             }
             Some(NecessaryTimeBounds {
@@ -303,7 +330,7 @@ pub fn necessary_time_bounds(
             })
         }
         Filter::In { field, values } => {
-            if !is_time_column(field) || values.is_empty() {
+            if !is_time(field) || values.is_empty() {
                 return None;
             }
             let mut min_v = i128::MAX;
@@ -320,8 +347,8 @@ pub fn necessary_time_bounds(
             })
         }
         Filter::And(a, b) => {
-            let lhs = necessary_time_bounds(a, column, qualifier);
-            let rhs = necessary_time_bounds(b, column, qualifier);
+            let lhs = necessary_bounds(a, is_time, integer);
+            let rhs = necessary_bounds(b, is_time, integer);
             match (lhs, rhs) {
                 (Some(ab), Some(bb)) => Some(NecessaryTimeBounds {
                     low: ab.low.max(bb.low),
@@ -342,8 +369,8 @@ pub fn necessary_time_bounds(
             }
         }
         Filter::Or(a, b) => {
-            let ab = necessary_time_bounds(a, column, qualifier)?;
-            let bb = necessary_time_bounds(b, column, qualifier)?;
+            let ab = necessary_bounds(a, is_time, integer)?;
+            let bb = necessary_bounds(b, is_time, integer)?;
             Some(NecessaryTimeBounds {
                 low: ab.low.min(bb.low),
                 high: ab.high.max(bb.high),

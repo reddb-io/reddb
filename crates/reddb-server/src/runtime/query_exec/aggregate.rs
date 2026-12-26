@@ -1153,10 +1153,23 @@ fn aggregate_rows(
     // a row policy would test an empty column and admit the row.
     let record_schema = manager.column_schema();
     let stored = super::super::record_search::StoredRows::of(db, table_name);
+    let point_times = super::super::impl_timeseries::PointTimes::of(
+        effective_filter.as_ref().filter(|filter| {
+            !crate::runtime::masking::filter_references_masked_column(
+                table_name,
+                Some(table_alias),
+                filter,
+            )
+        }),
+        &[table_name, table_alias],
+    );
     let initial_sensitive_query = sensitive_query;
     let mut doc_agg_result = None;
     let mut matched_count = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
+        if point_times.leave_out(entity) {
+            return Ok(true);
+        }
         // Apply WHERE to the same logical tags as a non-aggregate table scan.
         let hydrated;
         let entity = if compiled_filter.is_some()
