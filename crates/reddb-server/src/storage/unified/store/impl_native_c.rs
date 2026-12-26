@@ -80,6 +80,8 @@ impl UnifiedStore {
         };
         read()
             .inspect_err(|error| {
+                #[cfg(test)]
+                println!("UNREADABLE {entry:?}: {error}");
                 tracing::warn!(
                     collection = %entry.collection, kind = %entry.artifact_kind, %error,
                     "a stored search index is not usable and is written again"
@@ -346,6 +348,23 @@ mod tests {
             .collect()
     }
 
+    fn show(store: &UnifiedStore, title: &str) {
+        let pager = store.pager().unwrap();
+        println!("{title}: pages {:?} free {:?} deferred {:?} header {:?}", pager.page_count(), pager.free_page_count(), pager.deferred_reclamation_pages(), list_page(store));
+        let Some(page) = list_page(store) else { return };
+        for entry in store.read_native_vector_artifact_store(page).unwrap() {
+            let mut chain = Vec::new();
+            let mut current = entry.root_page;
+            while current != 0 && chain.len() < 9 {
+                let page = pager.read_page(current).unwrap();
+                let content = &page.as_bytes()[HEADER_SIZE..];
+                chain.push((current, page.page_type().ok(), content[..12].to_vec()));
+                current = reddb_file::decode_native_blob_page(content).map_or(0, |(next, _)| next);
+            }
+            println!("    {} {}: {chain:?}", entry.artifact_kind, entry.page_count);
+        }
+    }
+
     fn assert_no_lost_page(path: &Path) {
         let report = crate::storage::compact::scrub_paged(path).expect("scrub");
         assert_eq!(report.unclassified_pages, 0);
@@ -474,10 +493,13 @@ mod tests {
             drop(store);
 
             let store = UnifiedStore::open(&path).expect("open after the cut");
+            show(&store, "opened");
             assert_eq!(read_artifacts(&store), old);
             for artifacts in [&new[..], &new[..1], &new[..]] {
                 publish_artifacts(&store, artifacts);
+                show(&store, "published");
                 store.persist().expect("save after the cut");
+                show(&store, "saved");
                 assert_eq!(read_artifacts(&store), artifacts);
             }
             drop(store);
