@@ -18,13 +18,15 @@ use tokio::sync::watch;
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const TABLE: &str = "kept";
 
-// Only the two named, single-range restart cases opt in. Each expects at
-// most two rows, so even a third row must remain visible to the assertions.
+// Only the named, single-range restart cases opt in. Each expects
+// at most two rows, so even a third row must remain visible to the assertions.
 const OPEN_TRIES: usize = 12;
 const READ_TRIES: usize = 30;
 const COPY_POLLS: usize = 10;
 const REJOIN_POLLS: usize = 14;
+const PROMOTE_POLLS: usize = 60;
 const WARM_LOG_LIMIT: usize = 4;
+const MIRROR_LOG_LIMIT: usize = 8;
 const WARM_DECISION_POLLS: usize = 8;
 
 // Charge the longer (old disk) path even for failed attempts. Reserve 320
@@ -38,9 +40,14 @@ const _: () = {
     let extra = 7 * 4 + 8; // disk, final and diagnostic reads, placement
     let common = 320 + 5 * open + 4 * routed + 5 + copies + convergence + extra;
     // One original-owner read, two snapshots on three nodes, start IDs and proof.
-    let proof = 5 + 6 * (6 + WARM_LOG_LIMIT) + 36 + WARM_DECISION_POLLS * 8;
-    let old = common + 2 * open + routed + 2 * copies + proof;
-    assert!(old + common <= 3_640);
+    let owner_proof = 5 + 6 * (6 + WARM_LOG_LIMIT) + 36 + WARM_DECISION_POLLS * 8;
+    let mirror_proof = 5 + 6 * (6 + MIRROR_LOG_LIMIT) + 36 + WARM_DECISION_POLLS * 8;
+    let owner_old = common + 2 * open + routed + 2 * copies + owner_proof;
+    let mirror_old = common + 2 * open + routed + 2 * copies + mirror_proof;
+    let kept_promoting = common + PROMOTE_POLLS * 3 + routed + 40;
+    assert!(owner_old + common <= 3_640); // the two previously run selectors
+    assert!(owner_old <= 2_114 && mirror_old <= 2_138 && common <= 1_491);
+    assert!(kept_promoting <= 1_861);
 };
 
 fn bounded_restart(name: &str) -> bool {
@@ -50,7 +57,24 @@ fn bounded_restart(name: &str) -> bool {
     assert_eq!(selected.as_os_str(), std::ffi::OsStr::new(name));
     assert!(matches!(
         name,
-        "restart_n3_old_dynamic" | "restart_n3_empty_dynamic"
+        "restart_n3_old_dynamic"
+            | "restart_n3_empty_dynamic"
+            | "restart_n3_kept_promotes_n2_dynamic"
+            | "restart_n3_kept_promotes_n2_fixed"
+            | "restart_n1_kept_dynamic"
+            | "restart_n1_kept_fixed"
+            | "restart_n2_kept_dynamic"
+            | "restart_n2_kept_fixed"
+            | "restart_n3_old_fixed"
+            | "restart_n3_empty_fixed"
+            | "restart_n1_old_dynamic"
+            | "restart_n1_old_fixed"
+            | "restart_n2_old_dynamic"
+            | "restart_n2_old_fixed"
+            | "restart_n1_empty_dynamic"
+            | "restart_n1_empty_fixed"
+            | "restart_n2_empty_dynamic"
+            | "restart_n2_empty_fixed"
     ));
     true
 }
@@ -2189,6 +2213,14 @@ async fn a_server_without_its_catalog_cannot_answer_from_an_empty_table() {
 // Only n2 can acknowledge the owner's last write. Drop any delayed delivery
 // to n1 when the owner stops, before the next heartbeat chooses a successor.
 async fn promote_second_member(cluster: &mut Cluster, expected: &mut RecoveryRows) {
+    let polls = if cluster.bounded_restart {
+        PROMOTE_POLLS
+    } else {
+        300
+    };
+    if cluster.bounded_restart {
+        println!("bounded promotion polls={polls}");
+    }
     cluster.links[&(2, 0)].hold();
     let sql = format!("INSERT INTO {TABLE} (id, value) VALUES (3, 30)");
     assert!(
@@ -2206,7 +2238,7 @@ async fn promote_second_member(cluster: &mut Cluster, expected: &mut RecoveryRow
     let promoted = ("n2".to_owned(), 2);
     let original = ("n3".to_owned(), 1);
     let mut served = false;
-    for _ in 0..300 {
+    for _ in 0..polls {
         let placement = cluster.owner_known_to(1);
         if placement == promoted {
             if !served {
@@ -2330,12 +2362,20 @@ fn warm_views(
     cluster: &Cluster,
     expected: &WireRangeOwnership,
 ) -> Vec<reddb_file::DurableControlPlaneEntry> {
+    warm_views_with_limit(cluster, expected, WARM_LOG_LIMIT)
+}
+
+fn warm_views_with_limit(
+    cluster: &Cluster,
+    expected: &WireRangeOwnership,
+    log_limit: usize,
+) -> Vec<reddb_file::DurableControlPlaneEntry> {
     let views: [_; 3] = std::array::from_fn(|node| {
         let coord = &cluster.coords[node];
         let log = cluster.sups[node].control_log();
         let summary = log.summary().unwrap();
         assert_eq!(summary.0, summary.1, "open decision on {}", NODES[node]);
-        assert!((1..=WARM_LOG_LIMIT as u64).contains(&summary.0));
+        assert!((1..=log_limit as u64).contains(&summary.0));
         let state = log.load_state().unwrap();
         assert_eq!(state.commit_index, summary.0);
         assert_eq!(state.entries.len() as u64, summary.0);
@@ -2505,6 +2545,109 @@ impl WarmBaseline {
     }
 }
 
+// A returning mirror has no owner-start decision to justify an epoch change.
+// Elections can add other control entries, but none may change this range.
+struct MirrorBaseline {
+    node: usize,
+    start: u64,
+    entries: Vec<reddb_file::DurableControlPlaneEntry>,
+    range: WireRangeOwnership,
+}
+
+impl MirrorBaseline {
+    fn capture(cluster: &Cluster, node: usize) -> Self {
+        assert!(node < 2);
+        let ClusterCatalogEvent::EstablishCollection { ranges, .. } = &cluster.table else {
+            panic!("missing original assignment");
+        };
+        let [before] = ranges.as_slice() else {
+            panic!("expected a single range");
+        };
+        assert_eq!((before.collection.as_str(), before.range_id), (TABLE, 1));
+        assert_eq!(
+            (before.owner_id.as_str(), before.ownership_epoch),
+            ("n3", 1)
+        );
+        assert_eq!(
+            before
+                .hot_mirror_replicas
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["n1", "n2"]
+        );
+        let entries = warm_views_with_limit(cluster, before, MIRROR_LOG_LIMIT);
+        let mut ownership = entries
+            .iter()
+            .filter(|entry| entry.kind == DurableControlPlaneKind::OwnershipTransition);
+        let original = ownership.next().expect("missing committed establishment");
+        assert_eq!(
+            original.payload,
+            serde_json::to_vec(&cluster.table).unwrap()
+        );
+        assert!(ownership.next().is_none(), "unexpected earlier transition");
+        let start = cluster.coords[node].start_id();
+        assert_ne!(start, 0);
+        println!("mirror baseline kept/1 node={} fixed_voters={} owner=n3 epoch=1 mirrors=n1,n2 start={start} established={} committed={} views=3",
+            NODES[node], cluster.fixed_voters, original.index, entries.len());
+        Self {
+            node,
+            start,
+            entries,
+            range: before.clone(),
+        }
+    }
+
+    async fn verify(self, cluster: &Cluster) {
+        let start = cluster.coords[self.node].start_id();
+        assert_ne!(start, 0);
+        assert_ne!(start, self.start);
+        for poll in 1..=WARM_DECISION_POLLS {
+            let states: [_; 3] = std::array::from_fn(|node| {
+                let (committed, last, _) = cluster.sups[node].control_log().summary().unwrap();
+                let applied = cluster.coords[node]
+                    .applied_cp_index
+                    .load(Ordering::Acquire);
+                assert!(
+                    last <= MIRROR_LOG_LIMIT as u64,
+                    "unbounded log at {}",
+                    NODES[node]
+                );
+                (committed, last, applied)
+            });
+            if states.iter().all(|(committed, last, applied)| {
+                *committed == *last && *applied == *committed && *committed == states[0].0
+            }) {
+                break;
+            }
+            assert!(
+                poll < WARM_DECISION_POLLS,
+                "mirror log did not settle: {states:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let entries = warm_views_with_limit(cluster, &self.range, MIRROR_LOG_LIMIT);
+        assert!(
+            entries.starts_with(&self.entries),
+            "committed prefix changed"
+        );
+        let appended = &entries[self.entries.len()..];
+        assert!(
+            appended
+                .iter()
+                .all(|entry| entry.kind != DurableControlPlaneKind::OwnershipTransition),
+            "unexpected ownership change during mirror restart: {appended:?}"
+        );
+        println!("mirror warm kept/1 node={} fixed_voters={} owner=n3 epoch=1 mirrors=n1,n2 previous_start={} start={start} committed={} appended={} decisions=0 views=3",
+            NODES[self.node], cluster.fixed_voters, self.start, entries.len(), appended.len());
+    }
+}
+
+enum WarmCheck {
+    Owner(WarmBaseline),
+    Mirror(MirrorBaseline),
+}
+
 async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
     if cluster.bounded_restart {
         println!("bounded restart opens={OPEN_TRIES} reads={READ_TRIES} copies={COPY_POLLS} rejoin={REJOIN_POLLS}");
@@ -2521,13 +2664,16 @@ async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
     let before = expected.clone();
     if disk == Disk::Old {
         let baseline = if cluster.bounded_restart {
-            assert_eq!(node, 2);
             assert!(
-                check_recovery_read(cluster, node, &before).await,
+                check_recovery_read(cluster, 2, &before).await,
                 "original owner refused the baseline"
             );
             println!("original n3 served {before:?}");
-            Some(WarmBaseline::capture(cluster))
+            Some(if node == 2 {
+                WarmCheck::Owner(WarmBaseline::capture(cluster))
+            } else {
+                WarmCheck::Mirror(MirrorBaseline::capture(cluster, node))
+            })
         } else {
             None
         };
@@ -2536,10 +2682,10 @@ async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
         cluster.start_stopped(&[node]).await;
         first_recovery_read(cluster, node, &before).await;
         check_recovery_copies(cluster, &before).await;
-        if let Some(baseline) = baseline {
-            baseline.verify(cluster).await;
-        } else {
-            assert_eq!(cluster.owner(), ("n3".to_owned(), 1));
+        match baseline {
+            Some(WarmCheck::Owner(baseline)) => baseline.verify(cluster).await,
+            Some(WarmCheck::Mirror(baseline)) => baseline.verify(cluster).await,
+            None => assert_eq!(cluster.owner(), ("n3".to_owned(), 1)),
         }
         for sql in [
             format!("UPDATE {TABLE} SET value = 73 WHERE id = 1"),
@@ -2638,7 +2784,9 @@ restart_case!(restart_n2_old_dynamic, 1, Old, false);
 restart_case!(restart_n2_old_fixed, 1, Old, true);
 restart_case!(restart_n3_old_dynamic, 2, Old, false);
 restart_case!(restart_n3_old_fixed, 2, Old, true);
-// The provisional-leader case above already covers n1 empty without fixed voters.
+// The provisional-leader case checks admission before catalog import. This
+// separate case checks confirmed rows, the original read and convergence.
+restart_case!(restart_n1_empty_dynamic, 0, Empty, false);
 restart_case!(restart_n1_empty_fixed, 0, Empty, true);
 restart_case!(restart_n2_empty_dynamic, 1, Empty, false);
 restart_case!(restart_n2_empty_fixed, 1, Empty, true);
