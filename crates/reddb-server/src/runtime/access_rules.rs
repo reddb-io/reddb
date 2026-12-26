@@ -799,7 +799,9 @@ fn each_setting(
 }
 
 /// Every stored setting with its newest value.
-fn stored_settings(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, Value>> {
+pub(super) fn stored_settings(
+    store: &crate::storage::UnifiedStore,
+) -> RedDBResult<BTreeMap<String, Value>> {
     let mut settings = BTreeMap::<String, (u64, Value)>::new();
     if let Some(rows) = store.get_collection("red.config") {
         rows.try_scan_for_each(None, usize::MAX, |entity| {
@@ -835,6 +837,7 @@ fn settings_of(
         format!("collection_tenants.{name}"),
         red_schema::creator_key(name),
         format!("durability.collection.{name}"),
+        super::drop_column::dropped_columns_key(name),
     ] {
         if let Some(value) = settings.get(&key) {
             add(&key, value);
@@ -873,6 +876,7 @@ pub(super) fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()
     db.clear_collection_default_ttl_ms(name);
     // Also for a collection whose contract never arrived.
     red_schema::set_collection_tenant(&store, name, None, 0)?;
+    super::drop_column::forget_dropped_columns(&store, name)?;
     if db.collection_contract(name).is_some() {
         db.remove_collection_contract(name)
             .map_err(|error| internal(error.to_string()))?;
@@ -2274,6 +2278,11 @@ mod tests {
         run("ALTER TABLE notes SET APPEND_ONLY = true");
         run("ALTER QUEUE jobs SET MODE FANOUT");
 
+        run("CREATE TABLE staff (id INT, phone TEXT)");
+        run("CREATE INDEX by_phone ON staff (phone)");
+        run("INSERT INTO staff (id, phone) VALUES (1, 'secret')");
+        run("ALTER TABLE staff DROP COLUMN phone");
+
         let check = |replica: &RedDBRuntime| {
             for name in ["notes", "changes", "jobs"] {
                 assert_eq!(contract(&primary, name), contract(replica, name), "{name}");
@@ -2289,6 +2298,17 @@ mod tests {
                 "QUEUE LEN changes",
             ] {
                 assert_eq!(answer(&primary, sql), answer(replica, sql), "{sql}");
+            }
+            for runtime in [&primary, replica] {
+                let phones = answer(runtime, "SELECT id, phone FROM staff");
+                assert_eq!(phones.len(), 1);
+                assert!(!format!("{phones:?}").contains("secret"), "{phones:?}");
+                let indexes = runtime.index_store_ref().list_indices("staff");
+                let mut columns = indexes.iter().map(|index| &index.columns);
+                assert!(!columns.any(|columns| columns == &["phone"]), "{indexes:?}");
+                runtime
+                    .check_values_are_gone("staff", "phone")
+                    .expect("nothing is left to remove");
             }
             let states = answer(replica, "SELECT state FROM notes");
             assert_eq!(states, vec![vec![Some(Value::text("new"))]; 4]);

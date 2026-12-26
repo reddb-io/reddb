@@ -2222,6 +2222,7 @@ mod delete_publication;
 mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
+mod drop_column;
 mod dump;
 mod durability_setting;
 pub(crate) mod engine_config_keys;
@@ -2260,7 +2261,6 @@ mod row_reservation;
 mod rows_after_begin_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
-#[cfg(not(target_family = "wasm"))]
 mod subquery_tables;
 mod view_select;
 pub(crate) mod virtual_columns;
