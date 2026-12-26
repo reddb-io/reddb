@@ -13495,8 +13495,8 @@ impl LiveClusterCoordinator {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
         self.check_read_generation(coll_name, generation)?;
-        if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
-            truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), tq.limit);
+        if let Some(tq) = &parsed_tq {
+            truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), tq.limit);
         }
         Ok(result)
     }
@@ -22526,8 +22526,6 @@ fn record_get_ci<'a>(rec: &'a UnifiedRecord, col: &str) -> Option<&'a Value> {
     None
 }
 
-/// Without ORDER BY any rows will do, so each server sends no more than the
-/// whole answer needs. With it, only fully planned reads can discard candidates.
 /// The coordinator still applies OFFSET once, after merging all legs.
 fn scatter_leg_topk_budget(
     tq: &TableQuery,
@@ -39741,6 +39739,33 @@ mod tests {
                 let mirrored_id = local_mirror_id_on_n1.expect("key mirrored on n1");
                 let owned_id = local_owned_id_on_n1.expect("key owned by n1");
 
+                let local_cuts: Vec<_> = coords_bg[0]
+                    .catalog
+                    .read()
+                    .ranges_for(&coll)
+                    .filter(|range| range.role_of(&coords_bg[0].local_identity) == RangeRole::Replica)
+                    .map(LegRangeCut::from_range)
+                    .collect();
+                let mirror_rows = |sql: &str| {
+                    coords_bg[0]
+                        .execute_local_mirror_leg(
+                            &coll,
+                            &local_cuts,
+                            sql,
+                            &[],
+                            Some(parse_multi(sql).expect("parse mirror query")),
+                            false,
+                            false,
+                            ClusterReadPreference::MirrorOnly,
+                        )
+                        .expect("read local mirrors")
+                        .result
+                        .records
+                        .len()
+                };
+                assert!(mirror_rows("SELECT id FROM b118b_items") > 2);
+                assert_eq!(mirror_rows("SELECT id FROM b118b_items LIMIT 1 OFFSET 1"), 2);
+
                 // 2. Single-key MirrorOnly read on local mirror -> ZERO owner hops!
                 let local_before = coords_bg[0].local_handled_total();
                 let fwd_before = coords_bg[0].forwarded_requests_total();
@@ -40561,7 +40586,6 @@ mod tests {
         // The parser currently only supports FETCH ... ONLY.
         assert!(parse_multi("SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES").is_err());
 
-        // Without an order every server can stop after enough rows.
         let any = parse_tq("SELECT id FROM t WHERE score > 3 LIMIT 5 OFFSET 7");
         assert_eq!(scatter_leg_topk_budget(&any, None, any.limit), Some(12));
 

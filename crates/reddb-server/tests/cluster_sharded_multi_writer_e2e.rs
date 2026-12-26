@@ -565,7 +565,6 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
         let answer = exec_sql(first, "SELECT id FROM blobs").unwrap();
         assert_eq!(answer.result.records.len(), 49);
 
-        // The owner sends only the rows that the answer can need.
         let from = blobs.iter().copied().max().unwrap();
         for (rest, rows) in [
             ("LIMIT 5".to_owned(), 5),
@@ -577,8 +576,10 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
             let answer = exec_sql(first, &sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
             assert_eq!(answer.result.records.len(), rows, "{sql}");
         }
-        // Rows that `OFFSET` skips are still sent.
-        assert!(exec_sql(first, "SELECT * FROM blobs LIMIT 1 OFFSET 48").is_err());
+        let refusal = exec_sql(first, "SELECT * FROM blobs LIMIT 1 OFFSET 48")
+            .expect_err("the offset still needs all 49 rows")
+            .to_string();
+        assert!(refusal.contains("too large for one message"), "{refusal}");
     })
     .await
     .unwrap();
