@@ -782,6 +782,34 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     witness.stop();
 }
 
+fn report_handoff_progress(source: &RedDBRuntime, target: &RedDBRuntime, name: &str, phase: &str) {
+    let store = target.db().store();
+    let id = target.replication_replica_id();
+    let relay = (!id.is_empty()).then(|| {
+        target
+            .replica_relay_manifest(&id)
+            .map(|manifest| manifest.map(|m| (m.timeline.0, m.received_lsn, m.applied_lsn)))
+    });
+    let durable_ack = source
+        .primary_replica_snapshots()
+        .into_iter()
+        .find(|peer| peer.id == id)
+        .map(|peer| peer.last_durable_lsn);
+    println!(
+        "RESULT {phase} {name} role={:?} term={} timeline={:?} \
+         relay(timeline,received,applied)={relay:?} durable_ack={durable_ack:?} \
+         applied={} state={:?} error={:?}",
+        target.replication_role(),
+        target.current_replication_term(),
+        target
+            .primary_replica_file_plan_result()
+            .map(|plan| plan.map(|p| p.timeline.0)),
+        target.current_durable_logical_lsn(),
+        store.get_config("replication.state"),
+        store.get_config("replication.last_error"),
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn writes_beside_planned_changes_of_the_primary() {
     const CLIENTS: i64 = 8;
@@ -836,9 +864,9 @@ async fn writes_beside_planned_changes_of_the_primary() {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 let (mut rows, mut updates, mut refused) = (Vec::new(), 0_i64, 0);
-                for n in 0_i64.. {
+                for n in 0_i64..4_096 {
                     if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        break;
+                        return (client, rows, updates, refused, false);
                     }
                     let primary = nodes.iter().find(|node| !node.is_replica());
                     let Some(primary) = primary else {
@@ -860,7 +888,7 @@ async fn writes_beside_planned_changes_of_the_primary() {
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                (client, rows, updates, refused)
+                (client, rows, updates, refused, true)
             })
         })
         .collect();
@@ -869,11 +897,26 @@ async fn writes_beside_planned_changes_of_the_primary() {
     let mut done = 0;
     while done < CHANGES {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let (from, to, name) = if node_a.runtime.is_replica() {
-            (&b_addr, &a_addr, "node-a")
+        let (from, to, name, source, target, former) = if node_a.runtime.is_replica() {
+            (
+                &b_addr,
+                &a_addr,
+                "node-a",
+                &node_b.runtime,
+                &node_a.runtime,
+                "node-b",
+            )
         } else {
-            (&a_addr, &b_addr, "node-b")
+            (
+                &a_addr,
+                &b_addr,
+                "node-b",
+                &node_a.runtime,
+                &node_b.runtime,
+                "node-a",
+            )
         };
+        report_handoff_progress(source, target, name, "before");
         let started = Instant::now();
         let answer = RedDbSupervisorClient::connect(from.clone())
             .await
@@ -894,12 +937,13 @@ async fn writes_beside_planned_changes_of_the_primary() {
         );
         if answer.ok {
             done += 1;
+            report_handoff_progress(target, source, former, "following");
         } else {
             refused_changes += 1;
-            assert!(
-                refused_changes < 10,
-                "the primary doesn't change: {answer:?}"
-            );
+            report_handoff_progress(source, target, name, "refused");
+            if refused_changes == 10 {
+                break;
+            }
             let end = Instant::now() + FAILOVER_DEADLINE;
             while node_a.runtime.is_replica() && node_b.runtime.is_replica() {
                 assert!(Instant::now() < end, "no primary");
@@ -908,6 +952,7 @@ async fn writes_beside_planned_changes_of_the_primary() {
         }
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    println!("RESULT handoffs: {done}/{CHANGES} completed, {refused_changes} refused");
     let sent: Vec<_> = writers
         .into_iter()
         .map(|writer| writer.join().expect("client"))
@@ -939,7 +984,7 @@ async fn writes_beside_planned_changes_of_the_primary() {
     let mut faults = Vec::new();
     for (name, rows) in [("node-a", &of_a), ("node-b", &of_b)] {
         let has: std::collections::HashMap<i64, i64> = rows.iter().copied().collect();
-        for (client, stored, updates, refused) in &sent {
+        for (client, stored, updates, refused, _) in &sent {
             let missing = stored.iter().filter(|id| !has.contains_key(*id)).count();
             println!(
                 "RESULT {name}, client {client}: {} rows and {updates} updates answered with OK, \
@@ -947,7 +992,9 @@ async fn writes_beside_planned_changes_of_the_primary() {
                 stored.len(),
                 has.get(client)
             );
-            assert!(!stored.is_empty(), "client {client} stored nothing");
+            if stored.is_empty() {
+                faults.push(format!("client {client} stored nothing"));
+            }
             if missing > 0 || has.get(client) != Some(updates) {
                 faults.push(format!("{name}, client {client}"));
             }
@@ -960,6 +1007,13 @@ async fn writes_beside_planned_changes_of_the_primary() {
         of_b.len(),
         answered + CLIENTS as usize
     );
+    println!(
+        "RESULT acknowledged writes: faults={faults:?}, tables_equal={}",
+        of_a == of_b
+    );
+    node_a.kill();
+    node_b.kill();
+    witness.stop();
     assert!(faults.is_empty(), "{faults:?}");
     assert!(of_a == of_b, "the two servers differ");
     assert_eq!(
@@ -967,7 +1021,13 @@ async fn writes_beside_planned_changes_of_the_primary() {
         answered + CLIENTS as usize,
         "a refused row is there"
     );
-    node_a.kill();
-    node_b.kill();
-    witness.stop();
+    assert!(
+        refused_changes < 10,
+        "ten handoffs refused after {done} successes"
+    );
+    assert_eq!(done, CHANGES);
+    assert!(
+        sent.iter().all(|writer| !writer.4),
+        "writer budget exhausted"
+    );
 }

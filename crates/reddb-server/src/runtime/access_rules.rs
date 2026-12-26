@@ -3349,7 +3349,7 @@ mod tests {
                         scope.spawn(move || {
                             let client = 100 + writer;
                             let (mut rows, mut updates, mut refused) = (Vec::new(), 0_i64, 0);
-                            for n in 0.. {
+                            for n in 0..768 {
                                 let id = (10_000 + n * CLIENTS + writer) as usize;
                                 match run_as(first, client, &statement(writer, id)) {
                                     Ok(_) => rows.push(id),
@@ -3364,7 +3364,7 @@ mod tests {
                                     return (writer, rows, updates, refused);
                                 }
                             }
-                            unreachable!()
+                            panic!("client {writer} exhausted the statement budget")
                         })
                     })
                     .collect();
