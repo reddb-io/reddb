@@ -18,8 +18,9 @@ use tokio::sync::watch;
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const TABLE: &str = "kept";
 
-// Only the named, single-range restart cases opt in. Each expects
-// at most two rows, so even a third row must remain visible to the assertions.
+// Only the named, single-range restart cases opt in. The two n3 kept
+// promotion cases expect three rows and fetch four. The other 16 expect
+// at most two and fetch three. An unexpected row remains visible.
 const OPEN_TRIES: usize = 12;
 const READ_TRIES: usize = 30;
 const COPY_POLLS: usize = 10;
@@ -34,25 +35,46 @@ const WARM_DECISION_POLLS: usize = 8;
 // both the success and diagnostic reads even though they are exclusive.
 const _: () = {
     let open = OPEN_TRIES * 2; // one database open or rebind, plus polls
-    let routed = READ_TRIES * 5; // poll, SELECT, three row slots
-    let copies = COPY_POLLS * (1 + 3 * 4);
-    let convergence = REJOIN_POLLS * (1 + 7 + 3 * 4);
-    let extra = 7 * 4 + 8; // disk, final and diagnostic reads, placement
-    let common = 320 + 5 * open + 4 * routed + 5 + copies + convergence + extra;
+    let routed_three = READ_TRIES * (2 + 3); // poll, SELECT, three row slots
+    let routed_four = READ_TRIES * (2 + 4); // one more returned row slot
+    let copies_three = COPY_POLLS * (1 + 3 * (1 + 3));
+    let copies_four = COPY_POLLS * (1 + 3 * (1 + 4));
+    let convergence_three = REJOIN_POLLS * (1 + 7 + 3 * (1 + 3));
+    let convergence_four = REJOIN_POLLS * (1 + 7 + 3 * (1 + 4));
+    let extra_three = 7 * (1 + 3) + 8;
+    let extra_four = 7 * (1 + 4) + 8;
+    // Selector and cardinality guard, including both outcomes.
+    let limit_control = 8;
+    let common_three = 320
+        + 5 * open
+        + 4 * routed_three
+        + 5
+        + copies_three
+        + convergence_three
+        + extra_three
+        + limit_control;
+    let common_four = 320
+        + 5 * open
+        + 4 * routed_four
+        + 5
+        + copies_four
+        + convergence_four
+        + extra_four
+        + limit_control;
     // One original-owner read, two snapshots on three nodes, start IDs and proof.
     let owner_proof = 5 + 6 * (6 + WARM_LOG_LIMIT) + 36 + WARM_DECISION_POLLS * 8;
     let mirror_proof = 5 + 6 * (6 + MIRROR_LOG_LIMIT) + 36 + WARM_DECISION_POLLS * 8;
-    let owner_old = common + 2 * open + routed + 2 * copies + owner_proof;
-    let mirror_old = common + 2 * open + routed + 2 * copies + mirror_proof;
-    let kept_promoting = common + PROMOTE_POLLS * 3 + routed + 40;
-    assert!(owner_old + common <= 3_640); // the two previously run selectors
-    assert!(owner_old <= 2_114 && mirror_old <= 2_138 && common <= 1_491);
-    assert!(kept_promoting <= 1_861);
+    let owner_old = common_three + 2 * open + routed_three + 2 * copies_three + owner_proof;
+    let mirror_old = common_three + 2 * open + routed_three + 2 * copies_three + mirror_proof;
+    let kept_promoting = common_four + PROMOTE_POLLS * 3 + routed_four + 55;
+    assert!(owner_old + common_three <= 3_640);
+    assert!(owner_old <= 2_122 && mirror_old <= 2_146 && common_three <= 1_499);
+    assert!(kept_promoting <= 2_113);
 };
 
-fn bounded_restart(name: &str) -> bool {
+fn bounded_restart_limit(name: &str) -> Option<usize> {
     let Some(selected) = std::env::var_os("REDDB_TEST_BOUNDED_RESTART") else {
-        return false;
+        return None;
     };
     assert_eq!(selected.as_os_str(), std::ffi::OsStr::new(name));
     assert!(matches!(
@@ -76,7 +98,16 @@ fn bounded_restart(name: &str) -> bool {
             | "restart_n2_empty_dynamic"
             | "restart_n2_empty_fixed"
     ));
-    true
+    Some(
+        if matches!(
+            name,
+            "restart_n3_kept_promotes_n2_dynamic" | "restart_n3_kept_promotes_n2_fixed"
+        ) {
+            4
+        } else {
+            3
+        },
+    )
 }
 
 /// The network from one node to another. A held link keeps the bytes and
@@ -165,6 +196,7 @@ struct Cluster {
     silence_ms: Option<u64>,
     fixed_voters: bool,
     bounded_restart: bool,
+    bounded_recovery_limit: Option<usize>,
     /// The table with its owner and copies at the start.
     table: ClusterCatalogEvent,
     first_owner: usize,
@@ -187,7 +219,7 @@ impl Cluster {
         mirrors: &[&str],
         cut_nodes: Option<usize>,
     ) -> Self {
-        Self::start_with_voters(silence_ms, mirrors, cut_nodes, false, false).await
+        Self::start_with_voters(silence_ms, mirrors, cut_nodes, false, None).await
     }
 
     async fn start_with_voters(
@@ -195,8 +227,9 @@ impl Cluster {
         mirrors: &[&str],
         cut_nodes: Option<usize>,
         fixed_voters: bool,
-        bounded_restart: bool,
+        bounded_recovery_limit: Option<usize>,
     ) -> Self {
+        let bounded_restart = bounded_recovery_limit.is_some();
         let nodes = cut_nodes.unwrap_or(3);
         let dir = tempfile::tempdir().unwrap();
         let listeners: Vec<_> = (0..nodes)
@@ -248,6 +281,7 @@ impl Cluster {
             silence_ms,
             fixed_voters,
             bounded_restart,
+            bounded_recovery_limit,
             table,
             first_owner,
             dir,
@@ -516,7 +550,12 @@ impl Cluster {
     }
 
     fn recovery_select(&self, columns: &str) -> String {
-        let limit = if self.bounded_restart { " LIMIT 3" } else { "" };
+        let limit = match self.bounded_recovery_limit {
+            None => "",
+            Some(3) => " LIMIT 3",
+            Some(4) => " LIMIT 4",
+            Some(other) => panic!("unexpected recovery limit {other}"),
+        };
         format!("SELECT {columns} FROM {TABLE}{limit}")
     }
 
@@ -2650,6 +2689,12 @@ enum WarmCheck {
 
 async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
     if cluster.bounded_restart {
+        let expected_at_most = 2 + usize::from(node == 2 && disk == Disk::Kept);
+        let limit = cluster
+            .bounded_recovery_limit
+            .expect("bounded restart without a row limit");
+        assert_eq!(limit, expected_at_most + 1, "a surplus row could be hidden");
+        println!("bounded recovery limit={limit} expected_at_most={expected_at_most}");
         println!("bounded restart opens={OPEN_TRIES} reads={READ_TRIES} copies={COPY_POLLS} rejoin={REJOIN_POLLS}");
     }
     println!(
@@ -2755,7 +2800,7 @@ macro_rules! restart_case {
                 &["n1", "n2"],
                 Some(3),
                 $fixed,
-                bounded_restart(stringify!($name)),
+                bounded_restart_limit(stringify!($name)),
             )
             .await;
             let case = check_member_restart(&mut cluster, $node, Disk::$disk);
