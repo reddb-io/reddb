@@ -6042,11 +6042,9 @@ impl RedDBRuntime {
             None
         };
 
-        let needs_auto_id = idx_store.needs_auto_id_index_for_schema(
-            table,
-            &column_names,
-            db.store().config().auto_index_id,
-        );
+        let needs_auto_id = idx_store.needs_auto_id_index_for_schema(table, &column_names, || {
+            db.store().config().auto_index_id
+        });
         let (indexed_schema, indexed_slots, has_cached_indexed_slots) = if !needs_auto_id {
             let indexed_cols = idx_store.indexed_columns_set(table);
             if indexed_cols.is_empty() {

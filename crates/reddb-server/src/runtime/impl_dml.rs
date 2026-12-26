@@ -1089,7 +1089,7 @@ impl RedDBRuntime {
                     && self.index_store_ref().needs_auto_id_index_for_schema(
                         &query.table,
                         &["id".to_string()],
-                        store.config().auto_index_id,
+                        || super::mutation::may_create_id_index(&store, &query.table),
                     )
             })
         };

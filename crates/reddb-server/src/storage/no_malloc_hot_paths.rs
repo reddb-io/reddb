@@ -1010,7 +1010,7 @@ fn row_index_growth_estimation_does_not_allocate_for_stored_fields() {
         ("payload".to_string(), Value::Blob(vec![255; 1024])),
     ];
     let (estimate, count) = measure_allocations(|| {
-        store.estimate_insert_growth("estimate_rows", std::iter::once(fields.as_slice()), true)
+        store.estimate_insert_growth("estimate_rows", std::iter::once(fields.as_slice()), || true)
     });
     assert!(estimate > 3 * 1024);
     assert_eq!(

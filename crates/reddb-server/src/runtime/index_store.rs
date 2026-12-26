@@ -3467,30 +3467,30 @@ impl IndexStore {
         &self,
         collection: &str,
         fields: &[(String, Value)],
-        enabled: bool,
+        may_create: impl FnOnce() -> bool,
     ) -> bool {
-        enabled
-            && fields.iter().any(|(name, _)| name == "id")
+        fields.iter().any(|(name, _)| name == "id")
             && !self.registry.read().values().any(|index| {
                 index.collection == collection
                     && index.columns.len() == 1
                     && index.columns[0] == "id"
             })
+            && may_create()
     }
 
     pub(crate) fn needs_auto_id_index_for_schema(
         &self,
         collection: &str,
         schema: &[String],
-        enabled: bool,
+        may_create: impl FnOnce() -> bool,
     ) -> bool {
-        enabled
-            && schema.iter().any(|name| name == "id")
+        schema.iter().any(|name| name == "id")
             && !self.registry.read().values().any(|index| {
                 index.collection == collection
                     && index.columns.len() == 1
                     && index.columns[0] == "id"
             })
+            && may_create()
     }
 
     /// Approximate resident bytes across every in-RAM secondary index — the
@@ -3536,7 +3536,7 @@ impl IndexStore {
         &self,
         collection: &str,
         rows: impl Iterator<Item = &'a [(String, Value)]> + Clone,
-        auto_index_id: bool,
+        may_create_id_index: impl FnOnce() -> bool,
     ) -> u64 {
         let registry = self.registry.read();
         let indexes = registry
@@ -3544,14 +3544,14 @@ impl IndexStore {
             .filter(|index| index.collection == collection);
         // Match the existing first-row auto-index trigger and its single-column
         // coverage rule. A composite containing id does not suppress idx_id.
-        let needs_auto_id = auto_index_id
-            && rows
-                .clone()
-                .next()
-                .is_some_and(|fields| fields.iter().any(|(name, _)| name == "id"))
+        let needs_auto_id = rows
+            .clone()
+            .next()
+            .is_some_and(|fields| fields.iter().any(|(name, _)| name == "id"))
             && !indexes
                 .clone()
-                .any(|index| index.columns.len() == 1 && index.columns[0] == "id");
+                .any(|index| index.columns.len() == 1 && index.columns[0] == "id")
+            && may_create_id_index();
         let mut growth = 0u64;
         if needs_auto_id {
             growth =
@@ -4083,7 +4083,7 @@ impl IndexStore {
         collection: &str,
         schema: &[String],
         rows: &[Vec<Value>],
-        auto_index_id: bool,
+        may_create_id_index: impl FnOnce() -> bool,
     ) -> u64 {
         if rows.is_empty() {
             return 0;
@@ -4094,11 +4094,11 @@ impl IndexStore {
             .filter(|index| index.collection == collection)
             .collect();
         let id_slot = schema.iter().position(|name| name == "id");
-        let needs_auto_id = auto_index_id
-            && id_slot.is_some()
+        let needs_auto_id = id_slot.is_some()
             && !indexes
                 .iter()
-                .any(|index| index.columns.len() == 1 && index.columns[0] == "id");
+                .any(|index| index.columns.len() == 1 && index.columns[0] == "id")
+            && may_create_id_index();
         let mut growth = 0u64;
         if needs_auto_id {
             growth =
@@ -7433,7 +7433,7 @@ mod tests {
                 let estimate = store.estimate_insert_growth(
                     "rows",
                     rows.iter().map(|(_, fields)| fields.as_slice()),
-                    false,
+                    || false,
                 );
                 let before = store.memory_bytes();
                 if batch_size == 1 {
@@ -7542,7 +7542,7 @@ mod tests {
         ]);
         let before = store.memory_bytes();
         let estimate =
-            store.estimate_insert_growth("rows", std::iter::once(fields.as_slice()), false);
+            store.estimate_insert_growth("rows", std::iter::once(fields.as_slice()), || false);
         store
             .index_entity_insert("rows", EntityId::new(1), &fields)
             .expect("backfill");
@@ -7558,8 +7558,11 @@ mod tests {
         let store = IndexStore::new();
         let fields = vec![("id".to_string(), Value::Integer(1))];
         let rows = std::iter::once(fields.as_slice());
-        assert_eq!(store.estimate_insert_growth("rows", rows.clone(), false), 0);
-        let estimate = store.estimate_insert_growth("rows", rows.clone(), true);
+        assert_eq!(
+            store.estimate_insert_growth("rows", rows.clone(), || false),
+            0
+        );
+        let estimate = store.estimate_insert_growth("rows", rows.clone(), || true);
         let columns = vec!["id".to_string()];
         store
             .create_index(
@@ -7586,12 +7589,12 @@ mod tests {
             "initial header and entry must fit"
         );
         assert_eq!(
-            store.estimate_insert_growth("rows", rows.clone(), true),
-            store.estimate_insert_growth("rows", rows, false),
+            store.estimate_insert_growth("rows", rows.clone(), || true),
+            store.estimate_insert_growth("rows", rows, || false),
             "registered id is not charged twice"
         );
         assert_eq!(
-            store.estimate_insert_growth("rows", std::iter::once([].as_slice()), true),
+            store.estimate_insert_growth("rows", std::iter::once([].as_slice()), || true),
             0,
             "missing fields do not create index entries"
         );
