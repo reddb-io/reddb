@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  numbers:
-    name: Numbers of documents
+  order:
+    name: Order and limit of documents
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 2187f560860e0d958816e0f18a4118695719db3d
+          ref: fdbb6c8ed314b394620e3fddb31e198b6b8220a3
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,18 +37,40 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: With the repair
+      - name: New test
         if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --test document_body_updates 2>&1 | tail -60
-      - name: Other tests of documents, PATCH and dump
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final -E 'test(waiting_document_update)' 2>&1 | grep -vE '^ +(Compiling|Downloaded)' | tail -200
+      - name: Neighbours
         if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast --workspace -E 'test(document) | test(patch) | test(dump) | test(decimal) | test(conflict) | test(json) | binary(patches_at_once) | binary(decimal_storage) | test(b1199)' 2>&1 | grep -vE '^ +PASS|Compiling' | tail -80
-      - name: Dump read by an older version
+        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(dml_target_scan) | test(document_transaction_tests)'
+      - name: Format
         if: always()
-        run: set -eo pipefail; cargo build --locked --bin red; echo IyEvYmluL2Jhc2gKIyBvbGRfcmVzdG9yZS5zaCBORVdfUkVEICAgYSBkdW1wIG9mIHRoZSBuZXcgcHJvZ3JhbSwgcmVzdG9yZWQgYnkgdjEuNjIuMzQgKEItMTE5OSkKc2V0IC1lbyBwaXBlZmFpbApuZXc9JDE7IGQ9JChta3RlbXAgLWQpOyBvbGQ9JGQvcmVkLW9sZApjdXJsIC1zU2ZMIC1vICRvbGQgaHR0cHM6Ly9naXRodWIuY29tL3JlZGRiLWlvL3JlZGRiL3JlbGVhc2VzL2Rvd25sb2FkL3YxLjYyLjM0L3JlZC1saW51eC14ODZfNjQtc3RhdGljCmNobW9kICt4ICRvbGQ7ICRvbGQgLS12ZXJzaW9uIHwgaGVhZCAtMTsgJG5ldyAtLXZlcnNpb24gfCBoZWFkIC0xCmJpZz0xODQ0Njc0NDA3MzcwOTU1MTYxNQpmaWxsKCkgewogICQxIHF1ZXJ5IC0tcGF0aCAkMiAiQ1JFQVRFIERPQ1VNRU5UIGRvY3MiID4gL2Rldi9udWxsCiAgJDEgcXVlcnkgLS1wYXRoICQyICJJTlNFUlQgSU5UTyBkb2NzIERPQ1VNRU5UIFZBTFVFUyAoe1wiaWRcIjoxLFwibm90ZVwiOlwiYVwiLFwiblwiOiRiaWd9KSIgPiAvZGV2L251bGwKICAkMSBxdWVyeSAtLXBhdGggJDIgIkNSRUFURSBUQUJMRSB0IChpZCBJTlRFR0VSIFBSSU1BUlkgS0VZLCBub3RlIFRFWFQsIG4gREVDSU1BTCkiID4gL2Rldi9udWxsCiAgJDEgcXVlcnkgLS1wYXRoICQyICJJTlNFUlQgSU5UTyB0IChpZCwgbm90ZSwgbikgVkFMVUVTICgxLCAnYScsICckYmlnJykiID4gL2Rldi9udWxsCn0Kc2hvdygpIHsKICBmb3IgdCBpbiBkb2NzIHQ7IGRvCiAgICBlY2hvICIkMyAkdDogJCgkMSBxdWVyeSAtLXBhdGggJDIgLS1qc29uICJTRUxFQ1QgbiBGUk9NICR0IFdIRVJFIG4gPSAnJGJpZyciIHwgdHIgLWQgJ1xuICcgfCBncmVwIC1vICcicm93cyI6XFtbXl1dKlxdJykiCiAgZG9uZQp9CmZvciBmcm9tIGluIG5ldyBvbGQ7IGRvIGZvciB0byBpbiBuZXcgb2xkOyBkbwogIGE9JGQvJGZyb20tJHRvLWEucmRiOyBiPSRkLyRmcm9tLSR0by1iLnJkYjsgZj0kZC8kZnJvbS0kdG8uanNvbmwKICBmaWxsICR7IWZyb219ICRhCiAgJHshZnJvbX0gZHVtcCAtLXBhdGggJGEgLW8gJGYgPiAvZGV2L251bGwKICBncmVwICciY29sbGVjdGlvbiI6ImRvY3MiJyAkZiB8IGN1dCAtYzEtMjAwIHx8IHRydWUKICAkeyF0b30gcmVzdG9yZSAtLXBhdGggJGIgLWkgJGYgPiAvZGV2L251bGwKICBzaG93ICR7IXRvfSAkYiAiZHVtcCBvZiAkZnJvbSwgcmVzdG9yZWQgYnkgJHRvLCIKZG9uZTsgZG9uZSB8IHRlZSAkZC9vdXQKIyBUaGUgbmV3IGR1bXAgZ2l2ZXMgdGhlIG51bWJlciBiYWNrIGluIGJvdGggcHJvZ3JhbXMuCnRlc3QgJChncmVwIC1jICJeZHVtcCBvZiBuZXcuKnJvd3NcIjpcW3siICRkL291dCkgPSA0CmVjaG8gUkVTVUxUIGRvbmUK | base64 -d > ../rt.sh; bash ../rt.sh $PWD/target/debug/red
-      - name: Before it must fail
-        if: always()
-        run: git fetch -q --depth 2 origin 2187f560860e0d958816e0f18a4118695719db3d; git checkout HEAD~1 -- crates/reddb-server/src crates/reddb-types/src src/bin/dump; git diff --cached --stat | cat; cargo test --locked -p reddb-io-server --test document_body_updates 2>&1 | tee ../red.txt | grep -E '^test |panicked|left|right|test result'; git checkout HEAD -- crates/reddb-server/src crates/reddb-types/src src/bin/dump; grep -q 'numbers_stay_numbers_when_another_field_changes ... FAILED' ../red.txt
+        run: cargo fmt --all --check
+  clippy:
+    name: Order and limit Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: fdbb6c8ed314b394620e3fddb31e198b6b8220a3
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
       - name: Clippy
         if: always()
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --all -- -D warnings
