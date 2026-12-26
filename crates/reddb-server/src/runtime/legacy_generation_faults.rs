@@ -337,6 +337,11 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
             );
         } else {
             assert_rows(&runtime, "committed", true);
+            // Before the save is completed this may be refused, but it must not
+            // stop the writes that the save needs.
+            if let Err(error) = runtime.execute_query("CREATE TABLE later (id INT)") {
+                eprintln!("CREATE TABLE: {error}");
+            }
         }
         runtime.checkpoint().expect("publish migrated generation");
         std::process::exit(0);

@@ -1671,6 +1671,28 @@ impl UnifiedStore {
         self.flush_paged_registry()
     }
 
+    /// The first save of a file from before the proofs gives every tree one. If
+    /// it was interrupted, the file asks for proofs that only the next save can
+    /// write. A publication without one would fail halfway and stop all writes.
+    fn require_page_proofs(&self, pager: &Pager) -> Result<(), StoreError> {
+        let header = pager
+            .header()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        if header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS == 0
+        {
+            return Ok(());
+        }
+        let missing = |tree: &Arc<BTree>| tree.root_page_id() != 0 && !tree.has_page_proofs();
+        if self.btree_indices.read().values().any(missing)
+            || (self.key_indices.read().values()).any(|index| index.trees().any(missing))
+        {
+            return Err(StoreError::Io(std::io::Error::other(
+                "the first save of this older file was interrupted; the next checkpoint completes it",
+            )));
+        }
+        Ok(())
+    }
+
     /// `change` writes pages that this publication makes valid.
     pub(crate) fn flush_paged_registry_with(
         &self,
@@ -1683,6 +1705,7 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
+        self.require_page_proofs(pager)?;
         // First the preparation, then the lock: it takes the lock for every
         // page it writes, and would wait for this thread while this thread
         // waits for it. The publication lock keeps another from starting.
