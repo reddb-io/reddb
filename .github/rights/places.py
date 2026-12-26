@@ -3,7 +3,7 @@
 FIRST gives a freed place for writes to whoever comes next, NEW to the oldest write that waits.
 Two questions: is a server with one core as before (OLD against NEW), and what does the queue do
 when the places run out: 24 connections, 20 places, a disk that needs 10 ms to confirm a write.
-OLD has 16 places there and a queue that is long enough. 16 tables with 2,000 rows, one-row
+OLD reserves one of 16 slots for short work and classifies prepared calls as bulk. Give it 32 handlers (15 + 16 available). 16 tables with 2,000 rows, one-row
 statements, windows of 15 seconds. Loopback, made-up data."""
 import json, os, re, secrets, shutil, statistics, subprocess, sys, time, urllib.request
 
@@ -101,8 +101,8 @@ def case(process, work, others, kind, connections):
 
 # Folder, cores of the server, cores of the client, memory budget, turns, places and handlers of each program, cases.
 GROUPS = [
-    ("fast disk, 1 core, 512 MB", FAST, "0", "2,3", 512 << 20, 3, {"old": (16, 0), "new": (16, 0)}, [("100,0", 24)]),
-    ("slow disk, 2 cores, places run out", SLOW, "0,1", "2,3", 0, 2, {"old": (16, 24), "first": (20, 20), "new": (20, 20)}, [("100,0", 24), ("50,0", 24)]),
+    ("fast disk, 1 core, 512 MB", FAST, "0", "2,3", 512 << 20, 4, {"old": (16, 0), "new": (16, 0)}, [("100,0", 24)]),
+    ("slow disk, 2 cores, places run out", SLOW, "0,1", "2,3", 0, 2, {"old": (16, 32), "first": (20, 20), "new": (20, 20)}, [("100,0", 24), ("50,0", 24)]),
 ]
 found, began = {}, time.time()
 for title, folder, cores, others, budget, turns, programs, cases in GROUPS:
@@ -130,6 +130,8 @@ for (title, word, connections), runs in found.items():
     print(f"{title} | {word} | {connections} connections")
     for name, values in mean.items():
         print(f"    {name:5} " + ", ".join(f"{k} {v:.4g}" for k, v in values.items() if v), flush=True)
+    for name, samples in runs.items():
+        print("WORST", name, "ms", max(sample["longest_ms"] for sample in samples), flush=True)
     base, new = mean["first" if "first" in mean else "old"], mean["new"]
     if new["per_s"] < .95 * base["per_s"] or new["p99_ms"] > 1.15 * base["p99_ms"]:
         bad.append(f"{title}, {word}")

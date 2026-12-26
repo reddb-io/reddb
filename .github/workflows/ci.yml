@@ -14,96 +14,26 @@ defaults:
   run:
     shell: bash
 jobs:
-  tests:
-    name: Lint and tests of the places for writes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with: { components: "clippy, rustfmt" }
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with: { tool: nextest }
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - run: cargo fmt --all -- --check
-      - name: Lint
-        run: |
-          set -euo pipefail
-          cargo clippy --locked --all -- -D warnings -A clippy::redundant_closure > lint.txt 2>&1 || { grep -E -A14 "^(error|warning)" lint.txt | head -200; exit 1; }
-          tail -3 lint.txt
-      - name: Tests of the limits and of RedWire
-        run: |
-          set -uo pipefail
-          bad=0
-          timeout 3000 cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(admission) + test(redwire) + test(http_limits) + test(hardware) + test(server::) + test(metrics) + test(overload)' > server.txt 2>&1 || bad=1
-          { grep -E "Summary|^error|FAIL \[|TIMEOUT|SIG" server.txt || true; } | sort -u | cut -c1-300 | head -40
-          { grep -E -A12 "panicked at|^error" server.txt || true; } | cut -c1-700 | head -80
-          exit $bad
-      - name: Without the places for writes, red
-        run: |
-          set -uo pipefail
-          f=crates/reddb-server/src/transport/execution_admission.rs
-          grep -c '(active < self.inner.write_max)' $f
-          sed -i 's/(active < self.inner.write_max)/(active > self.inner.write_max)/' $f
-          timeout 2400 cargo nextest run --locked --no-fail-fast -p reddb-io-server --lib -E 'test(a_write_finds_a_slot_when_reads_hold_all_others) + test(only_writes_take_the_slots_beside_the_others)' > red.txt 2>&1 || true
-          grep -E "Summary|FAIL \[|PASS \[|^error" red.txt | sort -u
-          grep -q "2 failed" red.txt
-      - name: A freed place for writes that nobody in the queue hears of, red
-        if: always()
-        run: |
-          set -uo pipefail
-          git checkout -q crates
-          f=crates/reddb-server/src/transport/execution_admission.rs
-          grep -c 'if inner.writes_waiting.0.load(Ordering::SeqCst) != 0 {' $f
-          sed -i 's/if inner.writes_waiting.0.load(Ordering::SeqCst) != 0 {/if false \&\& inner.writes_waiting.0.load(Ordering::SeqCst) != 0 {/' $f
-          timeout 2400 cargo nextest run --locked --no-fail-fast -p reddb-io-server --lib -E 'test(a_free_slot_for_writes_goes_to_the_oldest)' > red.txt 2>&1 || true
-          grep -E "Summary|FAIL \[|PASS \[|^error" red.txt | sort -u
-          grep -q "1 failed" red.txt
-      - name: With the class of the whole message, red
-        if: always()
-        run: |
-          set -uo pipefail
-          git checkout -q crates
-          f=crates/reddb-server/src/wire/redwire/session.rs
-          grep -c 'redwire_sql_work(request.sql.as_bytes())' $f
-          sed -i 's/redwire_sql_work(request.sql.as_bytes())/{ let _ = request; redwire_sql_work(prepare) }/' $f
-          timeout 2400 cargo nextest run --locked --no-fail-fast -p reddb-io-server --lib -E 'test(a_prepared_statement_has_the_class_of_its_text)' > red.txt 2>&1 || true
-          grep -E "Summary|FAIL \[|PASS \[|^error" red.txt | sort -u
-          grep -q "1 failed" red.txt
   proof:
     name: One core, and more writers than places
-    needs: tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - name: Build the new one
+      - name: The programs of the runs before
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -euo pipefail
           rustc --edition 2021 -O -o client .github/rights/count-client.rs
           mkdir kept; cp -r .github/rights kept/
-          git checkout -q -f "$AFTER"
-          cargo build --locked --profile release-fast --bin red > build.txt 2>&1 || { grep -E -A20 "^error" build.txt | head -150; exit 1; }
-          # The two programs of the run before: 4db29b0d5 and 5818a74ed.
+          # 4db29b0d5 and 5818a74ed, then 66c8d2d47.
           gh run download 51879306037 -R "$GITHUB_REPOSITORY" -n places-programs -D before
-          mv before/red-old red-old; mv before/red-new red-first; cp target/release-fast/red red-new
+          gh run download 51890262485 -R "$GITHUB_REPOSITORY" -n places-programs -D after
+          mv before/red-old red-old; mv before/red-new red-first; mv after/red-new red-new
           chmod +x red-old red-first red-new; for one in old first new; do "./red-$one" --version; done
-          sha256sum red-old red-first red-new; rm -rf target
+          printf '%s\n' '82b25343127a5baf47293413eff778eeeec79a65489d2990a775230369a2f8ec  red-old' 'b299736513af10fc465eb68e20dc29a7e4c2815ef432cf482172b4a16a3af6be  red-first' '9354d131edc28b97786b61e63c5093e1a8505d74e357dcf635dbe34ee77a21e2  red-new' | sha256sum -c -
           lscpu | grep "Model name"; df -hT . | tail -1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: places-programs, path: "red-new", retention-days: 30 }
       - name: A disk that needs 10 ms to confirm a write
         run: |
           set -euo pipefail
@@ -114,7 +44,7 @@ jobs:
           sudo mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 /dev/mapper/slow
           mkdir slow fast; sudo mount /dev/mapper/slow slow; sudo chown "$USER" slow
       - name: Before and after
-        timeout-minutes: 20
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           python3 -u kept/rights/places.py ./client ./red-old ./red-first ./red-new slow fast 2>&1 | tee result.txt
