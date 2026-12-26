@@ -3,6 +3,7 @@ use crate::application::entity::{
     CreateNodeGraphLinkInput, CreateNodeInput, CreateNodeTableLinkInput, CreateRowInput,
     CreateVectorInput,
 };
+use crate::application::patch_payload::refuse_unknown_names;
 use crate::application::ttl_payload::{
     parse_top_level_ttl_metadata_entries, INTERNAL_EXPIRES_AT_KEY, INTERNAL_TTL_MILLIS_KEY,
     INTERNAL_TTL_SECONDS_KEY,
@@ -120,6 +121,11 @@ pub(crate) fn parse_create_row_input(
             )
         })
         .and_then(row_values)?;
+    refuse_unknown_names(
+        payload,
+        &["fields", "metadata", "links"],
+        "write the columns under 'fields'",
+    )?;
     let metadata = parse_metadata_entries(payload)?;
     let mut node_links = Vec::new();
     let mut vector_links = Vec::new();
@@ -159,6 +165,19 @@ pub(crate) fn parse_create_node_input(
         .ok_or_else(|| {
             RedDBError::Query("payload must contain a string field named 'label'".to_string())
         })?;
+    refuse_unknown_names(
+        payload,
+        &[
+            "label",
+            "node_type",
+            "properties",
+            "fields",
+            "metadata",
+            "embeddings",
+            "links",
+        ],
+        "write your own values under 'properties'",
+    )?;
     let properties = parse_optional_value_map(payload, &["properties", "fields"])?;
     let metadata = parse_metadata_entries(payload)?;
     let embeddings = parse_node_embeddings(payload)?;
@@ -243,6 +262,19 @@ pub(crate) fn parse_create_edge_input(
     ensure_non_tree_structural_edge_label(label)?;
     let from = parse_required_u64_json(payload, "from", "edge create payload")?;
     let to = parse_required_u64_json(payload, "to", "edge create payload")?;
+    refuse_unknown_names(
+        payload,
+        &[
+            "label",
+            "from",
+            "to",
+            "weight",
+            "properties",
+            "fields",
+            "metadata",
+        ],
+        "write your own values under 'properties'",
+    )?;
 
     Ok(CreateEdgeInput {
         collection,
@@ -263,6 +295,11 @@ pub(crate) fn parse_create_vector_input(
     payload: &JsonValue,
 ) -> RedDBResult<CreateVectorInput> {
     let dense = parse_required_f32_array(payload, "dense", "vector create payload")?;
+    refuse_unknown_names(
+        payload,
+        &["dense", "content", "metadata", "link"],
+        "write your own values under 'metadata'",
+    )?;
     let metadata = parse_metadata_entries(payload)?;
     let mut link_row = None;
     let mut link_node = None;
@@ -535,6 +572,54 @@ mod tests {
                 .fields
                 .iter()
                 .any(|(name, value)| name == "doc" && matches!(value, Value::Json(_))));
+        }
+    }
+
+    /// B-1076: the answer was OK, and the value was lost.
+    #[test]
+    fn an_insert_refuses_names_it_would_drop() {
+        let read = |kind: &str, json: &str| {
+            let payload = crate::json::from_str::<JsonValue>(json).expect("test JSON");
+            let name = "c".to_string();
+            match kind {
+                "row" => parse_client_row_input(name, &payload).map(drop),
+                "node" => parse_create_node_input(name, &payload).map(drop),
+                "edge" => parse_create_edge_input(name, &payload).map(drop),
+                _ => parse_create_vector_input(name, &payload).map(drop),
+            }
+        };
+        for (kind, start, known) in [
+            (
+                "row",
+                r#""fields": {"a": 1}"#,
+                r#""metadata": {}, "links": {}"#,
+            ),
+            (
+                "node",
+                r#""label": "x""#,
+                r#""node_type": "x", "properties": {}, "metadata": {}, "embeddings": [], "links": {}"#,
+            ),
+            (
+                "edge",
+                r#""label": "x", "from": 1, "to": 2"#,
+                r#""weight": 0.5, "properties": {}, "metadata": {}"#,
+            ),
+            (
+                "vector",
+                r#""dense": [1.0]"#,
+                r#""content": "x", "metadata": {}"#,
+            ),
+        ] {
+            for more in [known, r#""ttl": "1h""#, r#""_expires_at": 9999999999999"#] {
+                let json = format!("{{{start}, {more}}}");
+                read(kind, &json).unwrap_or_else(|error| panic!("{json}: {error}"));
+            }
+            let json = format!(r#"{{{start}, "color": "red", "size": 1}}"#);
+            let message = read(kind, &json).expect_err(&json).to_string();
+            assert!(
+                message.contains("names 'color', 'size': write"),
+                "{message}"
+            );
         }
     }
 

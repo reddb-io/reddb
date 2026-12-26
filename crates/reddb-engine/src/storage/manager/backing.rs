@@ -992,6 +992,7 @@ impl SegmentManager {
                 self.next_segment_id.fetch_add(1, Ordering::SeqCst),
                 &self.collection,
             );
+            segment.count_walks_in(&self.rows_walked);
             if !self.config.track_checkpoint_mutations {
                 segment.set_track_checkpoint_mutations(false);
             }
@@ -3296,6 +3297,10 @@ impl SegmentManager {
         Some((Arc::clone(&backing.source), Arc::new(overlay)))
     }
 
+    /// What memory changes for the rows of `key`: its rows there, and a mask for
+    /// each of its saved rows that was removed or replaced. A row renamed away
+    /// from the key must still hide its saved version. The cost follows the rows
+    /// of this key, not all rows changed since the last checkpoint.
     fn current_backing_key_overlay(
         &self,
         key: &str,
@@ -3305,38 +3310,52 @@ impl SegmentManager {
         let Some(backing) = backing.as_ref() else {
             return Ok(None);
         };
-        let mut overlay: FrozenOverlay = backing.removed.iter().map(|id| (*id, None)).collect();
-        let schema = self.column_schema();
-        let key_column = schema
-            .as_ref()
+        let mut overlay = FrozenOverlay::new();
+        if let Some(mut saved) = backing.source.key_cursor(key)? {
+            while let Some(id) = saved.peek_id()? {
+                if backing.removed.contains(&id) || self.get_with(id, |_| ()).is_some() {
+                    overlay.insert(id, None);
+                }
+                saved.skip_record()?;
+            }
+        } else {
+            // Without a key index the reader goes through every saved row.
+            self.rows_walked
+                .fetch_add(backing.removed.len() as u64, Ordering::Relaxed);
+            overlay.extend(backing.removed.iter().map(|id| (*id, None)));
+            self.for_each_entity_source(|_, entity| {
+                overlay.insert(entity.id, None);
+                true
+            });
+        }
+        let position = self
+            .column_schema()
             .and_then(|schema| schema.iter().position(|name| name == "key"));
         let mut failure = None;
-        self.for_each_entity_source(|segment, entity| {
-            let key_matches = match (&entity.data, key_column) {
-                (crate::storage::entity::EntityData::Row(row), Some(index)) if row.named.is_none() && row.schema.is_none() => {
-                    matches!(row.columns.get(index), Some(reddb_types::Value::Text(stored)) if stored.as_ref() == key)
+        let (growing, sealed) = self.segments_at_once();
+        for segment in growing.iter().chain(&sealed) {
+            let segment = segment.read();
+            segment.for_each_key_entity(key, position, &mut |entity| {
+                if failure.is_some() {
+                    return;
                 }
-                _ => crate::storage::segment_key_lookup::SegmentKeyLookup::key(entity) == Some(key),
-            };
-            let bytes = if key_matches {
                 let required_bytes = crate::storage::memory_size::entity_bytes(entity);
                 if required_bytes > backing.read_bytes_max {
                     failure = Some(StoreError::ReadLimitExceeded {
                         required_bytes,
                         limit_bytes: backing.read_bytes_max,
                     });
-                    return false;
+                    return;
                 }
                 let metadata = segment.get_metadata(entity.id);
-                Some(Arc::from(serialize_paged_entity_record(entity, metadata.as_ref(), backing.format_version)))
-            } else {
-                // A row renamed away from the requested key must still hide
-                // the old base candidate. No unrelated payload/metadata copy.
-                None
-            };
-            overlay.insert(entity.id, bytes);
-            true
-        });
+                let record = serialize_paged_entity_record(
+                    entity,
+                    metadata.as_ref(),
+                    backing.format_version,
+                );
+                overlay.insert(entity.id, Some(Arc::from(record)));
+            });
+        }
         if let Some(error) = failure {
             return Err(error);
         }

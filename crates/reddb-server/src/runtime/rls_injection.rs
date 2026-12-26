@@ -1064,6 +1064,9 @@ impl RedDBRuntime {
             }
             let mut using = self.resolved_rls_policy(policy, binds_exists)?;
             super::rule_columns::with_statement_names(&self.db(), table, &policy.name, &mut using);
+            // With the type of a virtual column, while the policy still names it.
+            super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
+            let mut using = super::virtual_columns::expand_in_policy(self, table, using)?;
             // Paths that test one row at a time don't know the column types.
             super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
             let using = super::policy_objects::with_its_objects(&self.db(), table, using);
