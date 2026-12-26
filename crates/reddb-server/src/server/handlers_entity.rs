@@ -148,35 +148,39 @@ impl RedDBServer {
             return json_error(400, "field 'items' cannot be empty");
         }
 
-        let mut results = Vec::with_capacity(items.len());
-        for (index, item) in items.iter().enumerate() {
-            let item_body = match json_to_vec(item) {
-                Ok(body) => body,
-                Err(err) => {
-                    return json_error(
-                        400,
-                        format!("failed to encode bulk item at index {index}: {err}"),
-                    )
-                }
-            };
+        let create = |(index, item): (usize, &JsonValue)| {
+            let item_body = json_to_vec(item).map_err(|err| {
+                json_error(
+                    400,
+                    format!("failed to encode bulk item at index {index}: {err}"),
+                )
+            })?;
             let response = handler(self, collection, item_body);
             if response.status >= 400 {
                 let message = String::from_utf8_lossy(&response.body);
-                return json_error(
+                return Err(json_error(
                     response.status,
                     format!("bulk item {index} failed: {message}"),
-                );
+                ));
             }
-
-            let parsed = match std::str::from_utf8(&response.body) {
-                Ok(text) => parse_json(text)
+            Ok::<_, HttpResponse>(
+                std::str::from_utf8(&response.body)
                     .ok()
-                    .map(JsonValue::from)
-                    .unwrap_or(JsonValue::Null),
-                Err(_) => JsonValue::Null,
-            };
-            results.push(parsed);
-        }
+                    .and_then(|text| parse_json(text).ok())
+                    .map_or(JsonValue::Null, JsonValue::from),
+            )
+        };
+        let created = self.runtime.store_whole_entity_list(items.len(), || {
+            items.iter().enumerate().map(create).collect()
+        });
+        let results: Vec<JsonValue> = match created {
+            Ok(Ok(results)) => results,
+            Ok(Err(response)) => return response,
+            Err(err) => {
+                let (status, msg) = crate::server::transport::map_runtime_error(&err);
+                return json_error(status, msg);
+            }
+        };
 
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -1515,6 +1519,103 @@ mod tests {
         crate::json::parse_json(std::str::from_utf8(&response.body).expect("UTF-8 response"))
             .expect("JSON response")
             .into()
+    }
+
+    type Create = fn(&RedDBServer, &str, Vec<u8>) -> HttpResponse;
+
+    /// The collection, how it is made, two good items, and one that is refused.
+    const LISTS: [(&str, &str, Create, &str, &str); 4] = [
+        (
+            "people",
+            "CREATE GRAPH people",
+            RedDBServer::handle_create_node,
+            r#"{"label": "A"}, {"label": "B"}"#,
+            "{}",
+        ),
+        (
+            "ties",
+            "CREATE GRAPH ties",
+            RedDBServer::handle_create_edge,
+            r#"{"label": "x", "from": 1, "to": 2}, {"label": "x", "from": 2, "to": 1}"#,
+            r#"{"label": "x"}"#,
+        ),
+        (
+            "points",
+            "CREATE VECTOR points DIM 2 METRIC cosine",
+            RedDBServer::handle_create_vector,
+            r#"{"dense": [1.0, 0.0]}, {"dense": [0.0, 1.0]}"#,
+            r#"{"dense": [1.0, 0.0, 0.0]}"#,
+        ),
+        (
+            "notes",
+            "CREATE DOCUMENT notes",
+            RedDBServer::handle_create_document,
+            r#"{"body": {"a": 1}}, {"body": {"a": 2}}"#,
+            r#"{"body": {"a": 3}, "b": 1}"#,
+        ),
+    ];
+
+    fn bulk(server: &RedDBServer, name: &str, create: Create, items: &str) -> HttpResponse {
+        let body = format!(r#"{{"items": [{items}]}}"#).into_bytes();
+        server.handle_bulk_create(name, body, create)
+    }
+
+    fn how_many(runtime: &RedDBRuntime, name: &str) -> usize {
+        let rows = runtime.execute_query(&format!("SELECT * FROM {name}"));
+        rows.expect(name).result.records.len()
+    }
+
+    /// B-1074: the items before the refused one stayed.
+    #[test]
+    fn a_list_is_stored_whole_or_not_at_all() {
+        let directory = tempfile::tempdir().expect("directory");
+        let open = || {
+            let path = directory.path().join("lists.rdb");
+            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime")
+        };
+        let server = RedDBServer::new(open());
+        for (name, make, create, good, bad) in LISTS {
+            server.runtime.execute_query(make).expect(make);
+            let refused = bulk(&server, name, create, &format!("{good}, {bad}"));
+            let text = String::from_utf8_lossy(&refused.body);
+            assert!(refused.status >= 400, "{name}: {text}");
+            assert!(text.contains("bulk item 2 failed"), "{name}: {text}");
+            assert_eq!(how_many(&server.runtime, name), 0, "{name}");
+
+            let stored = bulk(&server, name, create, good);
+            let text = String::from_utf8_lossy(&stored.body);
+            assert_eq!(stored.status, 200, "{name}: {text}");
+            assert!(text.contains(r#""count":2"#), "{name}: {text}");
+            assert_eq!(how_many(&server.runtime, name), 2, "{name}");
+
+            // A list makes its collection, as one item does.
+            let new = format!("new_{name}");
+            assert_eq!(bulk(&server, &new, create, good).status, 200, "{new}");
+        }
+        drop(server);
+        let runtime = open();
+        for (name, ..) in LISTS {
+            assert_eq!(how_many(&runtime, name), 2, "{name} after a restart");
+            let new = format!("new_{name}");
+            assert_eq!(how_many(&runtime, &new), 2, "{new} after a restart");
+        }
+    }
+
+    #[test]
+    fn a_refused_list_leaves_the_open_transaction_alone() {
+        let server = make_server();
+        let _request =
+            crate::runtime::request_connection::RequestConnection::enter(&server.runtime);
+        let run = |sql: &str| server.runtime.execute_query(sql).expect(sql);
+        for (name, make, create, good, bad) in LISTS {
+            run(make);
+            run("BEGIN");
+            assert_eq!(bulk(&server, name, create, good).status, 200, "{name}");
+            let refused = bulk(&server, name, create, &format!("{good}, {bad}"));
+            assert!(refused.status >= 400, "{name}");
+            run("COMMIT");
+            assert_eq!(how_many(&server.runtime, name), 2, "{name}");
+        }
     }
 
     #[test]

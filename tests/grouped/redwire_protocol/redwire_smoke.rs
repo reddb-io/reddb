@@ -4,8 +4,6 @@
 //! Validates handshake (anonymous), `version` query round-trip,
 //! ping/pong, and clean Bye close.
 
-#![cfg(all(feature = "redwire", feature = "embedded"))]
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 

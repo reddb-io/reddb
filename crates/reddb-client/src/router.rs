@@ -855,6 +855,30 @@ mod tests {
     }
 
     #[test]
+    fn preferred_pair_tracks_inverse_rtt_over_sixty_reads() {
+        for (east_1, east_2, expected, longest) in [
+            (1_000, 1_000, [30, 30, 0], 1),
+            (4_900, 1_100, [11, 49, 0], 5),
+            (1_100, 4_900, [49, 11, 0], 5),
+            (100_000, 1_000, [5, 55, 0], 10),
+        ] {
+            for phase in 0..2 {
+                let router = HealthAwareRouter::new(membership("p", &["r1", "r2", "r3"]))
+                    .with_phase_offset(phase);
+                for (index, micros) in [(1, east_1), (2, east_2), (3, 1)] {
+                    router.observe_index(index, Outcome::Rtt(Duration::from_micros(micros)));
+                }
+                let picks: Vec<_> = (0..60)
+                    .map(|_| router.pick_read_index_where(|url| matches!(url, "r1" | "r2")))
+                    .collect();
+                let (counts, max_run, _) = run_stats(&picks, 3);
+                assert_eq!(counts, expected, "RTTs {east_1}/{east_2}, phase {phase}");
+                assert_eq!(max_run, longest, "RTTs {east_1}/{east_2}, phase {phase}");
+            }
+        }
+    }
+
+    #[test]
     fn b61_eligible_subset_two_of_three_one_of_two_and_zero_eligible() {
         // two_of_three: 3 healthy replicas, only r1 & r2 eligible -> exact 3000:3000:0, max_run=1.
         let router =

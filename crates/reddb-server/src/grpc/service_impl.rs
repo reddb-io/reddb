@@ -3892,47 +3892,14 @@ impl RedDb for GrpcRuntime {
                 if !inline_ack_allowed {
                     continue;
                 }
-                primary.ack_replica_lsn_from_rpc(
+                runtime.ack_primary_replica_lsn_from_rpc(
+                    &primary,
                     &replica_id,
                     ack.applied_lsn,
                     ack.durable_lsn,
                     ack.apply_errors_total,
                     ack.divergence_total,
                 );
-                runtime.refresh_replication_flow_control();
-                let current_lsn = runtime
-                    .primary_logical_head_lsn()
-                    .max(runtime.replication_commit_lsn())
-                    .max(ack.applied_lsn)
-                    .max(ack.durable_lsn);
-                let needs_wal_prune = primary.wal_segment_bytes().is_some_and(|segment_bytes| {
-                    primary.should_check_wal_segment_prune(current_lsn, segment_bytes)
-                });
-                let needs_spool_prune = primary.spool_prune_candidate();
-                if needs_wal_prune || needs_spool_prune {
-                    // B-39: Offload WAL segment / `logical.wal` spool pruning
-                    // fire-and-forget behind a single-flight atomic gate so
-                    // 30–60 ms spool rewrites NEVER block inline binary ACKs on
-                    // the `StreamWalBidi` HTTP/2 reader task.
-                    if let Some(prune_guard) = primary.try_begin_background_prune() {
-                        let rt_prune = runtime.clone();
-                        let rid_prune = replica_id.clone();
-                        let applied_lsn = ack.applied_lsn;
-                        let durable_lsn = ack.durable_lsn;
-                        let apply_errors_total = ack.apply_errors_total;
-                        let divergence_total = ack.divergence_total;
-                        tokio::task::spawn_blocking(move || {
-                            let _guard = prune_guard;
-                            let _ = rt_prune.ack_primary_replica_lsn_from_rpc(
-                                &rid_prune,
-                                applied_lsn,
-                                durable_lsn,
-                                apply_errors_total,
-                                divergence_total,
-                            );
-                        });
-                    }
-                }
             }
         });
         Ok(Response::new(catalog_dispatch::account_stream(account, rx)))
@@ -4151,19 +4118,19 @@ impl RedDb for GrpcRuntime {
         let divergence_total = ack.divergence_total;
 
         let runtime = self.runtime.clone();
+        let acked = Arc::clone(&primary);
         let replica_id_for_ack = effective_replica_id.clone();
         grpc_spawn_blocking_admitted(&self.runtime, &primary.wal_read_admission, move || {
-            runtime
-                .ack_primary_replica_lsn_from_rpc(
-                    &replica_id_for_ack,
-                    applied_lsn,
-                    durable_lsn,
-                    apply_errors_total,
-                    divergence_total,
-                )
-                .map_err(to_status)
+            runtime.ack_primary_replica_lsn_from_rpc(
+                &acked,
+                &replica_id_for_ack,
+                applied_lsn,
+                durable_lsn,
+                apply_errors_total,
+                divergence_total,
+            )
         })
-        .await??;
+        .await?;
 
         let reply = reddb_wire::replication::WalStreamAckReply::from_ack(
             &reddb_wire::replication::WalStreamAck {

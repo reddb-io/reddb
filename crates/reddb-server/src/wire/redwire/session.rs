@@ -24,6 +24,7 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::RedDBRuntime;
 use crate::serde_json::{self, Value as JsonValue};
+use crate::telemetry::span::{ConnectionLog, ConnectionLogGuard};
 use crate::utils::contains_ascii_ci;
 use reddb_wire::query_with_params::{
     decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_BINARY_RESULTS,
@@ -68,6 +69,7 @@ struct AuthedSession {
     browser_login: Option<Arc<VerifiedBrowserCredential>>,
     read_only: bool,
     lease: Option<crate::auth::store::ConnectionLease>,
+    log: Arc<ConnectionLog>,
 }
 
 impl AuthedSession {
@@ -179,6 +181,7 @@ fn redwire_operation_context(
         connection_id: Some(connection_id),
         principal: session.authenticated.then(|| session.username.clone()),
         tenant: session.tenant.clone(),
+        log: Some(Arc::clone(&session.log)),
         ..OperationContextInput::default()
     })
 }
@@ -338,6 +341,7 @@ struct RedWireExecutionContextGuard {
     previous_identity: Option<(String, Role)>,
     previous_principal: Option<crate::auth::UserId>,
     previous_read_only: bool,
+    _log: ConnectionLogGuard,
 }
 
 impl RedWireExecutionContextGuard {
@@ -374,6 +378,7 @@ impl RedWireExecutionContextGuard {
             previous_identity,
             previous_principal,
             previous_read_only,
+            _log: ConnectionLog::enter(ctx.log.clone()),
         }
     }
 }
@@ -3034,6 +3039,7 @@ where
                     session_id,
                     read_only: hello_msg.read_only,
                     lease,
+                    log: Arc::default(),
                 }));
             }
         }
@@ -3082,6 +3088,7 @@ where
                     session_id,
                     read_only: hello_msg.read_only,
                     lease,
+                    log: Arc::default(),
                 }));
             }
             Err(reason) => {
@@ -3131,6 +3138,7 @@ where
                 session_id,
                 read_only: hello_msg.read_only,
                 lease,
+                log: Arc::default(),
             }))
         }
         AuthOutcome::Refused(reason) => {
@@ -3309,6 +3317,7 @@ where
         session_id,
         read_only,
         lease: Some(lease),
+        log: Arc::default(),
     }))
 }
 
@@ -3726,22 +3735,22 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
 
         let mut affected: u64 = 0;
         let mut ids = Vec::with_capacity(objects.len());
-        for row in objects {
-            let sql = insert_sql_returning_rid(collection, row.iter());
-            match runtime.execute_client_query(&sql) {
-                Ok(qr) => {
-                    affected += qr.affected_rows;
-                    if let Some(id) = crate::rpc_stdio::insert_result_to_json(&qr).get("id") {
-                        ids.push(id.clone());
-                    }
-                }
-                Err(err) => {
-                    return build_error_frame_lossy(
-                        frame.correlation_id,
-                        &crate::api::client_facing_message(&err),
-                    )
+        let inserted = runtime.store_whole_list(objects.len(), || {
+            for row in &objects {
+                let sql = insert_sql_returning_rid(collection, row.iter());
+                let qr = runtime.execute_client_query(&sql)?;
+                affected += qr.affected_rows;
+                if let Some(id) = crate::rpc_stdio::insert_result_to_json(&qr).get("id") {
+                    ids.push(id.clone());
                 }
             }
+            Ok::<_, crate::api::RedDBError>(())
+        });
+        if let Err(err) = inserted.and_then(|rows| rows) {
+            return build_error_frame_lossy(
+                frame.correlation_id,
+                &crate::api::client_facing_message(&err),
+            );
         }
         let payload = encode_bulk_ok_payload_from_json_id_literals(
             affected,
@@ -4400,6 +4409,49 @@ mod tests {
                 .map(|ids| ids.len()),
             Some(1)
         );
+    }
+
+    /// B-1074: the items before the refused one stayed.
+    #[test]
+    fn a_list_is_stored_whole_or_not_at_all() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        create_graph_collection(&runtime, "network");
+        for sql in [
+            "CREATE TABLE people (id INT PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE notes (a INT)",
+            "CREATE UNIQUE INDEX notes_a ON notes (a) USING HASH",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        for (name, good, bad) in [
+            (
+                "people",
+                r#"{"id":1,"name":"a"},{"id":2,"name":"b"}"#,
+                r#"{"id":3,"name":null}"#,
+            ),
+            ("notes", r#"{"a":1},{"a":2}"#, r#"{"a":1}"#),
+            (
+                "network",
+                r#"{"label":"Host","name":"app"},{"label":"Host","name":"db"}"#,
+                r#"{"label":"x","from":1}"#,
+            ),
+        ] {
+            let insert = |items: String| {
+                let body = format!(r#"{{"collection":"{name}","payloads":[{items}]}}"#);
+                run_insert_dispatch(&runtime, &bulk_insert_frame(5, body.into_bytes()))
+            };
+            let count = || {
+                let rows = runtime.execute_query(&format!("SELECT * FROM {name}"));
+                rows.expect(name).result.records.len()
+            };
+            let refused = insert(format!("{good},{bad}"));
+            assert_eq!(refused.kind, MessageKind::Error, "{name}");
+            assert_eq!(count(), 0, "{name}");
+            let stored = insert(good.to_string());
+            let text = String::from_utf8_lossy(&stored.payload);
+            assert_eq!(stored.kind, MessageKind::BulkOk, "{name}: {text}");
+            assert_eq!(count(), 2, "{name}");
+        }
     }
 
     #[test]

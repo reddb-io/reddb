@@ -214,6 +214,37 @@ impl EvalError {
                 | Self::RegexArgumentType
         )
     }
+
+    /// What failed, without any part of the value.
+    pub fn without_value(&self) -> String {
+        match self {
+            Self::ImplicitCastFailed { from, to, .. } => {
+                format!("implicit cast {from:?} -> {to:?} failed")
+            }
+            Self::CastFailed { from, to, .. } => format!("cast {from:?} -> {to:?} failed"),
+            Self::InvalidNumericResult { function, .. } => {
+                format!("invalid numeric result in {function}")
+            }
+            Self::JsonParseFailed { .. } => "JSON_PARSE failed to parse JSON".to_string(),
+            Self::CronFailed(_) => "a CRON function failed".to_string(),
+            Self::ExistsFailed(_) => "a nested SELECT failed".to_string(),
+            // These name types, functions and columns.
+            Self::UnknownColumn(_)
+            | Self::UnboundParameter(_)
+            | Self::OperatorMismatch { .. }
+            | Self::UnaryMismatch { .. }
+            | Self::UnknownFunction { .. }
+            | Self::ArithmeticOverflow { .. }
+            | Self::DivisionByZero
+            | Self::InvalidRegularExpression
+            | Self::InvalidTextFunctionArgument(_)
+            | Self::InvalidArrayFunctionArgument(_)
+            | Self::InvalidRoundingArgument(_)
+            | Self::RegexArgumentType
+            | Self::ReadLimitExceeded { .. }
+            | Self::EmptyInList => self.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Display for EvalError {

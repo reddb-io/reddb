@@ -162,6 +162,20 @@ impl RedDBRuntime {
                         key.name
                     )));
                 }
+                // The key compares the place in the list (B-424).
+                let list = |table: &TableDef, column: &str| {
+                    table
+                        .get_column(column)
+                        .map(|column| column.enum_variants.clone())
+                        .unwrap_or_default()
+                };
+                if !super::enum_lists::fit(&list(child, local), &list(parent, remote)) {
+                    return Err(RedDBError::Query(format!(
+                        "foreign key '{}' connects two ENUM columns with different lists of \
+                         values. Give both columns the same list",
+                        key.name
+                    )));
+                }
             }
             if child
                 .constraints

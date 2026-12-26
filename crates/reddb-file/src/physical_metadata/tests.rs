@@ -192,6 +192,23 @@ fn physical_metadata_document_root_envelope_round_trips() {
         Some(&86_400_000)
     );
     assert_eq!(decoded.snapshots_json.len(), 1);
+    assert_eq!(decoded, document);
+
+    // The parts are copied into one valid document.
+    let whole: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        encode_physical_metadata_document_root_json(&document, true).unwrap(),
+        serde_json::to_string_pretty(&whole).unwrap()
+    );
+    for broken in ["", "{", r#"{"name":"a"}, {"name":"b"}"#] {
+        let mut document = document.clone();
+        document.collection_contracts_json.push(broken.into());
+        let error = encode_physical_metadata_document_root_json(&document, false).unwrap_err();
+        assert!(
+            error.to_string().contains("collection_contracts"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

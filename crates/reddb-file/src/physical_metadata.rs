@@ -25,79 +25,46 @@ pub fn encode_physical_metadata_document_root_json(
     document: &PhysicalMetadataDocumentEnvelope,
     pretty: bool,
 ) -> RdbFileResult<String> {
-    let mut root = serde_json::Map::new();
-    root.insert(
-        "protocol_version".to_string(),
-        serde_json::Value::String(document.protocol_version.clone()),
+    let mut root = RootWriter::default();
+    root.value(
+        "protocol_version",
+        &serde_json::Value::String(document.protocol_version.clone()),
     );
-    root.insert(
-        "generated_at_unix_ms".to_string(),
-        json_u128(document.generated_at_unix_ms),
+    root.value(
+        "generated_at_unix_ms",
+        &json_u128(document.generated_at_unix_ms),
     );
-    root.insert(
-        "last_loaded_from".to_string(),
-        document
+    root.value(
+        "last_loaded_from",
+        &document
             .last_loaded_from
             .clone()
             .map(serde_json::Value::String)
             .unwrap_or(serde_json::Value::Null),
     );
-    root.insert(
-        "last_healed_at_unix_ms".to_string(),
-        document
+    root.value(
+        "last_healed_at_unix_ms",
+        &document
             .last_healed_at_unix_ms
             .map(json_u128)
             .unwrap_or(serde_json::Value::Null),
     );
-    root.insert(
-        "manifest".to_string(),
-        parse_json_fragment("physical metadata manifest", &document.manifest_json)?,
-    );
-    root.insert(
-        "catalog".to_string(),
-        parse_json_fragment("physical metadata catalog", &document.catalog_json)?,
-    );
-    root.insert(
-        "manifest_events".to_string(),
-        parse_json_fragment_array(
-            "physical metadata manifest event",
-            &document.manifest_events_json,
-        )?,
-    );
-    root.insert(
-        "indexes".to_string(),
-        parse_json_fragment_array("physical metadata index", &document.indexes_json)?,
-    );
-    root.insert(
-        "graph_projections".to_string(),
-        parse_json_fragment_array(
-            "physical metadata graph projection",
-            &document.graph_projections_json,
-        )?,
-    );
-    root.insert(
-        "analytics_jobs".to_string(),
-        parse_json_fragment_array(
-            "physical metadata analytics job",
-            &document.analytics_jobs_json,
-        )?,
-    );
-    root.insert(
-        "tree_definitions".to_string(),
-        parse_json_fragment_array(
-            "physical metadata tree definition",
-            &document.tree_definitions_json,
-        )?,
-    );
+    root.fragment("manifest", &document.manifest_json)?;
+    root.fragment("catalog", &document.catalog_json)?;
+    root.fragments("manifest_events", &document.manifest_events_json)?;
+    root.fragments("indexes", &document.indexes_json)?;
+    root.fragments("graph_projections", &document.graph_projections_json)?;
+    root.fragments("analytics_jobs", &document.analytics_jobs_json)?;
+    root.fragments("tree_definitions", &document.tree_definitions_json)?;
     if !document.pg_publication_names.is_empty() {
-        root.insert(
-            "pg_publication_names".into(),
-            string_array_json(&document.pg_publication_names),
+        root.value(
+            "pg_publication_names",
+            &string_array_json(&document.pg_publication_names),
         );
     }
-    root.insert(
-        "collection_ttl_defaults_ms".to_string(),
-        serde_json::Value::Object(
+    root.value(
+        "collection_ttl_defaults_ms",
+        &serde_json::Value::Object(
             document
                 .collection_ttl_defaults_ms
                 .iter()
@@ -105,37 +72,70 @@ pub fn encode_physical_metadata_document_root_json(
                 .collect(),
         ),
     );
-    root.insert(
-        "collection_contracts".to_string(),
-        parse_json_fragment_array(
-            "physical metadata collection contract",
-            &document.collection_contracts_json,
-        )?,
-    );
-    root.insert(
-        "hypertables".to_string(),
-        parse_json_fragment_array("physical metadata hypertable", &document.hypertables_json)?,
-    );
-    root.insert(
-        "exports".to_string(),
-        parse_json_fragment_array("physical metadata export", &document.exports_json)?,
-    );
-    root.insert(
-        "superblock".to_string(),
-        parse_json_fragment("physical metadata superblock", &document.superblock_json)?,
-    );
-    root.insert(
-        "snapshots".to_string(),
-        parse_json_fragment_array("physical metadata snapshot", &document.snapshots_json)?,
-    );
+    root.fragments("collection_contracts", &document.collection_contracts_json)?;
+    root.fragments("hypertables", &document.hypertables_json)?;
+    root.fragments("exports", &document.exports_json)?;
+    root.fragment("superblock", &document.superblock_json)?;
+    root.fragments("snapshots", &document.snapshots_json)?;
 
-    let value = serde_json::Value::Object(root);
-    if pretty {
-        serde_json::to_string_pretty(&value)
-    } else {
-        serde_json::to_string(&value)
+    let json = root.finish();
+    if !pretty {
+        return Ok(json);
     }
-    .map_err(|err| invalid(format!("encode physical metadata document root: {err}")))
+    serde_json::to_string_pretty(&parse_json_value(&json, "physical metadata document root")?)
+        .map_err(|err| invalid(format!("encode physical metadata document root: {err}")))
+}
+
+/// Writes the root object around parts that are JSON already. Those are checked
+/// and copied, not decoded: a catalog of many tables is written whole for every
+/// change of a definition.
+#[derive(Default)]
+struct RootWriter {
+    json: String,
+}
+
+impl RootWriter {
+    fn field(&mut self, name: &str) {
+        self.json.push(if self.json.is_empty() { '{' } else { ',' });
+        self.json.push('"');
+        self.json.push_str(name);
+        self.json.push_str("\":");
+    }
+
+    fn value(&mut self, name: &str, value: &serde_json::Value) {
+        self.field(name);
+        self.json.push_str(&value.to_string());
+    }
+
+    fn part(&mut self, name: &str, json: &str) -> RdbFileResult<()> {
+        serde_json::from_str::<serde::de::IgnoredAny>(json)
+            .map_err(|err| invalid(format!("invalid physical metadata {name}: {err}")))?;
+        self.json.push_str(json);
+        Ok(())
+    }
+
+    fn fragment(&mut self, name: &str, json: &str) -> RdbFileResult<()> {
+        self.field(name);
+        self.part(name, json)
+    }
+
+    fn fragments(&mut self, name: &str, parts: &[String]) -> RdbFileResult<()> {
+        self.field(name);
+        self.json.push('[');
+        for (index, json) in parts.iter().enumerate() {
+            if index > 0 {
+                self.json.push(',');
+            }
+            self.part(name, json)?;
+        }
+        self.json.push(']');
+        Ok(())
+    }
+
+    fn finish(mut self) -> String {
+        self.json.push('}');
+        self.json
+    }
 }
 
 pub fn decode_physical_metadata_document_root_json(
