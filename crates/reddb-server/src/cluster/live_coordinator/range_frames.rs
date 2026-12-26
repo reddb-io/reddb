@@ -139,7 +139,8 @@ mod tests {
             (frame(1024), 4096, 2048, 1),
             (frame(1024), 4097, 2048, 2),
             (frame(MESSAGE_LIMIT), 20, MESSAGE_LIMIT * 8, 2),
-            (frame(8000), 5000, 2048, 5),
+            (frame(8000), 5000, 2048, 4),
+            (frame(8192), 5000, 2048, 5),
         ] {
             let parts = split(input.clone(), records, limit).await;
             assert_eq!(parts.len(), count);
