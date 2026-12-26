@@ -1924,9 +1924,12 @@ async fn wait_for_a_leader(
             if !sup.is_control_leader() {
                 continue;
             }
+            // The initial cluster lease on an empty disk precedes any vote.
+            // Even that server must have the prefix as soon as it can serve.
+            let provisional =
+                !sup.has_confirmed_leadership() && !cluster.coords[i].ready_to_route();
             let (committed, known) = sup.control_log_entries().unwrap();
-            // The first server can start as a provisional leader without a lease.
-            if known.is_empty() && !sup.has_valid_cluster_lease() {
+            if known.is_empty() && provisional {
                 continue;
             }
             // A stale leader is a failure even if it never commits its marker.
