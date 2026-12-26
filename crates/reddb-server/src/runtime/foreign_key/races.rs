@@ -241,6 +241,84 @@ impl Rows {
 }
 
 #[test]
+fn child_move_and_parent_change_reopen_in_commit_order() {
+    use Edit::{DeleteParent, MoveChild, RekeyParent};
+
+    let both = vec![(1, "a"), (2, "b")];
+    for (staged, committed, parents, parent) in [
+        (MoveChild, DeleteParent, vec![(2, "b")], 2),
+        (MoveChild, RekeyParent, vec![(2, "b"), (99, "a")], 2),
+        (DeleteParent, MoveChild, both.clone(), 1),
+        (RekeyParent, MoveChild, both, 1),
+    ] {
+        let case = format!("{staged:?} pending when {committed:?} commits");
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("data.rdb");
+        let open = || {
+            RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_background_work(false))
+                .expect("open database")
+        };
+        let runtime = open();
+        for sql in [
+            "CREATE TABLE parents (id INT PRIMARY KEY, name TEXT)",
+            "CREATE TABLE children (num INT PRIMARY KEY, parent INT, \
+             CONSTRAINT child_fk FOREIGN KEY (parent) REFERENCES parents (id))",
+            "CREATE INDEX children_parent ON children (parent) USING HASH",
+        ] {
+            run(&runtime, sql).expect(sql);
+        }
+        let seed = "INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b')";
+        assert_eq!(reply(&runtime, seed).expect(seed), 2);
+        change_one(&runtime, &Edit::Insert(2, 2).sql()).expect("seed child");
+        runtime.checkpoint().expect("save initial rows");
+
+        set_current_connection_id(114_601);
+        run(&runtime, "BEGIN").expect("BEGIN");
+        change_one(&runtime, &staged.sql()).expect(&case);
+        let peer = runtime.clone();
+        let (done, wait) = channel();
+        let writer = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                set_current_connection_id(114_602);
+                let result = change_one(&peer, &committed.sql());
+                clear_current_connection_id();
+                done.send(()).expect("waiting transaction");
+                result
+            })
+            .expect("peer");
+        wait.recv_timeout(Duration::from_secs(10)).expect(&case);
+        writer.join().expect("peer panicked").expect(&case);
+        let result = runtime.execute_query("COMMIT");
+        clear_current_connection_id();
+        match result {
+            Err(crate::api::RedDBError::Query(detail)) => assert_eq!(
+                detail,
+                "foreign key violation: constraint 'child_fk' on 'children' references 'parents'",
+                "{case}"
+            ),
+            Err(error) => panic!("{case}: unexpected COMMIT error: {error:?}"),
+            Ok(_) => panic!("{case}: both changes committed"),
+        }
+
+        assert!(
+            !runtime.inner.transaction_state.in_transaction(114_601),
+            "{case}"
+        );
+        let expected = Rows {
+            parents,
+            children: vec![(2, parent)],
+        };
+        expected.check(&runtime, &case);
+        drop(runtime);
+        let reopened = open();
+        reopened.check_imported_references().expect(&case);
+        expected.check(&reopened, &format!("{case} after reopen"));
+        eprintln!("{case}: COMMIT refused by child_fk, reopened {expected:?}");
+    }
+}
+
+#[test]
 fn a_child_and_its_parent_do_not_pass_each_other() {
     use Edit::*;
     // Two changes, and whether they contradict each other.
