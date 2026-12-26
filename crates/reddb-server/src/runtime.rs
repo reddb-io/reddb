@@ -2378,6 +2378,9 @@ mod short_way_tests;
 mod short_write_tests;
 mod side_values;
 mod single_table_fields;
+mod spatial_read;
+#[cfg(test)]
+mod spatial_read_tests;
 #[cfg(test)]
 mod unique_update_tests;
 pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};

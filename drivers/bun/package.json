@@ -1,10 +1,10 @@
 {
   "name": "@reddb-io/client-bun",
-  "version": "1.62.34",
+  "version": "1.62.36",
   "description": "RedDB wire protocol client for Bun — ultra-fast native TCP",
   "main": "index.ts",
   "dependencies": {
-    "@reddb-io/client": "1.62.34"
+    "@reddb-io/client": "1.62.36"
   },
   "files": [
     "index.ts",

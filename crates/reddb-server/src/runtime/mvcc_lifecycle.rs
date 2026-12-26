@@ -148,6 +148,12 @@ impl GraphInsertWriter {
         }
     }
 
+    fn keep_for_commit(self) {
+        DML_CAPTURE_GRAPH_WRITER.with(|slot| {
+            assert!(slot.borrow_mut().replace(self).is_none());
+        });
+    }
+
     fn commit(&mut self) {
         self.manager.commit(self.xid);
         self.finished = true;
@@ -659,9 +665,7 @@ impl RedDBRuntime {
             }
             let writer = GraphInsertWriter::begin(self);
             let result = f();
-            DML_CAPTURE_GRAPH_WRITER.with(|slot| {
-                assert!(slot.borrow_mut().replace(writer).is_none());
-            });
+            writer.keep_for_commit();
             return result;
         }
         self.checkpoint_before_statement()?;
@@ -869,6 +873,17 @@ impl RedDBRuntime {
                     .snapshot()
                     .collection_contract_arc(&query.table)
                     .is_some_and(|c| c.declared_model.is_timeseries());
+            if batch_multi_row_wal
+                && self.current_xid().is_none()
+                && !self.vcs_is_versioned(&query.table)?
+            {
+                return self.with_deferred_store_wal_for_dml(true, || {
+                    let writer = GraphInsertWriter::begin(self);
+                    let value = f()?;
+                    writer.keep_for_commit();
+                    Ok(value)
+                });
+            }
             self.with_deferred_store_wal_for_dml(
                 self.insert_may_emit_events(query) || batch_multi_row_wal,
                 f,

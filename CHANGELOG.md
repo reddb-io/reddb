@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.62.36
+
+### Patch Changes
+
+- 7531c32: A `JOIN` and a nested `SELECT` read a `VIRTUAL` generated column as they read a `STORED` one. They read `NULL` instead: a `JOIN` showed an empty column and found no rows by it, and `DELETE … WHERE NOT EXISTS (… = t.virtual_column)` deleted every row (B-1171).
+- 8bd2cff: A table that was dropped, emptied or made again while another client had changed it in an open transaction no longer gets the rows of that transaction back after a restart, or on a replica.
+- 0fab9ea: `SEARCH SPATIAL`, and `RETURNING *` of a write to existing rows, answer like a `SELECT` of the same collection.
+- 0fab9ea: `VIRTUAL` generated columns behave like stored columns in more places. An error in the expression of a column names the column and what failed.
+
+## 1.62.35
+
+### Patch Changes
+
+- [#4355](https://github.com/reddb-io/reddb/pull/4355) [`f67359c`](https://github.com/reddb-io/reddb/commit/f67359cd3fda5a6d490fef0dd8fd097269156030) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A server that was killed while it saved column blocks lost the pages of these blocks: the file kept them for good and grew with every such kill, and the commands that recover a damaged file (`red salvage-paged-indexes`, `red salvage-paged-collections`, and `red recover-paged-wal` with vectors) refused it. The next start now finds these pages and uses them again. `red salvage-paged-indexes` and `red recover-paged-wal` also accept files with pages that older versions lost, leave them out and say how many there were; `red salvage-paged-collections` does so for column blocks (B-1000, B-1021).
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`204e284`](https://github.com/reddb-io/reddb/commit/204e28440588639b778e784147781aee7d37566d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reads by primary key or by an index no longer wait while a checkpoint writes the catalog, and one waiting read no longer stops the other connections.
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`36297bd`](https://github.com/reddb-io/reddb/commit/36297bd398342019e897123be03cf42822bb636b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `QUEUE PUSH`, `QUEUE MOVE` and `COPY` beside `DROP` and `TRUNCATE`: a message for a queue that is dropped at that moment is refused with "queue not found". Before, the queue came back without its definition. `COPY` stops with an error when its table is dropped or truncated between two of its batches. Before, it created the table again without its columns, or reported rows as stored that were gone.
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`9f8cb2d`](https://github.com/reddb-io/reddb/commit/9f8cb2d08b3cae814eeba41f16ccbf4cbb0c410b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `INSERT INTO ... SELECT *` stores each value in the right column. Two cases are repaired. With `SELECT *` from another `SELECT` or a `WITH` query, values could end up in the wrong column without an error. `INSERT INTO b SELECT * FROM a` was refused, or stored system fields of the rows if the number of columns happened to be the same; it now copies the declared columns of `a` in their order. The statement is refused and asks for the names of the columns when their order isn't known, as with documents, a `JOIN` or a `UNION`, and when a row has a value in a field that its table doesn't declare. A source without rows inserts nothing.
+
+- [#4355](https://github.com/reddb-io/reddb/pull/4355) [`1f7de00`](https://github.com/reddb-io/reddb/commit/1f7de00d733278ab975a708e781842566ce39443) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `UPDATE` and `DELETE` read a `VIRTUAL` generated column as `SELECT` does. They read `NULL` instead: `WHERE` could change or delete rows that the same `SELECT` does not find, or find none, and `SET n = virtual_column` stored `NULL` (B-1169). `RETURNING` shows these columns now, also for `DELETE` and `ON CONFLICT` (B-1165).
+
+- [#4355](https://github.com/reddb-io/reddb/pull/4355) [`afadab6`](https://github.com/reddb-io/reddb/commit/afadab60e961b21f35ef3c31317b60da12117771) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The Bun client returns large whole numbers as `bigint` and a `DECIMAL` as its digits from `queryParsed`. Before, they came as `{"$int":"9007199254740993"}` and `{"$decimal":"123.4567"}` (B-1178).
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`3efff82`](https://github.com/reddb-io/reddb/commit/3efff82f218bbe78e4d09e09aa0c131d9f1ca61d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The metrics address (`RED_METRICS_BIND`) serves only `/metrics`, `/health/*` and `/ready/*`. It also served `/api/v1/query`, `/api/v1/query_range` and `/api/v1/write`, so on a server without a required login anyone who reached it could store samples. These routes stay on the main address.
+
+  With `RED_ADMIN_TOKEN` set and policies in use, `/metrics`, `/admin/status` and `/admin/audit` accept that token again. Before, they answered `401` to everybody.
+
+- [#4355](https://github.com/reddb-io/reddb/pull/4355) [`58c151e`](https://github.com/reddb-io/reddb/commit/58c151e67044dc1f3369dd4ef63fa9be7e438f4c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The first save after a large load waits for the disk far less often. It flushed the disk eight times for every column block it wrote into a free page (B-982).
+
+- [#4338](https://github.com/reddb-io/reddb/pull/4338) [`910e103`](https://github.com/reddb-io/reddb/commit/910e103c6be3130deeb42c4ede7bfb969e7a183b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - After a range of a cluster got a new owner, a copy could keep rows that only the former owner had sent, and confirm rows of the new owner without storing them. Such a copy now confirms nothing until it has received a full copy (B-1115).
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`4686959`](https://github.com/reddb-io/reddb/commit/4686959830a29eb3739b7b08a98e870068472b93) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `/health`, `/ready` and `/metrics` no longer wait for a large statement or a checkpoint (B-1133). They waited until the store was free, up to 30 seconds, and then answered `503`, so a container platform could restart a healthy server in the middle of its work. Now they give the last finished report if a new one isn't ready at once; `reddb_metrics_age_seconds` says how old the metrics are. If no report can be made for five minutes, `/health` answers `503`, because then the server hangs.
+
+  After a write to the disk has failed, the server refuses all writes until it is started again, and now these pages say so: `/health` answers `503`. On a full disk, where a restart doesn't help, `/health` stays at `200` with the state `degraded`, and `/ready` and `/ready/write` answer `503`.
+
+- [#4338](https://github.com/reddb-io/reddb/pull/4338) [`912f263`](https://github.com/reddb-io/reddb/commit/912f26344795a61e18c56bfbbda991e304abc934) Thanks [@filipeforattini](https://github.com/filipeforattini)! - In a cluster of five or more servers without `REDDB_CLUSTER_VOTERS`, a leader that lost the majority no longer lets the servers it still reaches write (B-1105).
+
+- [#4339](https://github.com/reddb-io/reddb/pull/4339) [`cf0dcea`](https://github.com/reddb-io/reddb/commit/cf0dcea2d1d7f2889f330820181f8dbd109a6080) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Joins, vector searches and `EXPLAIN` no longer slow down with the number of rows in other tables. To plan such a statement, the server walked all rows in memory, of every table, up to three times, and read the stored description of the whole database. Now it reads the row counters and keeps the list of indexes until it changes. `CONFIG` commands, `DROP` and `TRUNCATE` did the same to learn the kind of one collection (B-1094).
+
+- [#4238](https://github.com/reddb-io/reddb/pull/4238) [`737d55d`](https://github.com/reddb-io/reddb/commit/737d55dcad3500bfb47a73f0fccc3763b09c1b8f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Starts and checkpoints that compare a whole table with its saved rows need less CPU. The checksum of a saved page was calculated again for every row on it; now it is calculated once for the page.
+
+- [#4339](https://github.com/reddb-io/reddb/pull/4339) [`e43190a`](https://github.com/reddb-io/reddb/commit/e43190a9f64115fb5dbc11a98dc3cb8834c5d0f8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A save, and a definition such as `CREATE TABLE`, no longer walks all rows in memory twice while writers wait. It did so to count the links between entities and to find out what each collection holds. The tables now know that by themselves (B-1095).
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`c60dd1c`](https://github.com/reddb-io/reddb/commit/c60dd1c646bb371eb1cbe1a9dd1fcbc25eb76afd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Two transactions that change the same row can no longer both be confirmed. When a checkpoint ran between them, the second `COMMIT` could answer OK, and a confirmed `DELETE` then had no effect. The second one is now refused with a serialization conflict in every case, as without a checkpoint. A server that keeps all rows in memory was not affected.
+
 ## 1.62.34
 
 ### Patch Changes

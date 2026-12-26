@@ -18,6 +18,7 @@ use crate::runtime::record_search::{
     JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
 };
 use crate::runtime::text_comparison::bind_join_filter;
+use crate::runtime::virtual_columns::add_to_join_side;
 use crate::runtime::where_subquery::join_may_read;
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
@@ -212,6 +213,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
     let mut bound = query.clone();
+    crate::runtime::virtual_columns::expand_join_sides(runtime, &mut bound)?;
     through_index::copy_inner_key_condition(runtime, db, &mut bound);
     if !bound.group_by.is_empty() {
         // Every column of a base relation is determined by its full primary
@@ -1374,6 +1376,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
         ),
     };
     let (mut left_records, mut right_records) = inputs;
+    add_to_join_side(runtime, &query.left, &mut left_records)?;
+    add_to_join_side(runtime, &query.right, &mut right_records)?;
     join_own_columns::fill_declared(&query.left, &mut left_records);
     join_own_columns::fill_declared(&query.right, &mut right_records);
 
