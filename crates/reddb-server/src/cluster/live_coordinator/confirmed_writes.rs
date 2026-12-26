@@ -9,6 +9,8 @@ use crate::auth::{AuthConfig, AuthStore};
 use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
 use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
 use crate::replication::FailoverProfile;
+use futures_util::FutureExt;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::AtomicI64;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -675,76 +677,143 @@ fn rounds() -> usize {
         .unwrap_or(1)
 }
 
-/// The leader hears the position of `n2`, then `n3` confirms five more rows
-/// with `n2` alone, then the leader replaces `n3`. With `heard_again` the
-/// leader hears the position once more before that.
-async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
-    let mut lost = 0;
-    for round in 1..=rounds() {
-        let cluster = Cluster::start().await;
-        let mut confirmed = BTreeSet::new();
-        for id in 1..=20 {
-            cluster.insert(id).await.unwrap();
+fn report_takeover(cluster: &Cluster, stage: &str, observed: &(String, u64)) {
+    let coord = &cluster.coords[0];
+    let sup = &cluster.sups[0];
+    let active = coord.failover_in_progress.lock().contains("n3");
+    let live = sup.recently_seen_peers(Duration::from_millis(coord.config.failover_unreachable_ms));
+    let catalog = coord.catalog_snapshot();
+    let range = catalog
+        .range(&CollectionId::new(TABLE).unwrap(), RangeId::new(1))
+        .unwrap();
+    let candidates: Vec<_> = range
+        .hot_mirror_replicas()
+        .iter()
+        .map(node_id_from_identity)
+        .filter(|id| id != "n3" && (*id == coord.config.node_id || live.contains(id)))
+        .map(|id| {
+            let position = coord.promotion_watermark(range, &id);
+            (id, position)
+        })
+        .collect();
+    let log = sup.control_log_entries().map(|(committed, entries)| {
+        let proposal = entries.iter().rev().find(|entry| {
+            entry.kind == DurableControlPlaneKind::OwnershipTransition
+                && matches!(
+                    serde_json::from_slice::<ClusterCatalogEvent>(&entry.payload),
+                    Ok(ClusterCatalogEvent::FailoverRanges { .. })
+                )
+        });
+        (proposal.map(|entry| entry.index), committed)
+    });
+    println!(
+        "takeover {stage} owner_epoch={observed:?} leader={:?} local_leader={} term={} active={active} \
+         live={live:?} candidates={candidates:?} proposal_and_commit={log:?} applied={}",
+        sup.leader_id(),
+        sup.is_control_leader(),
+        sup.current_term(),
+        coord.applied_cp_index.load(Ordering::Acquire),
+    );
+}
+
+async fn wait_for_takeover(cluster: &Cluster) -> (String, u64) {
+    let coord = &cluster.coords[0];
+    let initial = ("n3".to_owned(), 1);
+    let mut calls = 0;
+    let mut changed = 0;
+    let mut saw_competitor = false;
+    let mut observed = cluster.owner();
+    report_takeover(cluster, "first", &observed);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while observed == initial {
+        observed = cluster.owner();
+        if observed != initial || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        saw_competitor |= coord.failover_in_progress.lock().contains("n3");
+        calls += 1;
+        let result =
+            tokio::time::timeout_at(deadline, coord.failover_unreachable_member("n3")).await;
+        observed = cluster.owner();
+        let Ok(count) = result else { break };
+        changed += count;
+        if observed == initial {
+            let next = tokio::time::Instant::now() + Duration::from_millis(50);
+            tokio::time::sleep_until(next.min(deadline)).await;
+        }
+    }
+    report_takeover(cluster, "final", &observed);
+    println!("calls={calls} changed={changed} saw_competitor={saw_competitor}");
+    assert_eq!(observed.1, 2, "unexpected owner and epoch: {observed:?}");
+    assert!(matches!(observed.0.as_str(), "n1" | "n2"), "{observed:?}");
+    observed
+}
+
+async fn check_owner_replacement(cluster: &Cluster, round: usize, heard_again: bool) {
+    let mut confirmed = BTreeSet::new();
+    for id in 1..=20 {
+        cluster.insert(id).await.unwrap();
+        confirmed.insert(id);
+    }
+    assert!(cluster.settle().await, "the first rows did not arrive");
+    for _ in 0..2 {
+        cluster.sups[0].broadcast_heartbeat_once().await;
+    }
+
+    cluster.heartbeats.hold();
+    cluster.writes.hold();
+    tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 1_000)).await;
+    let mut acks = cluster.sups[0].broadcast_heartbeat_once().await;
+    for id in 21..=25 {
+        if cluster.insert(id).await.is_ok() {
             confirmed.insert(id);
         }
-        assert!(cluster.settle().await, "the first rows did not arrive");
-        for _ in 0..2 {
-            cluster.sups[0].broadcast_heartbeat_once().await;
-        }
-
-        cluster.heartbeats.hold();
-        cluster.writes.hold();
-        tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 1_000)).await;
-        cluster.sups[0].broadcast_heartbeat_once().await;
-        for id in 21..=25 {
-            // An owner without a lease refuses them.
-            if cluster.insert(id).await.is_ok() {
-                confirmed.insert(id);
-            }
-        }
-        if heard_again {
-            cluster.sups[0].broadcast_heartbeat_once().await;
-        }
-        // On a busy machine the answer of `n2` can come after the round.
-        let mut changed = 0;
-        for _ in 0..40 {
-            changed = cluster.coords[0].failover_unreachable_member("n3").await;
-            if changed > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let (owner, epoch) = cluster.owner();
-        let at_once = cluster.missing(&confirmed);
-
-        cluster.heartbeats.release();
-        cluster.writes.release();
-        cluster.start_loops();
-        let settled = cluster.settle().await;
-        let missing = cluster.missing(&confirmed);
-        println!(
-            "ROUND {round} heard_again={heard_again} changed={changed} owner={owner} \
-             epoch={epoch} confirmed={} missing_at_once={at_once:?} settled={settled} \
-             missing={missing:?}",
-            confirmed.len(),
-        );
-        // The leader's own loop can be faster than this test.
-        assert_eq!(epoch, 2);
-        lost += usize::from(missing.iter().any(|ids| !ids.is_empty()));
-        cluster.stop().await;
     }
-    println!("SUM heard_again={heard_again}: {lost} rounds lost confirmed rows");
-    lost
+    if heard_again {
+        acks = cluster.sups[0].broadcast_heartbeat_once().await;
+    }
+    println!("ROUND {round} heard_again={heard_again} acks={acks} confirmed={confirmed:?}");
+    let (owner, epoch) = wait_for_takeover(cluster).await;
+    let at_once = cluster.missing(&confirmed);
+
+    cluster.heartbeats.release();
+    cluster.writes.release();
+    cluster.start_loops();
+    let settled = cluster.settle().await;
+    let missing = cluster.missing(&confirmed);
+    println!(
+        "ROUND {round} heard_again={heard_again} owner={owner} epoch={epoch} confirmed={} \
+         missing_at_once={at_once:?} settled={settled} missing={missing:?}",
+        confirmed.len(),
+    );
+    assert!(settled, "the three nodes did not settle");
+    assert!(
+        missing.iter().all(Vec::is_empty),
+        "missing IDs: {missing:?}"
+    );
+}
+
+async fn owner_replaced_after_a_write(heard_again: bool) {
+    for round in 1..=rounds() {
+        let cluster = Cluster::start().await;
+        let result = AssertUnwindSafe(check_owner_replacement(&cluster, round, heard_again))
+            .catch_unwind()
+            .await;
+        cluster.stop().await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_owner_has_every_confirmed_write() {
-    assert_eq!(owner_replaced_after_a_write(false).await, 0);
+    owner_replaced_after_a_write(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_owner_heard_again_has_every_confirmed_write() {
-    assert_eq!(owner_replaced_after_a_write(true).await, 0);
+    owner_replaced_after_a_write(true).await;
 }
 
 /// The network holds the last heartbeats back until the leader has replaced
@@ -1662,6 +1731,18 @@ enum Disk {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
+    #[derive(Debug)]
+    struct Admission {
+        leader: bool,
+        lease: bool,
+        confirmed: bool,
+        applied: u64,
+        committed: u64,
+        log: reddb_file::RdbFileResult<(u64, u64, u64)>,
+        ranges: usize,
+        ready: bool,
+    }
+
     let mut cluster = Cluster::start_with(None, &["n1", "n2"], Some(3)).await;
     cluster.log_the_table().await;
     cluster.insert(1).await.unwrap();
@@ -1669,29 +1750,56 @@ async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
     cluster.change_disk(0, None);
     // serve_on starts a heartbeat before its first sleep. Hold both directions.
     cluster.cut(&[0]);
-    cluster.start_stopped(&[0]).await;
-    {
+    let initial_lease = cluster.start_stopped(&[0]).await;
+    let table = {
         let _local = LocalExecGuard::enter();
-        cluster.runtimes[0]
-            .execute_query(&format!(
-                "CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"
-            ))
-            .unwrap();
-    }
+        cluster.runtimes[0].execute_query(&format!(
+            "CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"
+        ))
+    };
     let first = &cluster.sups[0];
-    assert!(first.is_control_leader());
-    assert!(!first.has_confirmed_leadership());
-    assert_eq!(cluster.coords[0].catalog_snapshot().range_count(), 0);
-    let ready = cluster.coords[0].ready_to_route();
+    let coord = &cluster.coords[0];
+    let observe = || Admission {
+        leader: first.is_control_leader(),
+        lease: first.has_valid_cluster_lease(),
+        confirmed: first.has_confirmed_leadership(),
+        applied: coord.applied_cp_index.load(Ordering::Acquire),
+        committed: first.cached_control_plane_commit_index(),
+        log: first.control_log().summary(),
+        ranges: coord.catalog_snapshot().range_count(),
+        ready: coord.ready_to_route(),
+    };
+    let before = observe();
     let read = cluster.read_at(0).await;
+    let after = observe();
+    println!(
+        "isolated first server initial_lease={initial_lease} before={before:?} \
+         read={read:?} after={after:?}"
+    );
+    table.unwrap();
     assert!(
         matches!(
             &read,
             Err(RedDBError::ReadOnly(message)) if message == CLUSTER_NOT_READY
         ),
-        "isolated first server, ready={ready}, read={read:?}"
+        "unexpected isolated read: {read:?}"
     );
-    assert!(!ready);
+    assert!(
+        initial_lease && before.lease && after.lease,
+        "inconclusive: the provisional lease did not cover the read"
+    );
+    assert!(first.inventory_id().is_none() && first.asks_copies_at_start());
+    for state in [before, after] {
+        assert!(
+            state.leader && state.lease && state.applied >= state.committed,
+            "the old guard would not have admitted the read: {state:?}"
+        );
+        assert_eq!(state.applied, 0);
+        assert_eq!(state.committed, 0);
+        assert_eq!(state.log.unwrap(), (0, 0, 0));
+        assert_eq!(state.ranges, 0);
+        assert!(!state.confirmed && !state.ready);
+    }
 
     // Let the two intact peers elect a leader before the empty node rejoins.
     let until = Instant::now() + Duration::from_secs(30);
