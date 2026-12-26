@@ -1,6 +1,7 @@
 //! Final-record expressions, before uniqueness, indexes and publication.
 use super::*;
 use crate::catalog::schema::generated_order;
+use crate::query::evaluator::{EvalError, Row};
 use reddb_rql::ast::FieldRef;
 use reddb_rql::schema_expression::SchemaExpression;
 use std::collections::BTreeMap;
@@ -70,54 +71,85 @@ pub(super) fn apply_contract_expressions(
     Ok(())
 }
 
-/// Evaluate all `VIRTUAL` generated columns on a contract against a row's
-/// stored fields (in topological dependency order). Used by `RETURNING` and
-/// record-level readers that do not go through SQL `TableQuery` AST expansion.
-pub fn evaluate_virtual_generated_columns(
-    contract: &CollectionContract,
-    base_fields: &[(String, Value)],
-) -> ContractResult<Vec<(String, Value)>> {
-    let has_virtual = contract.declared_columns.iter().any(|column| {
-        column
-            .generated
-            .as_ref()
-            .is_some_and(|expression| expression.is_virtual())
-    });
-    if !has_virtual {
-        return Ok(Vec::new());
-    }
-    let columns = resolved_contract_columns(contract)?;
-    let mut values: BTreeMap<String, Value> = columns
-        .iter()
-        .map(|column| (column.name.clone(), Value::Null))
-        .collect();
-    values.extend(base_fields.iter().cloned());
-    let mut virtual_fields = Vec::new();
-    for column in generated_order(contract)? {
-        let expression = column
-            .generated
-            .as_ref()
-            .expect("ordered generated field has expression");
-        if !expression.is_virtual() {
-            continue;
-        }
-        let value =
-            crate::query::evaluator::evaluate(expression.expression(), &|field: &FieldRef| {
-                match field {
-                    FieldRef::TableColumn { table, column } if table.is_empty() => {
-                        values.get(column).cloned()
-                    }
-                    _ => None,
-                }
-            })
-            .map_err(|error| expression_error(&column.name, error))?;
-        let rule = columns
+/// The `VIRTUAL` generated columns of a contract. Prepare them once to read
+/// many rows. As in `SELECT`, only an expression that is asked for runs, so a
+/// row that another one cannot compute stays readable.
+pub struct VirtualColumns<'a> {
+    contract: &'a CollectionContract,
+    rules: Vec<ResolvedColumnRule>,
+    columns: Vec<(&'a str, &'a SchemaExpression)>,
+}
+
+type StoredValue<'r> = dyn Fn(&str) -> Option<Value> + 'r;
+
+impl<'a> VirtualColumns<'a> {
+    /// `None` if the contract has none.
+    pub fn of(contract: &'a CollectionContract) -> ContractResult<Option<Self>> {
+        let columns: Vec<_> = contract
+            .declared_columns
             .iter()
-            .find(|rule| rule.name == column.name)
-            .ok_or_else(|| expression_error(&column.name, "missing column type"))?;
-        let value = normalize_contract_value(&contract.name, rule, value)?;
-        values.insert(column.name.clone(), value.clone());
-        virtual_fields.push((column.name.clone(), value));
+            .filter_map(|column| Some((column.name.as_str(), column.generated.as_ref()?)))
+            .filter(|(_, expression)| expression.is_virtual())
+            .collect();
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            contract,
+            rules: resolved_contract_columns(contract)?,
+            columns,
+        }))
     }
-    Ok(virtual_fields)
+
+    pub fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.columns.iter().map(|(name, _)| *name)
+    }
+
+    /// The value of the column `name` in the row whose fields `stored` finds.
+    pub fn value(&self, name: &str, stored: &StoredValue<'_>) -> ContractResult<Value> {
+        let row = VirtualRow {
+            columns: self,
+            stored,
+        };
+        let field = FieldRef::column("", name);
+        let value = row
+            .try_get(&field)
+            .map_err(|error| expression_error(name, error))?
+            .ok_or_else(|| expression_error(name, "missing column"))?;
+        let rule = self
+            .rule(name)
+            .ok_or_else(|| expression_error(name, "missing column type"))?;
+        normalize_contract_value(&self.contract.name, rule, value)
+    }
+
+    fn rule(&self, name: &str) -> Option<&ResolvedColumnRule> {
+        self.rules.iter().find(|rule| rule.name == name)
+    }
+}
+
+/// A row that computes the virtual columns that an expression names.
+struct VirtualRow<'r, 'a> {
+    columns: &'r VirtualColumns<'a>,
+    stored: &'r StoredValue<'r>,
+}
+
+impl Row for VirtualRow<'_, '_> {
+    fn get(&self, field: &FieldRef) -> Option<Value> {
+        self.try_get(field).ok().flatten()
+    }
+
+    fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
+        let FieldRef::TableColumn { table, column } = field else {
+            return Ok(None);
+        };
+        if !table.is_empty() {
+            return Ok(None);
+        }
+        let mut columns = self.columns.columns.iter();
+        if let Some((_, expression)) = columns.find(|(name, _)| name == column) {
+            return crate::query::evaluator::evaluate(expression.expression(), self).map(Some);
+        }
+        let declared = || self.columns.rule(column).map(|_| Value::Null);
+        Ok((self.stored)(column).or_else(declared))
+    }
 }

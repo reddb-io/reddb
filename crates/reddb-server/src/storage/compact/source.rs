@@ -279,16 +279,49 @@ impl Source {
             .filter(|owner| **owner == 0)
             .count() as u64
     }
-    pub fn verify_unclaimed_vector_pages(&self) -> Result<()> {
+    /// Count the pages without an owner. Older versions lost pages in a kill
+    /// (B-1000): column blocks, and pages that were taken from the free list
+    /// and still have the content of their last owner. `left_out` says which
+    /// kinds the output may do without; any other one is an error.
+    pub fn lost_pages(&self, left_out: impl Fn(PageType) -> bool) -> Result<u64> {
+        let mut lost = 0;
         for id in FIRST_ALLOCATABLE_PAGE..self.header.page_count {
-            if self.ownership.lock()[id as usize] == 0 {
-                ensure(
-                    self.raw_page(id, true)?.page_type()? == PageType::Vector,
-                    "unclassified recovery page is not a vector cache page",
-                )?;
+            if self.ownership.lock()[id as usize] != 0 {
+                continue;
             }
+            let kind = match self.raw_page(id, true) {
+                Ok(page) => page.page_type().ok(),
+                // Taken at the end of the file and never written.
+                Err(_) if self.is_empty(id)? => Some(PageType::Free),
+                Err(_) => None,
+            };
+            if !kind.is_some_and(&left_out) {
+                return Err(format!(
+                    "unclassified source pages require separate recovery verification: page {id}, {}",
+                    kind.map_or_else(|| "damaged".into(), |kind| format!("{kind:?}"))
+                )
+                .into());
+            }
+            lost += 1;
         }
-        Ok(())
+        Ok(lost)
+    }
+    fn is_empty(&self, id: u32) -> Result<bool> {
+        let mut bytes = [0; PAGE_SIZE];
+        let mut file = self.file.lock();
+        file.seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes.iter().all(|byte| *byte == 0))
+    }
+    /// A deferred page. After a kill, a row can name a block that the catalog
+    /// still lists.
+    pub fn claim_deferred(&self, id: u32) -> Result<()> {
+        if self.ownership.lock().get(id as usize) == Some(&4)
+            && self.raw_page(id, true)?.page_type()? == PageType::ColumnBlock
+        {
+            return Ok(());
+        }
+        self.claim(id)
     }
     pub fn claim(&self, id: u32) -> Result<()> {
         ensure(
