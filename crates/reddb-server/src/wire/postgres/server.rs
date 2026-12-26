@@ -6862,19 +6862,19 @@ mod tests {
         for sql in [
             "CREATE DOCUMENT d",
             r#"INSERT INTO d DOCUMENT VALUES
-                ({"k": 1, "n": 5, "t": 5, "b": true, "w": 1, "f": 1.5}),
-                ({"k": 2, "n": null, "t": 5.5, "b": 1, "w": 2, "f": 2.5}),
-                ({"k": 3, "n": 5.5, "t": "five", "b": false, "w": null, "f": 3.5})"#,
-            "CREATE TABLE r (k INTEGER, n FLOAT, w BIGINT)",
-            "INSERT INTO r (k, n, w) VALUES (1, 5, 1), (2, 5.5, NULL)",
+                ({"id": 1, "n": 5, "t": 5, "b": true, "w": 1, "f": 1.5}),
+                ({"id": 2, "n": null, "t": 5.5, "b": 1, "w": 2, "f": 2.5}),
+                ({"id": 3, "n": 5.5, "t": "five", "b": false, "w": null, "f": 3.5})"#,
+            "CREATE TABLE r (id INTEGER, n FLOAT, w BIGINT)",
+            "INSERT INTO r (id, n, w) VALUES (1, 5, 1), (2, 5.5, NULL)",
         ] {
             runtime.execute_query(sql).unwrap();
         }
         for (sql, expected) in [
             (
-                "SELECT k, n, t, b, w, f FROM d ORDER BY k",
+                "SELECT id, n, t, b, w, f FROM d ORDER BY id",
                 vec![
-                    ("k", PgOid::Int8),
+                    ("id", PgOid::Int8),
                     ("n", PgOid::Numeric),
                     ("t", PgOid::Text),
                     ("b", PgOid::Text),
@@ -6883,16 +6883,20 @@ mod tests {
                 ],
             ),
             (
-                "SELECT n, t FROM d ORDER BY k DESC",
+                "SELECT n, t FROM d ORDER BY id DESC",
                 vec![("n", PgOid::Numeric), ("t", PgOid::Text)],
             ),
             (
-                "SELECT k, n FROM d WHERE k > 2",
-                vec![("k", PgOid::Int8), ("n", PgOid::Float8)],
+                "SELECT id, n FROM d WHERE id > 2",
+                vec![("id", PgOid::Int8), ("n", PgOid::Float8)],
             ),
             (
-                "SELECT k, n, w FROM r ORDER BY k",
-                vec![("k", PgOid::Int8), ("n", PgOid::Float8), ("w", PgOid::Int8)],
+                "SELECT id, n, w FROM r ORDER BY id",
+                vec![
+                    ("id", PgOid::Int8),
+                    ("n", PgOid::Float8),
+                    ("w", PgOid::Int8),
+                ],
             ),
         ] {
             let result = runtime.execute_query(sql).unwrap();
@@ -6909,13 +6913,13 @@ mod tests {
             assert_eq!(columns, expected, "{sql}");
         }
         let declared = |sql| super::super::returning::declared_labels(&runtime, sql);
-        assert_eq!(declared("SELECT * FROM r"), ["k", "n", "w"]);
+        assert_eq!(declared("SELECT * FROM r"), ["id", "n", "w"]);
         assert_eq!(
-            declared("SELECT x.k AS a, n + 1 AS b, w FROM r x"),
+            declared("SELECT x.id AS a, n + 1 AS b, w FROM r x"),
             ["a", "w"]
         );
-        assert_eq!(declared("SELECT k AS a, n + 1 AS a FROM r"), [""; 0]);
-        assert_eq!(declared("SELECT k, n FROM d"), [""; 0]);
+        assert_eq!(declared("SELECT id AS a, n + 1 AS a FROM r"), [""; 0]);
+        assert_eq!(declared("SELECT id, n FROM d"), [""; 0]);
     }
 
     #[tokio::test]
