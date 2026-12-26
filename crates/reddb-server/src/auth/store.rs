@@ -1572,7 +1572,7 @@ impl AuthStore {
             }
         }
 
-        self.refuse_on_replica()?;
+        let _write = self.refuse_on_replica()?;
         let store = self.data_store();
         let _change = lock_changes(&store);
         let pager = self.pager().filter(|_| self.is_vault_backed());
@@ -1602,7 +1602,7 @@ impl AuthStore {
         pager: &Pager,
         runtime: Option<&crate::runtime::RedDBRuntime>,
     ) -> Result<SealedVault, AuthError> {
-        self.refuse_on_replica()?;
+        let _write = self.refuse_on_replica()?;
         let vault = self.vault.read().unwrap_or_else(|e| e.into_inner());
         let vault = vault
             .as_ref()
@@ -1618,12 +1618,16 @@ impl AuthStore {
     }
 
     /// The next record of the primary would silently undo a change made here.
-    fn refuse_on_replica(&self) -> Result<(), AuthError> {
-        let runtime = self.runtime().filter(|_| self.is_vault_backed());
-        if runtime.is_some_and(|runtime| runtime.is_replica()) {
-            return Err(AuthError::OnReplica);
+    fn refuse_on_replica(
+        &self,
+    ) -> Result<Option<crate::runtime::write_turns::SharedWriteTurn>, AuthError> {
+        match self.runtime().filter(|_| self.is_vault_backed()) {
+            Some(runtime) => match runtime.write_turn_of_a_primary() {
+                Some(turn) => Ok(Some(turn)),
+                None => Err(AuthError::OnReplica),
+            },
+            None => Ok(None),
         }
-        Ok(())
     }
 
     /// Replace everything with the vault that the primary saved. The pages are
@@ -2497,7 +2501,7 @@ impl AuthStore {
         tenant_id: Option<&str>,
         username: &str,
     ) -> Result<(), AuthError> {
-        self.refuse_on_replica()?;
+        let _write = self.refuse_on_replica()?;
         let id = UserId::from_parts(tenant_id, username);
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -2662,7 +2666,7 @@ impl AuthStore {
         old_password: &str,
         new_password: &str,
     ) -> Result<(), AuthError> {
-        self.refuse_on_replica()?;
+        let _write = self.refuse_on_replica()?;
         let id = UserId::from_parts(tenant_id, username);
         // Slow, so before the lock, which other writes wait for.
         let old_hash = self
@@ -2701,7 +2705,7 @@ impl AuthStore {
         if new_password.is_empty() {
             return Err(AuthError::Forbidden("password cannot be empty".to_string()));
         }
-        self.refuse_on_replica()?;
+        let _write = self.refuse_on_replica()?;
         // Slow, so before the lock, which other writes wait for.
         let password_hash = hash_password(new_password);
         let scram_verifier = Some(make_scram_verifier(new_password));
@@ -2828,7 +2832,7 @@ impl AuthStore {
         username: &str,
         new_role: Role,
     ) -> Result<(), AuthError> {
-        self.refuse_on_replica()?;
+        let _write = self.refuse_on_replica()?;
         let id = UserId::from_parts(tenant_id, username);
         let store = self.data_store();
         let _change = lock_changes(&store);
@@ -4420,7 +4424,7 @@ impl AuthStore {
     }
 
     fn set_user_enabled_unaudited(&self, uid: &UserId, enabled: bool) -> Result<(), AuthError> {
-        self.refuse_on_replica()?;
+        let _write = self.refuse_on_replica()?;
         let store = self.data_store();
         let _change = lock_changes(&store);
         let mut users = self.users.write().map_err(lock_err)?;

@@ -109,7 +109,7 @@ impl RedDBRuntime {
     }
 
     fn check_function_ddl_context(&self) -> RedDBResult<()> {
-        self.check_write(super::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(super::write_gate::WriteKind::Ddl)?;
         if self
             .inner
             .transaction_state

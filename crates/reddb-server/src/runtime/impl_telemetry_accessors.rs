@@ -107,19 +107,42 @@ impl RedDBRuntime {
     /// the store directly and never calls this method, so legitimate
     /// replica catch-up still works.
     pub fn check_write(&self, kind: crate::runtime::write_gate::WriteKind) -> RedDBResult<()> {
+        self.enter_write(kind).map(drop)
+    }
+
+    pub(crate) fn enter_write(
+        &self,
+        kind: crate::runtime::write_gate::WriteKind,
+    ) -> RedDBResult<crate::runtime::write_turns::WriteTurn<'_>> {
         self.check_transaction_write()?;
         // Refresh lag-based flow control before admission (single atomic load
         // fast-path when disabled) so a stalled sync replica that stops ACKing
         // still engages back-pressure without waiting for a /metrics scrape.
         self.refresh_replication_flow_control();
-        self.inner.write_gate.check(kind)?;
+        let turn = self.inner.write_gate.begin_write(kind)?;
         self.inner
             .db
             .snapshot()
             .store()
             .ensure_pager_writeback_available()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        self.validated_request_commit_policy(None).map(|_| ())
+        self.validated_request_commit_policy(None)?;
+        Ok(turn)
+    }
+
+    pub(crate) fn write_turn_of_a_primary(
+        &self,
+    ) -> Option<crate::runtime::write_turns::SharedWriteTurn> {
+        let gate = &self.inner.write_gate;
+        let turn = crate::runtime::write_turns::SharedWriteTurn::begin(gate);
+        (!gate.primary_is_elsewhere()).then_some(turn)
+    }
+
+    pub(crate) fn write_consent(
+        &self,
+        kind: crate::runtime::write_gate::WriteKind,
+    ) -> RedDBResult<crate::application::WriteConsent> {
+        self.inner.write_gate.consent_for_request(kind)
     }
 
     /// Read-only handle to the gate, useful for transports that want

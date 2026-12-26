@@ -135,6 +135,8 @@ impl LeaseGateState {
 /// the data-safety plan), and shouldn't be a single-flag decision.
 #[derive(Debug)]
 pub struct WriteGate {
+    running: super::write_turns::RunningWrites,
+    changing_role: AtomicBool,
     /// Operator-set read-only flag. Mutated by `POST /admin/readonly`
     /// and by boot-time resolution (CLI/env/persisted state). Sticky:
     /// the archive-lag auto-pause path (#519) never touches this — only
@@ -194,6 +196,8 @@ impl WriteGate {
         };
         let is_replica = matches!(options.replication.role, ReplicationRole::Replica { .. });
         Self {
+            running: Default::default(),
+            changing_role: AtomicBool::new(false),
             read_only: AtomicBool::new(options.read_only),
             is_replica_role: AtomicBool::new(is_replica),
             role: parking_lot::RwLock::new(options.replication.role.clone()),
@@ -236,11 +240,76 @@ impl WriteGate {
     /// so forgetting to consult the gate becomes a structural
     /// property — not a discipline question.
     pub fn check_consent(&self, kind: WriteKind) -> RedDBResult<crate::application::WriteConsent> {
-        if self.is_replica_role.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is a replica — {} rejected on public surface; run it on the primary",
-                kind.label()
-            )));
+        self.admit(kind, false)?;
+        Ok(crate::application::WriteConsent {
+            kind,
+            _turn: None,
+            _seal: crate::application::WriteConsentSeal::new(),
+        })
+    }
+
+    pub(crate) fn consent_for_request(
+        self: &std::sync::Arc<Self>,
+        kind: WriteKind,
+    ) -> RedDBResult<crate::application::WriteConsent> {
+        let turn = super::write_turns::SharedWriteTurn::begin(self);
+        self.admit(kind, false)?;
+        Ok(crate::application::WriteConsent {
+            kind,
+            _turn: Some(std::sync::Arc::new(turn)),
+            _seal: crate::application::WriteConsentSeal::new(),
+        })
+    }
+
+    pub(crate) fn begin_write(
+        &self,
+        kind: WriteKind,
+    ) -> RedDBResult<super::write_turns::WriteTurn<'_>> {
+        let turn = self.running.begin();
+        self.admit(kind, turn.is_part_of_another())?;
+        Ok(turn)
+    }
+
+    pub(crate) fn begin_own_write(&self) -> super::write_turns::WriteTurn<'_> {
+        self.running.begin()
+    }
+
+    pub(crate) fn running(&self) -> &super::write_turns::RunningWrites {
+        &self.running
+    }
+
+    pub(crate) fn primary_is_elsewhere(&self) -> bool {
+        self.is_replica_role.load(Ordering::SeqCst) || self.changing_role.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn try_begin_planned_change(&self) -> bool {
+        !self.changing_role.swap(true, Ordering::SeqCst)
+    }
+
+    pub(super) fn end_planned_change(&self) {
+        self.changing_role.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn not_the_primary(&self, what: &str) -> RedDBError {
+        if let ReplicationRole::Replica { primary_addr } = self.role() {
+            let place = match primary_addr.trim() {
+                "" => String::new(),
+                address => format!(" at {address}"),
+            };
+            return RedDBError::ReadOnly(format!(
+                "instance is a replica — {what} rejected on public surface, nothing was stored; \
+                 run it on the primary{place}"
+            ));
+        }
+        RedDBError::ReadOnly(format!(
+            "the primary is changing — {what} rejected, nothing was stored; \
+             send it again to the new primary"
+        ))
+    }
+
+    fn admit(&self, kind: WriteKind, running: bool) -> RedDBResult<()> {
+        if !running && self.primary_is_elsewhere() {
+            return Err(self.not_the_primary(kind.label()));
         }
         if self.stopping.load(Ordering::Acquire)
             && matches!(
@@ -259,7 +328,9 @@ impl WriteGate {
                 kind.label()
             )));
         }
-        self.check_ownership(kind)?;
+        if !running {
+            self.check_ownership(kind)?;
+        }
         if self.read_only.load(Ordering::Acquire) {
             return Err(RedDBError::ReadOnly(format!(
                 "instance is configured read_only — {} rejected",
@@ -283,10 +354,7 @@ impl WriteGate {
                 kind.label()
             )));
         }
-        Ok(crate::application::WriteConsent {
-            kind,
-            _seal: crate::application::WriteConsentSeal::new(),
-        })
+        Ok(())
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -330,7 +398,7 @@ impl WriteGate {
         let is_replica = matches!(new_role, ReplicationRole::Replica { .. });
         let mut guard = self.role.write();
         *guard = new_role;
-        self.is_replica_role.store(is_replica, Ordering::Release);
+        self.is_replica_role.store(is_replica, Ordering::SeqCst);
     }
 
     /// Issue #826 — borrow the write-admission flow controller. Callers
@@ -906,6 +974,8 @@ mod tests {
     fn gate(read_only: bool, role: ReplicationRole) -> WriteGate {
         let is_replica = matches!(role, ReplicationRole::Replica { .. });
         WriteGate {
+            running: Default::default(),
+            changing_role: AtomicBool::new(false),
             read_only: AtomicBool::new(read_only),
             is_replica_role: AtomicBool::new(is_replica),
             role: parking_lot::RwLock::new(role),
@@ -918,6 +988,18 @@ mod tests {
             ownership: parking_lot::RwLock::new(None),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn a_second_switchover_cannot_reopen_writes() {
+        use crate::runtime::write_turns::PlannedChange;
+        let gate = std::sync::Arc::new(gate(false, ReplicationRole::Primary));
+        let change = PlannedChange::begin(&gate).expect("first switchover");
+        assert!(PlannedChange::begin(&gate).is_none());
+        assert!(gate.begin_write(WriteKind::Dml).is_err());
+        assert_eq!(gate.running().count(), 0);
+        drop(change);
+        assert!(gate.begin_write(WriteKind::Dml).is_ok());
     }
 
     /// The server went on accepting writes until the process ended (B-704).
@@ -1227,6 +1309,8 @@ mod tests {
 
     fn gate_with_flow(soft_target: u64, quorum: crate::replication::QuorumConfig) -> WriteGate {
         WriteGate {
+            running: Default::default(),
+            changing_role: AtomicBool::new(false),
             read_only: AtomicBool::new(false),
             is_replica_role: AtomicBool::new(false),
             role: parking_lot::RwLock::new(ReplicationRole::Primary),

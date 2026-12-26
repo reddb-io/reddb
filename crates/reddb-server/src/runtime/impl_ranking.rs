@@ -50,7 +50,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &reddb_rql::ast::CreateMetricQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         super::metric_descriptor_catalog::create(
             store.as_ref(),
@@ -105,7 +105,7 @@ impl RedDBRuntime {
         raw_query: &str,
         req: super::ranking_descriptor_catalog::CreateRankingRequest,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.authorize_description(&req.name, &req.table, vec![req.column.clone()])?;
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::create(store.as_ref(), &req)?;
@@ -419,7 +419,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &reddb_rql::ast::AlterMetricQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         super::metric_descriptor_catalog::update(
             store.as_ref(),
@@ -441,7 +441,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &reddb_rql::ast::CreateSloQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         super::slo_descriptor_catalog::create(
             store.as_ref(),
@@ -463,7 +463,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: super::analytics_source_catalog::CreateAnalyticsSourceProfile,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let columns = [&query.time_field, &query.event_field, &query.actor_field];
         self.authorize_description(
             &query.name,

@@ -703,8 +703,9 @@ impl RedDBServer {
                 .map(|_| ());
         }
         let decoded = decompress_remote_write(&body)?;
-        self.runtime
-            .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self
+            .runtime
+            .enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let store = self.runtime.db().store();
         let publication = self
             .runtime
@@ -2682,7 +2683,7 @@ impl RedDBRuntime {
         collection: &str,
         mut entities: Vec<UnifiedEntity>,
     ) -> RedDBResult<Vec<EntityId>> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let sizes = entities
             .iter()
             .map(crate::storage::unified::memory_size::entity_bytes);

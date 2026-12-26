@@ -40,7 +40,8 @@ impl RedDBServer {
             rt.check_managed_config_write_for_set_config(CATALOG_KEY)
                 .and_then(|_| rt.check_config_write_privilege(CATALOG_KEY))
                 .map_err(|_| json_error(403, "forbidden"))?;
-            rt.check_write(crate::runtime::write_gate::WriteKind::Ddl)
+            let _write = rt
+                .enter_write(crate::runtime::write_gate::WriteKind::Ddl)
                 .map_err(|_| json_error(503, "A writable database is required"))?;
             // Use the same hierarchy as visitor writes. This serializes grants,
             // revocations and replacements for one table across server handles.

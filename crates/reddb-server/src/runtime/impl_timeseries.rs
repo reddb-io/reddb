@@ -107,7 +107,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -240,7 +240,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let locks = self.locks_to_change(&query.name);
         let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
@@ -664,13 +664,11 @@ impl RedDBRuntime {
             }
         }
         // A server that may not write finds them again after a restart.
-        if found
-            && self
-                .check_write(super::write_gate::WriteKind::Maintenance)
-                .is_ok()
-        {
-            if let Err(error) = db.persist_metadata() {
-                tracing::warn!(%error, "saving the value types of a hypertable failed");
+        if found {
+            if let Ok(_write) = self.enter_write(super::write_gate::WriteKind::Maintenance) {
+                if let Err(error) = db.persist_metadata() {
+                    tracing::warn!(%error, "saving the value types of a hypertable failed");
+                }
             }
         }
     }

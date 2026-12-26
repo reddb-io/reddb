@@ -454,18 +454,21 @@ impl RedDBRuntime {
                 return Err(RedDBError::Query(reason));
             }
         };
-        if let Err(err) = self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
-            let _ = self.emit_config_mutation_event(
-                crate::runtime::control_events::EventKind::ConfigWrite,
-                crate::runtime::control_events::Outcome::Error,
-                "config:write",
-                collection,
-                key,
-                Some(err.to_string()),
-                &evidence,
-            );
-            return Err(err);
-        }
+        let _write = match self.enter_write(crate::runtime::write_gate::WriteKind::Dml) {
+            Ok(write) => write,
+            Err(err) => {
+                let _ = self.emit_config_mutation_event(
+                    crate::runtime::control_events::EventKind::ConfigWrite,
+                    crate::runtime::control_events::Outcome::Error,
+                    "config:write",
+                    collection,
+                    key,
+                    Some(err.to_string()),
+                    &evidence,
+                );
+                return Err(err);
+            }
+        };
         // #712 / S5A: reject invalid values for the enforcement-mode
         // config key before any storage mutation. The allowlist lives
         // on PolicyEnforcementMode::parse so it stays in lockstep with
@@ -662,18 +665,21 @@ impl RedDBRuntime {
                 return Err(RedDBError::Query(reason));
             }
         };
-        if let Err(err) = self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
-            let _ = self.emit_config_mutation_event(
-                crate::runtime::control_events::EventKind::ConfigDelete,
-                crate::runtime::control_events::Outcome::Error,
-                "config:delete",
-                collection,
-                key,
-                Some(err.to_string()),
-                &evidence,
-            );
-            return Err(err);
-        }
+        let _write = match self.enter_write(crate::runtime::write_gate::WriteKind::Dml) {
+            Ok(write) => write,
+            Err(err) => {
+                let _ = self.emit_config_mutation_event(
+                    crate::runtime::control_events::EventKind::ConfigDelete,
+                    crate::runtime::control_events::Outcome::Error,
+                    "config:delete",
+                    collection,
+                    key,
+                    Some(err.to_string()),
+                    &evidence,
+                );
+                return Err(err);
+            }
+        };
         if let Err(err) = self.ensure_config_collection(collection) {
             let _ = self.emit_config_mutation_event(
                 crate::runtime::control_events::EventKind::ConfigDelete,

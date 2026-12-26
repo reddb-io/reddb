@@ -501,7 +501,7 @@ impl RedDBRuntime {
     /// What a reader needs when its wait starts and again before each
     /// delivery, because its rights can change while it waits.
     fn check_live_read(&self, queue: &str, group: Option<&str>, consumer: &str) -> RedDBResult<()> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let read =
             reddb_rql::ast::QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
                 queue: queue.to_string(),
@@ -1231,7 +1231,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -1368,7 +1368,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &AlterQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), &query.name)?;
 
@@ -1457,7 +1457,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let locks = self.locks_to_change(&query.name);
         let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
@@ -1980,9 +1980,11 @@ impl RedDBRuntime {
             cmd,
             QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
         );
-        if !is_read_only {
-            self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        }
+        let _write = if is_read_only {
+            None
+        } else {
+            Some(self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?)
+        };
         let pushed = match cmd {
             QueueCommand::Push { value, .. } => std::slice::from_ref(value),
             QueueCommand::PushBatch { values, .. } => values.as_slice(),

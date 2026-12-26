@@ -2542,7 +2542,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(
             &input.collection,
             input.fields.iter().map(|(name, _)| name.as_str()),
@@ -2739,7 +2739,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         if self.insert_needs_typed_secrets(&input.collection) {
             return self.create_rows_batch(input);
         }
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(&input.collection, batch_columns(&input))?;
         self.check_new_values(&input.collection, batch_fields(&input))?;
         self.check_batch_size(input.rows.len())?;
@@ -2803,7 +2803,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_node(&self, input: CreateNodeInput) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
             input.properties.iter().map(|(key, _)| key.as_str()),
             &format!("node '{}'", input.collection),
@@ -2816,7 +2816,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
             input.properties.iter().map(|(key, _)| key.as_str()),
             &format!("edge '{}'", input.collection),
@@ -2827,7 +2827,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_vector(&self, input: CreateVectorInput) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
@@ -2938,7 +2938,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         &self,
         input: CreateTimeSeriesPointInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
@@ -3018,7 +3018,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         crate::runtime::impl_kv::KvAtomicOps::new(self).delete(
             crate::catalog::CollectionModel::KV,
             collection,
@@ -3054,7 +3054,7 @@ impl RedDBRuntime {
         parsed_body: bool,
         suppress_events: bool,
     ) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
         self.check_document_inserted(&input.collection, &input.body)?;
         // They can read rows, so before any lock of the write.
@@ -3331,7 +3331,7 @@ impl RedDBRuntime {
         input: PatchEntityInput,
         reviewed: Option<&crate::storage::UnifiedEntity>,
     ) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Update])?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
@@ -3413,7 +3413,7 @@ impl RedDBRuntime {
         input: DeleteEntityInput,
         reviewed: Option<&crate::storage::UnifiedEntity>,
     ) -> RedDBResult<DeleteEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Delete])?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;

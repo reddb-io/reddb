@@ -3306,6 +3306,148 @@ mod tests {
         drop(second);
     }
 
+    #[test]
+    fn a_change_of_role_beside_single_statements() {
+        const CLIENTS: u64 = 8;
+        const BULK: usize = 300;
+        let statement = |writer: u64, id: usize| match writer {
+            0..=3 => some_rows(id, id + 1, 1),
+            4 => some_rows(1_000_000 + id * BULK, 1_000_000 + (id + 1) * BULK, 1),
+            5 => format!("INSERT INTO pairs KV (key, value) VALUES ('k{id}', {id})"),
+            6 => format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"n": {id}}})"#),
+            _ => format!("INSERT INTO net NODE (label, node_type) VALUES ('n{id}', 'x')"),
+        };
+        let table = |writer: u64| match writer {
+            0..=4 => "t",
+            5 => "pairs",
+            6 => "docs",
+            _ => "net",
+        };
+        let mut wrong = Vec::new();
+        for round in 0..20_u64 {
+            let directory = tempfile::tempdir().expect("directory");
+            let (first, second) = two_servers(directory.path());
+            let position = first.primary_logical_head_lsn();
+            for sql in [
+                "CREATE KV pairs",
+                "CREATE DOCUMENT docs",
+                "CREATE GRAPH net",
+            ] {
+                run_as(&first, 1, sql).expect(sql);
+            }
+            follow(&first, &second, &LogicalChangeApplier::new(position));
+            let log = first.primary_replication().expect("primary");
+            let start = first.primary_logical_head_lsn();
+            let count = |runtime: &RedDBRuntime, name: &str| {
+                answer(runtime, &format!("SELECT * FROM {name}")).len()
+            };
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let (sent, records) = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..CLIENTS)
+                    .map(|writer| {
+                        let (first, stop) = (&first, &stop);
+                        scope.spawn(move || {
+                            let client = 100 + writer;
+                            let (mut rows, mut updates, mut refused) = (Vec::new(), 0_i64, 0);
+                            for n in 0.. {
+                                let id = (10_000 + n * CLIENTS + writer) as usize;
+                                match run_as(first, client, &statement(writer, id)) {
+                                    Ok(_) => rows.push(id),
+                                    Err(_) => refused += 1,
+                                }
+                                let update = format!("UPDATE t SET n = n + 1 WHERE id = {writer}");
+                                match run_as(first, client, &update) {
+                                    Ok(_) => updates += 1,
+                                    Err(_) => refused += 1,
+                                }
+                                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return (writer, rows, updates, refused);
+                                }
+                            }
+                            unreachable!()
+                        })
+                    })
+                    .collect();
+                std::thread::sleep(std::time::Duration::from_millis(60 + round * 7));
+                first
+                    .demote_to_replica_in_process("127.0.0.1:1".into(), 5)
+                    .expect("becomes a replica");
+                let records = log.wal_buffer.read_since(start, usize::MAX);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let sent: Vec<_> = writers
+                    .into_iter()
+                    .map(|writer| writer.join().expect("writer"))
+                    .collect();
+                (sent, records)
+            });
+            let applier = LogicalChangeApplier::new(start);
+            for (_, bytes) in &records {
+                let record = ChangeRecord::decode(bytes).expect("record");
+                applier
+                    .apply(&second.db(), &record, ApplyMode::Replica)
+                    .expect("apply");
+                impl_replica_loop::sync_replicated_change_aux_state(&second, &record);
+            }
+            let (new_primary, former) = (table_of(&second), table_of(&first));
+            let has: std::collections::HashSet<_> = new_primary.iter().collect();
+            let (mut stored, mut updated, mut refused) = (0, 0, 0);
+            let mut faults = Vec::new();
+            for (writer, rows, updates, errors) in &sent {
+                stored += rows.len();
+                updated += updates;
+                refused += errors;
+                let missing = match writer {
+                    0..=3 => rows
+                        .iter()
+                        .filter(|id| !has.contains(&(Some(**id as i64), Some(1))))
+                        .count(),
+                    4 => rows
+                        .iter()
+                        .flat_map(|id| (id * BULK..(id + 1) * BULK).map(|n| 1_000_000 + n as i64))
+                        .filter(|id| !has.contains(&(Some(*id), Some(1))))
+                        .count(),
+                    _ => rows.len().abs_diff(count(&second, table(*writer))),
+                };
+                if missing > 0 {
+                    faults.push(format!("{missing} new rows of client {writer}"));
+                }
+                let found = new_primary.iter().find(|row| row.0 == Some(*writer as i64));
+                let found = found.and_then(|row| row.1);
+                if found != Some(*updates) {
+                    faults.push(format!(
+                        "client {writer}: {updates} updates, found {found:?}"
+                    ));
+                }
+            }
+            if former != new_primary {
+                faults.push(format!(
+                    "the former primary has {} rows, the new one {}",
+                    former.len(),
+                    new_primary.len()
+                ));
+            }
+            for name in ["pairs", "docs", "net"] {
+                let (new, old) = (count(&second, name), count(&first, name));
+                if new != old {
+                    faults.push(format!(
+                        "{name}: {old} on the former primary, {new} on the new"
+                    ));
+                }
+            }
+            println!(
+                "RESULT round {round}: {stored} inserts and {updated} updates answered with OK, \
+                 {refused} refused, faults: {faults:?}"
+            );
+            assert!(stored > 0 && updated > 0, "the clients changed nothing");
+            assert!(refused > 0, "no statement came after the change of role");
+            if !faults.is_empty() {
+                wrong.push(round);
+            }
+        }
+        assert!(wrong.is_empty(), "wrong in the rounds {wrong:?}");
+    }
+
     /// Rows of other models that a former primary receives after an undone
     /// transaction of its own.
     #[test]

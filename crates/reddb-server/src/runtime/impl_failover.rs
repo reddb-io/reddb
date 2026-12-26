@@ -397,6 +397,11 @@ impl RedDBRuntime {
         self.index_store_ref()
             .mutation_test_hook("", super::index_store::MutationTestPhase::DemotionFenced);
         let marked = self.prepare_demotion_undo();
+        if let Some(primary) = self.primary_replication() {
+            primary.commit_waiter.cancel_all();
+        }
+        let drained = self.end_transactions_of_the_former_primary();
+        self.inner.write_gate.running().wait_until_ended();
         let adopted_term = marked
             .and_then(|()| {
                 self.inner.write_gate.promote_primary_replica_owner(
@@ -447,9 +452,7 @@ impl RedDBRuntime {
         if let Some(primary) = old_primary {
             primary.shutdown();
         }
-        // Before the first row of the new primary, which can have the row id of
-        // one of theirs. A COMMIT that waited for replicas has stopped above.
-        self.end_transactions_of_the_former_primary()?;
+        drained?;
         let adopted_term = adopted_term?;
 
         // Seed the replica's logical replay cursor from the old primary's
@@ -491,6 +494,16 @@ impl RedDBRuntime {
             term: adopted_term,
             primary_addr,
         })
+    }
+
+    pub(crate) fn begin_planned_change_of_the_primary(
+        &self,
+    ) -> Option<super::write_turns::PlannedChange> {
+        super::write_turns::PlannedChange::begin(&self.inner.write_gate)
+    }
+
+    pub(crate) fn running_writes(&self) -> usize {
+        self.inner.write_gate.running().count()
     }
 
     /// Re-point an active replica's background pull loop to a newly elected

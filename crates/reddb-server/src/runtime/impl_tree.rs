@@ -84,7 +84,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateTreeQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if query.default_max_children == 0 {
             return Err(RedDBError::Query(
                 "tree default max children must be positive".to_string(),
@@ -184,7 +184,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropTreeQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let dropped = self.change_tree(&query.collection, &query.name, |writer| {
             let Some((definition, state)) = self.find_tree(&query.collection, &query.name)? else {
                 return Ok(None);
@@ -236,7 +236,7 @@ impl RedDBRuntime {
         raw_query: &str,
         command: &TreeCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let (TreeCommand::Insert { collection, .. }
         | TreeCommand::Move { collection, .. }
         | TreeCommand::Delete { collection, .. }

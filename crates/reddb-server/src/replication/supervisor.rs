@@ -2096,25 +2096,43 @@ impl SupervisorNode {
 
         // 1. Freeze new public writes on the current primary before draining
         //    the final LSN to the target replica so zero writes slip through.
-        runtime.fence_supervisor_lease_loss();
-        let target_lsn = runtime
-            .primary_replication()
-            .map(|p| p.current_logical_lsn())
-            .unwrap_or(0);
+        let Some(planned) = runtime.begin_planned_change_of_the_primary() else {
+            return SupervisorSwitchoverReply {
+                new_term: self.current_term(),
+                error: "a switchover is already in progress".into(),
+                ..Default::default()
+            };
+        };
         let deadline = Instant::now() + timeout;
-        if target_lsn > 0 {
-            if let Some(primary) = runtime.primary_replication() {
-                while Instant::now() < deadline {
-                    let caught_up = primary
-                        .replica_snapshots()
-                        .iter()
-                        .any(|s| s.last_durable_lsn.max(s.last_acked_lsn) >= target_lsn);
-                    if caught_up {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+        let mut target_lsn = None;
+        loop {
+            if target_lsn.is_none() && runtime.running_writes() == 0 {
+                let primary = runtime.primary_replication();
+                target_lsn = Some(primary.map_or(0, |primary| primary.current_logical_lsn()));
+            }
+            if let Some(lsn) = target_lsn {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if self
+                    .switchover_target_ready(&target_addr, &req.target_node_id, lsn, remaining)
+                    .await
+                {
+                    break;
                 }
             }
+            if Instant::now() >= deadline {
+                let error = match target_lsn {
+                    None => "statements that write did not end in time".to_string(),
+                    Some(lsn) => format!("the target did not reach position {lsn} in time"),
+                };
+                return SupervisorSwitchoverReply {
+                    ok: false,
+                    new_term: self.current_term(),
+                    new_leader_id: String::new(),
+                    new_leader_addr: String::new(),
+                    error: format!("switchover refused, the primary stays: {error}"),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
         // 2. Demote self cleanly in-process BEFORE asking target to promote,
@@ -2130,6 +2148,7 @@ impl SupervisorNode {
                 error: format!("primary demotion failed during switchover: {err}"),
             };
         }
+        drop(planned);
         {
             let mut tracker = self.tracker.lock();
             tracker.leader_id = None;
@@ -3124,6 +3143,30 @@ impl SupervisorNode {
                 Err("request_vote timeout".to_string())
             }
         }
+    }
+
+    async fn switchover_target_ready(
+        &self,
+        addr: &str,
+        node_id: &str,
+        lsn: u64,
+        remaining: Duration,
+    ) -> bool {
+        let timeout = remaining.min(Duration::from_millis(750));
+        let probe = async {
+            let channel = self.peer_channel(addr, timeout).await.ok()?;
+            let mut client = RedDbSupervisorClient::new(channel);
+            let request = self.decorate_outbound(Default::default());
+            let reply = client.supervisor_status(request).await.ok()?;
+            let status = reply.get_ref();
+            Some(
+                status.node_id == node_id
+                    && status.profile == "data"
+                    && status.role == "replica"
+                    && status.last_applied_lsn >= lsn,
+            )
+        };
+        matches!(tokio::time::timeout(timeout, probe).await, Ok(Some(true)))
     }
 
     async fn send_switchover_rpc(

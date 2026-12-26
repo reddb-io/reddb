@@ -728,6 +728,24 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     }
     wait_for_row_count(&node_b.runtime, "sw_items", 5, Duration::from_secs(5)).await;
 
+    let wrong_target = leader_client
+        .coordinated_switchover(auth_req(
+            secret,
+            SupervisorSwitchoverRequest {
+                target_node_id: "node-c".into(),
+                target_addr: r_addr.clone(),
+                timeout_ms: 200,
+            },
+        ))
+        .await
+        .expect("mismatched target")
+        .into_inner();
+    assert!(!wrong_target.ok);
+    assert!(matches!(
+        node_a.runtime.replication_role(),
+        ReplicationRole::Primary
+    ));
+
     let sw = leader_client
         .coordinated_switchover(auth_req(
             secret,
@@ -759,6 +777,196 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
         .expect("write on switched-over primary");
     wait_for_row_count(&node_a.runtime, "sw_items", 6, Duration::from_secs(5)).await;
 
+    node_a.kill();
+    node_b.kill();
+    witness.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn writes_beside_planned_changes_of_the_primary() {
+    const CLIENTS: i64 = 8;
+    const BULK: i64 = 200;
+    const CHANGES: usize = 20;
+    let dir = tempfile::tempdir().expect("folder");
+    let (a_tcp, a_addr) = bind_free_tcp();
+    let (b_tcp, b_addr) = bind_free_tcp();
+    let (w_tcp, w_addr) = bind_free_tcp();
+    let peers = vec![
+        SupervisorPeer::data("node-a", &a_addr),
+        SupervisorPeer::data("node-b", &b_addr),
+        SupervisorPeer::witness("node-w", &w_addr),
+    ];
+    let witness = spawn_witness(
+        &dir.path().join("w"),
+        supervisor_config("node-w", &w_addr, peers.clone()),
+        w_tcp,
+    )
+    .await;
+    let node_a = spawn_data_node(
+        RedDBOptions::persistent(dir.path().join("a.rdb"))
+            .with_replication(ReplicationConfig::primary()),
+        supervisor_config("node-a", &a_addr, peers.clone()),
+        a_tcp,
+    )
+    .await;
+    let node_b = spawn_data_node(
+        RedDBOptions::persistent(dir.path().join("b.rdb"))
+            .with_replication(ReplicationConfig::replica(&a_addr)),
+        supervisor_config("node-b", &b_addr, peers.clone()),
+        b_tcp,
+    )
+    .await;
+    node_a.wait_for_quorum().await;
+    node_a
+        .runtime
+        .execute_query("CREATE TABLE moved (id INT PRIMARY KEY, n INT)")
+        .expect("table");
+    for id in 0..CLIENTS {
+        node_a
+            .runtime
+            .execute_query(&format!("INSERT INTO moved (id, n) VALUES ({id}, 0)"))
+            .expect("first rows");
+    }
+    wait_for_row_count(&node_b.runtime, "moved", CLIENTS, Duration::from_secs(10)).await;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..CLIENTS)
+        .map(|client| {
+            let nodes = [node_a.runtime.clone(), node_b.runtime.clone()];
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let (mut rows, mut updates, mut refused) = (Vec::new(), 0_i64, 0);
+                for n in 0_i64.. {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let primary = nodes.iter().find(|node| !node.is_replica());
+                    let Some(primary) = primary else {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    };
+                    let first = 1_000 + (n * CLIENTS + client) * BULK;
+                    let ids = first..first + if client == 0 { BULK } else { 1 };
+                    let values: Vec<_> = ids.clone().map(|id| format!("({id}, 1)")).collect();
+                    let insert = format!("INSERT INTO moved (id, n) VALUES {}", values.join(", "));
+                    match primary.execute_query(&insert) {
+                        Ok(_) => rows.extend(ids),
+                        Err(_) => refused += 1,
+                    }
+                    let update = format!("UPDATE moved SET n = n + 1 WHERE id = {client}");
+                    match primary.execute_query(&update) {
+                        Ok(_) => updates += 1,
+                        Err(_) => refused += 1,
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                (client, rows, updates, refused)
+            })
+        })
+        .collect();
+
+    let mut refused_changes = 0;
+    let mut done = 0;
+    while done < CHANGES {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let (from, to, name) = if node_a.runtime.is_replica() {
+            (&b_addr, &a_addr, "node-a")
+        } else {
+            (&a_addr, &b_addr, "node-b")
+        };
+        let started = Instant::now();
+        let answer = RedDbSupervisorClient::connect(from.clone())
+            .await
+            .expect("primary")
+            .coordinated_switchover(Request::new(SupervisorSwitchoverRequest {
+                target_node_id: name.into(),
+                target_addr: to.clone(),
+                timeout_ms: 10_000,
+            }))
+            .await
+            .expect("answer")
+            .into_inner();
+        println!(
+            "RESULT change to {name}: {} in {} ms {}",
+            answer.ok,
+            started.elapsed().as_millis(),
+            answer.error
+        );
+        if answer.ok {
+            done += 1;
+        } else {
+            refused_changes += 1;
+            assert!(
+                refused_changes < 10,
+                "the primary doesn't change: {answer:?}"
+            );
+            let end = Instant::now() + FAILOVER_DEADLINE;
+            while node_a.runtime.is_replica() && node_b.runtime.is_replica() {
+                assert!(Instant::now() < end, "no primary");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let sent: Vec<_> = writers
+        .into_iter()
+        .map(|writer| writer.join().expect("client"))
+        .collect();
+
+    let table = |node: &LiveDataNode| {
+        let answer = node.runtime.execute_query("SELECT id, n FROM moved");
+        let mut rows: Vec<(i64, i64)> = answer
+            .expect("rows")
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                let cell = |name| match row.get(name) {
+                    Some(Value::Integer(value)) => *value,
+                    other => panic!("{name} is {other:?}"),
+                };
+                (cell("id"), cell("n"))
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while table(&node_a) != table(&node_b) && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (of_a, of_b) = (table(&node_a), table(&node_b));
+    let mut faults = Vec::new();
+    for (name, rows) in [("node-a", &of_a), ("node-b", &of_b)] {
+        let has: std::collections::HashMap<i64, i64> = rows.iter().copied().collect();
+        for (client, stored, updates, refused) in &sent {
+            let missing = stored.iter().filter(|id| !has.contains_key(*id)).count();
+            println!(
+                "RESULT {name}, client {client}: {} rows and {updates} updates answered with OK, \
+                 {refused} refused; {missing} rows missing, {:?} updates there",
+                stored.len(),
+                has.get(client)
+            );
+            assert!(!stored.is_empty(), "client {client} stored nothing");
+            if missing > 0 || has.get(client) != Some(updates) {
+                faults.push(format!("{name}, client {client}"));
+            }
+        }
+    }
+    let answered: usize = sent.iter().map(|client| client.1.len()).sum();
+    println!(
+        "RESULT {} rows on node-a, {} on node-b, {} expected",
+        of_a.len(),
+        of_b.len(),
+        answered + CLIENTS as usize
+    );
+    assert!(faults.is_empty(), "{faults:?}");
+    assert!(of_a == of_b, "the two servers differ");
+    assert_eq!(
+        of_a.len(),
+        answered + CLIENTS as usize,
+        "a refused row is there"
+    );
     node_a.kill();
     node_b.kill();
     witness.stop();

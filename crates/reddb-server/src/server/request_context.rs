@@ -53,7 +53,7 @@ impl RedDBServer {
         request_id: Option<&str>,
         principal: Option<&str>,
     ) -> RedDBResult<OperationContext> {
-        let consent = self.runtime.write_gate().check_consent(kind)?;
+        let consent = self.runtime.write_consent(kind)?;
         self.runtime.validated_request_commit_policy(None)?;
         Ok(OperationContextFactory::build(OperationContextInput {
             request_id: request_id.map(str::to_string),

@@ -10,7 +10,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &EventsBackfillQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
 
         let contract = self
             .db()

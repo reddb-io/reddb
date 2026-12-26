@@ -366,7 +366,11 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn sweep_retention_tick_at(&self, batch_size: usize, now_ms: u64) {
-        if batch_size == 0 || self.inner.db.snapshot().is_replica_role() {
+        let _write = self.inner.write_gate.begin_own_write();
+        if batch_size == 0
+            || self.inner.db.snapshot().is_replica_role()
+            || self.inner.write_gate.primary_is_elsewhere()
+        {
             return;
         }
 
@@ -632,12 +636,10 @@ impl RedDBRuntime {
         if batch_size == 0 || self.inner.db.snapshot().is_replica_role() {
             return 0;
         }
-        if self
-            .check_write(crate::runtime::write_gate::WriteKind::Maintenance)
-            .is_err()
-        {
+        let Ok(_write) = self.enter_write(crate::runtime::write_gate::WriteKind::Maintenance)
+        else {
             return 0;
-        }
+        };
 
         let db = self.inner.db.snapshot();
         let store = db.store();
