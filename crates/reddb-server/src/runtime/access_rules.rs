@@ -1064,6 +1064,10 @@ fn apply_definition(
 mod handoff;
 
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/support/checkpoint_demotion.rs"]
+mod checkpoint_demotion;
+
+#[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/support/primary_loss.rs"]
 mod primary_loss;
 
