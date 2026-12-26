@@ -411,16 +411,25 @@ impl Cluster {
 
     /// What a client at this node reads.
     async fn read_at(&self, node: usize) -> RedDBResult<BTreeSet<i64>> {
+        self.client_read(node, "id")
+            .await
+            .map(|result| ids_of(&result))
+    }
+
+    async fn client_read(
+        &self,
+        node: usize,
+        columns: &'static str,
+    ) -> RedDBResult<crate::runtime::OwnedQueryResult> {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
         let runtime = self.runtimes[node].clone();
         tokio::task::spawn_blocking(move || {
-            let sql = format!("SELECT id FROM {TABLE}");
+            let sql = format!("SELECT {columns} FROM {TABLE}");
             // Ok(None) from the router runs the query locally. Replacing that
             // result with an error would hide a successful but empty read.
             let prepared = PreparedRegistry::new();
-            let result = QueryRequestExecutor::new(&runtime, &prepared)
-                .execute(QueryRequest::sql(sql, Vec::new()))?;
-            Ok(ids_of(&result))
+            QueryRequestExecutor::new(&runtime, &prepared)
+                .execute(QueryRequest::sql(sql, Vec::new()))
         })
         .await
         .unwrap()
@@ -743,13 +752,163 @@ async fn wait_for_takeover(cluster: &Cluster) -> (String, u64) {
     observed
 }
 
-async fn check_owner_replacement(cluster: &Cluster, round: usize, heard_again: bool) {
-    let mut confirmed = BTreeSet::new();
-    for id in 1..=20 {
-        cluster.insert(id).await.unwrap();
-        confirmed.insert(id);
+// Reject duplicate IDs before comparing the first successful response.
+type RecoveryRows = BTreeMap<i64, i64>;
+
+fn recovery_rows(result: &RuntimeQueryResult) -> RecoveryRows {
+    let mut rows = RecoveryRows::new();
+    for record in &result.result.records {
+        let (Some(Value::Integer(id)), Some(Value::Integer(value))) =
+            (record.get("id"), record.get("value"))
+        else {
+            panic!("invalid recovery row: {record:?}");
+        };
+        assert!(rows.insert(*id, *value).is_none(), "duplicate key {id}");
     }
-    assert!(cluster.settle().await, "the first rows did not arrive");
+    rows
+}
+
+// Only an explicit refusal can leave the expected state unchanged. Never
+// retry or infer the outcome of a write that may already be durable.
+async fn recovery_write(cluster: &Cluster, sql: String) -> bool {
+    let coord = Arc::clone(&cluster.coords[cluster.first_owner]);
+    let statement = sql.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        coord.intercept_query(&statement, &[], Some(CommitPolicy::Quorum), 0, false)
+    });
+    let answer = match tokio::time::timeout(Duration::from_secs(35), task).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(error)) => panic!("unanswered {sql}: {error}"),
+        Err(_) => panic!("unanswered {sql}: timed out"),
+    };
+    match answer {
+        Ok(Some(result)) => {
+            assert_eq!(result.affected_rows, 1, "unexpected reply for {sql}");
+            println!("acknowledged {sql}");
+            true
+        }
+        Ok(None) => panic!("unanswered {sql}: no cluster reply"),
+        Err(RedDBError::CommitUncertain { lsn, detail }) => {
+            panic!("uncertain {sql} at {lsn}: {detail}")
+        }
+        Err(RedDBError::Query(message)) if message == FORWARD_UNCERTAIN => {
+            panic!("uncertain {sql}: {message}")
+        }
+        Err(RedDBError::ReadOnly(message))
+            if message == CLUSTER_NOT_READY
+                || message.starts_with("cluster owner lease expired for ") =>
+        {
+            println!("refused {sql}: {message}");
+            false
+        }
+        Err(RedDBError::Query(message))
+            if matches!(
+                message.as_str(),
+                CLUSTER_NOT_READY | OWNER_UNAVAILABLE | MIRROR_QUORUM_UNAVAILABLE
+            ) || message.starts_with(owner_start::RANGE_NOT_COMPARED)
+                || message.starts_with(LOCAL_INSTALL_PENDING) =>
+        {
+            println!("refused {sql}: {message}");
+            false
+        }
+        Err(error) => panic!("unclassified reply for {sql}: {error:?}"),
+    }
+}
+
+async fn seed_recovery_rows(cluster: &Cluster, count: i64) -> RecoveryRows {
+    let mut expected = RecoveryRows::new();
+    for id in (1..=count).chain([101]) {
+        let value = id * 10;
+        let sql = format!("INSERT INTO {TABLE} (id, value) VALUES ({id}, {value})");
+        assert!(recovery_write(cluster, sql).await);
+        expected.insert(id, value);
+    }
+    let update = format!("UPDATE {TABLE} SET value = 71 WHERE id = 1");
+    assert!(recovery_write(cluster, update).await);
+    expected.insert(1, 71);
+    let delete = format!("DELETE FROM {TABLE} WHERE id = 101");
+    assert!(recovery_write(cluster, delete).await);
+    expected.remove(&101);
+    expected
+}
+
+async fn check_recovery_read(cluster: &Cluster, node: usize, expected: &RecoveryRows) -> bool {
+    match cluster.client_read(node, "id, value").await {
+        Ok(result) => {
+            let rows = recovery_rows(&result);
+            assert_eq!(&rows, expected, "stale successful read at {}", NODES[node]);
+            true
+        }
+        Err(RedDBError::ReadOnly(message)) if message == CLUSTER_NOT_READY => {
+            println!("{} read pending: {message}", NODES[node]);
+            false
+        }
+        Err(RedDBError::Query(message))
+            if matches!(
+                message.as_str(),
+                CLUSTER_NOT_READY | SCATTER_UNAVAILABLE | OWNER_UNAVAILABLE
+            ) || message.starts_with(owner_start::RANGE_NOT_COMPARED)
+                || message.starts_with(LOCAL_INSTALL_PENDING) =>
+        {
+            println!("{} read pending: {message}", NODES[node]);
+            false
+        }
+        Err(error) => panic!("unexpected read error at {}: {error:?}", NODES[node]),
+    }
+}
+
+async fn first_recovery_read(cluster: &Cluster, node: usize, expected: &RecoveryRows) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    for attempt in 1..=1_200 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "read stayed pending"
+        );
+        let read = check_recovery_read(cluster, node, expected);
+        if tokio::time::timeout_at(deadline, read)
+            .await
+            .expect("read timed out")
+        {
+            println!(
+                "{} successful read on attempt {attempt}: {expected:?}",
+                NODES[node]
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{} did not serve a successful read", NODES[node]);
+}
+
+// Check local storage independently of routing. Only use all three copies
+// before isolation or after reconnection, never during the partition.
+async fn check_recovery_copies(cluster: &Cluster, expected: &RecoveryRows) {
+    let mut quiet = 0;
+    for attempt in 1..=225 {
+        let rows: [_; 3] = std::array::from_fn(|node| {
+            let _local = LocalExecGuard::enter();
+            let sql = format!("SELECT id, value FROM {TABLE}");
+            recovery_rows(&cluster.runtimes[node].execute_query(&sql).unwrap())
+        });
+        if rows.iter().all(|copy| copy == expected) {
+            quiet += 1;
+            if quiet == 5 {
+                return;
+            }
+        } else {
+            quiet = 0;
+        }
+        assert!(
+            attempt < 225,
+            "copies failed to settle: {rows:?}, expected {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+async fn check_owner_replacement(cluster: &Cluster, round: usize, heard_again: bool) {
+    let mut expected = seed_recovery_rows(cluster, 20).await;
+    check_recovery_copies(cluster, &expected).await;
     for _ in 0..2 {
         cluster.sups[0].broadcast_heartbeat_once().await;
     }
@@ -759,32 +918,49 @@ async fn check_owner_replacement(cluster: &Cluster, round: usize, heard_again: b
     tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 1_000)).await;
     let mut acks = cluster.sups[0].broadcast_heartbeat_once().await;
     for id in 21..=25 {
-        if cluster.insert(id).await.is_ok() {
-            confirmed.insert(id);
+        let value = id * 10;
+        let sql = format!("INSERT INTO {TABLE} (id, value) VALUES ({id}, {value})");
+        if recovery_write(cluster, sql).await {
+            expected.insert(id, value);
         }
     }
     if heard_again {
         acks = cluster.sups[0].broadcast_heartbeat_once().await;
     }
-    println!("ROUND {round} heard_again={heard_again} acks={acks} confirmed={confirmed:?}");
-    let (owner, epoch) = wait_for_takeover(cluster).await;
-    let at_once = cluster.missing(&confirmed);
+    println!(
+        "ROUND {round} heard_again={heard_again} heartbeat_acks={acks} late_confirmed={} expected={expected:?}",
+        expected.len() - 20
+    );
+    let takeover = wait_for_takeover(cluster).await;
+    let node = NODES
+        .iter()
+        .position(|name| *name == takeover.0.as_str())
+        .unwrap();
+    let before = cluster.owner_known_to(node);
+    let served = tokio::time::timeout(
+        Duration::from_secs(10),
+        check_recovery_read(cluster, node, &expected),
+    )
+    .await
+    .expect("owner read timed out before reconnection");
+    println!("owner={takeover:?} served_before_reconnection={served}");
+    if served {
+        assert_eq!(
+            before, takeover,
+            "read started before the owner applied takeover"
+        );
+        assert_eq!(cluster.owner_known_to(node), takeover);
+    }
 
     cluster.heartbeats.release();
     cluster.writes.release();
     cluster.start_loops();
-    let settled = cluster.settle().await;
-    let missing = cluster.missing(&confirmed);
-    println!(
-        "ROUND {round} heard_again={heard_again} owner={owner} epoch={epoch} confirmed={} \
-         missing_at_once={at_once:?} settled={settled} missing={missing:?}",
-        confirmed.len(),
-    );
-    assert!(settled, "the three nodes did not settle");
-    assert!(
-        missing.iter().all(Vec::is_empty),
-        "missing IDs: {missing:?}"
-    );
+    first_recovery_read(cluster, node, &expected).await;
+    assert_eq!(cluster.owner_known_to(node), takeover);
+    check_recovery_copies(cluster, &expected).await;
+    assert_eq!(cluster.owner_known_to(node), takeover);
+    first_recovery_read(cluster, node, &expected).await;
+    assert_eq!(cluster.owner_known_to(node), takeover);
 }
 
 async fn owner_replaced_after_a_write(heard_again: bool) {
@@ -1739,7 +1915,8 @@ async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
 
     let mut cluster = Cluster::start_with(None, &["n1", "n2"], Some(3)).await;
     cluster.log_the_table().await;
-    cluster.insert(1).await.unwrap();
+    let expected = seed_recovery_rows(&cluster, 1).await;
+    check_recovery_copies(&cluster, &expected).await;
     cluster.stop_nodes(&[0]).await;
     cluster.change_disk(0, None);
     // serve_on starts a heartbeat before its first sleep. Hold both directions.
@@ -1764,7 +1941,9 @@ async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
         ready: coord.ready_to_route(),
     };
     let before = observe();
-    let read = cluster.read_at(0).await;
+    let read = tokio::time::timeout(Duration::from_secs(10), cluster.client_read(0, "id, value"))
+        .await
+        .expect("isolated read timed out");
     let after = observe();
     println!(
         "isolated first server initial_lease={initial_lease} before={before:?} \
@@ -1808,17 +1987,17 @@ async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     cluster.heal();
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        match cluster.read_at(0).await {
-            Ok(rows) => {
-                assert_eq!(rows, BTreeSet::from([1]));
-                break;
-            }
-            Err(error) => assert!(Instant::now() < until, "recovery stayed closed: {error}"),
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    first_recovery_read(&cluster, 0, &expected).await;
+    let placement = cluster.owner_known_to(0);
+    let owner = cluster.holders_known_to(0)[0];
+    if owner != 0 {
+        assert_eq!(cluster.owner_known_to(owner), placement);
+        first_recovery_read(&cluster, owner, &expected).await;
     }
+    assert_eq!(cluster.owner_known_to(owner), placement);
+    check_recovery_copies(&cluster, &expected).await;
+    first_recovery_read(&cluster, owner, &expected).await;
+    assert_eq!(cluster.owner_known_to(owner), placement);
     cluster.stop().await;
 }
 
