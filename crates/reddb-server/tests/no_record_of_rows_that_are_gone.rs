@@ -61,11 +61,13 @@ fn a_commit_leaves_no_record_of_rows_that_are_gone() {
                 for sql in change {
                     on(&runtime, 2, sql);
                 }
-                on(&runtime, 1, "COMMIT");
+                // The COMMIT of an UPDATE can be refused: another client removed its row.
+                set_current_connection_id(1);
+                let committed = runtime.execute_query("COMMIT").is_ok();
                 let found = files_have_the_mark(directory.path());
-                println!("RESULT RECORD primary {primary}, {change:?}, {write}: {found}");
+                println!("RESULT RECORD primary {primary}, {change:?}, {write}: committed {committed}, {found}");
                 // Without a change the row is there, so the search works.
-                if found != change.is_empty() {
+                if found != change.is_empty() || (found && !committed) {
                     wrong.push(format!("primary {primary}, {change:?}, {write}: {found}"));
                 }
             }
