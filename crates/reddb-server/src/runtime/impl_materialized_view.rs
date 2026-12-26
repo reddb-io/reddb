@@ -1535,10 +1535,12 @@ mod universal_ttl_tests {
                 .enable_all()
                 .build()
                 .unwrap();
+            eprintln!("graph TTL {fault}: attach begin");
             coordinator
                 .attach_runtime(rt.clone(), executor.handle().clone())
                 .unwrap();
             assert!(rt.cluster_coordinator().is_some());
+            eprintln!("graph TTL {fault}: attach end");
             executor
         });
         let point_failure = slot == 1;
@@ -1582,7 +1584,9 @@ mod universal_ttl_tests {
 
         let wal = store.durable_commit_seq();
         let cdc = rt.cdc_current_lsn();
+        eprintln!("graph TTL {fault}: injected failure begin");
         assert_eq!(rt.sweep_individual_ttl_tick_at(16, deadline), 0, "{fault}");
+        eprintln!("graph TTL {fault}: injected failure end");
         assert!(
             !source.armed.load(Ordering::SeqCst),
             "candidate was never read"
@@ -1621,7 +1625,9 @@ mod universal_ttl_tests {
         let mut stale = scheduled.clone();
         stale.push((deadline, missing));
         manager.restore_metadata_expiry_projection(&stale, true);
+        eprintln!("graph TTL {fault}: retry begin");
         assert_eq!(rt.sweep_individual_ttl_tick_at(16, deadline), 4, "{fault}");
+        eprintln!("graph TTL {fault}: retry end");
         let survivors = [before[2].clone(), before[3].clone(), before[5].clone()];
         assert_eq!(graph(), survivors, "{fault}");
         let retried = rt.inner.retention_sweeper.read().get("social");
@@ -1629,7 +1635,9 @@ mod universal_ttl_tests {
         assert_eq!(retried.ttl_rows_swept_total, 4, "{fault}");
         let wal = store.durable_commit_seq();
         let cdc = rt.cdc_current_lsn();
+        eprintln!("graph TTL {fault}: repeat begin");
         assert_eq!(rt.sweep_individual_ttl_tick_at(16, deadline), 0, "{fault}");
+        eprintln!("graph TTL {fault}: repeat end");
         assert_eq!(store.durable_commit_seq(), wal, "{fault}");
         assert_eq!(rt.cdc_current_lsn(), cdc, "{fault}");
         assert_eq!(graph(), survivors, "{fault}");
@@ -1638,7 +1646,9 @@ mod universal_ttl_tests {
         assert_eq!(repeated.ttl_rows_swept_total, 4, "{fault}");
         #[cfg(not(target_family = "wasm"))]
         if clustered {
+            eprintln!("graph TTL {fault}: detach begin");
             rt.detach_cluster_coordinator();
+            eprintln!("graph TTL {fault}: detach end");
         }
     }
 
