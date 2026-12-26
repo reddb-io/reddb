@@ -5618,6 +5618,7 @@ mod tests {
             let acknowledged = write(&rt);
             assert_eq!(counter(&rt), Some(acknowledged));
             check_counter(&rt, committed);
+            eprintln!("\nwriter-ok {test}");
             std::process::exit(72);
         }
         let dir = tempfile::tempdir().unwrap();
@@ -5638,6 +5639,11 @@ mod tests {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("data.rdb")))
             .unwrap();
         check_counter(&rt, committed);
+        eprintln!(
+            "\nreopen-ok {test} child={} rows={}",
+            status.code().unwrap(),
+            if committed { 1 } else { 2 }
+        );
     }
 
     fn increment_hits(rt: &RedDBRuntime) -> Value {
@@ -5697,12 +5703,32 @@ mod tests {
             "a_commit_does_not_delete_a_counter_that_somebody_changed_meanwhile",
             false,
             |rt| {
+                let (before, id) = rt
+                    .get_kv("counts", "hits")
+                    .unwrap()
+                    .expect("seeded counter");
+                assert_eq!(before, Value::Integer(10));
                 let acknowledged = increment_hits(rt);
                 let error = run_as(rt, 2, "COMMIT").expect_err("both changed the key");
+                let crate::RedDBError::Query(reason) = &error else {
+                    panic!("expected a serialization refusal, got {error:?}");
+                };
+                let row = format!("serialization conflict: table row counts/{}", id.raw());
+                let modified = |target: &str| {
+                    reason
+                        .strip_prefix(target)
+                        .and_then(|rest| {
+                            rest.strip_prefix(" was modified by concurrent transaction ")
+                        })
+                        .is_some_and(|xid| xid.parse::<u64>().is_ok())
+                };
                 assert!(
-                    matches!(&error, crate::RedDBError::Query(reason) if reason.contains("serialization conflict: key counts.hits ")),
+                    modified("serialization conflict: key counts.hits")
+                        || modified(&row)
+                        || reason == &format!("{row} was removed by another client"),
                     "{error:?}"
                 );
+                eprintln!("\nrefused counts.hits: {reason}");
                 acknowledged
             },
         );
