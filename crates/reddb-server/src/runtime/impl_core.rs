@@ -2163,6 +2163,8 @@ impl RedDBRuntime {
                         let touched_keys = self
                             .take_touched_keys(conn_id)
                             .filter(|_| self.current_xid().is_some());
+                        #[cfg(test)]
+                        super::foreign_key::reached(super::foreign_key::PausePoint::Taken);
                         let written_keys = self.lock_written_keys(conn_id);
                         #[cfg(test)]
                         super::foreign_key::reached(super::foreign_key::PausePoint::BeforeFence);

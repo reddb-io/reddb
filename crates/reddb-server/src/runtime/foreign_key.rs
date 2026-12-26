@@ -26,6 +26,8 @@ pub(super) enum PausePoint {
     /// No foreign key has refused the change of a statement, because none
     /// refers to its table. The change is not visible yet.
     Unreferenced,
+    /// `COMMIT` has taken the keys that its transaction kept.
+    Taken,
     /// `COMMIT` has begun and doesn't hold the publication fence yet.
     BeforeFence,
     /// The keys are checked and the fence is still held.
