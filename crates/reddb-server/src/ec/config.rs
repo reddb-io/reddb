@@ -220,8 +220,13 @@ impl EcRegistry {
                 if let Some(mode) = setting("mode").and_then(Value::as_text) {
                     config.mode = EcMode::from_str(mode);
                 }
-                if let Some(Value::Integer(seconds)) = setting("interval_secs") {
-                    config.consolidation_interval_secs = *seconds as u64;
+                let interval = match setting("interval_secs") {
+                    Some(Value::UnsignedInteger(n)) => Some(*n),
+                    Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+                    _ => None,
+                };
+                if let Some(seconds) = interval.filter(|n| *n > 0) {
+                    config.consolidation_interval_secs = seconds;
                 }
                 fields.insert((collection.to_owned(), field.to_owned()), config);
             }

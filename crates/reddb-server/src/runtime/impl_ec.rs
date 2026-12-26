@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn counters_restart_with_their_settings_and_apply_each_amount_once() {
-        for saved in [false, true] {
+        for saved in [true, false] {
             let dir = tempfile::tempdir().expect("directory");
             let options = RedDBOptions::persistent(dir.path().join("counters.rdb"))
                 .with_bounded_disk_residency(true)
@@ -225,6 +225,13 @@ mod tests {
             ] {
                 rt.execute_query(sql).expect(sql);
             }
+            rt.db()
+                .store()
+                .try_set_config_tree(
+                    "ec.wallets.balance.interval_secs",
+                    &crate::serde_json::Value::Integer(120),
+                )
+                .expect("signed interval");
             if saved {
                 rt.checkpoint().expect("save settings");
                 assert!(rt
@@ -237,8 +244,11 @@ mod tests {
             drop(rt);
             let rt = open();
             let registry = &rt.inner.ec_registry;
-            let balance = registry.get("wallets", "balance").expect("balance");
+            let balance = registry
+                .get("wallets", "balance")
+                .expect("missing counter field after restart");
             assert_eq!(balance.mode, EcMode::Sync);
+            assert_eq!(balance.consolidation_interval_secs, 120);
             let peak = registry.get("wallets", "peak").expect("peak");
             assert_eq!(peak.mode, EcMode::Async);
             assert_eq!(peak.reducer, EcReducer::Max);
