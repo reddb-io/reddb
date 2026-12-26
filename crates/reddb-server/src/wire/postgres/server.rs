@@ -4007,9 +4007,7 @@ where
 
     // A NULL cell carries no type. The type of a column fits all its other
     // cells: a client reads each of them with the type that is announced here.
-    // The first cell tells it for a declared column of a table. In a short
-    // answer the others cost less than to find out which columns those are.
-    let declared = if result.records.len() > 64 {
+    let declared = if result.records.len() > 1 {
         execute_with_pg_auth_context(catalog.1, || {
             super::returning::declared_labels(catalog.0, &response.query)
         })
