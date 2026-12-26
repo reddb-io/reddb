@@ -1,24 +1,17 @@
 //! The tags of a series by its number.
 //!
 //! A stored point keeps the number of its series, and the list of series has
-//! the tags. That list has no index by number, so its rows are kept here once
-//! they were read. Walking it for each point made a dashboard query over some
-//! ten thousand points take minutes.
+//! the tags. That list has no index by number, so one walk notes where the row
+//! of each series is, and keeps the tags. Walking it for each point made a
+//! dashboard query over some ten thousand points take minutes.
 use super::*;
 use crate::storage::unified::UnifiedStore;
 use crate::storage::SegmentManager;
-use std::collections::{BTreeMap, VecDeque};
 
 type Tags = HashMap<String, String>;
 
-/// Series are read in groups of numbers that follow each other. Points that
-/// are close in time mostly have series that are close too.
-#[cfg(not(test))]
-const GROUP: u64 = 16 * 1024;
-#[cfg(test)]
-const GROUP: u64 = 64;
-
-/// With more series than this in memory, the group read first goes.
+/// The tags of so many series stay in memory. The other ones are read by the
+/// place of their row, which costs one point read and no walk.
 #[cfg(not(test))]
 const KEPT_SERIES_MAX: usize = 128 * 1024;
 #[cfg(test)]
@@ -44,36 +37,36 @@ fn stamp_of(manager: &Arc<SegmentManager>) -> Stamp {
 #[derive(Default)]
 pub(crate) struct SeriesTags {
     stamp: Stamp,
-    collections: HashMap<String, BTreeMap<u64, HashMap<u64, Tags>>>,
-    /// The groups in the order in which they were read.
-    order: VecDeque<(String, u64)>,
+    collections: HashMap<String, SeriesOfCollection>,
+    /// The number of tags in all collections.
     kept: usize,
 }
 
-impl SeriesTags {
-    /// `None` if the group of this series was not read yet.
-    fn group(&self, collection: &str, series_id: u64) -> Option<&HashMap<u64, Tags>> {
-        self.collections.get(collection)?.get(&(series_id / GROUP))
-    }
+#[derive(Default)]
+struct SeriesOfCollection {
+    /// Every series and the row with its tags, in the order of the numbers.
+    places: Vec<(u64, EntityId)>,
+    tags: HashMap<u64, Tags>,
+}
 
-    fn keep(&mut self, collection: &str, number: u64, group: HashMap<u64, Tags>) {
-        while self.kept + group.len() > KEPT_SERIES_MAX {
-            let Some((collection, number)) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(groups) = self.collections.get_mut(&collection) {
-                self.kept -= groups.remove(&number).map_or(0, |group| group.len());
-                if groups.is_empty() {
-                    self.collections.remove(&collection);
-                }
+impl SeriesOfCollection {
+    fn place(&self, series_id: u64) -> Option<EntityId> {
+        let at = self.places.binary_search_by_key(&series_id, |(id, _)| *id);
+        at.ok().map(|at| self.places[at].1)
+    }
+}
+
+impl SeriesTags {
+    fn keep(&mut self, collection: &str, series_id: u64, tags: Tags) {
+        if self.kept >= KEPT_SERIES_MAX {
+            for series in self.collections.values_mut() {
+                series.tags = HashMap::new();
             }
+            self.kept = 0;
         }
-        self.kept += group.len();
-        self.order.push_back((collection.to_string(), number));
-        self.collections
-            .entry(collection.to_string())
-            .or_default()
-            .insert(number, group);
+        if let Some(series) = self.collections.get_mut(collection) {
+            self.kept += usize::from(series.tags.insert(series_id, tags).is_none());
+        }
     }
 }
 
@@ -85,57 +78,87 @@ pub(crate) fn kept_series_tags(
     series_id: u64,
 ) -> Option<Tags> {
     let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
-    {
+    let known = {
         let kept = store.timeseries_series_tags.read();
-        if kept.stamp == stamp_of(&manager) {
-            if let Some(group) = kept.group(collection, series_id) {
-                return group.get(&series_id).cloned();
-            }
+        let current = kept.stamp == stamp_of(&manager);
+        match kept.collections.get(collection).filter(|_| current) {
+            Some(series) => match series.tags.get(&series_id) {
+                Some(tags) => return Some(tags.clone()),
+                None => Some((kept.stamp.clone(), series.place(series_id)?)),
+            },
+            None => None,
         }
-    }
+    };
+    let (stamp, place) = match known {
+        Some(known) => known,
+        None => {
+            let mut kept = store.timeseries_series_tags.write();
+            // Sampled before the walk: a series that comes during it changes
+            // the stamp.
+            let stamp = stamp_of(&manager);
+            if kept.stamp != stamp {
+                *kept = SeriesTags {
+                    stamp: stamp.clone(),
+                    ..SeriesTags::default()
+                };
+            }
+            if !kept.collections.contains_key(collection) {
+                let room = KEPT_SERIES_MAX.saturating_sub(kept.kept);
+                let series = read_list(&manager, collection, room)?;
+                kept.kept += series.tags.len();
+                kept.collections.insert(collection.to_string(), series);
+            }
+            let series = kept.collections.get(collection)?;
+            if let Some(tags) = series.tags.get(&series_id) {
+                return Some(tags.clone());
+            }
+            (stamp, series.place(series_id)?)
+        }
+    };
+    // Without a lock, so that other queries don't wait for the disk.
+    let entity = manager.try_get(place, usize::MAX).ok()??;
+    let tags = tags_of(entity.data.as_row()?)?;
     let mut kept = store.timeseries_series_tags.write();
-    // Sampled before the walk: a series that comes during it changes the stamp.
-    let stamp = stamp_of(&manager);
-    if kept.stamp != stamp {
-        *kept = SeriesTags {
-            stamp,
-            ..SeriesTags::default()
-        };
+    if kept.stamp == stamp {
+        kept.keep(collection, series_id, tags.clone());
     }
-    if kept.group(collection, series_id).is_none() {
-        let number = series_id / GROUP;
-        let group = read_group(&manager, collection, number)?;
-        kept.keep(collection, number, group);
-    }
-    kept.group(collection, series_id)?.get(&series_id).cloned()
+    Some(tags)
 }
 
-fn read_group(
+fn tags_of(row: &crate::storage::RowData) -> Option<Tags> {
+    row.get_field("tags").and_then(encoded_tags_from_value)
+}
+
+/// The places of all series of a collection, and the tags of `room` of them.
+fn read_list(
     manager: &SegmentManager,
     collection: &str,
-    number: u64,
-) -> Option<HashMap<u64, Tags>> {
+    room: usize,
+) -> Option<SeriesOfCollection> {
     #[cfg(test)]
     WALKS.with(|walks| walks.set(walks.get() + 1));
-    let mut group = HashMap::new();
+    let mut series = SeriesOfCollection::default();
     manager
         .try_for_each_entity(usize::MAX, |entity| {
             let Some(row) = entity.data.as_row() else {
                 return true;
             };
-            let Some(series_id) = row_u64(row, "series_id").filter(|id| id / GROUP == number)
-            else {
-                return true;
-            };
             if row_text(row, "collection") == Some(collection) {
-                if let Some(tags) = row.get_field("tags").and_then(encoded_tags_from_value) {
-                    group.entry(series_id).or_insert(tags);
+                if let Some(series_id) = row_u64(row, "series_id") {
+                    series.places.push((series_id, entity.id));
+                    if series.tags.len() < room {
+                        if let Some(tags) = tags_of(row) {
+                            series.tags.insert(series_id, tags);
+                        }
+                    }
                 }
             }
             true
         })
         .ok()?;
-    Some(group)
+    series.places.sort_unstable();
+    series.places.dedup_by_key(|(series_id, _)| *series_id);
+    Some(series)
 }
 
 /// The list before a new series is added to it. The caller holds
@@ -158,23 +181,20 @@ impl<'a> NewSeries<'a> {
 
     /// What is kept stays right with the new series in it. Without this, each
     /// new series would make the queries that run read the list again.
-    pub(super) fn added(self, collection: &str, series_id: u64, tags: &Tags) {
+    pub(super) fn added(self, collection: &str, series_id: u64, place: EntityId, tags: &Tags) {
         let mut kept = self.store.timeseries_series_tags.write();
         if kept.stamp != self.before {
             return;
         }
         kept.stamp = stamp_of(self.manager);
-        let kept = &mut *kept;
-        if let Some(group) = kept
-            .collections
-            .get_mut(collection)
-            .and_then(|groups| groups.get_mut(&(series_id / GROUP)))
-        {
-            // As it is read from the list, where the tags are stored as JSON.
-            let tags = encoded_tags_from_value(&encoded_timeseries_tags_value(tags));
-            if let Some(tags) = tags {
-                kept.kept += usize::from(group.insert(series_id, tags).is_none());
-            }
+        let Some(series) = kept.collections.get_mut(collection) else {
+            return;
+        };
+        let at = series.places.partition_point(|(id, _)| *id < series_id);
+        series.places.insert(at, (series_id, place));
+        // As it is read from the list, where the tags are stored as JSON.
+        if let Some(tags) = encoded_tags_from_value(&encoded_timeseries_tags_value(tags)) {
+            kept.keep(collection, series_id, tags);
         }
     }
 }
@@ -257,9 +277,9 @@ mod tests {
         .expect("open")
     }
 
-    /// 2,000 points of 400 series, seven groups: more than are kept.
+    /// 2,000 points of 400 series: more than are kept.
     #[test]
-    fn a_query_walks_the_list_of_series_a_few_times_and_not_for_every_point() {
+    fn a_query_walks_the_list_of_series_once_and_not_for_every_point() {
         for on_disk in [false, true] {
             let directory = tempfile::tempdir().expect("directory");
             let mut runtime = open(&directory, on_disk);
@@ -276,11 +296,11 @@ mod tests {
                 }
                 let (rows, walks) = ask(&runtime, &dashboard("seen"));
                 check(&rows, 2_000, "s");
-                assert!(walks <= 21, "{state}, on disk {on_disk}: {walks} walks");
+                assert!(walks <= 1, "{state}, on disk {on_disk}: {walks} walks");
                 let one = "SELECT value AS people, tags FROM seen WHERE tags.session_id = 's7'";
                 let (rows, walks) = ask(&runtime, one);
                 assert_eq!(rows.len(), 5, "{state}");
-                assert!(walks <= 3, "{state}, on disk {on_disk}: {walks} walks");
+                assert!(walks == 0, "{state}, on disk {on_disk}: {walks} walks");
                 let store = runtime.db().store();
                 let list = store.get_collection(TIMESERIES_SERIES_COLLECTION);
                 let saved = on_disk && state != "new";
@@ -290,7 +310,7 @@ mod tests {
             add(&runtime, "seen", 2_000..2_100, "s");
             let (rows, walks) = ask(&runtime, &dashboard("seen"));
             check(&rows, 2_100, "s");
-            assert!(walks <= 21, "more points, on disk {on_disk}: {walks} walks");
+            assert!(walks <= 1, "more points, on disk {on_disk}: {walks} walks");
         }
     }
 

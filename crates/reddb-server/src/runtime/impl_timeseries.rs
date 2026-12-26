@@ -1222,7 +1222,7 @@ pub(crate) fn intern_timeseries_series(
     fields.insert("tags".to_string(), encoded_timeseries_tags_value(tags));
 
     let new_series = series_tags::NewSeries::before(store, &manager);
-    store
+    let place = store
         .insert_auto(
             TIMESERIES_SERIES_COLLECTION,
             UnifiedEntity::new(
@@ -1239,7 +1239,7 @@ pub(crate) fn intern_timeseries_series(
             ),
         )
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    new_series.added(collection, series_id, tags);
+    new_series.added(collection, series_id, place, tags);
 
     // Update cache in-place and advance its stamp to match the post-insert
     // state so the very next point hits the O(1) read-lock fast path.
