@@ -2852,14 +2852,20 @@ impl RedDBRuntime {
     ) -> bool {
         use super::query_exec::{ColumnHolds, EqualKeys};
         let own = encode_stack_hash_key(raw_param);
+        let index_store = self.index_store_ref();
+        let same_index = index_store.hash.topology_generation() == plan.hash_index_gen;
         let has_entry = |key: &[u8]| {
-            own.as_ref().is_none_or(|own| own.as_bytes() != key)
-                && self.index_store_ref().hash.entries_at_most(
-                    &plan.table,
-                    &plan.hash_index_name,
-                    key,
-                    1,
-                ) != Some(0)
+            if own.as_ref().is_some_and(|own| own.as_bytes() == key) {
+                return false;
+            }
+            let entries = if same_index {
+                plan.hash_index.entries_at_most(key, 1)
+            } else {
+                index_store
+                    .hash
+                    .entries_at_most(&plan.table, &plan.hash_index_name, key, 1)
+            };
+            entries != Some(0)
         };
         match raw_param {
             Value::Boolean(true) => has_entry(b"true"),
