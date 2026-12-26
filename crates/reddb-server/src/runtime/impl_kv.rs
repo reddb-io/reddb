@@ -918,6 +918,11 @@ impl<'a> KvAtomicOps<'a> {
         if let Some(_guard) = rmw_lock.try_lock() {
             return self.incr_locked(model, collection, key, by, ttl_ms);
         }
+        #[cfg(test)]
+        self.runtime.index_store_ref().mutation_test_hook(
+            collection,
+            crate::runtime::MutationTestPhase::CounterKeyContended,
+        );
         if model == crate::catalog::CollectionModel::KV {
             if let Some(result) = super::kv_counter_queue::increment(
                 self.runtime,
@@ -5552,11 +5557,15 @@ mod tests {
         );
     }
 
-    fn run_as(rt: &RedDBRuntime, connection: u64, sql: &str) -> Result<(), String> {
+    fn run_as(
+        rt: &RedDBRuntime,
+        connection: u64,
+        sql: &str,
+    ) -> crate::RedDBResult<crate::runtime::RuntimeQueryResult> {
         crate::runtime::mvcc::set_current_connection_id(connection);
         let result = rt.execute_query(sql);
         crate::runtime::mvcc::clear_current_connection_id();
-        result.map(drop).map_err(|error| error.to_string())
+        result
     }
 
     fn counter(rt: &RedDBRuntime) -> Option<Value> {
@@ -5565,18 +5574,87 @@ mod tests {
             .expect("counter")
     }
 
-    /// A counter at 10, and a transaction of connection 2 that deleted it.
     fn with_deleted_counter(directory: &std::path::Path) -> RedDBRuntime {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(directory.join("data.rdb")))
             .expect("runtime");
-        for sql in ["CREATE KV counts", "KV PUT counts.hits = 10"] {
+        for sql in [
+            "CREATE KV counts",
+            "KV PUT counts.hits = 10",
+            "KV PUT counts.gone = 42",
+        ] {
             run_as(&rt, 1, sql).expect(sql);
         }
-        for sql in ["BEGIN", "KV DELETE counts.hits"] {
-            run_as(&rt, 2, sql).expect(sql);
+        run_as(&rt, 2, "BEGIN").unwrap();
+        for key in ["hits", "gone"] {
+            let deleted = run_as(&rt, 2, &format!("KV DELETE counts.{key}")).unwrap();
+            assert_eq!(deleted.affected_rows, 1);
+            assert_eq!(deleted.result.records.len(), 1);
+            let row = &deleted.result.records[0];
+            assert_eq!(row.get("ok"), Some(&Value::Boolean(true)));
+            assert_eq!(row.get("collection"), Some(&Value::text("counts")));
+            assert_eq!(row.get("key"), Some(&Value::text(key)));
+            assert_eq!(row.get("deleted"), Some(&Value::Boolean(true)));
         }
         assert_eq!(counter(&rt), Some(Value::Integer(10)));
         rt
+    }
+
+    fn check_counter(rt: &RedDBRuntime, committed: bool) {
+        let value = Value::Integer(if committed { 1 } else { 11 });
+        let mut expected = Vec::new();
+        if !committed {
+            expected.push(("gone".to_owned(), Value::Integer(42)));
+        }
+        expected.push(("hits".to_owned(), value.clone()));
+        assert_eq!(counter(rt), Some(value));
+        assert_eq!(b83_kv_list_pairs(rt, "counts"), expected);
+        assert_eq!(b83_sql_select_pairs(rt, "counts"), expected);
+    }
+
+    fn reopen_counter(test: &str, committed: bool, write: impl FnOnce(&RedDBRuntime) -> Value) {
+        const CHILD: &str = "REDDB_TEST_COUNTER_COMMIT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let rt = with_deleted_counter(std::path::Path::new(&dir));
+            let acknowledged = write(&rt);
+            assert_eq!(counter(&rt), Some(acknowledged));
+            check_counter(&rt, committed);
+            eprintln!("\nwriter-ok {test}");
+            std::process::exit(72);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("runtime::impl_kv::tests::{test}"),
+                "--nocapture",
+            ])
+            .env(CHILD, dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(72),
+            "missing client reply or live comparison"
+        );
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("data.rdb")))
+            .unwrap();
+        check_counter(&rt, committed);
+        eprintln!(
+            "\nreopen-ok {test} child={} rows={}",
+            status.code().unwrap(),
+            if committed { 1 } else { 2 }
+        );
+    }
+
+    fn increment_hits(rt: &RedDBRuntime) -> Value {
+        let answer = run_as(rt, 3, "KV INCR counts.hits").unwrap();
+        assert_eq!(answer.affected_rows, 1);
+        assert_eq!(answer.result.records.len(), 1);
+        let row = &answer.result.records[0];
+        assert_eq!(row.get("ok"), Some(&Value::Boolean(true)));
+        assert_eq!(row.get("collection"), Some(&Value::text("counts")));
+        assert_eq!(row.get("key"), Some(&Value::text("hits")));
+        row.get("value").unwrap().clone()
     }
 
     #[test]
@@ -5584,41 +5662,76 @@ mod tests {
         use std::sync::mpsc::channel;
         use std::time::Duration;
         const LONG: Duration = Duration::from_secs(30);
-        let directory = tempfile::tempdir().expect("directory");
-        let rt = with_deleted_counter(directory.path());
-        let (logged, in_log) = channel();
-        let (go_on, wait) = channel::<()>();
-        let hook = parking_lot::Mutex::new((logged, wait));
-        rt.index_store_ref()
-            .set_mutation_test_hook(Some(std::sync::Arc::new(move |_, phase| {
-                if phase == crate::runtime::MutationTestPhase::TransactionWalCommitted {
-                    let hook = hook.lock();
-                    let _ = hook.0.send(());
-                    let _ = hook.1.recv_timeout(LONG);
-                }
-            })));
-        std::thread::scope(|scope| {
-            let commit = scope.spawn(|| run_as(&rt, 2, "COMMIT"));
-            in_log.recv_timeout(LONG).expect("the COMMIT is in the log");
-            let increment = scope.spawn(|| run_as(&rt, 3, "KV INCR counts.hits"));
-            // Enough for it to get as far as it can.
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(!increment.is_finished(), "it did not wait");
-            go_on.send(()).expect("go on");
-            commit.join().expect("COMMIT").expect("deleted");
-            increment.join().expect("INCR").expect("counted");
-        });
-        assert_eq!(counter(&rt), Some(Value::Integer(1)));
+        reopen_counter(
+            "a_counter_does_not_go_on_from_a_value_that_a_commit_deletes",
+            true,
+            |rt| {
+                let (logged, in_log) = channel();
+                let (contended, blocked) = channel();
+                let (go_on, wait) = channel::<()>();
+                let hook = parking_lot::Mutex::new(Some(wait));
+                rt.index_store_ref()
+                    .set_mutation_test_hook(Some(std::sync::Arc::new(move |collection, phase| {
+                        use crate::runtime::MutationTestPhase;
+                        if phase == MutationTestPhase::TransactionWalCommitted {
+                            let wait = hook.lock().take().unwrap();
+                            logged.send(()).unwrap();
+                            wait.recv_timeout(LONG).expect("resume commit");
+                        } else if collection == "counts"
+                            && phase == MutationTestPhase::CounterKeyContended
+                        {
+                            contended.send(()).unwrap();
+                        }
+                    })));
+                std::thread::scope(|scope| {
+                    let commit = scope.spawn(|| run_as(rt, 2, "COMMIT"));
+                    in_log.recv_timeout(LONG).expect("the COMMIT is in the log");
+                    let increment = scope.spawn(|| increment_hits(rt));
+                    let collision = blocked.recv_timeout(Duration::from_secs(10));
+                    go_on.send(()).expect("go on");
+                    collision.expect("INCR must contend on the key");
+                    commit.join().expect("COMMIT").expect("deleted");
+                    increment.join().expect("INCR")
+                })
+            },
+        );
     }
 
     #[test]
     fn a_commit_does_not_delete_a_counter_that_somebody_changed_meanwhile() {
-        let directory = tempfile::tempdir().expect("directory");
-        let rt = with_deleted_counter(directory.path());
-        run_as(&rt, 3, "KV INCR counts.hits").expect("counted");
-        let error = run_as(&rt, 2, "COMMIT").expect_err("both changed the key");
-        assert!(error.contains("serialization conflict"), "{error}");
-        assert_eq!(counter(&rt), Some(Value::Integer(11)));
+        reopen_counter(
+            "a_commit_does_not_delete_a_counter_that_somebody_changed_meanwhile",
+            false,
+            |rt| {
+                let (before, id) = rt
+                    .get_kv("counts", "hits")
+                    .unwrap()
+                    .expect("seeded counter");
+                assert_eq!(before, Value::Integer(10));
+                let acknowledged = increment_hits(rt);
+                let error = run_as(rt, 2, "COMMIT").expect_err("both changed the key");
+                let crate::RedDBError::Query(reason) = &error else {
+                    panic!("expected a serialization refusal, got {error:?}");
+                };
+                let row = format!("serialization conflict: table row counts/{}", id.raw());
+                let modified = |target: &str| {
+                    reason
+                        .strip_prefix(target)
+                        .and_then(|rest| {
+                            rest.strip_prefix(" was modified by concurrent transaction ")
+                        })
+                        .is_some_and(|xid| xid.parse::<u64>().is_ok())
+                };
+                assert!(
+                    modified("serialization conflict: key counts.hits")
+                        || modified(&row)
+                        || reason == &format!("{row} was removed by another client"),
+                    "{error:?}"
+                );
+                eprintln!("\nrefused counts.hits: {reason}");
+                acknowledged
+            },
+        );
     }
 
     #[test]
