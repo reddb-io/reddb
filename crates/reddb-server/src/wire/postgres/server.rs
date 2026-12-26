@@ -26,6 +26,7 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::RedDBRuntime;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
+use crate::wire::read_ahead::SharedStream;
 use reddb_rql::ast::QueryExpr;
 use reddb_types::Value;
 
@@ -502,7 +503,7 @@ async fn handle_connection<S>(
     sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use crate::wire::admission::with_handshake_deadline;
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -602,7 +603,7 @@ async fn serve_session_after_tls<S>(
     binding: Option<&[u8]>,
 ) -> Result<(), PgWireError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     loop {
         match crate::wire::admission::with_handshake_deadline(read_startup(&mut stream)).await?? {
@@ -668,7 +669,7 @@ async fn run_pg_session<S>(
     sessions: Arc<Mutex<Sessions>>,
 ) -> Result<(), PgWireError>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let version = params.version.min(super::protocol::PG_PROTOCOL_V3_2);
     let options: Vec<_> = params
@@ -738,6 +739,8 @@ where
         default_transaction_read_only,
     )?;
     send_startup_ready(&mut stream, &config, &params, &session).await?;
+    let stream = SharedStream::new(stream);
+    session.set_connection(stream.connection());
     use std::future::{poll_fn, Future};
     let mut commands = std::pin::pin!(run_commands(stream, runtime, auth_context, logical_db));
     SESSION

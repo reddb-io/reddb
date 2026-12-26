@@ -23,7 +23,7 @@ struct Budget {
 }
 thread_local! { static CURRENT: Cell<Option<Budget>> = const { Cell::new(None) }; }
 thread_local! {
-    static REQUEST_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static REQUEST_CANCEL: RefCell<Option<Arc<StopFlag>>> = const { RefCell::new(None) };
 }
 thread_local! { static DURABLE_PUBLICATION_DEPTH: Cell<u32> = const { Cell::new(0) }; }
 
@@ -33,7 +33,24 @@ thread_local! { static DURABLE_PUBLICATION_DEPTH: Cell<u32> = const { Cell::new(
 /// when no operator duration limit was configured.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestCancellation {
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<StopFlag>,
+}
+
+#[derive(Debug, Default)]
+struct StopFlag {
+    set: AtomicBool,
+    /// How often a statement looked, on all its threads.
+    #[cfg(test)]
+    looks: AtomicU64,
+}
+
+impl StopFlag {
+    #[inline]
+    fn is_set(&self) -> bool {
+        #[cfg(test)]
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        self.set.load(Ordering::Acquire)
+    }
 }
 
 impl RequestCancellation {
@@ -42,7 +59,12 @@ impl RequestCancellation {
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancelled.set.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn looks(&self) -> u64 {
+        self.cancelled.looks.load(Ordering::Relaxed)
     }
 
     pub(crate) fn install(&self) -> RequestCancellationScope {
@@ -58,7 +80,7 @@ impl RequestCancellation {
 /// Thread-affine guard keeping the shared cancellation allocation installed in
 /// the worker's request context and restoring any enclosing context on drop.
 pub(crate) struct RequestCancellationScope {
-    previous: Option<Arc<AtomicBool>>,
+    previous: Option<Arc<StopFlag>>,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -120,7 +142,7 @@ pub(super) fn request_cancelled() -> bool {
     REQUEST_CANCEL.with(|slot| {
         slot.borrow()
             .as_ref()
-            .is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
+            .is_some_and(|cancelled| cancelled.is_set())
     })
 }
 
@@ -197,12 +219,19 @@ pub(crate) fn active() -> bool {
 /// multi-core / cache-resident execution in server mode.
 #[derive(Clone)]
 pub(crate) struct QueryCancellationHandle {
-    cancelled: Option<Arc<AtomicBool>>,
+    cancelled: Option<Arc<StopFlag>>,
     deadline: Option<(Instant, Duration)>,
 }
 
 impl QueryCancellationHandle {
     pub(crate) fn capture() -> Self {
+        // Like `charge`: a write that has started to publish goes on to its end.
+        if durable_publication_active() {
+            return Self {
+                cancelled: None,
+                deadline: None,
+            };
+        }
         let cancelled = REQUEST_CANCEL.with(|slot| slot.borrow().clone());
         let deadline = CURRENT.with(|slot| {
             slot.get()
@@ -222,7 +251,7 @@ impl QueryCancellationHandle {
     #[inline]
     pub(crate) fn check(&self) -> RedDBResult<()> {
         if let Some(flag) = &self.cancelled {
-            if flag.load(Ordering::Acquire) {
+            if flag.is_set() {
                 return Err(RedDBError::QuotaExceeded(
                     "duration:query_cancelled:request_deadline".to_string(),
                 ));
@@ -241,6 +270,82 @@ impl QueryCancellationHandle {
         Ok(())
     }
 }
+/// Reads that wait in a test until something stops them, by a name in their
+/// text.
+#[cfg(test)]
+pub(crate) mod held_reads {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum State {
+        Running,
+        Stopped,
+        /// The test let it go on.
+        Released,
+        /// Nothing stopped it for a long time.
+        LeftAlone,
+    }
+
+    static STATES: Mutex<Option<HashMap<String, State>>> = Mutex::new(None);
+    const LONGEST: Duration = Duration::from_secs(40);
+
+    fn set(name: &str, state: State) {
+        let mut states = STATES.lock().expect("held reads");
+        states
+            .get_or_insert_with(HashMap::new)
+            .insert(name.to_string(), state);
+    }
+
+    fn get(name: &str) -> Option<State> {
+        let states = STATES.lock().expect("held reads");
+        states.as_ref().and_then(|states| states.get(name).copied())
+    }
+
+    /// `SELECT id AS held_read_x …` waits; other statements go on.
+    pub(crate) fn wait_in(sql: &str) {
+        let Some(at) = sql.find("held_read_") else {
+            return;
+        };
+        let name: String = sql[at..]
+            .chars()
+            .take_while(|letter| letter.is_ascii_alphanumeric() || *letter == '_')
+            .collect();
+        if get(&name).is_some() {
+            return;
+        }
+        set(&name, State::Running);
+        let started = Instant::now();
+        while started.elapsed() < LONGEST {
+            if charge(0).is_err() {
+                return set(&name, State::Stopped);
+            }
+            if get(&name) == Some(State::Released) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        set(&name, State::LeftAlone);
+    }
+
+    pub(crate) fn release(name: &str) {
+        set(name, State::Released);
+    }
+
+    pub(crate) async fn until(name: &str, wanted: State) {
+        let started = Instant::now();
+        while get(name) != Some(wanted) {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{name} is {:?}, not {wanted:?}",
+                get(name)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
 pub(crate) fn is_materialized_read(expr: &reddb_rql::ast::QueryExpr) -> bool {
     use reddb_rql::ast::QueryExpr;
     matches!(

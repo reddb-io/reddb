@@ -4,8 +4,12 @@ pub mod listener;
 pub mod postgres;
 pub mod protocol;
 pub(crate) mod query_direct;
+pub(crate) mod read_ahead;
 pub mod redwire;
 pub mod tls;
+
+#[cfg(test)]
+mod closed_client_tests;
 
 pub use postgres::{start_pg_wire_listener, start_pg_wire_listener_on, PgWireConfig};
 #[cfg(unix)]

@@ -1183,6 +1183,8 @@ impl RedDBRuntime {
         } else {
             None
         };
+        #[cfg(test)]
+        super::query_budget::held_reads::wait_in(query);
 
         let statement = query_expr_name(&expr);
         let result_cache_scopes = query_expr_result_cache_scopes(&expr);
@@ -4261,6 +4263,8 @@ impl RedDBRuntime {
         } else {
             None
         };
+        #[cfg(test)]
+        super::query_budget::held_reads::wait_in(query_str);
         let result = self.dispatch_expr_inner(expr, query_str, mode);
         if is_read {
             super::query_budget::charge(0)?;

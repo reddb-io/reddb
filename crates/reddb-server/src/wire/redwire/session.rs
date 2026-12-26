@@ -25,6 +25,7 @@ use crate::runtime::query_request::{
 use crate::runtime::RedDBRuntime;
 use crate::serde_json::{self, Value as JsonValue};
 use crate::utils::contains_ascii_ci;
+use crate::wire::read_ahead::ReadAhead;
 use reddb_wire::query_with_params::{
     decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_BINARY_RESULTS,
     FEATURE_PARAMS,
@@ -1081,11 +1082,15 @@ fn can_run_redwire_inline_for_runtime(runtime: &RedDBRuntime) -> bool {
     runtime.cluster_coordinator().is_none() && runtime.primary_replication().is_none()
 }
 
+/// Tests use the loop with a task for each direction unless they ask for the
+/// direct one.
+#[cfg(test)]
+tokio::task_local! { pub(crate) static DIRECT_LOOP: bool; }
+
 fn can_run_redwire_inline(runtime: &RedDBRuntime) -> bool {
     #[cfg(test)]
     {
-        let _ = runtime;
-        false
+        can_run_redwire_inline_for_runtime(runtime) && DIRECT_LOOP.try_with(|on| *on) == Ok(true)
     }
     #[cfg(not(test))]
     {
@@ -1148,6 +1153,25 @@ async fn send_execution_error(
         build_error_frame_lossy(correlation_id, &error.client_message()),
     )
     .await
+}
+
+/// Waits for a statement on its own thread. When the client closes the
+/// connection first, the statement is told to stop and then still waited for:
+/// its transaction is rolled back only after it has ended.
+async fn until_done<S, T>(
+    stream: &mut ReadAhead<S>,
+    cancellation: &crate::runtime::query_budget::RequestCancellation,
+    mut statement: tokio::task::JoinHandle<T>,
+) -> Result<T, tokio::task::JoinError>
+where
+    S: AsyncRead + Unpin,
+{
+    tokio::select! {
+        biased;
+        done = &mut statement => return done,
+        () = stream.closed() => cancellation.cancel(),
+    }
+    statement.await
 }
 
 const ACCOUNT_ENDED: &str = "connection closed: the user was removed or changed";
@@ -1221,7 +1245,7 @@ where
     let inline_capable =
         session.browser_login.is_none() && can_run_redwire_inline(runtime.as_ref());
     if inline_capable {
-        let mut direct_stream = tokio::io::BufReader::with_capacity(8192, stream);
+        let mut direct_stream = tokio::io::BufReader::with_capacity(8192, ReadAhead::new(stream));
         let mut direct_send_buf = crate::wire::adaptive_buf::AdaptiveWireSendBuf::new();
         loop {
             // An open transaction holds locks, so it must not outlive its user.
@@ -1386,11 +1410,7 @@ where
                         };
                     let role = session.role;
                     let read_only = session.read_only;
-                    let cancellation = matches!(
-                        frame.kind,
-                        MessageKind::Query | MessageKind::QueryWithParams
-                    )
-                    .then(|| session_cancellation.clone());
+                    let cancellation = session_cancellation.clone();
                     let response = match frame.kind {
                         MessageKind::Query | MessageKind::QueryWithParams => {
                             // Attempt non-blocking microsecond fast point SELECT
@@ -1402,8 +1422,7 @@ where
                             let inline_hit = if redwire_is_fast_point_select(&frame) {
                                 let _watchdog =
                                     fast_watchdog.arm(runtime.execution_queue_timeout());
-                                let _cancellation_scope =
-                                    cancellation.as_ref().map(|c| c.clone().install());
+                                let _cancellation_scope = cancellation.install();
                                 execute_with_redwire_session_context(
                                     &base_op_ctx,
                                     role,
@@ -1423,12 +1442,12 @@ where
                                 let watchdog_c = Arc::clone(&fast_watchdog);
                                 let op_ctx_c = base_op_ctx.clone();
                                 let peer = crate::runtime::execution_context::current_peer_ip();
-                                match tokio::task::spawn_blocking(move || {
+                                let statement = tokio::task::spawn_blocking(move || {
                                     let _permit = permit;
                                     let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
                                     let _watchdog =
                                         watchdog_c.arm(runtime_c.execution_queue_timeout());
-                                    let _cancellation_scope = cancellation.map(|c| c.install());
+                                    let _cancellation_scope = cancellation.install();
                                     let resp = execute_with_redwire_session_context(
                                         &op_ctx_c,
                                         role,
@@ -1450,7 +1469,12 @@ where
                                         },
                                     );
                                     (moved_stmts, resp)
-                                })
+                                });
+                                match until_done(
+                                    direct_stream.get_mut(),
+                                    &session_cancellation,
+                                    statement,
+                                )
                                 .await
                                 {
                                     Ok((returned_stmts, resp)) => {
@@ -1471,15 +1495,20 @@ where
                             let watchdog_c = Arc::clone(&fast_watchdog);
                             let op_ctx_c = base_op_ctx.clone();
                             let peer = crate::runtime::execution_context::current_peer_ip();
-                            match tokio::task::spawn_blocking(move || {
+                            let statement = tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
-                                let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
+                                let _peer =
+                                    crate::runtime::execution_context::RequestPeerGuard::install(
+                                        peer,
+                                    );
                                 let _watchdog = watchdog_c.arm(runtime_c.execution_queue_timeout());
+                                let _cancellation_scope = cancellation.install();
                                 let resp = execute_with_redwire_session_context(
                                     &op_ctx_c,
                                     role,
                                     read_only,
-                                    || match frame.kind {
+                                    || {
+                                        match frame.kind {
                                         MessageKind::QueryBinary => {
                                             match crate::wire::listener::handle_query_binary_or_moved(
                                                 runtime_c.as_ref(),
@@ -1516,10 +1545,16 @@ where
                                             }
                                         }
                                         _ => unreachable!(),
+                                    }
                                     },
                                 );
                                 (moved_stmts, resp)
-                            })
+                            });
+                            match until_done(
+                                direct_stream.get_mut(),
+                                &session_cancellation,
+                                statement,
+                            )
                             .await
                             {
                                 Ok((returned_stmts, resp)) => {
@@ -1558,7 +1593,9 @@ where
                 }
                 _ => {
                     leftover_read_bytes = direct_stream.buffer().to_vec();
-                    stream = direct_stream.into_inner();
+                    let (socket, ahead) = direct_stream.into_inner().into_parts();
+                    leftover_read_bytes.extend_from_slice(&ahead);
+                    stream = socket;
                     pending_first_frame = Some(frame);
                     break;
                 }
@@ -1748,11 +1785,7 @@ where
             let role = session.role;
             let read_only = session.read_only;
             let correlation_id = frame.correlation_id;
-            let cancellation = matches!(
-                frame.kind,
-                MessageKind::Query | MessageKind::QueryWithParams
-            )
-            .then(|| session_cancellation.clone());
+            let cancellation = Some(session_cancellation.clone());
 
             // Fast inline path on multi-threaded Tokio runtimes: avoids the
             // per-query `spawn_blocking` thread hop, `tokio::spawn(enforce_deadline)`

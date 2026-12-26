@@ -6,21 +6,39 @@ use super::protocol::{PgWireError, TransactionStatus, PG_PROTOCOL_V3_2};
 use crate::crypto::{const_time::constant_time_eq, os_random};
 use crate::runtime::query_budget::RequestCancellation;
 use crate::runtime::{execution_context, RedDBRuntime};
+use crate::wire::read_ahead::SharedConnection;
 
 #[derive(Default)]
 pub(super) struct Sessions {
     next_id: u32,
     backends: HashMap<u32, Arc<Backend>>,
+    looking: bool,
 }
 
 #[derive(Default)]
 struct Backend {
     key: Vec<u8>,
-    running: Mutex<Option<RequestCancellation>>,
+    running: Mutex<Option<Running>>,
+    connection: std::sync::OnceLock<Arc<dyn Connection>>,
     tenant: Option<String>,
     listening: Mutex<Listening>,
     signal: Arc<tokio::sync::Notify>,
 }
+
+struct Running {
+    token: RequestCancellation,
+    /// It ran already when the connections were looked at the last time.
+    seen: bool,
+}
+
+/// The socket of a session, looked at while its statement runs.
+pub(super) trait Connection: Send + Sync {
+    fn is_closed(&self) -> bool;
+}
+
+/// How often the connections of running statements are looked at. A statement
+/// blocks the task of its session, which can't notice the end by itself.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(Default)]
 struct Listening {
@@ -55,15 +73,63 @@ pub(super) struct Session {
 
 tokio::task_local! { pub(super) static SESSION: Session; }
 
+impl<S: tokio::io::AsyncRead + Unpin + Send> Connection for SharedConnection<S> {
+    fn is_closed(&self) -> bool {
+        self.closed_now()
+    }
+}
+
 impl Sessions {
     pub fn cancel(&self, pid: u32, key: &[u8]) {
         if let Some(backend) = self.backends.get(&pid) {
             if constant_time_eq(&backend.key, key) {
-                if let Some(request) = &*backend.running.lock().expect("PG query state") {
-                    request.cancel();
+                if let Some(running) = &*backend.running.lock().expect("PG query state") {
+                    running.token.cancel();
                 }
             }
         }
+    }
+
+    /// Stops the statements whose client has closed the connection. Only those
+    /// that ran at the last look too: most end long before that.
+    fn stop_abandoned(&self) {
+        for backend in self.backends.values() {
+            let mut running = backend.running.lock().expect("PG query state");
+            let Some(running) = running.as_mut() else {
+                continue;
+            };
+            if !std::mem::replace(&mut running.seen, true) {
+                continue;
+            }
+            if backend.connection.get().is_some_and(|c| c.is_closed()) {
+                running.token.cancel();
+            }
+        }
+    }
+
+    /// One task for all sessions of a listener, as long as there are any.
+    fn look_at_connections(&mut self, sessions: &Arc<Mutex<Sessions>>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if std::mem::replace(&mut self.looking, true) {
+            return;
+        }
+        let sessions = Arc::downgrade(sessions);
+        handle.spawn(async move {
+            loop {
+                tokio::time::sleep(LOOK_EVERY).await;
+                let Some(sessions) = sessions.upgrade() else {
+                    return;
+                };
+                let mut sessions = sessions.lock().expect("PG session registry");
+                if sessions.backends.is_empty() {
+                    sessions.looking = false;
+                    return;
+                }
+                sessions.stop_abandoned();
+            }
+        });
     }
 }
 
@@ -93,6 +159,7 @@ impl Session {
             }
         };
         state.backends.insert(pid, Arc::clone(&backend));
+        state.look_at_connections(&sessions);
         drop(state);
         Ok(Self {
             sessions,
@@ -219,13 +286,20 @@ impl Session {
         Arc::clone(&self.backend.signal)
     }
 
+    pub fn set_connection(&self, connection: Arc<dyn Connection>) {
+        let _ = self.backend.connection.set(connection);
+    }
+
     pub fn key(&self) -> &[u8] {
         &self.backend.key
     }
 
     pub fn begin(&self) -> RunningQuery {
         let token = RequestCancellation::new();
-        *self.backend.running.lock().expect("PG query state") = Some(token.clone());
+        *self.backend.running.lock().expect("PG query state") = Some(Running {
+            token: token.clone(),
+            seen: false,
+        });
         RunningQuery {
             backend: Arc::clone(&self.backend),
             token,
