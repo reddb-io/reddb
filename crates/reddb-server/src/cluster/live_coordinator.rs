@@ -3233,6 +3233,13 @@ impl LiveClusterCoordinator {
         self.catalog.read().clone()
     }
 
+    /// Why this server takes no rows for its copies now (B-1151).
+    fn no_room_for_copy(&self) -> Option<String> {
+        let runtime = self.runtime_ref().ok()?;
+        let answer = runtime.check_room_for_copy();
+        answer.err().map(|error| error.to_string())
+    }
+
     fn track_write(&self) -> ClusterWrite<'_> {
         self.active_writes.fetch_add(1, Ordering::Relaxed);
         ClusterWrite(&self.active_writes)
@@ -15205,6 +15212,14 @@ impl LiveClusterCoordinator {
         &self,
         req: ClusterRangeBatchRequest,
     ) -> ClusterRangeBatchReply {
+        if let Some(error) = self.no_room_for_copy() {
+            return ClusterRangeBatchReply {
+                accepted: false,
+                range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
+                fenced: false,
+                error,
+            };
+        }
         let _write = self.track_write();
         self.sync_from_supervisor_log();
         let runtime = match self.runtime_ref() {
@@ -15866,6 +15881,16 @@ impl LiveClusterCoordinator {
     ) -> Vec<ClusterRangeStreamAck> {
         if frames.is_empty() {
             return Vec::new();
+        }
+        if let Some(error) = self.no_room_for_copy() {
+            let refuse = |frame: ClusterRangeStreamFrame| ClusterRangeStreamAck {
+                seq: frame.seq,
+                accepted: false,
+                range_applied_lsn: self.local_range_applied_lsn(&frame.collection, frame.range_id),
+                fenced: false,
+                error: error.clone(),
+            };
+            return frames.into_iter().map(refuse).collect();
         }
         let _write = self.track_write();
         self.sync_from_supervisor_log();
@@ -25445,7 +25470,10 @@ mod tests {
     }
 
     fn mirror_replica() -> Arc<LiveClusterCoordinator> {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        mirror_replica_of(RedDBRuntime::in_memory().unwrap())
+    }
+
+    fn mirror_replica_of(rt: RedDBRuntime) -> Arc<LiveClusterCoordinator> {
         rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
             .unwrap();
         let (coord, _, _) = two_mirrored_ranges(rt.clone());
@@ -25870,6 +25898,52 @@ mod tests {
         let ack = ack.join().unwrap();
         assert!(!ack.accepted && !ack.fenced);
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
+    }
+
+    /// B-1151: the owner of the range must not count such a copy.
+    #[test]
+    fn a_copy_without_room_on_its_disk_confirms_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let options = crate::RedDBOptions::persistent(folder.path().join("copy.rdb"))
+            .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+            .unwrap();
+        let peer = mirror_replica_of(RedDBRuntime::with_options(options).unwrap());
+        let store = peer.runtime_ref().unwrap().db().store();
+        let batch = |lsn| mirror_batch(&[mirror_row(lsn, 1)], 1);
+        let frame = |lsn| ClusterRangeStreamFrame {
+            seq: lsn,
+            collection: "kv".into(),
+            range_id: 0,
+            term: 1,
+            ownership_epoch: 1,
+            owner_id: "node-2".into(),
+            change_records_binary: encode_change_batch_binary(&[mirror_row(lsn, 1)]),
+            epoch_first_lsn: 0,
+            previous_epoch: 0,
+        };
+        let first = peer.handle_replicate_range_batch(batch(1));
+        assert!(first.accepted, "{}", first.error);
+
+        store.set_free_disk_for_test(Some(1));
+        let reply = peer.handle_replicate_range_batch(batch(2));
+        assert!(!reply.accepted && !reply.fenced, "{reply:?}");
+        assert!(reply.error.contains("the disk is almost full"), "{reply:?}");
+        assert_eq!(reply.range_applied_lsn, 1);
+        for ack in peer.handle_replicate_range_stream_batch(vec![frame(2), frame(3)]) {
+            assert!(!ack.accepted && !ack.fenced, "{ack:?}");
+            assert_eq!(ack.range_applied_lsn, 1);
+        }
+        assert!(store.get("kv", EntityId::new(2)).is_none());
+        assert_eq!(store.write_failure(), None, "no restart is needed");
+
+        store.set_free_disk_for_test(None);
+        let reply = peer.handle_replicate_range_batch(batch(2));
+        assert!(reply.accepted, "{}", reply.error);
+        let acks = peer.handle_replicate_range_stream_batch(vec![frame(3)]);
+        assert!(acks.iter().all(|ack| ack.accepted), "{acks:?}");
+        for id in 1..=3 {
+            assert!(store.get("kv", EntityId::new(id)).is_some());
+        }
     }
 
     #[test]

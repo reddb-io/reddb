@@ -2423,7 +2423,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropSchema(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+                self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
                 let stored = store.try_get_config(&key)?;
@@ -2486,7 +2486,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropSequence(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+                self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
                 let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let existed = store.get_config(&format!("{base}.start")).is_some();
@@ -2635,7 +2635,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropView(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+                self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
                 // Its rows go too: the locks of their table come before the
                 // store lock.
                 let existed = self.with_locks_of(&q.name, || -> RedDBResult<bool> {

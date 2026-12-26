@@ -240,7 +240,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         let locks = self.locks_to_change(&query.name);
         let _held = locks.lock();
         let store = self.inner.db.snapshot().store();

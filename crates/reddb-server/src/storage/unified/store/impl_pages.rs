@@ -1964,6 +1964,7 @@ impl UnifiedStore {
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
+            disk_room: Default::default(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -2244,6 +2245,7 @@ impl UnifiedStore {
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
+            disk_room: Default::default(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -3752,6 +3754,19 @@ impl UnifiedStore {
             self.full_compact_clean.store(false, Ordering::Release);
         }
         self.ensure_pager_writeback_available()?;
+        // A save that fails in the middle ends all writes until a restart. One in
+        // the middle of the replay keeps the log, so the next start repeats it,
+        // and without a start nobody could delete anything.
+        if truncate_wal {
+            self.check_disk_room_for_save(deferral, |name| match repack_scope {
+                RepackScope::All => Some(true),
+                RepackScope::Collection(target) if target == name => Some(true),
+                // Its copy is on the disk already.
+                _ => prepared
+                    .is_some_and(|copies| copies.get(name).is_some())
+                    .then_some(false),
+            })?;
+        }
         // When invoked directly without a caller-supplied `PreparedPrimary`
         // (for example `store.persist()`) and the caller does not already hold
         // `vault_publication_lock`, run the off-lock staging phase before
@@ -4158,8 +4173,19 @@ impl UnifiedStore {
                     let copy_waits_for_reader = !by_reader
                         && backing_wait()
                             .is_some_and(|wait| manager.reserve_backing(wait).is_none());
-                    if may_defer && (by_reader || copy_waits_for_reader) {
-                        let reason = if copy_waits_for_reader {
+                    // A copy that uses up the disk ends all writes until a
+                    // restart. Without room it waits like one for a reader.
+                    let no_room = deferral == super::checkpoint_delta::ReaderDeferral::Allowed
+                        && self.commit.is_some()
+                        && !by_reader
+                        && !copy_waits_for_reader
+                        && btree_indices
+                            .get(name)
+                            .is_some_and(|tree| !self.disk_has_room_for_copy(name, manager, tree));
+                    if no_room || may_defer && (by_reader || copy_waits_for_reader) {
+                        let reason = if no_room {
+                            "the disk has no room for a copy"
+                        } else if copy_waits_for_reader {
                             "installing a copy would wait for a reader of the base"
                         } else {
                             reason

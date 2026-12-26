@@ -3018,7 +3018,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         crate::runtime::impl_kv::KvAtomicOps::new(self).delete(
             crate::catalog::CollectionModel::KV,
             collection,
@@ -3413,7 +3413,7 @@ impl RedDBRuntime {
         input: DeleteEntityInput,
         reviewed: Option<&crate::storage::UnifiedEntity>,
     ) -> RedDBResult<DeleteEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Delete])?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
