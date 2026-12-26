@@ -148,6 +148,7 @@ impl RedDBRuntime {
         for (key, value) in writes {
             self.authorize_red_config_write(key)?;
             if let Some(value) = value {
+                crate::auth::enforcement_mode::check_setting(key).map_err(RedDBError::Query)?;
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 self.check_backup_setting(key, value)?;
                 if key == super::durability_setting::SETTING {

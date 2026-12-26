@@ -441,11 +441,8 @@ impl RedDB {
         replica_id: &str,
         request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
     ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
-        let endpoint = if primary_addr.starts_with("http") {
-            primary_addr.to_string()
-        } else {
-            format!("http://{primary_addr}")
-        };
+        let endpoint = reddb_wire::grpc_endpoint(primary_addr)
+            .map_err(|message| format!("address of the primary: {message}"))?;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

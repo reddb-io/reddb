@@ -235,6 +235,8 @@ impl RedDBRuntime {
         together: bool,
         refuse: impl FnOnce(&UnifiedStore, &[RowPublication]) -> RedDBResult<Option<T>> + Send + 'static,
     ) -> RedDBResult<Result<StoredQueueRows<'_>, T>> {
+        #[cfg(test)]
+        super::lock_order::before_storing();
         let records = self.queue_records(together);
         rows.records = QueueRecords::log_with_rows(&records);
         let mut announced = Vec::new();

@@ -503,6 +503,7 @@ impl<'a> KvAtomicOps<'a> {
                 let epoch = self.runtime.vcs_writer_epoch(collection)?;
                 let previous_xmax = epoch.map_or(prior.xmax, |epoch| prior.branch_xmax(epoch));
                 let old_id = prior.id;
+                let replaced = crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&prior, epoch);
                 self.tombstone_version(collection, prior, version_xid)?;
                 if in_txn {
                     self.runtime.record_pending_versioned_update(
@@ -512,6 +513,7 @@ impl<'a> KvAtomicOps<'a> {
                         output_id,
                         version_xid,
                         previous_xmax,
+                        replaced,
                     );
                     if !versioned {
                         self.runtime.stage_kv_predecessor_delete_before_insert(
@@ -723,6 +725,7 @@ impl<'a> KvAtomicOps<'a> {
                     epoch,
                 )?;
             } else {
+                let replaced = crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&entity, epoch);
                 self.tombstone_version(collection, entity, xid)?;
                 if in_txn {
                     self.runtime.record_pending_tombstone(
@@ -732,6 +735,7 @@ impl<'a> KvAtomicOps<'a> {
                         xid,
                         previous_xmax,
                         epoch,
+                        replaced,
                     );
                 }
             }

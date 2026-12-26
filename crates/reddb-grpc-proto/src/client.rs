@@ -22,11 +22,14 @@ pub struct RedDBClient {
 
 impl RedDBClient {
     pub async fn connect(addr: &str, token: Option<String>) -> Result<Self, Box<dyn Error>> {
-        let endpoint = if addr.starts_with("http") {
-            addr.to_string()
-        } else {
-            format!("http://{addr}")
-        };
+        let endpoint = reddb_wire::grpc_endpoint(addr)?;
+        if endpoint.contains('?') {
+            return Err("a server address takes no options after `?` here".into());
+        }
+        if endpoint.starts_with("https://") {
+            // The transport of this client is built without TLS.
+            return Err("this client can't open an encrypted gRPC connection".into());
+        }
         let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
             .tcp_nodelay(true)
             .connect()
@@ -250,5 +253,31 @@ impl RedDBClient {
             id,
         });
         Ok(self.inner.delete_entity(request).await?.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedDBClient;
+    use std::future::Future;
+
+    #[test]
+    fn an_address_that_asks_for_encryption_is_refused_before_connecting() {
+        for address in [
+            "https://localhost:1",
+            "HTTPS://localhost:1",
+            "grpcs://localhost:1",
+            "reds://localhost:1",
+            "grpc://localhost:1?tls=true",
+            "localhost:1?tls=true",
+        ] {
+            // Nothing polls a socket here, so it can't have connected.
+            let mut connect = Box::pin(RedDBClient::connect(address, Some("token".into())));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(result) = connect.as_mut().poll(&mut context) else {
+                panic!("{address}: tries to connect");
+            };
+            assert!(result.is_err(), "{address}");
+        }
     }
 }
