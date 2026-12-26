@@ -189,8 +189,7 @@ Modify an existing table schema:
 -- Add a column
 ALTER TABLE users ADD COLUMN phone Phone
 
--- Drop a column. Existing rows keep its values, and queries can still read
--- them: see "Known Issues" in reference/limitations.md
+-- Drop a column, its values in the existing rows and the indexes on it
 ALTER TABLE users DROP COLUMN phone
 
 -- Rename a column. Existing rows keep their values under the old name and
@@ -208,6 +207,14 @@ ALTER TABLE events SET APPEND_ONLY = false
 ALTER TABLE users SET VERSIONED = true
 ALTER TABLE sessions SET VERSIONED = false
 ```
+
+`DROP COLUMN` changes every row that has a value in the column. On a large table this
+takes a while. The table can be read and written in the meantime. A new column or an
+index with the same name is refused until all values are gone. The statement waits for an
+open transaction that changed such rows, at most a minute. If it ends with an error or the
+server stops in between, run it again. A column that a row policy or `TENANT BY` uses can't be
+dropped: change that rule first. Some tables
+[keep the values](../reference/limitations.md#known-issues).
 
 ## Via HTTP
 

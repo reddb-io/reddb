@@ -78,15 +78,10 @@ DELETE FROM orders WHERE id IN (2, 3);
   Two settings never come from the file: set the durability mode with `REDDB_DURABILITY`, and
   the limit for slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`. For the slow queries,
   `SHOW CONFIG` shows the stored value, which the server doesn't use.
-- **On a server with policies, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
-  `RED_ADMIN_TOKEN` is set,** even with the right token. A database that
-  you created with `red bootstrap` already has a policy. In this state, policies can't be
-  changed over HTTP either. Change them with SQL, or start the server without
-  `RED_ADMIN_TOKEN`.
-
-  If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset. Read these
-  addresses with the login or an API key of an administrator without a tenant.
-  [Example for Prometheus](../operations/monitoring.md#prometheus-with-a-login).
+- **On a server that requires a login and has policies, policies can't be changed over HTTP if
+  `RED_ADMIN_TOKEN` is set.** `/admin/policies` then asks for that token, but a change also needs
+  the right of a user. Change them with SQL, or start the server without `RED_ADMIN_TOKEN`.
+  A database that you created with `red bootstrap` already has a policy.
 - **`AS OF` works only in a `SELECT` that reads one table directly.** In a subquery, a `WITH`
   query, a `UNION`, a view, `CREATE TABLE ... AS SELECT` or `INSERT INTO ... SELECT` it is an
   error, and nothing changes. In a `JOIN` it is a syntax error. Read the old values first, and
@@ -491,29 +486,23 @@ DELETE FROM orders WHERE id IN (2, 3);
   instead. If you already renamed `a` to `b`, copy the values:
   `UPDATE t SET b = a WHERE b IS NULL AND a IS NOT NULL`. This also fills rows
   whose `b` was set to `NULL` after the rename.
-- **`ALTER TABLE ... DROP COLUMN` does not remove the values.** The existing rows keep them,
-  and everyone who may read the table can still see them with `SELECT *` or by the old name.
-  `VACUUM`, `VACUUM FULL`, a restart and `red compact` don't change that. A new column with
-  the same name shows the old values again.
-
-  To hide the values from queries, empty the column too. This also works if you dropped it
-  long ago:
+- **`ALTER TABLE ... DROP COLUMN` keeps the values in some tables.** In an ordinary table,
+  queries no longer show them. The rows keep their values in a
+  document collection, in a hypertable, in a table with signed rows and in a table with
+  `VERSIONED = true`. To hide them in a table with `VERSIONED = true`, empty the column
+  too:
 
   ```sql
   UPDATE users SET phone = NULL;
   ALTER TABLE users DROP COLUMN phone;
   ```
 
-  After the `UPDATE`, queries no longer show the values. **Old values can stay in the
-  database file, also after `red compact`, and we have no tested way to remove them
-  from it yet.** Treat the data folder as still containing them. Two other places also
-  keep them:
-  - **Backups** from before. Delete those yourself.
-  - **A table with `VERSIONED = true`.** `AS OF` still shows the old values, and they stay in
-    the file, also after `VACUUM FULL` and `red compact`. To hide them from `AS OF`, run
-    `ALTER TABLE users SET VERSIONED = false` before the steps above. `AS OF` then gives an
-    error for this table. **This doesn't delete the history: if you turn `VERSIONED` on again,
-    `AS OF` can show the old values again.** We have no tested way to delete them.
+  `AS OF` still shows the old values. To hide them there as well, run
+  `ALTER TABLE users SET VERSIONED = false` before `DROP COLUMN`. `AS OF` then gives an
+  error for this table.
+
+  **Old values can stay in the database file, also after `red compact`, and we have no
+  tested way to remove them from it yet.** Backups from before keep them too.
 - The SQL planner does not yet support arbitrary subqueries
   (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are
   partial).

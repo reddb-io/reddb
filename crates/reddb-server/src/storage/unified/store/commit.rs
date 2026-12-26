@@ -4001,6 +4001,14 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
+    /// The failed write that refuses every later one. Doesn't wait: a lane
+    /// that is busy right now can still write.
+    fn write_failure(&self) -> Option<String> {
+        self.lanes
+            .iter()
+            .find_map(|lane| lane.state.0.try_lock()?.last_error.clone())
+    }
+
     fn check_write_error(&self) -> io::Result<()> {
         for lane in &self.lanes {
             if let Some(error) = &lane.state.0.lock().last_error {
@@ -4899,6 +4907,23 @@ impl UnifiedStore {
     /// running without an external paged WAL coordinator).
     pub fn wal_lane_count(&self) -> usize {
         self.commit.as_ref().map_or(0, |c| c.wal_lane_count())
+    }
+
+    /// Why writes are refused until the database is opened again. Takes no
+    /// lock that a statement or a checkpoint holds for long.
+    pub(crate) fn write_failure(&self) -> Option<String> {
+        let pages = self.ensure_pager_writeback_available().err();
+        pages.map(|error| error.to_string()).or_else(|| {
+            self.commit
+                .as_ref()
+                .and_then(|commit| commit.write_failure())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_writes_for_test(&self, error: &str) {
+        let commit = self.commit.as_ref().expect("a database with a log");
+        commit.primary().state.0.lock().last_error = Some(error.into());
     }
 
     /// Active durability mode for this store (reflects live `SET CONFIG durability.mode`

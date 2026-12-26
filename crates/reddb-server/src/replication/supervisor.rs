@@ -13,8 +13,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use reddb_file::{
@@ -289,10 +289,14 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
             },
             None => (addr_and_kind, None),
         };
-        let addr = normalize_endpoint_addr(addr_raw.trim());
-        if addr.is_empty() {
+        if addr_raw.trim().is_empty() {
             return Err(format!("supervisor peer `{entry}` has an empty address"));
         }
+        // The peer stays a member, so that the number of votes doesn't change.
+        let addr = reddb_wire::grpc_endpoint(addr_raw).unwrap_or_else(|message| {
+            tracing::error!("supervisor peer `{id}`: {message}; nothing connects to it");
+            String::new()
+        });
         let kind = kind_suffix.or(kind_prefix).unwrap_or(MemberKind::Data);
         if !peers
             .iter()
@@ -308,16 +312,9 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
     Ok(peers)
 }
 
+/// Empty for an address that can't be used, so that nothing connects to it.
 fn normalize_endpoint_addr(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    }
+    reddb_wire::grpc_endpoint(raw).unwrap_or_default()
 }
 
 fn parse_env_u64(name: &str) -> Result<Option<u64>, String> {
@@ -347,6 +344,30 @@ enum SupervisorProfileInner {
     },
 }
 
+/// A clock that only this process reads. It begins at the time of day, so that
+/// an answer from before a restart never looks like a new one.
+static LEASE_CLOCK: LazyLock<(Instant, u64)> = LazyLock::new(|| {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    (
+        Instant::now(),
+        now.map_or(0, |time| time.as_millis() as u64),
+    )
+});
+
+fn lease_clock_ms() -> u64 {
+    let (start, start_ms) = *LEASE_CLOCK;
+    start_ms + start.elapsed().as_millis() as u64
+}
+
+/// When this node sent the answer with `clock_ms`. `None` if it sent none.
+fn lease_clock_instant(clock_ms: u64) -> Option<Instant> {
+    let (start, start_ms) = *LEASE_CLOCK;
+    if clock_ms > lease_clock_ms() {
+        return None;
+    }
+    Some(start + Duration::from_millis(clock_ms.checked_sub(start_ms)?))
+}
+
 struct SupervisorTracker {
     leader_id: Option<String>,
     leader_addr: Option<String>,
@@ -356,6 +377,8 @@ struct SupervisorTracker {
     cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
     peer_last_seen: HashMap<String, Instant>,
+    /// The newest `lease_clock_ms` in a peer's answers.
+    peer_lease_clock: HashMap<String, u64>,
     heartbeat_seq: u64,
     peer_heartbeat_seq: HashMap<String, u64>,
     peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
@@ -670,6 +693,7 @@ impl SupervisorNode {
                 cluster_lease_deadline: initial_cluster_lease,
                 peers_reachable: 0,
                 peer_last_seen: initial_peer_seen,
+                peer_lease_clock: HashMap::new(),
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
@@ -746,6 +770,7 @@ impl SupervisorNode {
                 cluster_lease_deadline: None,
                 peers_reachable: 0,
                 peer_last_seen: HashMap::new(),
+                peer_lease_clock: HashMap::new(),
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
@@ -1617,7 +1642,7 @@ impl SupervisorNode {
                 peer_id: self.config.node_id.clone(),
                 known_leader_id,
                 known_leader_addr,
-                peer_range_watermarks: Vec::new(),
+                ..Default::default()
             };
         }
 
@@ -1740,7 +1765,18 @@ impl SupervisorNode {
                 let deadline = now + Duration::from_millis(req.lease_duration_ms);
                 tracker.lease_deadline = Some(deadline);
                 if self.config.mode == SupervisorMode::ShardedCluster {
-                    tracker.cluster_lease_deadline = Some(deadline);
+                    // The leader counts this node's silence from the last answer
+                    // that it got, so the right to write starts when this node
+                    // sent that answer. The leader returns the answer's number,
+                    // and only this node's clock gives it a time. An age from
+                    // the leader would be too young in a heartbeat that the
+                    // network held back until another node owned the ranges.
+                    let from = match req.lease_clock_ms {
+                        Some(clock_ms) => lease_clock_instant(clock_ms),
+                        None => Some(now),
+                    };
+                    let deadline = from.map(|t| t + Duration::from_millis(req.lease_duration_ms));
+                    tracker.cluster_lease_deadline = tracker.cluster_lease_deadline.max(deadline);
                 }
             }
         }
@@ -1789,6 +1825,7 @@ impl SupervisorNode {
             known_leader_id: req.leader_id,
             known_leader_addr: req.leader_addr,
             peer_range_watermarks,
+            lease_clock_ms: lease_clock_ms(),
         }
     }
 
@@ -2706,6 +2743,7 @@ impl SupervisorNode {
                 }
             };
 
+        let lease_clock_ms = self.tracker.lock().peer_lease_clock.get(peer_id).copied();
         PeerHeartbeatPlan {
             request: SupervisorHeartbeatRequest {
                 leader_id: self.config.node_id.clone(),
@@ -2716,6 +2754,7 @@ impl SupervisorNode {
                 control_plane_commit_index: effective_commit,
                 control_plane_entries: cp_entries,
                 leader_head_lsn: head_lsn,
+                lease_clock_ms: Some(lease_clock_ms.unwrap_or(0)),
             },
             sent_is_delta,
             sent_matched_base,
@@ -2743,12 +2782,14 @@ impl SupervisorNode {
         }) {
             return 0;
         }
-        let lease_duration_ms =
-            if activating || (self.inventory_id.is_some() && !self.has_valid_cluster_lease()) {
-                0
-            } else {
-                self.config.lease_window_ms
-            };
+        // A leader without a majority gives nobody the right to write: the other
+        // members may have a new leader, which can't reach these owners.
+        let in_cluster = self.config.mode == SupervisorMode::ShardedCluster;
+        let lease_duration_ms = if activating || (in_cluster && !self.has_valid_cluster_lease()) {
+            0
+        } else {
+            self.config.lease_window_ms
+        };
 
         let peers = self.remote_peers();
         // Raft §5.6: a single dead or slow peer must never stall leader lease
@@ -2815,6 +2856,11 @@ impl SupervisorNode {
                         } else {
                             reply.peer_id.clone()
                         };
+                        let clock = tracker
+                            .peer_lease_clock
+                            .entry(responder_id.clone())
+                            .or_default();
+                        *clock = reply.lease_clock_ms.max(*clock);
                         tracker.heartbeat_seq = tracker.heartbeat_seq.wrapping_add(1);
                         let seq = tracker.heartbeat_seq;
                         tracker.peer_heartbeat_seq.insert(responder_id.clone(), seq);
@@ -4052,6 +4098,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_supervisor_peer_with_another_scheme_stays_a_member_without_an_address() {
+        let peers = parse_supervisor_peers("a=http://a:5001,b=red://b:5050,c=c:5001").unwrap();
+        let addresses: Vec<_> = peers.iter().map(|peer| peer.addr.as_str()).collect();
+        assert_eq!(addresses, ["http://a:5001", "", "http://c:5001"]);
+        assert!(parse_supervisor_peers("a=http://a:5001,b=").is_err());
+    }
+
     #[tokio::test]
     async fn sharded_heartbeats_do_not_wait_on_standalone_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -4156,6 +4210,58 @@ mod tests {
             _ = std::future::ready(()) => panic!("placement still blocked after commit"),
         }
         assert!(proposal.await.committed);
+        server.abort();
+    }
+
+    /// Two of five members still reach each other. The other three can elect a
+    /// leader and replace an owner that this leader keeps alive.
+    #[tokio::test]
+    async fn a_leader_without_a_majority_gives_no_right_to_write() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let nobody = "http://127.0.0.1:1";
+        let node = |id: &str| {
+            let others = ["a", "b", "c", "d", "e"].into_iter().filter(|o| *o != id);
+            let peer = |other: &str| {
+                let addr = if other == "b" { &addr } else { nobody };
+                SupervisorPeer::data(other, addr)
+            };
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                nobody,
+                others.map(peer).collect(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg)
+        };
+        let (leader, owner) = (node("a"), node("b"));
+        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&owner));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        // Not the leases of the start.
+        owner.tracker.lock().cluster_lease_deadline = None;
+        {
+            let mut tracker = leader.tracker.lock();
+            tracker.is_control_leader = true;
+            tracker.cluster_lease_deadline = None;
+        }
+
+        // The first heartbeat brings the answer that a lease starts from.
+        for _ in 0..3 {
+            assert_eq!(leader.broadcast_heartbeat_once().await, 2);
+            assert!(!owner.has_valid_cluster_lease());
+        }
+
+        // While its own lease lasts, the leader had a majority just now.
+        let lease = Instant::now() + Duration::from_secs(60);
+        leader.tracker.lock().cluster_lease_deadline = Some(lease);
+        assert_eq!(leader.broadcast_heartbeat_once().await, 2);
+        assert!(owner.has_valid_cluster_lease());
         server.abort();
     }
 
@@ -4690,6 +4796,46 @@ mod tests {
         assert_eq!(node.tracker.lock().peer_last_seen["node-3"], contact);
     }
 
+    /// The leader counts a node's silence from the last answer that it got.
+    #[test]
+    fn a_heartbeat_that_arrives_late_gives_no_right_to_write() {
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            vec![SupervisorPeer::data("b", "http://b:5001")],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg);
+        // Not the lease of the start.
+        node.tracker.lock().cluster_lease_deadline = None;
+        let may_write_after = |lease_clock_ms| {
+            let answer = node.handle_heartbeat(SupervisorHeartbeatRequest {
+                leader_id: "b".into(),
+                term: 1,
+                lease_duration_ms: 2_000,
+                lease_clock_ms,
+                ..Default::default()
+            });
+            assert!(answer.accepted);
+            (node.has_valid_cluster_lease(), answer.lease_clock_ms)
+        };
+
+        let (first, answered) = may_write_after(Some(0));
+        assert!(!first, "the leader has no answer yet");
+        assert!(may_write_after(Some(answered)).0);
+        std::thread::sleep(Duration::from_millis(2_100));
+        let (late, answered) = may_write_after(Some(answered));
+        assert!(!late, "sent before the leader stopped waiting");
+        assert!(!may_write_after(Some(answered + 60_000)).0);
+        assert!(!may_write_after(Some(1)).0, "from before a restart");
+        assert!(may_write_after(Some(answered)).0);
+
+        // A leader that doesn't know the clock yet.
+        node.tracker.lock().cluster_lease_deadline = None;
+        assert!(may_write_after(None).0);
+    }
+
     #[test]
     fn withdrawn_promotion_evidence_survives_late_heartbeat_replies() {
         let cfg = SupervisorConfig::from_failover_profile(
@@ -4909,6 +5055,7 @@ mod tests {
             control_plane_commit_index: 0,
             control_plane_entries: vec![],
             leader_head_lsn: 42,
+            lease_clock_ms: None,
         });
         assert!(hb.accepted);
         assert_eq!(hb.peer_watermark, 42);

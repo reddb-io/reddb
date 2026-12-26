@@ -10,9 +10,11 @@ use crate::runtime::impl_core::{
     clear_current_auth_identity, current_auth_identity, current_connection_id,
     set_current_auth_principal,
 };
+use crate::runtime::lock_order::ThisCollection;
 use crate::runtime::queue_telemetry::NackOutcomeLabel;
 use crate::storage::queue::QueueMode;
 use crate::storage::unified::entity::{QueueMessageData, RowData};
+use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
 use crate::storage::unified::store::RowPublication;
 use crate::storage::unified::{Metadata, MetadataValue, UnifiedStore};
 use crate::telemetry::operator_event::OperatorEvent;
@@ -1478,7 +1480,7 @@ impl RedDBRuntime {
         }
         let actual = crate::runtime::ddl::polymorphic_resolver::resolve(
             &query.name,
-            &self.inner.db.snapshot().catalog_model_snapshot(),
+            &self.inner.db.snapshot(),
         )?;
         crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
             crate::catalog::CollectionModel::Queue,
@@ -1713,6 +1715,7 @@ impl RedDBRuntime {
     fn refuse_queue_push(
         &self,
         queue: &str,
+        this: ThisCollection,
         dedup_key: Option<&str>,
         max_size: Option<usize>,
         added: usize,
@@ -1723,6 +1726,9 @@ impl RedDBRuntime {
         let queue = queue.to_string();
         let dedup_key = dedup_key.map(str::to_string);
         move |store, previous| {
+            if !this.is_still(store, &queue) {
+                return Err(queue_not_found(&queue));
+            }
             let Some((runtime, caller)) = caller else {
                 return Ok(None);
             };
@@ -2008,7 +2014,7 @@ impl RedDBRuntime {
                 dedup_key,
             } => {
                 let store = self.inner.db.snapshot().store();
-                ensure_queue_exists(store.as_ref(), queue)?;
+                let this = ensure_queue_exists(store.as_ref(), queue)?;
                 let config = self.cached_queue_config(store.as_ref(), queue);
                 if key.is_some() && config.priority {
                     return Err(RedDBError::Query(format!(
@@ -2092,8 +2098,13 @@ impl RedDBRuntime {
                         rows.inserts
                             .push((QUEUE_META_COLLECTION.to_string(), row, None));
                     }
-                    let refuse =
-                        self.refuse_queue_push(queue, dedup_key.as_deref(), config.max_size, 1);
+                    let refuse = self.refuse_queue_push(
+                        queue,
+                        this,
+                        dedup_key.as_deref(),
+                        config.max_size,
+                        1,
+                    );
                     match self.store_queue_rows_unless(rows, dedup_key.is_some(), refuse)? {
                         Ok(rows) => stored = Some(rows),
                         Err(existing_id) => {
@@ -2102,6 +2113,7 @@ impl RedDBRuntime {
                     }
                     id
                 } else {
+                    let _publication = hold_queue(store.as_ref(), queue, &this)?;
                     let id = store
                         .insert_auto(queue, entity)
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -2174,7 +2186,7 @@ impl RedDBRuntime {
                     ));
                 }
                 let store = self.inner.db.snapshot().store();
-                ensure_queue_exists(store.as_ref(), queue)?;
+                let this = ensure_queue_exists(store.as_ref(), queue)?;
                 let config = self.cached_queue_config(store.as_ref(), queue);
                 if key.is_some() && config.priority {
                     return Err(RedDBError::Query(format!(
@@ -2269,10 +2281,12 @@ impl RedDBRuntime {
                         inserts,
                         ..Default::default()
                     };
-                    let refuse = self.refuse_queue_push(queue, None, config.max_size, values.len());
+                    let refuse =
+                        self.refuse_queue_push(queue, this, None, config.max_size, values.len());
                     stored = self.store_queue_rows_unless(rows, false, refuse)?.ok();
                 } else {
                     for (entity, &position) in entities.into_iter().zip(&positions) {
+                        let _publication = hold_queue(store.as_ref(), queue, &this)?;
                         let id = store
                             .insert_auto(queue, entity)
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -3576,7 +3590,7 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), source)?;
-        ensure_queue_exists(store.as_ref(), destination)?;
+        let this = ensure_queue_exists(store.as_ref(), destination)?;
         let source_config = load_queue_config(store.as_ref(), source);
         let destination_config = load_queue_config(store.as_ref(), destination);
         let source_dlq = queue_is_dead_letter_target(store.as_ref(), source);
@@ -3651,12 +3665,18 @@ impl RedDBRuntime {
         }
 
         let moved = if self.queue_autocommit(store.as_ref()) {
-            self.move_queue_messages(&store, source, destination, &destination_config, &selected)
+            self.move_queue_messages(
+                &store,
+                source,
+                (destination, &this),
+                &destination_config,
+                &selected,
+            )
         } else {
             self.move_queue_messages_in_transaction(
                 &store,
                 source,
-                destination,
+                (destination, &this),
                 &destination_config,
                 &selected,
             )
@@ -3718,7 +3738,7 @@ impl RedDBRuntime {
         &self,
         store: &UnifiedStore,
         source: &str,
-        destination: &str,
+        (destination, this): (&str, &ThisCollection),
         config: &QueueRuntimeConfig,
         messages: &[QueueMessageView],
     ) -> RedDBResult<()> {
@@ -3761,7 +3781,8 @@ impl RedDBRuntime {
                         .map(|id| (QUEUE_META_COLLECTION.to_string(), id)),
                 );
             }
-            let too_many = self.refuse_queue_push(destination, None, config.max_size, count);
+            let too_many =
+                self.refuse_queue_push(destination, this.clone(), None, config.max_size, count);
             let taken: Vec<EntityId> = now.iter().map(|message| message.id).collect();
             let from = source.to_string();
             let stored = self.store_queue_rows_unless(rows, true, move |store, previous| {
@@ -3794,7 +3815,7 @@ impl RedDBRuntime {
         &self,
         store: &UnifiedStore,
         source: &str,
-        destination: &str,
+        (destination, this): (&str, &ThisCollection),
         config: &QueueRuntimeConfig,
         messages: &[QueueMessageView],
     ) -> RedDBResult<()> {
@@ -3803,7 +3824,10 @@ impl RedDBRuntime {
             self.reserve_queue_positions(store, destination, QueueSide::Right, messages.len())?;
         let mut inserted = Vec::new();
         for (message, &position) in messages.iter().zip(&positions) {
-            match insert_moved_queue_message(store, destination, position, config, message, xid) {
+            let stored = hold_queue(store, destination, this).and_then(|_publication| {
+                insert_moved_queue_message(store, destination, position, config, message, xid)
+            });
+            match stored {
                 Ok(id) => inserted.push(id),
                 Err(err) => {
                     for id in inserted {
@@ -3992,11 +4016,30 @@ fn validate_queue_claim_shape(query: &UpdateQuery) -> RedDBResult<()> {
     Ok(())
 }
 
-fn ensure_queue_exists(store: &UnifiedStore, queue: &str) -> RedDBResult<()> {
-    if store.get_collection(queue).is_some() {
-        Ok(())
+fn ensure_queue_exists(store: &UnifiedStore, queue: &str) -> RedDBResult<ThisCollection> {
+    ThisCollection::named(store, queue).ok_or_else(|| queue_not_found(queue))
+}
+
+fn queue_not_found(queue: &str) -> RedDBError {
+    RedDBError::NotFound(format!("queue '{queue}' not found"))
+}
+
+/// Keeps `queue` from being dropped until a message of a transaction or of a
+/// versioned operation is stored. Storing it would make a queue without a
+/// definition if it is gone already. All other writers wait for this lock, so
+/// it is taken for each message, as storing one does anyway.
+fn hold_queue<'a>(
+    store: &'a UnifiedStore,
+    queue: &str,
+    this: &ThisCollection,
+) -> RedDBResult<PublicationFenceGuard<'a>> {
+    #[cfg(test)]
+    super::lock_order::before_storing();
+    let publication = store.vault_publication_lock.lock();
+    if this.is_still(store, queue) {
+        Ok(publication)
     } else {
-        Err(RedDBError::NotFound(format!("queue '{}' not found", queue)))
+        Err(queue_not_found(queue))
     }
 }
 

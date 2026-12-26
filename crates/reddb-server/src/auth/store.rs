@@ -6633,11 +6633,21 @@ fn delegated_resource_covers(
     };
     let (target_kind, target) = delegated_target(resource);
     (kind == "*" || kind == target_kind)
-        && if name.contains('*') {
-            glob_matches(&compile_glob(name), &target)
-        } else {
-            name == target
-        }
+        && delegated_names(target).iter().any(|target| {
+            if name.contains('*') {
+                glob_matches(&compile_glob(name), target)
+            } else {
+                name == target
+            }
+        })
+}
+
+/// A `red.*` view has a second name, and a policy can use either.
+fn delegated_names(target: String) -> Vec<String> {
+    match crate::runtime::view_names(&target) {
+        Some((public, internal)) => vec![public.to_string(), internal.to_string()],
+        None => vec![target],
+    }
 }
 
 /// Some object the grant reaches may be inside `pattern`. Errs on the side of
@@ -6667,18 +6677,24 @@ fn delegated_resource_overlaps(
     if !(same || part) {
         return false;
     }
-    // The text every object the grant reaches starts with.
-    let reach = match target.split_once('*') {
-        Some((prefix, _)) => prefix.to_string(),
-        None if part && name == target => return true,
-        None if part => format!("{target}."),
-        None if name.contains('*') => return glob_matches(&compile_glob(name), &target),
-        None => return name == target,
-    };
-    match name.split_once('*') {
-        Some((prefix, _)) => prefix.starts_with(&reach) || reach.starts_with(prefix),
-        None => name.starts_with(&reach),
+    let mut targets = delegated_names(target);
+    if targets[0] == "red.*" {
+        targets.push("__red_schema_*".to_string());
     }
+    targets.iter().any(|target| {
+        // The text every object the grant reaches starts with.
+        let reach = match target.split_once('*') {
+            Some((prefix, _)) => prefix.to_string(),
+            None if part && name == target => return true,
+            None if part => format!("{target}."),
+            None if name.contains('*') => return glob_matches(&compile_glob(name), target),
+            None => return name == target,
+        };
+        match name.split_once('*') {
+            Some((prefix, _)) => prefix.starts_with(&reach) || reach.starts_with(prefix),
+            None => name.starts_with(&reach),
+        }
+    })
 }
 
 /// What `ALL` stands for once a REVOKE names a part of it. `UNMASK` is never

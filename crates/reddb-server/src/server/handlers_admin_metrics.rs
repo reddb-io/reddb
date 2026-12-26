@@ -1,10 +1,46 @@
 //! Prometheus / OpenMetrics HTTP endpoint.
 
+use std::time::{Duration, Instant};
+
 use super::*;
 use crate::runtime::lifecycle::Phase;
+use crate::runtime::probe_answers::Kept;
 use crate::server::handlers_admin::sanitize_label;
 
+/// The page and the time at which it was begun.
+pub(crate) type KeptMetrics = Kept<(Instant, HttpResponse)>;
+
 impl RedDBServer {
+    /// The page for a scraper. Many of its numbers need a lock of the store,
+    /// so after `wait` the last page is used. Its age is one of the metrics.
+    pub(crate) fn metrics_for_probe(&self, wait: Duration) -> HttpResponse {
+        let server = self.clone();
+        let kept = self.kept_metrics.get(wait, move || {
+            let begun = Instant::now();
+            (begun, server.handle_metrics())
+        });
+        let Some(kept) = kept.last else {
+            return json_error(503, "the first metrics are not ready yet, ask again");
+        };
+        let (begun, page) = &*kept;
+        let mut body = page.body.to_vec();
+        body.extend_from_slice(
+            format!(
+                "# HELP reddb_metrics_age_seconds Age of the numbers on this page.\n\
+                 # TYPE reddb_metrics_age_seconds gauge\n\
+                 reddb_metrics_age_seconds {:.3}\n",
+                begun.elapsed().as_secs_f64()
+            )
+            .as_bytes(),
+        );
+        HttpResponse {
+            status: page.status,
+            body: body.into(),
+            content_type: page.content_type,
+            extra_headers: page.extra_headers.clone(),
+        }
+    }
+
     /// `GET /metrics` — Prometheus / OpenMetrics exposition.
     ///
     /// Initial metric set (PLAN.md Phase 5.1) covers the

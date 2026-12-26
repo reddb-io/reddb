@@ -76,10 +76,12 @@ impl HealthReport {
         match self.state {
             HealthState::Healthy => true,
             HealthState::Unhealthy => false,
-            HealthState::Degraded => self
-                .issues
-                .iter()
-                .all(|issue| matches!(issue.component.as_str(), "native_registry")),
+            HealthState::Degraded => self.issues.iter().all(|issue| {
+                matches!(
+                    issue.component.as_str(),
+                    "native_registry" | crate::runtime::probe_answers::DISK_FULL
+                )
+            }),
         }
     }
 

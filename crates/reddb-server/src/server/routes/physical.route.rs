@@ -295,9 +295,14 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // declared route always has a live handler behind it.
 
 /// The native layout describes files and pages of the whole database, so it is
-/// for platform administrators.
+/// for platform administrators who may read all of it.
 fn physical_layout_deny(server: &RedDBServer) -> Option<HttpResponse> {
-    (!server.runtime.caller_is_platform_admin()).then(|| json_error(403, "platform admin required"))
+    (!server.runtime.caller_may_see_layout()).then(|| {
+        json_error(
+            403,
+            "platform admin required, with the right to read every collection",
+        )
+    })
 }
 
 fn physical_metadata(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -532,7 +537,8 @@ fn physical_manifest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Htt
 fn physical_roots(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(match server.native_use_cases().collection_roots() {
         Ok(mut roots) => {
-            roots.retain(|name, _| server.runtime.caller_may_list_collection(name));
+            let hidden = server.runtime.hidden_collections_for_caller();
+            roots.retain(|name, _| !hidden.contains(name));
             json_response(
                 200,
                 crate::presentation::native_json::collection_roots_json(&roots),

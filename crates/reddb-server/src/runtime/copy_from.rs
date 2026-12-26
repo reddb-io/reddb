@@ -1,7 +1,9 @@
 //! `COPY <table> FROM '<file>'`: a CSV file of the server's host, stored by the
 //! same statement path as `INSERT`.
 
+use super::lock_order::ThisCollection;
 use super::memory_admission::WritePaceScope;
+use super::statement_frame::lock_statement;
 use super::write_gate::WriteKind;
 use super::{RedDBRuntime, RuntimeQueryResult};
 use crate::api::{RedDBError, RedDBResult};
@@ -24,6 +26,9 @@ enum Column {
 impl RedDBRuntime {
     /// Reads the whole file before it stores a row: a file that can't be read
     /// changes nothing. A refused batch keeps the batches before it.
+    ///
+    /// Only a batch keeps definitions waiting, not the whole file. So each one
+    /// looks whether the table is still the one that `COPY` began with.
     pub(super) fn execute_copy_from(
         &self,
         raw_query: &str,
@@ -31,9 +36,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let start = std::time::Instant::now();
         self.check_write(WriteKind::Dml)?;
-        if self.db().store().get_collection(&copy.table).is_none() {
+        let Some(table) = ThisCollection::named(&self.db().store(), &copy.table) else {
             return Err(RedDBError::NotFound(copy.table.clone()));
-        }
+        };
         let failed =
             |reason: String| RedDBError::Query(format!("COPY FROM `{}`: {reason}", copy.path));
         let text =
@@ -90,6 +95,7 @@ impl RedDBRuntime {
             .max_batch_size
             .map_or(BATCH_ROWS, |limit| BATCH_ROWS.min(limit as usize).max(1));
         let mut stored = 0;
+        let mut truncations = 0;
         loop {
             let mut values = Vec::new();
             for record in records.by_ref().take(batch_rows) {
@@ -107,7 +113,7 @@ impl RedDBRuntime {
                 break;
             }
             let rows = values.len();
-            let insert = InsertQuery {
+            let insert = QueryExpr::Insert(InsertQuery {
                 table: copy.table.clone(),
                 entity_type: InsertEntityType::Row,
                 columns: names.clone(),
@@ -123,9 +129,33 @@ impl RedDBRuntime {
                 with_metadata: Vec::new(),
                 auto_embed: None,
                 suppress_events: false,
+            });
+            #[cfg(test)]
+            if stored > 0 {
+                super::lock_order::before_storing();
+            }
+            let _lock = self
+                .checkpoint_before_statement_for(WritePaceScope::Collection(&copy.table))
+                .and_then(|()| lock_statement(self, &insert))
+                .map_err(|error| stopped(error, stored))?;
+            let now = match self.db().store().get_collection(&copy.table) {
+                Some(rows) if table.has(&rows) => rows.truncations(),
+                _ => {
+                    return Err(RedDBError::NotFound(format!(
+                    "{} (COPY stopped: the table was dropped, and nothing of the file is stored)",
+                    copy.table
+                )))
+                }
             };
-            self.checkpoint_before_statement_for(WritePaceScope::Collection(&copy.table))
-                .and_then(|()| self.execute_query_expr(QueryExpr::Insert(insert)))
+            if stored > 0 && now != truncations {
+                return Err(RedDBError::Query(format!(
+                    "COPY stopped: TRUNCATE removed the first {stored} rows of the file from `{}`, \
+                     and the rest isn't stored",
+                    copy.table
+                )));
+            }
+            truncations = now;
+            self.execute_query_expr(insert)
                 .map_err(|error| stopped(error, stored))?;
             stored += rows;
         }

@@ -62,6 +62,13 @@ impl RedDBRuntime {
         self.denied_columns_for("select", collection)
     }
 
+    /// Whether a policy denies the caller a column of `collection` for anything.
+    pub(crate) fn caller_has_denied_columns(&self, collection: &str) -> bool {
+        ["select", "insert", "update"]
+            .iter()
+            .any(|action| self.denied_columns_for(action, collection).is_some())
+    }
+
     fn denied_columns_for(&self, action: &'static str, collection: &str) -> Option<DeniedColumns> {
         let auth_store = self.inner.auth_store.read().clone()?;
         let (username, role) = crate::runtime::execution_context::current_auth_identity()?;
@@ -84,7 +91,10 @@ impl RedDBRuntime {
 
         let contract = self.inner.db.snapshot().collection_contract_arc(collection);
         let model = contract.as_ref().map(|contract| contract.declared_model);
-        let mut resources = vec![collection.to_string()];
+        let mut resources = match crate::runtime::view_names(collection) {
+            Some((public, internal)) => vec![public.to_string(), internal.to_string()],
+            None => vec![collection.to_string()],
+        };
         let container = match model {
             Some(CollectionModel::Document) => Some("body"),
             Some(CollectionModel::Graph(_)) => {
