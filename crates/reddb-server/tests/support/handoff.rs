@@ -11,6 +11,7 @@ pub(super) fn integer(value: &Value) -> Option<i64> {
 
 #[derive(Default, Debug)]
 pub(super) struct Replies {
+    pub attempted_rows: usize,
     pub acknowledged: usize,
     pub refused: usize,
     pub uncertain: usize,
@@ -20,7 +21,9 @@ pub(super) struct Replies {
 }
 
 impl Replies {
-    pub fn send(&mut self, runtime: &RedDBRuntime, sql: &str) -> bool {
+    pub fn send(&mut self, runtime: &RedDBRuntime, sql: &str, rows: usize) -> bool {
+        // Charge the entire input before submission, including refusals and unwinds.
+        self.attempted_rows += rows;
         let reply =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.execute_query(sql)));
         match reply {
@@ -47,6 +50,31 @@ impl Replies {
 
     pub fn incomplete(&self) -> bool {
         self.exhausted || self.uncertain + self.unanswered + self.unexpected != 0
+    }
+}
+
+// Record actual calls, not wakeups, SQL construction or time spent waiting for work.
+pub(super) struct Insert {
+    pub started: Instant,
+    pub ended: Instant,
+    pub rows: usize,
+    pub acknowledged: bool,
+}
+
+impl Insert {
+    pub fn submit(replies: &mut Replies, node: &RedDBRuntime, sql: &str, rows: usize) -> Self {
+        let started = Instant::now();
+        let acknowledged = replies.send(node, sql, rows);
+        Self {
+            started,
+            ended: Instant::now(),
+            rows,
+            acknowledged,
+        }
+    }
+
+    pub fn overlaps(&self, start: Instant, end: Instant) -> bool {
+        self.started < end && self.ended > start
     }
 }
 
@@ -84,6 +112,7 @@ pub(super) fn compare<T: Eq + std::fmt::Debug>(
     faults: &mut Vec<String>,
 ) {
     if expected == actual {
+        println!("RESULT exact {name}: {} entries", actual.len());
         return;
     }
     let at = expected

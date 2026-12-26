@@ -814,7 +814,7 @@ fn report_handoff_progress(source: &RedDBRuntime, target: &RedDBRuntime, name: &
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn writes_beside_planned_changes_of_the_primary() {
+async fn writes_beside_planned_changes_of_the_primary_bounded() {
     const CLIENTS: i64 = 8;
     const BULK: i64 = 200;
     const CHANGES: usize = 20;
@@ -860,60 +860,84 @@ async fn writes_beside_planned_changes_of_the_primary() {
     }
     wait_for_row_count(&node_b.runtime, "moved", CLIENTS, Duration::from_secs(10)).await;
 
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // One warm pair per change, one pair as the RPC starts and at most
+    // ten more paced pairs while it is pending. Never retry an input ID.
+    const MAX_CHANGES: usize = CHANGES + 9;
+    const DELAYS_MS: [u64; 10] = [2, 8, 32, 128, 512, 2048, 4096, 8192, 16384, 32768];
+    const MAX_PAIRS: usize = MAX_CHANGES * (2 + DELAYS_MS.len());
+    const MAX_ROWS: usize =
+        CLIENTS as usize * (1 + MAX_PAIRS) + (MAX_CHANGES + 1) * (BULK as usize - 1);
+    let mut commands = Vec::new();
     let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writers: Vec<_> = (0..CLIENTS)
         .map(|client| {
             let nodes = [node_a.runtime.clone(), node_b.runtime.clone()];
-            let stop = Arc::clone(&stop);
+            let (send, receive) = std::sync::mpsc::channel::<(usize, Option<usize>)>();
+            commands.push(send);
             let deleted = Arc::clone(&deleted);
             std::thread::spawn(move || {
                 let (mut rows, mut updates) = (Vec::new(), 0_i64);
                 let mut replies = handoff::Replies::default();
-                for n in 0_i64..4_096 {
-                    if stop.load(std::sync::atomic::Ordering::SeqCst) || replies.incomplete() {
-                        return (client, rows, updates, replies);
+                let mut attempts = Vec::new();
+                for (n, (source, change)) in receive.into_iter().enumerate() {
+                    if n >= MAX_PAIRS {
+                        replies.exhausted = true;
+                        break;
                     }
-                    let primary = nodes.iter().find(|node| !node.is_replica());
-                    let Some(primary) = primary else {
-                        std::thread::sleep(Duration::from_millis(1));
-                        continue;
-                    };
-                    let first = 1_000 + (n * CLIENTS + client) * BULK;
-                    let ids = first..first + if client == 0 { BULK } else { 1 };
+                    let primary = &nodes[source];
+                    let first = 1_000 + (n as i64 * CLIENTS + client) * BULK;
+                    let bulk = client == 0 && (n == 0 || change.is_some());
+                    let ids = first..first + if bulk { BULK } else { 1 };
                     let values: Vec<_> = ids.clone().map(|id| format!("({id}, 1)")).collect();
-                    let insert = format!("INSERT INTO moved (id, n) VALUES {}", values.join(", "));
-                    if replies.send(primary, &insert) {
+                    let sql = format!("INSERT INTO moved (id, n) VALUES {}", values.join(", "));
+                    let insert = handoff::Insert::submit(&mut replies, primary, &sql, values.len());
+                    if insert.acknowledged {
                         rows.extend(ids);
+                    }
+                    if let Some(change) = change {
+                        attempts.push((change, insert));
                     }
                     if replies.incomplete() {
                         break;
                     }
                     if client == 0 && n == 0 && !rows.is_empty() {
-                        if replies.send(primary, &format!("DELETE FROM moved WHERE id = {first}")) {
+                        if replies.send(
+                            primary,
+                            &format!("DELETE FROM moved WHERE id = {first}"),
+                            1,
+                        ) {
                             rows.retain(|id| *id != first);
                             deleted.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
                     } else {
                         let update = format!("UPDATE moved SET n = n + 1 WHERE id = {client}");
-                        if replies.send(primary, &update) {
+                        if replies.send(primary, &update, 1) {
                             updates += 1;
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(2));
+                    if replies.incomplete() {
+                        break;
+                    }
                 }
-                replies.exhausted = !replies.incomplete();
-                (client, rows, updates, replies)
+                (client, rows, updates, replies, attempts)
             })
         })
         .collect();
 
+    let mut windows = Vec::new();
+    let mut warmups: usize = 0;
     let mut refused_changes = 0;
     let mut done = 0;
     let mut faults = Vec::new();
     'switches: while done < CHANGES {
+        warmups += 1;
+        let warm_source = usize::from(node_a.runtime.is_replica());
+        for send in &commands {
+            let _ = send.send((warm_source, None));
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let (from, to, name, source, target, former) = if node_a.runtime.is_replica() {
+        let source_index = usize::from(node_a.runtime.is_replica());
+        let (from, to, name, source, target, former) = if source_index == 1 {
             (
                 &b_addr,
                 &a_addr,
@@ -941,14 +965,50 @@ async fn writes_beside_planned_changes_of_the_primary() {
                 break;
             }
         };
-        let answer = match client
-            .coordinated_switchover(Request::new(SupervisorSwitchoverRequest {
-                target_node_id: name.into(),
-                target_addr: to.clone(),
-                timeout_ms: 10_000,
-            }))
-            .await
-        {
+        // Keep sending to the selected source, including while it refuses
+        // writes. Start the burst only once the RPC has first polled Pending.
+        let request = client.coordinated_switchover(Request::new(SupervisorSwitchoverRequest {
+            target_node_id: name.into(),
+            target_addr: to.clone(),
+            timeout_ms: 10_000,
+        }));
+        tokio::pin!(request);
+        let before = Instant::now();
+        let mut pulses: usize = 0;
+        let reply = loop {
+            tokio::select! {
+                biased;
+                answer = &mut request => break answer,
+                () = async {
+                    if pulses != 0 {
+                        tokio::time::sleep(Duration::from_millis(DELAYS_MS[pulses - 1])).await;
+                    }
+                } => {
+                    for send in &commands {
+                        let _ = send.send((source_index, (pulses == 0).then_some(windows.len())));
+                    }
+                    pulses += 1;
+                    if (5..=8).contains(&pulses) {
+                        // Local view of the same fields checked by the RPC.
+                        // This cannot prove the remote status call succeeded.
+                        let peer = if source_index == 0 { &node_b } else { &node_a };
+                        let status = peer.supervisor.handle_status();
+                        println!(
+                            "RESULT pending change={} elapsed_ms={} source_head={} target={} id={} profile={} role={} applied={}",
+                            windows.len(), before.elapsed().as_millis(), source.primary_logical_head_lsn(),
+                            name, status.node_id, status.profile, status.role, status.last_applied_lsn,
+                        );
+                        report_handoff_progress(source, target, name, "pending");
+                    }
+                    if pulses > DELAYS_MS.len() {
+                        faults.push("inconclusive: paced writer budget exhausted".into());
+                        break request.await;
+                    }
+                }
+            }
+        };
+        windows.push((before, Instant::now(), pulses));
+        let answer = match reply {
             Ok(answer) => answer.into_inner(),
             Err(error) => {
                 report_handoff_progress(source, target, name, "unanswered");
@@ -972,16 +1032,18 @@ async fn writes_beside_planned_changes_of_the_primary() {
                 break;
             }
             let end = Instant::now() + FAILOVER_DEADLINE;
+            let mut polls = 0;
             while node_a.runtime.is_replica() && node_b.runtime.is_replica() {
-                if Instant::now() >= end {
+                if polls >= 1_500 || Instant::now() >= end {
                     faults.push("no primary after a refused handoff".into());
                     break 'switches;
                 }
+                polls += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
     }
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(commands);
     println!("RESULT handoffs: {done}/{CHANGES} completed, {refused_changes} refused");
     let sent: Vec<_> = writers
         .into_iter()
@@ -989,23 +1051,69 @@ async fn writes_beside_planned_changes_of_the_primary() {
         .collect();
 
     let mut expected = Vec::new();
+    let attempted: usize = sent
+        .iter()
+        .map(|(_, _, _, replies, _)| replies.attempted_rows)
+        .sum();
+    println!("RESULT planned attempted_rows={attempted} excluding seed");
+    let pairs = warmups + windows.iter().map(|(_, _, pulses)| *pulses).sum::<usize>();
+    let batches = 1 + windows.iter().filter(|(_, _, pulses)| *pulses != 0).count();
+    if attempted != pairs * 2 * CLIENTS as usize + batches * (BULK as usize - 1) {
+        faults.push("inconclusive: missing scheduled attempts".into());
+    }
+    if attempted > 2 * MAX_PAIRS * CLIENTS as usize + (MAX_CHANGES + 1) * (BULK as usize - 1) {
+        faults.push("writer budget exceeded".into());
+    }
     if !deleted.load(std::sync::atomic::Ordering::SeqCst) {
         faults.push("no acknowledged delete in the planned case".into());
     }
-    for (client, stored, updates, replies) in &sent {
+    for (change, &(start, end, pulses)) in windows.iter().enumerate() {
+        let mut overlapping = 0;
+        let mut accepted = 0;
+        for (client, _, _, _, attempts) in &sent {
+            let width = if *client == 0 { BULK as usize } else { 1 };
+            if let Some((_, insert)) = attempts.iter().find(|(index, insert)| {
+                *index == change && insert.rows == width && insert.overlaps(start, end)
+            }) {
+                overlapping += 1;
+                accepted += usize::from(insert.acknowledged);
+                if *client == 0 {
+                    println!(
+                        "RESULT planned bulk {change}: start_us={} end_us={} rpc_us={} ok={}",
+                        insert.started.saturating_duration_since(start).as_micros(),
+                        insert.ended.saturating_duration_since(start).as_micros(),
+                        end.duration_since(start).as_micros(),
+                        insert.acknowledged
+                    );
+                }
+            }
+        }
+        println!(
+            "RESULT planned overlap {change}: {overlapping}/8 client0_width={BULK} pulses={pulses} acknowledged={accepted}"
+        );
+        if overlapping != CLIENTS {
+            faults.push(format!(
+                "inconclusive: missing writer overlap at change {change}"
+            ));
+        }
+    }
+    for (client, stored, updates, replies, _) in &sent {
         println!(
             "RESULT planned client {client}: {replies:?}, {} retained inserts, {updates} updates",
             stored.len()
         );
         if stored.is_empty() || replies.incomplete() {
-            faults.push(format!("client {client} incomplete: {replies:?}"));
+            faults.push(format!(
+                "inconclusive: client {client} incomplete: {replies:?}"
+            ));
         }
         expected.push((Some(*client), Some(*updates)));
         expected.extend(stored.iter().map(|&id| (Some(id), Some(1))));
     }
     expected.sort_unstable();
     let table = |node: &RedDBRuntime| {
-        let answer = node.execute_query("SELECT id, n FROM moved");
+        // Even an extra row beyond every attempted insert must fail equality.
+        let answer = node.execute_query(&format!("SELECT id, n FROM moved LIMIT {}", MAX_ROWS + 1));
         let mut rows: Vec<_> = answer
             .expect("rows")
             .result
@@ -1020,16 +1128,39 @@ async fn writes_beside_planned_changes_of_the_primary() {
         rows
     };
     let end = Instant::now() + Duration::from_secs(20);
-    while table(&node_a.runtime) != table(&node_b.runtime) {
-        if Instant::now() >= end {
-            faults.push("servers did not converge within 20 seconds".into());
-            break;
+    let read = |node: &RedDBRuntime, name: &str, faults: &mut Vec<String>| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| table(node)))
+            .map_err(|_| faults.push(format!("inconclusive: {name} read failed")))
+            .ok()
+    };
+    let mut of_a = read(&node_a.runtime, "node-a", &mut faults);
+    let mut of_b = read(&node_b.runtime, "node-b", &mut faults);
+    if of_a != of_b {
+        // Preserve the first observation separately from the final verdict.
+        let mut pending = Vec::new();
+        for (name, rows) in [("node-a", &of_a), ("node-b", &of_b)] {
+            if let Some(rows) = rows {
+                handoff::compare(
+                    &format!("{name} before convergence"),
+                    &expected,
+                    rows,
+                    &mut pending,
+                );
+            }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        println!("RESULT before convergence: {pending:?}");
+        tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
+        of_a = read(&node_a.runtime, "node-a", &mut faults);
+        of_b = read(&node_b.runtime, "node-b", &mut faults);
+        if of_a != of_b {
+            faults.push("servers did not converge within 20 seconds".into());
+        }
     }
-    let (of_a, of_b) = (table(&node_a.runtime), table(&node_b.runtime));
-    handoff::compare("node-a live", &expected, &of_a, &mut faults);
-    handoff::compare("node-b live", &expected, &of_b, &mut faults);
+    for (name, rows) in [("node-a live", &of_a), ("node-b live", &of_b)] {
+        if let Some(rows) = rows {
+            handoff::compare(name, &expected, rows, &mut faults);
+        }
+    }
     let disks = [
         ("node-a reopened", handoff::restart_options(&node_a.runtime)),
         ("node-b reopened", handoff::restart_options(&node_b.runtime)),
@@ -1047,10 +1178,10 @@ async fn writes_beside_planned_changes_of_the_primary() {
         if !outcome.is_ok_and(|report| report.flushed_wal && report.final_checkpoint) {
             faults.push(format!("{name} incomplete shutdown"));
         }
-        let rows = tokio::task::spawn_blocking(move || table(&handoff::reopen(options)))
-            .await
-            .expect("read reopened node");
-        handoff::compare(name, &expected, &rows, &mut faults);
+        match tokio::task::spawn_blocking(move || table(&handoff::reopen(options))).await {
+            Ok(rows) => handoff::compare(name, &expected, &rows, &mut faults),
+            Err(error) => faults.push(format!("inconclusive: {name} read failed: {error}")),
+        }
     }
     println!(
         "RESULT planned ledger: {} expected rows, faults={faults:?}",

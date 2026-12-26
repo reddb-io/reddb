@@ -3068,6 +3068,12 @@ mod tests {
 
     /// A primary and its replica, with the same 400 rows.
     fn two_servers(directory: &Path) -> (RedDBRuntime, RedDBRuntime) {
+        let (first, second) = seed_servers(directory);
+        follow(&first, &second, &LogicalChangeApplier::new(0));
+        (first, second)
+    }
+
+    fn seed_servers(directory: &Path) -> (RedDBRuntime, RedDBRuntime) {
         let open_one = |name: &str, replication: ReplicationConfig| {
             let options =
                 small(&directory.join(name), replication).with_replica_loop_enabled(false);
@@ -3083,7 +3089,6 @@ mod tests {
         ] {
             run_as(&first, 1, &sql).expect("first rows");
         }
-        follow(&first, &second, &LogicalChangeApplier::new(0));
         (first, second)
     }
 
@@ -3104,25 +3109,33 @@ mod tests {
 
     /// The rows by a walk, and some of them by the key.
     fn table_of(runtime: &RedDBRuntime) -> Vec<(Option<i64>, Option<i64>)> {
-        table_with_cells(runtime, Value::as_integer)
+        table_with_cells(runtime, Value::as_integer, None)
     }
 
     fn table_with_cells(
         runtime: &RedDBRuntime,
         integer: fn(&Value) -> Option<i64>,
+        max_rows: Option<usize>,
     ) -> Vec<(Option<i64>, Option<i64>)> {
-        let read = |sql: &str| -> Vec<_> {
-            let rows = answer(runtime, sql).into_iter();
+        let read = |sql: &str, limit: Option<usize>| -> Vec<_> {
+            let rows = match limit {
+                Some(max) => answer(runtime, &format!("{sql} LIMIT {}", max + 1)),
+                None => answer(runtime, sql),
+            }
+            .into_iter();
             rows.map(|row| {
                 let cell = |at: usize| row[at].as_ref().and_then(integer);
                 (cell(0), cell(1))
             })
             .collect()
         };
-        let mut rows = read("SELECT id, n FROM t");
+        let mut rows = read("SELECT id, n FROM t", max_rows);
         rows.sort();
         for id in PROBED_IDS {
-            rows.extend(read(&format!("SELECT id, n FROM t WHERE id = {id}")));
+            rows.extend(read(
+                &format!("SELECT id, n FROM t WHERE id = {id}"),
+                max_rows.map(|_| 1),
+            ));
             rows.push((Some(-1), Some(id)));
         }
         rows
@@ -3320,7 +3333,11 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_role_beside_single_statements() {
+    fn a_change_of_role_beside_single_statements_bounded() {
+        use crate::runtime::index_store::MutationTestPhase;
+        use std::sync::{mpsc, Mutex};
+        use std::time::{Duration, Instant};
+
         const CLIENTS: u64 = 8;
         const BULK: usize = 300;
         let statement = |writer: u64, id: usize| match writer {
@@ -3334,7 +3351,27 @@ mod tests {
         let mut confirmed_deletes = 0;
         for round in 0..20_u64 {
             let directory = tempfile::tempdir().expect("directory");
-            let (first, second) = two_servers(directory.path());
+            let (first, second) = seed_servers(directory.path());
+            let setup = |after, limit| {
+                let records = first
+                    .primary_replication()
+                    .expect("primary")
+                    .wal_buffer
+                    .read_since(after, limit + 1);
+                assert!(
+                    records.len() <= limit,
+                    "inconclusive: setup replay budget exhausted"
+                );
+                let applier = LogicalChangeApplier::new(after);
+                for (_, bytes) in records {
+                    let record = ChangeRecord::decode(&bytes).expect("setup record");
+                    applier
+                        .apply(&second.db(), &record, ApplyMode::Replica)
+                        .expect("setup replay");
+                    impl_replica_loop::sync_replicated_change_aux_state(&second, &record);
+                }
+            };
+            setup(0, 512);
             let position = first.primary_logical_head_lsn();
             for sql in [
                 "CREATE KV pairs",
@@ -3343,69 +3380,146 @@ mod tests {
             ] {
                 run_as(&first, 1, sql).expect(sql);
             }
-            follow(&first, &second, &LogicalChangeApplier::new(position));
+            setup(position, 64);
             let log = first.primary_replication().expect("primary");
             let start = first.primary_logical_head_lsn();
-            let stop = std::sync::atomic::AtomicBool::new(false);
-            let (sent, records, demotion) = std::thread::scope(|scope| {
+            // Three pairs per client: warm up, race the fence, then challenge
+            // the closed gate while demotion is still in progress. No retries.
+            let (ready, racing) = mpsc::channel();
+            let (completed, fenced) = mpsc::channel();
+            let fence_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (sent, records, demotion, window, race_ready) = std::thread::scope(|scope| {
+                let mut race = Vec::new();
+                let mut challenge = Vec::new();
                 let writers: Vec<_> = (0..CLIENTS)
                     .map(|writer| {
-                        let (first, stop) = (&first, &stop);
+                        let (go, start_race) = mpsc::channel();
+                        race.push(go);
+                        let (go, after_fence) = mpsc::channel();
+                        challenge.push(go);
+                        let (first, ready, completed) = (&first, ready.clone(), completed.clone());
                         scope.spawn(move || {
-                            let client = 100 + writer;
-                            set_current_connection_id(client);
+                            set_current_connection_id(100 + writer);
                             let (mut rows, mut updates, mut deleted) = (Vec::new(), 0_i64, false);
                             let mut replies = handoff::Replies::default();
-                            for n in 0..768 {
+                            let mut attempts = Vec::new();
+                            let mut late_update = false;
+                            for n in 0..3 {
+                                if (n == 1 && start_race.recv().is_err())
+                                    || (n == 2 && after_fence.recv().is_err())
+                                {
+                                    replies.exhausted = true;
+                                    break;
+                                }
                                 let id = (10_000 + n * CLIENTS + writer) as usize;
-                                if replies.send(first, &statement(writer, id)) {
+                                let sql = statement(writer, id);
+                                if n == 1 && writer == 4 {
+                                    let _ = ready.send(());
+                                }
+                                let insert = handoff::Insert::submit(
+                                    &mut replies,
+                                    first,
+                                    &sql,
+                                    if writer == 4 { BULK } else { 1 },
+                                );
+                                if n == 2 {
+                                    let _ = completed.send(());
+                                }
+                                if insert.acknowledged {
                                     rows.push(id);
                                 }
+                                attempts.push(insert);
                                 if replies.incomplete() {
                                     break;
                                 }
                                 if writer == 0 && n == 0 {
-                                    deleted = replies.send(first, "DELETE FROM t WHERE id = 399");
+                                    deleted =
+                                        replies.send(first, "DELETE FROM t WHERE id = 399", 1);
                                 } else {
                                     let update =
                                         format!("UPDATE t SET n = n + 1 WHERE id = {writer}");
-                                    if replies.send(first, &update) {
+                                    if replies.send(first, &update, 1) {
                                         updates += 1;
+                                        late_update = n == 2;
                                     }
                                 }
-                                if stop.load(std::sync::atomic::Ordering::SeqCst)
-                                    || replies.incomplete()
-                                {
+                                if replies.incomplete() {
                                     break;
                                 }
-                                replies.exhausted = n == 767;
                             }
                             clear_current_connection_id();
-                            (writer, rows, updates, deleted, replies)
+                            (
+                                writer,
+                                rows,
+                                updates,
+                                deleted,
+                                replies,
+                                attempts,
+                                late_update,
+                            )
                         })
                     })
                     .collect();
-                std::thread::sleep(std::time::Duration::from_millis(60 + round * 7));
+                drop((ready, completed));
+                let fenced = Mutex::new(fenced);
+                let hooks = first.index_store_ref();
+                let complete = Arc::clone(&fence_complete);
+                hooks.set_mutation_test_hook(Some(Arc::new(move |_, phase| {
+                    if phase == MutationTestPhase::DemotionFenced {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        for go in &challenge {
+                            let _ = go.send(());
+                        }
+                        let receiver = fenced.lock().expect("fence replies");
+                        for _ in 0..CLIENTS {
+                            if receiver
+                                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        complete.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })));
+                std::thread::sleep(Duration::from_millis(60 + round * 7));
+                for go in race {
+                    let _ = go.send(());
+                }
+                let race_ready = racing.recv_timeout(Duration::from_secs(2)).is_ok();
+                let before = Instant::now();
                 let demotion = first.demote_to_replica_in_process("127.0.0.1:1".into(), 5);
-                let records = log.wal_buffer.read_since(start, usize::MAX);
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let window = (before, Instant::now());
+                // Drop the senders even on a failure before the fence.
+                hooks.set_mutation_test_hook(None);
+                let records = log.wal_buffer.read_since(start, 1_025);
+                std::thread::sleep(Duration::from_millis(30));
                 let sent: Vec<_> = writers
                     .into_iter()
                     .map(|writer| writer.join().expect("writer"))
                     .collect();
-                (sent, records, demotion)
+                (sent, records, demotion, window, race_ready)
             });
             let applier = LogicalChangeApplier::new(start);
-            for (_, bytes) in &records {
-                let record = ChangeRecord::decode(bytes).expect("record");
-                applier
-                    .apply(&second.db(), &record, ApplyMode::Replica)
-                    .expect("apply");
+            let mut faults = Vec::new();
+            if !race_ready || !fence_complete.load(std::sync::atomic::Ordering::SeqCst) {
+                faults.push("inconclusive: incomplete race or fence rendezvous".into());
+            }
+            if records.len() > 1_024 {
+                faults.push("inconclusive: replay record budget exhausted".into());
+            }
+            for (_, bytes) in records.iter().take(1_024) {
+                let Ok(record) = ChangeRecord::decode(bytes) else {
+                    faults.push("record decode failed".into());
+                    break;
+                };
+                if let Err(error) = applier.apply(&second.db(), &record, ApplyMode::Replica) {
+                    faults.push(format!("replay failed: {error:?}"));
+                    break;
+                }
                 impl_replica_loop::sync_replicated_change_aux_state(&second, &record);
             }
             let (mut stored, mut updated, mut refused) = (0, 0, 0);
-            let mut faults = Vec::new();
             if let Err(error) = demotion {
                 faults.push(format!("demotion failed: {error}"));
             }
@@ -3422,10 +3536,31 @@ mod tests {
             let mut pairs = Vec::new();
             let mut documents = Vec::new();
             let mut nodes = Vec::new();
-            for (writer, rows, updates, deleted, replies) in &sent {
+            let mut overlapping = 0;
+            let mut racing = 0;
+            let mut attempted = 0;
+            for (writer, rows, updates, deleted, replies, attempts, late_update) in &sent {
+                attempted += replies.attempted_rows;
+                let width = if *writer == 4 { BULK } else { 1 };
+                if attempts
+                    .get(1)
+                    .is_some_and(|insert| insert.overlaps(window.0, window.1))
+                {
+                    racing += 1;
+                }
+                if *late_update || attempts.get(2).is_some_and(|insert| insert.acknowledged) {
+                    faults.push(format!("client {writer} acknowledged after the fence"));
+                }
+                if attempts.get(2).is_some_and(|insert| {
+                    insert.rows == width && insert.overlaps(window.0, window.1)
+                }) {
+                    overlapping += 1;
+                }
                 println!("RESULT unplanned round {round}, client {writer}: {replies:?}, delete={deleted}");
-                if replies.incomplete() {
-                    faults.push(format!("incomplete replies from client {writer}"));
+                if replies.incomplete() || rows.is_empty() {
+                    faults.push(format!(
+                        "inconclusive: incomplete replies or no stored rows from client {writer}"
+                    ));
                 }
                 stored += rows.len();
                 updated += updates;
@@ -3448,6 +3583,10 @@ mod tests {
                     }
                 }
             }
+            println!("RESULT direct overlap {round}: {overlapping}/8 client4_width={BULK} attempted_rows={attempted} racing={racing}");
+            if racing == 0 || overlapping != CLIENTS || attempted != 3 * (BULK + 15) {
+                faults.push("inconclusive: missing direct workload or fence overlap".into());
+            }
             t.sort_unstable();
             let scanned = t.len();
             for id in PROBED_IDS {
@@ -3460,7 +3599,8 @@ mod tests {
             documents.sort_unstable();
             nodes.sort_unstable();
             let check = |name: &str, runtime: &RedDBRuntime, faults: &mut Vec<String>| {
-                let actual = table_with_cells(runtime, handoff::integer);
+                let actual =
+                    table_with_cells(runtime, handoff::integer, Some(400 + 3 * (BULK + 4)));
                 handoff::compare(&format!("{name} table"), &t, &actual, faults);
                 let text = |cell: &Option<Value>| {
                     cell.as_ref().and_then(Value::as_text).map(str::to_owned)
@@ -3470,15 +3610,15 @@ mod tests {
                     Some(Value::UnsignedInteger(n)) => i64::try_from(*n).ok(),
                     _ => None,
                 };
-                let mut kv: Vec<_> = answer(runtime, "SELECT key, value FROM pairs")
+                let mut kv: Vec<_> = answer(runtime, "SELECT key, value FROM pairs LIMIT 4")
                     .iter()
                     .map(|row| (text(&row[0]), number(&row[1])))
                     .collect();
-                let mut docs: Vec<_> = answer(runtime, "SELECT n FROM docs")
+                let mut docs: Vec<_> = answer(runtime, "SELECT n FROM docs LIMIT 4")
                     .iter()
                     .map(|row| number(&row[0]))
                     .collect();
-                let mut graph: Vec<_> = answer(runtime, "SELECT label, node_type FROM net")
+                let mut graph: Vec<_> = answer(runtime, "SELECT label, node_type FROM net LIMIT 4")
                     .iter()
                     .map(|row| (text(&row[0]), text(&row[1])))
                     .collect();
@@ -3489,8 +3629,15 @@ mod tests {
                 handoff::compare(&format!("{name} docs"), &documents, &docs, faults);
                 handoff::compare(&format!("{name} net"), &nodes, &graph, faults);
             };
-            check("former primary", &first, &mut faults);
-            check("receiving replica", &second, &mut faults);
+            for (name, node) in [("former primary", &first), ("receiving replica", &second)] {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    check(name, node, &mut faults)
+                }))
+                .is_err()
+                {
+                    faults.push(format!("inconclusive: {name} read failed"));
+                }
+            }
             let disks = [
                 ("former primary reopened", handoff::restart_options(&first)),
                 (
@@ -3500,14 +3647,21 @@ mod tests {
             ];
             drop((log, first, second));
             for (name, options) in disks {
-                check(name, &handoff::reopen(options), &mut faults);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    check(name, &handoff::reopen(options), &mut faults)
+                }))
+                .is_err()
+                {
+                    faults.push(format!("inconclusive: {name} read failed"));
+                }
+            }
+            if stored == 0 || updated == 0 || refused == 0 {
+                faults.push("inconclusive: missing acknowledged or refused writes".into());
             }
             println!(
                 "RESULT unplanned round {round}: {stored} inserts and {updated} updates answered with OK, \
                  {refused} refused, faults: {faults:?}"
             );
-            assert!(stored > 0 && updated > 0, "the clients changed nothing");
-            assert!(refused > 0, "no statement came after the change of role");
             if !faults.is_empty() {
                 wrong.push(round);
             }
