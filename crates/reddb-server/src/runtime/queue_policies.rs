@@ -35,8 +35,16 @@ pub(super) fn as_server<R>(run: impl FnOnce() -> R) -> R {
     with_snapshot_bundle(&server, run)
 }
 
+/// What a push finds out about its deduplication key.
+pub(super) enum KnownKey {
+    /// This message has it, so the push is a duplicate.
+    Duplicate(EntityId),
+    /// The key is free. `rows` are those of the key that don't count.
+    Free { rows: Vec<EntityId> },
+}
+
 impl RedDBRuntime {
-    fn checks_queue_messages(&self, queue: &str) -> bool {
+    pub(super) fn checks_queue_messages(&self, queue: &str) -> bool {
         self.is_rls_enabled(queue) && row_policies_limit_caller()
     }
 
@@ -233,9 +241,10 @@ impl RedDBRuntime {
         queue: &str,
         dedup_key: &str,
         now_ns: u64,
-    ) -> RedDBResult<Option<EntityId>> {
+    ) -> RedDBResult<KnownKey> {
         if !self.checks_queue_messages(queue) {
-            return find_queue_dedup(store, queue, dedup_key, now_ns);
+            let known = find_queue_dedup(store, queue, dedup_key, now_ns)?;
+            return Ok(known.map_or(KnownKey::Free { rows: Vec::new() }, KnownKey::Duplicate));
         }
         let tenant = current_tenant();
         let rows = super::queue_storage_index::dedup_rows(
@@ -245,7 +254,7 @@ impl RedDBRuntime {
             now_ns,
             usize::MAX,
         )?;
-        for (row, message) in rows {
+        for &(row, message) in &rows {
             let Some(message) = message.map(EntityId::new) else {
                 continue;
             };
@@ -261,10 +270,12 @@ impl RedDBRuntime {
                 }
             };
             if known {
-                return Ok(Some(message));
+                return Ok(KnownKey::Duplicate(message));
             }
         }
-        Ok(None)
+        Ok(KnownKey::Free {
+            rows: rows.into_iter().map(|(row, _)| row).collect(),
+        })
     }
 
     /// The tenant to store with a key, for [`Self::find_queue_duplicate`].
