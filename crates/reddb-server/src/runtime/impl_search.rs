@@ -815,7 +815,8 @@ impl RedDBRuntime {
             }
         } else {
             vectors = manager
-                .scan(Some(&view.snapshot), |_| true)
+                .rows(crate::storage::Versions::VisibleTo(&view.snapshot))
+                .collect(|_| true)?
                 .into_iter()
                 .filter(|entity| {
                     !rls_enabled
@@ -909,7 +910,7 @@ impl RedDBRuntime {
         if cursor.is_none() {
             #[cfg(test)]
             search_scan_tests::run_before_memory_scan();
-            let rows = manager.scan(snapshot, |_| true);
+            let rows = manager.resident_rows().collect_visible(snapshot, |_| true);
             // A checkpoint may have moved rows to disk during the scan.
             cursor = paged_cursor()?;
             if cursor.is_none() {
@@ -4591,7 +4592,7 @@ impl RedDBRuntime {
         // Entries are in the order of time, so the first one that stays ends the
         // search: every `ASK` comes through here.
         let mut expired = Vec::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let ts = entity
                 .data
                 .as_row()
@@ -7512,7 +7513,8 @@ mod citation_wedge_tests {
             .expect("audit collection");
         let mut rows = Vec::new();
         manager
-            .try_for_each_entity(usize::MAX, |entity| {
+            .rows(crate::storage::Versions::All)
+            .each(|entity| {
                 rows.push(entity.clone());
                 true
             })

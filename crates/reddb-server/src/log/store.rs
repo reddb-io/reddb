@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::id::{LogId, LogIdGenerator};
 use crate::runtime::execution_context::entity_visible_under_current_snapshot;
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+use crate::storage::unified::manager::Versions;
 use crate::storage::unified::store::{StoreError, UnifiedStore};
 use reddb_types::Value;
 
@@ -63,11 +64,11 @@ impl LogCollection {
     pub fn new(store: Arc<UnifiedStore>, config: LogCollectionConfig) -> Self {
         let _ = store.get_or_create_collection(&config.name);
 
-        // Restore ID generator from highest existing entry
+        // HTTP creates this handle per append. Seed from resident writes only.
         let id_gen = LogIdGenerator::new();
         if let Some(manager) = store.get_collection(&config.name) {
             let mut max_id = 0u64;
-            manager.for_each_entity(|entity| {
+            manager.resident_rows().each(|entity| {
                 if let Some(row) = entity.data.as_row() {
                     if let Some(Value::UnsignedInteger(id)) = row.get_field("id") {
                         if *id > max_id {
@@ -219,7 +220,7 @@ impl LogCollection {
 
         // `limit` comes from the request, so it must not size an allocation.
         let mut kept: BTreeMap<(u64, u64), LogEntry> = BTreeMap::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(Versions::All).each(|entity| {
             let Some(row) = entity.data.as_row() else {
                 return true;
             };
@@ -261,136 +262,71 @@ impl LogCollection {
 
     /// Apply retention policy: delete entries older than the threshold.
     pub fn apply_retention(&self) -> u64 {
-        match &self.config.retention {
-            LogRetention::Forever => 0,
-            LogRetention::Days(days) => {
-                let cutoff_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64
-                    - days * 86_400_000;
-                let cutoff_id = LogId::from_ms(cutoff_ms);
-                self.delete_before(cutoff_id)
-            }
-            LogRetention::MaxEntries(max) => {
-                let manager = match self.store.get_collection(&self.config.name) {
-                    Some(m) => m,
-                    None => return 0,
-                };
-
-                let mut ids: Vec<(u64, EntityId)> = Vec::new();
-                manager.for_each_entity(|entity| {
-                    if let Some(row) = entity.data.as_row() {
-                        if let Some(Value::UnsignedInteger(log_id)) = row.get_field("id") {
-                            ids.push((*log_id, entity.id));
-                        }
-                    }
-                    true
-                });
-
-                if ids.len() as u64 <= *max {
-                    return 0;
-                }
-
-                ids.sort_by_key(|(log_id, _)| *log_id);
-                let to_delete = ids.len() as u64 - max;
-                let mut deleted = 0u64;
-                for (_, entity_id) in ids.iter().take(to_delete as usize) {
-                    if self
-                        .store
-                        .delete(&self.config.name, *entity_id)
-                        .unwrap_or(false)
-                    {
-                        deleted += 1;
-                    }
-                }
-                deleted
-            }
-            LogRetention::MaxBytes(max_bytes) => {
-                let manager = match self.store.get_collection(&self.config.name) {
-                    Some(m) => m,
-                    None => return 0,
-                };
-
-                // Collect (log_id, entity_id, approx_size) sorted by time
-                let mut entries: Vec<(u64, EntityId, u64)> = Vec::new();
-                manager.for_each_entity(|entity| {
-                    if let Some(row) = entity.data.as_row() {
-                        let log_id = row
-                            .get_field("id")
-                            .and_then(|v| match v {
-                                Value::UnsignedInteger(n) => Some(*n),
-                                _ => None,
-                            })
-                            .unwrap_or(0);
-
-                        // Approximate entry size: 8 bytes per field + value sizes
-                        let mut size = 8u64; // id field
-                        for (key, value) in row.iter_fields() {
-                            size += key.len() as u64 + estimate_value_size(value);
-                        }
-                        entries.push((log_id, entity.id, size));
-                    }
-                    true
-                });
-
-                entries.sort_by_key(|(log_id, _, _)| *log_id);
-
-                let total_size: u64 = entries.iter().map(|(_, _, s)| s).sum();
-                if total_size <= *max_bytes {
-                    return 0;
-                }
-
-                // Delete oldest entries until under budget
-                let mut to_free = total_size - max_bytes;
-                let mut deleted = 0u64;
-                for (_, entity_id, size) in &entries {
-                    if to_free == 0 {
-                        break;
-                    }
-                    if self
-                        .store
-                        .delete(&self.config.name, *entity_id)
-                        .unwrap_or(false)
-                    {
-                        deleted += 1;
-                        to_free = to_free.saturating_sub(*size);
-                    }
-                }
-                deleted
-            }
-        }
+        self.try_apply_retention().unwrap_or_else(|error| {
+            tracing::error!(%error, collection = self.config.name, "log retention failed");
+            0
+        })
     }
 
-    fn delete_before(&self, cutoff: LogId) -> u64 {
-        let manager = match self.store.get_collection(&self.config.name) {
-            Some(m) => m,
-            None => return 0,
-        };
-
-        let mut to_delete = Vec::new();
-        manager.for_each_entity(|entity| {
-            if let Some(row) = entity.data.as_row() {
-                if let Some(Value::UnsignedInteger(log_id)) = row.get_field("id") {
-                    if *log_id < cutoff.raw() {
-                        to_delete.push(entity.id);
-                    }
-                }
+    /// Finish reading the deletion candidates before changing the collection.
+    pub fn try_apply_retention(&self) -> Result<u64, StoreError> {
+        let (cutoff, budget) = match self.config.retention {
+            LogRetention::Forever => return Ok(0),
+            LogRetention::Days(days) => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let cutoff_ms = now_ms.saturating_sub(days.saturating_mul(86_400_000));
+                (Some(LogId::from_ms(cutoff_ms).raw()), 0)
             }
+            LogRetention::MaxEntries(limit) | LogRetention::MaxBytes(limit) => (None, limit),
+        };
+        let Some(manager) = self.store.get_collection(&self.config.name) else {
+            return Ok(0);
+        };
+        let by_size = matches!(self.config.retention, LogRetention::MaxBytes(_));
+        let mut entries = Vec::new();
+        let mut total = 0u64;
+        manager.rows(Versions::Latest).each(|entity| {
+            let Some(row) = entity.data.as_row() else {
+                return true;
+            };
+            let Some(Value::UnsignedInteger(id)) = row.get_field("id") else {
+                return true;
+            };
+            if cutoff.is_some_and(|before| *id >= before) {
+                return true;
+            }
+            let cost = if by_size {
+                row.iter_fields().fold(8u64, |size, (key, value)| {
+                    size.saturating_add(key.len() as u64)
+                        .saturating_add(estimate_value_size(value))
+                })
+            } else {
+                1
+            };
+            total = total.saturating_add(cost);
+            entries.push((*id, entity.id, cost));
             true
-        });
-
-        let mut deleted = 0u64;
-        for entity_id in to_delete {
-            if self
-                .store
-                .delete(&self.config.name, entity_id)
-                .unwrap_or(false)
-            {
+        })?;
+        if total <= budget {
+            return Ok(0);
+        }
+        if cutoff.is_none() {
+            entries.sort_unstable_by_key(|(id, entity, _)| (*id, entity.raw()));
+        }
+        let mut deleted = 0;
+        for (_, entity, cost) in entries {
+            if total <= budget {
+                break;
+            }
+            if self.store.delete(&self.config.name, entity)? {
                 deleted += 1;
             }
+            total = total.saturating_sub(cost);
         }
-        deleted
+        Ok(deleted)
     }
 
     /// Total number of entries.

@@ -1637,7 +1637,12 @@ impl LogicalChangeApplier {
         let mut previous = match record.operation {
             ChangeOperation::Refresh => store
                 .get_collection(&record.collection)
-                .map(|manager| manager.query_all(|_| true))
+                .map(|manager| {
+                    manager
+                        .rows(crate::storage::Versions::All)
+                        .collect(|_| true)
+                })
+                .transpose()?
                 .unwrap_or_default(),
             _ if publish_progress.is_some() => store
                 .try_get(
@@ -2051,7 +2056,13 @@ impl LogicalChangeApplier {
                     let current = match record.operation {
                         ChangeOperation::Refresh => store
                             .get_collection(&record.collection)
-                            .map(|manager| manager.query_all(|entity| entity.xmax == 0))
+                            .map(|manager| {
+                                manager
+                                    .rows(crate::storage::Versions::All)
+                                    .collect(|entity| entity.xmax == 0)
+                            })
+                            .transpose()
+                            .map_err(|error| error.to_string())?
                             .unwrap_or_default(),
                         ChangeOperation::Insert | ChangeOperation::Update => incoming
                             .into_iter()

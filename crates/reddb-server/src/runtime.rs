@@ -1741,6 +1741,7 @@ struct RuntimeInner {
     /// runtime-local; persistent accounting belongs in catalog stats.
     kv_stats: KvStatsCounters,
     metrics_ingest_stats: MetricsIngestCounters,
+    last_rollups: parking_lot::Mutex<Option<metrics_sums::LastRollups>>,
     metrics_tenant_activity_stats: MetricsTenantActivityCounters,
     /// Issue #1457 — Concurrent claim counters rendered onto `/metrics`.
     /// Process-local; counters reset on restart by design.
@@ -2028,10 +2029,7 @@ impl RedDBRuntime {
                 let coordinator = weak.upgrade()?.cluster_coordinator.read().clone()?;
                 coordinator.third_replica_rows(name)
             }));
-        *self.inner.cluster_coordinator.write() = Some(coordinator);
-        self.inner
-            .has_cluster_coordinator
-            .store(true, AtomicOrdering::Release);
+        self.replace_cluster_coordinator(Some(coordinator), None);
     }
 
     /// Detach the live sharded cluster coordinator on shutdown, breaking the
@@ -2039,10 +2037,42 @@ impl RedDBRuntime {
     /// and storage handles release cleanly.
     #[cfg(not(target_family = "wasm"))]
     pub fn detach_cluster_coordinator(&self) {
-        self.inner
-            .has_cluster_coordinator
-            .store(false, AtomicOrdering::Release);
-        *self.inner.cluster_coordinator.write() = None;
+        self.replace_cluster_coordinator(None, None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn detach_cluster_coordinator_for(
+        &self,
+        supervisor: &crate::replication::supervisor::SupervisorNode,
+    ) {
+        self.replace_cluster_coordinator(None, Some(supervisor));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn replace_cluster_coordinator(
+        &self,
+        next: Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>>,
+        stopping: Option<&crate::replication::supervisor::SupervisorNode>,
+    ) {
+        let displaced = {
+            let mut slot = self.inner.cluster_coordinator.write();
+            // A delayed stop must not detach a replacement, even on the same node.
+            if let Some(owner) = stopping {
+                if !slot
+                    .as_ref()
+                    .is_some_and(|current| std::ptr::eq(current.supervisor().as_ref(), owner))
+                {
+                    return;
+                }
+            }
+            let old = std::mem::replace(&mut *slot, next);
+            self.inner
+                .has_cluster_coordinator
+                .store(slot.is_some(), AtomicOrdering::Release);
+            old
+        };
+        // The last coordinator can drop its supervisor, whose stop reenters us.
+        drop(displaced);
     }
 
     /// Return the attached live sharded cluster coordinator, if running in
@@ -2232,6 +2262,8 @@ pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
 mod expr_eval;
 pub(crate) mod fast_hash;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod cluster_lifecycle_tests;
 #[cfg(test)]
 mod geo_index_tests;
 mod graph_dsl;
@@ -2330,6 +2362,8 @@ mod evaluator_differential;
 mod failed_read_tests;
 #[cfg(test)]
 mod full_read_tests;
+#[cfg(test)]
+mod rows_on_disk_tests;
 mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;
@@ -2444,6 +2478,7 @@ pub(crate) mod memory_buffers;
 mod memory_count_tests;
 pub(crate) mod memory_line;
 pub(crate) mod metric_descriptor_catalog;
+pub(crate) mod metrics_sums;
 pub(crate) mod mutation;
 #[cfg(test)]
 mod mutation_index_topology_tests;

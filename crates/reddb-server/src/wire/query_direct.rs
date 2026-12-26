@@ -399,7 +399,7 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
         // unbounded scan here (the runtime's canonical path has the
         // parallel-scan branch for that).
         limit?;
-        let scan = manager.try_for_each_entity(usize::MAX, |entity| {
+        let scan = manager.rows(crate::storage::Versions::All).each(|entity| {
             if body.failed() || (row_count as usize) >= hard_limit {
                 return false;
             }

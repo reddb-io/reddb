@@ -161,7 +161,7 @@ fn visit_chain_rows(
 ) -> RedDBResult<()> {
     let mut failure = None;
     super::function_budget::try_scan(
-        |visit| manager.try_for_each_entity(usize::MAX, visit),
+        |visit| manager.rows(crate::storage::Versions::All).each(visit),
         |entity| {
             let result = match &entity.data {
                 EntityData::Row(row) => consume(row),

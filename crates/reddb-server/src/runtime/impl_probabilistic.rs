@@ -263,7 +263,7 @@ impl RedDBRuntime {
                 String,
                 ((u64, u64, u64), String, Option<Vec<u8>>),
             > = std::collections::BTreeMap::new();
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
                     return true;
                 }
@@ -327,7 +327,7 @@ impl RedDBRuntime {
                 continue;
             };
             let mut latest: Option<((u64, u64, u64), String, Vec<u8>)> = None;
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
                     return true;
                 }
@@ -384,7 +384,7 @@ impl RedDBRuntime {
                 continue;
             };
             let mut only_state = true;
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 only_state = matches!(
                     &entity.data,
                     EntityData::Row(row) if row.get_field(PROB_STATE_KIND_FIELD).is_some()
@@ -659,7 +659,7 @@ impl RedDBRuntime {
         };
         let mut latest: std::collections::HashMap<String, (u64, Option<Value>)> =
             std::collections::HashMap::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let EntityData::Row(row) = &entity.data else {
                 return true;
             };
@@ -728,7 +728,7 @@ impl RedDBRuntime {
             return Ok(false);
         };
         let mut latest: Option<(u64, bool)> = None;
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let EntityData::Row(row) = &entity.data else {
                 return true;
             };
@@ -879,7 +879,7 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(SKETCHES_STATE_COLLECTION) else {
             return Ok((ids, max_version));
         };
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             if let EntityData::Row(row) = &entity.data {
                 if row.get_field(PROB_STATE_KIND_FIELD).is_some()
                     && matches!(row.get_field("key"), Some(Value::Text(k)) if k.as_ref() == name)
@@ -1327,7 +1327,7 @@ impl RedDBRuntime {
             return Ok(());
         };
         let mut ids = Vec::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             if let EntityData::Row(row) = &entity.data {
                 if matches!(row.get_field("key"), Some(Value::Text(candidate)) if candidate.as_ref() == key) {
                     ids.push(entity.id);
@@ -3072,7 +3072,8 @@ mod recovery_tests {
             if let Some(manager) = store.get_collection("red.config") {
                 let mut polluted = Vec::new();
                 manager
-                    .try_for_each_entity(usize::MAX, |entity| {
+                    .rows(crate::storage::Versions::All)
+                    .each(|entity| {
                         if let super::EntityData::Row(row) = &entity.data {
                             if let Some(super::Value::Text(key)) = row.get_field("key") {
                                 if key.starts_with(super::PROB_HLL_STATE_PREFIX)

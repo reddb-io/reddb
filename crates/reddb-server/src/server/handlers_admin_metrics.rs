@@ -232,12 +232,6 @@ impl RedDBServer {
                 deferrals.deferrals_total,
             ),
             (
-                "reddb_checkpoint_forced_publications_total",
-                "counter",
-                "Collections a deferring checkpoint copied whole because the WAL kept for deferrals was at its bound.",
-                deferrals.forced_publications_total,
-            ),
-            (
                 "reddb_checkpoint_deferred_collections",
                 "gauge",
                 "Collections the last checkpoint left unpublished for a reader.",

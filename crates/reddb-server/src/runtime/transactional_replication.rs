@@ -1379,8 +1379,8 @@ impl RedDBRuntime {
             } else {
                 drop(tracker);
                 if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                    let _ =
-                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                    let _ = manager.rows(crate::storage::Versions::All).each(
+                        &mut |entity: &UnifiedEntity| {
                             if !self.snapshot_manager().is_active(entity.xmin) {
                                 if let EntityData::Row(row) = &entity.data {
                                     let is_outbox = row.get_field("key").and_then(|v| v.as_text())
@@ -1402,7 +1402,8 @@ impl RedDBRuntime {
                                 }
                             }
                             true
-                        });
+                        },
+                    );
                 }
             }
         }
@@ -1664,8 +1665,8 @@ impl RedDBRuntime {
             } else {
                 drop(tracker);
                 if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                    let _ =
-                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                    let _ = manager.rows(crate::storage::Versions::All).each(
+                        &mut |entity: &UnifiedEntity| {
                             if !self.snapshot_manager().is_active(entity.xmin) {
                                 if let EntityData::Row(row) = &entity.data {
                                     let is_outbox = row.get_field("key").and_then(|v| v.as_text())
@@ -1687,7 +1688,8 @@ impl RedDBRuntime {
                                 }
                             }
                             true
-                        });
+                        },
+                    );
                 }
             }
         }
@@ -2172,8 +2174,8 @@ impl RedDBRuntime {
             } else {
                 drop(tracker);
                 if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                    let _ =
-                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                    let _ = manager.rows(crate::storage::Versions::All).each(
+                        &mut |entity: &UnifiedEntity| {
                             if !self.snapshot_manager().is_active(entity.xmin) {
                                 if let EntityData::Row(row) = &entity.data {
                                     let is_outbox = row.get_field("key").and_then(|v| v.as_text())
@@ -2195,7 +2197,8 @@ impl RedDBRuntime {
                                 }
                             }
                             true
-                        });
+                        },
+                    );
                 }
             }
         }
@@ -2460,27 +2463,30 @@ impl RedDBRuntime {
         if let Some(primary) = self.primary_replication() {
             let durable_head = primary.durable_projection_lsn();
             if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                let _ = manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
-                    if !self.snapshot_manager().is_active(entity.xmin) {
-                        if let EntityData::Row(row) = &entity.data {
-                            let is_outbox =
-                                row.get_field("key").and_then(|v| v.as_text()) == Some(OUTBOX_KEY);
-                            let old_last_lsn = row.get_field("last_lsn").and_then(|v| match v {
-                                reddb_types::Value::UnsignedInteger(v) => Some(*v),
-                                _ => None,
-                            });
-                            if is_outbox
-                                && old_last_lsn.is_some_and(|old_lsn| old_lsn <= durable_head)
-                            {
-                                retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                                    collection: OUTBOX_COLLECTION.into(),
-                                    entity_id: entity.id.raw(),
-                                });
+                let _ = manager.rows(crate::storage::Versions::All).each(
+                    &mut |entity: &UnifiedEntity| {
+                        if !self.snapshot_manager().is_active(entity.xmin) {
+                            if let EntityData::Row(row) = &entity.data {
+                                let is_outbox = row.get_field("key").and_then(|v| v.as_text())
+                                    == Some(OUTBOX_KEY);
+                                let old_last_lsn =
+                                    row.get_field("last_lsn").and_then(|v| match v {
+                                        reddb_types::Value::UnsignedInteger(v) => Some(*v),
+                                        _ => None,
+                                    });
+                                if is_outbox
+                                    && old_last_lsn.is_some_and(|old_lsn| old_lsn <= durable_head)
+                                {
+                                    retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                                        collection: OUTBOX_COLLECTION.into(),
+                                        entity_id: entity.id.raw(),
+                                    });
+                                }
                             }
                         }
-                    }
-                    true
-                });
+                        true
+                    },
+                );
             }
         }
         // The caller holds the checkpoint fence. Install the outbox privately,
@@ -2867,7 +2873,8 @@ impl RedDBRuntime {
         let mut batches = Vec::new();
         let mut live_unretired: Vec<(u64, EntityId)> = Vec::new();
         manager
-            .try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+            .rows(crate::storage::Versions::All)
+            .each(&mut |entity: &UnifiedEntity| {
                 if let EntityData::Row(row) = &entity.data {
                     if row.get_field("key").and_then(|value| value.as_text()) == Some(OUTBOX_KEY) {
                         let last_lsn = row.get_field("last_lsn").and_then(|value| match value {
@@ -4023,14 +4030,17 @@ mod receipt_tests {
                 return 0;
             };
             let mut count = 0usize;
-            let _ = manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
-                if let EntityData::Row(row) = &entity.data {
-                    if row.get_field("key").and_then(|v| v.as_text()) == Some(OUTBOX_KEY) {
-                        count += 1;
-                    }
-                }
-                true
-            });
+            let _ =
+                manager
+                    .rows(crate::storage::Versions::All)
+                    .each(&mut |entity: &UnifiedEntity| {
+                        if let EntityData::Row(row) = &entity.data {
+                            if row.get_field("key").and_then(|v| v.as_text()) == Some(OUTBOX_KEY) {
+                                count += 1;
+                            }
+                        }
+                        true
+                    });
             count
         };
 

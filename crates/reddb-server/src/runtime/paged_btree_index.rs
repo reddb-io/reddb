@@ -5464,7 +5464,7 @@ impl RedDBRuntime {
                 overlay.remove(removed);
             }
             let mut key = [0; SECONDARY_KEY_BYTES_MAX];
-            manager.for_each_entity(|entity| {
+            manager.resident_rows().each(|entity| {
                 match projection.project(entity, &mut key) {
                     Ok(Some(length)) => overlay.insert(key[..length].to_vec(), entity.id),
                     Ok(None) => overlay.remove(entity.id),
@@ -7035,7 +7035,7 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_removal_does_not_queue_behind_a_walk_of_the_collection() {
+    fn maintenance_removes_a_row_beside_a_walk_that_still_reads_it() {
         use std::time::{Duration, Instant};
 
         let (_directory, runtime, _options) = fixture();
@@ -7051,47 +7051,48 @@ mod tests {
                 true
             })
             .expect("row ids");
-        let victim = ids[0];
+        // The walk stops on the first row, so it reads this one afterwards.
+        let victim = *ids.last().expect("a row");
+        assert_ne!(victim, ids[0], "the walk needs a row to stop on");
         let (walking, started) = std::sync::mpsc::channel();
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
             // A statement is part-way through walking the collection.
             let walk = &manager;
-            scope.spawn(move || {
-                let mut reported = false;
-                walk.try_for_each_entity(usize::MAX, |_| {
-                    if !reported {
-                        reported = true;
+            let walked = scope.spawn(move || {
+                let mut seen = Vec::new();
+                walk.try_for_each_entity(usize::MAX, |entity| {
+                    if seen.is_empty() {
                         walking.send(()).expect("walk started");
                         finished
                             .recv_timeout(Duration::from_secs(30))
                             .expect("walk released");
                     }
+                    seen.push(entity.id);
                     true
                 })
                 .expect("walk");
+                seen
             });
             started.recv().expect("walk in flight");
 
-            // Maintenance gives up on the row instead of waiting for the walk.
+            // Maintenance neither waits for the walk nor leaves the row.
             let began = Instant::now();
             let removed = store
                 .delete_batch_between_walks("ordered_rows", &[victim])
                 .expect("maintenance removal");
-            assert!(removed.is_empty(), "the walk still excludes the removal");
+            assert_eq!(removed, vec![victim], "the walk held up the removal");
             assert!(
                 began.elapsed() < Duration::from_secs(2),
                 "maintenance waited for the walk"
             );
-            // No writer is left queued: other readers of the collection go on.
-            assert!(manager.try_get(victim, usize::MAX).expect("read").is_some());
+            // Other readers of the collection go on, without the row.
+            assert!(manager.try_get(victim, usize::MAX).expect("read").is_none());
 
             finish.send(()).expect("release the walk");
+            let seen = walked.join().expect("walk thread");
+            assert_eq!(seen, ids, "the walk reads the rows it began with");
         });
-        let removed = store
-            .delete_batch_between_walks("ordered_rows", &[victim])
-            .expect("maintenance removal");
-        assert_eq!(removed, vec![victim]);
     }
 
     #[test]

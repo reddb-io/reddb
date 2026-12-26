@@ -486,14 +486,17 @@ impl DeniedColumns {
         // starts its time limit, so start one here.
         let _budget = runtime.query_budget_scope()?;
         let mut found = Ok(None);
-        manager.try_for_each_entity(read_bytes, |entity| {
-            found = crate::runtime::query_budget::charge(1).map(|()| {
-                crate::runtime::impl_core::entity_visible_under_current_snapshot(entity)
-                    .then(|| self.in_entity(entity, schema, within))
-                    .flatten()
-            });
-            matches!(found, Ok(None))
-        })?;
+        manager
+            .rows(crate::storage::Versions::All)
+            .at_most_bytes(read_bytes)
+            .each(|entity| {
+                found = crate::runtime::query_budget::charge(1).map(|()| {
+                    crate::runtime::impl_core::entity_visible_under_current_snapshot(entity)
+                        .then(|| self.in_entity(entity, schema, within))
+                        .flatten()
+                });
+                matches!(found, Ok(None))
+            })?;
         found
     }
 

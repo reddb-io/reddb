@@ -252,7 +252,7 @@ pub(crate) fn resident_queue_policies(
 ) -> HashMap<String, QueuePolicySnapshot> {
     store
         .get_collection("red.queue.meta")
-        .map(|manager| queue_policies_from_entities(&manager.query_all(|_| true)))
+        .map(|manager| queue_policies_from_entities(&manager.resident_rows().collect(|_| true)))
         .unwrap_or_default()
 }
 
@@ -263,7 +263,7 @@ pub(crate) fn stored_queue_policies(
 ) -> Result<HashMap<String, QueuePolicySnapshot>, crate::storage::StoreError> {
     let mut policies = HashMap::new();
     if let Some(manager) = store.get_collection("red.queue.meta") {
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             policies.extend(queue_policy_from_entity(entity));
             true
         })?;
@@ -799,7 +799,7 @@ fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize,
     if summary.kinds.is_empty() && manager.count() > 0 {
         // The kind of one entity tells the model. If it can't be read, the
         // collection counts as a table, as an empty one does.
-        let _ = manager.try_for_each_entity(usize::MAX, |entity| {
+        let _ = manager.rows(crate::storage::Versions::All).each(|entity| {
             summary.kinds.insert(EntityKinds::of(&entity.kind));
             summary.cross_refs += entity.cross_refs().len();
             false

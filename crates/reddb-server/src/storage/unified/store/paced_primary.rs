@@ -1673,7 +1673,7 @@ impl UnifiedStore {
         // Collect only resident EntityIds off-lock (8 bytes per dirty row)
         // instead of buffering all serialized row payloads in RAM.
         let mut resident_ids: Vec<EntityId> = Vec::new();
-        candidate.manager.for_each_entity(|entity| {
+        candidate.manager.resident_rows().each(|entity| {
             resident_ids.push(entity.id);
             true
         });
@@ -2609,8 +2609,8 @@ mod tests {
             rt.checkpoint().expect("publish the table");
             insert_rows(&rt, "late", 2_048..3_072);
 
-            // Rows 0 and 1: loaded from disk by a removal that a walk of the
-            // table keeps out. Row 2: replaced by an open transaction.
+            // Rows 0 and 1: loaded from disk by a removal that a pin of the
+            // saved part keeps out. Row 2: replaced by an open transaction.
             let store = rt.db().store();
             let manager = store.get_collection("late").expect("collection");
             let mut ids = Vec::new();
@@ -2622,21 +2622,22 @@ mod tests {
                 .expect("row ids");
             ids.sort_unstable();
             let loaded = [ids[0], ids[1]];
-            manager
-                .try_for_each_entity(usize::MAX, |_| {
+            let pinned = manager
+                .try_with_pinned_backing(|_| {
                     std::thread::scope(|scope| {
                         scope.spawn(|| {
                             for id in loaded {
                                 let removed = manager
                                     .delete_batch_between_walks(&[id], Duration::from_millis(5))
                                     .expect("removal");
-                                assert!(removed.is_empty(), "nothing was walking");
+                                assert!(removed.is_empty(), "nothing kept it out");
                             }
                         });
                     });
-                    false
+                    Ok(())
                 })
-                .expect("walk");
+                .expect("pin");
+            assert!(pinned.is_some(), "the table was saved");
             for id in loaded {
                 assert!(manager.get_with(id, |_| ()).is_some(), "not loaded");
             }

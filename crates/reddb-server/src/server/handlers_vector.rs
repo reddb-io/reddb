@@ -187,7 +187,7 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
             }
         }
         Ok(None) => {
-            manager.for_each_entity(|entity| {
+            manager.resident_rows().each(|entity| {
                 collect_entity(entity, None);
                 true
             });

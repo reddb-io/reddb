@@ -302,7 +302,7 @@ impl RedDBRuntime {
             let (snapshot, _retention) = self.native_read_snapshot()?;
             let mut conflict = None;
             if let Some(manager) = store.get_collection(&index.collection) {
-                manager.try_for_each_entity(usize::MAX, |entity| {
+                manager.rows(crate::storage::Versions::All).each(|entity| {
                     if exclude != Some(entity.id)
                         && reddb_engine::transaction::read::entity_reserves_unique_key(
                             &snapshot, entity,
@@ -465,12 +465,15 @@ impl RedDBRuntime {
         }
         let (_workspace, read_bytes_max) = self.reserve_index_scan(&manager)?;
         let mut conflict = None;
-        manager.try_for_each_entity(read_bytes_max, |entity| {
-            if reserves(entity) {
-                conflict = Some(entity.id);
-            }
-            conflict.is_none()
-        })?;
+        manager
+            .rows(crate::storage::Versions::All)
+            .at_most_bytes(read_bytes_max)
+            .each(|entity| {
+                if reserves(entity) {
+                    conflict = Some(entity.id);
+                }
+                conflict.is_none()
+            })?;
         Ok(conflict)
     }
 

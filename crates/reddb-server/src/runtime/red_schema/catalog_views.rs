@@ -1180,7 +1180,7 @@ fn append_document_stats(
         return Ok(());
     };
     let column_schema = manager.column_schema();
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let EntityData::Row(row) = &entity.data else {
             return true;
         };
@@ -1320,7 +1320,7 @@ fn append_kv_stats(
         return Ok(());
     };
     let column_schema = manager.column_schema();
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let EntityData::Row(row) = &entity.data else {
             return true;
         };
@@ -1387,7 +1387,7 @@ fn append_graph_stats(
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         match &entity.kind {
             crate::storage::unified::EntityKind::GraphNode(node) => {
                 node_count += 1;
@@ -1476,7 +1476,7 @@ fn append_vector_stats(
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let EntityData::Vector(vector) = &entity.data else {
             return true;
         };
@@ -1537,7 +1537,7 @@ fn append_queue_stats(
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let EntityData::QueueMessage(message) = &entity.data else {
             return true;
         };
@@ -1611,7 +1611,7 @@ fn append_timeseries_stats(
     let Some(manager) = store.get_collection(collection) else {
         return Ok(());
     };
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let EntityData::TimeSeries(point) = &entity.data else {
             return true;
         };
@@ -1998,7 +1998,7 @@ fn infer_document_columns(
         true
     };
     let mut read = 0usize;
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         read += 1;
         read <= DOCUMENTS_FOR_COLUMNS && visit(entity)
     })?;
@@ -2006,7 +2006,7 @@ fn infer_document_columns(
         // A document that is read twice changes neither a type nor whether a
         // field is always there.
         manager.try_for_each_newest_base_entity(DOCUMENTS_FOR_COLUMNS, usize::MAX, &mut visit)?;
-        manager.for_each_entity(visit);
+        manager.resident_rows().each(visit);
     }
 
     if document_count == 0 {

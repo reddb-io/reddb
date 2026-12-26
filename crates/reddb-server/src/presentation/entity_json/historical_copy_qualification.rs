@@ -405,7 +405,9 @@ fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
         let mut xor = [0u8; 32];
         let mut samples = String::new();
         manager
-            .try_scan_for_each(None, 16 * 1024 * 1024, |entity| {
+            .rows(crate::storage::Versions::Latest)
+            .at_most_bytes(16 * 1024 * 1024)
+            .each(|entity| {
                 // The external API reference was produced by ordinary recovery,
                 // which compacts eligible named maps into positional rows. Use
                 // that exact projection, without retaining the decoded rows.

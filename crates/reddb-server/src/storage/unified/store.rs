@@ -540,6 +540,8 @@ pub struct UnifiedStore {
     #[cfg(test)]
     pub(crate) test_fail_deferred_wal_append: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    pub(crate) test_row_replacement: parking_lot::Mutex<Option<RowReplacementHook>>,
+    #[cfg(test)]
     pub(crate) test_versioned_update_after_old:
         parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -547,6 +549,9 @@ pub struct UnifiedStore {
     #[cfg(test)]
     pub(crate) test_require_deferred_publication_fence: std::sync::atomic::AtomicBool,
 }
+
+#[cfg(test)]
+type RowReplacementHook = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
 #[derive(Clone)]
 struct PublishedKeyIndex {
@@ -586,7 +591,7 @@ mod impl_pages;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 #[cfg(test)]
-pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
+pub(crate) use checkpoint_delta::volume_deferral_setting;
 pub(crate) use checkpoint_delta::{
     volume_checkpoint_deferral_enabled, AnnouncedRowsScope, CheckpointDeferralStats,
     FirstPublicationHandoff, ReaderDeferral, SavedPoint, VolumeDeltaHandoff, VolumeDeltaTelemetry,

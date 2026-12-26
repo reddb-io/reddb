@@ -1077,13 +1077,18 @@ impl MemoryAccounting {
         self.elastic_slab_pool.get().map(|pool| pool.stats())
     }
 
+    pub(super) fn initialized_sql_projections(
+        &self,
+    ) -> Option<&Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache>> {
+        self.elastic_sql_projections.get()
+    }
+
     /// Snapshot live telemetry from the elastic SQL projection cache without
     /// initializing it when unused.
     pub fn elastic_sql_projection_stats(
         &self,
     ) -> Option<crate::storage::elastic_projection::ElasticSqlProjectionStats> {
-        self.elastic_sql_projections
-            .get()
+        self.initialized_sql_projections()
             .map(|cache| cache.stats())
     }
 

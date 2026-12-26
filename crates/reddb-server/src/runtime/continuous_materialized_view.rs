@@ -265,7 +265,8 @@ fn remove_rows(
     let mut to_delete: Vec<EntityId> = Vec::new();
     let schema = manager.column_schema();
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             let EntityData::Row(row) = &entity.data else {
                 return true;
             };
@@ -306,7 +307,8 @@ pub(crate) fn load_all(
     let schema = manager.column_schema();
     let mut descriptors = Vec::new();
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             if let Some(descriptor) = decode_row_with_schema(entity, schema.as_deref()) {
                 descriptors.push(descriptor);
             }
@@ -339,7 +341,8 @@ pub(crate) fn definition_saved_at(
     let schema = manager.column_schema();
     let mut newest: Option<(EntityId, u64)> = None;
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             if let EntityData::Row(row) = &entity.data {
                 let saved = field(row, schema.as_deref(), "name");
                 if matches!(saved, Some(Value::Text(saved)) if saved.as_ref() == name)
@@ -500,7 +503,8 @@ pub(crate) fn view_ownership(
     let schema = manager.column_schema();
     let mut found = Vec::new();
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             let EntityData::Row(row) = &entity.data else {
                 return true;
             };

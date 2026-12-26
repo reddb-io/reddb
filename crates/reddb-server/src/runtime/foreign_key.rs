@@ -429,7 +429,12 @@ impl RedDBRuntime {
             Ok(())
         };
         super::function_budget::try_scan_result(
-            |visit| manager.try_for_each_entity(max_bytes, visit),
+            |visit| {
+                manager
+                    .rows(crate::storage::Versions::All)
+                    .at_most_bytes(max_bytes)
+                    .each(visit)
+            },
             |entity| {
                 if (changed != Some(table) || !removed.contains(&entity.id))
                     && entity_visibility_check(snapshot, entity)
@@ -602,7 +607,12 @@ impl RedDBRuntime {
                     let mut next = Vec::new();
                     let seen = removed.entry(child.name.clone()).or_default();
                     super::function_budget::try_scan_result(
-                        |visit| children.try_for_each_entity(child_bytes, visit),
+                        |visit| {
+                            children
+                                .rows(crate::storage::Versions::All)
+                                .at_most_bytes(child_bytes)
+                                .each(visit)
+                        },
                         |entity| {
                             if entity_visibility_check(&snapshot, entity)
                                 && !seen.contains(&entity.id)

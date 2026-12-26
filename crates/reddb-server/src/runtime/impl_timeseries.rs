@@ -932,7 +932,8 @@ fn series_catalog_rows(
 ) -> RedDBResult<Vec<UnifiedEntity>> {
     let mut rows = Vec::new();
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             if matches(entity) {
                 rows.push(entity.clone());
             }
@@ -983,7 +984,8 @@ impl TimeseriesBatchInterner {
             let mut next_id = 0u64;
             let mut count = 0usize;
             manager
-                .try_for_each_entity(usize::MAX, |entity| {
+                .rows(crate::storage::Versions::All)
+                .each(|entity| {
                     if let Some(row) = entity.data.as_row() {
                         if row_text(row, "collection") == Some(collection) {
                             count += 1;
@@ -1098,7 +1100,8 @@ impl TimeseriesBatchInterner {
         if self.tag_index.is_none() {
             let mut loaded = HashMap::new();
             manager
-                .try_for_each_entity(usize::MAX, |entity| {
+                .rows(crate::storage::Versions::All)
+                .each(|entity| {
                     if let Some(row) = entity.data.as_row() {
                         if let (Some(c), Some(k), Some(v)) = (
                             row_text(row, "collection"),
@@ -1201,7 +1204,8 @@ fn rebuild_timeseries_series_cache(
 ) -> RedDBResult<TimeseriesSeriesCache> {
     let mut collections: HashMap<String, CachedSeriesCollection> = HashMap::new();
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             if let Some(row) = entity.data.as_row() {
                 if let Some(col) = row_text(row, "collection") {
                     let entry = collections.entry(col.to_string()).or_default();
@@ -1513,7 +1517,8 @@ fn lookup_timeseries_tag_index(
     let mut ids = HashSet::new();
     let mut complete = true;
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             let Some(row) = entity
                 .data
                 .as_row()
@@ -1707,7 +1712,8 @@ pub(crate) fn load_timeseries_series_tags_map(
         return Ok(map);
     };
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             if let Some(row) = entity.data.as_row() {
                 if row_text(row, "collection") == Some(collection) {
                     if let (Some(series_id), Some(tags)) = (
@@ -1864,7 +1870,7 @@ fn materialize_row_points(
     let mut points = Vec::new();
     // The same reconciled base + overlay stream as a SQL scan. query_all
     // only visits resident segments after a paged checkpoint.
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         if let Some((ts, _, value)) = stored_point(entity, time_col) {
             if (start..end).contains(&ts) {
                 points.push((ts, value.unwrap_or(0.0)));
@@ -1915,7 +1921,7 @@ fn build_time_blocks<T>(
         let mut limit = buffer_points;
         let mut failed = None;
         // The same reconciled base + overlay stream as a SQL scan.
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let Some((ts, row, value)) = stored_point(entity, time_col) else {
                 return true;
             };
@@ -2133,7 +2139,8 @@ fn verified_projection(
     let mut sum = ExactSumBound::new();
     let mut points = Vec::with_capacity(manager.count());
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             let EntityData::Row(row) = &entity.data else {
                 return false;
             };

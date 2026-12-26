@@ -147,7 +147,8 @@ impl RedDBRuntime {
         let mut found = Found::Nothing;
         let mut seen = HashMap::new();
         manager
-            .try_for_each_entity(usize::MAX, |entity| {
+            .rows(crate::storage::Versions::All)
+            .each(|entity| {
                 let Some(row) = entity.data.as_row() else {
                     return true;
                 };

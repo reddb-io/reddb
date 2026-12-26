@@ -35,7 +35,7 @@ pub(super) fn discard_snapshot_archive_addresses(store: &UnifiedStore) -> RedDBR
         return Ok(());
     };
     let mut ids = Vec::new();
-    metadata.try_for_each_entity(usize::MAX, |entity| {
+    metadata.rows(crate::storage::Versions::All).each(|entity| {
         if entity.data.as_row().is_some_and(|row| {
             matches!(row.get_field("key"), Some(reddb_types::Value::Text(key)) if key.starts_with(ARCHIVE_KEY_PREFIX))
         }) {

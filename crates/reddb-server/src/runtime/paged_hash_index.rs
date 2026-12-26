@@ -2240,7 +2240,9 @@ impl RuntimeHashIndex {
                 let mut failure = None;
                 if dangling_posting {
                     manager
-                        .try_for_each_entity(read_bytes_max, |entity| {
+                        .rows(crate::storage::Versions::All)
+                        .at_most_bytes(read_bytes_max)
+                        .each(|entity| {
                             if let Err(error) = accept(entity) {
                                 failure = Some(error);
                                 return false;
@@ -2249,7 +2251,7 @@ impl RuntimeHashIndex {
                         })
                         .map_err(storage_error)?;
                 } else {
-                    manager.for_each_entity(|entity| {
+                    manager.resident_rows().each(|entity| {
                         if let Err(error) = accept(entity) {
                             failure = Some(error);
                             return false;
@@ -2263,7 +2265,9 @@ impl RuntimeHashIndex {
             } else {
                 let mut failure = None;
                 manager
-                    .try_for_each_entity(read_bytes_max, |entity| {
+                    .rows(crate::storage::Versions::All)
+                    .at_most_bytes(read_bytes_max)
+                    .each(|entity| {
                         if let Err(error) = accept(entity) {
                             failure = Some(error);
                             return false;
@@ -2569,7 +2573,7 @@ impl RedDBRuntime {
         let mut retired = std::collections::HashSet::new();
         if let Some(manager) = store.get_collection(&index.collection) {
             retired.extend(manager.backing_removed_rows());
-            manager.for_each_entity(|entity| {
+            manager.resident_rows().each(|entity| {
                 match projection.raw_key(entity, projection.key_bytes_max) {
                     Ok(Some(key)) => overlay.insert(key, entity.id),
                     // No key, but still a row the published postings may be

@@ -65,7 +65,7 @@ pub(crate) fn analyze_collection(
     let mut row_count = 0usize;
     let mut total_bytes = 0usize;
     let mut names = BTreeSet::new();
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         row_count += 1;
         for_each_entity_field(entity, |name, value| {
             if !names.contains(name) {
@@ -117,7 +117,7 @@ fn analyze_schema_collection(
     let mut total_bytes = 0usize;
     let mut sample_pos = 0usize;
     let mut homogeneous = true;
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let EntityData::Row(row) = &entity.data else {
             homogeneous = false;
             return false;
@@ -318,7 +318,7 @@ pub(crate) fn load_table_stats(store: &UnifiedStore, table: &str) -> PersistedTa
         return loaded;
     };
 
-    let read = manager.try_for_each_entity(usize::MAX, |entity| {
+    let read = manager.rows(crate::storage::Versions::All).each(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
@@ -414,7 +414,7 @@ pub(crate) fn analyze_columns(
             names.iter().map(|name| ColumnAnalyzer::new(name)).collect();
         let mut row = 0usize;
         let mut sample_pos = 0usize;
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let sampled = samples.get(sample_pos) == Some(&row);
             let is_row = visit(entity, names, &mut |index, value| {
                 analyzers[index].observe(value, sampled)
@@ -744,7 +744,7 @@ fn persisted_table_stats_match(store: &UnifiedStore, stats: &AnalyzedTableStats)
     let mut table_rows = 0usize;
     let mut matched_cols = 0usize;
     let mut all_match = true;
-    let read = manager.try_for_each_entity(usize::MAX, |entity| {
+    let read = manager.rows(crate::storage::Versions::All).each(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
@@ -834,7 +834,7 @@ fn clear_existing_table_stats(store: &UnifiedStore, table: &str) {
         return;
     };
     let mut existing = Vec::new();
-    let read = manager.try_for_each_entity(usize::MAX, |entity| {
+    let read = manager.rows(crate::storage::Versions::All).each(|entity| {
         if entity.data.as_row().is_some_and(|row| {
             text_field(row, "table") == Some(table) && text_field(row, "kind").is_some()
         }) {

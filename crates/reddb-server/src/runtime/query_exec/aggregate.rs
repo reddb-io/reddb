@@ -4651,7 +4651,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 let mut cancel_err: Option<RedDBError> = None;
                 let mut limit_err: Option<RedDBError> = None;
                 let mut scanned = 0u32;
-                manager.scan_for_each(snapshot.as_ref(), |entity| {
+                let read_versions = crate::storage::Versions::from(snapshot.as_ref());
+                manager.rows(read_versions).each(|entity| {
                     if cancel.is_active() && (scanned & 255) == 0 {
                         if let Err(err) = cancel.check() {
                             cancel_err = Some(err);
@@ -4703,7 +4704,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                             false
                         }
                     }
-                });
+                })?;
                 if let Some(err) = cancel_err {
                     return Err(err);
                 }
@@ -5144,7 +5145,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             scanned: 0,
         };
         let mut cancel_err: Option<RedDBError> = None;
-        manager.scan_for_each(snapshot.as_ref(), |entity| {
+        let read_versions = crate::storage::Versions::from(snapshot.as_ref());
+        manager.rows(read_versions).each(|entity| {
             if cancel.is_active() {
                 local.scanned = local.scanned.wrapping_add(1);
                 if (local.scanned & 255) == 0 {
@@ -5181,7 +5183,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 }
             }
             true
-        });
+        })?;
         if let Some(err) = cancel_err {
             return Err(err);
         }

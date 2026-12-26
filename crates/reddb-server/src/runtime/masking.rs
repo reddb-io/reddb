@@ -1521,7 +1521,8 @@ pub(super) mod tests {
             .store()
             .get_collection("docs")
             .expect("docs")
-            .try_scan_for_each(None, usize::MAX, |entity| {
+            .rows(crate::storage::Versions::Latest)
+            .each(|entity| {
                 let row = entity.data.as_row().expect("row");
                 let Some(Value::Json(bytes)) = row.get_field("body") else {
                     panic!("no body in {row:?}");

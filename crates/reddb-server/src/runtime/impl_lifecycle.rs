@@ -906,6 +906,7 @@ impl RedDBRuntime {
                 ),
                 kv_stats: crate::runtime::KvStatsCounters::default(),
                 metrics_ingest_stats: crate::runtime::MetricsIngestCounters::default(),
+                last_rollups: parking_lot::Mutex::new(None),
                 metrics_tenant_activity_stats:
                     crate::runtime::MetricsTenantActivityCounters::default(),
                 claim_telemetry: Arc::new(
@@ -1649,21 +1650,11 @@ impl RedDBRuntime {
         runtime.apply_backup_schedule();
 
         // Load EC registry from red.config and start worker
-        {
-            runtime
-                .inner
-                .ec_registry
-                .load_from_config_store(runtime.inner.db.snapshot().store().as_ref());
-            if !runtime.inner.db.snapshot().options().read_only
-                && runtime.inner.db.snapshot().options().background_work
-                && !runtime.inner.ec_registry.async_configs().is_empty()
-            {
-                runtime.inner.ec_worker.start(
-                    Arc::clone(&runtime.inner.ec_registry),
-                    Arc::clone(&runtime.inner.db.snapshot().store()),
-                );
-            }
-        }
+        runtime
+            .inner
+            .ec_registry
+            .try_load_from_config_store(runtime.inner.db.snapshot().store().as_ref())?;
+        runtime.start_ec_worker_if_needed();
 
         #[cfg(not(target_family = "wasm"))]
         {
@@ -1836,7 +1827,7 @@ impl RedDBRuntime {
             } else {
                 // Older or unproven generations require complete physical
                 // validation, one bounded record at a time, before filtering.
-                manager.try_for_each_entity(usize::MAX, |entity| {
+                manager.rows(crate::storage::Versions::All).each(|entity| {
                     high_water_mark = high_water_mark.max(entity.xmin).max(entity.xmax);
                     true
                 })?;

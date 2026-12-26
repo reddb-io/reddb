@@ -1357,7 +1357,9 @@ fn raw_window_scan(
         AdaptiveWindowKind::Numeric => {
             let mut agg = NumericWindowValue::empty();
             manager
-                .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
+                .rows(crate::storage::Versions::All)
+                .at_most_bytes(SCAN_READ_LIMIT_BYTES)
+                .each(|entity| {
                     if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
                         cancelled = true;
                         return false;
@@ -1400,7 +1402,9 @@ fn raw_window_scan(
             let mut hll = HyperLogLog::with_precision(precision)
                 .ok_or_else(|| RedDBError::Query(format!("invalid HLL precision {precision}")))?;
             manager
-                .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
+                .rows(crate::storage::Versions::All)
+                .at_most_bytes(SCAN_READ_LIMIT_BYTES)
+                .each(|entity| {
                     if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
                         cancelled = true;
                         return false;
@@ -1550,7 +1554,9 @@ fn build_region_from_source(
     let mut max_eid = 0u64;
 
     manager
-        .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
+        .rows(crate::storage::Versions::All)
+        .at_most_bytes(SCAN_READ_LIMIT_BYTES)
+        .each(|entity| {
             if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
                 cancelled = true;
                 return false;
@@ -2207,7 +2213,9 @@ fn refill_minutes_from_source(
     let mut abort = false;
 
     manager
-        .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
+        .rows(crate::storage::Versions::All)
+        .at_most_bytes(SCAN_READ_LIMIT_BYTES)
+        .each(|entity| {
             if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
                 cancelled = true;
                 return false;

@@ -231,7 +231,7 @@ impl RuntimeHashIndex {
         let mut resident_rows = 0;
         let mut remaining_bytes = RESIDENT_BYTES_MAX;
         let mut covered = true;
-        manager.for_each_entity(|entity| {
+        manager.resident_rows().each(|entity| {
             let bytes = crate::storage::unified::memory_size::entity_bytes(entity);
             if resident_rows == RESIDENT_ROWS_MAX
                 || bytes > PROBE_ROW_BYTES_MAX

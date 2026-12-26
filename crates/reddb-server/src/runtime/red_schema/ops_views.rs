@@ -236,7 +236,7 @@ fn outbox_dlq_count(store: &UnifiedStore, target_queue: &str) -> RedDBResult<u64
         return Ok(0);
     };
     let mut messages = 0u64;
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         messages += u64::from(matches!(
             &entity.kind,
             crate::storage::EntityKind::QueueMessage { queue, .. } if queue == &dlq
@@ -302,34 +302,36 @@ pub(super) fn retention_snapshot(
             let mut oldest_ts: Option<i64> = None;
             let mut expired_count: u64 = 0;
             if let Some(manager) = store.get_collection(&collection.name) {
-                manager.try_scan_for_each(None, usize::MAX, |entity| {
-                    let ts = match ts_column.as_deref() {
-                        Some("created_at") => i64::try_from(entity.created_at)
-                            .ok()
-                            .and_then(|value| value.checked_mul(1_000)),
-                        Some("updated_at") => i64::try_from(entity.updated_at)
-                            .ok()
-                            .and_then(|value| value.checked_mul(1_000)),
-                        Some(name) => entity
-                            .data
-                            .as_row()
-                            .and_then(|row| row.get_field(name))
-                            .and_then(value_as_ms),
-                        None => Some(entity.created_at as i64),
-                    };
-                    if let Some(t) = ts {
-                        oldest_ts = Some(match oldest_ts {
-                            Some(prev) => prev.min(t),
-                            None => t,
-                        });
-                        if let Some(c) = cutoff {
-                            if t < c {
-                                expired_count = expired_count.saturating_add(1);
+                manager
+                    .rows(crate::storage::Versions::Latest)
+                    .each(|entity| {
+                        let ts = match ts_column.as_deref() {
+                            Some("created_at") => i64::try_from(entity.created_at)
+                                .ok()
+                                .and_then(|value| value.checked_mul(1_000)),
+                            Some("updated_at") => i64::try_from(entity.updated_at)
+                                .ok()
+                                .and_then(|value| value.checked_mul(1_000)),
+                            Some(name) => entity
+                                .data
+                                .as_row()
+                                .and_then(|row| row.get_field(name))
+                                .and_then(value_as_ms),
+                            None => Some(entity.created_at as i64),
+                        };
+                        if let Some(t) = ts {
+                            oldest_ts = Some(match oldest_ts {
+                                Some(prev) => prev.min(t),
+                                None => t,
+                            });
+                            if let Some(c) = cutoff {
+                                if t < c {
+                                    expired_count = expired_count.saturating_add(1);
+                                }
                             }
                         }
-                    }
-                    true
-                })?;
+                        true
+                    })?;
             }
 
             let retention_value = retention_ms

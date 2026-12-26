@@ -74,7 +74,8 @@ impl StoreBlobCacheL2 {
             let mut total = 0u64;
             if let Some(manager) = &manager {
                 manager
-                    .try_for_each_entity(usize::MAX, |entity| {
+                    .rows(crate::storage::Versions::All)
+                    .each(|entity| {
                         if let Some((record, _)) = decode_entity_record(entity) {
                             total = total.saturating_add(record.byte_len);
                         }
@@ -332,7 +333,8 @@ impl StoreBlobCacheL2 {
             return Ok(());
         };
         manager
-            .try_for_each_entity(usize::MAX, |entity| {
+            .rows(crate::storage::Versions::All)
+            .each(|entity| {
                 let Some((record, _)) = decode_entity_record(entity) else {
                     return true;
                 };

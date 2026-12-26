@@ -426,12 +426,14 @@ impl<'a> DmlTargetScan<'a> {
                 true
             };
             if manager.has_backing() {
-                manager.try_for_each_entity(usize::MAX, &mut visit)?;
+                manager
+                    .rows(crate::storage::Versions::All)
+                    .each(&mut visit)?;
             } else {
                 manager.for_each_entity_zoned_with_stats(&zone_preds, visit);
             }
         } else {
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 #[cfg(test)]
                 self.runtime.index_store_ref().mutation_test_hook(
                     self.table,

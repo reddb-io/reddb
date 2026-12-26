@@ -56,7 +56,7 @@ impl RedDBRuntime {
             return Ok(());
         };
         let mut markers = std::collections::BTreeMap::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let Some(row) = entity.data.as_row() else {
                 return true;
             };

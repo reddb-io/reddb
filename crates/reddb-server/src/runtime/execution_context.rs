@@ -1276,7 +1276,7 @@ fn latest_config_snapshot(db: &RedDB) -> RedDBResult<HashMap<String, Value>> {
     // Scan the config collection once, preserving both bare and namespaced resolver keys.
     if let Some(manager) = db.store().get_collection("red.config") {
         super::function_budget::try_scan(
-            |visit| manager.try_for_each_entity(usize::MAX, visit),
+            |visit| manager.rows(crate::storage::Versions::All).each(visit),
             |entity| {
                 let Some(row) = entity.data.as_row() else {
                     return true;

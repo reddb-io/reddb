@@ -920,42 +920,44 @@ impl UnifiedStore {
         let mut matched = 0;
         let mut builder = None;
         let mut failure = None;
-        manager.for_each_entity_with_metadata_in_id_order(|entity, metadata| {
-            let Some(value) = encode(entity, metadata) else {
-                return true;
-            };
-            let record = (entity.id.raw().to_be_bytes().to_vec(), value);
-            let result = (|| {
-                if builder.is_none() {
-                    if let Some(cursor) = cursor.as_mut() {
-                        if cursor
-                            .next()
-                            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-                            .as_ref()
-                            == Some(&record)
-                        {
-                            matched += 1;
-                            return Ok(());
+        manager
+            .resident_rows()
+            .each_with_metadata_in_id_order(|entity, metadata| {
+                let Some(value) = encode(entity, metadata) else {
+                    return true;
+                };
+                let record = (entity.id.raw().to_be_bytes().to_vec(), value);
+                let result = (|| {
+                    if builder.is_none() {
+                        if let Some(cursor) = cursor.as_mut() {
+                            if cursor
+                                .next()
+                                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+                                .as_ref()
+                                == Some(&record)
+                            {
+                                matched += 1;
+                                return Ok(());
+                            }
                         }
+                        let mut replacement =
+                            CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
+                        if let Some(previous) = previous {
+                            replacement.copy_prefix(previous, matched)?;
+                        }
+                        builder = Some(replacement);
                     }
-                    let mut replacement =
-                        CheckpointTreeBuilder::new(pager, self.format_version(), row_blocks)?;
-                    if let Some(previous) = previous {
-                        replacement.copy_prefix(previous, matched)?;
-                    }
-                    builder = Some(replacement);
+                    builder
+                        .as_mut()
+                        .expect("replacement initialized")
+                        .push(record)
+                })();
+                if let Err(error) = result {
+                    failure = Some(error);
+                    return false;
                 }
-                builder
-                    .as_mut()
-                    .expect("replacement initialized")
-                    .push(record)
-            })();
-            if let Err(error) = result {
-                failure = Some(error);
-                return false;
-            }
-            true
-        });
+                true
+            });
         if let Some(error) = failure {
             return Err(error);
         }
@@ -1182,7 +1184,7 @@ impl UnifiedStore {
                         // The publication fence excludes concurrent header mutations.
                         if publishes_rows {
                             for manager in collections.values() {
-                                manager.for_each_entity(|entity| {
+                                manager.resident_rows().each(|entity| {
                                     high = high.max(entity.max_transaction_id());
                                     true
                                 });
@@ -1967,6 +1969,8 @@ impl UnifiedStore {
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            test_row_replacement: parking_lot::Mutex::new(None),
+            #[cfg(test)]
             test_versioned_update_after_old: parking_lot::Mutex::new(None),
             #[cfg(test)]
             test_fail_versioned_update_phase: std::sync::atomic::AtomicU8::new(0),
@@ -2246,6 +2250,8 @@ impl UnifiedStore {
             embedded_commit_session: std::sync::OnceLock::new(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_row_replacement: parking_lot::Mutex::new(None),
             #[cfg(test)]
             test_versioned_update_after_old: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -3929,7 +3935,6 @@ impl UnifiedStore {
         // defers if a reader keeps the lock): whether the tree is a staged
         // copy, owned by the retired-tree ledger already.
         let mut pending_installs: Vec<(String, bool)> = Vec::new();
-        let wal_has_room = self.reader_wal_has_room();
         let may_defer = self.may_defer_for_reader(deferral);
         let due = may_defer && self.deferral_due();
         // Every wait for a reader below comes out of one budget, so that a
@@ -4171,23 +4176,6 @@ impl UnifiedStore {
                         rebuilt_indices.insert(name.clone(), Arc::clone(tree));
                         checkpoint_versions.insert(name.clone(), kept);
                         continue;
-                    }
-                    if (by_reader || copy_waits_for_reader)
-                        && deferral == super::checkpoint_delta::ReaderDeferral::Allowed
-                        && !wal_has_room
-                    {
-                        // Deferral was asked for and a reader was all that
-                        // stood in the way, but the WAL kept for deferrals is
-                        // at its bound: the old copy, with the writers held.
-                        self.note_forced_publication();
-                        tracing::warn!(
-                            collection = %name,
-                            rows = manager.count(),
-                            reason,
-                            wal_bytes = self.wal_bytes(),
-                            wal_bytes_max = self.reader_deferral_wal_bytes_max(),
-                            "checkpoint copies a collection a reader holds: the WAL kept for deferrals is at its bound"
-                        );
                     }
                     if let Some(declined) = declined {
                         super::checkpoint_delta::refuse(declined);
@@ -4597,11 +4585,21 @@ impl UnifiedStore {
             self.keep_checkpoint_rows_of(&kept);
             let wal_bytes = self.wal_bytes();
             self.note_deferral_state(deferred_for_readers.len(), wal_bytes);
-            tracing::info!(
-                collections = ?deferred_for_readers,
-                wal_bytes,
-                "checkpoint keeps the WAL for collections it deferred"
-            );
+            let wal_bytes_max = self.reader_deferral_wal_bytes_max();
+            if wal_bytes < wal_bytes_max {
+                tracing::info!(
+                    collections = ?deferred_for_readers,
+                    wal_bytes,
+                    "checkpoint keeps the WAL for collections it deferred"
+                );
+            } else {
+                tracing::warn!(
+                    collections = ?deferred_for_readers,
+                    wal_bytes,
+                    wal_bytes_max,
+                    "a long read keeps the WAL from being cut; it grows until the read ends"
+                );
+            }
         }
         let wal_truncation_ms = phase();
         #[cfg(test)]
@@ -6952,7 +6950,9 @@ mod checkpoint_work_tests {
                 store
                     .get_collection("red.index.registry")
                     .unwrap()
-                    .try_for_each_entity(4 * 1024 * 1024, |entity| {
+                    .rows(crate::storage::Versions::All)
+                    .at_most_bytes(4 * 1024 * 1024)
+                    .each(|entity| {
                         if entity.data.as_row().and_then(|r| r.get_field("name"))
                             == Some(&Value::text("legacy_only"))
                         {

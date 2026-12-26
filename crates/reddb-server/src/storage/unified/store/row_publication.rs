@@ -887,6 +887,17 @@ impl UnifiedStore {
                         });
                     }
                 }
+                #[cfg(test)]
+                let replacement = request.deletes.first().and_then(|(name, _)| {
+                    self.test_row_replacement
+                        .lock()
+                        .clone()
+                        .map(|hook| (name.clone(), hook))
+                });
+                #[cfg(test)]
+                if let Some((name, hook)) = &replacement {
+                    hook(name, false);
+                }
                 for (collection, id) in request.deletes {
                     self.delete(&collection, id)?;
                     self.resident.context_index.remove_entity(id);
@@ -897,6 +908,10 @@ impl UnifiedStore {
                             stored: false,
                         });
                     }
+                }
+                #[cfg(test)]
+                if let Some((name, hook)) = replacement {
+                    hook(&name, true);
                 }
                 if let (Some(records), Some(published)) = (request.records, published) {
                     if !published.is_empty() {

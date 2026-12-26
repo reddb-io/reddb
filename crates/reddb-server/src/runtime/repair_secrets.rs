@@ -215,7 +215,7 @@ impl RedDBRuntime {
             .collection_contract_arc(collection)
             .is_some_and(|contract| contract.is_ledger());
         let columns = self.protected_columns(collection);
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             let found = columns.inspect(entity);
             if found.readable && !ledger {
                 ids.push(entity.id);
@@ -245,7 +245,7 @@ impl RedDBRuntime {
             }
             let mut count = RowCount::default();
             if let Some(manager) = store.get_collection(&collection) {
-                manager.try_for_each_entity(usize::MAX, |entity| {
+                manager.rows(crate::storage::Versions::All).each(|entity| {
                     count.stored += 1;
                     count.current += u64::from(entity.xmax == 0);
                     true

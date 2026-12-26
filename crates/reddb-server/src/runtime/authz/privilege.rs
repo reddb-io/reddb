@@ -1405,7 +1405,8 @@ impl RedDBRuntime {
             let mut keys = std::collections::HashSet::new();
             let mut denied = false;
             manager
-                .try_for_each_entity(usize::MAX, |entity| {
+                .rows(crate::storage::Versions::All)
+                .each(|entity| {
                     let key = match &entity.data {
                         crate::storage::EntityData::Row(row) => match row.get_field("key") {
                             Some(reddb_types::Value::Text(key)) => Some(key.to_string()),
@@ -6261,7 +6262,8 @@ mod b192_tests {
         store
             .get_collection(CATALOG)
             .expect("catalog")
-            .try_for_each_entity(usize::MAX, |entity| {
+            .rows(crate::storage::Versions::All)
+            .each(|entity| {
                 rows.push(format!("{:?}", entity.data));
                 true
             })

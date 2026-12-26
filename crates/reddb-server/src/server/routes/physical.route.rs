@@ -910,7 +910,8 @@ mod checkpoint_route_tests {
         let (release, release_rx) = std::sync::mpsc::channel::<()>();
         let scan = std::thread::spawn(move || {
             manager
-                .try_for_each_entity(usize::MAX, |entity| {
+                .rows(crate::storage::Versions::All)
+                .each(|entity| {
                     if resident.contains(&entity.id) {
                         return true;
                     }

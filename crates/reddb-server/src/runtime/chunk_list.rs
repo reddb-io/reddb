@@ -36,7 +36,7 @@ impl RedDBRuntime {
             let schema = manager.column_schema();
             let schema = schema.as_ref().map(|names| names.as_slice());
             let mut found = StoredChunks::default();
-            manager.for_each_entity(|entity| {
+            manager.resident_rows().each(|entity| {
                 found.add(&spec, entity, schema);
                 true
             });
@@ -74,7 +74,7 @@ impl RedDBRuntime {
         let mut finished = true;
         // Every stored version of a row: one that is hidden now can be visible
         // to an older reader.
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             found.add(&spec, entity, schema);
             finished = !stopped();
             finished

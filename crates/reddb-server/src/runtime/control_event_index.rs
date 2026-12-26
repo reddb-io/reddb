@@ -126,7 +126,7 @@ pub(super) fn try_visit_ordered(
     }
     let mut supported = true;
     let mut failure = None;
-    manager.scan_for_each(None, |entity| {
+    manager.resident_rows().each_visible(None, |entity| {
         let result = Projection.project(entity, &mut key);
         match result {
             Ok(Some(1)) => {
@@ -148,7 +148,7 @@ pub(super) fn try_visit_ordered(
     }
     super::function_budget::try_scan_result(
         |callback| {
-            manager.scan_for_each(None, callback);
+            manager.resident_rows().each_visible(None, callback);
             Ok(())
         },
         |entity| {

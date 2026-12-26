@@ -20,6 +20,8 @@ pub use backing::{
     CleanBackingCut, PagedEntityCursor, PinnedBackingView, ProjectedGroupScanItem,
 };
 mod graph_index_merge;
+mod rows;
+pub use rows::{ResidentRows, Rows, Versions};
 #[cfg(test)]
 mod key_overlay_tests;
 
@@ -899,6 +901,9 @@ pub struct SegmentManager {
     /// cross-core MESI cache-line bouncing on concurrent published point reads,
     /// `M-14`).
     backing: ShardedRwLock<Option<backing::BackingRead>>,
+    /// Shut by a save that waits for the walks in progress, so no new one
+    /// begins. Taken before `backing`, and only for the start of a walk.
+    new_walks: RwLock<()>,
     backing_revision: AtomicU64,
     /// Removals whose WAL record was appended while a reader held the backing.
     /// The next holder of the backing lock folds them into its proof.
@@ -923,6 +928,7 @@ impl SegmentManager {
             physical_root_cache: parking_lot::Mutex::new(None),
             opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
             backing: ShardedRwLock::new(None),
+            new_walks: RwLock::new(()),
             backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
             collection: collection.into(),
@@ -3509,7 +3515,7 @@ impl SegmentManager {
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity_in_segments(|_| true, || true, callback);
+        self.resident_rows().each(callback);
     }
 
     /// Read the sealed subtotal and the writable segment under the same topology
@@ -3718,7 +3724,8 @@ impl SegmentManager {
     /// Callbacks must not re-enter storage while that guard is held.
     #[doc(hidden)]
     pub fn for_each_entity_in_id_order(&self, mut visit: impl FnMut(&UnifiedEntity) -> bool) {
-        self.for_each_entity_source_in_id_order(|_, entity| visit(entity));
+        self.resident_rows()
+            .visit_in_id_order(|_, entity| visit(entity));
     }
 
     /// Keep the physical scan's global ID order while cloning only its page.
@@ -3741,51 +3748,9 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn for_each_entity_with_metadata_in_id_order(
         &self,
-        mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+        visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) {
-        self.for_each_entity_source_in_id_order(|segment, entity| {
-            visit(entity, segment.get_metadata(entity.id))
-        });
-    }
-
-    fn for_each_entity_source_in_id_order(
-        &self,
-        mut visit: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
-    ) {
-        let (segments, order) = self.rows_in_id_order();
-        for (id, source) in order {
-            let segment = segments[source].read();
-            if let Some(entity) = segment.get(id) {
-                if !visit(&segment, entity) {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Every row in memory by ID, with the position of its segment. An ID that
-    /// is in several segments keeps their order.
-    #[allow(clippy::type_complexity)]
-    fn rows_in_id_order(
-        &self,
-    ) -> (
-        Vec<Arc<ShardedRwLock<GrowingSegment>>>,
-        Vec<(EntityId, usize)>,
-    ) {
-        let (growing, sealed) = self.segments_at_once();
-        let segments: Vec<_> = growing.into_iter().chain(sealed).collect();
-        let mut order = Vec::new();
-        for (source, segment) in segments.iter().enumerate() {
-            let segment = segment.read();
-            // Growing by doubling would need up to three times the memory.
-            order.reserve_exact(segment.stats().entity_count);
-            segment.for_each_fast(|entity| {
-                order.push((entity.id, source));
-                true
-            });
-        }
-        order.sort_by_key(|(id, _)| id.raw());
-        (segments, order)
+        self.resident_rows().each_with_metadata_in_id_order(visit);
     }
 
     /// Visit borrowed rows with metadata under the same segment read guard.
@@ -3795,9 +3760,8 @@ impl SegmentManager {
         &self,
         mut callback: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) {
-        self.for_each_entity_source(|segment, entity| {
-            callback(entity, segment.get_metadata(entity.id))
-        });
+        self.resident_rows()
+            .visit(|segment, entity| callback(entity, segment.get_metadata(entity.id)));
     }
 
     /// The growing segment and the sealed ones as they are at one moment, in
@@ -3814,63 +3778,6 @@ impl SegmentManager {
         let growing = self.growing.read();
         let sealed = self.sealed.read();
         (growing.clone(), sealed.clone())
-    }
-
-    fn for_each_entity_source(
-        &self,
-        mut callback: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
-    ) {
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
-            let growing = growing_arc.read();
-            if !growing.for_each_fast(|entity| callback(&growing, entity)) {
-                return;
-            }
-        }
-        for segment_arc in sealed.iter() {
-            let segment = segment_arc.read();
-            if !segment.for_each_fast(|entity| callback(&segment, entity)) {
-                return;
-            }
-        }
-    }
-
-    fn for_each_entity_in_segments<F>(
-        &self,
-        segment_filter: impl Fn(&GrowingSegment) -> bool,
-        mut before_segment: impl FnMut() -> bool,
-        mut callback: F,
-    ) where
-        F: FnMut(&UnifiedEntity) -> bool,
-    {
-        let (growing, sealed) = self.segments_at_once();
-        // Growing segment — direct iteration (no Box<dyn>)
-        // Try non-blocking read first; fall back to blocking only when a writer
-        // is actively holding the write lock (rare in read-heavy workloads).
-        if let Some(growing_arc) = growing {
-            if !before_segment() {
-                return;
-            }
-            let growing = if let Some(g) = growing_arc.try_read() {
-                g
-            } else {
-                growing_arc.read()
-            };
-            if segment_filter(&growing) && !growing.for_each_fast(&mut callback) {
-                return;
-            }
-        }
-
-        // Sealed segments
-        for segment_arc in sealed.iter() {
-            if !before_segment() {
-                return;
-            }
-            let segment = segment_arc.read();
-            if segment_filter(&segment) && !segment.for_each_fast(&mut callback) {
-                return;
-            }
-        }
     }
 
     /// Count resident rows using at most two tasks. A predicate can decline a row.
@@ -4277,7 +4184,7 @@ impl SegmentManager {
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
-        self.query_all(|entity| Self::scan_entity_visible(snapshot, entity) && filter(entity))
+        self.resident_rows().collect_visible(snapshot, filter)
     }
 
     /// Probe each segment's physical key index, retaining MVCC history candidates.
@@ -4397,7 +4304,7 @@ impl SegmentManager {
         snapshot: Option<&SnapshotContext>,
         kind: GraphEntityKind,
     ) -> Vec<UnifiedEntity> {
-        self.query_all_in_segments(
+        self.resident_rows().collect_in_segments(
             |segment| segment.may_contain_graph_kind(kind),
             |entity| Self::scan_entity_visible(snapshot, entity) && kind.matches(&entity.kind),
         )
@@ -4475,10 +4382,10 @@ impl SegmentManager {
     ) where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity_in_segments(
+        self.resident_rows().visit_segments(
             |segment| segment.may_contain_graph_kind(kind),
             before_segment,
-            |entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
+            |_, entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
         );
     }
 
@@ -4486,14 +4393,14 @@ impl SegmentManager {
     /// record, whatever its visibility. A collection without any costs one
     /// check per segment.
     #[doc(hidden)]
-    pub fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
-        self.for_each_entity_in_segments(
+    pub fn for_each_entity_near_graph(&self, mut callback: impl FnMut(&UnifiedEntity) -> bool) {
+        self.resident_rows().visit_segments(
             |segment| {
                 segment.may_contain_graph_kind(GraphEntityKind::Node)
                     || segment.may_contain_graph_kind(GraphEntityKind::Edge)
             },
             || true,
-            callback,
+            |_, entity| callback(entity),
         );
     }
 
@@ -4501,13 +4408,11 @@ impl SegmentManager {
     ///
     /// Returning `false` from `callback` stops the scan early. Hidden entities
     /// never reach the callback and therefore cannot stop the scan.
-    pub fn scan_for_each<F>(&self, snapshot: Option<&SnapshotContext>, mut callback: F)
+    pub fn scan_for_each<F>(&self, snapshot: Option<&SnapshotContext>, callback: F)
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity(|entity| {
-            !Self::scan_entity_visible(snapshot, entity) || callback(entity)
-        });
+        self.resident_rows().each_visible(snapshot, callback);
     }
 
     #[doc(hidden)]
@@ -4761,75 +4666,7 @@ impl SegmentManager {
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
-        let mut entities = self.query_all_in_segments(|_| true, filter);
-        self.restore_owned_row_schemas(entities.iter_mut());
-        entities
-    }
-
-    fn query_all_in_segments<F>(
-        &self,
-        segment_filter: impl Fn(&GrowingSegment) -> bool + Sync,
-        filter: F,
-    ) -> Vec<UnifiedEntity>
-    where
-        F: Fn(&UnifiedEntity) -> bool + Sync,
-    {
-        let mut results = Vec::new();
-
-        // Query growing segment — try non-blocking read first (avoids stalling
-        // behind an in-progress insert; falls back to blocking if writer is active).
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
-            let growing = if let Some(g) = growing_arc.try_read() {
-                g
-            } else {
-                growing_arc.read()
-            };
-            if segment_filter(&growing) {
-                results.extend(growing.iter().filter(|e| filter(e)).cloned());
-            }
-        }
-
-        // Query sealed segments — parallel when multiple exist AND multi-core
-        let use_parallel = sealed.len() > 1 && crate::execution::should_parallelize();
-        if use_parallel {
-            let filter_ref = &filter;
-            let segment_filter_ref = &segment_filter;
-            let segment_results: Vec<Vec<UnifiedEntity>> = std::thread::scope(|s| {
-                sealed
-                    .iter()
-                    .map(|segment| {
-                        s.spawn(move || {
-                            let segment = segment.read();
-                            if segment_filter_ref(&segment) {
-                                segment
-                                    .iter()
-                                    .filter(|e| filter_ref(e))
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            } else {
-                                Vec::new()
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|handle| handle.join().unwrap_or_default())
-                    .collect()
-            });
-            for batch in segment_results {
-                results.extend(batch);
-            }
-        } else {
-            for segment in sealed.iter() {
-                let seg = segment.read();
-                if segment_filter(&seg) {
-                    results.extend(seg.iter().filter(|e| filter(e)).cloned());
-                }
-            }
-        }
-
-        results
+        self.resident_rows().collect(filter)
     }
 
     /// Probe exact segment membership for a key without materializing matching entities.

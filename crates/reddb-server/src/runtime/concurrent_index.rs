@@ -123,7 +123,7 @@ impl RedDBRuntime {
         // physical index insertion and reads of the immutable base allow writers.
         let mut ids = Vec::new();
         let mut admitted = true;
-        manager.for_each_entity(|row| {
+        manager.resident_rows().each(|row| {
             admitted = workspace.try_grow(2 * std::mem::size_of::<EntityId>());
             if admitted {
                 ids.push(row.id);

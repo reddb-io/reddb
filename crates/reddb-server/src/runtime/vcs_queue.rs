@@ -231,7 +231,7 @@ pub(super) fn metadata_rows(
     };
     let deliveries = super::queue_transactions::Deliveries::current(store);
     let mut rows = Vec::new();
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let visible = if deliveries.decide(entity) && is_delivery(entity) {
             deliveries.count(entity)
         } else {
@@ -368,7 +368,7 @@ pub(super) fn stage_metadata_scope(
         return Ok(());
     };
     let mut entities = Vec::new();
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         if entity.data.as_row().is_some_and(|row| operational(row) && matches!(row.get_field("queue"), Some(Value::Text(name)) if name.as_ref() == queue)) {
             entities.push(entity.clone());
         }

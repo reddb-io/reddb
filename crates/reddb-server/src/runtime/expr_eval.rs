@@ -1549,7 +1549,7 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 let schema_slice = schema.as_deref().map(Vec::as_slice);
                 let mut seen = 0u64;
                 let mut cancelled = false;
-                let scan_res = mgr.try_for_each_entity(read_limit, |entity| {
+                let scan_res = mgr.rows(crate::storage::Versions::All).at_most_bytes(read_limit).each(|entity| {
                     if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
                         cancelled = true;
                         return false;
@@ -1621,7 +1621,7 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                         let mut min_ts: Option<u64> = None;
                         let mut seen = 0u64;
                         let mut cancelled = false;
-                        let scan_res = mgr.try_for_each_entity(read_limit, |entity| {
+                        let scan_res = mgr.rows(crate::storage::Versions::All).at_most_bytes(read_limit).each(|entity| {
                         if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
                             cancelled = true;
                             return false;
@@ -1915,7 +1915,7 @@ fn vcs_commit_index(db: &RedDB) -> HashMap<String, VcsCommitNode> {
         return HashMap::new();
     };
     let mut commits = HashMap::new();
-    let read = manager.try_for_each_entity(usize::MAX, |entity| {
+    let read = manager.rows(crate::storage::Versions::All).each(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };

@@ -149,7 +149,8 @@ fn records(store: &UnifiedStore) -> RedDBResult<Vec<ForkRecord>> {
     };
     let mut keys = std::collections::BTreeSet::new();
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             if let EntityData::Row(row) = &entity.data {
                 if let Some(Value::Text(key)) = row.get_field("key") {
                     if key.starts_with(PREFIX) {
@@ -372,7 +373,7 @@ impl RedDBRuntime {
         let fork_store = fork.store();
         if let Some(metadata) = fork_store.get_collection("red.storage.metadata") {
             let mut inherited = Vec::new();
-            metadata.try_for_each_entity(usize::MAX, |entity| {
+            metadata.rows(crate::storage::Versions::All).each(|entity| {
                 if let EntityData::Row(row) = &entity.data {
                     if matches!(row.get_field("key"), Some(Value::Text(key)) if key.starts_with("replication.")) {
                         inherited.push(entity.id);

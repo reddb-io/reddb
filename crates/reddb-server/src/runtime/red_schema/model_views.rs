@@ -835,7 +835,7 @@ fn graph_counts(
     let mut edge_count: u64 = 0;
     let mut node_labels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut edge_labels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         match &entity.kind {
             crate::storage::EntityKind::GraphNode(node) => {
                 node_count = node_count.saturating_add(1);
@@ -911,7 +911,7 @@ fn document_counts(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<(u64
     let Some(manager) = runtime.db().store().get_collection(collection) else {
         return Ok((0, 0));
     };
-    manager.try_for_each_entity(usize::MAX, |entity| {
+    manager.rows(crate::storage::Versions::All).each(|entity| {
         let EntityData::Row(row) = &entity.data else {
             return true;
         };

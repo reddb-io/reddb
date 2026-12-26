@@ -909,7 +909,7 @@ impl RedDBRuntime {
                     column,
                     &h3_candidates,
                     geo_region.flatten(),
-                );
+                )?;
                 read.retain_allowed(&mut entities);
 
                 let mut hits: Vec<(u64, f64)> = Vec::new();
@@ -940,7 +940,7 @@ impl RedDBRuntime {
                     &entities,
                     geo_values_seen,
                     result.records.is_empty(),
-                );
+                )?;
                 Ok(RuntimeQueryResult {
                     query: raw_query.to_string(),
                     mode: QueryMode::Sql,
@@ -991,7 +991,7 @@ impl RedDBRuntime {
                     column,
                     &h3_candidates,
                     geo_region.flatten(),
-                );
+                )?;
                 read.retain_allowed(&mut entities);
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
@@ -1019,7 +1019,7 @@ impl RedDBRuntime {
                     &entities,
                     geo_values_seen,
                     result.records.is_empty(),
-                );
+                )?;
                 Ok(RuntimeQueryResult {
                     query: raw_query.to_string(),
                     mode: QueryMode::Sql,
@@ -1059,7 +1059,7 @@ impl RedDBRuntime {
                     column,
                     &h3_candidates,
                     geo_region.flatten(),
-                );
+                )?;
                 read.retain_allowed(&mut entities);
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
@@ -1107,17 +1107,19 @@ impl RedDBRuntime {
                 // Without an H3 index, and when its cells near the point hold
                 // too few rows, every row is measured.
                 let mut entities = Vec::new();
-                let mut hits = self
-                    .h3_nearest_hits(&read, collection, column, *lat, *lon, *k)
-                    .unwrap_or_else(|| {
-                        let store = self.inner.db.snapshot().store();
-                        entities = scan_collection_with_candidates(&store, collection, &None);
-                        read.retain_allowed(&mut entities);
-                        entities
-                            .iter()
-                            .filter_map(|entity| read.hit(entity, *lat, *lon))
-                            .collect()
-                    });
+                let mut hits = if let Some(hits) =
+                    self.h3_nearest_hits(&read, collection, column, *lat, *lon, *k)
+                {
+                    hits
+                } else {
+                    let store = self.inner.db.snapshot().store();
+                    entities = scan_collection_with_candidates(&store, collection, &None)?;
+                    read.retain_allowed(&mut entities);
+                    entities
+                        .iter()
+                        .filter_map(|entity| read.hit(entity, *lat, *lon))
+                        .collect()
+                };
                 let geo_values_seen = hits.len();
                 partial_top_k(&mut hits, *k, compare_spatial_hits);
 
@@ -1136,7 +1138,7 @@ impl RedDBRuntime {
                     &entities,
                     geo_values_seen,
                     result.records.is_empty(),
-                );
+                )?;
                 Ok(RuntimeQueryResult {
                     query: raw_query.to_string(),
                     mode: QueryMode::Sql,
@@ -1422,25 +1424,20 @@ pub(super) fn entity_field<'a>(entity: &'a UnifiedEntity, name: &str) -> Option<
     }
 }
 
-/// Collect the entities a spatial post-filter runs over. With an H3 cover
-/// (`Some`), the collection scan is restricted to the candidate entity ids
-/// while preserving `query_all` order, so the downstream stable sort and
-/// early-LIMIT behaviour stay byte-identical to the full scan. Without a
-/// cover (`None`), every visible entity across both resident segments and
-/// paged B-tree backing is scanned in ascending `EntityId` order (`B-52`,
-/// PRD #1574 slice 3).
+/// Keep the same order for a full scan and a broad H3 cover so tied
+/// distances and an early LIMIT select the same rows.
 fn scan_collection_with_candidates(
     store: &std::sync::Arc<crate::storage::unified::store::UnifiedStore>,
     collection: &str,
     candidates: &Option<std::collections::HashSet<u64>>,
-) -> Vec<UnifiedEntity> {
+) -> RedDBResult<Vec<UnifiedEntity>> {
     let Some(manager) = store.get_collection(collection) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     if let Some(ids) = candidates {
         if ids.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // For selective H3 covers, fetch sorted candidate IDs directly across
         // both resident overlay and paged B-tree backing in ascending EntityId
@@ -1449,7 +1446,7 @@ fn scan_collection_with_candidates(
             let mut sorted_ids: Vec<EntityId> = ids.iter().copied().map(EntityId::new).collect();
             sorted_ids.sort_unstable();
             let mut out = Vec::with_capacity(sorted_ids.len());
-            let _ = manager.try_for_each_sorted_id(&sorted_ids, usize::MAX, |_, entity| {
+            manager.try_for_each_sorted_id(&sorted_ids, usize::MAX, |_, entity| {
                 if crate::storage::unified::SegmentManager::scan_entity_visible(
                     snapshot.as_ref(),
                     entity,
@@ -1457,38 +1454,16 @@ fn scan_collection_with_candidates(
                     out.push(entity.clone());
                 }
                 true
-            });
-            return out;
+            })?;
+            return Ok(out);
         }
-        if !manager.has_backing() {
-            return manager.scan(snapshot.as_ref(), |e| ids.contains(&e.id.raw()));
-        }
-        let mut out = Vec::new();
-        let _ = manager.try_for_each_entity(usize::MAX, |entity| {
-            if ids.contains(&entity.id.raw())
-                && crate::storage::unified::SegmentManager::scan_entity_visible(
-                    snapshot.as_ref(),
-                    entity,
-                )
-            {
-                out.push(entity.clone());
-            }
-            true
-        });
-        return out;
     }
-
-    if !manager.has_backing() {
-        return manager.scan(snapshot.as_ref(), |_| true);
-    }
-    let mut out = Vec::new();
-    let _ = manager.try_for_each_entity(usize::MAX, |entity| {
-        if crate::storage::unified::SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
-            out.push(entity.clone());
-        }
-        true
-    });
-    out
+    let versions = crate::storage::Versions::from(snapshot.as_ref());
+    Ok(manager.rows(versions).collect(|entity| {
+        candidates
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&entity.id.raw()))
+    })?)
 }
 
 /// Current postings and page envelopes cannot prove the absence of an
@@ -1509,7 +1484,7 @@ fn scan_collection_with_geo_fallback(
     column: &str,
     candidates: &Option<std::collections::HashSet<u64>>,
     region: Option<crate::storage::geo_envelope::GeoQueryRegion>,
-) -> Vec<UnifiedEntity> {
+) -> RedDBResult<Vec<UnifiedEntity>> {
     if candidates.is_none() && !spatial_snapshot_requires_scan(collection) {
         if let (Some(region), Some(manager)) = (region, store.get_collection(collection)) {
             let snapshot = crate::runtime::impl_core::capture_current_snapshot();
@@ -1531,7 +1506,7 @@ fn scan_collection_with_geo_fallback(
                 )
             {
                 if !spatial_snapshot_requires_scan(collection) {
-                    return out;
+                    return Ok(out);
                 }
             }
         }
@@ -1548,13 +1523,13 @@ impl RedDBRuntime {
         scanned_entities: &[UnifiedEntity],
         geo_values_seen: usize,
         result_is_empty: bool,
-    ) -> Option<String> {
+    ) -> RedDBResult<Option<String>> {
         if !result_is_empty || geo_values_seen > 0 {
-            return None;
+            return Ok(None);
         }
         let (entity_count, geo_count) = if scanned_entities.is_empty() {
             let store = self.inner.db.snapshot().store();
-            let mut entities = scan_collection_with_candidates(&store, collection, &None);
+            let mut entities = scan_collection_with_candidates(&store, collection, &None)?;
             read.retain_allowed(&mut entities);
             let geo_count = entities
                 .iter()
@@ -1565,14 +1540,14 @@ impl RedDBRuntime {
             (scanned_entities.len(), geo_values_seen)
         };
         if entity_count == 0 || geo_count > 0 {
-            return None;
+            return Ok(None);
         }
-        Some(format!(
+        Ok(Some(format!(
             "no entity in '{}' has an indexable geo value in column '{}' (expected {}).",
             collection,
             column,
             crate::geo::RECOGNIZED_GEO_SHAPES
-        ))
+        )))
     }
 
     /// Resolution of the H3 index registered on `(collection, column)`, if

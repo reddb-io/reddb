@@ -152,8 +152,10 @@ pub(super) fn records_with_metadata<'manager>(
         key.is_none_or(|key| SegmentKeyLookup::key(entity) == Some(key)) && filter(entity)
     };
     let entities = match snapshot.as_ref() {
-        Some(snapshot) => manager.scan(Some(snapshot), filter),
-        None => manager.query_all(filter),
+        Some(snapshot) => manager
+            .resident_rows()
+            .collect_visible(Some(snapshot), filter),
+        None => manager.resident_rows().collect(filter),
     };
     Ok(Box::new(entities.into_iter().map(move |entity| {
         let metadata = manager.get_metadata(entity.id);

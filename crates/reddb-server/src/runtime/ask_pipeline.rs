@@ -44,6 +44,7 @@ use super::RedDBRuntime;
 use crate::api::{RedDBError, RedDBResult};
 use crate::application::SearchContextInput;
 use crate::storage::unified::entity::{EntityData, EntityKind, UnifiedEntity};
+use crate::storage::unified::manager::Versions;
 use reddb_types::Value;
 
 /// Default cap for Stage 4 row output. Override per-call via
@@ -343,7 +344,7 @@ impl AskPipeline {
 
         // Stage 4.
         let stage4 = Instant::now();
-        let filtered_rows = filter_values(runtime, scope, &candidates, &tokens, row_cap);
+        let filtered_rows = try_filter_values(runtime, scope, &candidates, &tokens, row_cap)?;
         let filter_us = stage4.elapsed().as_micros() as u64;
         debug!(
             target: "ask_pipeline",
@@ -1089,8 +1090,21 @@ pub fn filter_values(
     tokens: &TokenSet,
     row_cap: usize,
 ) -> Vec<FilteredRow> {
-    if tokens.literals.is_empty() || candidates.collections.is_empty() {
-        return Vec::new();
+    try_filter_values(runtime, scope, candidates, tokens, row_cap).unwrap_or_else(|error| {
+        warn!(%error, "ASK could not read candidate rows");
+        Vec::new()
+    })
+}
+
+pub fn try_filter_values(
+    runtime: &RedDBRuntime,
+    scope: &EffectiveScope,
+    candidates: &CandidateCollections,
+    tokens: &TokenSet,
+    row_cap: usize,
+) -> RedDBResult<Vec<FilteredRow>> {
+    if row_cap == 0 || tokens.literals.is_empty() || candidates.collections.is_empty() {
+        return Ok(Vec::new());
     }
     let visible = scope.visible_collections();
     let store = runtime.inner.db.snapshot().store();
@@ -1101,7 +1115,7 @@ pub fn filter_values(
     let snapshot = scope.snapshot_context(runtime);
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
-    'collection: for collection in &candidates.collections {
+    for collection in &candidates.collections {
         // Defence-in-depth: redo the visibility check here so a Stage
         // 2 regression can't smuggle an out-of-scope collection
         // through.
@@ -1129,30 +1143,40 @@ pub fn filter_values(
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
-        for entity in manager.scan(Some(&snapshot), |_| true) {
-            if !ask_scanned_entity_allowed(runtime, scope, collection, &entity, &mut rls_cache) {
-                continue;
-            }
-            if let Some(hit) = literal_match_in_entity(&entity, &tokens.literals, hint_columns) {
+        let mut consider = |entity: &UnifiedEntity| {
+            if let Some(hit) = literal_match_in_entity(entity, &tokens.literals, hint_columns) {
                 if denied
                     .as_ref()
-                    .is_some_and(|denied| denied.check_entity(&entity, schema).is_err())
+                    .is_some_and(|denied| denied.check_entity(entity, schema).is_err())
                 {
-                    continue;
+                    return true;
                 }
                 out.push(FilteredRow {
                     collection: collection.clone(),
-                    entity,
+                    entity: entity.clone(),
                     matched_literal: hit.0,
                     matched_column: hit.1,
                 });
-                if out.len() >= row_cap {
-                    break 'collection;
+            }
+            out.len() < row_cap
+        };
+        let rows = manager.rows(Versions::VisibleTo(&snapshot));
+        if runtime.is_rls_enabled(collection) {
+            for entity in rows.collect(|entity| entity.data.as_row().is_some())? {
+                if ask_scanned_entity_allowed(runtime, scope, collection, &entity, &mut rls_cache)
+                    && !consider(&entity)
+                {
+                    break;
                 }
             }
+        } else {
+            rows.each(consider)?;
+        }
+        if out.len() >= row_cap {
+            break;
         }
     }
-    out
+    Ok(out)
 }
 
 fn ask_entity_allowed(

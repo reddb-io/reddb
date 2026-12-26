@@ -707,7 +707,7 @@ impl UnifiedStore {
         })?;
         // Resident iteration contains only WAL changes. Replacements were
         // excluded above, so no dedup set or payload clone is necessary.
-        manager.for_each_entity(|entity| {
+        manager.resident_rows().each(|entity| {
             count += u64::from(visible(
                 snapshot,
                 entity.id,

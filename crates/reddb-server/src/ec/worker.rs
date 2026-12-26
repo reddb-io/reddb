@@ -9,6 +9,8 @@ use crate::storage::unified::store::UnifiedStore;
 pub struct EcWorker {
     running: Arc<AtomicBool>,
     handle: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    #[cfg(test)]
+    bound_store: parking_lot::Mutex<std::sync::Weak<UnifiedStore>>,
 }
 
 impl EcWorker {
@@ -16,6 +18,8 @@ impl EcWorker {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             handle: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            bound_store: parking_lot::Mutex::new(std::sync::Weak::new()),
         }
     }
 
@@ -25,6 +29,8 @@ impl EcWorker {
         }
 
         let running = Arc::clone(&self.running);
+        #[cfg(test)]
+        let binding = Arc::downgrade(&store);
 
         let spawned = std::thread::Builder::new()
             .name("reddb-ec-worker".into())
@@ -62,6 +68,10 @@ impl EcWorker {
             .ok();
         if let Some(handle) = spawned {
             *self.handle.lock() = Some(handle);
+            #[cfg(test)]
+            {
+                *self.bound_store.lock() = binding;
+            }
         } else {
             self.running.store(false, Ordering::SeqCst);
         }
@@ -77,5 +87,10 @@ impl EcWorker {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn running_on(&self, store: &Arc<UnifiedStore>) -> bool {
+        self.is_running() && self.bound_store.lock().ptr_eq(&Arc::downgrade(store))
     }
 }

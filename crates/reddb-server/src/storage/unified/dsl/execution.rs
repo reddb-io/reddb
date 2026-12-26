@@ -11,6 +11,7 @@ use crate::storage::engine::{DistanceMetric, HnswConfig, HnswIndex};
 use crate::storage::query::unified::ExecutionError;
 
 use super::super::entity::{EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
+use super::super::manager::{SegmentManager, Versions};
 use super::super::store::UnifiedStore;
 use super::builders::{
     CrossModalMatch, GraphQueryBuilder, GraphStartPoint, HybridQueryBuilder, JoinPhase, JoinStep,
@@ -27,6 +28,16 @@ use super::helpers::{
     is_similar_word,
 };
 use super::types::{MatchComponents, QueryResult, ScoredMatch};
+
+fn matching_rows(
+    manager: &SegmentManager,
+    keep: impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<Vec<UnifiedEntity>, ExecutionError> {
+    manager
+        .rows(Versions::Latest)
+        .collect(keep)
+        .map_err(|error| ExecutionError::new(error.to_string()))
+}
 
 fn normalize_query_matches(matches: &mut Vec<ScoredMatch>, limit: Option<usize>) {
     for item in matches.iter_mut() {
@@ -82,20 +93,9 @@ pub fn execute_vector_query(
 
     for col_name in &collections {
         if let Some(manager) = store.get_collection(col_name) {
-            let entities = manager.query_all(|_| true);
-
-            // Pre-filter entities BEFORE HNSW decision — this allows HNSW
-            // to be used even when filters are present, as long as the
-            // filtered set is still large enough.
-            let entities: Vec<_> = if has_filters {
-                entities
-                    .into_iter()
-                    .filter(|e| apply_filters(e, &query.filters))
-                    .collect()
-            } else {
-                entities
-            };
-
+            let entities = matching_rows(&manager, |e| {
+                !has_filters || apply_filters(e, &query.filters)
+            })?;
             let use_hnsw = !has_embedding_slot && entities.len() >= HNSW_MIN_VECTORS;
 
             if use_hnsw {
@@ -125,9 +125,13 @@ pub fn execute_vector_query(
                     }
 
                     let results = hnsw.search(&query.vector, query.k);
+                    let mut by_id: HashMap<_, _> = entities
+                        .into_iter()
+                        .map(|entity| (entity.id, entity))
+                        .collect();
                     for dr in &results {
                         let entity_id = EntityId::new(dr.id);
-                        if let Some(entity) = store.get(col_name, entity_id) {
+                        if let Some(entity) = by_id.remove(&entity_id) {
                             let similarity = (1.0 - dr.distance).max(0.0);
                             if similarity >= query.min_similarity {
                                 matches.push(ScoredMatch {
@@ -192,7 +196,10 @@ pub fn execute_graph_query(
     // Find starting nodes
     let start_entities: Vec<UnifiedEntity> = match &query.start {
         GraphStartPoint::EntityId(id) => {
-            if let Some((_, entity)) = store.get_any(*id) {
+            if let Some((_, entity)) = store
+                .try_get_any(*id)
+                .map_err(|error| ExecutionError::new(error.to_string()))?
+            {
                 vec![entity]
             } else {
                 vec![]
@@ -215,14 +222,15 @@ pub fn execute_graph_query(
                 }
                 found
             } else {
-                // Fallback: parallel scan with inline filter (handles cold start)
+                // Cold start without a label index.
                 let mut found = Vec::new();
                 for col in store.list_collections() {
                     if let Some(manager) = store.get_collection(&col) {
                         let label_ref = label.as_str();
-                        let mut batch = manager.query_all_zoned(&[], |e| {
-                            matches!(&e.kind, EntityKind::GraphNode(ref n) if n.label == label_ref)
-                        });
+                        let mut batch = matching_rows(
+                            &manager,
+                            |e| matches!(&e.kind, EntityKind::GraphNode(ref n) if n.label == label_ref),
+                        )?;
                         scanned += batch.len();
                         found.append(&mut batch);
                     }
@@ -235,12 +243,12 @@ pub fn execute_graph_query(
             for col in store.list_collections() {
                 if let Some(manager) = store.get_collection(&col) {
                     let patterns = &pattern.labels;
-                    let mut batch = manager.query_all_zoned(&[], |e| match &e.kind {
+                    let mut batch = matching_rows(&manager, |e| match &e.kind {
                         EntityKind::GraphNode(ref n) => {
                             patterns.is_empty() || patterns.contains(&n.label)
                         }
                         _ => false,
-                    });
+                    })?;
                     scanned += batch.len();
                     found.append(&mut batch);
                 }
@@ -294,7 +302,7 @@ pub fn execute_table_query(
 
     if let Some(manager) = store.get_collection(&query.collection) {
         let filters = &query.filters;
-        let entities = manager.query_all_zoned(&[], |e| apply_filters(e, filters));
+        let entities = matching_rows(&manager, |e| apply_filters(e, filters))?;
         scanned += entities.len();
         for entity in entities {
             matches.push(ScoredMatch {
@@ -338,7 +346,7 @@ pub fn execute_scan_query(
 
     if let Some(manager) = store.get_collection(&query.collection) {
         let filters = &query.filters;
-        let entities = manager.query_all_zoned(&[], |e| apply_filters(e, filters));
+        let entities = matching_rows(&manager, |e| apply_filters(e, filters))?;
         scanned += entities.len();
         for entity in entities {
             matches.push(ScoredMatch {
@@ -384,7 +392,10 @@ pub fn execute_ref_query(
         }
         visited.insert(current_id);
 
-        if let Some((_, entity)) = store.get_any(current_id) {
+        if let Some((_, entity)) = store
+            .try_get_any(current_id)
+            .map_err(|error| ExecutionError::new(error.to_string()))?
+        {
             // Skip source unless include_source is set
             if (current_id != query.source_id || query.include_source)
                 && apply_filters(&entity, &query.filters)
@@ -550,18 +561,21 @@ pub fn execute_hybrid_query(
     if let Some((ref vec, _k)) = query.vector_query {
         for col_name in &collections {
             if let Some(manager) = store.get_collection(col_name) {
-                let entities = manager.query_all(|_| true);
-                for entity in entities {
-                    scanned += 1;
-                    let sim = calculate_entity_similarity(&entity, vec, &None);
-                    if sim > 0.0 {
-                        let entry = entity_scores
-                            .entry(entity.id)
-                            .or_insert_with(|| (entity.clone(), 0.0, MatchComponents::default()));
-                        entry.1 += sim * query.weights.vector;
-                        entry.2.vector_similarity = Some(sim);
-                    }
-                }
+                manager
+                    .rows(Versions::Latest)
+                    .each(|entity| {
+                        scanned += 1;
+                        let sim = calculate_entity_similarity(entity, vec, &None);
+                        if sim > 0.0 {
+                            let entry = entity_scores.entry(entity.id).or_insert_with(|| {
+                                (entity.clone(), 0.0, MatchComponents::default())
+                            });
+                            entry.1 += sim * query.weights.vector;
+                            entry.2.vector_similarity = Some(sim);
+                        }
+                        true
+                    })
+                    .map_err(|error| ExecutionError::new(error.to_string()))?;
             }
         }
     }
@@ -570,24 +584,28 @@ pub fn execute_hybrid_query(
     if let Some(ref pattern) = query.graph_pattern {
         for col_name in &collections {
             if let Some(manager) = store.get_collection(col_name) {
-                let entities = manager.query_all(|_| true);
-                for entity in entities {
-                    let matches = match (&entity.kind, &pattern.node_label, &pattern.node_type) {
-                        (EntityKind::GraphNode(ref node), label_filter, type_filter) => {
-                            label_filter.as_ref().is_none_or(|l| &node.label == l)
-                                && type_filter.as_ref().is_none_or(|t| &node.node_type == t)
-                        }
-                        _ => false,
-                    };
+                manager
+                    .rows(Versions::Latest)
+                    .each(|entity| {
+                        let matches = match (&entity.kind, &pattern.node_label, &pattern.node_type)
+                        {
+                            (EntityKind::GraphNode(ref node), label_filter, type_filter) => {
+                                label_filter.as_ref().is_none_or(|l| &node.label == l)
+                                    && type_filter.as_ref().is_none_or(|t| &node.node_type == t)
+                            }
+                            _ => false,
+                        };
 
-                    if matches {
-                        let entry = entity_scores
-                            .entry(entity.id)
-                            .or_insert_with(|| (entity.clone(), 0.0, MatchComponents::default()));
-                        entry.1 += query.weights.graph;
-                        entry.2.graph_match = Some(1.0);
-                    }
-                }
+                        if matches {
+                            let entry = entity_scores.entry(entity.id).or_insert_with(|| {
+                                (entity.clone(), 0.0, MatchComponents::default())
+                            });
+                            entry.1 += query.weights.graph;
+                            entry.2.graph_match = Some(1.0);
+                        }
+                        true
+                    })
+                    .map_err(|error| ExecutionError::new(error.to_string()))?;
             }
         }
     }
@@ -644,7 +662,7 @@ pub fn execute_three_way_join(
             let mut scored: Vec<(EntityId, UnifiedEntity, f32)> = Vec::new();
             for col_name in store.list_collections() {
                 if let Some(manager) = store.get_collection(&col_name) {
-                    let entities = manager.query_all(|_| true);
+                    let entities = matching_rows(&manager, |_| true)?;
 
                     for entity in entities {
                         scanned += 1;
@@ -683,8 +701,9 @@ pub fn execute_three_way_join(
             // Start from a graph node
             for col_name in store.list_collections() {
                 if let Some(manager) = store.get_collection(&col_name) {
-                    let entities =
-                        manager.query_all(|e| cross_modal_graph_node_matches_ref(e, node_id));
+                    let entities = matching_rows(&manager, |e| {
+                        cross_modal_graph_node_matches_ref(e, node_id)
+                    })?;
 
                     for entity in entities {
                         scanned += 1;
@@ -707,7 +726,7 @@ pub fn execute_three_way_join(
             // Start from table rows
             if let Some(manager) = store.get_collection(table) {
                 let entities =
-                    manager.query_all(|e| matches!(&e.kind, EntityKind::TableRow { .. }));
+                    matching_rows(&manager, |e| matches!(&e.kind, EntityKind::TableRow { .. }))?;
 
                 for entity in entities {
                     scanned += 1;
@@ -758,7 +777,8 @@ pub fn execute_three_way_join(
                             }
 
                             let frontier_is_graph_node = store
-                                .get_any(frontier_id)
+                                .try_get_any(frontier_id)
+                                .map_err(|error| ExecutionError::new(error.to_string()))?
                                 .map(|(_, entity)| matches!(entity.kind, EntityKind::GraphNode(_)))
                                 .unwrap_or(false);
 
@@ -768,7 +788,7 @@ pub fn execute_three_way_join(
                                     frontier_id,
                                     direction,
                                     edge_label.as_deref(),
-                                ) {
+                                )? {
                                     if !seen.insert(entity.id) {
                                         continue;
                                     }
@@ -813,7 +833,10 @@ pub fn execute_three_way_join(
                                         continue;
                                     }
 
-                                    if let Some(entity) = store.get(&target_collection, target_id) {
+                                    if let Some(entity) = store
+                                        .try_get(&target_collection, target_id, usize::MAX)
+                                        .map_err(|error| ExecutionError::new(error.to_string()))?
+                                    {
                                         scanned += 1;
                                         let mut path = if frontier_path.is_empty() {
                                             vec![*id]
@@ -859,7 +882,10 @@ pub fn execute_three_way_join(
                                         continue;
                                     }
 
-                                    if let Some(entity) = store.get(&source_collection, source_id) {
+                                    if let Some(entity) = store
+                                        .try_get(&source_collection, source_id, usize::MAX)
+                                        .map_err(|error| ExecutionError::new(error.to_string()))?
+                                    {
                                         scanned += 1;
                                         let mut path = if frontier_path.is_empty() {
                                             vec![*id]
@@ -903,8 +929,9 @@ pub fn execute_three_way_join(
                 if let Some(manager) = store.get_collection(table) {
                     let mut new_results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
 
-                    let table_entities: Vec<_> =
-                        manager.query_all(|e| matches!(&e.kind, EntityKind::TableRow { .. }));
+                    let table_entities: Vec<_> = matching_rows(&manager, |e| {
+                        matches!(&e.kind, EntityKind::TableRow { .. })
+                    })?;
 
                     for id in &current_ids {
                         if let Some(current) = results.get(id) {
@@ -974,7 +1001,7 @@ pub fn execute_three_way_join(
                             let mut scored: Vec<(EntityId, UnifiedEntity, f32)> = Vec::new();
                             for col_name in store.list_collections() {
                                 if let Some(manager) = store.get_collection(&col_name) {
-                                    let entities = manager.query_all(|_| true);
+                                    let entities = matching_rows(&manager, |_| true)?;
 
                                     for entity in entities {
                                         if entity.id != *id {

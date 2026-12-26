@@ -3328,7 +3328,8 @@ impl PrimaryQueueStore {
         let mut max = None;
         let snapshot = super::execution_context::capture_current_snapshot();
         manager
-            .try_for_each_entity(usize::MAX, |entity| {
+            .rows(crate::storage::Versions::All)
+            .each(|entity| {
                 if super::execution_context::entity_visible_with_context(snapshot.as_ref(), entity)
                 {
                     if let EntityKind::QueueMessage { position, .. } = entity.kind {

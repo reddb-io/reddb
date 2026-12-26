@@ -261,6 +261,8 @@ pub(crate) struct SweeperState {
     pub ttl_pending_estimate: u64,
     /// Duration of the latest individual-TTL tick for this collection.
     pub ttl_last_sweep_duration_ms: u64,
+    /// Exclusive expiry-index position for the next bounded TTL page.
+    pub(super) ttl_after: Option<(u64, crate::storage::EntityId)>,
 }
 
 /// Per-runtime sweeper state map. Keyed by collection name.
@@ -574,8 +576,10 @@ impl RetentionSweeperState {
         pending_estimate: u64,
         duration_ms: u64,
         at_unix_ms: u64,
+        after: Option<(u64, crate::storage::EntityId)>,
     ) {
         let entry = self.states.entry(collection.to_string()).or_default();
+        entry.ttl_after = after;
         entry.last_sweep_at_ms = at_unix_ms;
         entry.ttl_rows_swept_total = entry.ttl_rows_swept_total.saturating_add(rows_swept);
         entry.ttl_pending_estimate = pending_estimate;

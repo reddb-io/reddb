@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use crate::storage::query::unified::ExecutionError;
-use crate::storage::unified::entity::{EntityData, EntityId};
+use crate::storage::unified::entity::{EntityData, UnifiedEntity};
+use crate::storage::unified::manager::Versions;
 use crate::storage::unified::store::UnifiedStore;
 use reddb_types::Value;
 
@@ -100,6 +101,45 @@ impl FilterAcceptor for KvQueryBuilder {
     }
 }
 
+fn find_key<T>(
+    store: &UnifiedStore,
+    collection: &str,
+    key: &str,
+    project: impl Fn(&UnifiedEntity) -> T,
+) -> Result<(Option<T>, usize), ExecutionError> {
+    let mut scanned = 0;
+    let mut found = None;
+    if let Some(manager) = store.get_collection(collection) {
+        manager
+            .rows(Versions::Latest)
+            .each(|entity| {
+                scanned += 1;
+                let stored = entity.data.as_row().and_then(|row| row.get_field("key"));
+                if matches!(stored, Some(Value::Text(value)) if value.as_ref() == key) {
+                    found = Some(project(entity));
+                    return false;
+                }
+                true
+            })
+            .map_err(|error| ExecutionError::new(error.to_string()))?;
+    }
+    Ok((found, scanned))
+}
+
+fn kv_match(entity: UnifiedEntity) -> ScoredMatch {
+    ScoredMatch {
+        entity,
+        score: 1.0,
+        components: MatchComponents {
+            structured_match: Some(1.0),
+            filter_match: true,
+            final_score: Some(1.0),
+            ..Default::default()
+        },
+        path: None,
+    }
+}
+
 /// Execute a KV query operation
 fn execute_kv_query(
     query: KvQueryBuilder,
@@ -109,34 +149,8 @@ fn execute_kv_query(
 
     match query.operation {
         KvOperation::Get(key) => {
-            let mut matches = Vec::new();
-            let mut scanned = 0;
-            if let Some(manager) = store.get_collection(&query.collection) {
-                let entities = manager.query_all(|_| true);
-                for entity in entities {
-                    scanned += 1;
-                    if let EntityData::Row(ref row) = entity.data {
-                        if let Some(ref named) = row.named {
-                            if let Some(Value::Text(ref k)) = named.get("key") {
-                                if &**k == key.as_str() {
-                                    matches.push(ScoredMatch {
-                                        entity,
-                                        score: 1.0,
-                                        components: MatchComponents {
-                                            structured_match: Some(1.0),
-                                            filter_match: true,
-                                            final_score: Some(1.0),
-                                            ..Default::default()
-                                        },
-                                        path: None,
-                                    });
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (entity, scanned) = find_key(store, &query.collection, &key, Clone::clone)?;
+            let matches = entity.into_iter().map(kv_match).collect();
             Ok(QueryResult {
                 matches,
                 scanned,
@@ -145,25 +159,15 @@ fn execute_kv_query(
             })
         }
         KvOperation::Set(key, value) => {
-            // Delete existing key if present, then insert new
-            if let Some(manager) = store.get_collection(&query.collection) {
-                let entities = manager.query_all(|_| true);
-                for entity in &entities {
-                    if let EntityData::Row(ref row) = entity.data {
-                        if let Some(ref named) = row.named {
-                            if let Some(Value::Text(ref k)) = named.get("key") {
-                                if &**k == key.as_str() {
-                                    let _ = store.delete(&query.collection, entity.id);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+            let (existing, _) = find_key(store, &query.collection, &key, |row| row.id)?;
+            if let Some(id) = existing {
+                store
+                    .delete(&query.collection, id)
+                    .map_err(|error| ExecutionError::new(error.to_string()))?;
             }
 
             // Insert the new KV pair as a row
-            use crate::storage::unified::entity::{EntityKind, RowData, UnifiedEntity};
+            use crate::storage::unified::entity::{EntityKind, RowData};
             use std::collections::HashMap;
 
             let id = store.next_entity_id();
@@ -184,22 +188,12 @@ fn execute_kv_query(
                 .insert_auto(&query.collection, entity)
                 .map_err(|e| ExecutionError::new(format!("{e:?}")))?;
 
-            let inserted_entity = store.get_any(inserted_id).map(|(_, e)| e);
-            let mut matches = Vec::new();
-            if let Some(entity) = inserted_entity {
-                matches.push(ScoredMatch {
-                    entity,
-                    score: 1.0,
-                    components: MatchComponents {
-                        structured_match: Some(1.0),
-                        filter_match: true,
-                        final_score: Some(1.0),
-                        ..Default::default()
-                    },
-                    path: None,
-                });
-            }
-
+            let matches = store
+                .try_get(&query.collection, inserted_id, usize::MAX)
+                .map_err(|error| ExecutionError::new(error.to_string()))?
+                .into_iter()
+                .map(kv_match)
+                .collect();
             Ok(QueryResult {
                 matches,
                 scanned: 0,
@@ -208,25 +202,13 @@ fn execute_kv_query(
             })
         }
         KvOperation::Delete(key) => {
-            let mut scanned = 0;
-            let mut deleted = false;
-            if let Some(manager) = store.get_collection(&query.collection) {
-                let entities = manager.query_all(|_| true);
-                for entity in entities {
-                    scanned += 1;
-                    if let EntityData::Row(ref row) = entity.data {
-                        if let Some(ref named) = row.named {
-                            if let Some(Value::Text(ref k)) = named.get("key") {
-                                if &**k == key.as_str() {
-                                    let _ = store.delete(&query.collection, entity.id);
-                                    deleted = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (existing, scanned) = find_key(store, &query.collection, &key, |row| row.id)?;
+            let deleted = match existing {
+                Some(id) => store
+                    .delete(&query.collection, id)
+                    .map_err(|error| ExecutionError::new(error.to_string()))?,
+                None => false,
+            };
             Ok(QueryResult {
                 matches: Vec::new(),
                 scanned,
@@ -241,28 +223,19 @@ fn execute_kv_query(
             let mut matches = Vec::new();
             let mut scanned = 0;
             if let Some(manager) = store.get_collection(&query.collection) {
-                let entities = manager.query_all(|_| true);
-                for entity in entities {
-                    scanned += 1;
-                    // Only include entities that look like KV pairs (have key+value named fields)
-                    let is_kv = matches!(
-                        &entity.data,
-                        EntityData::Row(ref row) if row.named.as_ref().is_some_and(|n| n.contains_key("key") && n.contains_key("value"))
-                    );
-                    if is_kv && super::super::helpers::apply_filters(&entity, &query.filters) {
-                        matches.push(ScoredMatch {
-                            entity,
-                            score: 1.0,
-                            components: MatchComponents {
-                                structured_match: Some(1.0),
-                                filter_match: true,
-                                final_score: Some(1.0),
-                                ..Default::default()
-                            },
-                            path: None,
-                        });
-                    }
-                }
+                manager
+                    .rows(Versions::Latest)
+                    .each(|entity| {
+                        scanned += 1;
+                        if entity.data.as_row().is_some_and(|row| {
+                            row.get_field("key").is_some() && row.get_field("value").is_some()
+                        }) && super::super::helpers::apply_filters(entity, &query.filters)
+                        {
+                            matches.push(kv_match(entity.clone()));
+                        }
+                        true
+                    })
+                    .map_err(|error| ExecutionError::new(error.to_string()))?;
             }
             Ok(QueryResult {
                 matches,

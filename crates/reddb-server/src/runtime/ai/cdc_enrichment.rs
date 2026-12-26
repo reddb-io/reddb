@@ -605,7 +605,8 @@ impl RedDBRuntime {
         // insert event, or a deleted row) — nothing to enrich.
         let Some(entity) = db
             .store()
-            .get_table_row_by_logical_id(collection, EntityId::new(entity_id))
+            .try_get_table_row_by_logical_id(collection, EntityId::new(entity_id))?
+            .filter(|entity| entity.xmax == 0)
         else {
             return Ok(());
         };
@@ -665,7 +666,8 @@ impl RedDBRuntime {
         // table row — nothing to enrich.
         let Some(entity) = db
             .store()
-            .get_table_row_by_logical_id(collection, EntityId::new(entity_id))
+            .try_get_table_row_by_logical_id(collection, EntityId::new(entity_id))?
+            .filter(|entity| entity.xmax == 0)
         else {
             return Ok(());
         };

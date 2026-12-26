@@ -114,67 +114,6 @@ impl RedDBRuntime {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn collect_owned_expired_ttl_candidates(
-        &self,
-        store: &crate::storage::unified::UnifiedStore,
-        collection: &str,
-        manager: &crate::storage::SegmentManager,
-        now_ms: u64,
-        limit: usize,
-    ) -> (Vec<crate::storage::EntityId>, bool) {
-        let Some(coord) = self.cluster_coordinator() else {
-            let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
-            let has_more = candidates.len() > limit;
-            candidates.truncate(limit);
-            return (candidates, has_more);
-        };
-        if !coord.local_node_owns_collection_range(collection, None) {
-            return (Vec::new(), false);
-        }
-        // Filter range ownership BEFORE truncating to `limit` so non-owned
-        // hot-mirror rows with earlier deadlines can never starve owned rows (`B-67`).
-        let page_size = limit.clamp(64, 512);
-        let mut cursor = None;
-        let mut owned = Vec::with_capacity(limit.min(page_size));
-        loop {
-            let page = manager.expired_metadata_entries_after(now_ms, cursor, page_size);
-            if page.is_empty() {
-                return (owned, false);
-            }
-            cursor = page.last().copied();
-            let exhausted = page.len() < page_size;
-            let mut page_ids: Vec<crate::storage::EntityId> =
-                page.into_iter().map(|(_, id)| id).collect();
-            self.retain_owned_sweep_candidates(store, collection, &mut page_ids);
-            for id in page_ids {
-                if owned.len() < limit {
-                    owned.push(id);
-                } else {
-                    return (owned, true);
-                }
-            }
-            if exhausted {
-                return (owned, false);
-            }
-        }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn collect_owned_expired_ttl_candidates(
-        &self,
-        _store: &crate::storage::unified::UnifiedStore,
-        _collection: &str,
-        manager: &crate::storage::SegmentManager,
-        now_ms: u64,
-        limit: usize,
-    ) -> (Vec<crate::storage::EntityId>, bool) {
-        let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
-        let has_more = candidates.len() > limit;
-        candidates.truncate(limit);
-        (candidates, has_more)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
     fn execute_replicated_retention_deletes(
         &self,
         store: &crate::storage::unified::UnifiedStore,
@@ -287,8 +226,21 @@ impl RedDBRuntime {
         let Some((coord, shard_col)) = self.cluster_placed_shard_column(collection) else {
             return run_local(candidates, cascade_ids);
         };
-        let (grouped, fallback) =
-            partition_sweep_candidates_by_shard_value(store, collection, &shard_col, candidates);
+        // Finish all routing reads before sending the first shard delete.
+        // An unreadable row must never fall back to an unsharded delete.
+        let schema = store
+            .get_collection(collection)
+            .and_then(|m| m.column_schema());
+        let mut groups = GroupedShardCandidates::default();
+        for id in candidates {
+            let Some(entity) = store.try_get(collection, id, usize::MAX)? else {
+                continue;
+            };
+            let value =
+                extract_sql_shard_value(&entity, &shard_col, schema.as_deref().map(Vec::as_slice));
+            group_sweep_candidate(&mut groups, id, value);
+        }
+        let (grouped, fallback) = groups;
         let shard_col_q = quote_maintenance_identifier(&shard_col);
         let stmt = format!("DELETE FROM {table} WHERE {shard_col_q} = $1");
         let mut total_deleted = 0u64;
@@ -691,87 +643,129 @@ impl RedDBRuntime {
                     let duration_ms =
                         started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                     let mut state = self.inner.retention_sweeper.write();
-                    state.record_ttl_tick(collection, 0, 1, duration_ms, now_ms);
+                    state.record_ttl_tick(collection, 0, 1, duration_ms, now_ms, None);
                     state.resume_ttl_at(collections[(index + 1) % collections.len()].clone());
                     break;
                 }
             }
-            // ADR 0087 Cluster Invariant #2: only the current range owner
-            // sweeps expired entities in cluster mode; filter ownership BEFORE
-            // truncating to `remaining` so hot-mirror rows cannot starve owned
-            // rows (`B-67`).
-            let (mut candidates, has_more) = self.collect_owned_expired_ttl_candidates(
-                &store, collection, &manager, now_ms, remaining,
-            );
-            if candidates.is_empty() {
+            // A stale entry is only a position in the expiry index. Never erase
+            // it on a miss: a writer may already have replaced its deadline.
+            let prior = self.inner.retention_sweeper.read().get(collection);
+            let after = prior.ttl_after;
+            #[cfg(target_family = "wasm")]
+            let scan_limit = remaining;
+            #[cfg(not(target_family = "wasm"))]
+            let coord = self.cluster_coordinator();
+            #[cfg(not(target_family = "wasm"))]
+            let scan_limit = if let Some(coord) = &coord {
+                if !coord.local_node_owns_collection_range(collection, None) {
+                    continue;
+                }
+                // B-67: allow a bounded prefix of mirrors before owned rows.
+                // Longer prefixes resume on the next tick.
+                remaining.max(512)
+            } else {
+                remaining
+            };
+            let page =
+                manager.expired_metadata_entries_after(now_ms, after, scan_limit.saturating_add(1));
+            if page.is_empty() && after.is_none() && prior.ttl_pending_estimate == 0 {
                 continue;
             }
-            remaining = remaining.saturating_sub(candidates.len());
-
-            // ADR 0087: expiring a `GraphNode` cascades deletion to incident
-            // `GraphEdge`s in the same collection so dangling edges never
-            // accumulate.
-            let mut cascade_ids = std::collections::HashSet::new();
-            let is_graph = contract
-                .as_ref()
-                .is_some_and(|c| c.declared_model.is_graph());
-            let mut expired_node_refs = std::collections::HashSet::new();
-            for id in &candidates {
-                if let Ok(Some(entity)) = store.try_get(collection, *id, usize::MAX) {
+            let mut resume = None;
+            let sweep = || -> RedDBResult<u64> {
+                let mut candidates = Vec::with_capacity(remaining.min(page.len()));
+                let mut cascade_ids = std::collections::HashSet::new();
+                let mut expired_node_refs = std::collections::HashSet::new();
+                let mut previous = None;
+                for (index, (deadline, id)) in page.into_iter().enumerate() {
+                    if index == scan_limit || remaining == 0 {
+                        resume = previous;
+                        break;
+                    }
+                    previous = Some((deadline, id));
+                    // Resolve ownership and graph references from the same read.
+                    // An error before publication invalidates the entire batch.
+                    let Some(entity) = store.try_get(collection, id, usize::MAX)? else {
+                        // A missing ID still consumes a position in this tick.
+                        remaining -= 1;
+                        continue;
+                    };
+                    #[cfg(not(target_family = "wasm"))]
+                    if coord
+                        .as_ref()
+                        .is_some_and(|c| !c.local_node_owns_entity(collection, &entity))
+                    {
+                        continue;
+                    }
+                    remaining -= 1;
                     if let crate::storage::EntityKind::GraphNode(node) = &entity.kind {
+                        // A renewed node is ineligible for cascades too.
+                        if !db.try_entity_expired_at(collection, &entity, now_ms)? {
+                            continue;
+                        }
                         expired_node_refs.insert(entity.id.raw().to_string());
                         if !node.label.is_empty() {
                             expired_node_refs.insert(node.label.clone());
                         }
                     }
+                    candidates.push(id);
                 }
-            }
-            if !expired_node_refs.is_empty() || is_graph && !expired_node_refs.is_empty() {
-                let existing_set: std::collections::HashSet<_> =
-                    candidates.iter().copied().collect();
-                let _ = manager.try_for_each_entity(usize::MAX, |entity| {
-                    if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
-                        return true;
-                    }
-                    if let crate::storage::EntityKind::GraphEdge(edge) = &entity.kind {
-                        if (expired_node_refs.contains(&edge.from_node)
-                            || expired_node_refs.contains(&edge.to_node))
-                            && !existing_set.contains(&entity.id)
-                        {
-                            cascade_ids.insert(entity.id);
-                        }
-                    }
-                    true
-                });
-                candidates.extend(cascade_ids.iter().copied());
-            }
+                if candidates.is_empty() {
+                    return Ok(0);
+                }
+                if !expired_node_refs.is_empty() {
+                    let existing_set: std::collections::HashSet<_> =
+                        candidates.iter().copied().collect();
+                    manager
+                        .rows(crate::storage::Versions::Latest)
+                        .each(|entity| {
+                            if let crate::storage::EntityKind::GraphEdge(edge) = &entity.kind {
+                                if (expired_node_refs.contains(&edge.from_node)
+                                    || expired_node_refs.contains(&edge.to_node))
+                                    && !existing_set.contains(&entity.id)
+                                {
+                                    cascade_ids.insert(entity.id);
+                                }
+                            }
+                            true
+                        })?;
+                    candidates.extend(cascade_ids.iter().copied());
+                }
 
-            #[cfg(not(target_family = "wasm"))]
-            let result = self.execute_replicated_ttl_deletes(
-                &store,
-                collection,
-                candidates,
-                cascade_ids,
-                now_ms,
-            );
-            #[cfg(target_family = "wasm")]
-            let result = {
-                let statement = format!(
-                    "DELETE FROM {} WHERE rid >= 0",
-                    quote_maintenance_identifier(collection)
-                );
-                super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
-                    candidates,
-                    cascade_ids,
-                    collection,
-                    now_ms,
-                    || self.execute_query(&statement),
-                )
-                .map(|result| result.affected_rows)
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.execute_replicated_ttl_deletes(
+                        &store,
+                        collection,
+                        candidates,
+                        cascade_ids,
+                        now_ms,
+                    )
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let statement = format!(
+                        "DELETE FROM {} WHERE rid >= 0",
+                        quote_maintenance_identifier(collection)
+                    );
+                    super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
+                        candidates,
+                        cascade_ids,
+                        collection,
+                        now_ms,
+                        || self.execute_query(&statement),
+                    )
+                    .map(|result| result.affected_rows)
+                }
             };
+            let result = sweep();
             let (swept, pending_estimate) = match result {
-                Ok(affected_rows) => (affected_rows, u64::from(has_more)),
-                Err(_) => (0, 1),
+                Ok(affected_rows) => (affected_rows, u64::from(resume.is_some())),
+                Err(_) => {
+                    resume = after;
+                    (0, 1)
+                }
             };
             swept_total = swept_total.saturating_add(swept);
             let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -781,6 +775,7 @@ impl RedDBRuntime {
                 pending_estimate,
                 duration_ms,
                 now_ms,
+                resume,
             );
             if remaining == 0 {
                 self.inner
@@ -919,7 +914,8 @@ impl RedDBRuntime {
         });
         let mut older_row = false;
         manager
-            .try_for_each_entity(usize::MAX, |entity| {
+            .rows(crate::storage::Versions::All)
+            .each(|entity| {
                 older_row |= entity.created_at < made_at;
                 !older_row
             })
@@ -1020,7 +1016,8 @@ impl RedDBRuntime {
         let mut other_row = false;
         if let Some(manager) = store.get_collection(name) {
             manager
-                .try_for_each_entity(usize::MAX, |entity| {
+                .rows(crate::storage::Versions::All)
+                .each(|entity| {
                     other_row = entity.xmin != 0
                         || entity.xmax != 0
                         || entity.logical_id().raw() <= definition.raw();
@@ -1276,11 +1273,7 @@ fn partition_sweep_candidates_by_shard_value(
     let collection_schema = store
         .get_collection(collection)
         .and_then(|manager| manager.column_schema());
-    let mut grouped = std::collections::BTreeMap::<
-        Vec<u8>,
-        (reddb_types::Value, Vec<crate::storage::EntityId>),
-    >::new();
-    let mut fallback = Vec::new();
+    let mut groups = GroupedShardCandidates::default();
     for id in candidates {
         let shard_val = store
             .try_get(collection, id, usize::MAX)
@@ -1293,18 +1286,27 @@ fn partition_sweep_candidates_by_shard_value(
                     collection_schema.as_deref().map(Vec::as_slice),
                 )
             });
-        if let Some(val) = shard_val {
-            let key_bytes = crate::cluster::live_coordinator::value_to_shard_key_bytes(&val);
-            grouped
-                .entry(key_bytes)
-                .or_insert_with(|| (val, Vec::new()))
-                .1
-                .push(id);
-        } else {
-            fallback.push(id);
-        }
+        group_sweep_candidate(&mut groups, id, shard_val);
     }
-    (grouped, fallback)
+    groups
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn group_sweep_candidate(
+    (grouped, fallback): &mut GroupedShardCandidates,
+    id: crate::storage::EntityId,
+    shard_val: Option<reddb_types::Value>,
+) {
+    if let Some(val) = shard_val {
+        let key_bytes = crate::cluster::live_coordinator::value_to_shard_key_bytes(&val);
+        grouped
+            .entry(key_bytes)
+            .or_insert_with(|| (val, Vec::new()))
+            .1
+            .push(id);
+    } else {
+        fallback.push(id);
+    }
 }
 
 #[cfg(test)]
@@ -1403,6 +1405,423 @@ mod universal_ttl_tests {
             1,
             "only bob->carol edge should remain, got {remaining_edges:?}"
         );
+    }
+
+    #[test]
+    fn graph_ttl_candidate_read_error_keeps_the_batch_pending() {
+        check_graph_ttl_retry(GraphFault::Candidate);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn graph_ttl_ownership_read_error_keeps_the_batch_pending() {
+        check_graph_ttl_retry(GraphFault::Ownership);
+    }
+
+    #[test]
+    fn graph_ttl_partial_edge_scan_keeps_the_batch_pending() {
+        check_graph_ttl_retry(GraphFault::EdgeScan);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn graph_ttl_two_owners_retry_routing_without_expiring_the_mirror() {
+        check_graph_ttl_retry(GraphFault::EdgeRouting);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum GraphFault {
+        Candidate,
+        Ownership,
+        EdgeScan,
+        EdgeRouting,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn place_graph_ranges(
+        coordinator: &crate::cluster::LiveClusterCoordinator,
+        path: &std::path::Path,
+        mirror: crate::storage::EntityId,
+    ) {
+        use crate::cluster::{
+            hash_shard_key_to_slot, ClusterCatalogEvent, WireRangeOwnership,
+            PRODUCTION_HASH_SLOT_COUNT,
+        };
+        use reddb_file::{DurableControlPlaneKind, FileControlPlaneLog};
+
+        let slot = hash_shard_key_to_slot(&mirror.raw().to_be_bytes()).value();
+        let ranges = [
+            (0, slot, "n1", "n2"),
+            (slot, slot + 1, "n2", "n1"),
+            (slot + 1, PRODUCTION_HASH_SLOT_COUNT, "n1", "n2"),
+        ]
+        .into_iter()
+        .filter(|(start, end, _, _)| start < end)
+        .enumerate()
+        .map(
+            |(i, (slot_start, slot_end, owner, peer))| WireRangeOwnership {
+                collection: "social".into(),
+                range_id: i as u64 + 1,
+                slot_start,
+                slot_end,
+                owner_id: owner.into(),
+                hot_mirror_replicas: vec![peer.into()],
+                replication_factor: 2,
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_key_mode: "hash".into(),
+            },
+        )
+        .collect();
+        let event = ClusterCatalogEvent::EstablishCollection {
+            collection: "social".into(),
+            shard_column: "rid".into(),
+            shard_key_mode: "hash".into(),
+            ranges,
+            time_bucket_ns: None,
+        };
+        let log = FileControlPlaneLog::new(path);
+        let entry = log
+            .append(
+                1,
+                DurableControlPlaneKind::OwnershipTransition,
+                serde_json::to_vec(&event).unwrap(),
+            )
+            .unwrap();
+        log.commit_entry(&entry).unwrap();
+        coordinator.sync_from_control_log(&log);
+    }
+
+    fn check_graph_ttl_retry(fault: GraphFault) {
+        use crate::storage::{engine::BTree, EntityId, EntityKind, StoreError, Versions};
+        use reddb_engine::storage::collection_read::{
+            CollectionCursor, CollectionRead, EncodedRecord, PagedCollection,
+        };
+        use reddb_engine::storage::metadata_codec::serialize_entity_record;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // A persistent bad candidate could fail again in the edge walk or
+        // DELETE and mask an ignored error in the candidate loop.
+        struct FailPointOnce {
+            source: Arc<dyn CollectionRead + Send + Sync>,
+            id: EntityId,
+            armed: AtomicBool,
+        }
+        impl CollectionRead for FailPointOnce {
+            fn get_record(
+                &self,
+                id: EntityId,
+                limit: usize,
+            ) -> Result<Option<EncodedRecord>, StoreError> {
+                if id == self.id && self.armed.swap(false, Ordering::SeqCst) {
+                    return Err(StoreError::Io(std::io::Error::other("TTL candidate read")));
+                }
+                self.source.get_record(id, limit)
+            }
+            fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
+                self.source.cursor()
+            }
+            fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
+                self.source.owned_cursor()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = crate::RedDBOptions::persistent(dir.path().join("social.rdb"))
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile")
+            .with_background_work(false)
+            .with_auto_checkpoint(0);
+        let rt = RedDBRuntime::with_options(options).expect("open");
+        let deadline = 9_000_000_000_000u64;
+        for sql in [
+            "CREATE GRAPH social",
+            "INSERT INTO social NODE (label, node_type) VALUES ('dave', 'Person') WITH EXPIRES AT 9000000000000",
+            "INSERT INTO social NODE (label, node_type) VALUES ('alice', 'Person') WITH EXPIRES AT 9000000000000",
+            "INSERT INTO social NODE (label, node_type) VALUES ('bob', 'Person')",
+            "INSERT INTO social NODE (label, node_type) VALUES ('carol', 'Person')",
+            "INSERT INTO social EDGE (from, to, label) VALUES ('alice', 'bob', 'KNOWS')",
+            "INSERT INTO social EDGE (from, to, label) VALUES ('bob', 'carol', 'KNOWS')",
+            "INSERT INTO social EDGE (from, to, label) VALUES ('alice', 'carol', 'KNOWS')",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = rt.db().store();
+        let manager = store.get_collection("social").unwrap();
+        let scheduled = manager.metadata_expiry_entries();
+        assert_eq!(scheduled.len(), 2);
+        let tree = Arc::new(BTree::new(Arc::clone(store.pager().expect("pager"))));
+        let mut before = Vec::new();
+        manager
+            .rows(Versions::Latest)
+            .in_id_order()
+            .each_with_metadata(|row, metadata| {
+                let data = serialize_entity_record(row, metadata, store.format_version());
+                tree.insert(&row.id.raw().to_be_bytes(), &data).unwrap();
+                before.push((row.id, row.kind.clone(), row.data.clone()));
+                true
+            })
+            .unwrap();
+        assert_eq!(before.len(), 7);
+        for (index, name) in ["dave", "alice", "bob", "carol"].iter().enumerate() {
+            assert!(matches!(&before[index].1, EntityKind::GraphNode(node) if node.label == *name));
+        }
+        for (index, from, to) in [(4usize, 1usize, 2usize), (5, 2, 3), (6, 1, 3)] {
+            let EntityKind::GraphEdge(edge) = &before[index].1 else {
+                panic!("missing edge")
+            };
+            assert_eq!(edge.from_node, before[from].0.raw().to_string());
+            assert_eq!(edge.to_node, before[to].0.raw().to_string());
+            assert_eq!(edge.label, "KNOWS");
+        }
+        let placed = matches!(fault, GraphFault::EdgeRouting);
+        let slot = match fault {
+            GraphFault::Candidate | GraphFault::Ownership => 1,
+            GraphFault::EdgeScan | GraphFault::EdgeRouting => 6,
+        };
+        let key = before[slot].0.raw().to_be_bytes();
+        let intact = tree.get(&key).unwrap().unwrap();
+        #[cfg(not(target_family = "wasm"))]
+        let clustered = placed || matches!(fault, GraphFault::Ownership);
+        #[cfg(not(target_family = "wasm"))]
+        let _cluster_runtime = clustered.then(|| {
+            use crate::cluster::{ClusterConfig, LiveClusterCoordinator};
+            use crate::replication::supervisor::{
+                SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+            };
+            let addr = "http://127.0.0.1:19991";
+            let config = SupervisorConfig::from_failover_profile(
+                "n1",
+                addr,
+                vec![SupervisorPeer::data("n1", addr)],
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let supervisor = SupervisorNode::new_data(rt.clone(), config);
+            let coordinator = LiveClusterCoordinator::new(
+                ClusterConfig::new("ttl-test", "n1", addr, "", "", vec![]),
+                supervisor,
+            );
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            coordinator
+                .attach_runtime(rt.clone(), executor.handle().clone())
+                .unwrap();
+            assert!(rt.cluster_coordinator().is_some());
+            if placed {
+                place_graph_ranges(&coordinator, &dir.path().join("control.log"), before[0].0);
+                assert_eq!(coordinator.shard_column_for("social"), "rid");
+                for (i, (id, _, _)) in before.iter().enumerate() {
+                    let row = store.try_get("social", *id, usize::MAX).unwrap().unwrap();
+                    assert_eq!(coordinator.local_node_owns_entity("social", &row), i != 0);
+                }
+            }
+            executor
+        });
+        let point_failure = !matches!(fault, GraphFault::EdgeScan);
+        if !point_failure {
+            tree.upsert(&key, b"bad").unwrap();
+        }
+        let source = Arc::new(FailPointOnce {
+            source: Arc::new(PagedCollection::new(Arc::clone(&tree))),
+            id: before[slot].0,
+            armed: AtomicBool::new(false),
+        });
+        manager.install_backing(
+            source.clone(),
+            tree.root_page_id(),
+            store.format_version(),
+            65536,
+            before.len() as u64,
+        );
+        manager.restore_metadata_expiry_projection(&scheduled, true);
+        assert_eq!(
+            scheduled,
+            vec![(deadline, before[0].0), (deadline, before[1].0)]
+        );
+        if point_failure {
+            source.armed.store(true, Ordering::SeqCst);
+        } else {
+            let mut prefix = Vec::new();
+            assert!(manager
+                .rows(Versions::Latest)
+                .each(|row| {
+                    prefix.push((row.id, row.kind.clone(), row.data.clone()));
+                    true
+                })
+                .is_err());
+            assert_eq!(
+                prefix,
+                before[..slot],
+                "first incident edge must be readable"
+            );
+        }
+
+        let wal = store.durable_commit_seq();
+        let cdc = rt.cdc_current_lsn();
+        assert_eq!(
+            rt.sweep_individual_ttl_tick_at(16, deadline),
+            0,
+            "{fault:?}"
+        );
+        assert!(
+            !source.armed.load(Ordering::SeqCst),
+            "candidate was never read"
+        );
+        assert_eq!(store.durable_commit_seq(), wal, "{fault:?}");
+        assert_eq!(rt.cdc_current_lsn(), cdc, "{fault:?}");
+        assert_eq!(manager.backing_removed_count(), 0, "{fault:?}");
+        assert_eq!(manager.metadata_expiry_entries(), scheduled, "{fault:?}");
+        let pending = rt.inner.retention_sweeper.read().get("social");
+        assert_eq!(pending.ttl_rows_swept_total, 0, "{fault:?}");
+        assert_eq!(pending.ttl_pending_estimate, 1, "{fault:?}");
+        assert_eq!(pending.ttl_after, None, "{fault:?}");
+
+        // Repair only the unreadable record. Reinstalling the base would hide deletions.
+        if !point_failure {
+            tree.upsert(&key, &intact).unwrap();
+        }
+        let graph = || {
+            manager
+                .rows(Versions::Latest)
+                .in_id_order()
+                .collect(|_| true)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.id, row.kind, row.data))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(graph(), before, "{fault:?}");
+        // A stale entry must neither block the valid deletes nor cause a
+        // second publication when only the missing candidate remains.
+        let missing = crate::storage::EntityId::new(before.last().unwrap().0.raw() + 1);
+        assert!(store
+            .try_get("social", missing, usize::MAX)
+            .unwrap()
+            .is_none());
+        let mut stale = scheduled.clone();
+        stale.push((deadline, missing));
+        manager.restore_metadata_expiry_projection(&stale, true);
+        let expected = if placed { 3 } else { 4 };
+        assert_eq!(
+            rt.sweep_individual_ttl_tick_at(16, deadline),
+            expected,
+            "{fault:?}"
+        );
+        let mut survivors = vec![before[2].clone(), before[3].clone(), before[5].clone()];
+        if placed {
+            survivors.insert(0, before[0].clone());
+            assert!(manager.metadata_expiry_entries().contains(&scheduled[0]));
+        }
+        assert_eq!(graph(), survivors, "{fault:?}");
+        let retried = rt.inner.retention_sweeper.read().get("social");
+        assert_eq!(retried.ttl_pending_estimate, 0, "{fault:?}");
+        assert_eq!(retried.ttl_rows_swept_total, expected, "{fault:?}");
+        let wal = store.durable_commit_seq();
+        let cdc = rt.cdc_current_lsn();
+        assert_eq!(
+            rt.sweep_individual_ttl_tick_at(16, deadline),
+            0,
+            "{fault:?}"
+        );
+        assert_eq!(store.durable_commit_seq(), wal, "{fault:?}");
+        assert_eq!(rt.cdc_current_lsn(), cdc, "{fault:?}");
+        assert_eq!(graph(), survivors, "{fault:?}");
+        let repeated = rt.inner.retention_sweeper.read().get("social");
+        assert_eq!(repeated.ttl_pending_estimate, 0, "{fault:?}");
+        assert_eq!(repeated.ttl_rows_swept_total, expected, "{fault:?}");
+        #[cfg(not(target_family = "wasm"))]
+        if clustered {
+            rt.detach_cluster_coordinator();
+        }
+    }
+
+    #[test]
+    fn ttl_one_slot_advances_past_a_missing_id_without_erasing_its_replacement() {
+        use crate::storage::unified::{Metadata, MetadataValue};
+        use crate::storage::{UnifiedEntity, Versions};
+
+        let rt = RedDBRuntime::with_options(
+            crate::RedDBOptions::in_memory().with_background_work(false),
+        )
+        .unwrap();
+        rt.execute_query("CREATE GRAPH deadlines").unwrap();
+        rt.execute_query(
+            "INSERT INTO deadlines NODE (label, node_type) VALUES ('due', 'Person') WITH EXPIRES AT 9000000000000",
+        ).unwrap();
+        rt.execute_query(
+            "INSERT INTO deadlines NODE (label, node_type) VALUES ('also-due', 'Person') WITH EXPIRES AT 9000000000000",
+        ).unwrap();
+        let store = rt.db().store();
+        let manager = store.get_collection("deadlines").unwrap();
+        let deadline = 9_000_000_000_000u64;
+        let entries = manager.metadata_expiry_entries();
+        assert_eq!(entries.len(), 2);
+        let missing = store.next_entity_id();
+        let stale = (deadline - 1, missing);
+        let page = [stale, entries[0], entries[1]];
+        manager.restore_metadata_expiry_projection(&page, true);
+        let state = || rt.inner.retention_sweeper.read().get("deadlines");
+        let visible = || {
+            manager
+                .rows(Versions::Latest)
+                .in_id_order()
+                .collect(|_| true)
+                .unwrap()
+        };
+        let before = visible();
+        assert_eq!(before.len(), 2);
+        assert_eq!((deadline, before[0].id), entries[0]);
+        assert_eq!((deadline, before[1].id), entries[1]);
+        let wal = store.durable_commit_seq();
+        let cdc = rt.cdc_current_lsn();
+        assert_eq!(rt.sweep_individual_ttl_tick_at(1, deadline), 0);
+        assert_eq!(state().ttl_after, Some(stale));
+        assert_eq!(state().ttl_pending_estimate, 1);
+        assert_eq!(visible(), before);
+        assert_eq!(store.durable_commit_seq(), wal);
+        assert_eq!(rt.cdc_current_lsn(), cdc);
+        assert_eq!(manager.metadata_expiry_entries(), page);
+
+        // The stale entry is still first. The next tick must nevertheless
+        // reach the first live ID and stop before the equal-deadline peer.
+        assert_eq!(rt.sweep_individual_ttl_tick_at(1, deadline), 1);
+        assert_eq!(state().ttl_after, Some(entries[0]));
+        assert_eq!(visible(), before[1..]);
+        assert_eq!(manager.metadata_expiry_entries(), [stale, entries[1]]);
+
+        // A writer fills the previously missing position between ticks.
+        manager
+            .insert(UnifiedEntity::graph_node(
+                missing,
+                "replacement",
+                "Person",
+                Default::default(),
+            ))
+            .unwrap();
+        let mut meta = Metadata::new();
+        meta.set("_expires_at", MetadataValue::Timestamp(deadline + 1));
+        store.set_metadata("deadlines", missing, meta).unwrap();
+        let replacement = store
+            .try_get("deadlines", missing, usize::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rt.sweep_individual_ttl_tick_at(1, deadline), 1);
+        assert_eq!(visible(), [replacement.clone()]);
+        assert_eq!(manager.metadata_expiry_entries(), [(deadline + 1, missing)]);
+        assert_eq!(state().ttl_after, None);
+        assert_eq!(state().ttl_pending_estimate, 0);
+        assert_eq!(state().ttl_rows_swept_total, 2);
+        assert_eq!(rt.sweep_individual_ttl_tick_at(1, deadline), 0);
+        assert_eq!(visible(), [replacement]);
+        assert_eq!(rt.sweep_individual_ttl_tick_at(1, deadline + 1), 1);
+        assert!(visible().is_empty());
+        assert_eq!(state().ttl_rows_swept_total, 3);
     }
 
     #[test]

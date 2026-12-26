@@ -690,7 +690,9 @@ impl UnifiedStore {
             let _ = if manager.has_backing() {
                 manager.try_for_each_key_entity(&key, &mut record)
             } else {
-                manager.try_for_each_entity(usize::MAX, &mut record)
+                manager
+                    .rows(crate::storage::Versions::All)
+                    .each(&mut record)
             };
             if let Some(id) = newest {
                 self.range_cursor_ids.write().insert(key, id);
@@ -848,7 +850,9 @@ impl UnifiedStore {
                 manager.try_for_each_key_entity(key, &mut capture)?;
             }
         } else {
-            manager.try_for_each_entity(usize::MAX, &mut capture)?;
+            manager
+                .rows(crate::storage::Versions::All)
+                .each(&mut capture)?;
         }
         let batch_system = collection == "red.config"
             && prefix == "system"
@@ -1189,7 +1193,7 @@ impl UnifiedStore {
 
         // No copy of the rows: DROP helps a server at its memory limit.
         let mut entity_ids: Vec<EntityId> = Vec::new();
-        manager.for_each_entity(|entity| {
+        manager.resident_rows().each(|entity| {
             entity_ids.push(entity.id);
             true
         });
@@ -2286,29 +2290,11 @@ impl UnifiedStore {
         collection: &str,
         logical_id: EntityId,
     ) -> Option<UnifiedEntity> {
-        if let Some(entity) = self.get(collection, logical_id) {
-            if matches!(entity.kind, EntityKind::TableRow { .. })
-                && entity.logical_id() == logical_id
-                && entity.xmax == 0
-            {
-                return Some(entity);
-            }
-        }
-
-        let manager = self.get_collection(collection)?;
-        if let Some(entity) = manager.hinted_live_row_version(logical_id) {
-            return Some(entity);
-        }
-        let mut matches = manager.query_all(|entity| {
-            matches!(entity.kind, EntityKind::TableRow { .. }) && entity.logical_id() == logical_id
-        });
-        let selected = matches
-            .iter()
-            .find(|entity| entity.xmax == 0)
-            .cloned()
-            .or_else(|| matches.pop());
-        Self::remember_scanned_live_row_version(&manager, logical_id, selected.as_ref());
-        selected
+        self.try_get_table_row_by_logical_id(collection, logical_id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not resolve table row");
+                None
+            })
     }
 
     /// Spare the next reader the scan that just found this live version.
@@ -2329,8 +2315,15 @@ impl UnifiedStore {
         collection: &str,
         logical_id: EntityId,
     ) -> Vec<UnifiedEntity> {
-        self.resident
-            .table_row_versions_by_logical_id(collection, logical_id)
+        let mut versions = Vec::new();
+        if let Err(error) = self.try_for_each_table_row_version(collection, logical_id, |row| {
+            versions.push(row.clone());
+            true
+        }) {
+            tracing::warn!(%error, "could not read table row versions");
+            return Vec::new();
+        }
+        versions
     }
 
     pub(crate) fn try_for_each_table_row_version(
@@ -2360,25 +2353,28 @@ impl UnifiedStore {
         // version sits in the disk base has none: without this, each of them
         // costs its own walk the next time it is resolved.
         let mut walked = Vec::new();
-        let result = manager.try_for_each_entity(usize::MAX, |entity| {
-            if !matches!(entity.kind, EntityKind::TableRow { .. }) {
-                return true;
-            }
-            let row = entity.logical_id();
-            let live_elsewhere =
-                entity.id != row && entity.xmax == 0 && entity.branch_version().is_none();
-            if !wanted(row) {
-                if live_elsewhere && walked.len() < SegmentManager::WALKED_LIVE_ROW_VERSIONS_MAX {
-                    walked.push((row, entity.id));
+        let result = manager
+            .rows(crate::storage::unified::manager::Versions::All)
+            .each(|entity| {
+                if !matches!(entity.kind, EntityKind::TableRow { .. }) {
+                    return true;
                 }
-                return true;
-            }
-            // The walk just paid for this; spare the next reader.
-            if live_elsewhere {
-                manager.remember_live_row_version(row, entity.id);
-            }
-            visit(entity)
-        });
+                let row = entity.logical_id();
+                let live_elsewhere =
+                    entity.id != row && entity.xmax == 0 && entity.branch_version().is_none();
+                if !wanted(row) {
+                    if live_elsewhere && walked.len() < SegmentManager::WALKED_LIVE_ROW_VERSIONS_MAX
+                    {
+                        walked.push((row, entity.id));
+                    }
+                    return true;
+                }
+                // The walk just paid for this; spare the next reader.
+                if live_elsewhere {
+                    manager.remember_live_row_version(row, entity.id);
+                }
+                visit(entity)
+            });
         manager.remember_walked_live_row_versions(walked);
         result
     }
@@ -2414,7 +2410,7 @@ impl UnifiedStore {
         let mut rows = roaring::RoaringTreemap::new();
         let mut doubled = std::collections::HashSet::new();
         let mut walked = Vec::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
+        manager.rows(crate::storage::Versions::All).each(|entity| {
             if is_open(entity) {
                 let row = entity.logical_id();
                 if !rows.insert(row.raw()) {
@@ -2433,7 +2429,7 @@ impl UnifiedStore {
 
         let mut candidates = HashMap::<EntityId, std::collections::BTreeSet<EntityId>>::new();
         if !doubled.is_empty() {
-            manager.try_for_each_entity(usize::MAX, |entity| {
+            manager.rows(crate::storage::Versions::All).each(|entity| {
                 if is_open(entity) && doubled.contains(&entity.logical_id()) {
                     candidates
                         .entry(entity.logical_id())
@@ -2578,7 +2574,7 @@ impl UnifiedStore {
         // Only rows with a dead version: VACUUM must also work on a server at
         // its memory limit.
         let mut logical: Vec<u64> = Vec::new();
-        manager.for_each_entity(|entity| {
+        manager.resident_rows().each(|entity| {
             if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
                 logical.push(entity.logical_id().raw());
             }
@@ -2596,7 +2592,7 @@ impl UnifiedStore {
         logical.dedup();
         let mut has_live = vec![false; logical.len()];
         let mut max_xmin = vec![0u64; logical.len()];
-        manager.for_each_entity(|entity| {
+        manager.resident_rows().each(|entity| {
             if !matches!(entity.kind, EntityKind::TableRow { .. }) {
                 return true;
             }
@@ -2609,7 +2605,7 @@ impl UnifiedStore {
 
         let mut stats = MvccVacuumStats::default();
         let mut reclaim_ids = Vec::with_capacity(logical.len());
-        manager.for_each_entity(|entity| {
+        manager.resident_rows().each(|entity| {
             if !matches!(entity.kind, EntityKind::TableRow { .. }) || entity.xmax == 0 {
                 return true;
             }
@@ -2843,6 +2839,26 @@ impl UnifiedStore {
             Some(manager) => manager.try_get_many(ids, read_bytes_max),
             None => Ok(vec![None; ids.len()]),
         }
+    }
+
+    pub(crate) fn try_get_any(
+        &self,
+        id: EntityId,
+    ) -> Result<Option<(String, UnifiedEntity)>, StoreError> {
+        if let Some(found) = self.resident.get_any(id) {
+            return Ok(Some(found));
+        }
+        for name in self.list_collections() {
+            let Some(manager) = self.get_collection(&name) else {
+                continue;
+            };
+            if manager.has_backing() {
+                if let Some(entity) = manager.try_get(id, usize::MAX)? {
+                    return Ok(Some((name, entity)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Get an entity from any collection
@@ -3340,7 +3356,9 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         let publication = self.vault_publication_lock.lock();
         let Some(rows) = manager.try_paged_physical_cursor()? else {
-            manager.for_each_entity_with_metadata_in_id_order(visit);
+            manager
+                .resident_rows()
+                .each_with_metadata_in_id_order(visit);
             return Ok(());
         };
         drop(publication);

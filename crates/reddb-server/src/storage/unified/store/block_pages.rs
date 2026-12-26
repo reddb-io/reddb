@@ -93,23 +93,25 @@ impl UnifiedStore {
             return Ok(Vec::new());
         };
         let mut rows: HashMap<Arc<str>, (EntityId, Value)> = HashMap::new();
-        metadata.try_for_each_entity(usize::MAX, |entity| {
-            let Some(row) = entity.data.as_row() else {
-                return true;
-            };
-            if let (Some(Value::Text(key)), Some(value)) =
-                (row.get_field("key"), row.get_field("value"))
-            {
-                let names_pages = &**key == PHYSICAL_METADATA_KEY
-                    || key.starts_with(crate::runtime::TABLE_PROJECTION_PREFIX)
-                    || key.starts_with(crate::runtime::SEALED_TIMESERIES_PREFIX);
-                // An interrupted write can leave an older row with this key.
-                if names_pages && rows.get(&**key).is_none_or(|(id, _)| *id <= entity.id) {
-                    rows.insert(Arc::from(&**key), (entity.id, value.clone()));
+        metadata
+            .rows(crate::storage::Versions::All)
+            .each(|entity| {
+                let Some(row) = entity.data.as_row() else {
+                    return true;
+                };
+                if let (Some(Value::Text(key)), Some(value)) =
+                    (row.get_field("key"), row.get_field("value"))
+                {
+                    let names_pages = &**key == PHYSICAL_METADATA_KEY
+                        || key.starts_with(crate::runtime::TABLE_PROJECTION_PREFIX)
+                        || key.starts_with(crate::runtime::SEALED_TIMESERIES_PREFIX);
+                    // An interrupted write can leave an older row with this key.
+                    if names_pages && rows.get(&**key).is_none_or(|(id, _)| *id <= entity.id) {
+                        rows.insert(Arc::from(&**key), (entity.id, value.clone()));
+                    }
                 }
-            }
-            true
-        })?;
+                true
+            })?;
         let mut pages = Vec::new();
         for (key, (_, value)) in rows {
             let Value::Text(document) = value else {

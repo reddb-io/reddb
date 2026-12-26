@@ -103,7 +103,6 @@ caminho de consulta.
 | `reddb_db_size_bytes` | gauge | — | Sim | Sim | Bytes do arquivo principal em disco. |
 | `reddb_storage_pages` | gauge | `state` | Sim | — | Páginas físicas por estado de alocação. |
 | `reddb_checkpoint_reader_deferrals_total` | counter | — | Sim | Sim | Coleções com checkpoint adiado por leitura ativa. |
-| `reddb_checkpoint_forced_publications_total` | counter | — | Sim | Sim | Coleções copiadas integralmente quando o WAL retido atingiu o limite. |
 | `reddb_checkpoint_deferred_collections` | gauge | — | Sim | Sim | Coleções cuja publicação foi adiada no último checkpoint. |
 | `reddb_checkpoint_deferred_wal_bytes` | gauge | — | Sim | Sim | Bytes de WAL preservados no último checkpoint por adiamentos. |
 | `reddb_ttl_rows_swept_total` | counter | — | Sim | — | Linhas expiradas por TTL individual e removidas pelo sweep. |

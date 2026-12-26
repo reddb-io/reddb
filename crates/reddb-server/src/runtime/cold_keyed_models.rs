@@ -499,7 +499,9 @@ fn complete_runtime_cold_reopen_restores_unique_secondary_indexes() {
         .expect("persisted index registry");
     let mut persisted = false;
     registry
-        .try_for_each_entity(64 * 1024, |entity| {
+        .rows(crate::storage::Versions::All)
+        .at_most_bytes(64 * 1024)
+        .each(|entity| {
             if let EntityData::Row(row) = &entity.data {
                 if let Some(named) = &row.named {
                     if named.get("name") == Some(&Value::text("cold_email_unique")) {
@@ -3365,7 +3367,8 @@ fn install_chain_native_rows(
     let manager = store.get_collection("cold_chain").expect("chain");
     let data = Arc::new(BTree::new(Arc::clone(store.pager().expect("pager"))));
     manager
-        .try_for_each_entity(usize::MAX, |entity| {
+        .rows(crate::storage::Versions::All)
+        .each(|entity| {
             let mut entity = entity.clone();
             transform(&mut entity);
             data.insert(

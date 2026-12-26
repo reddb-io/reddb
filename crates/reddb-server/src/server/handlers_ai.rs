@@ -51,7 +51,7 @@ impl RedDBServer {
 
         let mut root = Map::new();
 
-        let scan = manager.try_for_each_entity(usize::MAX, |entity| {
+        let scan = manager.rows(crate::storage::Versions::All).each(|entity| {
             if let EntityData::Row(ref row) = entity.data {
                 let (key, value) = match row.named.as_ref() {
                     Some(named) => {
@@ -133,7 +133,7 @@ impl RedDBServer {
         let mut exact_match = None;
         let mut subtree = Map::new();
 
-        let scan = manager.try_for_each_entity(usize::MAX, |entity| {
+        let scan = manager.rows(crate::storage::Versions::All).each(|entity| {
             if let EntityData::Row(ref row) = entity.data {
                 let Some(named) = row.named.as_ref() else {
                     return true;
@@ -1943,7 +1943,7 @@ impl RedDBServer {
             return Vec::new();
         };
         let mut out = Vec::new();
-        let read = manager.try_for_each_entity(usize::MAX, |entity| {
+        let read = manager.rows(crate::storage::Versions::All).each(|entity| {
             let EntityData::Row(row) = &entity.data else {
                 return true;
             };
