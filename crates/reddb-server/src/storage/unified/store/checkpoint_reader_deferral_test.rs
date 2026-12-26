@@ -1055,13 +1055,20 @@ fn a_basebackup_restores_deferred_rows_and_continues_the_serial_at_the_cut() {
     insert(&source, 4, "outside");
     check(&source, all, &[boundary[0], boundary[1], (4, "outside")]);
     let target = dir.path().join("restore").join("data.rdb");
+    assert!(!target.try_exists().expect("check fresh destination"));
     let plan = source.primary_replica_file_plan().expect("file plan");
     let cut = source
         .materialize_primary_replica_basebackup_snapshot(&manifest, plan.basebackup_dir(), &target)
         .expect("restore");
     assert_eq!(cut, manifest.checkpoint_lsn);
-    let reopen =
-        || RedDBRuntime::with_options(RedDBOptions::persistent(&target)).expect("open restore");
+    let reopen = || {
+        let artifact = crate::storage::EmbeddedRdbArtifact::try_open_strict_manifest(&target)
+            .expect("existing embedded restore");
+        assert!(artifact.manifest.snapshot_bytes > 0);
+        let mut options = RedDBOptions::persistent(&target);
+        options.create_if_missing = false;
+        RedDBRuntime::with_options(options).expect("open restore")
+    };
     check(&reopen(), all, &boundary);
 
     let restored = reopen();
