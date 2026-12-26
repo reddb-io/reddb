@@ -2481,6 +2481,21 @@ impl StoreCommitCoordinator {
         total
     }
 
+    /// The same without waiting: `None` while a lane writes or syncs.
+    pub(super) fn wal_len_now(&self) -> Option<u64> {
+        let header = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        let mut total = self.primary().wal.try_lock()?.current_lsn();
+        for lane in &self.lanes[1..] {
+            let length = lane.wal.try_lock()?.current_lsn();
+            total = total.saturating_add(length.saturating_sub(header));
+        }
+        Some(total)
+    }
+
+    pub(super) fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
     // A forced barrier also covers file metadata and must always reach the OS.
     // It leaves the records that are still queued where they are.
     fn sync_wal_lane(&self, lane: &WalLane) -> io::Result<()> {
@@ -4766,6 +4781,8 @@ enum PendingGroupedBackend {
 }
 
 pub(crate) struct PendingResultCacheAppend {
+    /// Held until the bytes are in the file.
+    _room: Option<super::disk_room::RoomTaken>,
     backend: PendingGroupedBackend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
@@ -5385,6 +5402,7 @@ impl UnifiedStore {
                 }
             } else if let Some(commit) = &self.commit {
                 self.ensure_pager_writeback_available()?;
+                let room = self.take_disk_room(&actions.actions)?;
                 let preferred_lane = DEFERRED_GROUPED_FSYNCS.with(|cell| {
                     cell.borrow().as_ref().and_then(|vec| {
                         vec.iter().rev().find_map(|item| match &item.backend {
@@ -5415,6 +5433,7 @@ impl UnifiedStore {
                 self.remember_checkpoint_rows(actions_vec, references);
                 return Ok(Some((
                     PendingResultCacheAppend {
+                        _room: room,
                         backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                             commit: Arc::clone(commit),
                             _epoch: epoch,
@@ -5443,6 +5462,7 @@ impl UnifiedStore {
             return Ok(None);
         }
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room(&actions.actions)?;
         #[cfg(test)]
         if self
             .test_require_deferred_publication_fence
@@ -5498,6 +5518,7 @@ impl UnifiedStore {
                 self.remember_checkpoint_rows(actions_vec, references);
                 return Ok(Some((
                     PendingResultCacheAppend {
+                        _room: room,
                         backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                             commit: Arc::clone(commit),
                             _epoch: epoch,
@@ -5514,6 +5535,7 @@ impl UnifiedStore {
                 )));
             }
         }
+        drop(room);
         self.append_deferred_store_wal_actions(actions)?;
         Ok(None)
     }
@@ -5526,6 +5548,7 @@ impl UnifiedStore {
             return Ok(());
         }
         self.ensure_pager_writeback_available()?;
+        let _room = self.take_disk_room(&actions.actions)?;
         #[cfg(test)]
         if self
             .test_require_deferred_publication_fence
@@ -5648,6 +5671,7 @@ impl UnifiedStore {
         {
             return Ok(());
         }
+        let _room = self.take_disk_room(&actions)?;
         let _publication = self.lock_publication_for_actions(&actions);
         let mut actions = actions;
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
@@ -6009,6 +6033,7 @@ impl UnifiedStore {
                 )
                 .map(|pending| {
                     Some(PendingResultCacheAppend {
+                        _room: None,
                         backend: PendingGroupedBackend::Embedded(Some(pending)),
                         epoch_guard,
                     })
@@ -6020,6 +6045,7 @@ impl UnifiedStore {
         };
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room(actions)?;
         let _publication = self.lock_publication_for_actions(actions);
         let mut actions_vec = actions.to_vec();
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
@@ -6040,6 +6066,7 @@ impl UnifiedStore {
             self.remember_checkpoint_rows(actions_vec, references);
         }
         Ok(Some(PendingResultCacheAppend {
+            _room: room,
             backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                 commit: Arc::clone(commit),
                 _epoch: epoch,
@@ -6110,6 +6137,7 @@ impl UnifiedStore {
                 )
                 .map(|pending| {
                     Some(PendingResultCacheAppend {
+                        _room: None,
                         backend: PendingGroupedBackend::Embedded(Some(pending)),
                         epoch_guard,
                     })
@@ -6121,6 +6149,7 @@ impl UnifiedStore {
         };
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room_for_rows(prepared.action_bytes().len() as u64)?;
         let _publication = self.lock_publication_for_collection(&prepared.collection);
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for_collection(
@@ -6144,6 +6173,7 @@ impl UnifiedStore {
             );
         }
         Ok(Some(PendingResultCacheAppend {
+            _room: room,
             backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                 commit: Arc::clone(commit),
                 _epoch: epoch,
@@ -6178,6 +6208,7 @@ impl UnifiedStore {
         }
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let _room = self.take_disk_room_for_rows(prepared.action_bytes().len() as u64)?;
         let _publication = self.lock_publication_for_collection(&prepared.collection);
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for_collection(
@@ -10423,6 +10454,41 @@ mod bounded_wal_replay_tests {
             assert_eq!(clean.replay_checkpoint_flushes(), 0);
             verify_all(&clean, "pass3");
         }
+    }
+
+    /// The rows need more memory than there is, so the start saves in between
+    /// (B-1151). Without a start nobody could delete anything.
+    #[test]
+    fn a_start_that_saves_in_the_middle_works_on_a_full_disk() {
+        use crate::storage::unified::store::disk_room::FREE_AT_START;
+
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("full.rdb");
+        let config = UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(2 * 1024 * 1024),
+            page_cache_slots: Some(32),
+            durability_mode: DurabilityMode::Strict,
+            ..UnifiedStoreConfig::default()
+        };
+        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("store");
+        store.create_collection("logs").expect("collection");
+        for id in 1..=450u64 {
+            let row = make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0);
+            store.insert("logs", row).expect("row");
+        }
+        // Without a save, so all rows are only in the log.
+        drop(store);
+
+        let before = FREE_AT_START.replace(1 << 20);
+        let store = UnifiedStore::open_with_config(&path, config);
+        FREE_AT_START.set(before);
+        let store = store.expect("start on a full disk");
+        assert!(store.replay_checkpoint_flushes() > 0);
+        assert_eq!(store.get_collection("logs").expect("logs").count(), 450);
+        let error = store.persist().expect_err("a save needs room").to_string();
+        assert!(error.contains("the disk is almost full"), "{error}");
+        store.set_free_disk_for_test(None);
+        store.persist().expect("saved");
     }
 
     #[test]

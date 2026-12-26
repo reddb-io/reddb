@@ -331,6 +331,7 @@ impl RedDBRuntime {
             promoted_cfg.quorum.clone(),
         ));
 
+        primary.tell_the_disk_room(&store);
         *self.inner.replication_state.primary.write() = Some(Arc::clone(&primary));
         *self.inner.replication_state.quorum.write() = Some(quorum);
 
@@ -943,6 +944,16 @@ mod tests {
         ));
     }
 
+    /// The free space on the disk below which a `DELETE` is refused.
+    fn free_space_to_delete(runtime: &RedDBRuntime) -> u64 {
+        use crate::storage::unified::store::disk_room::RoomUse;
+        let store = runtime.db().store();
+        store.set_free_disk_for_test(Some(0));
+        let refused = store.check_disk_room(RoomUse::Frees);
+        store.set_free_disk_for_test(None);
+        refused.expect_err("no room").needed
+    }
+
     #[test]
     fn hot_promote_and_hot_demote_roundtrip_without_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -967,6 +978,14 @@ mod tests {
             .execute_query("CREATE TABLE before_flip (id INT)")
             .is_err());
 
+        let of_a_primary = {
+            let path = dir.path().join("another.rdb");
+            let options =
+                RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary());
+            free_space_to_delete(&RedDBRuntime::with_options(options).expect("primary"))
+        };
+        assert!(free_space_to_delete(&runtime) < of_a_primary);
+
         let promoted = runtime
             .promote_to_primary_in_process("replica-a", 2, 10)
             .expect("hot promote");
@@ -987,6 +1006,9 @@ mod tests {
             .expect("select on promoted primary");
         assert_eq!(rows.result.records.len(), 1);
         assert!(runtime.primary_logical_head_lsn() > 10);
+
+        // It writes a second log now, and leaves as much room as every primary.
+        assert_eq!(free_space_to_delete(&runtime), of_a_primary);
 
         let old_primary = runtime
             .primary_replication()

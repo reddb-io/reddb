@@ -2893,6 +2893,72 @@ impl PrimaryReplication {
             .min()
     }
 
+    /// From now on the errors of a full disk can say what this log holds.
+    pub(crate) fn tell_the_disk_room(
+        self: &Arc<Self>,
+        store: &crate::storage::unified::UnifiedStore,
+    ) {
+        if self.logical_wal_spool.is_some() {
+            let primary = Arc::downgrade(self);
+            store.has_log_for_replicas(Arc::new(move |missing| {
+                primary.upgrade()?.what_the_log_holds(missing)
+            }));
+        }
+    }
+
+    /// The space of the log for the replicas and the replica that is furthest
+    /// behind, if the log holds at least `missing` bytes. Waits for no other
+    /// thread: a statement can hold locks when it runs out of room.
+    pub(crate) fn what_the_log_holds(
+        &self,
+        missing: u64,
+    ) -> Option<crate::storage::unified::store::disk_room::HeldByLog> {
+        let length = |path: &Path| fs::metadata(path).map_or(0, |file| file.len());
+        let spool = self
+            .logical_wal_spool
+            .as_ref()
+            .map_or(0, |spool| length(&spool.path));
+        let segments: u64 = self
+            .primary_replica_file_plan
+            .as_ref()
+            .and_then(|plan| fs::read_dir(plan.wal_dir()).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|file| length(&file.path()))
+            .sum();
+        let bytes = spool + segments;
+        if bytes == 0 || bytes < missing {
+            return None;
+        }
+        let mut text = format!(
+            "The log for the replicas holds {} MB, and each DELETE adds to it",
+            bytes.div_ceil(1 << 20)
+        );
+        let now = self
+            .wal_buffer
+            .current_lsn()
+            .max(self.durable_projection_lsn());
+        let mut replica = None;
+        if let Ok(slots) = self.slots.try_read() {
+            let last = slots
+                .values()
+                .filter(|slot| slot.invalidation_reason.is_none())
+                .min_by_key(|slot| slot.restart_lsn);
+            // So many are kept for each replica.
+            if let Some(slot) = last
+                .filter(|slot| now.saturating_sub(slot.restart_lsn) > primary_wal_prune_keep_tail())
+            {
+                text.push_str(&format!(
+                    ". A replica is {} changes behind",
+                    now - slot.restart_lsn
+                ));
+                replica = Some(slot.replica_id.clone());
+            }
+        }
+        Some(crate::storage::unified::store::disk_room::HeldByLog { text, replica })
+    }
+
     pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
         self.sync_durable_projections()?;
         // A snapshot slot can claim an earlier retained position until pruning starts.
