@@ -2332,7 +2332,7 @@ impl RedDBRuntime {
                     entity_outputs.push(output);
                     inserted_count += 1;
                     #[cfg(test)]
-                    tests::after_vector_insert(inserted_count);
+                    tests::after_batch_insert(inserted_count);
                 }
             } else {
                 for row_values in &effective_rows {
@@ -2366,6 +2366,8 @@ impl RedDBRuntime {
                                 &query.with_metadata,
                             );
                             self.insert_timeseries_point(&query.table, fields, metadata)?;
+                            #[cfg(test)]
+                            tests::after_batch_insert(inserted_count + 1);
                         }
                         InsertEntityType::Node | InsertEntityType::Edge => {
                             unreachable!("NODE and EDGE are handled by the prepared graph path")
@@ -7696,12 +7698,12 @@ mod tests {
 
     // Thread-local hooks let a test stop the writer between saves without sleeps.
     thread_local! {
-        static VECTOR_PAUSE: std::cell::RefCell<Option<(u64, Box<dyn FnOnce()>)>> =
+        static INSERT_PAUSE: std::cell::RefCell<Option<(u64, Box<dyn FnOnce()>)>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn after_vector_insert(rows: u64) {
-        VECTOR_PAUSE.with(|slot| {
+    pub(super) fn after_batch_insert(rows: u64) {
+        INSERT_PAUSE.with(|slot| {
             if slot.borrow().as_ref().is_some_and(|(at, _)| *at == rows) {
                 let (_, action) = slot.take().unwrap();
                 action();
@@ -7709,9 +7711,11 @@ mod tests {
         });
     }
 
-    fn pause_vector_batch(at: u64, action: impl FnOnce() + 'static) {
-        VECTOR_PAUSE.with(|slot| *slot.borrow_mut() = Some((at, Box::new(action))));
+    fn pause_insert_batch(at: u64, action: impl FnOnce() + 'static) {
+        INSERT_PAUSE.with(|slot| *slot.borrow_mut() = Some((at, Box::new(action))));
     }
+
+    mod point_batch;
 
     fn vector_batch_sql(bad_last: bool) -> String {
         let rows = (0..16)
@@ -7792,13 +7796,13 @@ mod tests {
         {
             let rt = open();
             rt.execute_query(B143_CREATE).unwrap();
-            pause_vector_batch(1, || panic!("dimension validation must precede every save"));
+            pause_insert_batch(1, || panic!("dimension validation must precede every save"));
             let err = rt.execute_query(&vector_batch_sql(true)).unwrap_err();
             assert!(
                 err.to_string().contains("vector dimension mismatch"),
                 "{err}"
             );
-            VECTOR_PAUSE.with(|slot| assert!(slot.take().is_some()));
+            INSERT_PAUSE.with(|slot| assert!(slot.take().is_some()));
             assert_vector_batch(&rt, 0);
             rt.db()
                 .store()
@@ -7836,7 +7840,7 @@ mod tests {
             let writer = rt.clone();
             let handle = std::thread::spawn(move || {
                 set_current_connection_id(143_001);
-                pause_vector_batch(8, move || {
+                pause_insert_batch(8, move || {
                     paused.send(()).unwrap();
                     wait.recv_timeout(Duration::from_secs(30)).unwrap();
                 });
@@ -7893,7 +7897,7 @@ mod tests {
             rt.execute_query(B143_CREATE).unwrap();
             rt.checkpoint().unwrap();
             if at != 0 {
-                pause_vector_batch(at, || std::process::exit(73));
+                pause_insert_batch(at, || std::process::exit(73));
             }
             rt.execute_query(&vector_batch_sql(false)).unwrap();
             // Skip destructors and any final checkpoint even on the ACK path.
@@ -7956,7 +7960,7 @@ mod tests {
         assert_turbo_count(&rt, 0);
         assert_vector_batch(&rt, 0);
         let observer = primary.clone();
-        pause_vector_batch(8, move || assert_eq!(observer.current_logical_lsn(), start));
+        pause_insert_batch(8, move || assert_eq!(observer.current_logical_lsn(), start));
         let result = rt.execute_query(&vector_batch_sql(false)).unwrap();
         assert_eq!(result.affected_rows, 16);
         assert_eq!(result.result.records.len(), 16);
