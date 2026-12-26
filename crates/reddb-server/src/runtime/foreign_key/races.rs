@@ -6,6 +6,8 @@ use super::{pause_at_next, PausePoint};
 use crate::api::RedDBOptions;
 use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
 use crate::application::ports::RuntimeEntityPort;
+use crate::runtime::lock_manager::LockMode;
+use crate::runtime::locking::{LockerGuard, Resource};
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::runtime::RedDBRuntime;
 use crate::storage::EntityId;
@@ -232,12 +234,17 @@ impl Loss {
 enum Created {
     /// It has decided how to lock. The child comes when it has checked its keys.
     Decided,
+    /// The same, but it has the slow statement lock, because another definition
+    /// was changing when it began.
+    DecidedSlowly,
     /// It has asked for foreign keys and found none.
     Unreferenced,
     /// The statement is done and the transaction is open.
     Statement,
     /// `COMMIT` has begun.
     Commit,
+    /// `COMMIT` has just taken the keys to check.
+    Taken,
 }
 
 /// Another connection that creates the table, and then, when it is told so,
@@ -295,10 +302,13 @@ fn a_new_foreign_key_sees_a_parent_that_is_going_away() {
         for (created, transaction) in [
             (Created::Decided, false),
             (Created::Decided, true),
+            (Created::DecidedSlowly, false),
+            (Created::DecidedSlowly, true),
             (Created::Unreferenced, false),
             (Created::Unreferenced, true),
             (Created::Statement, true),
             (Created::Commit, true),
+            (Created::Taken, true),
         ] {
             let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
             run(
@@ -317,17 +327,26 @@ fn a_new_foreign_key_sees_a_parent_that_is_going_away() {
             let id = found.result.records[0].get("rid").expect("rid");
             let id = EntityId::new(id.plain_text().parse().expect("a number"));
 
+            let decided = matches!(created, Created::Decided | Created::DecidedSlowly);
+            let other_change = (created == Created::DecidedSlowly).then(|| {
+                let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
+                guard
+                    .acquire(Resource::Collection("other".into()), LockMode::Shared)
+                    .expect("nobody else is there");
+                guard
+            });
             let peer = Rc::new(RefCell::new(None));
             let start = {
                 let (peer, runtime) = (Rc::clone(&peer), runtime.clone());
                 move || {
+                    drop(other_change);
                     let mut table = NewTable::start(&runtime);
                     table.wait();
-                    if created != Created::Decided {
+                    if !decided {
                         table.insert();
                     }
                     *peer.borrow_mut() = Some(table);
-                    if created == Created::Decided {
+                    if decided {
                         pause_at_next(PausePoint::Checked, move || {
                             peer.borrow_mut().as_mut().expect("peer").insert();
                         });
@@ -339,9 +358,12 @@ fn a_new_foreign_key_sees_a_parent_that_is_going_away() {
                 run(&runtime, "BEGIN").expect("BEGIN");
             }
             match created {
-                Created::Decided => pause_at_next(PausePoint::Decided, start),
+                Created::Decided | Created::DecidedSlowly => {
+                    pause_at_next(PausePoint::Decided, start)
+                }
                 Created::Unreferenced => pause_at_next(PausePoint::Unreferenced, start),
                 Created::Commit => pause_at_next(PausePoint::BeforeFence, start),
+                Created::Taken => pause_at_next(PausePoint::Taken, start),
                 Created::Statement => {
                     loss.run(&runtime, id).expect("alone");
                     start();
