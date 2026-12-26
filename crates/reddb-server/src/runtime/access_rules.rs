@@ -799,7 +799,9 @@ fn each_setting(
 }
 
 /// Every stored setting with its newest value.
-fn stored_settings(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, Value>> {
+pub(super) fn stored_settings(
+    store: &crate::storage::UnifiedStore,
+) -> RedDBResult<BTreeMap<String, Value>> {
     let mut settings = BTreeMap::<String, (u64, Value)>::new();
     if let Some(rows) = store.get_collection("red.config") {
         rows.try_scan_for_each(None, usize::MAX, |entity| {
@@ -835,6 +837,7 @@ fn settings_of(
         format!("collection_tenants.{name}"),
         red_schema::creator_key(name),
         format!("durability.collection.{name}"),
+        super::drop_column::dropped_columns_key(name),
     ] {
         if let Some(value) = settings.get(&key) {
             add(&key, value);
@@ -873,6 +876,7 @@ pub(super) fn remove_stored_collection(db: &RedDB, name: &str) -> RedDBResult<()
     db.clear_collection_default_ttl_ms(name);
     // Also for a collection whose contract never arrived.
     red_schema::set_collection_tenant(&store, name, None, 0)?;
+    super::drop_column::forget_dropped_columns(&store, name)?;
     if db.collection_contract(name).is_some() {
         db.remove_collection_contract(name)
             .map_err(|error| internal(error.to_string()))?;
@@ -940,6 +944,9 @@ fn apply_setting(
             continue;
         }
         store.try_set_config_tree(key, value)?;
+        if key == durability_setting::SETTING {
+            durability_setting::note_change(&store)?;
+        }
         // The other settings are read when they are used, or at the next start.
         if crate::auth::login_config::touches_settings(key) {
             if let Some(runtime) = runtime {
@@ -1816,6 +1823,91 @@ mod tests {
         assert_eq!(count(&replica, "notes"), Some(1));
     }
 
+    /// A change of another server comes in while a local transaction has
+    /// changed the same row. The transaction came second.
+    #[test]
+    fn a_change_of_another_server_is_before_an_open_transaction() {
+        const LOCAL: u64 = 71;
+        for (create, into) in [
+            (
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+                "INSERT INTO t (id, n) VALUES",
+            ),
+            ("CREATE DOCUMENT t", "INSERT INTO t DOCUMENT VALUES"),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let (primary, _users) = open(
+                &directory.path().join("primary.rdb"),
+                ReplicationConfig::primary(),
+            );
+            let (replica, _copied) = open_on_disk(&directory.path().join("replica.rdb"));
+            let applier = LogicalChangeApplier::new(0);
+            let rows: Vec<_> = (0..200)
+                .map(|id| match create.contains("DOCUMENT") {
+                    false => format!("({id}, 0)"),
+                    true => format!(r#"({{"id": {id}, "n": 0}})"#),
+                })
+                .collect();
+            clear_current_connection_id();
+            for sql in [create.to_string(), format!("{into} {}", rows.join(", "))] {
+                primary.execute_query(&sql).expect(&sql);
+            }
+            follow(&primary, &replica, &applier);
+            // Both servers count their rows on from here. Without these rows a
+            // local version of a row would get the number of an incoming one.
+            let own: Vec<_> = (0..5_000).map(|id| format!("({id})")).collect();
+            for sql in [
+                "CREATE TABLE own (id INTEGER)".to_string(),
+                format!("INSERT INTO own (id) VALUES {}", own.join(", ")),
+            ] {
+                replica.execute_query(&sql).expect("rows of the replica");
+            }
+            let mut row = 0;
+            for change in ["UPDATE t SET n = 10", "DELETE FROM t"] {
+                for local in [
+                    "UPDATE t SET n = 20",
+                    "UPDATE t SET n = n + 1",
+                    "DELETE FROM t",
+                ] {
+                    for save in [false, true] {
+                        for end in ["COMMIT", "ROLLBACK"] {
+                            row += 1;
+                            let case = format!("{create}: {change}, {local}, {save}, {end}");
+                            set_current_connection_id(LOCAL);
+                            let read = format!("SELECT n FROM t WHERE id = {row}");
+                            for sql in ["BEGIN", &read, &format!("{local} WHERE id = {row}")] {
+                                replica.execute_query(sql).expect(sql);
+                            }
+                            clear_current_connection_id();
+                            let change = format!("{change} WHERE id = {row}");
+                            primary.execute_query(&change).expect(&change);
+                            follow(&primary, &replica, &applier);
+                            if save {
+                                replica.checkpoint().expect("checkpoint");
+                            }
+                            set_current_connection_id(LOCAL);
+                            let ended = replica.execute_query(end);
+                            clear_current_connection_id();
+                            assert_eq!(ended.is_ok(), end == "ROLLBACK", "{case}");
+                            let values = |runtime: &RedDBRuntime| -> Vec<_> {
+                                let rows = answer(runtime, &read).into_iter();
+                                rows.map(|row| row[0].as_ref().and_then(Value::as_integer))
+                                    .collect()
+                            };
+                            let expected = if change.starts_with("DELETE") {
+                                vec![]
+                            } else {
+                                vec![Some(10)]
+                            };
+                            assert_eq!(values(&primary), expected, "{case}, primary");
+                            assert_eq!(values(&replica), expected, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn dropped_and_emptied_collections_follow_the_primary() {
         let directory = tempfile::tempdir().expect("directory");
@@ -2186,6 +2278,11 @@ mod tests {
         run("ALTER TABLE notes SET APPEND_ONLY = true");
         run("ALTER QUEUE jobs SET MODE FANOUT");
 
+        run("CREATE TABLE staff (id INT, phone TEXT)");
+        run("CREATE INDEX by_phone ON staff (phone)");
+        run("INSERT INTO staff (id, phone) VALUES (1, 'secret')");
+        run("ALTER TABLE staff DROP COLUMN phone");
+
         let check = |replica: &RedDBRuntime| {
             for name in ["notes", "changes", "jobs"] {
                 assert_eq!(contract(&primary, name), contract(replica, name), "{name}");
@@ -2202,6 +2299,17 @@ mod tests {
             ] {
                 assert_eq!(answer(&primary, sql), answer(replica, sql), "{sql}");
             }
+            for runtime in [&primary, replica] {
+                let phones = answer(runtime, "SELECT id, phone FROM staff");
+                assert_eq!(phones.len(), 1);
+                assert!(!format!("{phones:?}").contains("secret"), "{phones:?}");
+                let indexes = runtime.index_store_ref().list_indices("staff");
+                let mut columns = indexes.iter().map(|index| &index.columns);
+                assert!(!columns.any(|columns| columns == &["phone"]), "{indexes:?}");
+                runtime
+                    .check_values_are_gone("staff", "phone")
+                    .expect("nothing is left to remove");
+            }
             let states = answer(replica, "SELECT state FROM notes");
             assert_eq!(states, vec![vec![Some(Value::text("new"))]; 4]);
         };
@@ -2211,6 +2319,55 @@ mod tests {
         check(&replica);
         follow(&primary, &replica, &LogicalChangeApplier::new(0));
         check(&replica);
+    }
+
+    /// The database that follows has answered "no graph has rules" once.
+    #[test]
+    fn the_first_rules_of_a_graph_reach_the_next_commit_of_a_replica() {
+        use reddb_engine::catalog::GraphContract;
+        let directory = tempfile::tempdir().expect("directory");
+        let path = |name: &str| directory.path().join(name);
+        let (primary, _users) = open(&path("primary.rdb"), ReplicationConfig::primary());
+        let (replica, _copied) = open(&path("replica.rdb"), ReplicationConfig::standalone());
+        let applier = LogicalChangeApplier::new(0);
+        primary.execute_query("CREATE GRAPH people").expect("graph");
+        follow(&primary, &replica, &applier);
+        let on = |connection: u64, sql: &str| {
+            set_current_connection_id(connection);
+            let answer = replica.execute_query(sql).map(|_| ());
+            clear_current_connection_id();
+            answer
+        };
+        let nodes = "INSERT INTO people NODE (label, node_type)                      VALUES ('alice', 'Person'), ('acme', 'Company')";
+        for sql in ["BEGIN", nodes, "COMMIT"] {
+            on(1, sql).expect(sql);
+        }
+        assert!(!replica.db().has_graph_rules());
+
+        let rules = r#"{"vertex_types": {"Person": {"properties": {}}, "Company": {"properties": {}}},
+            "edge_types": {"WORKS_AT": {"from_type": "Person", "to_type": "Company", "properties": {}}}}"#;
+        let rules = GraphContract::from_json(rules).expect("rules");
+        primary
+            .set_graph_contract("people", Some(rules.clone()))
+            .expect("rules");
+        follow(&primary, &replica, &applier);
+        let received = replica.db().collection_contract("people").expect("graph");
+        assert_eq!(received.graph_contract, Some(rules));
+        assert!(replica.db().has_graph_rules());
+
+        // Each transaction is right alone; together they leave an edge to nothing.
+        let edge = "INSERT INTO people EDGE (label, \"from\", \"to\")                     VALUES ('WORKS_AT', 'alice', 'acme')";
+        for (connection, sql) in [
+            (1, "BEGIN"),
+            (2, "BEGIN"),
+            (2, "DELETE FROM people WHERE label = 'acme'"),
+            (1, edge),
+            (1, "COMMIT"),
+        ] {
+            on(connection, sql).expect(sql);
+        }
+        let error = on(2, "COMMIT").expect_err("an edge without its company");
+        assert!(error.to_string().contains("missing endpoint"), "{error}");
     }
 
     #[test]

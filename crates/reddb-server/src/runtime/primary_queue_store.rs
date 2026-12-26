@@ -382,7 +382,7 @@ impl PrimaryQueueStore {
         let delivery_ids = delivery_ids.to_vec();
         let records = self.runtime.queue_records(false);
         let log_with_rows = QueueRecords::log_with_rows(&records);
-        let published = store.prepare_and_publish_rows(move |_, previous| {
+        let published = store.prepare_and_publish_queue_rows(move |_, previous| {
             match adapter.prepare_ack_rows(&delivery_ids, fanout, previous) {
                 Ok((mut rows, pending)) => {
                     rows.records = log_with_rows;
@@ -411,7 +411,7 @@ impl PrimaryQueueStore {
                     self.retire_message_mvcc(txn, &row.queue, row.message_id)?;
                 }
             } else {
-                // `prepare_and_publish_rows` already durably deleted each message
+                // `prepare_and_publish_queue_rows` already durably deleted each message
                 // and its meta rows in one WAL batch; only emit CDC + release
                 // per-message in-memory locks.
                 for (_, row) in &pending {
@@ -472,8 +472,8 @@ impl PrimaryQueueStore {
         let ids_owned = message_ids.to_vec();
         let records = self.runtime.queue_records(false);
         let log_with_rows = QueueRecords::log_with_rows(&records);
-        let published = store.prepare_and_publish_rows(move |store, previous| {
-            match adapter.prepare_ack_rows_by_keys(
+        let published = store.prepare_and_publish_queue_rows(move |store, previous| match adapter
+            .prepare_ack_rows_by_keys(
                 store,
                 &queue_owned,
                 &group_owned,
@@ -481,16 +481,15 @@ impl PrimaryQueueStore {
                 fanout,
                 previous,
             ) {
-                Ok((mut rows, acked)) => {
-                    rows.records = log_with_rows;
-                    let meta_cdc = adapter.capture_meta_cdc(&rows);
-                    Ok((rows, Ok((acked, meta_cdc))))
-                }
-                Err(error) => Ok((
-                    crate::storage::unified::store::RowPublication::default(),
-                    Err(error),
-                )),
+            Ok((mut rows, acked)) => {
+                rows.records = log_with_rows;
+                let meta_cdc = adapter.capture_meta_cdc(&rows);
+                Ok((rows, Ok((acked, meta_cdc))))
             }
+            Err(error) => Ok((
+                crate::storage::unified::store::RowPublication::default(),
+                Err(error),
+            )),
         });
         let (acked, meta_cdc) = match published {
             Ok(Ok(result)) => result,
@@ -1292,7 +1291,7 @@ impl PrimaryQueueStore {
         }
         let records = self.runtime.queue_records(false);
         store
-            .publish_rows(crate::storage::unified::store::RowPublication {
+            .publish_queue_rows(crate::storage::unified::store::RowPublication {
                 deletes,
                 records: QueueRecords::log_with_rows(&records),
                 ..Default::default()
@@ -1332,7 +1331,7 @@ impl PrimaryQueueStore {
         }
         let records = self.runtime.queue_records(false);
         store
-            .publish_rows(crate::storage::unified::store::RowPublication {
+            .publish_queue_rows(crate::storage::unified::store::RowPublication {
                 deletes: vec![(queue.to_string(), EntityId::new(lease.message_id))],
                 records: QueueRecords::log_with_rows(&records),
                 ..Default::default()
@@ -1383,7 +1382,7 @@ impl PrimaryQueueStore {
         let ids_owned = message_ids.to_vec();
         let records = self.runtime.queue_records(false);
         let log_with_rows = QueueRecords::log_with_rows(&records);
-        let published = store.prepare_rows_with_discard(move |store, previous, discard| {
+        let published = store.prepare_queue_rows_with_discard(move |store, previous, discard| {
             let mut rows = crate::storage::unified::store::RowPublication {
                 records: log_with_rows,
                 ..Default::default()
@@ -1964,7 +1963,7 @@ impl PrimaryQueueStore {
         let consumer_owned = consumer.to_string();
         let records = self.runtime.queue_records(false);
         let log_with_rows = QueueRecords::log_with_rows(&records);
-        let published = store.prepare_and_publish_rows(move |_, previous| {
+        let published = store.prepare_and_publish_queue_rows(move |_, previous| {
             super::execution_context::with_snapshot_bundle(&snapshot, || {
                 adapter.prepare_group_read(
                     &queue_owned,
@@ -2756,7 +2755,7 @@ impl PrimaryQueueStore {
         let log_with_rows = QueueRecords::log_with_rows(&records);
         let published = self
             .store()
-            .prepare_and_publish_rows(move |store, previous| {
+            .prepare_and_publish_queue_rows(move |store, previous| {
                 let (mut rows, taken) = adapter.prepare_take(store, &queue_owned, ids, previous)?;
                 rows.records = log_with_rows;
                 let meta_cdc = adapter.capture_meta_cdc(&rows);
@@ -3394,6 +3393,7 @@ fn delete_message_with_state(
                     )));
                 }
                 entity.set_xmax(xid);
+                let row = entity.logical_id();
                 // COMMIT writes this to the log with the other changes of the
                 // transaction. Without it, a crash brings the message back.
                 store
@@ -3411,6 +3411,7 @@ fn delete_message_with_state(
                     xid,
                     previous_xmax,
                     None,
+                    super::mvcc_lifecycle::ReplacedVersion::state(row),
                 );
                 super::impl_queue::forget_queue_message_lock(runtime, queue, entity_id);
                 return Ok(());
@@ -4020,7 +4021,7 @@ impl QueueStore for PrimaryQueueStore {
             let records = self.runtime.queue_records(false);
             let log_with_rows = QueueRecords::log_with_rows(&records);
             let res = store
-                .prepare_and_publish_rows(move |_, previous| {
+                .prepare_and_publish_queue_rows(move |_, previous| {
                     let prepared =
                         adapter.prepare_deadline_refresh(&delivery_id, deadline, previous);
                     match prepared {

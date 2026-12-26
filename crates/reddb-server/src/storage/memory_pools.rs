@@ -1408,6 +1408,15 @@ impl MemoryAccounting {
             && committed.saturating_add(bytes) <= budget - budget / 4
     }
 
+    /// Whether a sixteenth of the budget stays free after `bytes` more, with
+    /// everything booked since the last count still in the sum.
+    #[inline]
+    pub(crate) fn has_room_for_sure(&self, bytes: u64) -> bool {
+        let budget = self.budget.resolved_bytes;
+        let committed = self.admission_committed_bytes.load(Ordering::Relaxed);
+        committed.saturating_add(bytes) <= budget - budget / 16
+    }
+
     #[inline]
     fn tls_headroom_ample(&self) -> bool {
         let budget = self.budget.resolved_bytes;

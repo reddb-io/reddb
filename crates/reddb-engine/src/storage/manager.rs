@@ -30,8 +30,8 @@ use std::sync::{Arc, Weak};
 use super::entity::{EntityId, EntityKind, UnifiedEntity};
 use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataValue};
 use super::segment::{
-    GraphEntityKind, GrowingSegment, SegmentConfig, SegmentError, SegmentId, SegmentScanCursor,
-    SegmentState, UnifiedSegment, ZoneColPred,
+    GraphEntityKind, GrowingSegment, ResidentSummary, SegmentConfig, SegmentError, SegmentId,
+    SegmentScanCursor, SegmentState, UnifiedSegment, ZoneColPred,
 };
 use super::visibility_map::VisibilityMap;
 use crate::storage::visibility::entity_visible_with_context;
@@ -799,6 +799,8 @@ pub struct SegmentManager {
     row_constraint_stripe_gate: Arc<RwLock<()>>,
     row_constraint_stripes: Arc<[CachePaddedMutex; ROW_CONSTRAINT_STRIPES]>,
     row_update_gate: Arc<RwLock<()>>,
+    /// How often `TRUNCATE` has emptied this collection since the start.
+    truncations: AtomicU64,
     /// Collection name
     collection: String,
     /// Configuration
@@ -915,6 +917,7 @@ impl SegmentManager {
             row_constraint_stripe_gate: Arc::new(RwLock::new(())),
             row_constraint_stripes: Arc::new(std::array::from_fn(|_| CachePaddedMutex::new())),
             row_update_gate: Arc::new(RwLock::new(())),
+            truncations: AtomicU64::new(0),
             uuid_check: parking_lot::Mutex::new(None),
             physical_root_cache: parking_lot::Mutex::new(None),
             opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
@@ -981,6 +984,16 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn row_constraint_stripes(&self) -> Arc<[CachePaddedMutex; ROW_CONSTRAINT_STRIPES]> {
         Arc::clone(&self.row_constraint_stripes)
+    }
+
+    #[doc(hidden)]
+    pub fn note_truncation(&self) {
+        self.truncations.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[doc(hidden)]
+    pub fn truncations(&self) -> u64 {
+        self.truncations.load(Ordering::Acquire)
     }
 
     #[doc(hidden)]
@@ -3539,6 +3552,17 @@ impl SegmentManager {
         Some(scan)
     }
 
+    /// What the entities in memory show, as a walk over all of them would. Rows
+    /// that are only on disk are not part of it.
+    pub fn resident_summary(&self) -> ResidentSummary {
+        let mut summary = ResidentSummary::default();
+        let (growing, sealed) = self.segments_at_once();
+        for segment in growing.iter().chain(sealed.iter()) {
+            segment.read().add_to_summary(&mut summary);
+        }
+        summary
+    }
+
     /// Segment identities and mutation counters, sampled without scanning rows.
     #[doc(hidden)]
     pub fn checkpoint_revisions(&self) -> Vec<(u64, u64)> {
@@ -5446,6 +5470,75 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(manager.cached_physical_root(2, || 30), 30);
+    }
+
+    #[test]
+    fn a_summary_shows_what_a_walk_shows() {
+        use crate::storage::entity::{CrossRef, EntityKinds, RefType};
+        let manager = SegmentManager::new("events");
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "events", id, vec![]);
+        let vector = |id| {
+            let mut entity = row(id);
+            entity.kind = EntityKind::Vector {
+                collection: "events".into(),
+            };
+            entity
+        };
+        let linked = |id, links: u64| {
+            let mut entity = row(id);
+            for target in 0..links {
+                entity.add_cross_ref(CrossRef::new(
+                    EntityId::new(id),
+                    EntityId::new(target + 1),
+                    "events",
+                    RefType::RelatedTo,
+                ));
+            }
+            entity
+        };
+        let check = |step: &str, visits: bool| {
+            let (mut kinds, mut cross_refs) = (EntityKinds::default(), 0);
+            manager.for_each_entity(|entity| {
+                kinds.insert(EntityKinds::of(&entity.kind));
+                cross_refs += entity.cross_refs().len();
+                true
+            });
+            let summary = manager.resident_summary();
+            assert_eq!(summary.kinds, kinds, "{step}");
+            assert_eq!(summary.cross_refs, cross_refs, "{step}");
+            assert_eq!(summary.visited != 0, visits, "{step}");
+            cross_refs
+        };
+
+        check("nothing", false);
+        manager.insert(row(1)).unwrap();
+        manager.bulk_insert((2..=9).map(row).collect()).unwrap();
+        check("rows", false);
+        manager.delete(EntityId::new(3)).unwrap();
+        manager.update(row(4)).unwrap();
+        check("a deletion and an update", false);
+        manager.seal_current().unwrap();
+        manager.insert(row(20)).unwrap();
+        check("a sealed segment", false);
+
+        manager.update(linked(20, 2)).unwrap();
+        assert_eq!(check("an update adds links", true), 2);
+        manager.update(linked(20, 1)).unwrap();
+        assert_eq!(check("an update removes a link", true), 1);
+        manager
+            .bulk_insert(vec![linked(21, 3), row(22), linked(23, 1)])
+            .unwrap();
+        assert_eq!(check("links in a batch", true), 5);
+        manager.delete(EntityId::new(21)).unwrap();
+        assert_eq!(check("a deletion removes links", true), 2);
+
+        manager.seal_current().unwrap();
+        manager.insert(vector(30)).unwrap();
+        check("a vector", true);
+        manager.insert(row(31)).unwrap();
+        check("a vector and a row", true);
+        manager.delete(EntityId::new(30)).unwrap();
+        check("the vector is gone", true);
     }
 
     #[test]
@@ -7953,7 +8046,9 @@ mod tests {
         let (growing, sealed) = manager.segments_at_once();
         assert!(sealed.len() >= 30, "{} segments", sealed.len());
         for segment in growing.iter().chain(sealed.iter()) {
-            assert!(segment.read().live_entity_count() < 500 + 20);
+            // One batch over the limit, and one single row of each writer that
+            // looked at the segment just before that batch.
+            assert!(segment.read().live_entity_count() < 500 + 20 + 8);
         }
 
         let manager = new(false);

@@ -1,9 +1,10 @@
 //! Combine independent row publications before entering the checkpoint fence.
 //!
 //! N concurrent publications cost one durable WAL batch instead of N fsyncs.
-//! No staged mutation outlives the publication lock, including on failure.
+//! No staged mutation outlives the publication lock, including on failure. The
+//! rows of a queue command are the exception, see [`Request::early`].
 
-use super::commit::{StoreWalAction, StoreWalCaptureGuard};
+use super::commit::{PendingDeferredFsyncs, StoreWalAction, StoreWalCaptureGuard};
 use super::*;
 use std::collections::VecDeque;
 
@@ -64,8 +65,30 @@ struct Request {
     prepare: RowPreparation,
     bytes: u64,
     result: PublicationResult,
+    /// The group may give back the publication lock while it waits for the
+    /// disk, so that the next write doesn't wait with it (B-855). Its caller
+    /// still gets the answer after the flush. After a failed flush the rows
+    /// stay changed in memory: a later write may rest on them, and the log
+    /// accepts nothing more until a restart.
+    early: bool,
     #[cfg(test)]
     enqueued_at: Option<std::time::Instant>,
+}
+
+/// Where the rows of a group are when its write returns.
+enum Logged {
+    /// There were no rows.
+    Nothing,
+    OnDisk,
+    /// In the queue of the log. Nobody may be told before they are on disk.
+    Queued(PendingDeferredFsyncs),
+}
+
+/// Requests that get their answer when the log is on disk.
+struct Unanswered {
+    logged: Logged,
+    results: Vec<PublicationResult>,
+    discards: Vec<DiscardPlan>,
 }
 
 type PublicationResult = Arc<parking_lot::Mutex<Option<Result<(), String>>>>;
@@ -86,6 +109,10 @@ type RowPreparation = Box<
 struct QueueState {
     active: bool,
     requests: VecDeque<Request>,
+    /// Requests that wait for the disk without the publication lock.
+    unanswered: usize,
+    #[cfg(test)]
+    groups: usize,
     /// Recent concurrent writers observed during the previous batch, mirroring
     /// `EmbeddedGroupCommit`'s adaptive window: lone writers flush immediately
     /// without waiting, while concurrent bursts coalesce within the window.
@@ -169,7 +196,7 @@ impl UnifiedStore {
             return self.publish_row_group(vec![rows]);
         }
         let bytes = self.row_publication_bytes(&rows)?;
-        self.enqueue_row_preparation(Box::new(move |_, _, _| Ok(rows)), bytes)
+        self.enqueue_row_preparation(Box::new(move |_, _, _| Ok(rows)), bytes, false)
     }
 
     /// Prepare independent rows under the checkpoint fence and return the
@@ -181,13 +208,48 @@ impl UnifiedStore {
             + Send
             + 'static,
     ) -> Result<T, StoreError> {
-        self.prepare_rows_with_discard(move |store, previous, _| prepare(store, previous))
+        self.prepare_rows(false, move |store, previous, _| prepare(store, previous))
+    }
+
+    /// As [`Self::prepare_and_publish_rows`] for a queue command: other writes
+    /// go on while it waits for the disk. See [`Request::early`].
+    pub(crate) fn prepare_and_publish_queue_rows<T: Send + 'static>(
+        &self,
+        prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
+            + Send
+            + 'static,
+    ) -> Result<T, StoreError> {
+        self.prepare_rows(true, move |store, previous, _| prepare(store, previous))
+    }
+
+    /// As [`Self::publish_rows`] for a queue command.
+    pub(crate) fn publish_queue_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
+        self.prepare_and_publish_queue_rows(move |_, _| Ok((rows, ())))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_row_groups(&self) -> usize {
+        self.row_publications.state.lock().groups
     }
 
     /// Run the registered discard under the publication fence after a failed
     /// write or rejected plan. Successful publications drop the callback.
-    pub(crate) fn prepare_rows_with_discard<T: Send + 'static>(
+    pub(crate) fn prepare_queue_rows_with_discard<T: Send + 'static>(
         &self,
+        prepare: impl FnOnce(
+                &UnifiedStore,
+                &[RowPublication],
+                &mut Option<DiscardPlan>,
+            ) -> Result<(RowPublication, T), StoreError>
+            + Send
+            + 'static,
+    ) -> Result<T, StoreError> {
+        self.prepare_rows(true, prepare)
+    }
+
+    fn prepare_rows<T: Send + 'static>(
+        &self,
+        early: bool,
         prepare: impl FnOnce(
                 &UnifiedStore,
                 &[RowPublication],
@@ -205,6 +267,7 @@ impl UnifiedStore {
                 Ok(rows)
             }),
             0,
+            early,
         )?;
         let value = output
             .lock()
@@ -274,6 +337,7 @@ impl UnifiedStore {
         &self,
         prepare: RowPreparation,
         bytes: u64,
+        early: bool,
     ) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         // A reentrant caller must not wait for another thread to take its lock.
@@ -301,6 +365,7 @@ impl UnifiedStore {
             prepare,
             bytes,
             result: Arc::clone(&result),
+            early,
             #[cfg(test)]
             enqueued_at: probe.map(|_| std::time::Instant::now()),
         });
@@ -309,7 +374,13 @@ impl UnifiedStore {
             if let Some(result) = result.lock().take() {
                 return result.map_err(|error| StoreError::Io(std::io::Error::other(error)));
             }
-            if state.active {
+            // A request that has left the list belongs to a group that waits for
+            // the disk. Its caller must not lead the next one.
+            let mine_is_open = |state: &QueueState| {
+                let mut requests = state.requests.iter();
+                requests.any(|request| Arc::ptr_eq(&request.result, &result))
+            };
+            if state.active || !mine_is_open(&state) {
                 #[cfg(test)]
                 if let Some(probe) = probe.filter(|_| woke) {
                     probe.row_empty_wakes.fetch_add(1, Ordering::Relaxed);
@@ -330,10 +401,13 @@ impl UnifiedStore {
             let adaptive_sub_ms =
                 options.window_ms == 0 && window < std::time::Duration::from_millis(1);
             let target = if adaptive_sub_ms {
+                // Those that wait for the disk can't come before it.
                 state
                     .recent_writers
                     .filter(|(_, until)| started <= *until)
-                    .map_or(1, |(writers, _)| writers.min(limit))
+                    .map_or(1, |(writers, _)| {
+                        writers.saturating_sub(state.unanswered).clamp(1, limit)
+                    })
             } else {
                 limit
             };
@@ -386,10 +460,16 @@ impl UnifiedStore {
             if let Some(probe) = probe {
                 probe.row_groups.fetch_add(1, Ordering::Relaxed);
             }
-            self.publish_prepared_group(requests);
+            let waiting = self.publish_prepared_group(requests);
             state = queue.state.lock();
+            #[cfg(test)]
+            {
+                state.groups += 1;
+            }
             let now = std::time::Instant::now();
-            let writers = drained_count.saturating_add(state.requests.len());
+            let writers = drained_count
+                .saturating_add(state.requests.len())
+                .saturating_add(state.unanswered);
             state.recent_writers = if writers > 1 {
                 let hold = now
                     .saturating_duration_since(started)
@@ -400,22 +480,102 @@ impl UnifiedStore {
             };
             state.active = false;
             queue.changed.notify_all();
+            if !waiting.is_empty() {
+                let count: usize = waiting.iter().map(|group| group.results.len()).sum();
+                state.unanswered += count;
+                drop(state);
+                for group in waiting {
+                    self.answer_when_on_disk(group);
+                }
+                state = queue.state.lock();
+                state.unanswered -= count;
+                queue.changed.notify_all();
+            }
         }
     }
 
-    fn publish_prepared_group(&self, requests: Vec<Request>) {
+    /// Whether a write may give back the publication lock before its flush.
+    /// With several lanes a later record can be on disk before an earlier one.
+    fn can_wait_without_lock(&self) -> bool {
+        self.config.embedded_wal_path.is_none()
+            && self.wal_lane_count() == 1
+            && self.effective_durability_mode() == DurabilityMode::WalDurableGrouped
+            && !self.is_read_only()
+    }
+
+    /// Waits until everything that the log has accepted is on disk.
+    ///
+    /// An answer that rests on a stored row but writes nothing has no flush of
+    /// its own. If the row is of a queue command that still waits, a crash can
+    /// take it back: "this message is stored already" would lose the message.
+    /// Costs nothing when the log is on disk.
+    pub(crate) fn wait_for_queued_log(&self) -> Result<(), StoreError> {
+        match &self.commit {
+            Some(commit) if self.can_wait_without_lock() => {
+                commit.sync_pending().map_err(StoreError::Io)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn answer_when_on_disk(&self, group: Unanswered) {
+        let on_disk = match group.logged {
+            Logged::Nothing => self.wait_for_queued_log(),
+            Logged::OnDisk => Ok(()),
+            Logged::Queued(pending) => self.complete_deferred_fsyncs(pending),
+        }
+        .map_err(|error| error.to_string());
+        if on_disk.is_err() && !group.discards.is_empty() {
+            let _publication = self.vault_publication_lock.lock();
+            for discard in group.discards {
+                discard();
+            }
+        }
+        for result in group.results {
+            *result.lock() = Some(on_disk.clone());
+        }
+    }
+
+    /// Returns the requests that get their answer from
+    /// [`Self::answer_when_on_disk`], after the publication lock is free.
+    #[must_use = "these requests wait for their answer"]
+    fn publish_prepared_group(&self, requests: Vec<Request>) -> Vec<Unanswered> {
+        let early = requests.iter().all(|request| request.early) && self.can_wait_without_lock();
+        let any_early = requests.iter().any(|request| request.early);
+        let mut unanswered = Vec::new();
         let _publication = self.vault_publication_lock.lock();
         let mut rows = Vec::new();
         let mut results = Vec::new();
         // Ordinary row writers do not allocate any discard callbacks.
         let mut discards = Vec::new();
         let mut bytes = 0u64;
-        let flush = |rows: &mut Vec<RowPublication>,
-                     results: &mut Vec<PublicationResult>,
-                     discards: &mut Vec<DiscardPlan>| {
-            let published = self
-                .publish_row_group(std::mem::take(rows))
-                .map_err(|error| error.to_string());
+        let mut flush = |rows: &mut Vec<RowPublication>,
+                         results: &mut Vec<PublicationResult>,
+                         discards: &mut Vec<DiscardPlan>| {
+            if results.is_empty() {
+                return Ok(());
+            }
+            let logged = self.publish_row_group_with_transients(
+                std::mem::take(rows),
+                &[],
+                None,
+                None,
+                early,
+            );
+            let published = match logged {
+                Ok(logged) if early => {
+                    unanswered.push(Unanswered {
+                        logged,
+                        results: std::mem::take(results),
+                        discards: std::mem::take(discards),
+                    });
+                    return Ok(());
+                }
+                Ok(Logged::Nothing) if any_early => self.wait_for_queued_log(),
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            }
+            .map_err(|error| error.to_string());
             if published.is_err() {
                 for discard in discards.drain(..) {
                     discard();
@@ -478,10 +638,12 @@ impl UnifiedStore {
             }
         }
         let _ = flush(&mut rows, &mut results, &mut discards);
+        unanswered
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(rows, &[], None, None)
+        self.publish_row_group_with_transients(rows, &[], None, None, false)
+            .map(|_| ())
     }
 
     pub(super) fn publish_control_rows(
@@ -489,7 +651,8 @@ impl UnifiedStore {
         rows: RowPublication,
         replay_wal: DeferredStoreWalActions,
     ) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None)
+        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None, false)
+            .map(|_| ())
     }
 
     /// The caller holds the RMW lock and allocated every RID in this chain.
@@ -533,7 +696,7 @@ impl UnifiedStore {
         }
         generation.fetch_add(1, Ordering::AcqRel);
         let _chain = EndChain(generation);
-        self.publish_row_group_with_transients(rows, &ids, None, None)?;
+        self.publish_row_group_with_transients(rows, &ids, None, None, false)?;
         Ok(true)
     }
 
@@ -546,7 +709,8 @@ impl UnifiedStore {
         commit: impl FnOnce(DeferredStoreWalActions) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
-        self.publish_row_group_with_transients(vec![rows], &[], None, Some(Box::new(commit)))
+        self.publish_row_group_with_transients(vec![rows], &[], None, Some(Box::new(commit)), false)
+            .map(|_| ())
     }
 
     fn publish_row_group_with_transients(
@@ -557,7 +721,9 @@ impl UnifiedStore {
         outbox_commit: Option<
             Box<dyn FnOnce(DeferredStoreWalActions) -> Result<(), StoreError> + '_>,
         >,
-    ) -> Result<(), StoreError> {
+        // Return with the record in the queue of the log, if that is possible.
+        early: bool,
+    ) -> Result<Logged, StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
             self.validate_row_publication(request)?;
@@ -572,7 +738,7 @@ impl UnifiedStore {
                     && rows.versioned_update.is_none()
             })
         {
-            return Ok(());
+            return Ok(Logged::Nothing);
         }
         let session = self
             .config
@@ -755,14 +921,14 @@ impl UnifiedStore {
             }
             if let Some(commit) = outbox_commit {
                 debug_assert!(recorded.is_empty(), "the caller logs these records");
-                return commit(actions);
+                return commit(actions).map(|()| Logged::OnDisk);
             }
             if let Some((records, _)) = recorded.first() {
                 let last_lsn = records.log(actions, &recorded)?;
                 for (records, rows) in recorded {
                     records.logged(rows, last_lsn);
                 }
-                return Ok(());
+                return Ok(Logged::OnDisk);
             }
             if let Some(commit) = self
                 .commit
@@ -779,6 +945,20 @@ impl UnifiedStore {
                 let track = self.config.resident_memory_bytes_max.is_some()
                     || !durable_updates.is_empty()
                     || self.immutable_paged_base()?;
+                if early && durable_updates.is_empty() && mode == DurabilityMode::WalDurableGrouped
+                {
+                    let queued =
+                        self.enqueue_grouped_actions_with_projection(&actions.actions, track)?;
+                    if let Some(mut queued) = queued {
+                        // This thread answers for others, so its own scope must
+                        // not take their flush.
+                        return Self::without_deferred_fsyncs(|| {
+                            let scope = self.begin_deferred_fsync_scope();
+                            self.complete_grouped_actions(&mut queued, &[])?;
+                            Ok(Logged::Queued(scope.finish()))
+                        });
+                    }
+                }
                 let epoch_guard = self.append_result_cache_epoch_action(&mut actions.actions)?;
                 let references = if mode == DurabilityMode::Strict {
                     commit
@@ -795,48 +975,61 @@ impl UnifiedStore {
                 if let Some(guard) = epoch_guard {
                     guard.commit();
                 }
-                Ok(())
+                Ok(Logged::OnDisk)
             } else {
                 self.finish_paged_write(actions.actions)?;
                 if durable_control && self.effective_durability_mode() == DurabilityMode::Async {
                     self.sync_control_metadata()?;
                 }
-                Ok(())
+                Ok(Logged::OnDisk)
             }
         });
-        if let Err(error) = committed {
-            for (collection, id) in inserted {
-                self.apply_replayed_action(
-                    &StoreWalAction::DeleteEntityRecord {
-                        collection,
-                        entity_id: id.raw(),
-                    },
-                    true,
-                )?;
+        let logged = match committed {
+            Ok(logged) => logged,
+            Err(error) => {
+                self.restore_rows(inserted, before)?;
+                return Err(error);
             }
-            for (collection, id, entity, metadata) in before {
-                let action = StoreWalAction::upsert_entity(
-                    &collection,
-                    &entity,
-                    metadata.as_ref(),
-                    self.format_version(),
-                );
-                self.apply_replayed_action(
-                    &StoreWalAction::DeleteEntityRecord {
-                        collection: collection.clone(),
-                        entity_id: id.raw(),
-                    },
-                    true,
-                )?;
-                self.get_collection(&collection)
-                    .expect("preimage collection")
-                    .force_seal()?;
-                self.apply_replayed_action(&action, true)?;
-            }
-            return Err(error);
-        }
+        };
         for publish in durable_updates {
             publish();
+        }
+        Ok(logged)
+    }
+
+    /// Takes a group out of memory again that did not reach the log.
+    fn restore_rows(
+        &self,
+        inserted: Vec<(String, EntityId)>,
+        before: Vec<(String, EntityId, UnifiedEntity, Option<Metadata>)>,
+    ) -> Result<(), StoreError> {
+        for (collection, id) in inserted {
+            self.apply_replayed_action(
+                &StoreWalAction::DeleteEntityRecord {
+                    collection,
+                    entity_id: id.raw(),
+                },
+                true,
+            )?;
+        }
+        for (collection, id, entity, metadata) in before {
+            let action = StoreWalAction::upsert_entity(
+                &collection,
+                &entity,
+                metadata.as_ref(),
+                self.format_version(),
+            );
+            self.apply_replayed_action(
+                &StoreWalAction::DeleteEntityRecord {
+                    collection: collection.clone(),
+                    entity_id: id.raw(),
+                },
+                true,
+            )?;
+            self.get_collection(&collection)
+                .expect("preimage collection")
+                .force_seal()?;
+            self.apply_replayed_action(&action, true)?;
         }
         Ok(())
     }
@@ -865,7 +1058,7 @@ mod tests {
         store
             .test_fail_deferred_wal_append
             .store(true, Ordering::Release);
-        store.publish_prepared_group(vec![
+        let waiting = store.publish_prepared_group(vec![
             Request {
                 prepare: Box::new(move |_, previous, _| {
                     assert!(previous.is_empty());
@@ -877,6 +1070,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&first),
+                early: false,
                 enqueued_at: None,
             },
             Request {
@@ -886,6 +1080,7 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&invalid),
+                early: false,
                 enqueued_at: None,
             },
             Request {
@@ -898,9 +1093,11 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&second),
+                early: false,
                 enqueued_at: None,
             },
         ]);
+        assert!(waiting.is_empty());
         assert!(first.lock().as_ref().expect("first result").is_err());
         assert!(second.lock().as_ref().expect("second result").is_err());
         assert!(invalid
@@ -961,11 +1158,12 @@ mod tests {
                     }),
                     bytes: u64::MAX,
                     result: Arc::clone(result),
+                    early: false,
                     enqueued_at: None,
                 }
             })
             .collect();
-        store.publish_prepared_group(requests);
+        assert!(store.publish_prepared_group(requests).is_empty());
         let replies = results
             .iter()
             .map(|result| result.lock().take().expect("reply"))
@@ -985,11 +1183,12 @@ mod tests {
         let store = UnifiedStore::new();
         let invalid = Arc::new(parking_lot::Mutex::new(None));
         let valid = Arc::new(parking_lot::Mutex::new(None));
-        store.publish_prepared_group(vec![
+        let waiting = store.publish_prepared_group(vec![
             Request {
                 prepare: Box::new(|_, _, _| Err(StoreError::Io(std::io::Error::other("rejected")))),
                 bytes: 0,
                 result: Arc::clone(&invalid),
+                early: false,
                 enqueued_at: None,
             },
             Request {
@@ -1002,9 +1201,11 @@ mod tests {
                 }),
                 bytes: 0,
                 result: Arc::clone(&valid),
+                early: false,
                 enqueued_at: None,
             },
         ]);
+        assert!(waiting.is_empty());
         assert!(invalid.lock().as_ref().expect("invalid result").is_err());
         assert!(valid.lock().as_ref().expect("valid result").is_ok());
         assert_eq!(store.get_collection("keys").expect("keys").count(), 1);
@@ -1024,7 +1225,7 @@ mod tests {
             .map(|_| Arc::new(parking_lot::Mutex::new(None)))
             .collect();
         let before = store.commit.as_ref().expect("coordinator").fsync_count();
-        store.publish_prepared_group(
+        let waiting = store.publish_prepared_group(
             results
                 .iter()
                 .enumerate()
@@ -1037,10 +1238,12 @@ mod tests {
                     }),
                     bytes: 0,
                     result: Arc::clone(result),
+                    early: false,
                     enqueued_at: None,
                 })
                 .collect(),
         );
+        assert!(waiting.is_empty());
         assert_eq!(
             store.commit.as_ref().expect("coordinator").fsync_count() - before,
             4,

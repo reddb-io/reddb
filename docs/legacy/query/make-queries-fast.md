@@ -41,6 +41,27 @@ Without an index, the server reads the whole table for each query:
   an index, 2.5 seconds with three `HASH` indexes, and 4 seconds with four `BTREE` indexes. The
   database grew from 33 MB to 55 MB and 77 MB.
 
+## Load many rows
+
+**Choose a primary key that grows:** a counter, `UUIDV7()`, or a text such as `order-000123`. New
+keys then share a few pages at the end of the index, and the load stays fast while the table gets
+larger. With random keys, such as UUID v4, it gets slower.
+
+A load of 10,000,000 rows into a table with a primary key that grows, on a server with 2 processor cores:
+
+| Clients | Rows in each `INSERT` | Rows per second |
+|--:|--:|--:|
+| 8 | 500 | 107,862 |
+| 16 | 1,000 | 124,676 |
+| 48 | 500 | 141,976 |
+
+- **The key is an `INT`, `BIGINT`, unsigned number, `UUID` or `TEXT`,** or two such columns together.
+  Of a text, the first 16 bytes count, or 8 in a key of two columns. A `TIMESTAMP` as the key
+  doesn't get this order.
+- **This holds for new tables and new indexes.** An index that exists stays as it is. Create a
+  `HASH` index again with `DROP INDEX` and `CREATE INDEX`. For the primary key, create a new table and
+  copy the rows: `INSERT INTO new_orders (id, total) SELECT id, total FROM orders`. Name the columns.
+
 ## The newest rows of a table
 
 With a `BTREE` index on the column, `ORDER BY … LIMIT` reads only the first or the last part of

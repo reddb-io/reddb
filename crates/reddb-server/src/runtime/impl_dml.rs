@@ -493,14 +493,7 @@ impl RedDBRuntime {
         let mut from_select;
         let query = if let Some(source) = &query.source {
             self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-            let result = self.execute_query_expr((**source).clone())?.result;
-            let mut names = std::collections::HashSet::new();
-            if result.columns.iter().any(|column| !names.insert(column)) {
-                return Err(RedDBError::Query(
-                    "INSERT SELECT needs distinct output names; assign aliases to repeated names"
-                        .into(),
-                ));
-            }
+            let (width, rows) = self.rows_to_insert(source)?;
             from_select = query.clone();
             if from_select.columns.is_empty() {
                 let contract = self
@@ -518,29 +511,22 @@ impl RedDBRuntime {
                 from_select.columns = table
                     .columns
                     .iter()
-                    .take(result.columns.len())
+                    .filter(|column| {
+                        !super::insert_select::is_set_by_server(&contract, &column.name)
+                    })
+                    .take(width)
                     .map(|column| column.name.clone())
                     .collect();
             }
-            if result.columns.len() != from_select.columns.len() {
+            if width != from_select.columns.len() {
                 return Err(RedDBError::Query(format!(
                     "INSERT column count ({}) does not match SELECT column count ({})",
                     from_select.columns.len(),
-                    result.columns.len()
+                    width
                 )));
             }
             from_select.source = None;
-            from_select.values = result
-                .records
-                .iter()
-                .map(|record| {
-                    result
-                        .columns
-                        .iter()
-                        .map(|column| record.get(column).cloned().unwrap_or(Value::Null))
-                        .collect()
-                })
-                .collect();
+            from_select.values = rows;
             if from_select.values.len() > 1
                 && matches!(
                     from_select
@@ -1277,8 +1263,13 @@ impl RedDBRuntime {
                             row_values.len()
                         )));
                     }
-                    let (mut fields, mut metadata) =
-                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    let (mut fields, mut metadata) = split_insert_metadata(
+                        self,
+                        &query.table,
+                        &secret_columns,
+                        &query.columns,
+                        row_values,
+                    )?;
                     fields.extend(identity.iter().map(|range| {
                         (
                             range.column.clone(),
@@ -1879,6 +1870,7 @@ impl RedDBRuntime {
                         InsertEntityType::Node => {
                             let (node_values, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -1975,6 +1967,7 @@ impl RedDBRuntime {
                         InsertEntityType::Edge => {
                             let (edge_values, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -2180,8 +2173,13 @@ impl RedDBRuntime {
                             row_values.len()
                         )));
                     }
-                    let (kv_values, mut metadata) =
-                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    let (kv_values, mut metadata) = split_insert_metadata(
+                        self,
+                        &query.table,
+                        &secret_columns,
+                        &query.columns,
+                        row_values,
+                    )?;
                     merge_with_clauses(
                         &mut metadata,
                         query.ttl_ms,
@@ -2264,8 +2262,13 @@ impl RedDBRuntime {
                             row_values.len()
                         )));
                     }
-                    let (vector_values, mut metadata) =
-                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    let (vector_values, mut metadata) = split_insert_metadata(
+                        self,
+                        &query.table,
+                        &secret_columns,
+                        &query.columns,
+                        row_values,
+                    )?;
                     merge_with_clauses(
                         &mut metadata,
                         query.ttl_ms,
@@ -2336,6 +2339,7 @@ impl RedDBRuntime {
                             }
                             let (fields, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -2357,6 +2361,7 @@ impl RedDBRuntime {
                         InsertEntityType::Document => {
                             let (document_values, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -2429,6 +2434,7 @@ impl RedDBRuntime {
                         InsertEntityType::Kv => {
                             let (kv_values, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -4302,7 +4308,9 @@ impl RedDBRuntime {
                 )));
             }
             let compound_op = query.compound_assignment_ops.get(idx).copied().flatten();
-            let metadata_key = resolve_sql_ttl_metadata_key(column);
+            // A column that the table declares is a column.
+            let metadata_key = resolve_sql_ttl_metadata_key(column)
+                .filter(|_| !self.declares_column(&query.table, column));
             if compound_op.is_some() && metadata_key.is_some() {
                 return Err(RedDBError::Query(format!(
                     "compound assignment is only supported for row fields: {column}"

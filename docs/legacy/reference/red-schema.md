@@ -56,6 +56,7 @@ internal collections:
 
 ```sql
 SELECT * FROM red.collections WHERE internal = false;
+SELECT model, COUNT(*) AS n FROM red.collections GROUP BY model;
 ```
 
 Use `INCLUDING INTERNAL` to include runtime-owned collections and artifacts:

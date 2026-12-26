@@ -119,17 +119,8 @@ impl RedDBRuntime {
         });
         let Some(batch) = batch else { return };
         let mut index = batch.state.index.write();
-        let mut extent = batch.state.extent.lock();
         for (id, dense) in batch.rows {
             index.insert_slice(id, &dense);
-            if let Some(cache) = extent.as_mut() {
-                if let Err(error) = cache.append(&index.encode_for_extent(&dense)) {
-                    // The entity batch is durable. Discard the derived cache
-                    // on an uncertain write and rebuild from entities on open.
-                    *extent = None;
-                    tracing::warn!(%error, "discarding failed Turbo extent after vector batch");
-                }
-            }
         }
     }
 }
@@ -248,12 +239,60 @@ impl Drop for EventPushes<'_> {
 
 struct DeferredUpdates;
 
-/// What a commit needs of a resident version of a row it wrote.
-struct RowVersion {
-    id: crate::storage::unified::entity::EntityId,
-    xmin: crate::storage::transaction::snapshot::Xid,
-    xmax: crate::storage::transaction::snapshot::Xid,
-    branch_origin: Option<u64>,
+/// The row version that a statement of an open transaction replaced or closed,
+/// as the statement found it. A checkpoint can move the version to the disk
+/// before COMMIT looks for a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplacedVersion {
+    row: crate::storage::EntityId,
+    made_by: crate::storage::transaction::snapshot::Xid,
+    /// It had itself replaced a version of the row. Then its maker is an
+    /// earlier writer of the row, and an INSERT is not.
+    replaced_another: bool,
+    /// Whether it may be gone, or made by anybody. A queue hands out messages
+    /// that came after the snapshot, and removes old ones.
+    is_state: bool,
+}
+
+impl ReplacedVersion {
+    /// `branch` is the writer epoch of the branch that the statement changes.
+    pub(crate) fn of(version: &crate::storage::UnifiedEntity, branch: Option<u64>) -> Self {
+        let row = version.logical_id();
+        let of_other_branch = branch.is_some_and(|epoch| {
+            version
+                .branch_version()
+                .is_some_and(|version| version.origin != epoch)
+        });
+        Self {
+            row,
+            made_by: version.xmin,
+            replaced_another: version.id != row && !of_other_branch,
+            is_state: false,
+        }
+    }
+
+    /// A message of a queue, or a row that the server keeps for itself.
+    pub(crate) fn state(row: crate::storage::EntityId) -> Self {
+        Self {
+            row,
+            made_by: 0,
+            replaced_another: false,
+            is_state: true,
+        }
+    }
+}
+
+/// A row that a transaction wrote, for the check of its COMMIT.
+struct WrittenRow {
+    collection: String,
+    replaced: ReplacedVersion,
+    /// The physical version it replaced or closed.
+    old_id: crate::storage::EntityId,
+    /// The version it made, after an UPDATE.
+    new_id: Option<crate::storage::EntityId>,
+    /// The mark that the statement found on the old version.
+    previous_xmax: crate::storage::transaction::snapshot::Xid,
+    branch: Option<u64>,
 }
 
 #[cfg(test)]
@@ -262,10 +301,6 @@ thread_local! {
     /// the rows they wrote.
     pub(crate) static COMMIT_CONFLICT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-
-/// Resident versions by collection and logical row.
-type WrittenRowVersions =
-    HashMap<String, HashMap<crate::storage::unified::entity::EntityId, Vec<RowVersion>>>;
 
 impl DeferredUpdates {
     fn begin() -> Self {
@@ -520,7 +555,8 @@ impl RedDBRuntime {
             let mut old = store
                 .try_get(collection, previous, usize::MAX)?
                 .ok_or_else(|| RedDBError::NotFound(previous.to_string()))?;
-            entity.set_logical_id(old.logical_id());
+            let row = old.logical_id();
+            entity.set_logical_id(row);
             if let (
                 crate::storage::EntityKind::TableRow {
                     row_id: destination,
@@ -542,6 +578,7 @@ impl RedDBRuntime {
                     id,
                     xid,
                     previous_xmax,
+                    ReplacedVersion::state(row),
                 );
             }
         } else {
@@ -853,6 +890,7 @@ impl RedDBRuntime {
         stamper_xid: crate::storage::transaction::snapshot::Xid,
         previous_xmax: crate::storage::transaction::snapshot::Xid,
         branch_epoch: Option<u64>,
+        replaced: ReplacedVersion,
     ) {
         self.inner
             .pending_tombstones
@@ -865,6 +903,7 @@ impl RedDBRuntime {
                 stamper_xid,
                 previous_xmax,
                 branch_epoch,
+                replaced,
             ));
     }
 
@@ -876,6 +915,7 @@ impl RedDBRuntime {
         new_id: crate::storage::unified::entity::EntityId,
         stamper_xid: crate::storage::transaction::snapshot::Xid,
         previous_xmax: crate::storage::transaction::snapshot::Xid,
+        replaced: ReplacedVersion,
     ) {
         self.inner
             .pending_versioned_updates
@@ -888,6 +928,7 @@ impl RedDBRuntime {
                 new_id,
                 stamper_xid,
                 previous_xmax,
+                replaced,
             ));
     }
 
@@ -1314,136 +1355,218 @@ impl RedDBRuntime {
         ))
     }
 
-    /// The resident versions of the rows a transaction wrote, by collection
-    /// and logical row, from one walk of each collection. A walk for each
-    /// written row made the commit of n rows cost n walks of the collection,
-    /// each copying every row it passed.
-    ///
-    /// A collection where nobody else touched the written rows since
-    /// `snapshot` is left out: none of their versions can conflict, and a walk
-    /// costs the more the longer the last checkpoint is ago.
-    fn written_row_versions<'a>(
-        &self,
-        written: impl Iterator<
-            Item = (
-                &'a str,
-                crate::storage::unified::entity::EntityId,
-                Option<u64>,
-            ),
-        >,
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
-    ) -> WrittenRowVersions {
-        let mut rows = HashMap::<&str, HashSet<crate::storage::unified::entity::EntityId>>::new();
-        let mut on_branches = HashSet::new();
-        for (collection, logical_id, branch_epoch) in written {
-            rows.entry(collection).or_default().insert(logical_id);
-            if branch_epoch.is_some() {
-                on_branches.insert(collection);
-            }
-        }
-        let store = self.inner.db.snapshot().store();
-        let mut versions = WrittenRowVersions::new();
-        for (collection, rows) in rows {
-            let Some(manager) = store.get_collection(collection) else {
-                continue;
-            };
-            if !on_branches.contains(collection)
-                && self.no_other_writer_closed(collection, &manager, &rows, snapshot, own_xids)
-            {
-                continue;
-            }
-            #[cfg(test)]
-            COMMIT_CONFLICT_WALKS.with(|walks| walks.set(walks.get() + 1));
-            let of_collection = versions.entry(collection.to_string()).or_default();
-            for candidate in manager.query_all(|entity| rows.contains(&entity.logical_id())) {
-                of_collection
-                    .entry(candidate.logical_id())
-                    .or_default()
-                    .push(RowVersion {
-                        id: candidate.id,
-                        xmin: candidate.xmin,
-                        xmax: candidate.xmax,
-                        branch_origin: candidate.branch_version().map(|version| version.origin),
-                    });
-            }
-        }
-        versions
-    }
-
-    /// Whether it is certain that nobody but `own_xids` closed a version of
-    /// one of the logical `rows` of the table `collection` since `snapshot`.
+    /// The versions of the table `collection` that other writers closed since
+    /// `snapshot`, each with its writer. `None` if that is not known.
     ///
     /// Whoever makes a new version of a row closes the one before it, and the
-    /// snapshot manager lists what is closed in a table. `false` if the list
-    /// does not reach back that far, a writer did not list its changes or it
-    /// did not say of which row a version is that is no longer in memory.
-    fn no_other_writer_closed(
+    /// snapshot manager lists what is closed in a table. There is no list for
+    /// documents, keys and everything else, nor on a server that has applied
+    /// changes of another one.
+    fn closed_in_table_since(
         &self,
         collection: &str,
-        manager: &crate::storage::SegmentManager,
-        rows: &HashSet<crate::storage::unified::entity::EntityId>,
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
-    ) -> bool {
+    ) -> Option<
+        Vec<(
+            crate::storage::transaction::snapshot::Xid,
+            crate::storage::transaction::snapshot::ClosedVersion,
+        )>,
+    > {
         self.db()
             .collection_contract_arc(collection)
-            .is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::TABLE
-            })
-            && self
-                .snapshot_manager()
-                .closed_since(
-                    snapshot,
-                    own_xids,
-                    collection,
-                    crate::storage::transaction::snapshot::CLOSED_ROWS_MAX,
-                )
-                .is_some_and(|closed| {
-                    closed.into_iter().all(|version| {
-                        version
-                            .row
-                            .or_else(|| manager.get_with(version.id, |row| row.logical_id()))
-                            .is_some_and(|row| !rows.contains(&row))
-                    })
-                })
+            .filter(|contract| contract.declared_model == crate::catalog::CollectionModel::TABLE)?;
+        self.snapshot_manager().closed_by_others_since(
+            snapshot,
+            own_xids,
+            collection,
+            crate::storage::transaction::snapshot::CLOSED_ROWS_MAX,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn check_logical_row_conflict(
+    /// What the open transactions found on the versions of `collection` that
+    /// they marked: by version and transaction, the mark before.
+    fn marks_found_by_open_writers(
         &self,
         collection: &str,
-        logical_id: crate::storage::unified::entity::EntityId,
-        excluded_ids: &[crate::storage::unified::entity::EntityId],
-        versions: &WrittenRowVersions,
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
-        branch_epoch: Option<u64>,
-    ) -> RedDBResult<()> {
-        let candidates = versions
-            .get(collection)
-            .and_then(|rows| rows.get(&logical_id))
-            .map_or(&[][..], Vec::as_slice);
-        for candidate in candidates {
-            if let Some(epoch) = branch_epoch {
-                if candidate
-                    .branch_origin
-                    .is_some_and(|origin| origin != epoch)
-                {
-                    continue;
+    ) -> HashMap<
+        (
+            crate::storage::EntityId,
+            crate::storage::transaction::snapshot::Xid,
+        ),
+        crate::storage::transaction::snapshot::Xid,
+    > {
+        let mut found = HashMap::new();
+        for updates in self.inner.pending_versioned_updates.read().values() {
+            for (name, old_id, _, xid, previous, _) in updates {
+                if name == collection {
+                    found.entry((*old_id, *xid)).or_insert(*previous);
                 }
             }
-            if excluded_ids.contains(&candidate.id) {
-                continue;
-            }
-            if self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids) {
-                return Err(Self::conflict_error(collection, logical_id, candidate.xmin));
-            }
-            if self.xid_conflicts_with_snapshot(candidate.xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(collection, logical_id, candidate.xmax));
+        }
+        for tombstones in self.inner.pending_tombstones.read().values() {
+            for (name, id, xid, previous, ..) in tombstones {
+                if name == collection {
+                    found.entry((*id, *xid)).or_insert(*previous);
+                }
             }
         }
-        Ok(())
+        found
+    }
+
+    /// Fails if somebody else has changed one of the `written` rows of
+    /// `collection` and committed since `snapshot`. The answer does not depend
+    /// on which versions a checkpoint has moved to the disk.
+    ///
+    /// Every version but the first closed the one before it, so the version
+    /// that the transaction replaced knows who came after it. If the last one to
+    /// mark it is still open, that one has noted which mark it found. The other
+    /// versions of a row are looked for only if such a note is missing, because
+    /// an undo is running, and on a branch.
+    fn check_rows_written_by_others(
+        &self,
+        collection: &str,
+        written: &[&WrittenRow],
+        snapshot: &crate::storage::transaction::snapshot::Snapshot,
+        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
+    ) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        let Some(manager) = store.get_collection(collection) else {
+            return Ok(());
+        };
+        for row in written {
+            let maker = row
+                .replaced
+                .replaced_another
+                .then_some(row.replaced.made_by);
+            for xid in maker.into_iter().chain([row.previous_xmax]) {
+                if self.xid_conflicts_with_snapshot(xid, snapshot, own_xids) {
+                    return Err(Self::conflict_error(collection, row.replaced.row, xid));
+                }
+            }
+        }
+
+        let on_branch = written.iter().any(|row| row.branch.is_some());
+        let closed = if on_branch {
+            None
+        } else {
+            self.closed_in_table_since(collection, snapshot, own_xids)
+        };
+        // Rows of which a committed writer said that it closes a version. It
+        // can have failed before it did: the version itself decides.
+        let mut touched = HashSet::new();
+        if let Some(closed) = &closed {
+            let mut rows = HashSet::with_capacity(written.len());
+            let mut versions = HashMap::with_capacity(written.len());
+            for row in written {
+                rows.insert(row.replaced.row);
+                versions.insert(row.old_id, row.replaced.row);
+            }
+            for (writer, version) in closed {
+                let row = version
+                    .row
+                    .or_else(|| versions.get(&version.id).copied())
+                    .filter(|row| rows.contains(row));
+                if let Some(row) = row {
+                    if self.xid_is_committed(*writer) {
+                        touched.insert(row);
+                    }
+                }
+            }
+            if touched.is_empty() {
+                return Ok(());
+            }
+        }
+
+        let mut unsure = HashSet::new();
+        let mut marks_found = None;
+        for row in written {
+            if closed.is_some() && !touched.contains(&row.replaced.row) {
+                continue;
+            }
+            let mark = |version: &crate::storage::UnifiedEntity| {
+                row.branch
+                    .map_or(version.xmax, |epoch| version.branch_xmax(epoch))
+            };
+            let mut xmax = match manager.get_with(row.old_id, mark) {
+                Some(xmax) => xmax,
+                None => match manager.try_get(row.old_id, usize::MAX)? {
+                    Some(version) => mark(&version),
+                    None if row.replaced.is_state || own_xids.contains(&row.replaced.made_by) => {
+                        continue
+                    }
+                    // A TRUNCATE or a DELETE that keeps no old versions.
+                    None => {
+                        return Err(RedDBError::Query(format!(
+                            "serialization conflict: table row {collection}/{} was removed by another client",
+                            row.replaced.row.raw()
+                        )))
+                    }
+                },
+            };
+            let mut seen = HashSet::new();
+            loop {
+                if self.xid_conflicts_with_snapshot(xmax, snapshot, own_xids) {
+                    return Err(Self::conflict_error(collection, row.replaced.row, xmax));
+                }
+                if xmax == 0 || own_xids.contains(&xmax) || self.xid_is_committed(xmax) {
+                    break;
+                }
+                let found =
+                    marks_found.get_or_insert_with(|| self.marks_found_by_open_writers(collection));
+                match found.get(&(row.old_id, xmax)) {
+                    Some(previous) if seen.insert(xmax) => xmax = *previous,
+                    _ => {
+                        unsure.insert(row.replaced.row);
+                        break;
+                    }
+                }
+            }
+        }
+        if on_branch {
+            unsure = written.iter().map(|row| row.replaced.row).collect();
+        }
+        if unsure.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        COMMIT_CONFLICT_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let mut own_versions = HashSet::with_capacity(written.len() * 2);
+        let mut branches = HashMap::new();
+        for row in written {
+            own_versions.insert(row.old_id);
+            own_versions.extend(row.new_id);
+            branches.insert(row.replaced.row, row.branch);
+        }
+        let conflict = |version: &crate::storage::UnifiedEntity| {
+            let row = version.logical_id();
+            if !unsure.contains(&row) || own_versions.contains(&version.id) {
+                return None;
+            }
+            let of_other_branch = branches[&row].is_some_and(|epoch| {
+                version
+                    .branch_version()
+                    .is_some_and(|version| version.origin != epoch)
+            });
+            [version.xmin, version.xmax]
+                .into_iter()
+                .find(|xid| {
+                    !of_other_branch && self.xid_conflicts_with_snapshot(*xid, snapshot, own_xids)
+                })
+                .map(|xid| Self::conflict_error(collection, row, xid))
+        };
+        let mut found = None;
+        let visit = |version: &crate::storage::UnifiedEntity| {
+            found = conflict(version);
+            found.is_none()
+        };
+        if on_branch {
+            manager.for_each_entity(visit);
+        } else {
+            manager.try_for_each_entity(usize::MAX, visit)?;
+        }
+        found.map_or(Ok(()), Err)
     }
 
     pub(crate) fn check_table_row_write_conflicts(
@@ -1453,115 +1576,56 @@ impl RedDBRuntime {
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
         isolation: crate::storage::transaction::IsolationLevel,
     ) -> RedDBResult<()> {
-        let versioned_updates = self
-            .inner
-            .pending_versioned_updates
-            .read()
-            .get(&conn_id)
-            .cloned()
-            .unwrap_or_default();
-        let tombstones = self
-            .inner
-            .pending_tombstones
-            .read()
-            .get(&conn_id)
-            .cloned()
-            .unwrap_or_default();
-
-        let mut serializable_write_set = std::collections::HashSet::new();
+        let mut written = Vec::new();
         let store = self.inner.db.snapshot().store();
-        // Resolve what was written first, so that the other versions of every
-        // written row come from one walk of its collection.
-        let versioned_updates = versioned_updates
-            .into_iter()
-            .filter_map(|(collection, old_id, new_id, xid, previous_xmax)| {
-                let manager = store.get_collection(&collection)?;
-                let old = manager.get(old_id)?;
-                let epoch = manager
-                    .get(new_id)
-                    .and_then(|entity| entity.branch_version().map(|version| version.origin));
-                let old_xmax = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
-                Some((
-                    collection,
-                    old.logical_id(),
-                    old_id,
-                    new_id,
-                    xid,
-                    previous_xmax,
-                    old_xmax,
-                    epoch,
-                ))
-            })
-            .collect::<Vec<_>>();
-        let tombstones = tombstones
-            .into_iter()
-            .filter_map(|(collection, id, xid, previous_xmax, epoch)| {
-                let entity = store.get_collection(&collection)?.get(id)?;
-                let xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
-                Some((
-                    collection,
-                    entity.logical_id(),
-                    id,
-                    xid,
-                    previous_xmax,
-                    xmax,
-                    epoch,
-                ))
-            })
-            .collect::<Vec<_>>();
-        let versions = self.written_row_versions(
-            versioned_updates
-                .iter()
-                .map(|update| (update.0.as_str(), update.1, update.7))
-                .chain(
-                    tombstones
-                        .iter()
-                        .map(|tombstone| (tombstone.0.as_str(), tombstone.1, tombstone.6)),
-                ),
-            snapshot,
-            own_xids,
-        );
-        for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
-            versioned_updates
-        {
-            serializable_write_set.insert((collection.clone(), logical_id));
-            if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
+        if let Some(updates) = self.inner.pending_versioned_updates.read().get(&conn_id) {
+            for (collection, old_id, new_id, _, previous_xmax, replaced) in updates {
+                let branch = store.get_collection(collection).and_then(|manager| {
+                    manager
+                        .get_with(*new_id, |version| {
+                            version.branch_version().map(|version| version.origin)
+                        })
+                        .flatten()
+                });
+                written.push(WrittenRow {
+                    collection: collection.clone(),
+                    replaced: *replaced,
+                    old_id: *old_id,
+                    new_id: Some(*new_id),
+                    previous_xmax: *previous_xmax,
+                    branch,
+                });
             }
-            if old_xmax != xid && self.xid_conflicts_with_snapshot(old_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, old_xmax));
+        }
+        if let Some(tombstones) = self.inner.pending_tombstones.read().get(&conn_id) {
+            for (collection, id, _, previous_xmax, branch, replaced) in tombstones {
+                written.push(WrittenRow {
+                    collection: collection.clone(),
+                    replaced: *replaced,
+                    old_id: *id,
+                    new_id: None,
+                    previous_xmax: *previous_xmax,
+                    branch: *branch,
+                });
             }
-            self.check_logical_row_conflict(
-                &collection,
-                logical_id,
-                &[old_id, new_id],
-                &versions,
-                snapshot,
-                own_xids,
-                epoch,
-            )?;
+        }
+        let mut by_collection = std::collections::BTreeMap::<&str, Vec<&WrittenRow>>::new();
+        for row in &written {
+            by_collection.entry(&row.collection).or_default().push(row);
+        }
+        for (collection, rows) in &mut by_collection {
+            // Neighbours are on the same page, if they have to be read.
+            rows.sort_unstable_by_key(|row| row.old_id);
+            self.check_rows_written_by_others(collection, rows, snapshot, own_xids)?;
         }
 
-        for (collection, logical_id, id, xid, previous_xmax, xmax, epoch) in tombstones {
-            serializable_write_set.insert((collection.clone(), logical_id));
-            if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
-            }
-            if xmax != xid && self.xid_conflicts_with_snapshot(xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, xmax));
-            }
-            self.check_logical_row_conflict(
-                &collection,
-                logical_id,
-                &[id],
-                &versions,
-                snapshot,
-                own_xids,
-                epoch,
-            )?;
-        }
-
-        if isolation == crate::storage::transaction::IsolationLevel::Serializable
+        let serializable = isolation == crate::storage::transaction::IsolationLevel::Serializable;
+        let serializable_write_set: HashSet<_> = written
+            .iter()
+            .filter(|_| serializable)
+            .map(|row| (row.collection.clone(), row.replaced.row))
+            .collect();
+        if serializable
             && self
                 .inner
                 .transaction_state
@@ -1730,7 +1794,9 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub(crate) fn restore_pending_write_stamps(&self, conn_id: u64) {
+    /// Marks what the transaction replaced and closed as closed by it. Somebody
+    /// who was rolled back in the meantime can have marked it in between.
+    pub(crate) fn restore_pending_write_stamps(&self, conn_id: u64) -> RedDBResult<()> {
         let versioned_updates = self
             .inner
             .pending_versioned_updates
@@ -1748,12 +1814,12 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        for (collection, old_id, new_id, xid, _previous_xmax) in versioned_updates {
+        for (collection, old_id, new_id, xid, ..) in versioned_updates {
             if let Some(manager) = store.get_collection(&collection) {
                 let epoch = manager
                     .get(new_id)
                     .and_then(|entity| entity.branch_version().map(|version| version.origin));
-                if let Some(mut entity) = manager.get(old_id) {
+                if let Some(mut entity) = manager.try_get(old_id, usize::MAX)? {
                     if let Some(epoch) = epoch {
                         entity.set_branch_xmax(epoch, xid);
                     } else {
@@ -1763,9 +1829,9 @@ impl RedDBRuntime {
                 }
             }
         }
-        for (collection, id, xid, _previous_xmax, epoch) in tombstones {
+        for (collection, id, xid, _, epoch, _) in tombstones {
             if let Some(manager) = store.get_collection(&collection) {
-                if let Some(mut entity) = manager.get(id) {
+                if let Some(mut entity) = manager.try_get(id, usize::MAX)? {
                     if let Some(epoch) = epoch {
                         entity.set_branch_xmax(epoch, xid);
                     } else {
@@ -1775,6 +1841,7 @@ impl RedDBRuntime {
                 }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn finalize_pending_versioned_updates(&self, conn_id: u64) {
@@ -1839,7 +1906,7 @@ impl RedDBRuntime {
         // Undo newest versions first so repeated writes restore the original chain.
         // The journal is gone: an error in one row must not leave out the rest.
         let mut failure = None;
-        for (collection, old_id, new_id, xid, previous_xmax) in pending.into_iter().rev() {
+        for (collection, old_id, new_id, xid, previous_xmax, _) in pending.into_iter().rev() {
             let topology_lock = self.index_store_ref().collection_topology_lock(&collection);
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
@@ -1958,7 +2025,7 @@ impl RedDBRuntime {
         }
 
         let store = self.inner.db.snapshot().store();
-        for (collection, id, _xid, _previous_xmax, _epoch) in pending {
+        for (collection, id, ..) in pending {
             if let Some(manager) = store.get_collection(&collection) {
                 manager.remove_metadata_expiry(id);
             }
@@ -1988,7 +2055,7 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        for (collection, id, xid, previous_xmax, epoch) in pending {
+        for (collection, id, xid, previous_xmax, epoch, _) in pending {
             self.snapshot_manager().note_undoing(xid);
             let Some(manager) = store.get_collection(&collection) else {
                 continue;
@@ -2134,7 +2201,7 @@ impl RedDBRuntime {
         };
 
         let mut revived = 0usize;
-        pending.retain(|(collection, id, xid, previous_xmax, epoch)| {
+        pending.retain(|(collection, id, xid, previous_xmax, epoch, _)| {
             if *xid < stamper_xid {
                 // Stamped before the savepoint — keep in queue.
                 return true;

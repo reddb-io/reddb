@@ -512,16 +512,18 @@ fn views_defined_twice_at_once() {
             let (runtime, finished) = (runtime.clone(), finished.clone());
             std::thread::spawn(move || {
                 crate::runtime::mvcc::set_current_connection_id(3_000 + client as u64);
-                let mut done = 0;
+                let (mut done, mut longest) = (0, Duration::ZERO);
                 // Each client starts at another statement.
                 for statement in statements.iter().cycle().skip(client) {
-                    if std::time::Instant::now() > end {
+                    let asked = std::time::Instant::now();
+                    if asked > end {
                         break;
                     }
                     done += u64::from(runtime.execute_query(statement).is_ok());
+                    longest = longest.max(asked.elapsed());
                 }
                 finished.send(()).expect("the end of a client");
-                done
+                (done, longest)
             })
         })
         .collect();
@@ -535,8 +537,68 @@ fn views_defined_twice_at_once() {
         );
     }
     for (client, thread) in threads.into_iter().enumerate() {
-        let done = thread.join().expect("client");
-        println!("client {client}: {done} statements");
+        let (done, longest) = thread.join().expect("client");
+        println!("client {client}: {done} statements, longest {longest:?}");
         assert!(done > 0, "client {client}");
     }
+}
+
+/// A definition that waits for a long read holds back short reads of the same
+/// table for 0.1 s in each second, and no others.
+#[test]
+fn a_waiting_definition_costs_short_reads_a_tenth() {
+    use crate::runtime::lock_manager::LockMode;
+    use crate::runtime::locking::{LockerGuard, Resource};
+
+    let runtime = RedDBRuntime::in_memory().expect("open");
+    for name in ["p", "q"] {
+        let create = format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)");
+        runtime.execute_query(&create).expect("table");
+    }
+    let mut long_read = LockerGuard::new(runtime.inner.lock_manager.clone());
+    long_read
+        .acquire(Resource::Collection("p".into()), LockMode::IntentShared)
+        .expect("the long read");
+    std::thread::scope(|scope| {
+        let runtime = &runtime;
+        let define = scope.spawn(|| runtime.execute_query("ALTER TABLE p ADD COLUMN w INT"));
+        while runtime.inner.lock_manager.stats().waiting == 0 && !define.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The definition gives up after 5 s. A read by key takes no lock of its
+        // table, one with a filter does.
+        let mut counted = Vec::new();
+        for column in ["id", "v"] {
+            let waited = runtime.inner.lock_manager.stats().waited;
+            let start = std::time::Instant::now();
+            let end = start + Duration::from_secs(2);
+            let reads = ["p", "q"].map(|name| {
+                scope.spawn(move || {
+                    let mut done = 0u64;
+                    while std::time::Instant::now() < end {
+                        let read = format!("SELECT v FROM {name} WHERE {column} = {done}");
+                        runtime.execute_query(&read).expect("read");
+                        done += 1;
+                    }
+                    done
+                })
+            });
+            let reads = reads.map(|thread| thread.join().expect("reads"));
+            let waited = runtime.inner.lock_manager.stats().waited - waited;
+            counted.push((column, reads, waited, start.elapsed().as_secs()));
+        }
+        assert!(!define.is_finished(), "the definition did not wait");
+        drop(long_read);
+        define.join().expect("definition").expect("definition");
+        for (column, [same, other], waited, seconds) in counted {
+            println!("by {column}: {same} reads of the same table, {other} of another one in 2 s, {waited} held back");
+            // Two seconds touch three of these moments, and each stops the one
+            // reader once. How many reads fit in between depends on the machine.
+            assert!(
+                waited <= seconds + 1,
+                "{column}: {waited} reads in {seconds} s"
+            );
+            assert!(same * 4 > other, "{column}: {same} of {other} reads");
+        }
+    });
 }

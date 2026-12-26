@@ -7,9 +7,9 @@
 //! vector-search executor reads `is_turbo` to branch.
 //!
 //! The per-collection runtime state (`TurboCollectionState`) owns the
-//! in-memory `TurboQuantIndex` and a `TurboExtent` when a pager is
-//! available, plus the codec dimension / metric inherited from the
-//! collection contract.
+//! in-memory `TurboQuantIndex`, plus the codec dimension / metric
+//! inherited from the collection contract. The codes are not stored: a
+//! start builds the index from the stored vectors.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,9 +18,7 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::storage::engine::distance::DistanceMetric;
-use crate::storage::engine::turboquant::extent::TurboExtent;
 use crate::storage::engine::turboquant::index::TurboQuantIndex;
-use crate::storage::engine::Pager;
 use crate::storage::unified::{EntityData, UnifiedStore};
 use crate::storage::EntityId;
 use reddb_file::{
@@ -97,16 +95,12 @@ pub fn is_turbo(store: &UnifiedStore, collection: &str) -> bool {
 /// Per-collection runtime state for a `vector.turbo` collection.
 ///
 /// `index` is the in-memory TurboQuant index that owns the encoded
-/// codes + raw vectors; `extent` is the per-collection page-backed
-/// payload buffer when the store is in paged mode (None for in-memory
-/// runtimes). Both are wrapped in `Mutex` because INSERTs serialize on
-/// the per-collection state — the contention point lives here rather
-/// than on the global store lock.
+/// codes. INSERTs serialize on the per-collection state — the contention
+/// point lives here rather than on the global store lock.
 pub struct TurboCollectionState {
     pub dim: usize,
     pub metric: DistanceMetric,
     pub index: RwLock<TurboQuantIndex>,
-    pub extent: Mutex<Option<TurboExtent>>,
     /// Set once the lazy rebuild from persisted vector entities has
     /// happened. Subsequent INSERT/SEARCH calls skip the scan.
     populated: std::sync::atomic::AtomicBool,
@@ -122,7 +116,7 @@ pub struct TurboCollectionState {
     /// the active `StorageLayout` opts out of snapshot files
     /// (`Minimal` / embedded). When `Some`, the checkpoint cycle dumps
     /// here and boot prefers loading from here over rebuilding from
-    /// the extent.
+    /// the stored vectors.
     snapshot_path: Mutex<Option<PathBuf>>,
     /// Async-barrier handle for the most-recently-spawned snapshot
     /// dump worker (#674). The next checkpoint cycle joins the
@@ -132,17 +126,12 @@ pub struct TurboCollectionState {
 }
 
 impl TurboCollectionState {
-    pub fn new(dim: usize, metric: DistanceMetric, pager: Option<&Arc<Pager>>) -> Self {
+    pub fn new(dim: usize, metric: DistanceMetric) -> Self {
         let index = TurboQuantIndex::new(dim, TURBO_CODEC_SEED);
-        let extent = pager
-            .and_then(|p| TurboExtent::new(Arc::clone(p)).ok())
-            .map(Some)
-            .unwrap_or(None);
         Self {
             dim,
             metric,
             index: RwLock::new(index),
-            extent: Mutex::new(extent),
             populated: std::sync::atomic::AtomicBool::new(false),
             ready: std::sync::atomic::AtomicBool::new(false),
             ready_signal: Arc::new((Mutex::new(false), Condvar::new())),

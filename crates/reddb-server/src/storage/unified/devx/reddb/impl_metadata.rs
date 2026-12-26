@@ -53,20 +53,43 @@ impl RedDB {
     fn load_internal_physical_metadata(
         &self,
     ) -> Result<Option<PhysicalMetadataFile>, Box<dyn std::error::Error>> {
-        let Some(value) = self.store.try_get_storage_metadata(PHYSICAL_METADATA_KEY)? else {
-            return Ok(None);
-        };
-        let Value::Text(document) = value else {
-            return Err(std::io::Error::new(
+        self.internal_metadata_document()?
+            .map(|document| Self::parse_internal_metadata(&document))
+            .transpose()
+    }
+
+    pub(super) fn internal_metadata_document(
+        &self,
+    ) -> Result<Option<Arc<str>>, Box<dyn std::error::Error>> {
+        match self.store.try_get_storage_metadata(PHYSICAL_METADATA_KEY)? {
+            None => Ok(None),
+            Some(Value::Text(document)) => Ok(Some(document)),
+            Some(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid internal physical metadata record",
             )
-            .into());
-        };
-        Ok(Some(PhysicalMetadataFile::from_document_json(
-            &document,
+            .into()),
+        }
+    }
+
+    pub(super) fn parse_internal_metadata(
+        document: &str,
+    ) -> Result<PhysicalMetadataFile, Box<dyn std::error::Error>> {
+        Ok(PhysicalMetadataFile::from_document_json(
+            document,
             "invalid internal physical metadata record",
-        )?))
+        )?)
+    }
+
+    pub(super) fn native_header_is_ahead(
+        header: Option<PhysicalFileHeader>,
+        metadata: &PhysicalMetadataFile,
+    ) -> bool {
+        header.is_some_and(|header| {
+            Self::repair_policy_for_inspection(&Self::inspect_native_header_against_metadata(
+                header, metadata,
+            )) == NativeHeaderRepairPolicy::NativeAheadOfMetadata
+        })
     }
 
     fn has_legacy_metadata_sidecars(&self) -> std::io::Result<bool> {
@@ -899,12 +922,7 @@ impl RedDB {
                 // The internal document is authoritative. Only load all native
                 // summaries when their header proves a newer publication needs
                 // reconciliation; ordinary catalog reads need no artifact I/O.
-                let native_ahead = self.store.physical_file_header().is_some_and(|header| {
-                    Self::repair_policy_for_inspection(
-                        &Self::inspect_native_header_against_metadata(header, &metadata),
-                    ) == NativeHeaderRepairPolicy::NativeAheadOfMetadata
-                });
-                if !native_ahead {
+                if !Self::native_header_is_ahead(self.store.physical_file_header(), &metadata) {
                     return Ok(metadata);
                 }
                 Some(metadata)
@@ -1257,17 +1275,20 @@ impl RedDB {
 
     pub(crate) fn reconcile_index_states_with_native_artifacts(
         &self,
-        mut indexes: Vec<PhysicalIndexState>,
+        indexes: Vec<PhysicalIndexState>,
     ) -> Vec<PhysicalIndexState> {
-        let native_state = self.native_physical_state();
+        Self::reconcile_index_states(indexes, self.native_physical_state().as_ref())
+    }
+
+    pub(super) fn reconcile_index_states(
+        mut indexes: Vec<PhysicalIndexState>,
+        native_state: Option<&NativePhysicalState>,
+    ) -> Vec<PhysicalIndexState> {
         let native_artifacts = native_state
-            .as_ref()
             .and_then(|state| state.registry.as_ref())
             .map(|registry| registry.vector_artifacts.as_slice())
             .unwrap_or_default();
-        let artifact_pages = native_state
-            .as_ref()
-            .and_then(|state| state.vector_artifact_pages.as_ref());
+        let artifact_pages = native_state.and_then(|state| state.vector_artifact_pages.as_ref());
         for index in &mut indexes {
             let Some(collection) = index.collection.as_deref() else {
                 continue;

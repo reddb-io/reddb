@@ -583,7 +583,7 @@ impl RedDBRuntime {
 
     /// Run a statement in the scope that its `WITHIN` prefix names, for this
     /// call only. `run` gets the statement without the prefix.
-    fn in_statement_scope<T>(
+    pub(crate) fn in_statement_scope<T>(
         &self,
         query: &str,
         run: impl FnOnce(&str) -> RedDBResult<T>,
@@ -1194,7 +1194,7 @@ impl RedDBRuntime {
         let query_audit_plan = query_audit_plan(&expr);
 
         let query_audit_started = std::time::Instant::now();
-        let _lock_guard = match frame.prepare_dispatch(self, query, &expr) {
+        let mut guards = match frame.prepare_dispatch(self, query, &expr) {
             Ok(super::statement_frame::DispatchPreparation::Proceed(guard)) => guard,
             Ok(super::statement_frame::DispatchPreparation::ShortCircuit(result)) => {
                 if let Some(plan) = &query_audit_plan {
@@ -1591,7 +1591,9 @@ impl RedDBRuntime {
                 self.execute_drop_collection(query, drop_collection)
             }
             QueryExpr::Truncate(ref truncate) => self.execute_truncate(query, truncate),
-            QueryExpr::AlterTable(ref alter) => self.execute_alter_table(query, alter),
+            QueryExpr::AlterTable(ref alter) => {
+                self.execute_alter_table(query, alter, guards.take_lock())
+            }
             QueryExpr::CreateVcsRef(ref create) => self.execute_create_vcs_ref(query, create),
             QueryExpr::DropVcsRef(ref drop_ref) => self.execute_drop_vcs_ref(query, drop_ref),
             QueryExpr::ForkStore(ref fork) => self.execute_fork_store(query, fork),
@@ -1675,20 +1677,9 @@ impl RedDBRuntime {
                     super::control_events_retention::parse_retention(&raw)
                         .map_err(RedDBError::Query)?;
                 }
-                let parsed_live_durability = if key == "durability.mode" {
-                    let raw = match value {
-                        Value::Text(text) => text.to_string(),
-                        other => other.to_string(),
-                    };
-                    let parsed = crate::api::DurabilityMode::parse_spec(&raw).ok_or_else(|| {
-                        RedDBError::Query(format!(
-                            "invalid durability.mode '{raw}': expected strict, sync, async, everysec, or async_window(<ms>)"
-                        ))
-                    })?;
-                    Some(parsed)
-                } else {
-                    None
-                };
+                let durability = (key == super::durability_setting::SETTING)
+                    .then(|| super::durability_setting::parse(value))
+                    .transpose()?;
                 let parsed_admission_reserve = if key
                     == crate::transport::execution_admission::ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY
                 {
@@ -1749,6 +1740,8 @@ impl RedDBRuntime {
                     Err(err) => Err(err),
                     Ok(()) => {
                         self.check_config_write_privilege(key)?;
+                        crate::auth::enforcement_mode::check_setting(key)
+                            .map_err(RedDBError::Query)?;
                         self.check_backup_setting(key, value)?;
                         let store = self.inner.db.snapshot().store();
                         self.change_setting(key, &json_val)?;
@@ -1760,10 +1753,8 @@ impl RedDBRuntime {
                         if control_events_retention {
                             self.apply_control_events_retention()?;
                         }
-                        if let Some((mode, window_ms)) = parsed_live_durability {
-                            store
-                                .set_live_durability(mode, window_ms)
-                                .map_err(RedDBError::from)?;
+                        if let Some(mode) = durability {
+                            self.use_durability(mode)?;
                         }
                         if let Some((is_analytics_max, val)) = parsed_admission_reserve {
                             let admission = self.execution_admission();
@@ -2164,11 +2155,7 @@ impl RedDBRuntime {
                             });
                         let had_writes = has_vault_writes || has_store_writes;
                         let store = self.inner.db.snapshot().store();
-                        let has_graph_contracts = self
-                            .db()
-                            .collection_contracts()
-                            .iter()
-                            .any(|contract| contract.graph_contract.is_some());
+                        let has_graph_contracts = self.db().has_graph_rules();
                         let has_foreign_keys = self.db().has_foreign_keys(None);
                         // A COMMIT that fails undoes its updates while it holds the
                         // keys and the store lock.
@@ -2244,7 +2231,10 @@ impl RedDBRuntime {
                                 undo?;
                                 return Err(err);
                             }
-                            if let Err(err) = self.prepare_pending_vault_writes(conn_id, ctx) {
+                            if let Err(err) = self
+                                .prepare_pending_vault_writes(conn_id, ctx)
+                                .and_then(|()| self.restore_pending_write_stamps(conn_id))
+                            {
                                 drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
                                 self.revive_pending_tombstones(conn_id);
@@ -2256,7 +2246,6 @@ impl RedDBRuntime {
                                 undo?;
                                 return Err(err);
                             }
-                            self.restore_pending_write_stamps(conn_id);
                             if let Err(err) = self.flush_pending_store_wal_actions(conn_id) {
                                 drop(publication);
                                 let undo = self.revive_pending_versioned_updates(conn_id);
@@ -3434,12 +3423,10 @@ impl RedDBRuntime {
                 );
             }
         }
-        let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
-        let Some(found) = snapshot.collections.iter().find(|c| c.name == name) else {
+        let Some(mut actual_model) = self.inner.db.snapshot().collection_model(name) else {
             return Ok(());
         };
-        let mut actual_model = found.declared_model.unwrap_or(found.model);
-        if found.declared_model.is_none() && actual_model != expected_model {
+        if actual_model != expected_model {
             // Another client may just be creating it, with the store lock.
             let store = self.inner.db.snapshot().store();
             let _created = (!publication_fence::held_by_current_thread())
@@ -4612,7 +4599,7 @@ impl RedDBRuntime {
         let mut reverted = 0usize;
         let store = self.db().store();
         for candidate in candidates {
-            let (collection, old_id, new_id, xid, previous_xmax) = &candidate;
+            let (collection, old_id, new_id, xid, previous_xmax, _) = &candidate;
             let topology_lock = self.index_store_ref().collection_topology_lock(collection);
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(

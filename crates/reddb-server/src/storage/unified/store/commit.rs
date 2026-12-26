@@ -1195,7 +1195,7 @@ impl StoreCommitCoordinator {
             0
         }));
 
-        let mut effective_config = config;
+        let mut effective_config = Self::synced_options(mode, config);
         if effective_config.window_ms == 0 {
             if let Some(ms) = fs_recommended_window_ms {
                 effective_config.window_ms = ms;
@@ -1810,6 +1810,19 @@ impl StoreCommitCoordinator {
         let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
         std::fs::File::open(&self.wal_path)?.read_exact(&mut header)?;
         Ok(reddb_file::decode_wal_file_header(&header)?.version)
+    }
+
+    /// The options for commits that wait for the disk. After a start with
+    /// `Async`, `window_ms` says how long rows may stay in memory. A commit that
+    /// waits, after `SET CONFIG durability.mode = 'sync'`, must not wait that long.
+    fn synced_options(
+        start: DurabilityMode,
+        mut options: crate::api::GroupCommitOptions,
+    ) -> crate::api::GroupCommitOptions {
+        if matches!(start, DurabilityMode::Async) {
+            options.window_ms = 0;
+        }
+        options
     }
 
     /// Resolve the effective group-commit window from the configured
@@ -3988,6 +4001,14 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
+    /// The failed write that refuses every later one. Doesn't wait: a lane
+    /// that is busy right now can still write.
+    fn write_failure(&self) -> Option<String> {
+        self.lanes
+            .iter()
+            .find_map(|lane| lane.state.0.try_lock()?.last_error.clone())
+    }
+
     fn check_write_error(&self) -> io::Result<()> {
         for lane in &self.lanes {
             if let Some(error) = &lane.state.0.lock().last_error {
@@ -4888,6 +4909,23 @@ impl UnifiedStore {
         self.commit.as_ref().map_or(0, |c| c.wal_lane_count())
     }
 
+    /// Why writes are refused until the database is opened again. Takes no
+    /// lock that a statement or a checkpoint holds for long.
+    pub(crate) fn write_failure(&self) -> Option<String> {
+        let pages = self.ensure_pager_writeback_available().err();
+        pages.map(|error| error.to_string()).or_else(|| {
+            self.commit
+                .as_ref()
+                .and_then(|commit| commit.write_failure())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_writes_for_test(&self, error: &str) {
+        let commit = self.commit.as_ref().expect("a database with a log");
+        commit.primary().state.0.lock().last_error = Some(error.into());
+    }
+
     /// Active durability mode for this store (reflects live `SET CONFIG durability.mode`
     /// updates on paged stores, falling back to boot config for embedded/in-memory stores).
     pub fn effective_durability_mode(&self) -> DurabilityMode {
@@ -5076,6 +5114,14 @@ impl UnifiedStore {
         self.embedded_commit_session
             .get()
             .map_or(0, |s| s.wal_flush_count())
+    }
+
+    /// Nothing reaches the disk while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn test_hold_wal(&self) -> impl Sized + '_ {
+        let commit = self.commit.as_ref();
+        let commit = commit.expect("fixture requires an external WAL");
+        commit.primary().wal.lock()
     }
 
     #[cfg(test)]
@@ -5885,7 +5931,10 @@ impl UnifiedStore {
         let session = self
             .embedded_commit_session
             .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-        let options = self.config.group_commit;
+        let options = StoreCommitCoordinator::synced_options(
+            self.config.durability_mode,
+            self.config.group_commit,
+        );
         let grouped = self.effective_durability_mode() == DurabilityMode::WalDurableGrouped;
         let window = if grouped {
             StoreCommitCoordinator::resolve_window(&options)

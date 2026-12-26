@@ -7,8 +7,11 @@ use crate::application::entity::{
     AppliedEntityMutation, CreateDocumentInput, CreateKvInput, CreateTimeSeriesPointInput,
     RowUpdateColumnRule, RowUpdateContractPlan,
 };
+use crate::application::patch_payload::{
+    check_patch_of_a_row, document_fields, lifetime_orders, no_lifetime,
+};
 use crate::application::ttl_payload::{
-    normalize_ttl_patch_operations, parse_top_level_ttl_metadata_entries,
+    normalize_ttl_patch_operations, parse_lifetime_orders, parse_top_level_ttl_metadata_entries,
 };
 use crate::json::{to_vec as json_to_vec, Value as JsonValue};
 use crate::runtime::insert_table_lock::{is_unexplained, InsertTableLock};
@@ -504,24 +507,6 @@ fn replace_document_row_body(
     Ok(())
 }
 
-pub(crate) fn document_merge_patch_payload(payload: &JsonValue) -> std::borrow::Cow<'_, JsonValue> {
-    use std::borrow::Cow;
-    if let JsonValue::Object(object) = payload {
-        if object.len() == 1 {
-            if let Some(body) = object.get("body") {
-                return Cow::Borrowed(body);
-            }
-        }
-        // `fields` holds the fields to change. It is no field of its own.
-        if matches!(object.get("fields"), Some(JsonValue::Object(_))) {
-            let mut rest = object.clone();
-            rest.remove("fields");
-            return Cow::Owned(JsonValue::Object(rest));
-        }
-    }
-    Cow::Borrowed(payload)
-}
-
 fn apply_document_json_merge_patch(body: &mut JsonValue, patch: &JsonValue) -> RedDBResult<()> {
     if !matches!(patch, JsonValue::Object(_)) {
         *body = patch.clone();
@@ -648,6 +633,8 @@ impl RedDBRuntime {
         let mut context_index_dirty = false;
         let mut graph_node_type: Option<String> = None;
         let mut graph_edge_weight: Option<f32> = None;
+        // The names in a document that set its lifetime. The others are fields.
+        let mut document_orders = None;
 
         let row_contract_timestamps = db
             .collection_contract(&collection)
@@ -685,6 +672,10 @@ impl RedDBRuntime {
                 let mut document_body_ops = Vec::new();
                 let mut document_body_replace: Option<JsonValue> = None;
                 let has_patch_operations = !operations.is_empty();
+                // Beside `operations` a document takes no fields either.
+                if !is_document_collection || has_patch_operations {
+                    check_patch_of_a_row(&payload)?;
+                }
 
                 for mut op in operations {
                     // `/fields/body` is the document, as `/body` is.
@@ -791,10 +782,12 @@ impl RedDBRuntime {
                 if is_document_collection && !has_patch_operations {
                     let mut body = document_body_from_row(row)?;
                     let previous_body = body.clone();
+                    let orders = lifetime_orders(&payload, &body);
                     apply_document_json_merge_patch(
                         &mut body,
-                        &document_merge_patch_payload(&payload),
+                        &document_fields(&payload, &orders),
                     )?;
+                    document_orders = Some(orders);
                     if body != previous_body {
                         context_index_dirty = true;
                         replace_document_row_body(
@@ -944,6 +937,7 @@ impl RedDBRuntime {
                 }
             }
             crate::storage::EntityData::Node(node) => {
+                check_patch_of_a_row(&payload)?;
                 let mut field_ops = Vec::new();
                 let mut metadata_ops = Vec::new();
                 let mut node_type_ops = Vec::new();
@@ -1044,6 +1038,7 @@ impl RedDBRuntime {
                 }
             }
             crate::storage::EntityData::Edge(edge) => {
+                check_patch_of_a_row(&payload)?;
                 let mut field_ops = Vec::new();
                 let mut metadata_ops = Vec::new();
                 let mut weight_ops = Vec::new();
@@ -1145,6 +1140,7 @@ impl RedDBRuntime {
                 }
             }
             crate::storage::EntityData::Vector(vector) => {
+                check_patch_of_a_row(&payload)?;
                 let mut field_ops = Vec::new();
                 let mut metadata_ops = Vec::new();
 
@@ -1202,9 +1198,20 @@ impl RedDBRuntime {
                     .and_then(crate::json::Value::as_object)
                 {
                     context_index_dirty = true;
-                    if let Some(content) =
-                        fields.get("content").and_then(crate::json::Value::as_str)
+                    if let Some(name) = fields
+                        .keys()
+                        .find(|name| !matches!(name.as_str(), "content" | "dense"))
                     {
+                        return Err(crate::RedDBError::Query(format!(
+                            "unknown field '{name}' of a vector: 'fields' can have 'content' and 'dense'"
+                        )));
+                    }
+                    if let Some(content) = fields.get("content") {
+                        let Some(content) = content.as_str() else {
+                            return Err(crate::RedDBError::Query(
+                                "field 'content' must be a text".to_string(),
+                            ));
+                        };
                         vector.content = Some(content.to_string());
                     }
                     if let Some(dense) = fields.get("dense") {
@@ -1272,7 +1279,11 @@ impl RedDBRuntime {
             metadata_changed = true;
         }
 
-        for (key, value) in parse_top_level_ttl_metadata_entries(&payload)? {
+        let lifetime = match &document_orders {
+            Some(orders) => parse_lifetime_orders(&payload, orders).map_err(no_lifetime)?,
+            None => parse_top_level_ttl_metadata_entries(&payload)?,
+        };
+        for (key, value) in lifetime {
             let patch_metadata = patch_metadata
                 .get_or_insert_with(|| store.get_metadata(&collection, id).unwrap_or_default());
             if matches!(value, crate::storage::unified::MetadataValue::Null) {
@@ -1801,6 +1812,7 @@ impl RedDBRuntime {
                         item.entity.id,
                         item.entity.xmin,
                         previous_xmax,
+                        crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&old_version, epoch),
                     );
                 }
             } else {
@@ -2891,32 +2903,9 @@ impl RuntimeEntityPort for RedDBRuntime {
                 // own.
                 state.ensure_populated(&db.store(), &input.collection)?;
                 // Issue #694 — named crash boundaries for #673.
-                use crate::runtime::turbo_crash_inject::{fire, injected_io_error, InjectionPoint};
+                use crate::runtime::turbo_crash_inject::{fire, InjectionPoint};
                 fire(InjectionPoint::BeforeIndexCommit);
-                let mut index = state.index.write();
-                index.insert_slice(id, &dense);
-                // Mirror the encoded codes into the per-collection
-                // TurboExtent when one is available. The bytes are the
-                // 4-bit-packed code groups (`n_byte_groups`) plus the
-                // little-endian L2 norm — same shape `BlockedCodeStorage`
-                // appends in-memory. The extent is derived state: on an
-                // uncertain append, discard it and recover from the entity.
-                fire(InjectionPoint::BeforeExtentFsync);
-                let mut extent_guard = state.extent.lock();
-                if let Some(extent) = extent_guard.as_mut() {
-                    let packed = index.encode_for_extent(&dense);
-                    let extent_result = injected_io_error(InjectionPoint::BeforeExtentFsync)
-                        .map_or_else(|| extent.append(&packed), |error| Err(error.into()));
-                    if let Err(error) = extent_result {
-                        *extent_guard = None;
-                        return Err(match error {
-                            crate::storage::engine::pager::PagerError::Io(error) => error.into(),
-                            error => crate::RedDBError::Internal(format!(
-                                "vector.turbo extent append failed: {error}"
-                            )),
-                        });
-                    }
-                }
+                state.index.write().insert_slice(id, &dense);
             }
             self.announce_new_row(&input.collection, "vector", id, records)?;
             Ok(CreateEntityOutput {

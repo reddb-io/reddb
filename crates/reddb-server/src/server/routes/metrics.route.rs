@@ -2,7 +2,7 @@ use crate::server::route_catalog::{
     RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteMethod,
     RouteMiddleware, RouteRegistry, RouteRequest, RouteStability,
 };
-use crate::server::routes::common::{METRICS_SURFACES, STANDARD_MIDDLEWARE};
+use crate::server::routes::common::{METRICS_SURFACES, PUBLIC_SURFACES, STANDARD_MIDDLEWARE};
 use crate::server::*;
 
 const OPS_READ_CLUSTER_MIDDLEWARE: &[RouteMiddleware] = &[
@@ -26,7 +26,9 @@ const PROM_COMPAT: RouteGroupDefaults = RouteGroupDefaults {
     family: "prometheus",
     audience: RouteAudience::CompatibilityAdapter,
     auth: RouteAuth::UserRequired,
-    surfaces: METRICS_SURFACES,
+    // Not on the metrics address: it is open to more machines than the main
+    // one, and these routes read and store samples.
+    surfaces: PUBLIC_SURFACES,
     stability: RouteStability::Compatibility,
     middlewares: STANDARD_MIDDLEWARE,
 };
@@ -117,7 +119,7 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // declared route always has a live handler behind it.
 
 fn metrics_scrape(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_metrics())
+    Some(server.metrics_for_probe(crate::runtime::probe_answers::METRICS_WAIT))
 }
 
 fn prometheus_query_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

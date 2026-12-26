@@ -79,6 +79,23 @@ original `DECIMAL` when you need exact decimal arithmetic. A `FLOAT` can
 round other values. A direct copy to an `INT` column accepts `20.0000`
 and rejects `1.5000`.
 
+### Copying the rows of a table
+
+`INSERT INTO ... SELECT` gives the values to the target by position. `SELECT *`
+from a table stands for its declared columns, in the order of `CREATE TABLE`:
+
+```sql
+CREATE TABLE people (name TEXT, city TEXT);
+INSERT INTO people (name, city) VALUES ('Ada', 'London');
+CREATE TABLE people_copy (name TEXT, city TEXT, note TEXT);
+INSERT INTO people_copy SELECT * FROM people;
+```
+
+Columns of the target that the `SELECT` has no value for, such as `note`, get
+their default. Name the columns in the `SELECT` when the source is a `JOIN`, a
+`UNION` or a collection without declared columns, such as documents, and when
+rows have fields that the table does not declare.
+
 ### Multiple Rows
 
 ```sql
@@ -351,7 +368,7 @@ INSERT INTO logs (message) VALUES ($1)
 ```
 
 > [!TIP]
-> Prefer `WITH TTL` and `WITH EXPIRES AT` over setting `_ttl` or `_ttl_ms` as column values. The `WITH` syntax is clearer, validated at parse time, and keeps expiration concerns separate from your data fields.
+> Prefer `WITH TTL` and `WITH EXPIRES AT` over setting `_ttl` or `_ttl_ms` as column values. The `WITH` syntax is clearer, validated at parse time, and keeps expiration concerns separate from your data fields. If the table declares a column with one of these names, the value is stored in that column and sets no lifetime.
 
 ## Response
 

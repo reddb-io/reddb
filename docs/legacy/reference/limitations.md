@@ -76,17 +76,12 @@ DELETE FROM orders WHERE id IN (2, 3);
   ignored completely.
 
   Two settings never come from the file: set the durability mode with `REDDB_DURABILITY`, and
-  the limit for slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`. `SHOW CONFIG` shows the stored
-  value, which the server doesn't use for these two.
-- **On a server with policies, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
-  `RED_ADMIN_TOKEN` is set,** even with the right token. A database that
-  you created with `red bootstrap` already has a policy. In this state, policies can't be
-  changed over HTTP either. Change them with SQL, or start the server without
-  `RED_ADMIN_TOKEN`.
-
-  If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset. Read these
-  addresses with the login or an API key of an administrator without a tenant.
-  [Example for Prometheus](../operations/monitoring.md#prometheus-with-a-login).
+  the limit for slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`. For the slow queries,
+  `SHOW CONFIG` shows the stored value, which the server doesn't use.
+- **On a server that requires a login and has policies, policies can't be changed over HTTP if
+  `RED_ADMIN_TOKEN` is set.** `/admin/policies` then asks for that token, but a change also needs
+  the right of a user. Change them with SQL, or start the server without `RED_ADMIN_TOKEN`.
+  A database that you created with `red bootstrap` already has a policy.
 - **`AS OF` works only in a `SELECT` that reads one table directly.** In a subquery, a `WITH`
   query, a `UNION`, a view, `CREATE TABLE ... AS SELECT` or `INSERT INTO ... SELECT` it is an
   error, and nothing changes. In a `JOIN` it is a syntax error. Read the old values first, and
@@ -103,26 +98,6 @@ DELETE FROM orders WHERE id IN (2, 3);
   with it can lose its fraction.** There is no error. With `n` = 5, `n / two` is 2 instead
   of 2.5, also in `WHERE` and `UPDATE ... SET`. Write `n / CAST(two AS FLOAT)`. A
   parameter `2.0` keeps its type.
-- **A switch to `sync` with `SET CONFIG durability.mode` is lost at a restart, and a
-  crash can then lose confirmed rows.**
-  This happens if the server starts with `REDDB_DURABILITY=async_window(1000)` or
-  `async`. After the restart it uses that mode again, but `SHOW CONFIG durability.mode`
-  still shows `sync`. In our test with `async_window(1000)`, a killed server lost all 40
-  rows that it had just confirmed. With `async`, rows can be lost too.
-
-  **To change the mode for good, change `REDDB_DURABILITY` and restart the server.**
-  Without this variable, the server starts with `sync`, which is safe.
-
-  | Way to set the mode | Result |
-  |---|---|
-  | `REDDB_DURABILITY` | works at every start |
-  | `SET CONFIG durability.mode` | lasts only until the next restart |
-  | `PUT /config/durability.mode` | no effect, although the answer is `200` |
-  | `durability.mode` in the configuration file | no effect |
-  | `REDDB_DURABILITY_MODE` | no effect |
-
-  `SHOW CONFIG` shows the saved value, not the active mode. The option of a table,
-  `WITH (durability = '...')`, is separate.
 - **A database created by a single server can't be started as a primary.** With
   `--role primary`, the start stops with
   `Invalid database: prepared disk-resident database requires a disk-resident writer`. This
@@ -493,12 +468,10 @@ DELETE FROM orders WHERE id IN (2, 3);
   Write the new values once again, for example with `UPDATE docs SET note = 'b' WHERE id = 1`.
   Then remove the second object with a [`PATCH`](../data-models/documents.md#updating-documents):
   `{"operations": [{"op": "unset", "path": "/body/body"}]}`.
-- **`SELECT *` can leave out a column that only some rows have.** There is no error. RedDB
-  takes the list of columns from a few rows of the answer. If none of them has a value for a
-  column, the whole answer leaves it out. This happens with documents that have different
-  fields, and with tables after `ADD COLUMN`, because older rows have no value there. Name the
-  columns instead: `SELECT id, phone FROM users`. For documents, the complete document is
-  still in the `body` field of the answer.
+- **`SELECT *` leaves out a column that no row of the answer has.** This happens with
+  documents that have different fields, and with tables after `ADD COLUMN`, because older rows
+  have no value there. If one row of the answer has the column, it is in the list. For the
+  same columns in every answer, name them: `SELECT id, phone FROM users`.
 - **`<>` and `NOT` also match rows whose own value is `NULL`.** `tag <> 'a'`,
   `NOT (tag = 'a')`, `tag NOT IN ('a')` and `tag NOT LIKE 'a%'` include the rows without a
   `tag`. Standard SQL leaves them out. To leave them out, add `AND tag IS NOT NULL`. A row
@@ -513,29 +486,23 @@ DELETE FROM orders WHERE id IN (2, 3);
   instead. If you already renamed `a` to `b`, copy the values:
   `UPDATE t SET b = a WHERE b IS NULL AND a IS NOT NULL`. This also fills rows
   whose `b` was set to `NULL` after the rename.
-- **`ALTER TABLE ... DROP COLUMN` does not remove the values.** The existing rows keep them,
-  and everyone who may read the table can still see them with `SELECT *` or by the old name.
-  `VACUUM`, `VACUUM FULL`, a restart and `red compact` don't change that. A new column with
-  the same name shows the old values again.
-
-  To hide the values from queries, empty the column too. This also works if you dropped it
-  long ago:
+- **`ALTER TABLE ... DROP COLUMN` keeps the values in some tables.** In an ordinary table,
+  queries no longer show them. The rows keep their values in a
+  document collection, in a hypertable, in a table with signed rows and in a table with
+  `VERSIONED = true`. To hide them in a table with `VERSIONED = true`, empty the column
+  too:
 
   ```sql
   UPDATE users SET phone = NULL;
   ALTER TABLE users DROP COLUMN phone;
   ```
 
-  After the `UPDATE`, queries no longer show the values. **Old values can stay in the
-  database file, also after `red compact`, and we have no tested way to remove them
-  from it yet.** Treat the data folder as still containing them. Two other places also
-  keep them:
-  - **Backups** from before. Delete those yourself.
-  - **A table with `VERSIONED = true`.** `AS OF` still shows the old values, and they stay in
-    the file, also after `VACUUM FULL` and `red compact`. To hide them from `AS OF`, run
-    `ALTER TABLE users SET VERSIONED = false` before the steps above. `AS OF` then gives an
-    error for this table. **This doesn't delete the history: if you turn `VERSIONED` on again,
-    `AS OF` can show the old values again.** We have no tested way to delete them.
+  `AS OF` still shows the old values. To hide them there as well, run
+  `ALTER TABLE users SET VERSIONED = false` before `DROP COLUMN`. `AS OF` then gives an
+  error for this table.
+
+  **Old values can stay in the database file, also after `red compact`, and we have no
+  tested way to remove them from it yet.** Backups from before keep them too.
 - The SQL planner does not yet support arbitrary subqueries
   (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are
   partial).

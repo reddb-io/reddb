@@ -351,6 +351,12 @@ Document patch (`/entities/{rid}`) targets the row fields and the document
 body (`/body/...`); intermediate objects are created on missing nested paths,
 and `unset` of a missing path is a no-op success.
 
+Without `operations`, the fields to change stand in `fields`:
+`{"fields": {"name": "Ana"}, "ttl": "30m"}`. For a row, node, edge, vector or key,
+any other name beside `fields`, `metadata`, `operations`, `dry_run` and the names for the
+[lifetime](#ttl-over-http) is refused, and nothing changes. The fields of a document can
+also stand directly in the payload: `{"name": "Ana"}`.
+
 KV patch (`/kvs/{key}`) requires the stored value to be a JSON object or array
 (or a `Value::Json` blob produced by `PUT /kvs/{key}` with an object/array
 `value`). Scalar KV values (integer, boolean, text, null) reject nested
@@ -393,6 +399,19 @@ For entity writes, use top-level control fields:
 - `ttl`: relative duration such as `60`, `"60s"`, `"5m"`, `"250ms"`
 - `ttl_ms`: relative duration in milliseconds
 - `expires_at`: absolute expiration in Unix epoch milliseconds
+
+They work the same way beside `body` when you create or replace a document, and beside
+`value` when you write a key. Except for `metadata` beside `body` and `tags` beside `value`,
+any other name there is refused.
+
+A document can also have fields with these names. A `PATCH` of a document reads such a name
+as a field if the document has it and the payload changes other fields too. So you can send
+back the fields of a document as you read them. To store a field with such a name in every case, write it
+inside `body`:
+
+```json
+{ "body": { "ttl": "gold" } }
+```
 
 Examples:
 

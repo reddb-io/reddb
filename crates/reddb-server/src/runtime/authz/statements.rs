@@ -1708,6 +1708,47 @@ mod b178_tests {
     }
 
     #[test]
+    fn a_grant_on_a_view_follows_a_denial_under_either_name() {
+        let all = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        let (rt, store) = setup(all);
+        let grant = |what: &str| {
+            let sql = format!("GRANT SELECT ON {what} TO acme.ann");
+            run(&rt, tenant_admin(), Role::Admin, &sql).is_ok()
+        };
+        for (resource, users, schema) in [
+            ("table:red.users", false, false),
+            ("table:__red_schema_users", false, false),
+            ("table:red.*", false, false),
+            ("table:__red_schema_*", false, false),
+            ("column:red.users.role", false, false),
+            ("column:__red_schema_users.role", false, false),
+            ("table:red.queues", true, false),
+            ("table:b178_other", true, true),
+        ] {
+            let denial = format!(
+                r#"{all},{{"effect":"deny","actions":["select"],"resources":["{resource}"]}}"#
+            );
+            put(&store, "boss", &denial);
+            for name in ["red.users", "RED.USERS", "__red_schema_users"] {
+                let what = format!("TABLE {name}");
+                assert_eq!(grant(&what), users, "{resource}: {name}");
+            }
+            assert_eq!(grant("SCHEMA red"), schema, "{resource}");
+        }
+        for (resource, users) in [
+            ("table:red.users", true),
+            ("table:__red_schema_users", true),
+            ("table:red.queues", false),
+        ] {
+            let own =
+                format!(r#"{{"effect":"allow","actions":["select"],"resources":["{resource}"]}}"#);
+            put(&store, "boss", &own);
+            assert_eq!(grant("TABLE red.users"), users, "{resource}");
+            assert!(!grant("SCHEMA red"), "{resource}");
+        }
+    }
+
+    #[test]
     fn b178_public_grants_are_revoked_by_their_own_tenant() {
         let (rt, _) = setup(r#"{"effect":"allow","actions":["select"],"resources":["table:*"]}"#);
         let root = || (user("root"), None);

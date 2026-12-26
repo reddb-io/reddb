@@ -669,6 +669,17 @@ fn check_system_catalog_access(collection: &str, write: bool) -> Result<(), Stri
     ))
 }
 
+/// Lists that the server stores and that hold the names of other collections.
+const NAME_LISTS: [&str; 3] = [
+    "red.index.registry",
+    "red.queue.meta",
+    "red.timeseries.meta",
+];
+/// The statistics of `ANALYZE`: values of every column.
+pub(in crate::runtime) const VALUE_LIST: &str = "red.query.stats_catalog";
+/// The metrics and the tags of all time series.
+const SERIES_LISTS: [&str; 2] = ["red.timeseries.series", "red.timeseries.tag_index"];
+
 /// Refuse `what` to a request without a login on a server whose login is on.
 /// The server and its embedder have no login either and may do anything.
 fn check_login(what: &str) -> RedDBResult<()> {
@@ -1229,6 +1240,8 @@ impl RedDBRuntime {
         if !crate::runtime::impl_kv::is_red_config_name(collection) {
             check_system_catalog_access(collection, action != reddb_rql::ast::PolicyAction::Select)
                 .map_err(RedDBError::Query)?;
+            self.check_stored_lists(collection)
+                .map_err(RedDBError::Query)?;
         }
         self.check_view_tenant(&[collection])
             .map_err(RedDBError::Query)?;
@@ -1280,6 +1293,66 @@ impl RedDBRuntime {
                 .map_err(RedDBError::Query)?;
         }
         Ok(())
+    }
+
+    /// Refuse the lists that hold names or values out of other collections to a
+    /// caller who may not read all of those.
+    pub(in crate::runtime) fn check_stored_lists(&self, name: &str) -> Result<(), String> {
+        let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
+        let is_name = |list: &&str| list.eq_ignore_ascii_case(name);
+        let mut lists = NAME_LISTS.iter().chain(&SERIES_LISTS).chain([&VALUE_LIST]);
+        if lists.any(|list| is_name(list)) && self.closed_stored_lists().iter().any(is_name) {
+            return Err(format!(
+                "permission denied: `{name}` shows names or values of many collections, and you may not read all of them"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The lists that [`Self::check_stored_lists`] refuses to the caller.
+    pub(in crate::runtime) fn closed_stored_lists(&self) -> Vec<&'static str> {
+        if current_auth_identity().is_none() {
+            return Vec::new();
+        }
+        let db = self.inner.db.snapshot();
+        let is_series = |name: &str| {
+            db.collection_contract_arc(name).is_some_and(|contract| {
+                matches!(
+                    contract.declared_model,
+                    crate::catalog::CollectionModel::TimeSeries(_)
+                )
+            })
+        };
+        let (mut names, mut values, mut series) = (false, false, false);
+        for collection in &db.store().list_collections() {
+            if crate::runtime::impl_ddl::is_system_schema_name(collection) {
+                continue;
+            }
+            let closed = self
+                .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
+                .is_err();
+            let part = closed
+                || crate::runtime::rls_injection::rls_is_enabled(self, collection)
+                || self.masking_plan_for_caller(collection).is_some()
+                || self.denied_columns(collection).is_some();
+            names |= closed;
+            values |= part;
+            series |= part && !series && is_series(collection);
+            if names && series {
+                break;
+            }
+        }
+        let mut lists = Vec::new();
+        if names {
+            lists.extend(NAME_LISTS);
+        }
+        if values {
+            lists.push(VALUE_LIST);
+        }
+        if series {
+            lists.extend(SERIES_LISTS);
+        }
+        lists
     }
 
     /// `GET`, `LIST` and `HISTORY CONFIG` apply `config:read` entry by entry.
@@ -2041,6 +2114,7 @@ impl RedDBRuntime {
                     || (vault_surface && table == "red.vault"))
                 {
                     check_system_catalog_access(table, false)?;
+                    self.check_stored_lists(table)?;
                 }
             }
             let names: Vec<&str> = table_refs
@@ -6001,7 +6075,7 @@ mod b187_tests {
     /// with the rights of the previous owner.
     #[test]
     fn b187_a_replaced_view_never_runs_with_the_previous_owners_rights() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let (runtime, _auth) = seed();
         let create = |tenant: &str, user: &str| {
@@ -6016,14 +6090,22 @@ mod b187_tests {
             .expect("replace");
         };
         create("acme", "ann");
-        let done = AtomicBool::new(false);
+        let (done, refreshed) = (AtomicBool::new(false), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let drop = |tenant: &str, user: &str| {
                     let statement = "DROP MATERIALIZED VIEW b187_race";
                     run(&runtime, Some(tenant), user, statement).expect("drop");
                 };
-                for _ in 0..150 {
+                let began = std::time::Instant::now();
+                // A refresh fails when its turn comes after a drop, by chance
+                // many times in a row.
+                for round in 0.. {
+                    let waits =
+                        refreshed.load(Ordering::Acquire) == 0 && began.elapsed().as_secs() < 60;
+                    if round >= 150 && !waits {
+                        break;
+                    }
                     drop("acme", "ann");
                     create("victim", "vic");
                     drop("victim", "vic");
@@ -6031,9 +6113,9 @@ mod b187_tests {
                 }
                 done.store(true, Ordering::Release);
             });
-            let mut refreshed = 0;
             while !done.load(Ordering::Acquire) {
-                refreshed += usize::from(scheduled_refresh(&runtime, "b187_race").is_ok());
+                let ran = scheduled_refresh(&runtime, "b187_race").is_ok();
+                refreshed.fetch_add(usize::from(ran), Ordering::AcqRel);
                 // Between a drop and the next create there is no view.
                 let Ok(seen) = run(&runtime, None, "root", "SELECT * FROM b187_race") else {
                     continue;
@@ -6043,7 +6125,7 @@ mod b187_tests {
                     assert!(!mixed, "{seen}");
                 }
             }
-            assert!(refreshed > 0, "no refresh ran");
+            assert!(refreshed.load(Ordering::Acquire) > 0, "no refresh ran");
         });
     }
 
@@ -6773,10 +6855,15 @@ mod b196_tests {
             "{seen}"
         );
         let all = ok(&runtime, ROOT, "SHOW STATS b196_src");
+        // The values can come from rows that a row policy hides from anyone.
         assert!(
-            all.contains("MARKACME") && all.contains("row_count") && all.contains("distinct_count"),
+            !all.contains("MARKACME")
+                && all.contains("row_count")
+                && all.contains("distinct_count"),
             "{all}"
         );
+        let plain = ok(&runtime, ROOT, "SHOW STATS b198_masked");
+        assert!(plain.contains("MARKMASK"), "{plain}");
     }
 
     #[test]

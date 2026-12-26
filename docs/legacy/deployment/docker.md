@@ -377,8 +377,8 @@ Separate boot/topology config from runtime config:
 - Runtime config is stored in `red.config` after boot.
 
 Set the durability with `REDDB_DURABILITY`, for example `REDDB_DURABILITY=sync`.
-`REDDB_DURABILITY_MODE` and `durability.mode` in the config file have no effect; see
-[Known Issues](../reference/limitations.md#known-issues).
+`REDDB_DURABILITY_MODE` and `durability.mode` in the config file have no effect. How
+`SET CONFIG` changes it later: [Durability of the server](../getting-started/configuration.md#durability-of-the-server).
 
 For runtime config, env overrides for matrix keys such as
 `REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted.

@@ -68,7 +68,7 @@ class NextVersion(unittest.TestCase):
         gh.write_text(GH, newline="\n")
         gh.chmod(0o755)
         self.env = {**os.environ, "PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"],
-                    "GITHUB_REPOSITORY": "owner/repo", "GH_STATE": str(self.root / "state.json"),
+                    "GITHUB_REPOSITORY": "owner/repo", "GH_TOKEN": "synthetic-workflow-token", "GH_STATE": str(self.root / "state.json"),
                     "RELEASE_WAIT_SECONDS": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         for role in ("AUTHOR", "COMMITTER"):
             self.env.update({f"GIT_{role}_NAME": "test", f"GIT_{role}_EMAIL": "test@example.com"})

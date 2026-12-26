@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise release recovery with isolated git/gh shims; no network or real tags."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ if tool=='git':
  if args[:2]==['tag','-a']:
   state.update(local=True,local_commit=args[-1]);finish()
  if args[0]=='push':
+  state['push_header']=[os.environ.get('GIT_CONFIG_KEY_0'),os.environ.get('GIT_CONFIG_VALUE_0')]
   if state.get('fail_push'):finish(1)
   state.update(remote=True,remote_commit=state['local_commit']);finish()
 if tool=='gh':
@@ -67,6 +69,7 @@ class TagRelease(unittest.TestCase):
             remote_commit="a"*40,local_commit="b"*40,version_commit="d"*40,calls=[])))
         self.env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
                     "GITHUB_REPOSITORY": "owner/repo", "GITHUB_TOKEN": "synthetic-not-a-token",
+                    "GH_TOKEN": "synthetic-workflow-token-" + "x" * 80,
                     "RELEASE_TEST_STATE": str(self.state_path)}
 
     def change(self, **values):
@@ -95,6 +98,19 @@ class TagRelease(unittest.TestCase):
         calls = self.state()["calls"]
         self.assertEqual(sum(c["tool"]=="git" and c["args"][0]=="push" for c in calls),1)
         self.assertFalse(any("--force" in c["args"] or "-f" in c["args"] for c in calls if c["tool"]=="git"))
+
+    def test_the_tag_is_pushed_with_the_workflow_token(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        key, value = self.state()["push_header"]
+        self.assertEqual(key,"http.https://github.com/.extraheader")
+        kind, _, token = value.partition("basic ")
+        self.assertEqual(kind,"AUTHORIZATION: ")
+        self.assertEqual(base64.b64decode(token).decode(),"x-access-token:"+self.env["GH_TOKEN"])
+        self.assertNotIn(token,result.stdout+result.stderr)
+        # Otherwise the action pushes the version PR with the workflow token.
+        workflow = (SCRIPT.parents[1]/".github/workflows/changesets.yml").read_text(encoding="utf-8")
+        self.assertIn("persist-credentials: false",workflow)
 
     def test_the_tag_names_the_commit_that_set_the_version(self):
         result = self.run_script()

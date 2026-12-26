@@ -139,6 +139,17 @@ impl TableMaskingPlan {
         (!plan.columns.is_empty()).then_some(plan)
     }
 
+    /// This plan, and the columns that only `earlier` masks.
+    fn and_also(&self, earlier: &Self) -> Self {
+        let mut plan = self.clone();
+        for (column, function) in &earlier.columns {
+            if self.function_for(column).is_none() {
+                plan.columns.push((column.clone(), function.clone()));
+            }
+        }
+        plan
+    }
+
     pub(super) fn masked_columns(&self) -> impl Iterator<Item = &str> {
         self.columns.iter().map(|(name, _)| name.as_str())
     }
@@ -490,6 +501,34 @@ impl ActiveMaskingGuard {
             previous_scope,
         }
     }
+
+    /// The masks as they are now, for a statement that already has some: what
+    /// was hidden for it stays hidden. A part of it with a frame of its own, as
+    /// in `WITH`, takes the masks as they are when that part starts.
+    pub(super) fn enter_again(runtime: &RedDBRuntime) -> Self {
+        let guard = Self::enter(runtime);
+        if let Some(earlier) = &guard.previous_scope {
+            ACTIVE_MASKING_SCOPE.with(|cell| {
+                let mut scope = cell.borrow_mut();
+                let mut tables = scope
+                    .as_ref()
+                    .map_or_else(HashMap::new, |scope| scope.tables.clone());
+                for (table, plan) in &earlier.tables {
+                    let both = match tables.get(table) {
+                        Some(now) => Arc::new(now.and_also(plan)),
+                        None => Arc::clone(plan),
+                    };
+                    tables.insert(table.clone(), both);
+                }
+                *scope = Some(Arc::new(ActiveMaskingScope {
+                    tables,
+                    row_policies: Default::default(),
+                }));
+            });
+            ACTIVE_MASKING_PRESENT.with(|cell| cell.set(true));
+        }
+        guard
+    }
 }
 
 impl Drop for ActiveMaskingGuard {
@@ -755,13 +794,10 @@ impl RedDBRuntime {
             Some(plan) => {
                 guard.insert(key, plan);
             }
-            None => {
-                guard.remove(&key);
-            }
+            None if guard.remove(&key).is_none() => return,
+            None => {}
         }
-        self.inner
-            .masked_tables_count
-            .store(guard.len(), Ordering::Release);
+        self.masks_changed(&guard);
     }
 
     /// Remove any masking policy entry for a dropped collection.
@@ -772,10 +808,17 @@ impl RedDBRuntime {
         let key = canonical_masking_table_key(table);
         let mut guard = self.inner.masked_tables.write();
         if guard.remove(&key).is_some() {
-            self.inner
-                .masked_tables_count
-                .store(guard.len(), Ordering::Release);
+            self.masks_changed(&guard);
         }
+    }
+
+    /// A statement checks the masks before it waits for its lock. The new
+    /// epoch tells it to check them again, so it comes after the change.
+    fn masks_changed(&self, masks: &HashMap<String, Arc<TableMaskingPlan>>) {
+        self.inner
+            .masked_tables_count
+            .store(masks.len(), Ordering::Release);
+        self.inner.ddl_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Rehydrate the runtime masking registry from persisted collection contracts on boot/reopen.
@@ -788,9 +831,7 @@ impl RedDBRuntime {
                 guard.insert(canonical_masking_table_key(&contract.name), Arc::new(plan));
             }
         }
-        self.inner
-            .masked_tables_count
-            .store(guard.len(), Ordering::Release);
+        self.masks_changed(&guard);
     }
 
     /// Mask an entity that goes back to the current caller outside a statement.

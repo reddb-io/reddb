@@ -322,6 +322,7 @@ pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> Re
     } else {
         entity.set_xmax(xid);
     }
+    let row = entity.logical_id();
     store
         .get_collection(collection)
         .ok_or_else(|| RedDBError::NotFound(format!("queue '{collection}' not found")))?
@@ -336,6 +337,7 @@ pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> Re
             xid,
             previous,
             epoch,
+            super::mvcc_lifecycle::ReplacedVersion::state(row),
         );
     } else {
         record_change(store, ChangeOperation::Delete, collection, id);

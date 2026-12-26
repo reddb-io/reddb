@@ -870,6 +870,13 @@ impl RedDBServer {
         let matched = Self::discovered_route(method, path)?;
         for middleware in matched.spec.middlewares {
             if let route_catalog::RouteMiddleware::OpsPolicy(action) = *middleware {
+                // The administrator token belongs to no user, so no policy can
+                // allow it. Where it is asked for, it is enough.
+                if takes_admin_token(path)
+                    && read_admin_token().is_some_and(|expected| presents_token(headers, &expected))
+                {
+                    return None;
+                }
                 return self.check_ops_http_policy(
                     headers,
                     action,
@@ -923,12 +930,7 @@ impl RedDBServer {
                     || path == "/health"
             }
             crate::server::ServerSurface::MetricsOnly => {
-                path == "/metrics"
-                    || path == "/api/v1/query"
-                    || path == "/api/v1/query_range"
-                    || path == "/api/v1/write"
-                    || path.starts_with("/health/")
-                    || path == "/health"
+                path == "/metrics" || path.starts_with("/health/") || path == "/health"
             }
         }
     }
@@ -989,14 +991,7 @@ impl RedDBServer {
                 platform_admin_required =
                     matches!(matched.spec.auth, route_catalog::RouteAuth::PlatformAdmin);
                 if let Some(expected) = read_admin_token() {
-                    let presented = headers
-                        .get("authorization")
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                        .unwrap_or("");
-                    return if crate::crypto::constant_time_eq(
-                        presented.as_bytes(),
-                        expected.as_bytes(),
-                    ) {
+                    return if presents_token(headers, &expected) {
                         Ok(crate::server::handlers_auth::resolve_auth_caller(
                             self, headers,
                         ))
@@ -1026,15 +1021,9 @@ impl RedDBServer {
         }
 
         let requires_admin_token = path.starts_with("/v1/_admin/");
-        let is_admin_surface =
-            path.starts_with("/admin/") || requires_admin_token || path == "/metrics";
-        if is_admin_surface {
+        if takes_admin_token(path) || requires_admin_token {
             if let Some(expected) = read_admin_token() {
-                let presented = headers
-                    .get("authorization")
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .unwrap_or("");
-                if !crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+                if !presents_token(headers, &expected) {
                     return Err(json_error(401, "unauthorized"));
                 }
                 return Ok(crate::server::handlers_auth::resolve_auth_caller(
@@ -1415,14 +1404,21 @@ pub(crate) fn handle_chain_tip(
 /// When `RED_ADMIN_TOKEN` is unset the endpoints stay open (dev installs).
 /// When set, callers must present a matching `Authorization: Bearer <token>`.
 pub(crate) fn admin_token_ok(headers: &BTreeMap<String, String>) -> bool {
-    let Some(expected) = read_admin_token() else {
-        return true;
-    };
+    read_admin_token().is_none_or(|expected| presents_token(headers, &expected))
+}
+
+/// Whether the request has this bearer token.
+fn presents_token(headers: &BTreeMap<String, String>, expected: &str) -> bool {
     let presented = headers
         .get("authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
     crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes())
+}
+
+/// Paths that only the administrator token opens once `RED_ADMIN_TOKEN` is set.
+fn takes_admin_token(path: &str) -> bool {
+    path.starts_with("/admin/") || path == "/metrics"
 }
 
 /// Issue #525 — `POST /collections/:name/verify-chain`.
@@ -1567,6 +1563,12 @@ mod tests {
     }
 
     fn server_with_open_store() -> (RedDBServer, std::sync::Arc<crate::auth::store::AuthStore>) {
+        open_server(RedDBOptions::in_memory())
+    }
+
+    fn open_server(
+        options: RedDBOptions,
+    ) -> (RedDBServer, std::sync::Arc<crate::auth::store::AuthStore>) {
         let store = std::sync::Arc::new(crate::auth::store::AuthStore::new(
             crate::auth::AuthConfig {
                 enabled: true,
@@ -1578,7 +1580,7 @@ mod tests {
                 oauth: Default::default(),
             },
         ));
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
         runtime.set_auth_store(std::sync::Arc::clone(&store));
         let server = RedDBServer::new(runtime).with_auth(std::sync::Arc::clone(&store));
         (server, store)
@@ -2565,6 +2567,65 @@ mod tests {
         runtime.db().store().get_or_create_collection("red_config");
         assert!(gauge(&server)
             .contains("reddb_storage_retired_collection_present{collection=\"red_config\"} 1"));
+    }
+
+    /// The answer was 200, but the mode of the durability did not change.
+    #[test]
+    fn a_durability_set_over_http_counts() {
+        use crate::api::DurabilityMode::{Async, Strict, WalDurableGrouped};
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("mode.rdb");
+        let (server, store) = open_server(RedDBOptions::persistent(&path));
+        store
+            .create_user("boss", "pw", crate::auth::Role::Admin)
+            .unwrap();
+        let boss = store.authenticate("boss", "pw").unwrap().token;
+        for (method, path, body, status, expected) in [
+            (
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value":"strict"}"#,
+                200,
+                Strict,
+            ),
+            (
+                "PUT",
+                "/config/durability.mode",
+                r#"{"value":"fast"}"#,
+                400,
+                Strict,
+            ),
+            (
+                "PUT",
+                "/config/durability",
+                r#"{"value":{"mode":"sync"}}"#,
+                200,
+                WalDurableGrouped,
+            ),
+            (
+                "POST",
+                "/config",
+                r#"{"config":{"durability":{"mode":"everysec"}}}"#,
+                200,
+                Async,
+            ),
+        ] {
+            let mut request = request_with_bearer(method, path, body.as_bytes().to_vec(), &boss);
+            request
+                .headers
+                .insert("content-type".into(), "application/json".into());
+            assert_eq!(
+                server.route(request).status,
+                status,
+                "{method} {path} {body}"
+            );
+            let mode = server.runtime.db().store().effective_durability_mode();
+            assert_eq!(mode, expected, "{method} {path} {body}");
+        }
+        drop(server);
+        let (server, _) = open_server(RedDBOptions::persistent(&path));
+        let mode = server.runtime.db().store().effective_durability_mode();
+        assert_eq!(mode, Async, "after a restart");
     }
 
     /// Security review: the HTTP config API, the keyed `PUT CONFIG
@@ -3994,6 +4055,35 @@ mod tests {
         assert_eq!(call("POST", "/config", import, &writer).status, 403);
         assert_eq!(call("POST", "/config", import, &boss).status, 200);
         assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
+
+        // The mode of the policies is no setting. An import leaves it out and
+        // stores the rest.
+        let mode = "/config/policy.enforcement_mode";
+        let answer = call("PUT", mode, br#"{"value": "legacy_rbac"}"#, &boss);
+        assert_eq!(answer.status, 400);
+        let text = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(text.contains("MIGRATE POLICY MODE"), "{text}");
+        let nested = br#"{"value": {"enforcement_mode": "legacy_rbac"}}"#;
+        assert_eq!(call("PUT", "/config/policy", nested, &boss).status, 400);
+        let import =
+            br#"{"config": {"policy": {"enforcement_mode": "legacy_rbac"}, "app": {"color": "blue"}}}"#;
+        assert_eq!(call("POST", "/config", import, &writer).status, 403);
+        let answer = call("POST", "/config", import, &boss);
+        assert_eq!(answer.status, 200);
+        let text = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(text.contains("not imported"), "{text}");
+        assert!(text.contains("app.color"), "{text}");
+        let settings = server.runtime.db().store();
+        assert_eq!(
+            settings.get_config("app.color"),
+            Some(reddb_types::Value::text("blue"))
+        );
+        assert_eq!(settings.get_config("policy.enforcement_mode"), None);
+        let refusal = server
+            .runtime
+            .execute_query("SET CONFIG policy.enforcement_mode = 'legacy_rbac'")
+            .expect_err("no setting");
+        assert!(refusal.to_string().contains("MIGRATE POLICY MODE"));
 
         // A write role cannot delete one either. (An admin's DELETE hits a
         // pre-existing refusal of kv operations on red.config.)
@@ -7825,6 +7915,129 @@ mod tests {
             )
             .0,
             200
+        );
+    }
+
+    /// Monitoring opens this address to more machines than the main one (B-705).
+    #[test]
+    fn the_metrics_address_serves_only_metrics_and_health() {
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let main = RedDBServer::new(runtime.clone());
+        let metrics = RedDBServer::with_options(
+            runtime,
+            crate::server::ServerOptions {
+                surface: crate::server::ServerSurface::MetricsOnly,
+                ..Default::default()
+            },
+        );
+        let status = |server: &RedDBServer, method: &str, path: &str| {
+            server.route(authed_request(method, path, "", None)).status
+        };
+        for name in ["query", "query_range", "write"] {
+            for path in [
+                format!("/api/v1/{name}"),
+                format!("/prometheus/api/v1/{name}"),
+            ] {
+                for method in ["GET", "POST", "PUT", "DELETE"] {
+                    assert_eq!(status(&metrics, method, &path), 404, "{method} {path}");
+                }
+                let answer = main.route(authed_request("POST", &path, "", None));
+                let answer = String::from_utf8_lossy(&answer.body).into_owned();
+                assert!(
+                    !answer.contains("on this listener"),
+                    "main: {path}: {answer}"
+                );
+            }
+        }
+        for path in ["/metrics", "/v1/ops/metrics", "/health/live"] {
+            assert_eq!(status(&metrics, "GET", path), 200, "{path}");
+        }
+        // Every other route of the catalog is closed there.
+        let catalog = crate::server::routes::discovered_route_catalog();
+        let mut open: Vec<&str> = catalog
+            .routes()
+            .filter(|spec| {
+                spec.surfaces
+                    .contains(&route_catalog::ListenerSurface::Metrics)
+            })
+            .map(|spec| spec.pattern)
+            .filter(|path| {
+                *path != "/metrics" && !path.starts_with("/health") && !path.starts_with("/ready")
+            })
+            .collect();
+        open.sort_unstable();
+        assert!(open.is_empty(), "{open:?}");
+    }
+
+    /// With policies in use the second check took the administrator token for
+    /// the token of a user, so nobody passed both (B-707).
+    #[test]
+    fn the_admin_token_opens_metrics_status_and_audit_beside_policies() {
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let (server, store, platform_admin, writer) = server_with_users();
+        let allow_root = crate::auth::policies::Policy::from_json_str(
+            r#"{"id":"b707-root","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+        )
+        .expect("policy");
+        store.put_policy(allow_root).expect("store policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("root")),
+                "b707-root",
+            )
+            .expect("attach policy");
+        let status = |token: Option<&str>, path: &str| b108_http(&server, token, "GET", path, "").0;
+        let admin_paths = [
+            "/metrics",
+            "/v1/ops/metrics",
+            "/admin/status",
+            "/admin/audit",
+            "/admin/blob_cache/stats",
+        ];
+
+        // Without the token, an administrator that a policy allows, and nobody else.
+        for path in admin_paths {
+            assert_eq!(status(Some(&platform_admin), path), 200, "{path}");
+            assert!(matches!(status(Some(&writer), path), 401 | 403), "{path}");
+            assert_eq!(status(None, path), 401, "{path}");
+        }
+
+        std::env::set_var("RED_ADMIN_TOKEN", "b707-operator-secret");
+        for path in admin_paths {
+            assert_eq!(status(Some("b707-operator-secret"), path), 200, "{path}");
+            for other in [
+                None,
+                Some("b707-operator-secre"),
+                Some(platform_admin.as_str()),
+                Some(writer.as_str()),
+            ] {
+                assert_eq!(status(other, path), 401, "{path} {other:?}");
+            }
+        }
+        // It opens nothing where the token of a user is asked for.
+        for path in ["/cluster/status", "/replication/status", "/collections"] {
+            assert_eq!(status(Some("b707-operator-secret"), path), 401, "{path}");
+            assert_eq!(status(Some(&platform_admin), path), 200, "{path}");
+        }
+        assert_eq!(
+            b108_http(
+                &server,
+                Some("b707-operator-secret"),
+                "POST",
+                "/query",
+                r#"{"query":"SELECT 1"}"#
+            )
+            .0,
+            401
         );
     }
 

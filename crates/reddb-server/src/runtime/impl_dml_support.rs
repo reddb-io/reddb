@@ -22,6 +22,7 @@ use super::impl_dml::{
 
 pub(super) fn split_insert_metadata(
     runtime: &RedDBRuntime,
+    table: &str,
     secret_columns: &[bool],
     columns: &[String],
     values: &[Value],
@@ -31,8 +32,10 @@ pub(super) fn split_insert_metadata(
     assert_eq!(columns.len(), secret_columns.len());
 
     for ((column, value), secret_column) in columns.iter().zip(values.iter()).zip(secret_columns) {
-        // Still support legacy _ttl columns for backward compat
-        if let Some(metadata_key) = resolve_sql_ttl_metadata_key(column) {
+        // `_ttl` sets the lifetime, unless the table declares a column with this name.
+        if let Some(metadata_key) =
+            resolve_sql_ttl_metadata_key(column).filter(|_| !runtime.declares_column(table, column))
+        {
             let raw_value = sql_literal_to_metadata_value(metadata_key, value)?;
             let (canonical_key, canonical_value) =
                 canonicalize_sql_ttl_metadata(metadata_key, raw_value);
