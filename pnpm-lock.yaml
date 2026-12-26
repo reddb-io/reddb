@@ -18,7 +18,7 @@ importers:
   drivers/bun:
     dependencies:
       '@reddb-io/client':
-        specifier: 1.62.36
+        specifier: 1.62.37
         version: link:../js-client
 
   drivers/js: {}

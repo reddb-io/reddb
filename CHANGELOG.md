@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.62.37
+
+### Patch Changes
+
+- [#4366](https://github.com/reddb-io/reddb/pull/4366) [`2de88b5`](https://github.com/reddb-io/reddb/commit/2de88b53c9a102c5d0736e9dd92fa92fd25f3a5b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Statements in a transaction cost less CPU time, above all `BEGIN`, `COMMIT` and `ROLLBACK` (B-1037). Log lines of a statement no longer have the field `query_len`; `conn_id` and `tenant` stay.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`4109642`](https://github.com/reddb-io/reddb/commit/410964221a7dcd0d51fcde0d9fd36146dcc2a81d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A call that stores a list of items stores all of them or none. When one item was refused, the call answered with an error, but the items before it stayed, so sending the list again stored them twice. This is fixed for `POST /collections/{name}/bulk/nodes`, `bulk/edges`, `bulk/vectors` and `bulk/documents`, the same calls over gRPC, and `bulk_insert` of the client libraries. A server with replicas refuses such a list as a whole if it has more than 65,536 items or needs more than 4 MiB in the replication log. In a cluster, the items before the refused one still stay. (B-1074)
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`5d5c461`](https://github.com/reddb-io/reddb/commit/5d5c4614a62f4e1c4051873d4be81988186bce7f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The RedWire calls `BulkInsertPrevalidated` and `BulkStreamStart` to `BulkStreamCommit` keep the rules of the table, as every other insert does. For a table without a primary key or a unique column they stored rows that `NOT NULL`, `CHECK` or the type of a column refuses, and they did not fill in a `DEFAULT`. (B-1075)
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`bf759fe`](https://github.com/reddb-io/reddb/commit/bf759feff02d7515266d49dc3f26b4f6b782c10f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A new row, node, edge or vector with a name that the server doesn't know is refused over HTTP, gRPC and RedWire, and the message names all of them. Until now the answer was OK and the value was lost. Write the values of a row into `fields`, those of a node or edge into `properties`, and those of a vector into `metadata`. A row or node that a client library sends without these objects still works. (B-1076)
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`3546bf8`](https://github.com/reddb-io/reddb/commit/3546bf8cc69bb9b4ddf10d4836b533c8a6584988) Thanks [@filipeforattini](https://github.com/filipeforattini)! - One `UPDATE` can no longer give several rows the same value in a unique column. This also holds for several columns together and for generated columns (B-1125).
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`1d02ba2`](https://github.com/reddb-io/reddb/commit/1d02ba2f69c3117b93c2dd0cd34a16e0053cd52a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The Rust client and `red_client` return whole numbers beyond 9,007,199,254,740,991 as numbers over HTTP, RedWire and gRPC. Until now a program got the text `{"$int":"9007199254740993"}`. Decimals come as their digits. From an embedded database, the client returned a `DECIMAL` without its decimal point: 123.4567 came as 1234567. Very large floating-point numbers over gRPC stay floating-point numbers (B-1168).
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`81be719`](https://github.com/reddb-io/reddb/commit/81be7191e0464318e0ffb9ff5e917d5403f2da55) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `INSERT` and `UPDATE` refuse a value for a generated column. It was accepted and ignored, and the column kept the value of its expression.
+
+- [#4366](https://github.com/reddb-io/reddb/pull/4366) [`cf79997`](https://github.com/reddb-io/reddb/commit/cf7999764effeed1a29765b47ffc2cd918e33a89) Thanks [@filipeforattini](https://github.com/filipeforattini)! - In a cluster, `INSERT ... ON CONFLICT (column) DO UPDATE` is refused if the conflict columns don't include the one that places the rows, usually `id` (B-1202). The server of the new row ran it before, but the row to update could belong to another server: its copies then had different values, or both rows were stored. `ON CONFLICT (id) DO UPDATE`, `DO NOTHING` and a single server work as before.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`7e2fa23`](https://github.com/reddb-io/reddb/commit/7e2fa23a67d84df7306fb9fe53d803862c4364c9) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `WHERE x NOT BETWEEN a AND b` works. Before, it was a syntax error, and only `NOT (x BETWEEN a AND b)` was accepted. Both choose the same rows.
+
+- [#4366](https://github.com/reddb-io/reddb/pull/4366) [`1ea72b8`](https://github.com/reddb-io/reddb/commit/1ea72b81316b5ab713c9997584ac36adf9bdab4a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `CREATE TABLE`, `ALTER` and `DROP` no longer decode and encode the definitions of all tables several times (B-1096). With 1,000 tables, one more takes about 75 ms instead of 470. The format of the file is the same.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`3f31152`](https://github.com/reddb-io/reddb/commit/3f31152fe39773885a5254b39dc1b259d7f02fe8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Two `ENUM` columns with different lists of values no longer match by their place in the list. Such a statement is now an error.
+
+- [#4381](https://github.com/reddb-io/reddb/pull/4381) [`8016333`](https://github.com/reddb-io/reddb/commit/8016333d4e70f0513d6495fcdb1dcf22a5849b15) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The health check no longer answers 503 when a table is created or dropped at the same moment.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`5940899`](https://github.com/reddb-io/reddb/commit/5940899e11b4bce089ff5cfe845bf0a93cf54a5d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `KV PUT` stays fast after a checkpoint. It looked for older entries of the key among all entries changed since the last checkpoint, so each one took longer than the one before. Reads of one configuration key had the same cost.
+
+- [#4366](https://github.com/reddb-io/reddb/pull/4366) [`41a971f`](https://github.com/reddb-io/reddb/commit/41a971f5334556bf8087758fc20d2e35a14a3f08) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `SERIAL` and identity columns go on with the right number on a server that was a replica, and after a restore to a point in time. Before, they started again at a number that was already in use: an `INSERT` was refused as a duplicate, or without a primary key the same number was stored twice. The first `INSERT` into such a table compares the counter with the stored rows once. That also repairs databases that already have the fault.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`99733e6`](https://github.com/reddb-io/reddb/commit/99733e69b98c6f3ea2dc294e7d904df51c528b0e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Two overlapping pushes with the same `DEDUP` key no longer store two messages when one of them is in a transaction. The `COMMIT` that comes second is now refused with a serialization conflict, also when a checkpoint ran in between.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`b55913d`](https://github.com/reddb-io/reddb/commit/b55913d8442aeb12e9300e3f6b79cb172e845621) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The replication log of a primary gets shorter again while its replicas follow.
+
+  - **The log `data.rdb.logical.wal` no longer grows without end** when every replica has the newest changes. Before, the cleanup never started for a connected replica, and only a restart of the primary made the file small. Now it is made smaller each time when at least 64 MB can go.
+  - **A replica that is behind keeps its place.** The primary keeps every change that a replica still needs, also when it was away for a long time. The log then stays large until that replica has caught up.
+  - **After an upgrade, a large log shrinks by itself** once all replicas have caught up and new changes arrive. You don't need to do anything.
+  - **Writes go on while a large log is made smaller.** Before, a replica that came back after a long time could stop all writes of the primary for as long as the rest of the log was copied.
+
+- [#4394](https://github.com/reddb-io/reddb/pull/4394) [`1bbdb1a`](https://github.com/reddb-io/reddb/commit/1bbdb1a67d9e9bdbdc8c46d30383911f30a77287) Thanks [@filipeforattini](https://github.com/filipeforattini)! - An autocommit `INSERT` into an unversioned time series now makes all its points visible together. Previously, if the server shut down during the statement, the primary could save the first points while the replicas received none.
+
 ## 1.62.36
 
 ### Patch Changes
