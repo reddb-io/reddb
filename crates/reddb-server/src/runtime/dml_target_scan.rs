@@ -1743,17 +1743,23 @@ mod tests {
             revision: i64,
         }
 
-        fn rows(answer: &crate::runtime::RuntimeQueryResult) -> Vec<Row> {
+        fn rows(sql: &str, answer: &crate::runtime::RuntimeQueryResult) -> Vec<Row> {
             let mut rows: Vec<_> = answer
                 .result
                 .records
                 .iter()
-                .map(|row| Row {
-                    slot: i64_field(row, "slot"),
-                    rid: u64_field(row, "rid"),
-                    id: row.get("id").unwrap().clone(),
-                    key: row.get("k").unwrap().clone(),
-                    revision: i64_field(row, "revision"),
+                .map(|row| {
+                    let missing = |field: &str| -> ! {
+                        let fields = row.column_names();
+                        panic!("{sql} missing {field}, returned fields {fields:?}")
+                    };
+                    Row {
+                        slot: i64_field(row, "slot"),
+                        rid: u64_field(row, "rid"),
+                        id: row.get("id").unwrap_or_else(|| missing("id")).clone(),
+                        key: row.get("k").unwrap_or_else(|| missing("k")).clone(),
+                        revision: i64_field(row, "revision"),
+                    }
                 })
                 .collect();
             rows.sort_by_key(|row| row.slot);
@@ -1762,11 +1768,11 @@ mod tests {
 
         fn check(rt: &RedDBRuntime, expected: &[Row], old_index: Option<bool>) {
             let select = format!("SELECT {COLUMNS} FROM items");
-            assert_eq!(rows(&exec(rt, &select)), expected, "{select}");
+            assert_eq!(rows(&select, &exec(rt, &select)), expected, "{select}");
             for key in [5, 6, 7] {
-                let sql = format!("{select} WHERE k = {key}");
+                let sql = format!("{select} WHERE \"k\" = {key}");
                 let before = LISTED_READS.get();
-                let found = rows(&exec(rt, &sql));
+                let found = rows(&sql, &exec(rt, &sql));
                 if let Some(indexed) = old_index {
                     assert_eq!(LISTED_READS.get() > before, indexed, "{sql}");
                 }
@@ -1788,7 +1794,7 @@ mod tests {
             let result = exec(rt, &sql);
             rt.index_store_ref().set_mutation_test_hook(None);
             assert_eq!(result.affected_rows, expected.len() as u64, "{sql}");
-            assert_eq!(rows(&result), expected, "{sql}");
+            assert_eq!(rows(&sql, &result), expected, "{sql}");
             let scanned = visits.load(Ordering::Relaxed) > 0;
             assert_eq!(scanned, !indexed, "{sql}");
             if indexed {
@@ -1810,7 +1816,7 @@ mod tests {
                 let rt = open();
                 exec(&rt, "CREATE DOCUMENT items");
                 if indexed {
-                    let sql = format!("CREATE INDEX items_k ON items (k) USING {method}");
+                    let sql = format!("CREATE INDEX items_k ON items (\"k\") USING {method}");
                     exec(&rt, &sql);
                 }
                 let seed = |body: &str| {
@@ -1872,13 +1878,13 @@ mod tests {
                 set_current_connection_id(FIRST);
                 check(&rt, &initial, Some(indexed));
 
-                let increment = "revision = revision + 1 WHERE k = 7 AND slot = 1";
+                let increment = "revision = revision + 1 WHERE \"k\" = 7 AND slot = 1";
                 exec(&rt, "SAVEPOINT before_updates");
                 let mut own = latest.clone();
                 own[0].revision = 13;
                 update(&rt, increment, &own[..1], indexed);
                 check(&rt, &own, Some(indexed));
-                let stale = "revision = revision + 1 WHERE k = 7 AND revision = 12";
+                let stale = "revision = revision + 1 WHERE \"k\" = 7 AND revision = 12";
                 update(&rt, stale, &[], indexed);
                 check(&rt, &own, Some(indexed));
                 exec(&rt, "SAVEPOINT after_first");
@@ -1915,7 +1921,7 @@ mod tests {
                 exec(&rt, "BEGIN");
                 latest[1].revision += 1;
                 latest[2].revision += 1;
-                let change = "revision = revision + 1 WHERE k = 5";
+                let change = "revision = revision + 1 WHERE \"k\" = 5";
                 update(&rt, change, &latest[1..], indexed);
                 exec(&rt, "COMMIT");
                 check(&rt, &latest, None);
