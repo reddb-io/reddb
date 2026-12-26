@@ -21,20 +21,26 @@ const TABLE: &str = "kept";
 // Only the two named, single-range restart cases opt in. Each expects at
 // most two rows, so even a third row must remain visible to the assertions.
 const OPEN_TRIES: usize = 12;
-const READ_TRIES: usize = 32;
+const READ_TRIES: usize = 30;
 const COPY_POLLS: usize = 10;
 const REJOIN_POLLS: usize = 14;
+const WARM_LOG_LIMIT: usize = 4;
+const WARM_DECISION_POLLS: usize = 8;
 
 // Charge the longer (old disk) path even for failed attempts. Reserve 320
 // fixed controls, including setup, edits, disk changes and cleanup. Include
 // both the success and diagnostic reads even though they are exclusive.
 const _: () = {
-    let opens = 7 * OPEN_TRIES * 2; // five opens and two rebinds, plus polls
-    let routed = (5 * READ_TRIES + 1) * 5; // poll, SELECT, three row slots
-    let copies = 3 * COPY_POLLS * (1 + 3 * 4);
+    let open = OPEN_TRIES * 2; // one database open or rebind, plus polls
+    let routed = READ_TRIES * 5; // poll, SELECT, three row slots
+    let copies = COPY_POLLS * (1 + 3 * 4);
     let convergence = REJOIN_POLLS * (1 + 7 + 3 * 4);
     let extra = 7 * 4 + 8; // disk, final and diagnostic reads, placement
-    assert!(320 + opens + routed + copies + convergence + extra <= 2_048);
+    let common = 320 + 5 * open + 4 * routed + 5 + copies + convergence + extra;
+    // One original-owner read, two snapshots on three nodes, start IDs and proof.
+    let proof = 5 + 6 * (6 + WARM_LOG_LIMIT) + 36 + WARM_DECISION_POLLS * 8;
+    let old = common + 2 * open + routed + 2 * copies + proof;
+    assert!(old + common <= 3_640);
 };
 
 fn bounded_restart(name: &str) -> bool {
@@ -325,6 +331,15 @@ impl Cluster {
         cfg.failover_unreachable_ms = times.failover_ms;
         cfg.repair_after_ms = Some(times.failover_ms.min(600));
         let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+        // A restarted member might itself lead the comparison. Arm it before
+        // attaching the runtime, without waiting before its first query.
+        if let Some(probe) = self
+            .coords
+            .first()
+            .and_then(|c| c.owner_start.open_probe.get())
+        {
+            assert!(coord.owner_start.open_probe.set(Arc::clone(probe)).is_ok());
+        }
         coord
             .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
             .unwrap();
@@ -2309,6 +2324,187 @@ async fn read_across_reconnection(cluster: &Cluster, node: usize, expected: &Rec
     println!("{} original read {phase}: served={served}", NODES[node]);
 }
 
+// The fixture has one range. Reject a divergent, truncated, unapplied or
+// still-open log rather than inferring a reopen from the final owner alone.
+fn warm_views(
+    cluster: &Cluster,
+    expected: &WireRangeOwnership,
+) -> Vec<reddb_file::DurableControlPlaneEntry> {
+    let views: [_; 3] = std::array::from_fn(|node| {
+        let coord = &cluster.coords[node];
+        let log = cluster.sups[node].control_log();
+        let summary = log.summary().unwrap();
+        assert_eq!(summary.0, summary.1, "open decision on {}", NODES[node]);
+        assert!((1..=WARM_LOG_LIMIT as u64).contains(&summary.0));
+        let state = log.load_state().unwrap();
+        assert_eq!(state.commit_index, summary.0);
+        assert_eq!(state.entries.len() as u64, summary.0);
+        for (i, entry) in state.entries.iter().enumerate() {
+            assert_eq!(entry.index, i as u64 + 1);
+            assert!(entry.term > 0);
+        }
+        assert_eq!(coord.applied_cp_index.load(Ordering::Acquire), summary.0);
+        let catalog = coord.catalog.read();
+        let range = catalog
+            .range(&CollectionId::new(TABLE).unwrap(), RangeId::new(1))
+            .unwrap();
+        let actual = WireRangeOwnership::from_range(range);
+        drop(catalog);
+        assert_eq!(&actual, expected, "wrong placement on {}", NODES[node]);
+        assert_eq!(
+            log.summary().unwrap(),
+            summary,
+            "decision changed during observation"
+        );
+        state.entries
+    });
+    let [first, second, third] = views;
+    assert_eq!(first, second, "n1 and n2 disagree");
+    assert_eq!(first, third, "n1 and n3 disagree");
+    first
+}
+
+struct WarmBaseline {
+    start: u64,
+    entries: Vec<reddb_file::DurableControlPlaneEntry>,
+    probe: Arc<owner_start::OpenProbe>,
+}
+
+impl WarmBaseline {
+    fn capture(cluster: &Cluster) -> Self {
+        let ClusterCatalogEvent::EstablishCollection { ranges, .. } = &cluster.table else {
+            panic!("missing original assignment");
+        };
+        let [before] = ranges.as_slice() else {
+            panic!("expected a single range")
+        };
+        assert_eq!((before.collection.as_str(), before.range_id), (TABLE, 1));
+        assert_eq!(
+            (before.owner_id.as_str(), before.ownership_epoch),
+            ("n3", 1)
+        );
+        assert_eq!(
+            before
+                .hot_mirror_replicas
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["n1", "n2"]
+        );
+        let entries = warm_views(cluster, before);
+        let mut ownership = entries
+            .iter()
+            .filter(|e| e.kind == DurableControlPlaneKind::OwnershipTransition);
+        let original = ownership.next().expect("missing committed establishment");
+        assert_eq!(
+            original.payload,
+            serde_json::to_vec(&cluster.table).unwrap()
+        );
+        assert!(ownership.next().is_none(), "unexpected earlier transition");
+        let start = cluster.coords[2].start_id();
+        assert_ne!(start, 0);
+        let probe = Arc::new(owner_start::OpenProbe {
+            before: before.clone(),
+            committed: std::sync::OnceLock::new(),
+        });
+        for coord in &cluster.coords {
+            assert!(coord.owner_start.open_probe.set(Arc::clone(&probe)).is_ok());
+        }
+        println!("warm baseline kept/1 owner=n3 epoch=1 mirrors=n1,n2 start={start} established={} committed={} views=3", original.index, entries.len());
+        Self {
+            start,
+            entries,
+            probe,
+        }
+    }
+
+    async fn verify(self, cluster: &Cluster) {
+        let start = cluster.coords[2].start_id();
+        assert_ne!(start, 0);
+        assert_ne!(start, self.start);
+        for poll in 1..=WARM_DECISION_POLLS {
+            if self.probe.committed.get().is_some() {
+                break;
+            }
+            assert!(
+                poll < WARM_DECISION_POLLS,
+                "no committed Open for the original range"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let proof = self
+            .probe
+            .committed
+            .get()
+            .expect("no committed Open for the original range");
+        assert_eq!(proof.start_id, start, "compared the wrong start");
+        let mut expected = self.probe.before.clone();
+        assert_eq!(
+            proof.answers + proof.silent.len(),
+            expected.hot_mirror_replicas.len()
+        );
+        let reason = match proof.silent.as_slice() {
+            [] => "none",
+            [copy] if expected.hot_mirror_replicas.contains(copy) => {
+                expected.ownership_epoch += 1;
+                copy.as_str()
+            }
+            _ => panic!("invalid silent copies: {:?}", proof.silent),
+        };
+        expected.catalog_version += 1;
+        // The owner can answer as soon as its own catalog applies the entry.
+        // Require its two peers to apply that same committed entry as well.
+        for poll in 1..=WARM_DECISION_POLLS {
+            let mut applied_everywhere = true;
+            for node in 0..3 {
+                let (commit, last, _) = cluster.sups[node].control_log().summary().unwrap();
+                let applied = cluster.coords[node]
+                    .applied_cp_index
+                    .load(Ordering::Acquire);
+                assert!(
+                    last <= WARM_LOG_LIMIT as u64,
+                    "unbounded log at {}",
+                    NODES[node]
+                );
+                assert!(
+                    commit <= proof.entry.index,
+                    "extra decision on {}",
+                    NODES[node]
+                );
+                assert!(applied <= commit, "catalog ahead of log on {}", NODES[node]);
+                applied_everywhere &= commit == proof.entry.index && applied == commit;
+            }
+            if applied_everywhere {
+                break;
+            }
+            assert!(
+                poll < WARM_DECISION_POLLS,
+                "committed Open did not reach all three nodes"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let entries = warm_views(cluster, &expected);
+        assert!(
+            entries.starts_with(&self.entries),
+            "committed prefix changed"
+        );
+        let [decision] = &entries[self.entries.len()..] else {
+            panic!("expected exactly one committed reopen");
+        };
+        assert_eq!(decision, &proof.entry, "different committed decision");
+        assert!(decision.term >= self.entries.last().unwrap().term);
+        let ClusterCatalogEvent::FailoverRanges { ranges, starts } =
+            serde_json::from_slice(&decision.payload).unwrap()
+        else {
+            panic!("not an owner reopen");
+        };
+        assert_eq!(starts, BTreeMap::from([("n3".to_owned(), start)]));
+        assert_eq!(ranges.as_slice(), std::slice::from_ref(&expected));
+        println!("warm reopen kept/1 owner=n3 epoch={} mirrors=n1,n2 start={start} index={} term={} verdict=Open answers={} silent={reason} views=3",
+            expected.ownership_epoch, decision.index, decision.term, proof.answers);
+    }
+}
+
 async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
     if cluster.bounded_restart {
         println!("bounded restart opens={OPEN_TRIES} reads={READ_TRIES} copies={COPY_POLLS} rejoin={REJOIN_POLLS}");
@@ -2324,12 +2520,27 @@ async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
     let mut saved = None;
     let before = expected.clone();
     if disk == Disk::Old {
+        let baseline = if cluster.bounded_restart {
+            assert_eq!(node, 2);
+            assert!(
+                check_recovery_read(cluster, node, &before).await,
+                "original owner refused the baseline"
+            );
+            println!("original n3 served {before:?}");
+            Some(WarmBaseline::capture(cluster))
+        } else {
+            None
+        };
         cluster.stop_nodes(&[node]).await;
         saved = Some(cluster.save_disk(node));
         cluster.start_stopped(&[node]).await;
         first_recovery_read(cluster, node, &before).await;
         check_recovery_copies(cluster, &before).await;
-        assert_eq!(cluster.owner(), ("n3".to_owned(), 1));
+        if let Some(baseline) = baseline {
+            baseline.verify(cluster).await;
+        } else {
+            assert_eq!(cluster.owner(), ("n3".to_owned(), 1));
+        }
         for sql in [
             format!("UPDATE {TABLE} SET value = 73 WHERE id = 1"),
             format!("DELETE FROM {TABLE} WHERE id = 2"),

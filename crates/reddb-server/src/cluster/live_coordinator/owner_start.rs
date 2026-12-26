@@ -33,7 +33,25 @@ pub(crate) struct StartingOwner {
     pub(crate) ranges: BTreeMap<RangeKey, (Option<Instant>, OwnedRangeAtStart)>,
 }
 
+// The durable decision names the start but does not persist the answers
+// used by verdict(). Capture them only for the range armed by the test.
+#[cfg(test)]
+pub(super) struct OpenProbe {
+    pub(super) before: WireRangeOwnership,
+    pub(super) committed: std::sync::OnceLock<CommittedOpen>,
+}
+
+#[cfg(test)]
+pub(super) struct CommittedOpen {
+    pub(super) entry: reddb_file::DurableControlPlaneEntry,
+    pub(super) start_id: u64,
+    pub(super) answers: usize,
+    pub(super) silent: Vec<String>,
+}
+
 pub(super) struct OwnerStart {
+    #[cfg(test)]
+    pub(super) open_probe: std::sync::OnceLock<Arc<OpenProbe>>,
     /// Another number at every start, never zero.
     id: u64,
     /// The log of decisions on this disk has been read.
@@ -61,6 +79,8 @@ impl OwnerStart {
             .build_hasher()
             .finish();
         Self {
+            #[cfg(test)]
+            open_probe: std::sync::OnceLock::new(),
             id: id.max(1),
             own_log_read: AtomicBool::new(false),
             joined: AtomicBool::new(false),
@@ -592,6 +612,8 @@ impl LiveClusterCoordinator {
             *owner_load.entry(range.owner().clone()).or_default() += 1;
         }
         let mut decided = Vec::new();
+        #[cfg(test)]
+        let mut observed_open = None;
         let (mut opened, mut replaced) = (0_usize, 0_usize);
         let mut silent_of = BTreeMap::<String, BTreeSet<String>>::new();
         let mut waiting = Vec::new();
@@ -650,6 +672,16 @@ impl LiveClusterCoordinator {
                             .to_range_ownership()
                             .is_ok_and(|entry| scratch.apply_update(entry).is_ok());
                         if valid {
+                            #[cfg(test)]
+                            if let Some(probe) = self
+                                .owner_start
+                                .open_probe
+                                .get()
+                                .filter(|p| p.before == WireRangeOwnership::from_range(&range))
+                            {
+                                observed_open =
+                                    Some((probe, start.start_id, answers.len(), silent));
+                            }
                             decided.push(wire);
                             opened += 1;
                         }
@@ -703,6 +735,8 @@ impl LiveClusterCoordinator {
         let Ok(payload) = serde_json::to_vec(&event) else {
             return false;
         };
+        #[cfg(test)]
+        let observed_open = observed_open.map(|reason| (reason, payload.clone()));
         let proposal = SupervisorControlPlaneProposal {
             kind: u32::from(DurableControlPlaneKind::OwnershipTransition.as_u8()),
             payload,
@@ -711,6 +745,20 @@ impl LiveClusterCoordinator {
         // Another leader has not heard these answers. It asks for itself.
         let reply = self.supervisor.propose_in_term(proposal, Some(term)).await;
         if reply.committed {
+            #[cfg(test)]
+            if let Some(((probe, start_id, answers, silent), payload)) = observed_open {
+                let _ = probe.committed.set(CommittedOpen {
+                    entry: reddb_file::DurableControlPlaneEntry {
+                        index: reply.index,
+                        term: reply.term,
+                        kind: DurableControlPlaneKind::OwnershipTransition,
+                        payload,
+                    },
+                    start_id,
+                    answers,
+                    silent,
+                });
+            }
             self.sync_from_supervisor_log();
             tracing::info!(target: "reddb::cluster", opened, replaced, waiting = waiting.len(),
                 "compared the ranges of the servers that started");
