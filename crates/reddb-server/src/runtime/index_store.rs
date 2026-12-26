@@ -2646,6 +2646,9 @@ pub(crate) enum MutationTestPhase {
     DmlPostImageCandidate,
     StoragePublished,
     BeforeResultCacheInvalidation,
+    /// The changes of a transaction are in the queue of the log, and its COMMIT
+    /// waits for the disk without the store lock.
+    TransactionQueued,
     TransactionWalCommitted,
     /// The log record of a change is on disk, its xid is still open.
     LoggedBeforeCommit,

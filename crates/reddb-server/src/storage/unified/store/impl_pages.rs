@@ -3845,6 +3845,8 @@ impl UnifiedStore {
 
         let mut adopted_prewrite: Option<(u64, std::collections::HashSet<u32>)> = None;
         let checkpoint = if let Some(commit) = &self.commit {
+            // Waits for the transactions that are in the log and not visible
+            // yet. It must stay before the look at open transactions below.
             let boundary = commit.checkpoint_boundary();
             if let Some((pre_epoch, pre_page_ids)) = ready_prewrite {
                 if self.ownership_active_epoch.load(Ordering::Acquire) != pre_epoch {

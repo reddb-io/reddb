@@ -140,6 +140,10 @@ impl UnifiedStore {
         before_footer: impl FnOnce(),
     ) -> Result<Vec<u8>, StoreError> {
         let _vault_guard = self.vault_publication_lock.lock();
+        // A transaction that is in the queue of the log counts as committed.
+        if let Some(commit) = &self.commit {
+            commit.sync_pending().map_err(StoreError::Io)?;
+        }
         let pending_vault_versions = self.pending_vault_versions.read();
         let (_, excluded) = self.snapshot_manager.get().map_or_else(
             || (0, Default::default()),

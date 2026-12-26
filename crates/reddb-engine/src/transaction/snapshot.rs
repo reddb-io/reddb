@@ -1548,6 +1548,18 @@ impl SnapshotManager {
         self.logged.lock().insert(xid);
     }
 
+    /// Whether `xid` can still roll back: it is active, and its commit record is
+    /// not in the log. A conflict check must count every other writer that did
+    /// not roll back as committed, also while readers do not see it yet.
+    pub fn is_undecided(&self, xid: Xid) -> bool {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        // `commit` changes both sets under `state`.
+        let state = self.state.read();
+        state.active.contains(&xid) && !self.logged.lock().contains(&xid)
+    }
+
     /// Unfinished writers must be rolled back in a crash-recoverable checkpoint,
     /// without changing their live transaction state or their readers.
     pub fn checkpoint_excluded_state(&self) -> (u64, HashSet<Xid>) {

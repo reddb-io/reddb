@@ -4868,7 +4868,39 @@ pub(crate) struct PendingResultCacheAppend {
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
 
+/// A batch that is on disk. No checkpoint takes its cut while this lives, so
+/// the writer can make its rows visible first. Drop it before taking
+/// `vault_publication_lock`: a checkpoint waits with that lock.
+pub(crate) struct BatchOnDisk {
+    _epoch: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+}
+
 impl PendingResultCacheAppend {
+    /// Waits for the disk, also inside a [`DeferredFsyncScope`] and if somebody
+    /// changes the durability of the server meanwhile.
+    pub(crate) fn wait_for_the_disk(self) -> Result<BatchOnDisk, StoreError> {
+        let PendingGroupedBackend::Paged(Some(paged)) = self.backend else {
+            return Err(StoreError::Io(io::Error::other("expected a paged commit")));
+        };
+        paged
+            .commit
+            .wait_on_lane_in_mode(
+                paged.lane_id,
+                paged.target_lsn,
+                paged.wal_bytes,
+                false,
+                DurabilityMode::WalDurableGrouped,
+                0,
+            )
+            .map_err(StoreError::Io)?;
+        if let Some(guard) = self.epoch_guard {
+            guard.commit();
+        }
+        Ok(BatchOnDisk {
+            _epoch: paged._epoch,
+        })
+    }
+
     /// A checkpoint takes each lane's exclusive epoch before it snapshots MVCC
     /// visibility. Publish the XID under the shared epoch so a cut cannot drop
     /// this WAL frame while still excluding its row. The callback must only
@@ -5216,7 +5248,7 @@ impl UnifiedStore {
 
     /// Nothing reaches the disk while the returned value lives.
     #[cfg(test)]
-    pub(crate) fn test_hold_wal(&self) -> impl Sized + '_ {
+    pub(crate) fn test_hold_wal(&self) -> parking_lot::MutexGuard<'_, WalWriter> {
         let commit = self.commit.as_ref();
         let commit = commit.expect("fixture requires an external WAL");
         commit.primary().wal.lock()
@@ -5614,6 +5646,34 @@ impl UnifiedStore {
         }
         self.append_deferred_store_wal_actions(actions)?;
         Ok(None)
+    }
+
+    /// Puts the changes of a transaction into the queue of the log. The caller
+    /// holds `vault_publication_lock`, gives it back and waits for the returned
+    /// batch, so other transactions share the flush (B-1203). `None`: the
+    /// changes are on disk already, or there were none.
+    pub(crate) fn queue_transaction(
+        &self,
+        mut actions: DeferredStoreWalActions,
+    ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
+        debug_assert!(self
+            .vault_publication_lock
+            .is_exclusively_owned_by_current_thread());
+        actions.leave_out_rows_that_are_gone(self);
+        let shares_flushes = self.config.embedded_wal_path.is_none()
+            && self.commit.as_ref().is_some_and(|commit| {
+                commit.effective_mode() == DurabilityMode::WalDurableGrouped
+                    && commit
+                        .collection_async_window_for_actions(&actions.actions)
+                        .is_none()
+            });
+        if !shares_flushes {
+            return self
+                .append_deferred_store_wal_actions(actions)
+                .map(|()| None);
+        }
+        let queued = self.enqueue_deferred_store_wal_actions(actions)?;
+        Ok(queued.map(|(pending, _)| pending))
     }
 
     pub(crate) fn append_deferred_store_wal_actions(

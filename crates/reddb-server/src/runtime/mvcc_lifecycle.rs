@@ -23,6 +23,8 @@ use super::memory_admission::CheckpointBoundary;
 use super::tree_writer::TreeWriter;
 use super::*;
 use crate::replication::cdc::ChangeRecord;
+use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
+use crate::storage::unified::store::BatchOnDisk;
 
 thread_local! {
     #[cfg(test)]
@@ -1295,7 +1297,96 @@ impl RedDBRuntime {
             .push((xid.unwrap_or(0), actions));
     }
 
+    /// Whether the COMMIT of `conn_id` may give back the store lock while it
+    /// waits for the disk. Call it before the COMMIT takes the lock for the
+    /// changes: what it holds already it can't give back.
+    ///
+    /// Not on a primary, whose replicas get the changes in the order of the
+    /// log, not for SERIALIZABLE, whose check looks at what is committed, not
+    /// for messages with a `DEDUP` key, which a single push looks for among the
+    /// rows it sees, and not for vectors that go into an index in memory after
+    /// they are logged: a checkpoint could cut the log before that.
+    pub(super) fn can_commit_without_lock(
+        &self,
+        conn_id: u64,
+        isolation: crate::storage::transaction::IsolationLevel,
+    ) -> bool {
+        let owner = (Arc::as_ptr(&self.inner) as usize, conn_id);
+        isolation != crate::storage::transaction::IsolationLevel::Serializable
+            && self.primary_replication().is_none()
+            && !self
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .vault_publication_lock
+                .is_owned_by_current_thread()
+            && self
+                .inner
+                .pending_logical_records
+                .lock()
+                .get(&conn_id)
+                .is_none_or(|records| records.is_empty())
+            && !self.inner.pending_queue_dedup.read().contains_key(&conn_id)
+            && TURBO_BATCH.with(|slot| {
+                let batch = slot.borrow();
+                batch.as_ref().is_none_or(|batch| batch.owner != owner)
+            })
+    }
+
+    /// Logs the changes of a transaction, whose numbers are `own_xids`, and
+    /// returns when they are on disk. Keep what it returns until the transaction
+    /// is visible: the store lock, or the promise that no checkpoint starts.
+    ///
+    /// Without the lock nobody sees the rows yet, but whoever changes one of
+    /// them has lost. An error gives back the lock as well.
+    pub(super) fn log_transaction<'a>(
+        &self,
+        conn_id: u64,
+        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
+        publication: PublicationFenceGuard<'a>,
+        may_wait_later: bool,
+    ) -> RedDBResult<(Option<PublicationFenceGuard<'a>>, Option<BatchOnDisk>)> {
+        if !may_wait_later {
+            self.flush_pending_store_wal_actions(conn_id)?;
+            return Ok((Some(publication), None));
+        }
+        self.inner.pending_logical_records.lock().remove(&conn_id);
+        let actions = self.take_pending_store_wal_actions(conn_id);
+        let store = self.inner.db.snapshot().store();
+        let failed =
+            |error: crate::storage::unified::StoreError| RedDBError::Internal(error.to_string());
+        let Some(queued) = store.queue_transaction(actions).map_err(failed)? else {
+            return Ok((Some(publication), None));
+        };
+        let snapshots = self.snapshot_manager();
+        for xid in own_xids {
+            if snapshots.is_active(*xid) {
+                snapshots.note_logged(*xid);
+            }
+        }
+        drop(publication);
+        #[cfg(test)]
+        self.index_store_ref()
+            .mutation_test_hook("", super::index_store::MutationTestPhase::TransactionQueued);
+        // Other transactions share this flush.
+        let on_disk = queued.wait_for_the_disk().map_err(failed)?;
+        Ok((None, Some(on_disk)))
+    }
+
     pub(crate) fn flush_pending_store_wal_actions(&self, conn_id: u64) -> RedDBResult<()> {
+        let actions = self.take_pending_store_wal_actions(conn_id);
+        self.commit_transactional_replication(conn_id, actions)?;
+        self.publish_turbo_batch(conn_id);
+        Ok(())
+    }
+
+    /// The changes of the transaction, without those of savepoints that were
+    /// rolled back.
+    fn take_pending_store_wal_actions(
+        &self,
+        conn_id: u64,
+    ) -> crate::storage::unified::DeferredStoreWalActions {
         let groups = self
             .inner
             .pending_store_wal_actions
@@ -1308,9 +1399,7 @@ impl RedDBRuntime {
                 actions.extend(group);
             }
         }
-        self.commit_transactional_replication(conn_id, actions)?;
-        self.publish_turbo_batch(conn_id);
-        Ok(())
+        actions
     }
 
     pub(crate) fn discard_pending_store_wal_actions(&self, conn_id: u64) {
@@ -1333,12 +1422,14 @@ impl RedDBRuntime {
             && self.xid_is_committed(xid)
     }
 
+    /// Also for a writer that is in the log and waits for the disk: whoever
+    /// comes after it must not change the same row.
     pub(crate) fn xid_is_committed(&self, xid: u64) -> bool {
         if xid == 0 {
             return false;
         }
         let snapshots = self.snapshot_manager();
-        !snapshots.is_active(xid) && !snapshots.is_aborted(xid)
+        !snapshots.is_undecided(xid) && !snapshots.is_aborted(xid)
     }
 
     pub(crate) fn check_autocommit_predecessor(

@@ -434,7 +434,9 @@ fn a_checkpoint_counts_a_logged_writer_as_committed() {
     let excluded = |manager: &SnapshotManager| manager.checkpoint_excluded_state().1;
     assert_eq!(excluded(&manager), HashSet::from([open]));
     assert!(manager.is_active(logged), "readers do not see it yet");
+    assert!(!manager.is_undecided(logged) && manager.is_undecided(open));
     manager.commit(logged);
+    assert!(!manager.is_undecided(logged));
     assert_eq!(excluded(&manager), HashSet::from([open]));
     // The log could not be written after all.
     let failed = manager.begin();

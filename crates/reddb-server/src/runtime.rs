@@ -2463,6 +2463,8 @@ mod session_policy_index_tests;
 #[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
+#[cfg(all(test, unix))]
+mod commit_wait_tests;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
 pub(crate) mod probe_answers;

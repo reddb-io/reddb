@@ -2193,8 +2193,10 @@ impl RedDBRuntime {
                             for sub in &ctx.released_sub_xids {
                                 own_xids.insert(*sub);
                             }
+                            let may_wait_later =
+                                self.can_commit_without_lock(conn_id, ctx.isolation);
                             // Autocommit publishes under this same fence. Keep it from
-                            // conflict validation through WAL append and xid visibility.
+                            // conflict validation until the changes are in the log.
                             // Undo takes index topology first and must run outside it.
                             let publication = store.vault_publication_lock.lock();
                             if let Err(err) = self
@@ -2256,23 +2258,30 @@ impl RedDBRuntime {
                                 undo?;
                                 return Err(err);
                             }
-                            if let Err(err) = self.flush_pending_store_wal_actions(conn_id) {
-                                drop(publication);
-                                let undo = self.revive_pending_versioned_updates(conn_id);
-                                self.revive_pending_tombstones(conn_id);
-                                self.discard_pending_queue_dedup(conn_id);
-                                self.discard_pending_kv_watch_events(conn_id);
-                                self.discard_pending_queue_wakes(conn_id);
-                                self.release_pending_claim_locks(conn_id);
-                                undo?;
-                                return Err(err);
-                            }
+                            let logged = match self.log_transaction(
+                                conn_id,
+                                &own_xids,
+                                publication,
+                                may_wait_later,
+                            ) {
+                                Ok(logged) => logged,
+                                Err(err) => {
+                                    let undo = self.revive_pending_versioned_updates(conn_id);
+                                    self.revive_pending_tombstones(conn_id);
+                                    self.discard_pending_queue_dedup(conn_id);
+                                    self.discard_pending_kv_watch_events(conn_id);
+                                    self.discard_pending_queue_wakes(conn_id);
+                                    self.release_pending_claim_locks(conn_id);
+                                    undo?;
+                                    return Err(err);
+                                }
+                            };
                             #[cfg(test)]
                             self.index_store_ref().mutation_test_hook(
                                 "",
                                 super::index_store::MutationTestPhase::TransactionWalCommitted,
                             );
-                            Ok(publication)
+                            Ok(logged)
                         });
                         if context.is_err() {
                             self.discard_pending_vault_writes(conn_id)?;

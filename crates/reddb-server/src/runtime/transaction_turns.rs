@@ -32,6 +32,8 @@ struct Turn {
     ended: AtomicBool,
     /// The changes are taken back.
     undone: AtomicBool,
+    /// A COMMIT or a ROLLBACK runs. Another one waits for it.
+    ending: AtomicBool,
 }
 
 #[derive(Default)]
@@ -79,6 +81,7 @@ impl Drop for RunningTurn<'_> {
         HELD.with(|held| held.set(self.held_before));
         if self.ends {
             self.turns.remove(self.connection, &self.turn);
+            self.turn.ending.store(false, Ordering::SeqCst);
         }
         self.turn.running.fetch_sub(1, Ordering::SeqCst);
     }
@@ -114,10 +117,19 @@ fn ends_transaction(statement: &StatementIdentity<'_>) -> bool {
 }
 
 impl RedDBRuntime {
+    /// With `ends` it first waits for another end of the same transaction. A
+    /// connection can go away while its COMMIT waits for the disk, and what is
+    /// in the log can't be taken back.
     fn run_turn(&self, connection: u64, turn: Arc<Turn>, ends: bool) -> Option<RunningTurn<'_>> {
+        while ends && turn.ending.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(PAUSE);
+        }
         turn.running.fetch_add(1, Ordering::SeqCst);
         if turn.ended.load(Ordering::SeqCst) && !turn.undone.load(Ordering::SeqCst) {
             turn.running.fetch_sub(1, Ordering::SeqCst);
+            if ends {
+                turn.ending.store(false, Ordering::SeqCst);
+            }
             return None;
         }
         Some(RunningTurn {

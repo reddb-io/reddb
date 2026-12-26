@@ -211,6 +211,10 @@ pub(super) struct PendingLogicalChanges {
 }
 
 impl PendingLogicalChanges {
+    pub(super) fn is_empty(&self) -> bool {
+        self.records.is_empty() && !self.rejected
+    }
+
     pub(super) fn len(&self) -> usize {
         self.records.len()
     }
