@@ -723,8 +723,12 @@ impl SupervisorNode {
         let (initial_leader_id, initial_leader_addr, is_control_leader) =
             if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
                 // Deterministic initial Supervisor leader at bootstrap: lowest
-                // lexicographic data `node_id`. Higher-term heartbeats or Raft
-                // elections immediately supersede this if a cluster is already live.
+                // lexicographic data `node_id`. Only in a cluster without any
+                // decision and any vote: later, another member may lead in the
+                // term that this one has saved, and know more decisions.
+                let new_cluster = matches!(control_log.last_index(), Ok(0))
+                    && runtime.current_replication_term()
+                        <= crate::replication::DEFAULT_REPLICATION_TERM;
                 let mut data_ids: Vec<&str> = config
                     .peers
                     .iter()
@@ -736,11 +740,16 @@ impl SupervisorNode {
                 data_ids.dedup();
                 let lowest = data_ids.first().copied().unwrap_or(config.node_id.as_str());
                 if lowest == config.node_id.as_str() {
-                    (
-                        Some(config.node_id.clone()),
-                        Some(config.advertise_addr.clone()),
-                        true,
-                    )
+                    // One member alone has nobody to elect it.
+                    if new_cluster || config.remote_peers().is_empty() {
+                        (
+                            Some(config.node_id.clone()),
+                            Some(config.advertise_addr.clone()),
+                            true,
+                        )
+                    } else {
+                        (None, None, false)
+                    }
                 } else {
                     let seed_addr = config
                         .peers
@@ -5343,11 +5352,60 @@ mod tests {
         };
         let first = start();
         assert!(first.has_valid_cluster_lease(), "a new cluster");
+        assert!(first.is_control_leader(), "a new cluster");
         first
             .control_log()
             .append(1, DurableControlPlaneKind::LeaderConfiguration, vec![1])
             .unwrap();
-        assert!(!start().has_valid_cluster_lease());
+        let again = start();
+        assert!(!again.has_valid_cluster_lease());
+        assert!(!again.is_control_leader(), "another one may lead now");
+    }
+
+    /// "b" was elected while "a" was there. Back again, "a" has the saved term
+    /// of "b" and must not lead in it as well.
+    #[test]
+    fn the_first_member_does_not_lead_in_the_term_of_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |id: &str| {
+            let path = dir.path().join(format!("{id}.rdb"));
+            RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap()
+        };
+        let start = |runtime: &RedDBRuntime, id: &str, peers: &[&str]| {
+            let peers = peers.iter().map(|peer| {
+                let addr = format!("http://{peer}:5001");
+                SupervisorPeer::data(*peer, addr)
+            });
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                format!("http://{id}:5001"),
+                peers.collect(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data(runtime.clone(), cfg)
+        };
+        let runtime = open("a");
+        let all = ["a", "b", "c"];
+        let a = start(&runtime, "a", &all);
+        let answer = a.handle_heartbeat(SupervisorHeartbeatRequest {
+            leader_id: "b".into(),
+            term: 2,
+            ..Default::default()
+        });
+        assert!(answer.accepted && !a.is_control_leader());
+        let a = start(&runtime, "a", &all);
+        assert_eq!(a.current_term(), 2);
+        assert!(!a.is_control_leader(), "two leaders in one term");
+
+        // A server alone goes on without an election.
+        let runtime = open("z");
+        for turn in 1..=2 {
+            let alone = start(&runtime, "z", &["z"]);
+            assert!(alone.is_control_leader(), "start {turn}");
+            let kind = DurableControlPlaneKind::LeaderConfiguration;
+            alone.control_log().append(1, kind, vec![turn]).unwrap();
+        }
     }
 
     #[test]
