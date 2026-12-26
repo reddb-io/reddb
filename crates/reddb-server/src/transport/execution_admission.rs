@@ -400,7 +400,8 @@ impl TransactionAdmissionGate {
     /// Auto-size transaction-grain concurrency & admin bypass from
     /// [`crate::utils::AutoTuningPlan`] (`HardwareEnvelope`).
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
-        let active_max = plan.io_execution_workers.clamp(8, 128);
+        // A write takes one of these slots first.
+        let active_max = plan.io_execution_workers.clamp(8, 128) + plan.write_execution_workers;
         let queued_max = plan.http_max_handlers.saturating_mul(2).clamp(32, 1024);
         let admin_reserve = (plan.tokio_workers / 2).clamp(4, 8);
         Self::new(active_max, queued_max, admin_reserve)
@@ -1066,8 +1067,24 @@ impl AdmitStatStripe {
     }
 }
 
+/// What asks for an execution slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// Reads that may be large, and everything not named below.
+    Bulk,
+    /// Reads of single rows and small commands.
+    Short,
+    /// Writes that read no other query. They spend much of their time waiting
+    /// for the disk, so they also get the slots that only writes can take.
+    Write,
+}
+
 struct Inner {
     active_max: usize,
+    /// Slots beside `active_max` that only [`Work::Write`] can take, and only
+    /// when the others are taken. They never count against a read.
+    write_max: usize,
+    write_active: PaddedAtomicUsize,
     queued_max: usize,
     /// Packed `(waiting: u24 << 40) | (bulk_active: u20 << 20) | (active: u20)`
     /// on a dedicated 128-byte cache line for lock-free uncontended
@@ -1147,6 +1164,8 @@ pub(crate) struct ExecutionPermit {
     admission: ExecutionAdmission,
     latency: bool,
     blocking: bool,
+    /// One of the slots that only writes can take.
+    write_slot: bool,
     #[cfg(test)]
     scheduled_at: Instant,
     wait: Duration,
@@ -1174,6 +1193,17 @@ impl ExecutionPermit {
 
 impl Drop for ExecutionPermit {
     fn drop(&mut self) {
+        if self.write_slot {
+            // Nobody waits for such a slot: who finds none waits for the others.
+            let before = self
+                .admission
+                .inner
+                .write_active
+                .0
+                .fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(before > 0);
+            return;
+        }
         let delta = ExecutionAdmission::permit_delta(self.latency);
         if !self.blocking {
             loop {
@@ -1316,7 +1346,9 @@ impl ExecutionAdmission {
         Self {
             inner: Arc::new(Inner {
                 active_max: active,
-                queued_max: queued,
+                write_max: plan.write_execution_workers,
+                write_active: PaddedAtomicUsize::new(0),
+                queued_max: queued.saturating_add(plan.write_execution_workers),
                 fast_state: PaddedAtomicU64::new(0),
                 effective_bulk_limit: PaddedAtomicUsize::new(initial_bulk_limit),
                 lent: PaddedAtomicUsize::new(0),
@@ -1333,6 +1365,13 @@ impl ExecutionAdmission {
     }
 
     pub(crate) fn new(active_max: usize, queued_max: usize) -> Self {
+        Self::with_write_slots(active_max, queued_max, 0)
+    }
+
+    /// `write_max` more slots for [`Work::Write`]. As many more callers may
+    /// wait, so a read finds no fuller queue than without these slots.
+    pub(crate) fn with_write_slots(active_max: usize, queued_max: usize, write_max: usize) -> Self {
+        let queued_max = queued_max.saturating_add(write_max);
         assert!(
             active_max > 0,
             "execution admission active_max must be positive"
@@ -1341,7 +1380,7 @@ impl ExecutionAdmission {
             active_max <= EXEC_ACTIVE_MASK as usize,
             "execution admission active_max exceeds packed fast-state width"
         );
-        let txn_active = active_max.max(8);
+        let txn_active = active_max.saturating_add(write_max).max(8);
         let txn_queued = queued_max.max(txn_active.saturating_mul(2));
         let pre_auth_active = active_max.clamp(4, 64);
         let pre_auth_queued = queued_max.max(pre_auth_active.saturating_mul(2));
@@ -1350,6 +1389,8 @@ impl ExecutionAdmission {
         Self {
             inner: Arc::new(Inner {
                 active_max,
+                write_max,
+                write_active: PaddedAtomicUsize::new(0),
                 queued_max,
                 fast_state: PaddedAtomicU64::new(0),
                 effective_bulk_limit: PaddedAtomicUsize::new(initial_bulk_limit),
@@ -1751,6 +1792,16 @@ impl ExecutionAdmission {
 
     pub(crate) fn active(&self) -> usize {
         (self.inner.fast_state.0.load(Ordering::Acquire) & EXEC_ACTIVE_MASK) as usize
+            + self.write_active()
+    }
+
+    fn write_active(&self) -> usize {
+        self.inner.write_active.0.load(Ordering::Acquire)
+    }
+
+    /// The most calls that can run at once, with the slots for writes.
+    pub(crate) fn active_max_with_writes(&self) -> usize {
+        self.inner.active_max + self.inner.write_max
     }
 
     pub(crate) fn queued_max(&self) -> usize {
@@ -1830,7 +1881,7 @@ impl ExecutionAdmission {
         let state = self.inner.state.lock();
         let (active, bulk_active) = self.load_counts();
         let (fast_oltp, fast_analytics) = self.sum_fast_admitted();
-        let oltp_active = active.saturating_sub(bulk_active);
+        let oltp_active = active.saturating_sub(bulk_active) + self.write_active();
         let oltp_queued = state.waiting.len().saturating_sub(state.bulk_waiting);
         ExecutionAdmissionMetricsSnapshot {
             active_max: self.active_max(),
@@ -1936,6 +1987,7 @@ impl ExecutionAdmission {
             admission: self.clone(),
             latency,
             blocking,
+            write_slot: false,
             #[cfg(test)]
             scheduled_at,
             wait,
@@ -1973,6 +2025,7 @@ impl ExecutionAdmission {
                     admission: self.clone(),
                     latency,
                     blocking: false,
+                    write_slot: false,
                     #[cfg(test)]
                     scheduled_at: Instant::now(),
                     wait: Duration::ZERO,
@@ -2008,12 +2061,40 @@ impl ExecutionAdmission {
                     admission: self.clone(),
                     latency,
                     blocking: false,
+                    write_slot: false,
                     #[cfg(test)]
                     scheduled_at: Instant::now(),
                     wait: Duration::ZERO,
                 });
             }
         }
+    }
+
+    pub(crate) fn try_acquire_for(&self, work: Work) -> Option<ExecutionPermit> {
+        match self.try_acquire_classified(work != Work::Bulk) {
+            None if work == Work::Write => self.try_acquire_write_slot(),
+            permit => permit,
+        }
+    }
+
+    fn try_acquire_write_slot(&self) -> Option<ExecutionPermit> {
+        self.inner
+            .write_active
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < self.inner.write_max).then_some(active + 1)
+            })
+            .ok()?;
+        self.record_fast_admitted(true);
+        Some(ExecutionPermit {
+            admission: self.clone(),
+            latency: true,
+            blocking: false,
+            write_slot: true,
+            #[cfg(test)]
+            scheduled_at: Instant::now(),
+            wait: Duration::ZERO,
+        })
     }
 
     pub(crate) async fn acquire(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
@@ -2212,6 +2293,65 @@ mod tests {
         assert_eq!(recv.into_iter().collect::<Vec<_>>(), [3, 1, 2]);
         drop(busy);
         assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    #[test]
+    fn only_writes_take_the_slots_beside_the_others() {
+        let gate = ExecutionAdmission::with_write_slots(2, 4, 3);
+        assert_eq!((gate.active_max(), gate.active_max_with_writes()), (2, 5));
+        // A write takes a slot of the others while there is one.
+        let first = gate.try_acquire_for(Work::Write).unwrap();
+        let read = gate.try_acquire_for(Work::Short).unwrap();
+        assert_eq!(gate.write_active(), 0);
+
+        let mut writes: Vec<_> = (0..3)
+            .map(|_| gate.try_acquire_for(Work::Write).unwrap())
+            .collect();
+        assert_eq!((gate.active(), gate.write_active()), (5, 3));
+        for work in [Work::Bulk, Work::Short, Work::Write] {
+            assert!(gate.try_acquire_for(work).is_none(), "{work:?}");
+        }
+        // A slot for writes that is free again is still not for reads.
+        writes.pop();
+        for work in [Work::Bulk, Work::Short] {
+            assert!(gate.try_acquire_for(work).is_none(), "{work:?}");
+        }
+        writes.push(gate.try_acquire_for(Work::Write).unwrap());
+        // Writes in their own slots don't take the slot of a read.
+        drop(first);
+        drop(gate.try_acquire_for(Work::Bulk).unwrap());
+        drop(gate.try_acquire_for(Work::Short).unwrap());
+        assert_eq!(gate.metrics_snapshot().oltp.active, 4);
+        drop((read, writes));
+        assert_eq!((gate.active(), gate.write_active()), (0, 0));
+
+        // Without such slots a write has the same limit as a read.
+        let gate = ExecutionAdmission::new(1, 0);
+        let _held = gate.try_acquire_for(Work::Write).unwrap();
+        assert!(gate.try_acquire_for(Work::Write).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_write_that_finds_no_slot_waits_for_the_others() {
+        let gate = ExecutionAdmission::with_write_slots(1, 1, 1);
+        let read = gate.try_acquire_for(Work::Short).unwrap();
+        let write = gate.try_acquire_for(Work::Write).unwrap();
+        let waiting = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire_latency().await }
+        });
+        while gate.queued() == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(read);
+        let next = tokio::time::timeout(Duration::from_secs(20), waiting)
+            .await
+            .expect("the slot went to nobody")
+            .unwrap()
+            .unwrap();
+        assert_eq!((gate.active(), gate.write_active()), (2, 1));
+        drop((next, write));
+        assert_eq!(gate.active(), 0);
     }
 
     /// Two statements wait for a client that has locked a row. The statement

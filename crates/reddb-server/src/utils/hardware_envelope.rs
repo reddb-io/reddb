@@ -222,6 +222,9 @@ pub struct AutoTuningPlan {
     pub tokio_workers: usize,
     /// Concurrent synchronous execution permits for network transports.
     pub io_execution_workers: usize,
+    /// More permits, for short writes only. A write that waits for the disk
+    /// needs no core, and writes that wait together share one flush.
+    pub write_execution_workers: usize,
     /// Total concurrent HTTP/wire handlers (active + queued).
     pub http_max_handlers: usize,
     /// Striped parallel WAL ring lanes (`1` on SD/HDD/<=2 vCPU, `2..=4` on multi-queue NVMe).
@@ -485,6 +488,12 @@ impl HardwareEnvelope {
             (self.effective_vcpus * 8.0).round().clamp(16.0, 128.0) as usize
         };
 
+        let write_execution_workers = if is_serverless {
+            0
+        } else {
+            (self.effective_vcpus * 32.0).round().clamp(32.0, 256.0) as usize - io_execution_workers
+        };
+
         let http_max_handlers = (io_execution_workers.saturating_mul(4)).clamp(64, 512);
 
         // Single-device mounts (NVMe/SSD/SD/network) default to 1 WAL lane so
@@ -623,6 +632,7 @@ impl HardwareEnvelope {
         AutoTuningPlan {
             tokio_workers,
             io_execution_workers,
+            write_execution_workers,
             http_max_handlers,
             wal_lanes,
             wal_prealloc_bytes,
@@ -657,6 +667,7 @@ impl HardwareEnvelope {
                 fs_kind = self.fs_kind.as_str(),
                 tokio_workers = plan.tokio_workers,
                 io_execution_workers = plan.io_execution_workers,
+                write_execution_workers = plan.write_execution_workers,
                 wal_lanes = plan.wal_lanes,
                 wal_prealloc_bytes = plan.wal_prealloc_bytes,
                 group_commit_window_us = plan.group_commit_window_us,
@@ -732,6 +743,47 @@ mod tests {
     }
 
     #[test]
+    fn more_places_for_writes_leave_the_other_limits_as_they_were() {
+        let storage = StorageHardwareProbe {
+            fs: FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: StorageTier::SdOrNetwork,
+            baseline_fsync_us: 10_000,
+            hw_queues: 1,
+            available_disk_bytes: 16 * GIB,
+        };
+        // Cores, places for everything, places for writes beside them, handlers.
+        for (cores, all, writes, handlers) in [
+            (0.5, 16, 16, 64),
+            (1.0, 16, 16, 64),
+            (2.0, 16, 48, 64),
+            (4.0, 32, 96, 128),
+            (16.0, 128, 128, 512),
+            (64.0, 128, 128, 512),
+        ] {
+            let env = HardwareEnvelope::from_parts(
+                cores,
+                CpuQuotaSource::CgroupV2,
+                64,
+                budget(512 * MIB),
+                storage.clone(),
+            );
+            let plan = env.derive_tuning_plan(DeployProfile::Embedded);
+            assert_eq!(
+                (
+                    plan.io_execution_workers,
+                    plan.write_execution_workers,
+                    plan.http_max_handlers
+                ),
+                (all, writes, handlers),
+                "{cores} cores"
+            );
+            assert!(all + writes <= handlers, "{cores} cores");
+            let serverless = env.derive_tuning_plan(DeployProfile::Serverless);
+            assert_eq!(serverless.write_execution_workers, 0, "{cores} cores");
+        }
+    }
+
+    #[test]
     fn raspberry_pi_microsd_plan_uses_single_wal_lane_and_adaptive_group_commit() {
         let storage = StorageHardwareProbe {
             fs: FsProfile::from_linux_magic(0xEF53, 4096),
@@ -752,6 +804,7 @@ mod tests {
         assert_eq!(env.cpu_quota_source_str(), "cgroup_v2");
         assert_eq!(plan.tokio_workers, 3);
         assert_eq!(plan.io_execution_workers, 24);
+        assert_eq!(plan.write_execution_workers, 72);
         assert_eq!(plan.http_max_handlers, 96);
         assert_eq!(plan.wal_lanes, 1);
         assert_eq!(plan.wal_prealloc_bytes, 4 * MIB);
@@ -778,6 +831,7 @@ mod tests {
 
         assert_eq!(plan.tokio_workers, 8);
         assert_eq!(plan.io_execution_workers, 64);
+        assert_eq!(plan.write_execution_workers, 192);
         assert_eq!(plan.wal_lanes, 1);
         assert_eq!(plan.wal_prealloc_bytes, 16 * MIB);
         assert_eq!(plan.group_commit_window_us, 0);
