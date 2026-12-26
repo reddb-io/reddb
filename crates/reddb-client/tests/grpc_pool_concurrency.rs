@@ -655,14 +655,18 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
         "bounded-staleness reads must skip replicas outside the lag bound"
     );
 
-    let local = client
-        .query_with_options("select endpoint", QueryOptions::local())
-        .await
-        .expect("local read");
-    assert_eq!(
-        endpoint_label(&local),
-        "stale",
-        "local reads may use any healthy replica without blocking on freshness"
+    // The client begins with one of the two at random.
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        let local = client
+            .query_with_options("select endpoint", QueryOptions::local())
+            .await
+            .expect("local read");
+        seen.insert(endpoint_label(&local).to_string());
+    }
+    assert!(
+        seen.contains("stale") && !seen.contains("primary"),
+        "local reads may use any healthy replica without blocking on freshness: {seen:?}"
     );
 
     let _ = primary_shutdown.send(());

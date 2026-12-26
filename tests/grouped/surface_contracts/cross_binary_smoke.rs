@@ -178,6 +178,18 @@ fn skip_if_no_red_client() -> Option<PathBuf> {
     Some(path)
 }
 
+/// B-1168: it showed `{"$int":"9007199254740993"}`.
+fn shows_a_large_number(red_client: &Path, uri: &str) {
+    let sql = "SELECT 9007199254740993 AS n";
+    let out = Command::new(red_client)
+        .args([uri, "-c", sql, "--format", "csv"])
+        .output()
+        .expect("spawn red_client");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stdout, "n\n9007199254740993\n", "{uri}: {stderr}");
+}
+
 #[test]
 fn red_client_round_trips_against_red_over_grpc() {
     let Some(red_client) = skip_if_no_red_client() else {
@@ -256,6 +268,7 @@ fn red_client_accepts_each_row_format_over_grpc() {
         assert_eq!(code, 0, "format {format}; stderr: {stderr}");
         assert_eq!(stdout, expected, "format {format}");
     }
+    shows_a_large_number(&red_client, &uri);
 
     server.kill();
 }
@@ -300,6 +313,7 @@ fn red_client_round_trips_against_red_over_redwire() {
         // that accidentally requests the protocol's summary-only response.
         assert_eq!(stdout, expected, "format={format}: {stderr}");
     }
+    shows_a_large_number(&red_client, &uri);
     server.kill();
 }
 
@@ -324,6 +338,7 @@ fn red_client_round_trips_against_red_over_http() {
     }
 
     let uri = format!("http://127.0.0.1:{port}");
+    shows_a_large_number(&red_client, &uri);
     let out = Command::new(&red_client)
         .args([&uri, "-c", "SELECT 1"])
         .output()

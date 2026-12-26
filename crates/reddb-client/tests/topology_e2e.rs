@@ -547,8 +547,10 @@ async fn high_level_grpc_and_enabled_grpcs_discover_without_manual_refresh() {
         };
         *bytes.lock().expect("topology bytes") = encode_topology(&topology);
         let mut uri = url::Url::parse(&format!("{protocol}://{primary}")).expect("test URI");
-        uri.query_pairs_mut()
-            .append_pair("ca", &certificate.to_string_lossy());
+        if protocol == "grpcs" {
+            uri.query_pairs_mut()
+                .append_pair("ca", &certificate.to_string_lossy());
+        }
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = reddb_client::Reddb::connect(uri.as_str())
             .await
