@@ -549,6 +549,7 @@ impl RedDBRuntime {
         relations
             .target
             .validate_assignments(insert_arm.columns.iter().map(String::as_str))?;
+        self.refuse_generated_columns(&query.table, insert_arm.columns.iter())?;
         relations.read_expr(predicate, false)?;
         for (_, expression) in &query.assignment_exprs {
             relations.read_expr(expression, false)?;

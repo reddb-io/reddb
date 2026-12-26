@@ -23,6 +23,32 @@ enum Column {
     Undeclared,
 }
 
+thread_local! {
+    static STORING_A_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the rows of a file, as long as it lives.
+struct StoringAFile;
+
+impl StoringAFile {
+    fn start() -> Self {
+        STORING_A_FILE.set(true);
+        Self
+    }
+}
+
+impl Drop for StoringAFile {
+    fn drop(&mut self) {
+        STORING_A_FILE.set(false);
+    }
+}
+
+/// Whether this thread stores the rows of a file. An export has the values of
+/// generated columns too.
+pub(super) fn storing_a_file() -> bool {
+    STORING_A_FILE.get()
+}
+
 impl RedDBRuntime {
     /// Reads the whole file before it stores a row: a file that can't be read
     /// changes nothing. A refused batch keeps the batches before it.
@@ -155,6 +181,7 @@ impl RedDBRuntime {
                 )));
             }
             truncations = now;
+            let _storing = StoringAFile::start();
             self.execute_query_expr(insert)
                 .map_err(|error| stopped(error, stored))?;
             stored += rows;

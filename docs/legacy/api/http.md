@@ -242,6 +242,17 @@ is the source collection, and `kind` is one of `row`, `document`, `kv`, `node`,
 `edge`, or `vector`. Older public identifier names such as `_entity_id`
 and `entity_id` are not part of the public response shape.
 
+The bulk endpoints store every item of the list or, if one is refused, none. The same is true for the
+bulk insert of the client libraries. There are two limits:
+
+- **On a server with replicas,** a list of nodes, edges, vectors or documents is refused as a whole if it
+  has more than 65,536 items or needs more than 4 MiB in the replication log. Send it in parts.
+- **In a cluster,** the items before the refused one stay. If you send the list again, give its rows a
+  `PRIMARY KEY`, so that none is stored twice.
+
+An item with a name that the endpoint doesn't know is refused. Write your own values into `fields`
+(rows), `properties` (nodes and edges), `metadata` (vectors) or `body` (documents).
+
 ### Bulk Insert Performance
 
 The `/collections/{name}/bulk/rows` endpoint uses a fast path with single-lock batching when the paged storage engine is active. For maximum throughput from non-Rust clients, prefer bulk endpoints over individual row inserts.

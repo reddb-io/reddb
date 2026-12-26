@@ -248,8 +248,10 @@ async fn high_level_client_routes_over_tcp_http_websocket_and_tls() {
             });
         }
         let mut uri = url::Url::parse(&primary).expect("test URI");
-        uri.query_pairs_mut()
-            .append_pair("ca", &certificate.to_string_lossy());
+        if matches!(protocol, "reds" | "https" | "wss") {
+            uri.query_pairs_mut()
+                .append_pair("ca", &certificate.to_string_lossy());
+        }
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = Reddb::connect(uri.as_str()).await.expect(protocol);
         let read = db
@@ -567,8 +569,10 @@ async fn b60_a_non_grpc_sdks_fail_closed_for_causal_even_with_higher_lsn_after_p
             });
         }
         let mut uri = url::Url::parse(&primary).expect("test URI");
-        uri.query_pairs_mut()
-            .append_pair("ca", &certificate.to_string_lossy());
+        if matches!(protocol, "reds" | "https" | "wss") {
+            uri.query_pairs_mut()
+                .append_pair("ca", &certificate.to_string_lossy());
+        }
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = Reddb::connect(uri.as_str()).await.expect(protocol);
 

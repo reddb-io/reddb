@@ -79,6 +79,7 @@ pub fn postgres_text_argument(projection: &Projection) -> Option<&Expr> {
 
 pub fn is_sql_json_function(name: &str) -> bool {
     [
+        crate::ast::MASKED_EXPR,
         "__SQL_JSON_GET",
         "__SQL_JSON_GET_TEXT",
         "__SQL_JSONB_CONTAINS",

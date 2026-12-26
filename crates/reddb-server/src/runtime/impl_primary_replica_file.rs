@@ -1788,30 +1788,25 @@ impl RedDBRuntime {
             .max(applied_lsn)
             .max(durable_lsn);
         let result = self.prune_primary_replica_wal_segments_at(current_lsn)?;
-        if repl.spool_prune_candidate() {
-            let fork_lsns = self.primary_replica_fork_lsns()?;
-            if let Err(error) = repl.maybe_prune_logical_wal_spool(&fork_lsns) {
-                tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
-            }
+        if let Some(due) = repl.begin_due_log_cleanup(current_lsn) {
+            self.clean_replication_log(due, current_lsn)?;
         }
         Ok(result)
     }
 
     /// Hot-path gRPC replica ACK handler: wakes synchronous commit waiters
-    /// immediately, amortizes slot-catalog persistence, and runs segment /
-    /// spool pruning only when a segment or retention stride boundary is
-    /// crossed.
+    /// immediately and amortizes slot-catalog persistence. A cleanup of the log
+    /// that is due now runs in the background: it can take seconds, and the
+    /// replica must not wait for it.
     pub(crate) fn ack_primary_replica_lsn_from_rpc(
         &self,
+        repl: &crate::replication::primary::PrimaryReplication,
         replica_id: &str,
         applied_lsn: u64,
         durable_lsn: u64,
         apply_errors_total: u64,
         divergence_total: u64,
-    ) -> RedDBResult<()> {
-        let Some(repl) = self.primary_replication() else {
-            return Ok(());
-        };
+    ) {
         repl.ack_replica_lsn_from_rpc(
             replica_id,
             applied_lsn,
@@ -1825,15 +1820,52 @@ impl RedDBRuntime {
             .max(self.replication_commit_lsn())
             .max(applied_lsn)
             .max(durable_lsn);
-        if let Some(plan) = self.primary_replica_file_plan_result()? {
-            if repl.should_check_wal_segment_prune(current_lsn, plan.segment_bytes) {
-                let _ = self.prune_primary_replica_wal_segments_at(current_lsn)?;
-            }
+        if let Some(due) = repl.begin_due_log_cleanup(current_lsn) {
+            let runtime = self.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = runtime.clean_replication_log(due, current_lsn) {
+                    tracing::warn!(%error, "failed to clean up the replication log");
+                }
+            });
         }
-        if repl.spool_prune_candidate() {
-            let fork_lsns = self.primary_replica_fork_lsns()?;
-            if let Err(error) = repl.maybe_prune_logical_wal_spool(&fork_lsns) {
-                tracing::warn!(%error, "failed to prune logical WAL spool after gRPC replica ACK");
+    }
+
+    /// A backup has archived the records up to `archived_lsn`. A fork can still
+    /// need them.
+    pub(crate) fn prune_archived_replication_log(&self, archived_lsn: u64) -> RedDBResult<()> {
+        let Some(repl) = self.primary_replication() else {
+            return Ok(());
+        };
+        let forks = self.primary_replica_fork_lsns()?;
+        let released = forks.into_iter().fold(archived_lsn, u64::min);
+        repl.prune_archived_wal_through(released)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes records from both copies of the replication log that every
+    /// replica, fork and backup has passed.
+    pub(crate) fn clean_replication_log(
+        &self,
+        due: crate::replication::primary::DueLogCleanup,
+        current_lsn: u64,
+    ) -> RedDBResult<()> {
+        let Some(repl) = self.primary_replication() else {
+            return Ok(());
+        };
+        if due.segments {
+            self.prune_primary_replica_wal_segments_at(current_lsn)?;
+        }
+        if due.spool {
+            let mut held_lsns = self.primary_replica_fork_lsns()?;
+            // The next online backup continues where the last one ended, and
+            // fails when records in between are missing.
+            let archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
+            if archived_lsn > 0 && self.db().remote_backend.is_some() {
+                held_lsns.push(archived_lsn);
+            }
+            if let Err(error) = repl.maybe_prune_logical_wal_spool(&held_lsns) {
+                tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
             }
         }
         Ok(())

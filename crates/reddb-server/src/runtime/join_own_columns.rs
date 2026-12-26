@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use reddb_engine::query::runtime::field_resolution::resolve_runtime_document_path;
-use reddb_rql::ast::{JoinQuery, Projection, QueryExpr, TableQuery, TableSource};
+use reddb_rql::ast::{Expr, JoinQuery, Projection, QueryExpr, TableQuery, TableSource};
 use reddb_types::Value;
 
 use super::authz::denied_columns::is_path;
@@ -22,6 +22,8 @@ use super::authz::policy_columns::{
     join_sources,
 };
 use super::join_filter::JoinOutput;
+use super::query_exec::lateral;
+use super::virtual_columns::contract_has_virtual_generated_columns;
 use super::where_subquery::{is_row_field, may_read};
 use super::{RedDB, RedDBRuntime};
 use crate::storage::query::unified::UnifiedRecord;
@@ -54,12 +56,21 @@ struct Declared {
 struct Current {
     own: OwnColumns,
     declared: Rc<[Declared]>,
+    read: Rc<[Read]>,
+}
+
+/// The columns that the join names of a table with virtual columns.
+struct Read {
+    relation: String,
+    /// `None` stands for all of them.
+    columns: Option<BTreeSet<String>>,
 }
 
 thread_local! {
     static CURRENT: RefCell<Current> = RefCell::new(Current {
         own: Rc::new([]),
         declared: Rc::new([]),
+        read: Rc::new([]),
     });
 }
 
@@ -108,7 +119,73 @@ pub(super) fn enter(runtime: &RedDBRuntime, query: &JoinQuery) -> Scope {
     Scope(CURRENT.replace(Current {
         own: own_columns(runtime, &db, query, &sources).into(),
         declared: declared_columns(&db, &sources).into(),
+        read: read_columns(&db, query, &sources).into(),
     }))
+}
+
+/// Whether the join reads the virtual column `name` of `relation`.
+pub(super) fn reads(relation: &str, name: &str) -> bool {
+    CURRENT.with_borrow(|current| {
+        current
+            .read
+            .iter()
+            .filter(|read| read.relation == relation)
+            .any(|read| {
+                read.columns.as_ref().is_none_or(|columns| {
+                    // `part.x` reads a field of `part`.
+                    let is_name = |column: &String| {
+                        let rest = column.strip_prefix(name);
+                        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                    };
+                    columns.iter().any(is_name)
+                })
+            })
+    })
+}
+
+fn read_columns(db: &RedDB, query: &JoinQuery, sources: &[Side<'_>]) -> Vec<Read> {
+    let projections = reddb_rql::sql_lowering::effective_join_projections(query);
+    let select_all = projections.is_empty() || projections.contains(&Projection::All);
+    let mut joins = Vec::new();
+    nested_joins(query, &mut joins);
+    let mut found = Vec::new();
+    for (_, source) in sources {
+        let has_virtual = db
+            .collection_contract_arc(&source.table)
+            .is_some_and(|contract| contract_has_virtual_generated_columns(&contract));
+        if !has_virtual {
+            continue;
+        }
+        let mut columns = BTreeSet::new();
+        let mut all = select_all;
+        for join in joins.iter().filter(|join| join.lateral) {
+            // The SELECT on the right names columns of the left relation.
+            all |= lateral::inputs(join)
+                .and_then(|(left, _, inner)| {
+                    lateral::replace_outer_columns(left, inner, |column| {
+                        columns.insert(column.to_string());
+                        Expr::lit(Value::Null)
+                    })
+                })
+                .is_err();
+        }
+        let columns = (!all).then(|| {
+            let (table, alias) = (source.table.as_str(), source.alias.as_deref());
+            for projection in &projections {
+                collect_projection_columns_for_table(projection, table, alias, &mut columns);
+            }
+            for join in &joins {
+                collect_join_clause_columns(join, table, alias, &mut columns);
+                columns.extend(join.using_columns.iter().cloned());
+            }
+            columns
+        });
+        found.push(Read {
+            relation: relation(source).to_string(),
+            columns,
+        });
+    }
+    found
 }
 
 fn relation(table: &TableQuery) -> &str {

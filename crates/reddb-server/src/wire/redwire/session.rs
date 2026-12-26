@@ -3726,22 +3726,22 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
 
         let mut affected: u64 = 0;
         let mut ids = Vec::with_capacity(objects.len());
-        for row in objects {
-            let sql = insert_sql_returning_rid(collection, row.iter());
-            match runtime.execute_client_query(&sql) {
-                Ok(qr) => {
-                    affected += qr.affected_rows;
-                    if let Some(id) = crate::rpc_stdio::insert_result_to_json(&qr).get("id") {
-                        ids.push(id.clone());
-                    }
-                }
-                Err(err) => {
-                    return build_error_frame_lossy(
-                        frame.correlation_id,
-                        &crate::api::client_facing_message(&err),
-                    )
+        let inserted = runtime.store_whole_list(objects.len(), || {
+            for row in &objects {
+                let sql = insert_sql_returning_rid(collection, row.iter());
+                let qr = runtime.execute_client_query(&sql)?;
+                affected += qr.affected_rows;
+                if let Some(id) = crate::rpc_stdio::insert_result_to_json(&qr).get("id") {
+                    ids.push(id.clone());
                 }
             }
+            Ok::<_, crate::api::RedDBError>(())
+        });
+        if let Err(err) = inserted.and_then(|rows| rows) {
+            return build_error_frame_lossy(
+                frame.correlation_id,
+                &crate::api::client_facing_message(&err),
+            );
         }
         let payload = encode_bulk_ok_payload_from_json_id_literals(
             affected,
@@ -4400,6 +4400,49 @@ mod tests {
                 .map(|ids| ids.len()),
             Some(1)
         );
+    }
+
+    /// B-1074: the items before the refused one stayed.
+    #[test]
+    fn a_list_is_stored_whole_or_not_at_all() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        create_graph_collection(&runtime, "network");
+        for sql in [
+            "CREATE TABLE people (id INT PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE notes (a INT)",
+            "CREATE UNIQUE INDEX notes_a ON notes (a) USING HASH",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        for (name, good, bad) in [
+            (
+                "people",
+                r#"{"id":1,"name":"a"},{"id":2,"name":"b"}"#,
+                r#"{"id":3,"name":null}"#,
+            ),
+            ("notes", r#"{"a":1},{"a":2}"#, r#"{"a":1}"#),
+            (
+                "network",
+                r#"{"label":"Host","name":"app"},{"label":"Host","name":"db"}"#,
+                r#"{"label":"x","from":1}"#,
+            ),
+        ] {
+            let insert = |items: String| {
+                let body = format!(r#"{{"collection":"{name}","payloads":[{items}]}}"#);
+                run_insert_dispatch(&runtime, &bulk_insert_frame(5, body.into_bytes()))
+            };
+            let count = || {
+                let rows = runtime.execute_query(&format!("SELECT * FROM {name}"));
+                rows.expect(name).result.records.len()
+            };
+            let refused = insert(format!("{good},{bad}"));
+            assert_eq!(refused.kind, MessageKind::Error, "{name}");
+            assert_eq!(count(), 0, "{name}");
+            let stored = insert(good.to_string());
+            let text = String::from_utf8_lossy(&stored.payload);
+            assert_eq!(stored.kind, MessageKind::BulkOk, "{name}: {text}");
+            assert_eq!(count(), 2, "{name}");
+        }
     }
 
     #[test]

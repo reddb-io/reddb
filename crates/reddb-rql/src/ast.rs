@@ -206,6 +206,8 @@ pub struct ExprSubquery {
 /// Internal expression name for SQL EXISTS. Its first argument is the
 /// subquery; the aggregate planner can attach values from the outer group.
 pub const EXISTS_EXPR: &str = "__SQL_EXISTS";
+/// A value as a column mask shows it. The second argument names the mask.
+pub const MASKED_EXPR: &str = "__SQL_MASKED";
 
 /// Visit an expression and its children in the current query scope.
 pub fn visit_expr<'a, F: FnMut(&'a Expr)>(expr: &'a Expr, visit: &mut F) {

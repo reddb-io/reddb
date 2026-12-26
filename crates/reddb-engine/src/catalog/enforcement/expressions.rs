@@ -10,6 +10,30 @@ fn expression_error(column: &str, error: impl std::fmt::Display) -> ContractErro
     ContractError::Query(format!("column '{column}' expression: {error}"))
 }
 
+/// The error of an expression names the column and what failed, not a value.
+fn evaluation_error(column: &str, error: EvalError) -> ContractError {
+    expression_error(column, error.without_value())
+}
+
+/// `value` was computed from stored ones. See [`evaluation_error`].
+fn normalize_computed(
+    collection: &str,
+    column: &ResolvedColumnRule,
+    value: Value,
+) -> ContractResult<Value> {
+    let is_null = matches!(value, Value::Null);
+    normalize_contract_value(collection, column, value).map_err(|error| {
+        if is_null {
+            return error;
+        }
+        ContractError::Query(format!(
+            "column '{}' in collection '{collection}' requires type '{}' but its expression gives \
+             a value that cannot be coerced",
+            column.name, column.data_type_name
+        ))
+    })
+}
+
 pub(super) fn apply_contract_expressions(
     contract: &CollectionContract,
     columns: &[ResolvedColumnRule],
@@ -40,12 +64,12 @@ pub(super) fn apply_contract_expressions(
             .as_ref()
             .expect("ordered generated field has expression");
         let value =
-            evaluate(expression, &values).map_err(|error| expression_error(&column.name, error))?;
+            evaluate(expression, &values).map_err(|error| evaluation_error(&column.name, error))?;
         let rule = columns
             .iter()
             .find(|rule| rule.name == column.name)
             .ok_or_else(|| expression_error(&column.name, "missing column type"))?;
-        let value = normalize_contract_value(&contract.name, rule, value)?;
+        let value = normalize_computed(&contract.name, rule, value)?;
         values.insert(column.name.clone(), value.clone());
         // VIRTUAL generated columns occupy zero bytes in row storage / WAL;
         // they stay in `values` only so CHECK constraints and downstream STORED
@@ -59,7 +83,7 @@ pub(super) fn apply_contract_expressions(
             continue;
         };
         match evaluate(expression, &values)
-            .map_err(|error| expression_error(&column.name, error))?
+            .map_err(|error| evaluation_error(&column.name, error))?
         {
             Value::Boolean(true) | Value::Null => {}
             Value::Boolean(false) => {
@@ -114,12 +138,12 @@ impl<'a> VirtualColumns<'a> {
         let field = FieldRef::column("", name);
         let value = row
             .try_get(&field)
-            .map_err(|error| expression_error(name, error))?
+            .map_err(|error| evaluation_error(name, error))?
             .ok_or_else(|| expression_error(name, "missing column"))?;
         let rule = self
             .rule(name)
             .ok_or_else(|| expression_error(name, "missing column type"))?;
-        normalize_contract_value(&self.contract.name, rule, value)
+        normalize_computed(&self.contract.name, rule, value)
     }
 
     fn rule(&self, name: &str) -> Option<&ResolvedColumnRule> {

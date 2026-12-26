@@ -21,8 +21,6 @@
 //! the single source of truth for what "equal envelope" means at the
 //! user-visible level.
 
-#![cfg(all(feature = "redwire", feature = "embedded"))]
-
 #[path = "../../support/mod.rs"]
 mod support;
 

@@ -26,7 +26,9 @@ use crate::error::{ClientError, ErrorCode, Result};
 use crate::params::Value as ParamValue;
 use crate::router::{HealthAwareRouter, Outcome};
 use crate::topology::ClusterMembership;
-use crate::types::{BulkInsertResult, InsertResult, JsonValue, QueryResult, ValueOut};
+use crate::types::{
+    json_to_value_out, BulkInsertResult, InsertResult, JsonValue, QueryResult, ValueOut,
+};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Default per-endpoint pool size when callers don't specify one.
@@ -978,32 +980,10 @@ fn parse_row_value(value: &serde_json::Value) -> Vec<(String, ValueOut)> {
         .as_object()
         .map(|row| {
             row.iter()
-                .map(|(key, value)| (key.clone(), parse_scalar(value)))
+                .map(|(key, value)| (key.clone(), json_to_value_out(value)))
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn parse_scalar(value: &serde_json::Value) -> ValueOut {
-    match value {
-        serde_json::Value::Null => ValueOut::Null,
-        serde_json::Value::Bool(b) => ValueOut::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                ValueOut::Integer(i)
-            } else if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 {
-                    ValueOut::Integer(f as i64)
-                } else {
-                    ValueOut::Float(f)
-                }
-            } else {
-                ValueOut::String(n.to_string())
-            }
-        }
-        serde_json::Value::String(s) => ValueOut::String(s.clone()),
-        other => ValueOut::String(other.to_string()),
-    }
 }
 
 fn params_to_grpc_values(params: &[ParamValue]) -> Vec<reddb_grpc_proto::QueryValue> {

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use reddb_engine::query::parameters::visit_expr;
 use reddb_rql::ast::{
     AlterOperation, AlterTableQuery, CreateViewQuery, Expr, FieldRef, InsertQuery,
-    OnConflictAction, QueryExpr, SelectItem, SqlDmlSource, TableSource, UpdateQuery,
+    OnConflictAction, QueryExpr, SelectItem, SqlDmlSource, TableSource, UpdateQuery, MASKED_EXPR,
 };
 use reddb_types::catalog::SubscriptionDescriptor;
 
@@ -31,7 +31,7 @@ use super::authz::privilege::collect_nested_read_tables;
 use super::execution_context::current_caller_is_privileged;
 use super::impl_core_result_cache_scopes::{collect_table_refs, reads_universal_source};
 use super::masking::{canonical_masking_table_key, TableMaskingPlan};
-use super::virtual_columns::expand_virtual_generated_columns;
+use super::virtual_columns::expand_with_marks;
 use super::RedDBRuntime;
 use crate::api::{RedDBError, RedDBResult};
 
@@ -420,8 +420,9 @@ impl RedDBRuntime {
         let QueryExpr::Table(table) = &mut body else {
             return true;
         };
+        let plan = self.masking_plan_for_caller(&table.table);
         if !matches!(table.source, None | Some(TableSource::Name(_)))
-            || expand_virtual_generated_columns(self, table).is_err()
+            || expand_with_marks(self, table, plan.as_ref()).is_err()
         {
             return true;
         }
@@ -436,11 +437,15 @@ impl RedDBRuntime {
                     let SelectItem::Expr { expr, .. } = item else {
                         return true;
                     };
-                    let mut nested = false;
+                    let mut hides = false;
                     visit_expr(expr, &mut |node| {
-                        nested |= matches!(node, Expr::Subquery { .. });
+                        hides |= match node {
+                            Expr::Subquery { .. } => true,
+                            Expr::FunctionCall { name, .. } => name == MASKED_EXPR,
+                            _ => false,
+                        };
                     });
-                    nested || find_column(expr, |name| reads_masked(name, &relations)).is_some()
+                    hides || find_column(expr, |name| reads_masked(name, &relations)).is_some()
                 })
         })
     }

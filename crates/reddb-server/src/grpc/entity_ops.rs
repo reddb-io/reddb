@@ -231,16 +231,21 @@ pub(crate) fn bulk_create_reply(
         return Err(Status::invalid_argument("payload_json cannot be empty"));
     }
 
-    let mut items = Vec::with_capacity(request.payload_json.len());
-    for payload_json in request.payload_json {
-        items.push(handler(
+    let create = |payload_json| {
+        handler(
             runtime,
             JsonCreateRequest {
                 collection: request.collection.clone(),
                 payload_json,
             },
-        )?);
-    }
+        )
+    };
+    let items: Vec<EntityReply> = runtime
+        .runtime
+        .store_whole_entity_list(request.payload_json.len(), || {
+            request.payload_json.into_iter().map(create).collect()
+        })
+        .map_err(entity_error_to_status)??;
 
     Ok(BulkEntityReply {
         ok: true,
