@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.62.36
+
+### Patch Changes
+
+- 7531c32: A `JOIN` and a nested `SELECT` read a `VIRTUAL` generated column as they read a `STORED` one. They read `NULL` instead: a `JOIN` showed an empty column and found no rows by it, and `DELETE … WHERE NOT EXISTS (… = t.virtual_column)` deleted every row (B-1171).
+- 8bd2cff: A table that was dropped, emptied or made again while another client had changed it in an open transaction no longer gets the rows of that transaction back after a restart, or on a replica.
+- 0fab9ea: `SEARCH SPATIAL`, and `RETURNING *` of a write to existing rows, answer like a `SELECT` of the same collection.
+- 0fab9ea: `VIRTUAL` generated columns behave like stored columns in more places. An error in the expression of a column names the column and what failed.
+
 ## 1.62.35
 
 ### Patch Changes
