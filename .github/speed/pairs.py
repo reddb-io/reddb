@@ -12,7 +12,10 @@ SCRIPTS = {
     "delete": "\set i :i + 1\nDELETE FROM gone WHERE id = :i;\n",
 }
 COUNT = {"update": 30000, "update-more": 30000, "delete": 20000}
-CELLS = [(kind, mode, 1) for kind in SCRIPTS for mode in ("simple", "prepared")]
+TIMED = "--timed-update" in sys.argv[5:]
+CELLS = [("update-more", "simple", 1)] if TIMED else [
+    (kind, mode, 1) for kind in SCRIPTS for mode in ("simple", "prepared")
+]
 
 
 def processor_seconds(pid):
@@ -60,7 +63,8 @@ def run(binary, scripts):
             if kind == "delete":
                 fill("gone")
             post("/checkpoint", {})
-            command = [PGBENCH, "-n", "-M", mode, "-c", str(clients), "-j", str(min(clients, 2)), "-t", str(COUNT[kind] // clients)]
+            duration = ["-T", "60", "--random-seed=131"] if TIMED else ["-t", str(COUNT[kind] // clients)]
+            command = [PGBENCH, "-n", "-M", mode, "-c", str(clients), "-j", str(min(clients, 2)), *duration]
             command += ["-f", scripts[kind], "-h", "127.0.0.1", "-p", str(ports["pg"]), "-U", "t", "-D", "i=0", "t"]
             before = processor_seconds(server.pid)
             done = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "PGSSLMODE": "disable"})
@@ -69,7 +73,12 @@ def run(binary, scripts):
             failed = re.search(r"number of failed transactions: ([0-9]+)", done.stdout)
             if done.returncode or not tps or (failed and failed[1] != "0"):
                 raise SystemExit(f"{kind} {mode} {clients}: {done.stdout}\n{done.stderr[-2000:]}")
-            speed[kind, mode, clients] = 1e6 * used / COUNT[kind], float(tps[1])
+            processed = re.search(r"number of transactions actually processed:\s*(\d+)", done.stdout)
+            if not processed or int(processed[1]) <= 0 or (not TIMED and int(processed[1]) != COUNT[kind]):
+                raise SystemExit(done.stdout)
+            speed[kind, mode, clients] = 1e6 * used / int(processed[1]), float(tps[1])
+            if TIMED:
+                print(os.path.basename(binary), processed[1], "transactions", used, "CPU seconds", flush=True)
             if kind == "delete":
                 assert b'"n":0' in sql("SELECT COUNT(*) AS n FROM gone").replace(b" ", b"")
     except Exception:
@@ -96,6 +105,7 @@ for pair in range(PAIRS):
         for cell, numbers in run(BUILDS[name], scripts).items():
             found[cell][name].append(numbers)
     print("pair", pair + 1, "done", flush=True)
+random.seed(131)
 print("statement mode clients build | main, build | median ratio to main | 95% interval of that median | each round")
 for part, title in enumerate(("processor microseconds per statement", "statements per second")):
     print("##", title)
