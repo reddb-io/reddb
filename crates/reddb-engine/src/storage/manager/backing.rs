@@ -959,6 +959,23 @@ impl SegmentManager {
         Some(self.checkpoint_revisions())
     }
 
+    /// From here on, the segments that a new base replaces stay in memory until
+    /// [`Self::free_replaced_rows`]. Freeing them takes time in proportion to
+    /// their rows, and a host that holds its writers back while it installs the
+    /// base can do it after it let them go on. Nobody reads these segments any
+    /// more, except a reader that has them already.
+    pub fn keep_replaced_rows(&self) {
+        self.replaced.lock().get_or_insert_default();
+    }
+
+    /// Free what [`Self::keep_replaced_rows`] kept, and keep nothing from here
+    /// on. Returns the number of segments.
+    pub fn free_replaced_rows(&self) -> usize {
+        // Freed without the lock.
+        let replaced = self.replaced.lock().take();
+        replaced.map_or(0, |segments| segments.len())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn install_backing_in(
         &self,
@@ -1016,15 +1033,23 @@ impl SegmentManager {
             None
         };
         let mut retired = self.retired.write();
+        let mut replaced = self.replaced.lock();
         if let Some(source) = growing.take() {
             self.restore_sequence_id_next(source.read().sequence_id_next());
             retired.push(Arc::downgrade(&source));
+            if let Some(replaced) = replaced.as_mut() {
+                replaced.push(source);
+            }
         }
         for source in sealed.drain(..) {
             self.restore_sequence_id_next(source.read().sequence_id_next());
             source.write().detach_count();
             retired.push(Arc::downgrade(&source));
+            if let Some(replaced) = replaced.as_mut() {
+                replaced.push(source);
+            }
         }
+        drop(replaced);
         *consolidation = None;
         self.entity_segment.write().clear();
         if let Some(segment) = overlay {

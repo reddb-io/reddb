@@ -599,10 +599,11 @@ pub(crate) use checkpoint_delta::{
 pub use commit::DurableWalCommitBatch;
 pub(crate) use commit::{PendingResultCacheAppend, StoreWalAction};
 pub(crate) use impl_pages::paced_primary::{PacedPrimaryTelemetry, PreparedPrimary};
+pub(crate) use impl_pages::FreesReplacedRows;
 #[cfg(test)]
 pub(crate) use impl_pages::{
     arm_checkpoint_kill, set_checkpoint_hook, take_deferred_collections,
-    take_republished_collections,
+    take_republished_collections, REPLACED_ROWS_FREED,
 };
 
 /// Identity of a system collection's contents a cached read was taken from: the

@@ -102,6 +102,65 @@ impl std::ops::Deref for PublishedTrees<'_> {
     }
 }
 
+thread_local! {
+    /// The collections whose replaced rows the save of this thread still has to
+    /// free. `None`: nobody asked for it, and an installation frees them itself.
+    static REPLACED_ROWS: std::cell::RefCell<Option<Vec<Arc<SegmentManager>>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The segments that each save freed, and whether it still held a store lock.
+    #[cfg(test)]
+    pub(crate) static REPLACED_ROWS_FREED: std::cell::RefCell<Vec<(usize, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rows in memory that a save replaces with its new pages are freed when
+/// the outermost of these ends. That takes time in proportion to the rows, so
+/// make one before the locks that hold the writers.
+pub(crate) struct FreesReplacedRows {
+    outermost: bool,
+    _same_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl FreesReplacedRows {
+    pub(crate) fn at_the_end() -> Self {
+        let outermost = REPLACED_ROWS.with_borrow_mut(|rows| {
+            let first = rows.is_none();
+            rows.get_or_insert_default();
+            first
+        });
+        Self {
+            outermost,
+            _same_thread: std::marker::PhantomData,
+        }
+    }
+
+    fn keep_rows_of(manager: &Arc<SegmentManager>) {
+        REPLACED_ROWS.with_borrow_mut(|rows| {
+            if let Some(rows) = rows {
+                manager.keep_replaced_rows();
+                rows.push(Arc::clone(manager));
+            }
+        });
+    }
+}
+
+impl Drop for FreesReplacedRows {
+    fn drop(&mut self) {
+        if !self.outermost {
+            return;
+        }
+        let managers = REPLACED_ROWS.take().unwrap_or_default();
+        let _freed: usize = managers
+            .iter()
+            .map(|manager| manager.free_replaced_rows())
+            .sum();
+        #[cfg(test)]
+        REPLACED_ROWS_FREED.with_borrow_mut(|freed| {
+            freed.push((_freed, super::publication_fence::any_held_by_this_thread()));
+        });
+    }
+}
+
 /// Says that a save holds the writers, for as long as it lives.
 struct WritersHeld<'a>(&'a std::sync::atomic::AtomicBool);
 
@@ -3779,6 +3838,7 @@ impl UnifiedStore {
             None
         };
         let prepared = prepared.or(auto_prepared.as_ref());
+        let _replaced_rows = FreesReplacedRows::at_the_end();
         let timing = CheckpointPhase::start("publication_lock", "");
         let _vault_guard = self.vault_publication_lock.lock();
         let _writers_held = WritersHeld::from_here(&self.save_holds_writers);
@@ -4620,6 +4680,7 @@ impl UnifiedStore {
                 {
                     if let Some(tree) = btree_indices.get(name) {
                         let _timing = CheckpointPhase::start("install_backing", name);
+                        FreesReplacedRows::keep_rows_of(manager);
                         let source = {
                             use reddb_engine::storage::collection_read::PagedCollection;
                             let keys = self.key_indices.read();

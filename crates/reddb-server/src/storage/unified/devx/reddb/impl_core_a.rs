@@ -1242,6 +1242,7 @@ impl RedDB {
         if self.options.read_only {
             return Ok(());
         }
+        let _replaced_rows = crate::storage::unified::store::FreesReplacedRows::at_the_end();
         let waiting = std::time::Instant::now();
         tracing::debug!(phase = "local_flush_lock", "waiting for publication lock");
         let _publication = self.store.vault_publication_lock.lock();
@@ -1277,8 +1278,10 @@ impl RedDB {
             finish_cut();
             return Ok(());
         }
+        let replaced_rows = crate::storage::unified::store::FreesReplacedRows::at_the_end();
         self.flush_local_data(true, prepared, deferral, repack_collection)?;
         finish_cut();
+        drop(replaced_rows);
         self.finish_local_flush()
     }
 

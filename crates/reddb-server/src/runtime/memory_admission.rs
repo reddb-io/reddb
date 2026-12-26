@@ -1012,6 +1012,7 @@ impl crate::RedDBRuntime {
         // fence first, the statements inside the gate wait for this checkpoint
         // to give the fence back, and it waits for them to leave. A caller at
         // one of these boundaries holds no lock a statement could wait for.
+        let _replaced_rows = crate::storage::unified::store::FreesReplacedRows::at_the_end();
         let _admission = if matches!(
             boundary,
             CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
