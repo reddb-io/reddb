@@ -11,6 +11,7 @@ use crate::storage::engine::{DistanceMetric, HnswConfig, HnswIndex};
 use crate::storage::query::unified::ExecutionError;
 
 use super::super::entity::{EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
+use super::super::manager::Versions;
 use super::super::store::UnifiedStore;
 use super::builders::{
     CrossModalMatch, GraphQueryBuilder, GraphStartPoint, HybridQueryBuilder, JoinPhase, JoinStep,
@@ -294,7 +295,10 @@ pub fn execute_table_query(
 
     if let Some(manager) = store.get_collection(&query.collection) {
         let filters = &query.filters;
-        let entities = manager.query_all_zoned(&[], |e| apply_filters(e, filters));
+        let entities = manager
+            .rows(Versions::Latest)
+            .collect(|e| apply_filters(e, filters))
+            .map_err(|error| ExecutionError::new(error.to_string()))?;
         scanned += entities.len();
         for entity in entities {
             matches.push(ScoredMatch {
@@ -338,7 +342,10 @@ pub fn execute_scan_query(
 
     if let Some(manager) = store.get_collection(&query.collection) {
         let filters = &query.filters;
-        let entities = manager.query_all_zoned(&[], |e| apply_filters(e, filters));
+        let entities = manager
+            .rows(Versions::Latest)
+            .collect(|e| apply_filters(e, filters))
+            .map_err(|error| ExecutionError::new(error.to_string()))?;
         scanned += entities.len();
         for entity in entities {
             matches.push(ScoredMatch {

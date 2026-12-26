@@ -2,9 +2,9 @@
 //!
 //! Fluent query API for multi-modal queries across tables, graphs, and vectors.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::super::manager::Versions;
 use super::super::{EntityData, EntityId, EntityKind, MetadataValue, UnifiedEntity, UnifiedStore};
 use super::error::DevXError;
 use super::helpers::cosine_similarity;
@@ -136,50 +136,57 @@ impl QueryBuilder {
                 None => continue,
             };
 
-            let entities = manager.query_all(|_| true);
+            manager
+                .rows(Versions::Latest)
+                .each(|entity| {
+                    let mut score = 0.0f32;
+                    let mut include = true;
 
-            for entity in entities {
-                let mut score = 0.0f32;
-                let mut include = true;
+                    // Vector similarity
+                    if let Some(ref query_vec) = self.vector_query {
+                        let sim = match &entity.data {
+                            EntityData::Vector(v) => cosine_similarity(query_vec, &v.dense),
+                            _ => entity
+                                .embeddings()
+                                .iter()
+                                .map(|e| cosine_similarity(query_vec, &e.vector))
+                                .fold(0.0f32, f32::max),
+                        };
 
-                // Vector similarity
-                if let Some(ref query_vec) = self.vector_query {
-                    let sim = match &entity.data {
-                        EntityData::Vector(v) => cosine_similarity(query_vec, &v.dense),
-                        _ => entity
-                            .embeddings()
-                            .iter()
-                            .map(|e| cosine_similarity(query_vec, &e.vector))
-                            .fold(0.0f32, f32::max),
-                    };
-
-                    if sim < self.similarity_threshold {
-                        include = false;
-                    } else {
-                        score = sim;
-                    }
-                }
-
-                // Property filters
-                if include {
-                    let props = self.extract_properties(&entity);
-                    for (key, filter) in &self.property_filters {
-                        if !filter.matches(props.get(key)) {
+                        if sim < self.similarity_threshold {
                             include = false;
-                            break;
+                        } else {
+                            score = sim;
                         }
                     }
-                }
 
-                if include {
-                    results.push(QueryResultItem {
-                        entity,
-                        collection: col_name.clone(),
-                        score,
-                        expanded: Vec::new(),
-                    });
-                }
-            }
+                    // Property filters
+                    if include {
+                        for (key, filter) in &self.property_filters {
+                            let value = match &entity.data {
+                                EntityData::Node(n) => n.properties.get(key),
+                                EntityData::Edge(e) => e.properties.get(key),
+                                EntityData::Row(r) => r.get_field(key),
+                                _ => None,
+                            };
+                            if !filter.matches(value) {
+                                include = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if include {
+                        results.push(QueryResultItem {
+                            entity: entity.clone(),
+                            collection: col_name.clone(),
+                            score,
+                            expanded: Vec::new(),
+                        });
+                    }
+                    true
+                })
+                .map_err(|error| DevXError::Storage(error.to_string()))?;
         }
 
         // Sort by score
@@ -213,17 +220,6 @@ impl QueryBuilder {
             offset: self.offset,
             limit: self.limit,
         })
-    }
-
-    fn extract_properties(&self, entity: &UnifiedEntity) -> HashMap<String, Value> {
-        match &entity.data {
-            EntityData::Node(n) => n.properties.clone(),
-            EntityData::Edge(e) => e.properties.clone(),
-            EntityData::Row(r) => r.named.as_deref().cloned().unwrap_or_default(),
-            EntityData::Vector(_) => HashMap::new(),
-            EntityData::TimeSeries(_) => HashMap::new(),
-            EntityData::QueueMessage(_) => HashMap::new(),
-        }
     }
 
     fn expand_entity(&self, id: EntityId, edge_label: &str, depth: u32) -> Vec<ExpandedEntity> {

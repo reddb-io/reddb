@@ -2330,6 +2330,8 @@ mod evaluator_differential;
 mod failed_read_tests;
 #[cfg(test)]
 mod full_read_tests;
+#[cfg(test)]
+mod rows_on_disk_tests;
 mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;
