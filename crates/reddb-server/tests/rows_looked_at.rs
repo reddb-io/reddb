@@ -8,6 +8,7 @@ use reddb_server::replication::ReplicationConfig;
 use reddb_server::runtime::mvcc::set_current_connection_id;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use std::collections::HashMap;
 
 /// Rows in every collection before the others are changed.
 const FIRST_ROWS: u64 = 2_000;
@@ -83,17 +84,17 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQuery
         .unwrap_or_else(|error| panic!("{}: {error}", &sql[..sql.len().min(200)]))
 }
 
-fn sum(
-    runtime: &RedDBRuntime,
-    count: impl Fn(&reddb_server::storage::SegmentManager) -> u64,
-) -> u64 {
+/// The rows in memory that were gone through so far, for each collection.
+fn walked(runtime: &RedDBRuntime) -> HashMap<String, u64> {
     let store = runtime.db().store();
     store
         .list_collections()
-        .iter()
-        .filter_map(|name| store.get_collection(name))
-        .map(|rows| count(&rows))
-        .sum()
+        .into_iter()
+        .filter_map(|name| {
+            let rows = store.get_collection(&name)?.rows_walked_in_memory();
+            Some((name, rows))
+        })
+        .collect()
 }
 
 fn rows_in_memory(runtime: &RedDBRuntime, collection: &str) -> u64 {
@@ -186,9 +187,10 @@ fn a_message(runtime: &RedDBRuntime) -> String {
     }
 }
 
-/// The rows in memory that one try went through. The smallest of a few tries,
-/// because other work of the server is counted too.
-fn looked_at(runtime: &RedDBRuntime, statements: &[&str]) -> u64 {
+/// The rows in memory that one try went through, and the collection with the
+/// most of them. The smallest of a few tries, because other work of the server
+/// is counted too.
+fn looked_at(runtime: &RedDBRuntime, statements: &[&str]) -> (u64, String) {
     (1..=TRIES)
         .map(|k| {
             let message = if statements.iter().any(|sql| sql.contains("{m}")) {
@@ -200,11 +202,17 @@ fn looked_at(runtime: &RedDBRuntime, statements: &[&str]) -> u64 {
                 .iter()
                 .map(|sql| sql.replace("{k}", &k.to_string()).replace("{m}", &message))
                 .collect();
-            let before = sum(runtime, |rows| rows.rows_walked_in_memory());
+            let before = walked(runtime);
             for sql in &statements {
                 run(runtime, sql);
             }
-            sum(runtime, |rows| rows.rows_walked_in_memory()) - before
+            let new: Vec<_> = walked(runtime)
+                .into_iter()
+                .map(|(name, rows)| (rows - before.get(&name).unwrap_or(&0), name))
+                .collect();
+            let all = new.iter().map(|(rows, _)| rows).sum();
+            let (_, most) = new.into_iter().max().expect("a collection");
+            (all, most)
         })
         .min()
         .expect("a try")
@@ -213,18 +221,18 @@ fn looked_at(runtime: &RedDBRuntime, statements: &[&str]) -> u64 {
 #[test]
 fn a_statement_about_one_row_does_not_go_through_the_others() {
     set_current_connection_id(1);
-    let mut worst = [0; CASES.len()];
+    let mut worst = vec![(0, String::new()); CASES.len()];
     for primary in [false, true] {
         for saved in [true, false] {
             for changed in CHANGED {
                 let directory = tempfile::tempdir().expect("directory");
                 let runtime = open(&directory, primary, saved, changed);
                 for (case, (name, statements)) in CASES.iter().enumerate() {
-                    let rows = looked_at(&runtime, statements);
-                    worst[case] = rows.max(worst[case]);
+                    let (rows, most) = looked_at(&runtime, statements);
                     println!(
-                        "ROWS {rows} {name}; primary {primary}, saved {saved}, {changed} changed"
+                        "ROWS {rows} {name}; {most}; primary {primary}, saved {saved}, {changed} new"
                     );
+                    worst[case] = (rows, most).max(worst[case].clone());
                 }
                 // A checkpoint in between would have emptied the memory, and
                 // the numbers above would say nothing.
@@ -242,7 +250,7 @@ fn a_statement_about_one_row_does_not_go_through_the_others() {
     // The count must see a walk, or every number above could be 0 by mistake.
     let directory = tempfile::tempdir().expect("directory");
     let runtime = open(&directory, false, false, 0);
-    let walk = looked_at(&runtime, &["SELECT id FROM t WHERE code LIKE '%zz{k}%'"]);
+    let (walk, _) = looked_at(&runtime, &["SELECT id FROM t WHERE code LIKE '%zz{k}%'"]);
     assert!(
         walk >= FIRST_ROWS,
         "a read of the whole table counted {walk} rows"
@@ -251,8 +259,8 @@ fn a_statement_about_one_row_does_not_go_through_the_others() {
     let grown: Vec<_> = CASES
         .iter()
         .zip(worst)
-        .filter(|(_, rows)| *rows > MOST)
-        .map(|((name, _), rows)| (*name, rows))
+        .filter(|(_, (rows, _))| *rows > MOST)
+        .map(|((name, _), worst)| (*name, worst))
         .collect();
     let new: Vec<_> = grown
         .iter()
