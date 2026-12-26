@@ -2930,6 +2930,155 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
     stream
 }
 
+async fn check_large_statement(operation: &str) {
+    use reddb_wire::legacy::WireValue;
+    use reddb_wire::redwire::{decode_bulk_ok_count_payload, MessageKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 1).await;
+    let run_sql = |sql: &str| {
+        tokio::task::block_in_place(|| exec_sql(&nodes[0].runtime, sql))
+            .unwrap_or_else(|error| panic!("{operation}: {error}"))
+    };
+    run_sql("CREATE TABLE statement_rows (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !nodes.iter().all(|node| {
+        node.coordinator.catalog_snapshot().range_count() == 1
+            && node
+                .runtime
+                .db()
+                .collection_contract("statement_rows")
+                .is_some()
+    }) {
+        assert!(Instant::now() < deadline, "range not ready");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let insert = |first: i64, count: i64| {
+        let values = (first..first + count)
+            .map(|id| format!("({id},7)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        run_sql(&format!(
+            "INSERT INTO statement_rows (id,v) VALUES {values}"
+        ));
+    };
+    let check_copies = |wanted: Option<i64>| {
+        let expected: Vec<_> = wanted
+            .into_iter()
+            .flat_map(|value| (1..=5000).map(move |id| (id, value)))
+            .collect();
+        for node in &nodes {
+            let table = node
+                .runtime
+                .db()
+                .store()
+                .get_collection("statement_rows")
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let mut actual = Vec::new();
+                table.scan_for_each(None, |entity| {
+                    let row = entity.data.as_row().expect("stored row");
+                    actual.push((
+                        val_as_i64(row.get_field("id")).unwrap(),
+                        val_as_i64(row.get_field("v")).unwrap(),
+                    ));
+                    true
+                });
+                actual.sort_unstable();
+                if actual == expected {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{operation} on {}: {} of {} rows, first difference {:?}",
+                    node.node_id,
+                    actual.len(),
+                    expected.len(),
+                    actual.iter().zip(&expected).find(|(a, b)| a != b)
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+
+    match operation {
+        "insert" => insert(1, 5000),
+        "update" | "delete" => {
+            for start in (1..=5000).step_by(1000) {
+                insert(start, 1000);
+            }
+            tokio::task::block_in_place(|| check_copies(Some(7)));
+            run_sql(if operation == "update" {
+                "UPDATE statement_rows SET v = 9 WHERE v = 7"
+            } else {
+                "DELETE FROM statement_rows WHERE v = 7"
+            });
+        }
+        "bulk" => {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let runtime = Arc::new(nodes[0].runtime.clone());
+            let server = tokio::spawn(async move {
+                let _ =
+                    reddb_server::wire::redwire::start_redwire_listener_on(listener, runtime).await;
+            });
+            let mut stream = redwire_connect_anonymous(address).await;
+            let rows: Vec<_> = (1..=5000)
+                .map(|id| vec![WireValue::I64(id), WireValue::I64(7)])
+                .collect();
+            let reply = b98_send_bulk(
+                &mut stream,
+                10,
+                MessageKind::BulkInsertBinary,
+                "statement_rows",
+                &["id", "v"],
+                &rows,
+            )
+            .await;
+            server.abort();
+            assert_eq!(
+                reply.kind,
+                MessageKind::BulkOk,
+                "{}",
+                String::from_utf8_lossy(&reply.payload)
+            );
+            assert_eq!(decode_bulk_ok_count_payload(&reply.payload).unwrap(), 5000);
+        }
+        _ => unreachable!(),
+    }
+    let wanted = match operation {
+        "delete" => None,
+        "update" => Some(9),
+        _ => Some(7),
+    };
+    tokio::task::block_in_place(|| check_copies(wanted));
+    for node in nodes {
+        node.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn large_statement_insert_reaches_each_copy() {
+    check_large_statement("insert").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn large_statement_update_reaches_each_copy() {
+    check_large_statement("update").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn large_statement_delete_reaches_each_copy() {
+    check_large_statement("delete").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn large_statement_bulk_reaches_each_copy() {
+    check_large_statement("bulk").await;
+}
+
 /// Phase E Pillar 1: Cluster-aware zero-SQL-parse `BulkInsertBinary` and
 /// `BulkInsertPrevalidated` partition rows by shard key across all 3 owners
 /// (12 ranges), forward 1 binary batch per remote owner, write locally via
