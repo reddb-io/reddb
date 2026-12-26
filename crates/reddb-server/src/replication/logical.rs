@@ -1917,7 +1917,12 @@ impl LogicalChangeApplier {
                         // Source and replica allocators are independent. A source
                         // xid already in a local snapshot's past must not make a
                         // newly arriving physical version visible retroactively.
-                        if let Some(existing) = previous.iter().find(|old| old.id == entity.id) {
+                        // A row of an undone transaction is hidden for good and
+                        // must not hide the row that has its id now.
+                        let existing = previous.iter().find(|old| {
+                            old.id == entity.id && !runtime.snapshot_manager().is_aborted(old.xmin)
+                        });
+                        if let Some(existing) = existing {
                             entity.set_xmin(existing.xmin);
                         } else {
                             entity.set_xmin(

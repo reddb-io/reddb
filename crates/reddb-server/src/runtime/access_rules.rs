@@ -3044,4 +3044,307 @@ mod tests {
         assert_eq!(stored_rows(&replica, "old"), None);
         assert_eq!(stored_rows(&replica, "kept"), Some(usize::from(committed)));
     }
+
+    const FORMER_CLIENT: u64 = 71;
+
+    fn run_as(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<usize, String> {
+        crate::runtime::mvcc::set_current_connection_id(client);
+        let result = runtime.execute_query(sql);
+        crate::runtime::mvcc::clear_current_connection_id();
+        match result {
+            Ok(answer) => Ok(answer.result.records.len()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn some_rows(from: usize, to: usize, n: usize) -> String {
+        let rows: Vec<_> = (from..to).map(|id| format!("({id}, {n})")).collect();
+        format!("INSERT INTO t (id, n) VALUES {}", rows.join(", "))
+    }
+
+    /// A primary and its replica, with the same 400 rows.
+    fn two_servers(directory: &Path) -> (RedDBRuntime, RedDBRuntime) {
+        let open_one = |name: &str, replication: ReplicationConfig| {
+            let options =
+                small(&directory.join(name), replication).with_replica_loop_enabled(false);
+            open_with(options).0
+        };
+        let first = open_one("first.rdb", ReplicationConfig::primary());
+        // An empty replica asks its primary for a copy when it starts.
+        drop(open_one("second.rdb", ReplicationConfig::standalone()));
+        let second = open_one("second.rdb", ReplicationConfig::replica("127.0.0.1:1"));
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)".to_string(),
+            some_rows(0, 400, 0),
+        ] {
+            run_as(&first, 1, &sql).expect("first rows");
+        }
+        follow(&first, &second, &LogicalChangeApplier::new(0));
+        (first, second)
+    }
+
+    /// The replica `second` becomes the primary. Returns the position in the log
+    /// from which `first` has to follow it.
+    fn change_roles(first: &RedDBRuntime, second: &RedDBRuntime, term: u64) -> u64 {
+        let applied = first.primary_logical_head_lsn();
+        first
+            .demote_to_replica_in_process("127.0.0.1:1".into(), term)
+            .expect("becomes a replica");
+        second
+            .promote_to_primary_in_process("second", term, applied)
+            .expect("becomes the primary");
+        second.primary_logical_head_lsn()
+    }
+
+    /// The rows by a walk, and some of them by the key.
+    fn table_of(runtime: &RedDBRuntime) -> Vec<(Option<i64>, Option<i64>)> {
+        let read = |sql: &str| -> Vec<_> {
+            let rows = answer(runtime, sql).into_iter();
+            rows.map(|row| {
+                let cell = |at: usize| row[at].as_ref().and_then(Value::as_integer);
+                (cell(0), cell(1))
+            })
+            .collect()
+        };
+        let mut rows = read("SELECT id, n FROM t");
+        rows.sort();
+        for id in [0, 49, 199, 200, 299, 399, 1_000, 1_099, 2_000, 5_000, 5_299] {
+            rows.extend(read(&format!("SELECT id, n FROM t WHERE id = {id}")));
+            rows.push((Some(-1), Some(id)));
+        }
+        rows
+    }
+
+    fn difference(primary: &RedDBRuntime, replica: &RedDBRuntime) -> Option<(usize, usize, usize)> {
+        let (expected, found) = (table_of(primary), table_of(replica));
+        let missing = expected.iter().filter(|row| !found.contains(row)).count();
+        let extra = found.iter().filter(|row| !expected.contains(row)).count();
+        (expected != found).then_some((expected.len(), missing, extra))
+    }
+
+    /// A primary becomes a replica without a restart while a client has an open
+    /// transaction. Afterwards it has to hold what the new primary holds, and
+    /// also after it is the primary again.
+    #[test]
+    fn a_former_primary_with_an_open_transaction_follows() {
+        let mut wrong = Vec::new();
+        let mut cases = 0;
+        for open_change in ["nothing", "INSERT", "UPDATE"] {
+            for change in ["INSERT", "UPDATE", "both in one transaction"] {
+                // When the client ends its transaction.
+                for end in ["COMMIT after", "ROLLBACK after", "ROLLBACK before", "never"] {
+                    cases += 1;
+                    let case = format!("open {open_change}|new primary {change}|{end}");
+                    let mut faults = Vec::new();
+                    let directory = tempfile::tempdir().expect("directory");
+                    let (first, second) = two_servers(directory.path());
+                    let client = |sql: &str| run_as(&first, FORMER_CLIENT, sql);
+                    let open = open_change != "nothing";
+                    if open {
+                        client("BEGIN").expect("BEGIN");
+                        client(&match open_change {
+                            "INSERT" => some_rows(5_000, 5_300, 1),
+                            _ => "UPDATE t SET n = 1 WHERE id < 300".to_string(),
+                        })
+                        .expect("change of the client");
+                        if end == "ROLLBACK before" {
+                            client("ROLLBACK").expect("ROLLBACK before the change of role");
+                        }
+                    }
+                    let position = change_roles(&first, &second, 5);
+                    let update = "UPDATE t SET n = 2 WHERE id >= 200".to_string();
+                    let changes = match change {
+                        "INSERT" => vec![some_rows(1_000, 1_100, 2)],
+                        "UPDATE" => vec![update],
+                        _ => vec![
+                            "BEGIN".into(),
+                            update,
+                            some_rows(1_000, 1_100, 2),
+                            "COMMIT".into(),
+                        ],
+                    };
+                    for sql in &changes {
+                        run_as(&second, 2, sql).expect("change of the new primary");
+                    }
+                    follow(&second, &first, &LogicalChangeApplier::new(position));
+
+                    // The client learns it, and its connection stays usable.
+                    if open && end != "ROLLBACK before" {
+                        let mut says_why = |sql: &str| match client(sql) {
+                            Err(error) if error.contains("became a replica") => {}
+                            other => faults.push(format!("{sql}: {other:?}")),
+                        };
+                        says_why("SELECT id FROM t WHERE id = 1");
+                        says_why("SAVEPOINT s");
+                        says_why("ROLLBACK TO SAVEPOINT s");
+                        if end == "COMMIT after" {
+                            says_why("COMMIT");
+                        }
+                        if end == "ROLLBACK after" {
+                            client("ROLLBACK").expect("ROLLBACK after the change of role");
+                        }
+                        if end != "never" && client("SELECT id FROM t WHERE id = 1") != Ok(1) {
+                            faults.push("the connection is not usable".into());
+                        }
+                    }
+                    if let Some(rows) = difference(&second, &first) {
+                        faults.push(format!("as a replica (rows, missing, extra): {rows:?}"));
+                    }
+
+                    // The first server is the primary again.
+                    let position = change_roles(&second, &first, 6);
+                    if open && end == "never" {
+                        client("ROLLBACK").expect("ROLLBACK as a primary again");
+                    }
+                    for sql in [
+                        "BEGIN".to_string(),
+                        some_rows(2_000, 2_100, 3),
+                        "UPDATE t SET n = 3 WHERE id < 50".to_string(),
+                        "COMMIT".to_string(),
+                        "UPDATE t SET n = 4 WHERE id >= 350".to_string(),
+                    ] {
+                        if let Err(error) = client(&sql) {
+                            faults.push(format!("as a primary again: {error}"));
+                        }
+                    }
+                    follow(&first, &second, &LogicalChangeApplier::new(position));
+                    if let Some(rows) = difference(&first, &second) {
+                        faults.push(format!(
+                            "after the way back (rows, missing, extra): {rows:?}"
+                        ));
+                    }
+                    let state = if faults.is_empty() { "right" } else { "WRONG" };
+                    println!("RESULT {case}|{state}|{faults:?}");
+                    if !faults.is_empty() {
+                        wrong.push(case);
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 36);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The change of role meets statements that run, and one that waits for the
+    /// row of another transaction. Nothing of them may be stored or stay.
+    #[test]
+    fn a_change_of_role_waits_for_the_statements_that_run() {
+        let directory = tempfile::tempdir().expect("directory");
+        let (first, second) = two_servers(directory.path());
+        for (client, sql) in [
+            (81, "UPDATE t SET n = 1 WHERE id = 7"),
+            (82, "DELETE FROM t WHERE id = 8"),
+        ] {
+            run_as(&first, client, "BEGIN").expect("BEGIN");
+            run_as(&first, client, sql).expect(sql);
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let stored = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..4_u64)
+                .map(|writer| {
+                    let (first, stop) = (&first, &stop);
+                    scope.spawn(move || {
+                        let client = 90 + writer;
+                        let mut stored = Vec::new();
+                        for n in 0.. {
+                            let id = 10_000 + n * 4 + writer;
+                            let done = run_as(first, client, "BEGIN")
+                                .and_then(|_| {
+                                    run_as(
+                                        first,
+                                        client,
+                                        &some_rows(id as usize, id as usize + 1, 1),
+                                    )
+                                })
+                                .and_then(|_| {
+                                    run_as(first, client, "UPDATE t SET n = n + 1 WHERE id = 9")
+                                })
+                                .and_then(|_| run_as(first, client, "COMMIT"));
+                            match done {
+                                Ok(_) => stored.push(id as i64),
+                                Err(_) => {
+                                    let _ = run_as(first, client, "ROLLBACK");
+                                }
+                            }
+                            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                return stored;
+                            }
+                        }
+                        unreachable!()
+                    })
+                })
+                .collect();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            first
+                .demote_to_replica_in_process("127.0.0.1:1".into(), 5)
+                .expect("becomes a replica");
+            // Nothing changes any more, whatever the clients still send.
+            let at_the_change = table_of(&first);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(table_of(&first), at_the_change);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let stored = writers
+                .into_iter()
+                .flat_map(|writer| writer.join().expect("writer"));
+            stored.collect::<Vec<i64>>()
+        });
+        let rows = table_of(&first);
+        println!(
+            "RESULT {} transactions stored before the change of role",
+            stored.len()
+        );
+        assert!(!stored.is_empty());
+        let new_rows = rows.iter().filter(|row| row.0 >= Some(10_000)).count();
+        assert_eq!(
+            new_rows,
+            stored.len(),
+            "every COMMIT that said ok, and no other"
+        );
+        assert!(stored.iter().all(|id| rows.contains(&(Some(*id), Some(1)))));
+        assert!(rows.contains(&(Some(7), Some(0))) && rows.contains(&(Some(8), Some(0))));
+        assert!(rows.contains(&(Some(9), Some(stored.len() as i64))));
+        drop(second);
+    }
+
+    /// Rows of other models that a former primary receives after an undone
+    /// transaction of its own.
+    #[test]
+    fn a_former_primary_shows_the_rows_of_every_model() {
+        let directory = tempfile::tempdir().expect("directory");
+        let (first, second) = two_servers(directory.path());
+        let position = first.primary_logical_head_lsn();
+        for sql in [
+            "CREATE KV pairs",
+            "CREATE DOCUMENT docs",
+            "CREATE GRAPH net",
+            "CREATE VECTOR emb DIM 2 METRIC cosine",
+        ] {
+            run_as(&first, 1, sql).expect(sql);
+        }
+        follow(&first, &second, &LogicalChangeApplier::new(position));
+        run_as(&first, FORMER_CLIENT, "BEGIN").expect("BEGIN");
+        run_as(&first, FORMER_CLIENT, &some_rows(5_000, 5_300, 1)).expect("rows");
+        let position = change_roles(&first, &second, 5);
+        for n in 0..20 {
+            for sql in [
+                format!("INSERT INTO pairs KV (key, value) VALUES ('k{n}', {n})"),
+                format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"n": {n}}})"#),
+                format!("INSERT INTO net NODE (label, node_type) VALUES ('n{n}', 'x')"),
+                format!("INSERT INTO emb VECTOR (embedding, content) VALUES ([1, {n}], 'c{n}')"),
+            ] {
+                run_as(&second, 2, &sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+        }
+        follow(&second, &first, &LogicalChangeApplier::new(position));
+        let mut wrong = Vec::new();
+        for name in ["pairs", "docs", "net", "emb"] {
+            let count = |runtime| answer(runtime, &format!("SELECT * FROM {name}")).len();
+            let (expected, found) = (count(&second), count(&first));
+            println!("RESULT {name}: {expected} rows, the former primary shows {found}");
+            if expected != 20 || found != 20 {
+                wrong.push(name);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
 }

@@ -880,6 +880,14 @@ impl RedDBRuntime {
         &self,
         connection_id: u64,
     ) -> RedDBResult<Option<crate::storage::transaction::snapshot::TxnContext>> {
+        let _turn = self.turn_to_roll_back(connection_id);
+        self.undo_connection(connection_id)
+    }
+
+    pub(super) fn undo_connection(
+        &self,
+        connection_id: u64,
+    ) -> RedDBResult<Option<crate::storage::transaction::snapshot::TxnContext>> {
         // Keep writer XIDs active until undo has consumed their row fields.
         // Otherwise GC can reclaim an aborted version while undo waits for
         // index backfill, leaving the version's secondary-index entries behind.
@@ -982,6 +990,7 @@ impl RedDBRuntime {
         if !self.inner.transaction_state.in_transaction(conn_id) {
             return f();
         }
+        let _turn = self.turn_to_write()?;
 
         let logical_start = self
             .inner
@@ -1754,6 +1763,19 @@ impl RedDBRuntime {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// A COMMIT that waited for the store lock while this server became a
+    /// replica must not store anything.
+    pub(crate) fn check_changes_can_be_stored(&self, has_changes: bool) -> RedDBResult<()> {
+        if has_changes && self.inner.write_gate.is_replica() {
+            return Err(RedDBError::ReadOnly(
+                "this server is a replica: the transaction is rolled back, \
+                 repeat it on the primary"
+                    .to_string(),
+            ));
         }
         Ok(())
     }

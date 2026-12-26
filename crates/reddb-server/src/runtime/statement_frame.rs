@@ -537,6 +537,7 @@ impl StatementExecutionFrame {
         runtime: &RedDBRuntime,
         identity_source: StatementIdentity<'_>,
     ) -> RedDBResult<Self> {
+        runtime.refuse_statement_of_ended_transaction(&identity_source)?;
         let query = identity_source.text();
         let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query) if statement_uses_result_cache(query) && !cold_cache_count(runtime, query));
         let (cache_data_epoch, cache_revision) = match identity_source {

@@ -437,6 +437,9 @@ impl RedDBRuntime {
         if let Some(primary) = old_primary {
             primary.shutdown();
         }
+        // Before the first row of the new primary, which can have the row id of
+        // one of theirs. A COMMIT that waited for replicas has stopped above.
+        self.end_transactions_of_the_former_primary();
 
         // Seed the replica's logical replay cursor from the old primary's
         // durable head LSN so when this node starts following the successor

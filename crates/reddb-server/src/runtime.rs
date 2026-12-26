@@ -1507,6 +1507,8 @@ struct RuntimeInner {
     /// Per-connection transaction contexts, local tenant overrides, and the
     /// shared MVCC snapshot manager behind the Transaction State interface.
     transaction_state: crate::runtime::transaction_state::TransactionState,
+    /// Open transactions with changes, for a primary that becomes a replica.
+    transaction_turns: crate::runtime::transaction_turns::TransactionTurns,
     /// Intent-lock hierarchy (IS/IX/S/X) used to break the implicit
     /// global-write serialisation in write paths. Populated at boot
     /// with `concurrency.locking.deadlock_timeout_ms` from the matrix
@@ -2535,6 +2537,7 @@ mod table_definition;
 mod table_row_mvcc_resolver;
 mod text_comparison;
 pub(crate) mod transaction_state;
+mod transaction_turns;
 pub mod turbo_crash_inject;
 #[cfg(test)]
 mod undone_writers_tests;
