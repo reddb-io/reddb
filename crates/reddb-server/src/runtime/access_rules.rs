@@ -1946,20 +1946,22 @@ mod tests {
                     on(2, sql);
                 }
                 on(1, "INSERT INTO t (id, n) VALUES (3, 3)");
-                on(1, "COMMIT");
+                // The COMMIT of an UPDATE or DELETE can be refused: another
+                // client removed its row.
+                let committed = primary.execute_query("COMMIT").is_ok();
                 follow(&primary, &replica, &applier);
                 set_current_connection_id(3);
                 let rows =
                     |server: &RedDBRuntime| answer(server, "SELECT id, n FROM t ORDER BY id");
                 let (there, here) = (rows(&primary), rows(&replica));
                 println!(
-                    "RESULT REPLICA {write}, {}: primary {there:?}, replica {here:?}",
+                    "RESULT REPLICA {write}, {}: committed {committed}, primary {there:?}, replica {here:?}",
                     change[0]
                 );
-                if there != here || there.len() != 1 {
+                if there != here || there.len() != usize::from(committed) {
                     wrong.push(format!("{write}, {}: {there:?}, {here:?}", change[0]));
                 }
-                assert_eq!(stored_rows(&replica, "other"), Some(1));
+                assert_eq!(stored_rows(&replica, "other"), Some(usize::from(committed)));
             }
         }
         crate::runtime::mvcc::clear_current_connection_id();
