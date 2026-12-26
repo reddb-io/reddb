@@ -1491,6 +1491,11 @@ mod tests {
     // A peer commits between statement snapshot capture and the exclusive
     // lock. Count discovery only on the waiting connection.
     fn update_waiting_for_peer(rt: &RedDBRuntime, changes: &[&str]) -> (u64, usize, usize) {
+        let sql = "UPDATE counters SET n = n + 1 WHERE id = 700";
+        waiting_for_peer(rt, sql, changes)
+    }
+
+    fn waiting_for_peer(rt: &RedDBRuntime, waiting: &str, changes: &[&str]) -> (u64, usize, usize) {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use std::sync::{mpsc, Mutex};
         use std::time::Duration;
@@ -1550,7 +1555,7 @@ mod tests {
                 clear_current_connection_id();
                 done.send(()).unwrap();
             });
-            exec(rt, "UPDATE counters SET n = n + 1 WHERE id = 700").affected_rows
+            exec(rt, waiting).affected_rows
         });
         rt.index_store_ref().set_mutation_test_hook(None);
         (
@@ -1558,6 +1563,49 @@ mod tests {
             probes.load(Ordering::Relaxed),
             visits.load(Ordering::Relaxed),
         )
+    }
+
+    /// The peer changes the first document of the order. The statement changes
+    /// the documents that come first when it has the lock, and never more than
+    /// its limit.
+    #[test]
+    fn waiting_document_update_keeps_order_and_limit() {
+        for explicit in [false, true] {
+            for (tail, change, limit, expected) in [
+                (
+                    "n ASC LIMIT 1",
+                    "n = n + 100 WHERE slot = 1",
+                    1,
+                    [(1, 700, 110), (2, 700, 21), (3, 800, 30), (4, 900, 40)],
+                ),
+                (
+                    "n ASC LIMIT 2",
+                    "n = n + 100 WHERE slot = 1",
+                    2,
+                    [(1, 700, 110), (2, 700, 21), (3, 800, 31), (4, 900, 40)],
+                ),
+                (
+                    "n DESC LIMIT 1",
+                    "n = 5 WHERE slot = 4",
+                    1,
+                    [(1, 700, 10), (2, 700, 20), (3, 800, 31), (4, 900, 5)],
+                ),
+            ] {
+                let rt = document_counters();
+                if explicit {
+                    exec(&rt, "BEGIN");
+                }
+                let sql = format!("UPDATE counters SET n = n + 1 WHERE n > 0 ORDER BY {tail}");
+                let change = format!("UPDATE counters SET {change}");
+                let (affected, ..) = waiting_for_peer(&rt, &sql, &[change.as_str()]);
+                if explicit {
+                    exec(&rt, "COMMIT");
+                }
+                let what = format!("inside of a transaction: {explicit}, {tail}");
+                assert_eq!(affected, limit, "{what}");
+                assert_eq!(document_values(&rt), expected, "{what}");
+            }
+        }
     }
 
     #[test]
