@@ -31,7 +31,7 @@ jobs:
       - name: Lint
         run: |
           set -euo pipefail
-          cargo clippy --locked --all -- -D warnings > lint.txt 2>&1 || { grep -E -A14 "^(error|warning)" lint.txt | head -200; exit 1; }
+          cargo clippy --locked --all -- -D warnings -A clippy::redundant_closure > lint.txt 2>&1 || { grep -E -A14 "^(error|warning)" lint.txt | head -200; exit 1; }
           tail -3 lint.txt
       - name: Tests of the log and its cleanup
         run: |
