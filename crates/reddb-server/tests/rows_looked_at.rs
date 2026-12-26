@@ -25,7 +25,7 @@ const NOT_YET: [&str; 0] = [];
 
 /// A name, and the statements for one try. `{k}` is another number in each try,
 /// `{m}` a message that was read before.
-const CASES: [(&str, &[&str]); 26] = [
+const CASES: [(&str, &[&str]); 28] = [
     ("SELECT by key", &["SELECT n FROM t WHERE id = {k}"]),
     (
         "SELECT by the key of a changed row",
@@ -69,6 +69,11 @@ const CASES: [(&str, &[&str]); 26] = [
         &["BEGIN", "KV PUT cache.saved_2{k} = 'again'", "COMMIT"],
     ),
     ("KV DELETE", &["KV DELETE cache.saved_3{k}"]),
+    ("KV INCR", &["KV INCR cache.counted_{k}", "KV INCR cache.counted_{k}"]),
+    (
+        "KV INCR in a transaction",
+        &["BEGIN", "KV INCR cache.counted_2{k}", "COMMIT"],
+    ),
     ("QUEUE PUSH", &["QUEUE PUSH quiet 'more'"]),
     ("QUEUE POP", &["QUEUE POP quiet COUNT 1"]),
     ("QUEUE ACK", &["QUEUE ACK quiet GROUP workers '{m}'"]),
