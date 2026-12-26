@@ -1543,3 +1543,202 @@ fn copying_a_collection_encodes_one_changed_row_at_a_time() {
         .collect();
     assert_eq!(copied, expected);
 }
+
+/// Rows of one number each. Their versions have IDs of their own, as an
+/// `UPDATE` writes them.
+fn numbered(id: u64, number: i64, xmax: u64) -> UnifiedEntity {
+    use reddb_engine::storage::entity::{EntityData, RowData};
+    let mut entity = UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![]);
+    entity.data = EntityData::Row(RowData::with_names(
+        vec![reddb_types::Value::Integer(number)],
+        vec!["number".into()],
+    ));
+    entity.set_xmax(xmax);
+    entity
+}
+
+fn number_of(entity: &UnifiedEntity) -> i64 {
+    use reddb_engine::storage::entity::EntityData;
+    match &entity.data {
+        EntityData::Row(row) => match row.get_field("number") {
+            Some(reddb_types::Value::Integer(number)) => *number,
+            other => panic!("row {} has {other:?}", entity.id.raw()),
+        },
+        _ => panic!("not a row"),
+    }
+}
+
+fn saved(rows: impl IntoIterator<Item = UnifiedEntity>) -> Arc<PagedCollection<Pages>> {
+    let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
+    for entity in rows {
+        tree.insert(
+            &entity.id.raw().to_be_bytes(),
+            &serialize_entity_record(&entity, None, 11),
+        )
+        .expect("saved row");
+    }
+    Arc::new(PagedCollection::new(tree))
+}
+
+#[test]
+fn a_walk_keeps_its_rows_while_saves_take_them_out_of_memory() {
+    use reddb_engine::storage::manager::SegmentManager;
+
+    // (live rows, their sum), and the same rows once more by ID.
+    fn read(
+        manager: &SegmentManager,
+        mut at_the_first_row: impl FnMut(),
+    ) -> (usize, i64, Vec<u64>) {
+        let (mut count, mut sum, mut ids) = (0, 0, Vec::new());
+        manager
+            .try_for_each_entity(128 * 1024, |entity| {
+                if ids.is_empty() {
+                    at_the_first_row();
+                }
+                ids.push(entity.id.raw());
+                if entity.xmax == 0 {
+                    count += 1;
+                    sum += number_of(entity);
+                }
+                true
+            })
+            .expect("walk");
+        ids.retain(|id| ![10, 290].contains(id));
+        (count, sum, ids)
+    }
+
+    let manager = SegmentManager::new("rows");
+    manager.install_backing(
+        saved((1..=300).map(|id| numbered(id, 1, 0))),
+        7,
+        11,
+        128 * 1024,
+        300,
+    );
+    // Two updates on both sides of the walk, committed before it and not saved.
+    for (old, new) in [(10, 301), (290, 302)] {
+        manager.update(numbered(old, 1, 5)).expect("old version");
+        manager.insert(numbered(new, 100, 0)).expect("new version");
+    }
+    let before = read(&manager, || ());
+    assert_eq!((before.0, before.1), (300, 298 + 200));
+
+    let during = read(&manager, || {
+        // Two updates during the walk.
+        for (old, new) in [(20, 303), (280, 304)] {
+            manager.update(numbered(old, 1, 9)).expect("old version");
+            manager
+                .insert(numbered(new, 1_000, 0))
+                .expect("new version");
+        }
+        // The cleanup removes the versions replaced before the walk.
+        for old in [10, 290] {
+            assert!(manager.delete(EntityId::new(old)).expect("cleanup"));
+        }
+        // Two saves put all of it into new bases and empty the memory.
+        for round in 0..2 {
+            let rows = (1..=304)
+                .filter(|id| ![10, 290].contains(id))
+                .map(|id| match id {
+                    20 | 280 => numbered(id, 1, 9),
+                    301 | 302 => numbered(id, 100, 0),
+                    303 | 304 => numbered(id, 1_000 + round, 0),
+                    id => numbered(id, 1, 0),
+                });
+            manager.install_backing(saved(rows), 8 + round as u32, 11, 128 * 1024, 302);
+        }
+    });
+    assert_eq!(during, before, "the walk mixed two states of the table");
+
+    let after = read(&manager, || ());
+    assert_eq!((after.0, after.1), (300, 296 + 200 + 2_002));
+}
+
+#[test]
+fn a_walk_holds_up_no_writer_and_only_the_save_that_changes_its_base() {
+    use reddb_engine::storage::manager::SegmentManager;
+
+    let manager = SegmentManager::new("rows");
+    manager.install_backing(
+        saved((1..=50).map(|id| numbered(id, 1, 0))),
+        7,
+        11,
+        128 * 1024,
+        50,
+    );
+    let in_place = || manager.try_with_unshared_backing_delta(7, 8, |_| ((), None));
+    assert!(in_place().is_some(), "nobody reads");
+    let mut rows = 0;
+    manager
+        .try_for_each_entity(128 * 1024, |_| {
+            rows += 1;
+            if rows == 1 {
+                // On this thread, so a lock held by the walk would never end.
+                manager.insert(numbered(51, 1, 0)).expect("insert");
+                assert!(manager.delete(EntityId::new(2)).expect("delete"));
+                manager.confirm_logged_removals(&[EntityId::new(2)]);
+                assert!(in_place().is_none(), "the walk reads these pages");
+                assert!(!manager.backing_is_free());
+                // The save gave up. A walk that begins now is not kept out.
+                let mut later = 0;
+                manager
+                    .try_for_each_entity(128 * 1024, |_| {
+                        later += 1;
+                        true
+                    })
+                    .expect("later walk");
+                assert_eq!(later, 50, "one row more and one less");
+            }
+            true
+        })
+        .expect("walk");
+    assert_eq!(rows, 50, "the rows of the moment when the walk began");
+    assert!(manager.backing_is_free());
+    assert!(in_place().is_some(), "the walk is over");
+}
+
+/// The save doesn't hold the base's lock while it waits for a walk to end.
+#[test]
+fn a_read_of_one_row_does_not_wait_for_a_save_that_waits_for_a_walk() {
+    use reddb_engine::storage::manager::SegmentManager;
+    use std::time::{Duration, Instant};
+
+    let manager = SegmentManager::new("rows");
+    // A save waits longer for a walk of a large table: here for three seconds.
+    manager.install_backing(
+        saved((1..=50).map(|id| numbered(id, 1, 0))),
+        7,
+        11,
+        128 * 1024,
+        200_000,
+    );
+    let waited = std::thread::scope(|scope| {
+        let mut save = None;
+        let mut waited = Duration::ZERO;
+        manager
+            .try_for_each_entity(128 * 1024, |_| {
+                if save.is_none() {
+                    save = Some(scope.spawn(|| {
+                        manager
+                            .try_with_unshared_backing_delta(7, 8, |_| ((), None))
+                            .is_some()
+                    }));
+                    std::thread::sleep(Duration::from_millis(200));
+                    let began = Instant::now();
+                    let row = manager.try_get(EntityId::new(2), 128 * 1024).expect("read");
+                    assert!(row.is_some());
+                    waited = began.elapsed();
+                    assert!(
+                        save.as_ref().is_some_and(|save| !save.is_finished()),
+                        "the save did not wait for the walk"
+                    );
+                }
+                true
+            })
+            .expect("walk");
+        let saved = save.expect("save").join().expect("save");
+        assert!(saved, "the save had time until the walk ended");
+        waited
+    });
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+}

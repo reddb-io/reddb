@@ -376,12 +376,14 @@ fn a_primary_restores_to_a_time_between_two_backups() {
     };
     let run = |sql: &str| primary.execute_query(sql).expect("write");
     run("CREATE TABLE orders (id INTEGER, note TEXT)");
+    run("CREATE TABLE numbers (id SERIAL PRIMARY KEY, note TEXT)");
     let mut times = Vec::new();
     // Three backups with two inserts each, and one time after every insert.
     for id in 1..=6 {
         run(&format!(
             "INSERT INTO orders (id, note) VALUES ({id}, 'order {id}')"
         ));
+        run("INSERT INTO numbers (note) VALUES ('before')");
         times.push((now(), id));
         if id % 2 == 0 {
             assert!(primary.trigger_backup().expect("backup").uploaded);
@@ -412,6 +414,16 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             })
             .collect::<Vec<_>>();
         assert_eq!(found, expected, "restored to order {last}");
+        // `SERIAL` goes on after the last number that was restored.
+        restored
+            .execute_query("INSERT INTO numbers (note) VALUES ('after')")
+            .expect("the number is new");
+        let found = restored
+            .execute_query("SELECT id FROM numbers WHERE note = 'after'")
+            .expect("read")
+            .result;
+        let expected = reddb_types::Value::Integer(last + 1);
+        assert_eq!(found.records[0].get("id"), Some(&expected));
     }
 }
 

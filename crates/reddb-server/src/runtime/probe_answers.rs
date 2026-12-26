@@ -436,6 +436,73 @@ mod tests {
         assert!(!runtime.probe_status_within(LONG).readiness.write);
     }
 
+    #[test]
+    fn health_refuses_traffic_while_the_header_is_behind() {
+        let (_folder, mut runtime) = on_disk();
+        runtime.stop_background_tasks_for_test();
+        runtime.checkpoint().expect("checkpoint");
+        assert!(runtime.probe_status_within(LONG).is_ready());
+        let store = runtime.db().store();
+        let current = store.physical_file_header().expect("header");
+        let mut stale = current;
+        stale.sequence -= 1;
+        store
+            .update_physical_file_header(stale)
+            .expect("stale header");
+        let status = runtime.probe_status_within(LONG);
+        assert!(
+            issue(&status, "native_header").is_some(),
+            "{:?}",
+            status.health.issues
+        );
+        assert!(!status.health.allows_serving_traffic());
+        assert!(!status.readiness.query && !status.readiness.query_serverless);
+        store
+            .update_physical_file_header(current)
+            .expect("restore header");
+        assert!(runtime.probe_status_within(LONG).is_ready());
+    }
+
+    #[test]
+    fn health_stays_good_while_tables_are_created_and_dropped() {
+        const TABLES: usize = 200;
+        let (_folder, runtime) = on_disk();
+        let writer = std::thread::spawn({
+            let runtime = runtime.clone();
+            move || {
+                for n in 0..TABLES {
+                    for sql in [
+                        format!("CREATE TABLE t{n} (id INTEGER PRIMARY KEY, name TEXT)"),
+                        format!("INSERT INTO t{n} (id, name) VALUES (1, 'a')"),
+                        format!("DROP TABLE t{n}"),
+                    ] {
+                        runtime
+                            .execute_query(&sql)
+                            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                    }
+                }
+            }
+        });
+        let mut answers = 0;
+        let mut wrong = 0;
+        let mut first = None;
+        while !writer.is_finished() {
+            let status = runtime.probe_status_within(LONG);
+            answers += 1;
+            if !status.health.allows_serving_traffic()
+                || !status.readiness.query
+                || !status.readiness.query_serverless
+            {
+                wrong += 1;
+                first.get_or_insert_with(|| status.health.issues.clone());
+            }
+        }
+        writer.join().expect("tables");
+        println!("{answers} answers, {wrong} wrong");
+        assert!(answers > 0, "the probe never ran");
+        assert_eq!(wrong, 0, "{wrong} of {answers}: {first:?}");
+    }
+
     /// Nobody asked for a while. The next question must not find a server that
     /// "hangs" since the last one.
     #[test]

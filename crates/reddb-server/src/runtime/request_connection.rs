@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::execution_context::{current_connection_id, set_current_connection_id};
 use super::RedDBRuntime;
+use crate::storage::transaction::IsolationLevel;
 use crate::{RedDBError, RedDBResult};
 
 /// No other kind of connection uses this range: pooled and stdio connections
@@ -70,13 +71,28 @@ pub(crate) fn lasting_connection_id() -> u64 {
     }
 }
 
+/// Whether `connection` ends with the HTTP, gRPC or MCP request that has it.
+pub(crate) fn is_request_connection(connection: u64) -> bool {
+    matches!(connection, FIRST..=LAST)
+}
+
 impl RedDBRuntime {
-    /// Forget what belongs to a connection that closes: its advisory locks and
-    /// its branch position, with the merge that waits on it. Call it before
-    /// anyone else can get the number.
+    /// Forget what belongs to a connection that closes: its advisory locks,
+    /// its isolation level and its branch position, with the merge that waits
+    /// on it. Call it before anyone else can get the number.
     pub(crate) fn end_connection(&self, connection: u64) {
         crate::auth::locks::global().release_all(connection);
         self.db().store().open_positions.lock().remove(&connection);
+        self.inner.transaction_state.forget_isolation(connection);
+    }
+
+    /// The isolation level that the client of a new connection asked for.
+    pub(crate) fn begin_with_isolation(&self, connection: u64, level: Option<IsolationLevel>) {
+        if level.is_some() {
+            self.inner
+                .transaction_state
+                .set_initial_isolation(connection, level);
+        }
     }
 
     /// A request must not answer "ok" for a transaction that ends with it. Call

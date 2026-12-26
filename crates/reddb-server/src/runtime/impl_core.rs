@@ -768,7 +768,7 @@ impl RedDBRuntime {
         // stays small on the stack (~72 B) with zero heap allocation on top-level
         // statements.
         let _frame_guards = frame.install(self);
-        let _log_span = crate::telemetry::span::query_span(query).entered();
+        let _log_span = crate::telemetry::span::query_span().entered();
 
         let expr = self.rewrite_view_refs(expr)?;
         let mode = detect_mode(execution_query);
@@ -979,6 +979,123 @@ impl RedDBRuntime {
         }
     }
 
+    /// Statements that are known by their first words and don't reach the parser.
+    /// `None` if `query` is another one.
+    fn execute_statement_by_text(&self, query: &str) -> RedDBResult<Option<RuntimeQueryResult>> {
+        // `WITHIN TENANT '<id>' [USER '<u>'] [AS ROLE '<r>'] <stmt>` —
+        // strip the prefix, push a stack-scoped override, recurse on
+        // the inner statement, pop on return. Stack lives in a
+        // thread-local but is balanced by the RAII guard, so a
+        // pool-shared connection cannot leak the override across
+        // requests and an early `?` return still pops cleanly.
+        match crate::runtime::within_clause::try_strip_within_prefix(query) {
+            Ok(Some((scope, inner))) => {
+                self.check_scope_override_privilege(&scope)?;
+                let _scope_guard = ScopeOverrideGuard::install(scope);
+                // Re-enter the inner path, NOT `execute_query`, so the
+                // slow-query lifecycle hook records exactly one row per
+                // top-level statement (the WITHIN-stripped form would
+                // double-record).
+                return self.execute_query_inner(inner).map(Some);
+            }
+            Ok(None) => {}
+            Err(msg) => return Err(RedDBError::Query(msg)),
+        }
+
+        // `EXPLAIN ANALYZE <dml>` — paid truth tier. Executes the
+        // mutating statement inside a transaction that is always
+        // rolled back, then reports the actual affected row count.
+        if let Some(inner) = strip_explain_analyze_prefix(query) {
+            return self.explain_analyze_as_rows(query, inner).map(Some);
+        }
+
+        // `EXPLAIN <stmt>` — introspection. Runs the planner on the
+        // inner statement (WITHOUT executing it) and returns the
+        // CanonicalLogicalNode tree as rows so the caller can see the
+        // operator shape and estimated cost. `EXPLAIN ALTER FOR ...`
+        // is a distinct schema-diff command and continues down the
+        // regular SQL path.
+        if let Some(inner) = strip_explain_prefix(query) {
+            return self.explain_as_rows(query, inner).map(Some);
+        }
+
+        // `SET LOCAL TENANT '<id>'` — write the per-transaction tenant
+        // override and return. Outside a transaction the statement is
+        // an error (matches PG semantics: SET LOCAL only takes effect
+        // within an active transaction).
+        if let Some(value) = parse_set_local_tenant(query)? {
+            self.check_scope_tenant_privilege(value.as_deref())?;
+            let conn_id = current_connection_id();
+            if !self.inner.transaction_state.in_transaction(conn_id) {
+                return Err(RedDBError::Query(
+                    "SET LOCAL TENANT requires an active transaction".to_string(),
+                ));
+            }
+            self.inner
+                .transaction_state
+                .set_local_tenant(conn_id, value.clone());
+            return Ok(Some(RuntimeQueryResult::ok_message(
+                query.to_string(),
+                &match &value {
+                    Some(id) => format!("local tenant set: {id}"),
+                    None => "local tenant cleared".to_string(),
+                },
+                "set_local_tenant",
+            )));
+        }
+
+        if let Some(command) = super::session_isolation::parse_isolation_command(query)? {
+            return self.execute_isolation_command(query, command).map(Some);
+        }
+
+        if super::red_schema::is_system_schema_write(query) {
+            return Err(RedDBError::Query(
+                super::red_schema::READ_ONLY_ERROR.to_string(),
+            ));
+        }
+
+        if let Some(command) = parse_runtime_vcs_command(query) {
+            let command = command?;
+            self.check_transaction_write()?;
+            self.check_vcs_command_privilege(&command)?;
+            return self
+                .execute_vcs_command(query, detect_mode(query), command)
+                .map(Some);
+        }
+
+        if let Some(create_source) = super::analytics_source_catalog::parse_create_statement(query)?
+        {
+            self.check_transaction_write()?;
+            return self
+                .execute_create_analytics_source(query, create_source)
+                .map(Some);
+        }
+
+        // Issue #790 — `READ METRIC <path>` is intentionally rejected at
+        // v0. The descriptor itself is readable through
+        // `red.analytics.metrics`; the *output* read returns a
+        // structured error so callers can tell "execution engine not yet
+        // built" apart from "metric does not exist".
+        if let Some(path) = super::metric_descriptor_catalog::parse_read_metric_statement(query) {
+            return Err(super::metric_descriptor_catalog::read_output_unsupported(
+                &path,
+            ));
+        }
+
+        // Issue #918 / ADR 0035 — leaderboard rank capability catalog
+        // declarations are still recognised before the general parser.
+        // Rank reads themselves are parser AST nodes, including Redis-flavor
+        // Z* sugar that desugars to the same canonical rank shapes.
+        if let Some(parsed) = super::ranking_descriptor_catalog::parse_create_ranking(query) {
+            self.check_transaction_write()?;
+            return self.execute_create_ranking(query, parsed?).map(Some);
+        }
+        if super::ranking_descriptor_catalog::parse_show_rankings(query) {
+            return self.execute_show_rankings(query).map(Some);
+        }
+        Ok(None)
+    }
+
     #[inline(never)]
     pub(super) fn execute_query_inner(&self, query: &str) -> RedDBResult<RuntimeQueryResult> {
         // ── ULTRA-TURBO: autocommit `SELECT * FROM t WHERE _entity_id = N` ──
@@ -1020,114 +1137,18 @@ impl RedDBRuntime {
             }
         }
 
-        // `WITHIN TENANT '<id>' [USER '<u>'] [AS ROLE '<r>'] <stmt>` —
-        // strip the prefix, push a stack-scoped override, recurse on
-        // the inner statement, pop on return. Stack lives in a
-        // thread-local but is balanced by the RAII guard, so a
-        // pool-shared connection cannot leak the override across
-        // requests and an early `?` return still pops cleanly.
-        match crate::runtime::within_clause::try_strip_within_prefix(query) {
-            Ok(Some((scope, inner))) => {
-                self.check_scope_override_privilege(&scope)?;
-                let _scope_guard = ScopeOverrideGuard::install(scope);
-                // Re-enter the inner path, NOT `execute_query`, so the
-                // slow-query lifecycle hook records exactly one row per
-                // top-level statement (the WITHIN-stripped form would
-                // double-record).
-                return self.execute_query_inner(inner);
+        // `BEGIN`, `COMMIT` or `ROLLBACK` alone. No other reading of the text fits.
+        let transaction = super::transaction_text::plain_transaction_command(query);
+        let mut rewritten_query = None;
+        if transaction.is_none() {
+            if let Some(result) = self.execute_statement_by_text(query)? {
+                return Ok(result);
             }
-            Ok(None) => {}
-            Err(msg) => return Err(RedDBError::Query(msg)),
+            rewritten_query = super::red_schema::rewrite_virtual_names(query);
+            rewritten_query = self
+                .checked_entity_lookup(rewritten_query.as_deref().unwrap_or(query))
+                .or(rewritten_query);
         }
-
-        // `EXPLAIN ANALYZE <dml>` — paid truth tier. Executes the
-        // mutating statement inside a transaction that is always
-        // rolled back, then reports the actual affected row count.
-        if let Some(inner) = strip_explain_analyze_prefix(query) {
-            return self.explain_analyze_as_rows(query, inner);
-        }
-
-        // `EXPLAIN <stmt>` — introspection. Runs the planner on the
-        // inner statement (WITHOUT executing it) and returns the
-        // CanonicalLogicalNode tree as rows so the caller can see the
-        // operator shape and estimated cost. `EXPLAIN ALTER FOR ...`
-        // is a distinct schema-diff command and continues down the
-        // regular SQL path.
-        if let Some(inner) = strip_explain_prefix(query) {
-            return self.explain_as_rows(query, inner);
-        }
-
-        // `SET LOCAL TENANT '<id>'` — write the per-transaction tenant
-        // override and return. Outside a transaction the statement is
-        // an error (matches PG semantics: SET LOCAL only takes effect
-        // within an active transaction).
-        if let Some(value) = parse_set_local_tenant(query)? {
-            self.check_scope_tenant_privilege(value.as_deref())?;
-            let conn_id = current_connection_id();
-            if !self.inner.transaction_state.in_transaction(conn_id) {
-                return Err(RedDBError::Query(
-                    "SET LOCAL TENANT requires an active transaction".to_string(),
-                ));
-            }
-            self.inner
-                .transaction_state
-                .set_local_tenant(conn_id, value.clone());
-            return Ok(RuntimeQueryResult::ok_message(
-                query.to_string(),
-                &match &value {
-                    Some(id) => format!("local tenant set: {id}"),
-                    None => "local tenant cleared".to_string(),
-                },
-                "set_local_tenant",
-            ));
-        }
-
-        if super::red_schema::is_system_schema_write(query) {
-            return Err(RedDBError::Query(
-                super::red_schema::READ_ONLY_ERROR.to_string(),
-            ));
-        }
-
-        if let Some(command) = parse_runtime_vcs_command(query) {
-            let command = command?;
-            self.check_transaction_write()?;
-            self.check_vcs_command_privilege(&command)?;
-            return self.execute_vcs_command(query, detect_mode(query), command);
-        }
-
-        if let Some(create_source) = super::analytics_source_catalog::parse_create_statement(query)?
-        {
-            self.check_transaction_write()?;
-            return self.execute_create_analytics_source(query, create_source);
-        }
-
-        // Issue #790 — `READ METRIC <path>` is intentionally rejected at
-        // v0. The descriptor itself is readable through
-        // `red.analytics.metrics`; the *output* read returns a
-        // structured error so callers can tell "execution engine not yet
-        // built" apart from "metric does not exist".
-        if let Some(path) = super::metric_descriptor_catalog::parse_read_metric_statement(query) {
-            return Err(super::metric_descriptor_catalog::read_output_unsupported(
-                &path,
-            ));
-        }
-
-        // Issue #918 / ADR 0035 — leaderboard rank capability catalog
-        // declarations are still recognised before the general parser.
-        // Rank reads themselves are parser AST nodes, including Redis-flavor
-        // Z* sugar that desugars to the same canonical rank shapes.
-        if let Some(parsed) = super::ranking_descriptor_catalog::parse_create_ranking(query) {
-            self.check_transaction_write()?;
-            return self.execute_create_ranking(query, parsed?);
-        }
-        if super::ranking_descriptor_catalog::parse_show_rankings(query) {
-            return self.execute_show_rankings(query);
-        }
-
-        let rewritten_query = super::red_schema::rewrite_virtual_names(query);
-        let rewritten_query = self
-            .checked_entity_lookup(rewritten_query.as_deref().unwrap_or(query))
-            .or(rewritten_query);
         let execution_query = rewritten_query.as_deref().unwrap_or(query);
 
         let frame = super::statement_frame::StatementExecutionFrame::build(
@@ -1136,13 +1157,13 @@ impl RedDBRuntime {
         )?;
         let _frame_guards = frame.install(self);
 
-        // Phase 6 logging: enter a span stamped with conn_id / tenant
-        // / query_len. Every downstream tracing::info!/warn!/error!
+        // Phase 6 logging: enter a span stamped with conn_id / tenant.
+        // Every downstream tracing::info!/warn!/error!
         // inherits these fields — no need to thread them manually
         // through storage/scan layers. Entered AFTER the WITHIN /
         // SET LOCAL TENANT resolution above so the span reflects the
         // effective scope for this statement.
-        let _log_span = crate::telemetry::span::query_span(query).entered();
+        let _log_span = crate::telemetry::span::query_span().entered();
 
         // ── CTE prelude (#41) — `WITH x AS (...) SELECT ... FROM x` ──
         if let Some(rewritten) = frame.prepare_cte(execution_query)? {
@@ -1152,7 +1173,8 @@ impl RedDBRuntime {
         // ── TURBO: bypass SQL parse for SELECT * FROM x WHERE _entity_id = N ──
         // Pre-frame already handled unrewritten autocommit queries; only re-run
         // when virtual-name rewriting changed the query or we are inside a tx.
-        if !self.inner.query_audit.has_rules()
+        if transaction.is_none()
+            && !self.inner.query_audit.has_rules()
             && (rewritten_query.is_some()
                 || self
                     .inner
@@ -1174,7 +1196,13 @@ impl RedDBRuntime {
         #[cfg(test)]
         RESULT_CACHE_MISS_EXECUTIONS.with(|count| count.set(count.get() + 1));
 
-        let prepared = frame.prepare_statement(self, execution_query)?;
+        let prepared = match transaction {
+            Some(command) => super::statement_frame::PreparedStatement {
+                expr: QueryExpr::TransactionControl(command),
+                mode: QueryMode::Sql,
+            },
+            None => frame.prepare_statement(self, execution_query)?,
+        };
         let mode = prepared.mode;
         let expr = prepared.expr;
 
@@ -2124,12 +2152,16 @@ impl RedDBRuntime {
                         }
                         let isolation = requested_isolation
                             .map(IsolationLevel::from)
-                            .unwrap_or(IsolationLevel::SnapshotIsolation);
+                            .unwrap_or_else(|| self.default_isolation());
                         let xid = self
                             .inner
                             .transaction_state
                             .begin_with_access_mode(conn_id, isolation, read_only);
-                        ("begin", format!("BEGIN — xid={xid} (snapshot isolation)"))
+                        let level = match isolation {
+                            IsolationLevel::SnapshotIsolation => "snapshot isolation",
+                            other => super::session_isolation::level_name(other),
+                        };
+                        ("begin", format!("BEGIN — xid={xid} ({level})"))
                     }
                     TxnControl::Commit => {
                         let has_vault_writes = self

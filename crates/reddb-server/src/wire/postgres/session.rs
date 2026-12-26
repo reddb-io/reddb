@@ -6,6 +6,8 @@ use super::protocol::{PgWireError, TransactionStatus, PG_PROTOCOL_V3_2};
 use crate::crypto::{const_time::constant_time_eq, os_random};
 use crate::runtime::query_budget::RequestCancellation;
 use crate::runtime::{execution_context, RedDBRuntime};
+use crate::storage::transaction::IsolationLevel;
+use crate::telemetry::span::{ConnectionLog, ConnectionLogGuard};
 
 #[derive(Default)]
 pub(super) struct Sessions {
@@ -49,8 +51,10 @@ pub(super) struct Session {
     application_name: Mutex<String>,
     initial_read_only: bool,
     read_only: AtomicBool,
+    initial_isolation: Option<IsolationLevel>,
     pub temporary: std::sync::OnceLock<Mutex<crate::runtime::temporary_tables::TemporaryTables>>,
     pub cursors: Mutex<HashMap<String, super::sql_session::SqlCursor>>,
+    log: Arc<ConnectionLog>,
 }
 
 tokio::task_local! { pub(super) static SESSION: Session; }
@@ -75,6 +79,7 @@ impl Session {
         application_name: &str,
         tenant: Option<String>,
         default_transaction_read_only: bool,
+        default_isolation: Option<IsolationLevel>,
     ) -> Result<Self, PgWireError> {
         // Runtime transaction IDs are process-wide. Backend PIDs are listener-local.
         static NEXT_PG_CONNECTION: AtomicU64 = AtomicU64::new(0x5047_0000_0000_0000);
@@ -94,19 +99,23 @@ impl Session {
         };
         state.backends.insert(pid, Arc::clone(&backend));
         drop(state);
+        let connection_id = NEXT_PG_CONNECTION.fetch_add(1, Ordering::Relaxed);
+        runtime.begin_with_isolation(connection_id, default_isolation);
         Ok(Self {
             sessions,
             backend,
             pid,
             runtime,
             failed: AtomicBool::new(false),
-            connection_id: NEXT_PG_CONNECTION.fetch_add(1, Ordering::Relaxed),
+            connection_id,
             initial_application_name: application_name.to_owned(),
             application_name: Mutex::new(application_name.to_owned()),
             initial_read_only: default_transaction_read_only,
             read_only: AtomicBool::new(default_transaction_read_only),
+            initial_isolation: default_isolation,
             temporary: Default::default(),
             cursors: Mutex::default(),
+            log: Arc::default(),
         })
     }
 
@@ -126,7 +135,11 @@ impl Session {
         let previous_conn = execution_context::current_connection_id();
         execution_context::set_current_connection_id(self.connection_id);
         let previous_read_only = execution_context::set_session_read_only(self.is_read_only());
-        ConnectionScope(previous_conn, previous_read_only)
+        ConnectionScope {
+            previous_conn,
+            previous_read_only,
+            _log: ConnectionLog::enter(Some(Arc::clone(&self.log))),
+        }
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -147,6 +160,18 @@ impl Session {
             *name = change.unwrap_or(&self.initial_application_name).to_owned();
         }
         name.clone()
+    }
+
+    /// Drop what the connection has collected, as if it had been closed.
+    pub fn discard(&self) {
+        self.unlisten(None);
+        if let Some(temporary) = self.temporary.get() {
+            *temporary.lock().expect("PG temporary tables") = Default::default();
+        }
+        execution_context::clear_current_tenant();
+        self.runtime.end_connection(self.connection_id);
+        self.runtime
+            .begin_with_isolation(self.connection_id, self.initial_isolation);
     }
 
     pub fn listen(&self, channel: String) -> bool {
@@ -250,12 +275,16 @@ impl Drop for Session {
     }
 }
 
-pub(super) struct ConnectionScope(u64, bool);
+pub(super) struct ConnectionScope {
+    previous_conn: u64,
+    previous_read_only: bool,
+    _log: ConnectionLogGuard,
+}
 
 impl Drop for ConnectionScope {
     fn drop(&mut self) {
-        execution_context::set_current_connection_id(self.0);
-        execution_context::set_session_read_only(self.1);
+        execution_context::set_current_connection_id(self.previous_conn);
+        execution_context::set_session_read_only(self.previous_read_only);
     }
 }
 

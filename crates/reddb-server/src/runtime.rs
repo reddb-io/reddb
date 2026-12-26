@@ -2238,6 +2238,10 @@ mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
+mod identity_columns;
+#[cfg(test)]
+mod identity_tests;
+pub(crate) use identity_columns::note_restore;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
@@ -2316,6 +2320,7 @@ pub(crate) mod temporary_tables;
 mod transaction_changes;
 #[cfg(test)]
 mod transaction_events_tests;
+mod transaction_text;
 pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
@@ -2473,6 +2478,8 @@ pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
 pub(crate) mod probe_answers;
+#[cfg(test)]
+mod push_beside_commit_tests;
 pub mod query_audit;
 pub(crate) mod query_budget;
 pub(crate) mod query_exec;
@@ -2518,6 +2525,7 @@ pub mod schema_diff;
 pub mod schema_vocabulary;
 pub(crate) mod score_sketch;
 mod search_graph;
+pub(crate) mod session_isolation;
 pub(crate) mod sessionize;
 pub mod signed_chain;
 pub mod signed_writes_kind;

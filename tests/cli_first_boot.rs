@@ -1106,12 +1106,17 @@ fn http_only_reports_wire_transport_ready_on_health() {
 
     // `/health` is public; its `transport_listeners.active` must list the
     // wire transport as an explicit, ready listener.
-    let body = ureq::get(&format!("http://{http_addr}/health"))
+    let mut answer = ureq::get(&format!("http://{http_addr}/health"))
+        .config()
+        .http_status_as_error(false)
+        .build()
         .call()
-        .expect("GET /health")
+        .expect("GET /health");
+    let body = answer
         .body_mut()
         .read_to_string()
         .expect("read /health body");
+    assert_eq!(answer.status(), 200, "GET /health: {body}");
     let health: serde_json::Value = serde_json::from_str(&body).expect("parse /health json");
     let active = health["transport_listeners"]["active"]
         .as_array()
