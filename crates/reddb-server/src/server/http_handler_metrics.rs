@@ -301,7 +301,7 @@ impl HttpHandlerMetrics {
         if let Some(execution) = execution {
             let execution_active = execution.active();
             let execution_queued = execution.queued();
-            let execution_workers = execution.active_max();
+            let execution_workers = execution.active_max_with_writes();
             let execution_queue_capacity = execution.queued_max();
             let _ = writeln!(
                 body,

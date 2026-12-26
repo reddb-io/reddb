@@ -933,7 +933,7 @@ impl RedDBServer {
             OverloadSnapshot {
                 limit,
                 current,
-                execution_active_limit: self.execution_admission.active_max(),
+                execution_active_limit: self.execution_admission.active_max_with_writes(),
                 execution_active: self.execution_admission.active(),
                 execution_queue_limit: self.execution_admission.queued_max(),
                 execution_queued: self.execution_admission.queued(),
