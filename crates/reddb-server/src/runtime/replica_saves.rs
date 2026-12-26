@@ -117,6 +117,31 @@ mod tests {
         const ROWS: i64 = 40_000;
         const GONE: i64 = 30_000;
         const TABLES: [&str; 2] = ["one", "many"];
+        fn payload(table: &str, id: i64) -> i64 {
+            3 * id + if table == "one" { 1 } else { 2 }
+        }
+        fn check(runtime: &RedDBRuntime, table: &str, first: i64, phase: &str) {
+            use reddb_types::Value::Integer;
+            let answer = runtime
+                .execute_query(&format!("SELECT id, n FROM {table} ORDER BY id"))
+                .unwrap_or_else(|e| panic!("{phase} {table}: {e}"));
+            let records = answer.result.records;
+            assert_eq!(records.len() as i64, ROWS - first, "{phase} {table}");
+            // The length and the first key alone miss a duplicate replacing
+            // an interior key. Compare every occurrence and its own value.
+            for (id, row) in (first..ROWS).zip(&records) {
+                assert_eq!(
+                    row.get("id"),
+                    Some(&Integer(id)),
+                    "{phase} {table} key {id}"
+                );
+                assert_eq!(
+                    row.get("n"),
+                    Some(&Integer(payload(table, id))),
+                    "{phase} {table} value for {id}"
+                );
+            }
+        }
         let folder = tempfile::tempdir().expect("folder");
         let primary = open(
             &folder.path().join("primary.rdb"),
@@ -149,9 +174,12 @@ mod tests {
 
         let (writer, reader) = (primary.clone(), replica.clone());
         tokio::task::spawn_blocking(move || {
-            let run = |sql: &str| {
-                let answer = writer.execute_query(sql);
-                answer.unwrap_or_else(|error| panic!("{}: {error}", &sql[..sql.len().min(60)]));
+            let run = |sql: &str| match writer.execute_query(sql) {
+                Ok(answer) => answer.affected_rows,
+                Err(crate::api::RedDBError::CommitUncertain { lsn, detail }) => {
+                    panic!("uncertain at {lsn}, no retry: {detail}")
+                }
+                Err(error) => panic!("{}: {error}", &sql[..sql.len().min(60)]),
             };
             let arrived = || {
                 reader
@@ -160,11 +188,17 @@ mod tests {
                     .expect("all changes arrive");
             };
             for table in TABLES {
-                run(&format!("CREATE TABLE {table} (id INTEGER)"));
+                run(&format!("CREATE TABLE {table} (id INTEGER, n INTEGER)"));
                 for from in (0..ROWS).step_by(1_000) {
-                    let ids: Vec<_> = (from..from + 1_000).map(|id| format!("({id})")).collect();
+                    let ids: Vec<_> = (from..from + 1_000)
+                        .map(|id| format!("({id}, {})", payload(table, id)))
+                        .collect();
                     let ids = ids.join(", ");
-                    run(&format!("INSERT INTO {table} (id) VALUES {ids}"));
+                    assert_eq!(
+                        run(&format!("INSERT INTO {table} (id, n) VALUES {ids}")),
+                        1_000,
+                        "{table} from {from}"
+                    );
                 }
             }
             arrived();
@@ -172,21 +206,22 @@ mod tests {
             let store = reader.db().store();
             for table in TABLES {
                 assert_eq!(store.why_next_save_copies(table), None, "{table}");
+                check(&writer, table, 0, "primary before deletes");
+                check(&reader, table, 0, "replica before deletes");
             }
 
             for from in (0..GONE).step_by(500) {
                 let gone = format!("WHERE id >= {from} AND id < {}", from + 500);
-                run(&format!("DELETE FROM one {gone}"));
+                assert_eq!(run(&format!("DELETE FROM one {gone}")), 500, "one {gone}");
                 run("BEGIN");
-                run(&format!("DELETE FROM many {gone}"));
+                assert_eq!(run(&format!("DELETE FROM many {gone}")), 500, "many {gone}");
                 run("COMMIT");
             }
             arrived();
             for table in TABLES {
                 assert_eq!(store.why_next_save_copies(table), None, "{table}");
-                let read = reader.execute_query(&format!("SELECT id FROM {table}"));
-                let left = read.expect("read").result.records.len() as i64;
-                assert_eq!(left, ROWS - GONE, "{table}");
+                check(&writer, table, GONE, "primary after deletes");
+                check(&reader, table, GONE, "replica after deletes");
             }
             reader.checkpoint().expect("saved");
         })
@@ -198,19 +233,21 @@ mod tests {
         drop(replica);
         // A thread of the loop can hold the file for a moment longer.
         let until = Instant::now() + Duration::from_secs(60);
-        let replica = loop {
-            match open(&path, config.clone()) {
-                Ok(replica) => break replica,
-                Err(error) => assert!(Instant::now() < until, "open again: {error}"),
+        let mut reopened = open(&path, config.clone());
+        for _ in 0..3_000 {
+            if !matches!(&reopened, Err(e) if e.to_string().contains("already open for writing")) {
+                break;
             }
+            assert!(
+                Instant::now() < until,
+                "replica file still in use after 60 seconds"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+            reopened = open(&path, config.clone());
+        }
+        let replica = reopened.expect("reopen replica");
         for table in TABLES {
-            let read = replica.execute_query(&format!("SELECT id FROM {table} ORDER BY id"));
-            let records = read.expect("read").result.records;
-            assert_eq!(records.len() as i64, ROWS - GONE, "{table}");
-            let first = records[0].get("id");
-            assert_eq!(first, Some(&reddb_types::Value::Integer(GONE)), "{table}");
+            check(&replica, table, GONE, "reopened replica");
         }
     }
 }
