@@ -12,6 +12,20 @@ use crate::{
     StatsReply, TopologyRequest, TypedCreateRowRequest,
 };
 
+/// Largest gRPC message that RedDB's servers and clients accept, and that a
+/// server sends. Bulk inserts ride on this, so it is generous, but it is no
+/// longer 256 MiB: that let one request pin a quarter gigabyte of decoded
+/// protobuf per stream before any handler ran. Override with
+/// `REDDB_GRPC_MAX_MESSAGE_BYTES`; a malformed value keeps the default.
+pub fn max_message_bytes() -> usize {
+    const DEFAULT: usize = 32 * 1024 * 1024;
+    std::env::var("REDDB_GRPC_MAX_MESSAGE_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT)
+}
+
 /// Thin authenticated client over the generated tonic stub.
 #[derive(Clone)]
 pub struct RedDBClient {
@@ -34,19 +48,15 @@ impl RedDBClient {
             .tcp_nodelay(true)
             .connect()
             .await?;
-        let inner = RedDbClient::new(channel);
-        Ok(Self {
-            inner,
-            token,
-            addr: endpoint,
-        })
+        Ok(Self::from_channel(endpoint, token, channel))
     }
 
     /// Build on a caller-configured channel without enabling TLS in the
     /// generated-protocol crate's otherwise transport-neutral feature set.
     pub fn from_channel(addr: String, token: Option<String>, channel: Channel) -> Self {
         Self {
-            inner: RedDbClient::new(channel),
+            // The library's own limit is 4 MiB, less than a server sends.
+            inner: RedDbClient::new(channel).max_decoding_message_size(max_message_bytes()),
             token,
             addr,
         }

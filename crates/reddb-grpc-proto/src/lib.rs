@@ -61,7 +61,7 @@ mod runtime_type_tests {
 }
 
 mod client;
-pub use client::RedDBClient;
+pub use client::{max_message_bytes, RedDBClient};
 
 // Re-export the canonical Topology Rust type from reddb-wire so
 // gRPC consumers reach for one place when they need the schema.
