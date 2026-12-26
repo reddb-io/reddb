@@ -20,6 +20,10 @@ pub use backing::{
     CleanBackingCut, PagedEntityCursor, PinnedBackingView, ProjectedGroupScanItem,
 };
 mod graph_index_merge;
+mod time_blocks;
+pub use time_blocks::{
+    exact_time, TimeBlock, TimeBlockLearner, TimeBlocks, TimeSpans, POINT_TIME, TIME_BLOCK_ROWS,
+};
 
 use parking_lot::RwLock;
 use std::cell::UnsafeCell;
@@ -896,6 +900,7 @@ pub struct SegmentManager {
     /// `M-14`).
     backing: ShardedRwLock<Option<backing::BackingRead>>,
     backing_revision: AtomicU64,
+    time_blocks: parking_lot::Mutex<time_blocks::KeptTimeBlocks>,
     /// Removals whose WAL record was appended while a reader held the backing.
     /// The next holder of the backing lock folds them into its proof.
     unconfirmed_removals: parking_lot::Mutex<Vec<EntityId>>,
@@ -920,6 +925,7 @@ impl SegmentManager {
             opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
             backing: ShardedRwLock::new(None),
             backing_revision: AtomicU64::new(0),
+            time_blocks: Default::default(),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
             collection: collection.into(),
             config,
