@@ -16,8 +16,6 @@
 //! the driver crate doesn't depend on `tests/common/` from the
 //! parent engine crate.
 
-#![cfg(all(feature = "redwire", feature = "embedded"))]
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
