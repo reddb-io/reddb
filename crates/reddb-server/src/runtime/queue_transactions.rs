@@ -168,7 +168,7 @@ impl RedDBRuntime {
                 QueueChange::Added(_) | QueueChange::Metadata { .. } => None,
             })
             .collect();
-        self.forget_delivery_rows(&removed);
+        self.forget_delivery_rows(&removed, None);
     }
 
     /// ROLLBACK, or ROLLBACK TO a savepoint whose changes start at `since`.
@@ -187,6 +187,9 @@ impl RedDBRuntime {
         };
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
+        if self.prepare_demotion_undo().is_err() {
+            return;
+        }
         let mut added = Vec::new();
         for (xid, change) in undone.into_iter().rev() {
             let result = match change {
@@ -206,22 +209,26 @@ impl RedDBRuntime {
                 }),
             };
             if let Err(error) = result {
+                self.note_demotion_undo_failure(conn_id, &error);
                 tracing::warn!(%error, "ROLLBACK could not restore a queue delivery");
             }
         }
-        self.forget_delivery_rows(&added);
+        self.forget_delivery_rows(&added, Some(conn_id));
         if let Some(keys) = self.inner.pending_queue_dedup.write().get_mut(&conn_id) {
             keys.retain(|key| !added.contains(&key.row));
         }
         self.inner.queue_hot_index.invalidate_txn_dirty(conn_id);
     }
 
-    fn forget_delivery_rows(&self, ids: &[EntityId]) {
+    fn forget_delivery_rows(&self, ids: &[EntityId], rollback: Option<u64>) {
         if ids.is_empty() {
             return;
         }
         let store = self.inner.db.snapshot().store();
         if let Err(error) = store.forget_rows(META, ids) {
+            if let Some(conn_id) = rollback {
+                self.note_demotion_undo_failure(conn_id, &error);
+            }
             tracing::warn!(%error, "ended queue deliveries stay in memory");
         }
     }

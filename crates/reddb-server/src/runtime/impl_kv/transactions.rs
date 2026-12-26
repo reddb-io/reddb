@@ -327,12 +327,17 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn discard_pending_vault_writes(&self, connection_id: u64) -> RedDBResult<()> {
-        let writes = self
+        let Some(writes) = self
             .inner
             .pending_vault_writes
             .write()
             .remove(&connection_id)
-            .unwrap_or_default();
+        else {
+            return Ok(());
+        };
+        let store = self.inner.db.snapshot().store();
+        let _publication = store.vault_publication_lock.lock();
+        self.prepare_demotion_undo()?;
         self.remove_applied_vault_writes(&writes)
             .inspect_err(|error| {
                 self.note_demotion_undo_failure(connection_id, error);

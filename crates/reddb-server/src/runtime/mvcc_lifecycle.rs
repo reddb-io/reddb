@@ -892,6 +892,7 @@ impl RedDBRuntime {
         // Otherwise GC can reclaim an aborted version while undo waits for
         // index backfill, leaving the version's secondary-index entries behind.
         let undo = self.revive_pending_versioned_updates(connection_id);
+        self.prepare_demotion_undo()?;
         self.revive_pending_tombstones(connection_id);
         let context = self.inner.transaction_state.rollback(connection_id);
         self.discard_pending_queue_dedup(connection_id);
@@ -1918,6 +1919,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn revive_pending_versioned_updates(&self, conn_id: u64) -> RedDBResult<()> {
+        self.prepare_demotion_undo()?;
         let Some(pending) = self
             .inner
             .pending_versioned_updates
@@ -1973,6 +1975,15 @@ impl RedDBRuntime {
         previous_xmax: u64,
         _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<()> {
+        let _indexed_mutation = self.begin_row_mutation(collection);
+        let store = self.inner.db.snapshot().store();
+        let _publication = store.vault_publication_lock.lock();
+        self.prepare_demotion_undo()?;
+        #[cfg(test)]
+        self.index_store_ref().mutation_test_hook(
+            collection,
+            super::index_store::MutationTestPhase::BeforeUndoVersion,
+        );
         #[cfg(test)]
         if self
             .inner
@@ -1982,9 +1993,6 @@ impl RedDBRuntime {
         {
             return Err(RedDBError::Internal("injected version undo failure".into()));
         }
-        let _indexed_mutation = self.begin_row_mutation(collection);
-        let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         self.snapshot_manager().note_undoing(xid);
         let new = store.get(collection, new_id);
         let epoch = new
@@ -2088,6 +2096,9 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
+        if self.prepare_demotion_undo().is_err() {
+            return;
+        }
         for (collection, id, xid, previous_xmax, epoch, _) in pending {
             self.snapshot_manager().note_undoing(xid);
             let Some(manager) = store.get_collection(&collection) else {
@@ -2101,7 +2112,9 @@ impl RedDBRuntime {
                     } else {
                         entity.set_xmax(previous_xmax);
                     }
-                    let _ = manager.update(entity.clone());
+                    if let Err(error) = manager.update(entity.clone()) {
+                        self.note_demotion_undo_failure(conn_id, &error);
+                    }
                     store.context_index().index_entity(&collection, &entity);
                     super::impl_kv::restore_kv_tag_index_for_entity(
                         self,

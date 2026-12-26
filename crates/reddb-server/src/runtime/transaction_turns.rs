@@ -14,6 +14,7 @@ use std::time::Duration;
 use super::execution_context::current_connection_id;
 use super::statement_frame::StatementIdentity;
 use super::RedDBRuntime;
+use crate::storage::UnifiedStore;
 use crate::{RedDBError, RedDBResult};
 
 const PAUSE: Duration = Duration::from_millis(1);
@@ -33,12 +34,21 @@ struct Turn {
     undo_finished: AtomicBool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DemotionPhase {
+    #[default]
+    Idle,
+    Fenced,
+    Marked,
+    Refused,
+}
+
 #[derive(Default)]
 pub(crate) struct TransactionTurns {
     turns: parking_lot::RwLock<HashMap<u64, Arc<Turn>>>,
     /// How many of them have ended. Statements look only here.
     ended: AtomicUsize,
-    demoting: AtomicBool,
+    demotion: parking_lot::Mutex<DemotionPhase>,
     failed_demotion: OnceLock<String>,
     #[cfg(test)]
     pub(super) fail_next_version_undo: AtomicBool,
@@ -46,12 +56,39 @@ pub(crate) struct TransactionTurns {
 
 impl TransactionTurns {
     pub(super) fn begin_demotion(&self) -> Demotion<'_> {
-        self.demoting.store(true, Ordering::Release);
-        Demotion(&self.demoting)
+        *self.demotion.lock() = DemotionPhase::Fenced;
+        Demotion(self)
     }
 
-    pub(super) fn needs_undo(&self) -> bool {
-        !self.turns.read().is_empty() || self.failed_demotion.get().is_some()
+    fn needs_marker(&self) -> RedDBResult<bool> {
+        match *self.demotion.lock() {
+            DemotionPhase::Idle | DemotionPhase::Marked => Ok(false),
+            DemotionPhase::Fenced => Ok(true),
+            DemotionPhase::Refused => Err(self.demotion_error()),
+        }
+    }
+
+    pub(super) fn publish_demotion_control(
+        &self,
+        store: &UnifiedStore,
+        state: &crate::serde_json::Value,
+    ) -> RedDBResult<()> {
+        let result = if store.is_read_only() {
+            Err(RedDBError::ReadOnly(
+                "cannot persist primary demotion".into(),
+            ))
+        } else {
+            UnifiedStore::outside_deferred_capture(|| {
+                UnifiedStore::without_deferred_fsyncs(|| {
+                    store
+                        .publish_replica_control(None, state)
+                        .map_err(RedDBError::from)
+                })
+            })
+        };
+        result.inspect_err(|error| {
+            self.fail_demotion(format!("failed to persist primary demotion: {error}"));
+        })
     }
 
     pub(super) fn fail_demotion(&self, reason: String) {
@@ -61,11 +98,19 @@ impl TransactionTurns {
         });
     }
 
+    fn demotion_error(&self) -> RedDBError {
+        let reason = self
+            .failed_demotion
+            .get()
+            .map_or("primary demotion did not complete", String::as_str);
+        RedDBError::Internal(format!(
+            "{reason}. Rebuild the replica from a fresh primary snapshot before rejoining"
+        ))
+    }
+
     pub(super) fn check_demotion(&self) -> RedDBResult<()> {
-        if let Some(reason) = self.failed_demotion.get() {
-            return Err(RedDBError::Internal(format!(
-                "{reason}. Rebuild the replica from a fresh primary snapshot before rejoining"
-            )));
+        if self.failed_demotion.get().is_some() {
+            return Err(self.demotion_error());
         }
         Ok(())
     }
@@ -93,11 +138,20 @@ impl TransactionTurns {
     }
 }
 
-pub(super) struct Demotion<'a>(&'a AtomicBool);
+pub(super) struct Demotion<'a>(&'a TransactionTurns);
+
+impl Demotion<'_> {
+    pub(super) fn complete(self) {
+        *self.0.demotion.lock() = DemotionPhase::Idle;
+    }
+}
 
 impl Drop for Demotion<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if *self.0.demotion.lock() != DemotionPhase::Idle {
+            self.0
+                .fail_demotion("primary demotion did not complete".into());
+        }
     }
 }
 
@@ -150,9 +204,34 @@ fn ends_transaction(statement: &StatementIdentity<'_>) -> bool {
 }
 
 impl RedDBRuntime {
-    pub(super) fn note_demotion_undo_failure(&self, connection: u64, error: &RedDBError) {
+    pub(super) fn prepare_demotion_undo(&self) -> RedDBResult<()> {
         let turns = &self.inner.transaction_turns;
-        if turns.demoting.load(Ordering::Acquire) && turns.get(connection).is_some() {
+        if !turns.needs_marker()? {
+            return Ok(());
+        }
+        let db = self.db();
+        let store = db.store();
+        let _publication = store.vault_publication_lock.lock();
+        if !turns.needs_marker()? {
+            return Ok(());
+        }
+        if db.options().mode.is_persistent() {
+            turns
+                .publish_demotion_control(&store, &crate::json!({"demotion_pending": true}))
+                .inspect_err(|_| *turns.demotion.lock() = DemotionPhase::Refused)?;
+        }
+        *turns.demotion.lock() = DemotionPhase::Marked;
+        Ok(())
+    }
+
+    pub(super) fn note_demotion_undo_failure(
+        &self,
+        connection: u64,
+        error: &impl std::fmt::Display,
+    ) {
+        let turns = &self.inner.transaction_turns;
+        let active = *turns.demotion.lock() != DemotionPhase::Idle;
+        if active && turns.get(connection).is_some() && self.prepare_demotion_undo().is_ok() {
             turns.fail_demotion(format!(
                 "transaction rollback failed for connection {connection}: {error}"
             ));
@@ -267,6 +346,7 @@ impl RedDBRuntime {
     /// already. Statements that run now end first: one can wait for a row of
     /// another transaction, so all of them are looked at again and again.
     pub(crate) fn end_transactions_of_the_former_primary(&self) -> RedDBResult<()> {
+        self.prepare_demotion_undo()?;
         let turns = &self.inner.transaction_turns;
         let mut left: Vec<(u64, Arc<Turn>)> = {
             let listed = turns.turns.write();
