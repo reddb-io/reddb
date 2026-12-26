@@ -18,6 +18,37 @@ use tokio::sync::watch;
 const NODES: [&str; 5] = ["n1", "n2", "n3", "n4", "n5"];
 const TABLE: &str = "kept";
 
+// Only the two named, single-range restart cases opt in. Each expects at
+// most two rows, so even a third row must remain visible to the assertions.
+const OPEN_TRIES: usize = 12;
+const READ_TRIES: usize = 32;
+const COPY_POLLS: usize = 10;
+const REJOIN_POLLS: usize = 14;
+
+// Charge the longer (old disk) path even for failed attempts. Reserve 320
+// fixed controls, including setup, edits, disk changes and cleanup. Include
+// both the success and diagnostic reads even though they are exclusive.
+const _: () = {
+    let opens = 7 * OPEN_TRIES * 2; // five opens and two rebinds, plus polls
+    let routed = (5 * READ_TRIES + 1) * 5; // poll, SELECT, three row slots
+    let copies = 3 * COPY_POLLS * (1 + 3 * 4);
+    let convergence = REJOIN_POLLS * (1 + 7 + 3 * 4);
+    let extra = 7 * 4 + 8; // disk, final and diagnostic reads, placement
+    assert!(320 + opens + routed + copies + convergence + extra <= 2_048);
+};
+
+fn bounded_restart(name: &str) -> bool {
+    let Some(selected) = std::env::var_os("REDDB_TEST_BOUNDED_RESTART") else {
+        return false;
+    };
+    assert_eq!(selected.as_os_str(), std::ffi::OsStr::new(name));
+    assert!(matches!(
+        name,
+        "restart_n3_old_dynamic" | "restart_n3_empty_dynamic"
+    ));
+    true
+}
+
 /// The network from one node to another. A held link keeps the bytes and
 /// delivers them later, as a slow network or a busy node does.
 struct Link {
@@ -103,6 +134,7 @@ struct Cluster {
     addrs: Vec<String>,
     silence_ms: Option<u64>,
     fixed_voters: bool,
+    bounded_restart: bool,
     /// The table with its owner and copies at the start.
     table: ClusterCatalogEvent,
     first_owner: usize,
@@ -125,7 +157,7 @@ impl Cluster {
         mirrors: &[&str],
         cut_nodes: Option<usize>,
     ) -> Self {
-        Self::start_with_voters(silence_ms, mirrors, cut_nodes, false).await
+        Self::start_with_voters(silence_ms, mirrors, cut_nodes, false, false).await
     }
 
     async fn start_with_voters(
@@ -133,6 +165,7 @@ impl Cluster {
         mirrors: &[&str],
         cut_nodes: Option<usize>,
         fixed_voters: bool,
+        bounded_restart: bool,
     ) -> Self {
         let nodes = cut_nodes.unwrap_or(3);
         let dir = tempfile::tempdir().unwrap();
@@ -184,6 +217,7 @@ impl Cluster {
             addrs,
             silence_ms,
             fixed_voters,
+            bounded_restart,
             table,
             first_owner,
             dir,
@@ -219,9 +253,14 @@ impl Cluster {
             .unwrap();
         // The last user of a stopped node may still hold its files.
         let deadline = Instant::now() + Duration::from_secs(20);
+        let mut attempts = 0;
         let rt = loop {
+            attempts += 1;
             match RedDBRuntime::with_options(options.clone()) {
                 Ok(rt) => break rt,
+                Err(error) if self.bounded_restart && attempts == OPEN_TRIES => {
+                    panic!("{} exhausted database opens: {error}", NODES[i])
+                }
                 Err(error) if Instant::now() > deadline => panic!("{}: {error}", NODES[i]),
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }
@@ -381,9 +420,14 @@ impl Cluster {
         let mut has_lease = false;
         for &i in nodes {
             let deadline = Instant::now() + Duration::from_secs(20);
+            let mut attempts = 0;
             let listener = loop {
+                attempts += 1;
                 match std::net::TcpListener::bind(&self.addrs[i]) {
                     Ok(listener) => break listener,
+                    Err(error) if self.bounded_restart && attempts == OPEN_TRIES => {
+                        panic!("{} exhausted listener binds: {error}", NODES[i])
+                    }
                     Err(error) if Instant::now() > deadline => panic!("{}: {error}", NODES[i]),
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                 }
@@ -432,6 +476,11 @@ impl Cluster {
         }
     }
 
+    fn recovery_select(&self, columns: &str) -> String {
+        let limit = if self.bounded_restart { " LIMIT 3" } else { "" };
+        format!("SELECT {columns} FROM {TABLE}{limit}")
+    }
+
     /// What a client at this node reads.
     async fn read_at(&self, node: usize) -> RedDBResult<BTreeSet<i64>> {
         self.client_read(node, "id")
@@ -455,8 +504,8 @@ impl Cluster {
     ) -> tokio::task::JoinHandle<RedDBResult<crate::runtime::OwnedQueryResult>> {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
         let runtime = self.runtimes[node].clone();
+        let sql = self.recovery_select(columns);
         tokio::task::spawn_blocking(move || {
-            let sql = format!("SELECT {columns} FROM {TABLE}");
             // Ok(None) from the router runs the query locally. Replacing that
             // result with an error would hide a successful but empty read.
             let prepared = PreparedRegistry::new();
@@ -901,7 +950,12 @@ fn recovery_reply(
 
 async fn first_recovery_read(cluster: &Cluster, node: usize, expected: &RecoveryRows) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    for attempt in 1..=1_200 {
+    let attempts = if cluster.bounded_restart {
+        READ_TRIES
+    } else {
+        1_200
+    };
+    for attempt in 1..=attempts {
         assert!(
             tokio::time::Instant::now() < deadline,
             "read stayed pending"
@@ -917,14 +971,24 @@ async fn first_recovery_read(cluster: &Cluster, node: usize, expected: &Recovery
             );
             return;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Only an explicit recovery refusal reaches this backoff. The first
+        // read always starts immediately, even on the returning member.
+        if cluster.bounded_restart && attempt == attempts {
+            break;
+        }
+        let delay = if cluster.bounded_restart && attempt >= 8 {
+            400
+        } else {
+            25
+        };
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     panic!("{} did not serve a successful read", NODES[node]);
 }
 
 fn local_recovery_rows(cluster: &Cluster, node: usize) -> RecoveryRows {
     let _local = LocalExecGuard::enter();
-    let sql = format!("SELECT id, value FROM {TABLE}");
+    let sql = cluster.recovery_select("id, value");
     recovery_rows(&cluster.runtimes[node].execute_query(&sql).unwrap())
 }
 
@@ -932,18 +996,26 @@ fn local_recovery_rows(cluster: &Cluster, node: usize) -> RecoveryRows {
 // before isolation or after reconnection, never during the partition.
 async fn check_recovery_copies(cluster: &Cluster, expected: &RecoveryRows) {
     let mut quiet = 0;
-    for attempt in 1..=225 {
+    let polls = if cluster.bounded_restart {
+        COPY_POLLS
+    } else {
+        225
+    };
+    for attempt in 1..=polls {
         let rows: [_; 3] = std::array::from_fn(|node| local_recovery_rows(cluster, node));
         if rows.iter().all(|copy| copy == expected) {
             quiet += 1;
             if quiet == 5 {
+                if cluster.bounded_restart {
+                    println!("five stable copy checks at poll {attempt}: {expected:?}");
+                }
                 return;
             }
         } else {
             quiet = 0;
         }
         assert!(
-            attempt < 225,
+            attempt < polls,
             "copies failed to settle: {rows:?}, expected {expected:?}"
         );
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -2160,7 +2232,12 @@ fn all_copies_assigned(cluster: &Cluster, placement: &(String, u64)) -> bool {
 async fn verify_rejoined_range(cluster: &Cluster, expected: &RecoveryRows) {
     let mut placement = cluster.owner();
     let mut quiet = 0;
-    for _ in 0..150 {
+    let polls = if cluster.bounded_restart {
+        REJOIN_POLLS
+    } else {
+        150
+    };
+    for poll in 1..=polls {
         let current = cluster.owner();
         if current != placement {
             placement = current;
@@ -2173,6 +2250,13 @@ async fn verify_rejoined_range(cluster: &Cluster, expected: &RecoveryRows) {
             if quiet == 5 {
                 let owner = cluster.holders_known_to(0)[0];
                 first_recovery_read(cluster, owner, expected).await;
+                if cluster.bounded_restart {
+                    assert_eq!(NODES[owner], placement.0.as_str());
+                    println!(
+                        "five stable placements at poll {poll}, final read at {}",
+                        NODES[owner]
+                    );
+                }
                 assert!(all_copies_assigned(cluster, &placement));
                 for node in 0..3 {
                     assert_eq!(local_recovery_rows(cluster, node), *expected);
@@ -2182,6 +2266,9 @@ async fn verify_rejoined_range(cluster: &Cluster, expected: &RecoveryRows) {
             }
         } else {
             quiet = 0;
+        }
+        if cluster.bounded_restart && poll == polls {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -2223,6 +2310,9 @@ async fn read_across_reconnection(cluster: &Cluster, node: usize, expected: &Rec
 }
 
 async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
+    if cluster.bounded_restart {
+        println!("bounded restart opens={OPEN_TRIES} reads={READ_TRIES} copies={COPY_POLLS} rejoin={REJOIN_POLLS}");
+    }
     println!(
         "restart {} disk={disk:?} fixed_voters={}",
         NODES[node], cluster.fixed_voters
@@ -2293,6 +2383,9 @@ async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
         first_recovery_read(cluster, 1, &expected),
         first_recovery_read(cluster, 2, &expected),
     );
+    if cluster.bounded_restart {
+        println!("first successful reads verified on all three members");
+    }
     verify_rejoined_range(cluster, &expected).await;
 }
 
@@ -2300,8 +2393,14 @@ macro_rules! restart_case {
     ($name:ident, $node:expr, $disk:ident, $fixed:literal) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
-            let mut cluster =
-                Cluster::start_with_voters(None, &["n1", "n2"], Some(3), $fixed).await;
+            let mut cluster = Cluster::start_with_voters(
+                None,
+                &["n1", "n2"],
+                Some(3),
+                $fixed,
+                bounded_restart(stringify!($name)),
+            )
+            .await;
             let case = check_member_restart(&mut cluster, $node, Disk::$disk);
             let result = tokio::time::timeout(
                 Duration::from_secs(90),
