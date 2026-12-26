@@ -688,7 +688,7 @@ impl<'a> DmlTargetScan<'a> {
         let Some(index) = index_store.find_hash_index_for_column(self.table, column) else {
             return Ok(None);
         };
-        let holds = query_exec::ColumnHolds::WhatADocumentCan;
+        let holds = query_exec::ColumnHolds::in_document(column);
         if query_exec::EqualKeys::of(holds, value).is_none() {
             return Ok(None);
         }

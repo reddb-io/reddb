@@ -3273,7 +3273,8 @@ fn execute_runtime_canonical_table_query_inner(
                     let contract = db.collection_contract_arc(&query.table);
                     let declared =
                         super::helpers::hash_in_miss_answers_filter(db, &query.table, filter);
-                    let holds = super::ColumnHolds::beside_list(contract.as_deref(), declared);
+                    let holds =
+                        super::ColumnHolds::beside_list(contract.as_deref(), column, declared);
                     if values
                         .iter()
                         .all(|value| super::EqualKeys::of(holds, value).is_some())

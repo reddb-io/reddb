@@ -49,13 +49,15 @@ struct Equality<'a> {
     keys: Vec<Vec<u8>>,
     /// A row under none of the keys is not equal to the literal.
     keys_are_all: bool,
+    literal: &'a Value,
+    holds: ColumnHolds,
 }
 
 impl<'a> Equality<'a> {
     fn new(
         contract: Option<&CollectionContract>,
         column: &'a str,
-        literal: &Value,
+        literal: &'a Value,
     ) -> Option<Self> {
         let holds = ColumnHolds::beside(contract, column, literal);
         let keys = EqualKeys::of(holds, literal)?;
@@ -63,7 +65,19 @@ impl<'a> Equality<'a> {
             column,
             keys: keys.into_iter().map(|key| key.as_ref().to_vec()).collect(),
             keys_are_all: holds != ColumnHolds::Anything,
+            literal,
+            holds,
         })
+    }
+
+    /// The keys to read in `index`, which is on this column alone.
+    fn keys_in(&self, index: &RegisteredIndex, table: &str, store: &IndexStore) -> Vec<Vec<u8>> {
+        let name = index.hash_lookup_name();
+        EqualKeys::of(self.holds, self.literal)
+            .into_iter()
+            .flat_map(|keys| keys.without_text(|text| store.hash.excludes_text(table, &name, text)))
+            .map(|key| key.as_ref().to_vec())
+            .collect()
     }
 }
 
@@ -111,7 +125,15 @@ pub(crate) fn find_equality_index(
             .filter(|equality| equality.keys_are_all)
             .map(|equality| (equality.column, equality.keys.as_slice()))
             .collect();
-        let fitting = store.equality_indexes(table, &exact);
+        let mut fitting = store.equality_indexes(table, &exact);
+        for found in &mut fitting {
+            if let ([column], true) = (found.index.columns.as_slice(), found.keys.len() > 1) {
+                let exact = |one: &&Equality| one.keys_are_all && one.column == column;
+                if let Some(equality) = equalities.iter().find(exact) {
+                    found.keys = equality.keys_in(&found.index, table, store);
+                }
+            }
+        }
         if !fitting.is_empty() {
             return with_fewest_rows(fitting, table, store);
         }
@@ -120,8 +142,14 @@ pub(crate) fn find_equality_index(
         }
     }
     let index = store.find_hash_index_for_column(table, first.column)?;
-    let keys = equalities.swap_remove(0).keys;
-    Some(EqualityIndex { keys, index })
+    let mut keys = equalities.swap_remove(0);
+    if keys.keys.len() > 1 {
+        keys.keys = keys.keys_in(&index, table, store);
+    }
+    Some(EqualityIndex {
+        keys: keys.keys,
+        index,
+    })
 }
 
 /// Counts entries of the index without reading a row, and never many more

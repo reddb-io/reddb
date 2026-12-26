@@ -21,7 +21,7 @@ use crate::storage::unified::store::secondary_index::{
 use crate::storage::{EntityData, EntityId, EntityKind, StoreError, UnifiedEntity};
 use sha2::{Digest, Sha256};
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 
 #[path = "paged_hash_join.rs"]
@@ -1103,6 +1103,9 @@ struct RuntimeHashIndex {
     /// (`B-105`), avoiding global `btree_indices.read()` + `key_indices.read()`
     /// + data `Arc::clone` contention on every published point read.
     cached_secondary: SecondaryCacheRwLock<Option<CachedSecondaryTree>>,
+    /// Whether the published rows can have a text in the column of a document:
+    /// the generation it was found out for, plus one if they can.
+    published_texts: AtomicU64,
 }
 
 /// Attempts of a lookup without the publication lock before it takes it.
@@ -1610,6 +1613,22 @@ impl PagedHashIndex for RuntimeHashIndex {
             .count_candidates(&self.projection.digest(key), entries_max - entries)
             .ok()?;
         Some(entries + published)
+    }
+
+    fn excludes_text(&self, text: &[u8]) -> bool {
+        use std::sync::atomic::Ordering;
+        if let Some(contained) = self.try_contains_key(text) {
+            return !contained;
+        }
+        let generation = self.generation.0.load(Ordering::Acquire);
+        // What is published during a generation stays in the overlay until
+        // its end, so the overlay answers for every row that this answer about
+        // the published ones does not know.
+        generation & 1 == 0
+            && self.overlay.is_authoritative()
+            && !self.overlay.contains_key(text)
+            && self.published_without_text(generation)
+            && self.generation.0.load(Ordering::Acquire) == generation
     }
 
     fn lookup_join_batch(
@@ -2626,6 +2645,7 @@ impl RedDBRuntime {
                 overlay,
                 generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
                 cached_secondary: SecondaryCacheRwLock::new(None),
+                published_texts: AtomicU64::new(u64::MAX),
             }),
         );
         Ok(())
@@ -4466,6 +4486,7 @@ mod tests {
                 overlay: OverlayHash::default(),
                 generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
                 cached_secondary: SecondaryCacheRwLock::new(None),
+                published_texts: AtomicU64::new(u64::MAX),
             }),
         );
         assert_eq!(lookup(&runtime, "alpha").len(), 1);

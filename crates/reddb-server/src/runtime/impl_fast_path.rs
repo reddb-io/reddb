@@ -2870,8 +2870,15 @@ impl RedDBRuntime {
         match raw_param {
             Value::Boolean(true) => has_entry(b"true"),
             Value::Boolean(false) => has_entry(b"false"),
-            literal => EqualKeys::of(ColumnHolds::WhatADocumentCan, literal)
-                .is_some_and(|keys| keys.into_iter().any(|key| has_entry(key.as_ref()))),
+            literal => {
+                let holds = ColumnHolds::in_document(plan.filter_column_name().unwrap_or("."));
+                let no_text = |text: &[u8]| same_index && plan.hash_index.excludes_text(text);
+                EqualKeys::of(holds, literal).is_some_and(|keys| {
+                    keys.without_text(no_text)
+                        .into_iter()
+                        .any(|key| has_entry(key.as_ref()))
+                })
+            }
         }
     }
 

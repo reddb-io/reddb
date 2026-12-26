@@ -16,6 +16,9 @@ pub(crate) enum ColumnHolds {
     ItsType,
     /// What JSON has: numbers, texts, booleans, lists.
     WhatADocumentCan,
+    /// The same without `5.0`: a document keeps it as the whole number `5`.
+    /// This is certain for its own fields, not for those of an inner object.
+    WhatAFieldOfADocumentCan,
     /// Not known. A lookup without a row says nothing then.
     Anything,
 }
@@ -28,7 +31,7 @@ impl ColumnHolds {
     ) -> Self {
         match contract {
             Some(contract) if contract.declared_model == CollectionModel::Document => {
-                Self::WhatADocumentCan
+                Self::in_document(column)
             }
             Some(contract) if literal_has_declared_type(contract, column, literal) => Self::ItsType,
             _ => Self::Anything,
@@ -37,13 +40,25 @@ impl ColumnHolds {
 
     /// The same for `column IN (values)`. `declared`: every value has the
     /// declared type of the column.
-    pub(crate) fn beside_list(contract: Option<&CollectionContract>, declared: bool) -> Self {
+    pub(crate) fn beside_list(
+        contract: Option<&CollectionContract>,
+        column: &str,
+        declared: bool,
+    ) -> Self {
         match contract {
             Some(contract) if contract.declared_model == CollectionModel::Document => {
-                Self::WhatADocumentCan
+                Self::in_document(column)
             }
             _ if declared => Self::ItsType,
             _ => Self::Anything,
+        }
+    }
+
+    pub(crate) fn in_document(column: &str) -> Self {
+        if column.contains('.') {
+            Self::WhatADocumentCan
+        } else {
+            Self::WhatAFieldOfADocumentCan
         }
     }
 }
@@ -56,24 +71,40 @@ const WHOLE_NUMBERS_EXACT: f64 = 9_007_199_254_740_992.0;
 
 /// The keys of one value. On the stack: a list can have many values.
 #[derive(Clone, Default)]
-pub(crate) struct EqualKeys<'a>([Option<HashLookupKey<'a>>; KEYS_MAX]);
+pub(crate) struct EqualKeys<'a> {
+    keys: [Option<HashLookupKey<'a>>; KEYS_MAX],
+    /// The literal is a number: the only text is the one written like it.
+    of_number: bool,
+    /// A decimal without a fraction is not in the column.
+    whole_is_integer: bool,
+}
 
 impl<'a> IntoIterator for EqualKeys<'a> {
     type Item = HashLookupKey<'a>;
     type IntoIter = std::iter::Flatten<std::array::IntoIter<Option<HashLookupKey<'a>>, KEYS_MAX>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter().flatten()
+        self.keys.into_iter().flatten()
     }
 }
 
 impl<'a> EqualKeys<'a> {
     /// The keys for `column = literal`. `None` when no index can answer it.
     pub(crate) fn of(holds: ColumnHolds, literal: &'a Value) -> Option<Self> {
-        let mut keys = Self::default();
+        let mut keys = Self {
+            of_number: matches!(
+                literal,
+                Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_) | Value::Float(_)
+            ),
+            whole_is_integer: holds == ColumnHolds::WhatAFieldOfADocumentCan,
+            ..Self::default()
+        };
         match (holds, literal) {
             (ColumnHolds::ItsType, _) => keys.push(hash_lookup_key(literal)?),
-            (ColumnHolds::WhatADocumentCan, Value::Float(n)) if n.abs() < WHOLE_NUMBERS_EXACT => {
+            (
+                ColumnHolds::WhatADocumentCan | ColumnHolds::WhatAFieldOfADocumentCan,
+                Value::Float(n),
+            ) if n.abs() < WHOLE_NUMBERS_EXACT => {
                 keys.push_float(*n);
             }
             _ => {
@@ -89,9 +120,22 @@ impl<'a> EqualKeys<'a> {
         Some(keys)
     }
 
+    /// Leaves out the text beside a number when `absent` says that no row is
+    /// filed under it.
+    pub(crate) fn without_text(mut self, absent: impl Fn(&[u8]) -> bool) -> Self {
+        if self.of_number {
+            for place in &mut self.keys {
+                if matches!(place, Some(HashLookupKey::Owned(text)) if absent(text)) {
+                    *place = None;
+                }
+            }
+        }
+        self
+    }
+
     /// Two values can have one key: `5` signed and unsigned.
     fn push(&mut self, key: HashLookupKey<'a>) {
-        for place in &mut self.0 {
+        for place in &mut self.keys {
             match place {
                 Some(there) if there.as_ref() == key.as_ref() => return,
                 Some(_) => {}
@@ -164,6 +208,9 @@ impl<'a> EqualKeys<'a> {
     /// `0.0` and `-0.0` are equal and have different bits. Those of `0.0` are
     /// the ones of the number `0` too.
     fn push_float_bits(&mut self, n: f64) {
+        if self.whole_is_integer && n.fract() == 0.0 && n.abs() < WHOLE_NUMBERS_EXACT {
+            return;
+        }
         self.push(HashLookupKey::Inline(n.to_le_bytes()));
         if n == 0.0 {
             self.push(HashLookupKey::Inline((-n).to_le_bytes()));
@@ -178,8 +225,10 @@ mod tests {
     use crate::RedDBRuntime;
 
     /// What a document can hold, each with its partner of another type.
-    const VALUES: [&str; 30] = [
+    const VALUES: [&str; 32] = [
         "5",
+        "5.0",
+        "50e-1",
         "\"5\"",
         "5.5",
         "\"5.5\"",
@@ -474,7 +523,7 @@ mod tests {
         runtime.checkpoint().expect("checkpoint");
         assert_eq!(known(b"5"), Some(false));
         assert_eq!(known(&5.0f64.to_le_bytes()), Some(false));
-        assert_eq!(known(&5i64.to_le_bytes()), None, "this needs a read");
+        assert_ne!(known(&5i64.to_le_bytes()), Some(false), "a row has it");
         assert_eq!((rows("n = 5"), rows("n = '5'")), (1, 1));
 
         exec(
@@ -484,7 +533,7 @@ mod tests {
         assert_eq!(known(b"5"), Some(true));
         assert_eq!((rows("n = 5"), rows("n = '5'")), (2, 2));
         runtime.checkpoint().expect("checkpoint");
-        assert_eq!(known(b"5"), None, "the text is on disk now");
+        assert_ne!(known(b"5"), Some(false), "the text is on disk now");
         assert_eq!((rows("n = 5"), rows("n = '5'")), (2, 2));
         assert_eq!((rows("n IN (5, 6)"), rows("n = 6")), (3, 1));
     }
@@ -538,9 +587,15 @@ mod tests {
             Value::text("five"),
             Value::text(""),
         ];
-        for literal in values.iter().filter(|v| !matches!(v, Value::Boolean(_))) {
-            let Some(keys) = EqualKeys::of(ColumnHolds::WhatADocumentCan, literal) else {
-                let large = |n: &f64| n.abs() >= WHOLE_NUMBERS_EXACT;
+        let large = |n: &f64| n.abs() >= WHOLE_NUMBERS_EXACT;
+        let literals = values.iter().filter(|v| !matches!(v, Value::Boolean(_)));
+        for (literal, holds) in literals.flat_map(|literal| {
+            [
+                (literal, ColumnHolds::WhatADocumentCan),
+                (literal, ColumnHolds::WhatAFieldOfADocumentCan),
+            ]
+        }) {
+            let Some(keys) = EqualKeys::of(holds, literal) else {
                 assert!(
                     matches!(literal, Value::Float(n) if large(n)),
                     "{literal:?}"
@@ -549,6 +604,11 @@ mod tests {
             };
             let keys: Vec<_> = keys.into_iter().collect();
             for stored in &values {
+                let kept_as_integer =
+                    matches!(stored, Value::Float(n) if n.fract() == 0.0 && !large(n));
+                if kept_as_integer && holds == ColumnHolds::WhatAFieldOfADocumentCan {
+                    continue;
+                }
                 let equal = crate::runtime::join_filter::compare_runtime_values(
                     stored,
                     literal,
@@ -559,5 +619,108 @@ mod tests {
                 assert!(named || !equal, "{literal:?} misses {stored:?}");
             }
         }
+    }
+
+    /// The keys rely on this: whatever writes `5.0`, the document has `5`.
+    #[test]
+    fn a_document_keeps_a_decimal_without_a_fraction_as_a_whole_number() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = open(&directory);
+        for table in ["plain", "by_hash", "by_btree"] {
+            exec(&runtime, &format!("CREATE DOCUMENT {table}"));
+            if let Some(method) = table.strip_prefix("by_") {
+                exec(
+                    &runtime,
+                    &format!("CREATE INDEX i_{table} ON {table} (n) USING {method}"),
+                );
+            }
+            exec(
+                &runtime,
+                &format!(
+                    "INSERT INTO {table} DOCUMENT VALUES \
+                     ({{\"nr\":1,\"n\":5.0}}), ({{\"nr\":2,\"n\":0.5e1}}), \
+                     ({{\"nr\":3,\"n\":1}}), ({{\"nr\":4,\"n\":2.5}}), ({{\"nr\":5,\"n\":4.5}})"
+                ),
+            );
+            for change in [
+                "n = 5.0 WHERE nr = 3",
+                "n = n * 2 WHERE nr = 4",
+                "n = n + 0.5 WHERE nr = 5",
+            ] {
+                exec(&runtime, &format!("UPDATE {table} SET {change}"));
+            }
+        }
+        for state in ["new", "saved"] {
+            if state == "saved" {
+                runtime.checkpoint().expect("checkpoint");
+            }
+            for condition in ["n = 5", "n = 5.0", "n = '5'", "n IN (5, 6)"] {
+                let rows = |table: &str| {
+                    let sql = format!("SELECT nr FROM {table} WHERE {condition}");
+                    numbers(&runtime, &sql)
+                };
+                assert_eq!(rows("plain").len(), 5, "{state}: {condition}");
+                assert_eq!(rows("by_hash"), rows("plain"), "{state}, HASH: {condition}");
+                assert_eq!(
+                    rows("by_btree"),
+                    rows("plain"),
+                    "{state}, BTREE: {condition}"
+                );
+            }
+        }
+    }
+
+    /// The tree for joins has numbers and texts apart. It says so after a
+    /// restart too, when nothing else is known about the keys.
+    #[test]
+    fn an_index_without_texts_is_not_asked_for_the_text_of_a_number() {
+        let directory = tempfile::tempdir().expect("directory");
+        let excluded = |runtime: &RedDBRuntime| {
+            let indexes = &runtime.index_store_ref().hash;
+            indexes.excludes_text("d", "d_n", b"5")
+        };
+        let both = |runtime: &RedDBRuntime| {
+            ["n = 5", "n = '5'", "n IN (5, 6)"].map(|condition| {
+                numbers(
+                    runtime,
+                    &format!("SELECT nr FROM d WHERE {condition} AND nr > 0"),
+                )
+                .len()
+            })
+        };
+        {
+            let runtime = open(&directory);
+            exec(&runtime, "CREATE DOCUMENT d");
+            exec(
+                &runtime,
+                r#"INSERT INTO d DOCUMENT VALUES ({"nr":1,"n":5}), ({"nr":2,"n":6}), ({"nr":3})"#,
+            );
+            runtime.checkpoint().expect("checkpoint");
+            exec(&runtime, "CREATE INDEX d_n ON d (n) USING HASH");
+            runtime.checkpoint().expect("checkpoint");
+            assert!(excluded(&runtime), "made on saved rows");
+            assert_eq!(both(&runtime), [1, 1, 2]);
+        }
+        {
+            let runtime = open(&directory);
+            assert!(excluded(&runtime), "after a restart");
+            assert_eq!(both(&runtime), [1, 1, 2]);
+            exec(
+                &runtime,
+                r#"INSERT INTO d DOCUMENT VALUES ({"nr":4,"n":"5"})"#,
+            );
+            assert!(!excluded(&runtime), "a new text");
+            assert_eq!(both(&runtime), [2, 2, 3]);
+            runtime.checkpoint().expect("checkpoint");
+            assert!(!excluded(&runtime), "a saved text");
+            assert_eq!(both(&runtime), [2, 2, 3]);
+        }
+        let runtime = open(&directory);
+        assert!(!excluded(&runtime), "a saved text after a restart");
+        assert_eq!(both(&runtime), [2, 2, 3]);
+        exec(&runtime, "UPDATE d SET n = 7 WHERE nr = 4");
+        assert_eq!(both(&runtime), [1, 1, 2]);
+        runtime.checkpoint().expect("checkpoint");
+        assert_eq!(both(&runtime), [1, 1, 2]);
     }
 }

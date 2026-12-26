@@ -163,6 +163,11 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     fn entries_at_most(&self, _key: &[u8], _entries_max: usize) -> Option<usize> {
         None
     }
+    /// Whether it is certain, without a read, that no row is filed under `text`
+    /// as a text. A value of another type can have the same bytes.
+    fn excludes_text(&self, _text: &[u8]) -> bool {
+        false
+    }
     fn memory_bytes(&self) -> usize;
     /// A row was removed after the last publication; its published posting
     /// is now expected to dangle until the next one.
@@ -1519,6 +1524,13 @@ impl ShardedHashIndex {
         }
     }
 
+    /// See [`PagedHashIndex::excludes_text`].
+    pub(crate) fn excludes_text(&self, text: &[u8]) -> bool {
+        self.paged
+            .as_ref()
+            .is_some_and(|provider| provider.excludes_text(text))
+    }
+
     /// Owned candidate lookup directly on a cached `Arc<ShardedHashIndex>`
     /// (works for both resident and post-checkpoint paged indexes, `M-14`).
     pub(crate) fn lookup_owned_direct(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
@@ -2342,6 +2354,12 @@ impl HashIndexManager {
         self.get_index_handle(collection, index_name)
             .ok()?
             .entries_at_most(key, entries_max)
+    }
+
+    /// See [`PagedHashIndex::excludes_text`].
+    pub(crate) fn excludes_text(&self, collection: &str, index_name: &str, text: &[u8]) -> bool {
+        self.get_index_handle(collection, index_name)
+            .is_ok_and(|index| index.excludes_text(text))
     }
 
     pub(crate) fn lookup_join_batch(
