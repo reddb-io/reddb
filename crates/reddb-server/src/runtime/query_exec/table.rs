@@ -20,7 +20,7 @@ use super::indexed_scan::{
     lookup_stopped_too_early, try_sorted_index_filtered_by_set, try_sorted_index_lookup,
 };
 use super::*;
-use crate::runtime::impl_timeseries::PointTimes;
+use crate::runtime::impl_timeseries::{Newest, PointTimes};
 use crate::runtime::record_search::StoredRows;
 use crate::runtime::table_row_mvcc_resolver::{OtherRowVersions, TableRowMvccReadResolver};
 use crate::storage::unified::manager::SegmentScanStats;
@@ -232,7 +232,7 @@ impl Ord for StreamingTopKEntry {
 ///
 /// - Inspects all dirty overlay rows first so recent/uncheckpointed writes are never missed.
 /// - Walks physical 256-row blocks newest-to-oldest, skipping blocks only on strict `max_ts < kth_ts`
-///   and stopping early only on strict `prefix_max_ts < kth_ts` (ties `==` are always examined).
+///   and stopping early only when no older block can hold a time `>= kth_ts` (ties are always examined).
 /// - Retains every matching candidate with `ts >= kth_ts` in ascending physical `EntityId` order
 ///   so the caller's canonical `ORDER BY` + `OFFSET` + `LIMIT` delivers bit-exact SQL tie-breaking.
 #[allow(clippy::too_many_arguments)]
@@ -369,17 +369,33 @@ fn try_scan_hypertable_filtered_top_k_records(
 
     let mut cb_err: Option<RedDBError> = None;
     let outcome = manager.try_with_pinned_backing(|view| {
-        let Some(fence) =
-            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view)?
+        let go_on = || match crate::runtime::query_budget::charge(0) {
+            Ok(()) => true,
+            Err(error) => {
+                cb_err = Some(error);
+                false
+            }
+        };
+        let Some(fence) = ht_cache::get_or_build_fence_for_topk(&spec.time_column, view, go_on)?
         else {
             return Ok(None);
         };
+        // The highest time in the blocks before each one.
+        let highest_before: Vec<i64> = fence
+            .blocks
+            .iter()
+            .scan(i64::MIN, |highest, block| {
+                let before = *highest;
+                *highest = before.max(block.max_ts);
+                Some(before)
+            })
+            .collect();
         // Fence learning accepts only exact i64 timestamps. An aggregate can
         // publish a partial fence, leaving an unseen NULL that would sort first.
         if first_clause.nulls_first && fence.total_rows != view.total_entities() {
             return Ok(None);
         }
-        if fence.is_top_k_auto_disabled() || fence.blocks.len() < 4 {
+        if ht_cache::is_top_k_auto_disabled(&fence) || fence.blocks.len() < 4 {
             return Ok(None);
         }
 
@@ -497,7 +513,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                 }
                 if top_ts.len() == top_k {
                     if let Some(&Reverse(kth)) = top_ts.peek() {
-                        if block.max_ts < kth && block.prefix_max_ts < kth {
+                        if block.max_ts < kth && highest_before[idx] < kth {
                             blocks_skipped += idx + 1;
                             early_stopped = true;
                             break;
@@ -582,7 +598,7 @@ fn try_scan_hypertable_filtered_top_k_records(
         }
 
         if top_ts.len() == top_k {
-            fence.record_top_k_selectivity(blocks_skipped);
+            ht_cache::record_top_k_selectivity(&fence, blocks_skipped);
         }
         ht_cache::note_topk_run(total_blocks, blocks_skipped, early_stopped);
 
@@ -699,7 +715,8 @@ fn try_scan_unfiltered_top_k_records(
     let nulls_first = clause.nulls_first;
     let effective_nulls_first = nulls_first;
 
-    let run_streaming_pass = |time_filter: Option<
+    let run_streaming_pass = |times: &PointTimes,
+                              time_filter: Option<
         reddb_engine::storage::metadata_codec::SealedTimeFilter<'_>,
     >|
      -> RedDBResult<Option<Vec<StreamingTopKEntry>>> {
@@ -709,6 +726,9 @@ fn try_scan_unfiltered_top_k_records(
         let mut saw_secret = false;
         crate::runtime::function_budget::try_scan_result(
             |visit| {
+                if time_filter.is_none() {
+                    return times.scan_or_read_all(manager, snapshot.as_ref(), visit);
+                }
                 manager.try_scan_for_each_in_time_range(
                     snapshot.as_ref(),
                     usize::MAX,
@@ -717,7 +737,7 @@ fn try_scan_unfiltered_top_k_records(
                 )
             },
             |entity| {
-                if !db.entity_visible_at_read(table_name, entity) {
+                if times.leave_out(entity) || !db.entity_visible_at_read(table_name, entity) {
                     return Ok(true);
                 }
                 let hydrated = stored.read(entity);
@@ -799,7 +819,9 @@ fn try_scan_unfiltered_top_k_records(
                                 start_ns,
                                 end_ns: u64::MAX,
                             };
-                            if let Some(entries) = run_streaming_pass(Some(filter))? {
+                            if let Some(entries) =
+                                run_streaming_pass(&PointTimes::all(), Some(filter))?
+                            {
                                 let certified = entries.len() == top_k
                                     && entries.iter().all(|e| match &e.key {
                                         Some(Value::Integer(n) | Value::BigInt(n)) => {
@@ -833,7 +855,9 @@ fn try_scan_unfiltered_top_k_records(
                                 start_ns: 0,
                                 end_ns,
                             };
-                            if let Some(entries) = run_streaming_pass(Some(filter))? {
+                            if let Some(entries) =
+                                run_streaming_pass(&PointTimes::all(), Some(filter))?
+                            {
                                 let certified = entries.len() == top_k
                                     && entries.iter().all(|e| match &e.key {
                                         Some(Value::Integer(n) | Value::BigInt(n)) => {
@@ -855,13 +879,20 @@ fn try_scan_unfiltered_top_k_records(
         }
     }
 
-    let entries = match ordered_entries {
-        Some(entries) => entries,
-        None => match run_streaming_pass(None)? {
-            Some(entries) => entries,
-            None => return Ok(None),
-        },
-    };
+    if ordered_entries.is_none() {
+        let newest = Newest::of(query, table_name, table_alias, effective_projections);
+        for times in PointTimes::all().parts(manager, newest)? {
+            let Some(entries) = run_streaming_pass(&times, None)? else {
+                return Ok(None);
+            };
+            let enough = entries.len() == top_k;
+            ordered_entries = Some(entries);
+            if enough {
+                break;
+            }
+        }
+    }
+    let entries = ordered_entries.unwrap_or_default();
 
     let mut records = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -3957,59 +3988,76 @@ fn execute_runtime_canonical_table_query_inner(
                 }
             }
             if !bitmap_handled && !borrowed_doc_handled {
-                let scan_stats = crate::runtime::function_budget::try_scan_result(
-                    |visit| {
-                        manager.try_scan_for_each_zoned_with_stats(
-                            snapshot.as_ref(),
-                            &zone_preds,
-                            time_filter,
-                            usize::MAX,
-                            visit,
-                        )
-                    },
-                    |entity| {
-                        if records.len() >= limit {
-                            return Ok(false); // stop iteration
-                        }
-                        if point_times.leave_out(entity)
-                            || !db.entity_visible_at_read(&query.table, entity)
-                        {
-                            return Ok(true);
-                        }
-                        if let Some(candidates) = tag_series_candidates.as_ref() {
-                            let EntityData::TimeSeries(point) = &entity.data else {
-                                return Ok(true);
-                            };
-                            if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
+                let newest = Newest::of(query, table_name, table_alias, &effective_projections);
+                let enough = newest.map_or(usize::MAX, |newest| newest.rows);
+                let mut scan_stats = SegmentScanStats::default();
+                for point_times in point_times.parts(&manager, newest)? {
+                    records.clear();
+                    scan_stats = crate::runtime::function_budget::try_scan_result(
+                        |visit| {
+                            if point_times.scan(&manager, snapshot.as_ref(), |entity| {
+                                !crate::storage::unified::SegmentManager::scan_entity_visible(
+                                    snapshot.as_ref(),
+                                    entity,
+                                ) || visit(entity)
+                            })? {
+                                return Ok(SegmentScanStats {
+                                    segments_total: 1,
+                                    segments_scanned: 1,
+                                    segments_pruned: 0,
+                                });
+                            }
+                            manager.try_scan_for_each_zoned_with_stats(
+                                snapshot.as_ref(),
+                                &zone_preds,
+                                time_filter,
+                                usize::MAX,
+                                visit,
+                            )
+                        },
+                        |entity| {
+                            if records.len() >= limit {
+                                return Ok(false); // stop iteration
+                            }
+                            if point_times.leave_out(entity)
+                                || !db.entity_visible_at_read(&query.table, entity)
+                            {
                                 return Ok(true);
                             }
-                            crate::runtime::observe_timeseries_tag_index_point();
-                        }
-                        let hydrated = stored.read(entity);
-                        if !cluster_scatter_read_accepts(
-                            table_name,
-                            hydrated.as_ref(),
-                            schema_arc.as_deref().map(Vec::as_slice),
-                        ) {
-                            return Ok(true);
-                        }
-                        let hydrated = crate::runtime::masking::mask_entity_cow(
-                            table_name,
-                            hydrated,
-                            schema_arc.as_deref().map(Vec::as_slice),
-                        );
-                        if optional_compiled_entity_filter_matches(
-                            db,
-                            compiled.as_ref(),
-                            &hydrated,
-                            residual_filter.as_ref(),
-                            table_name,
-                            table_alias,
-                        )? {
-                            let record = if !select_cols.is_empty() {
-                                // Fast columnar path: use pre-computed schema indices when available.
-                                if let Some(ref idx_map) = schema_col_indices {
-                                    super::super::record_search::runtime_table_record_with_col_indices(
+                            if let Some(candidates) = tag_series_candidates.as_ref() {
+                                let EntityData::TimeSeries(point) = &entity.data else {
+                                    return Ok(true);
+                                };
+                                if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
+                                    return Ok(true);
+                                }
+                                crate::runtime::observe_timeseries_tag_index_point();
+                            }
+                            let hydrated = stored.read(entity);
+                            if !cluster_scatter_read_accepts(
+                                table_name,
+                                hydrated.as_ref(),
+                                schema_arc.as_deref().map(Vec::as_slice),
+                            ) {
+                                return Ok(true);
+                            }
+                            let hydrated = crate::runtime::masking::mask_entity_cow(
+                                table_name,
+                                hydrated,
+                                schema_arc.as_deref().map(Vec::as_slice),
+                            );
+                            if optional_compiled_entity_filter_matches(
+                                db,
+                                compiled.as_ref(),
+                                &hydrated,
+                                residual_filter.as_ref(),
+                                table_name,
+                                table_alias,
+                            )? {
+                                let record = if !select_cols.is_empty() {
+                                    // Fast columnar path: use pre-computed schema indices when available.
+                                    if let Some(ref idx_map) = schema_col_indices {
+                                        super::super::record_search::runtime_table_record_with_col_indices(
                                 &hydrated,
                                 &select_cols,
                                 idx_map,
@@ -4022,30 +4070,34 @@ fn execute_runtime_canonical_table_query_inner(
                             .or_else(|| {
                                 runtime_table_record_from_entity_projected(hydrated.as_ref().clone(), &select_cols)
                             })
-                                } else {
-                                    super::super::record_search::runtime_table_record_from_entity_ref_projected(
+                                    } else {
+                                        super::super::record_search::runtime_table_record_from_entity_ref_projected(
                                 &hydrated,
                                 &select_cols,
                             )
                             .or_else(|| {
                                 runtime_table_record_from_entity_projected(hydrated.as_ref().clone(), &select_cols)
                             })
-                                }
-                            } else if lean_select_star {
-                                super::super::record_search::runtime_table_record_lean_in_collection(
+                                    }
+                                } else if lean_select_star {
+                                    super::super::record_search::runtime_table_record_lean_in_collection(
                                     hydrated.as_ref().clone(),
                                     &query.table,
                                 )
-                            } else {
-                                runtime_table_record_from_entity(hydrated.as_ref().clone())
-                            };
-                            if let Some(record) = record {
-                                records.push(record);
+                                } else {
+                                    runtime_table_record_from_entity(hydrated.as_ref().clone())
+                                };
+                                if let Some(record) = record {
+                                    records.push(record);
+                                }
                             }
-                        }
-                        Ok(true) // continue
-                    },
-                )?;
+                            Ok(true) // continue
+                        },
+                    )?;
+                    if records.len() >= enough {
+                        break;
+                    }
+                }
                 record_segment_scan_stats(scan_stats);
             }
         }
@@ -4746,6 +4798,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     (!filter_touches_masked).then_some(filter),
                     &[table_name, table_alias],
                 );
+                point_times.learn_blocks(&manager)?;
                 crate::runtime::function_budget::try_scan_result(
             |mut visit| {
                 if !filter_touches_masked
@@ -4765,6 +4818,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
                 {
                     return Ok(());
+                }
+                if time_filter.is_none() {
+                    return point_times.scan_or_read_all(&manager, snapshot.as_ref(), visit);
                 }
                 manager.try_scan_for_each_in_time_range(snapshot.as_ref(), usize::MAX, time_filter, visit)
             },
@@ -8138,7 +8194,7 @@ mod tests {
                     learner.observe(&view.decode_base_record(&record, usize::MAX)?);
                 }
                 let partial = learner.finish_in_range(2600, 2601).expect("partial fence");
-                ht_cache::store_cached_fence("ht_chrono", "ts", view, partial, true);
+                ht_cache::store_cached_fence(view, partial, true);
                 Ok(())
             })
             .expect("read backing")

@@ -1588,11 +1588,9 @@ fn aggregate_rows(
                         ) {
                             let mut cb_err: Option<RedDBError> = None;
                             let run_result = manager.try_with_pinned_backing(|view| {
-                                let Some(fence) = ht_cache::lookup_cached_fence(
-                                    table_name,
-                                    &spec.time_column,
-                                    view,
-                                ) else {
+                                let Some(fence) =
+                                    ht_cache::lookup_cached_fence(&spec.time_column, view)
+                                else {
                                     should_learn_fence = true;
                                     return Ok(false);
                                 };
@@ -1811,6 +1809,25 @@ fn aggregate_rows(
                             }
                         }
                     }
+                    if !fence_handled && observed.is_none() && integer_equality.is_none() {
+                        point_times.learn_blocks(&manager)?;
+                        fence_handled = crate::runtime::function_budget::try_scan_result(
+                            |visit| {
+                                point_times.scan(&manager, snapshot.as_ref(), |entity| {
+                                    !visible(entity) || visit(entity)
+                                })
+                            },
+                            |entity| {
+                                if db.entity_visible_in_collection_at_read(
+                                    table_name, &manager, entity,
+                                ) {
+                                    consume(entity)
+                                } else {
+                                    Ok(true)
+                                }
+                            },
+                        )?;
+                    }
                     if !fence_handled {
                         let learn_meta = if should_learn_fence {
                             fence_spec.and_then(|spec| {
@@ -1826,7 +1843,6 @@ fn aggregate_rows(
                                     .flatten()
                                     .map(|(expected_total, start_rev)| {
                                         (
-                                            spec.time_column.as_str(),
                                             expected_total,
                                             start_rev,
                                             ht_cache::HypertableFenceLearner::new(
@@ -1858,7 +1874,7 @@ fn aggregate_rows(
                                         &mut check,
                                     );
                                 }
-                                if let Some((_, _, _, ref mut learner)) = learn_state {
+                                if let Some((_, _, ref mut learner)) = learn_state {
                                     // Learn physical block fences inline BEFORE applying
                                     // visibility or WHERE so every physical row is covered.
                                     return manager.try_for_each_entity_observed(
@@ -1896,9 +1912,7 @@ fn aggregate_rows(
                             },
                         )?;
                         if !scan_stopped_early {
-                            if let Some((time_col, expected_total, start_rev, learner)) =
-                                learn_state
-                            {
+                            if let Some((expected_total, start_rev, learner)) = learn_state {
                                 let _ = manager.try_with_pinned_backing(|view| {
                                     if view.backing_revision() == start_rev
                                         && view.total_entities() == expected_total
@@ -1908,9 +1922,7 @@ fn aggregate_rows(
                                         if let Some(fence) =
                                             learner.finish_in_range(min_live, expected_total)
                                         {
-                                            ht_cache::store_cached_fence(
-                                                table_name, time_col, view, fence, true,
-                                            );
+                                            ht_cache::store_cached_fence(view, fence, true);
                                         }
                                     }
                                     Ok(())

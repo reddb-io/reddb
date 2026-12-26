@@ -11,7 +11,7 @@ use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes};
 
 mod point_times;
 mod series_tags;
-pub(crate) use point_times::PointTimes;
+pub(crate) use point_times::{Newest, PointTimes};
 pub(crate) use series_tags::{kept_series_tags, SeriesTags};
 
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
@@ -2220,120 +2220,44 @@ fn current_unix_ms() -> u128 {
         .as_millis()
 }
 
-/// Generation-keyed 256-row physical block fences for backed Hypertables (`B-79b`).
-///
-/// - Zero eager write/append tax: fences are learned inline during the first
-///   eligible scan or lazily on the first Top-K query.
-/// - Stores ONLY copied value-type cut metadata (never holds an `Arc` or `Weak`
-///   reference to `backing.source`, because `Arc::get_mut` requires both
-///   `strong_count == 1` and `weak_count == 0`), so `backing_is_free() == true`
-///   and incremental delta checkpoints remain completely unimpeded.
-/// - Strictly uses `i64` timestamps (never `f64`) so nanosecond timestamps
-///   around `1.7e18` never suffer precision loss.
+/// How hypertables and time series use the times of their saved blocks
+/// (`B-79b`). The engine keeps the blocks with the saved state and updates them
+/// at each save, see `manager/time_blocks.rs`.
 pub(crate) mod hypertable_block_cache {
     use crate::storage::query::planner::hypertable_pruning::{
         necessary_time_bounds, pruning_time_filter, NecessaryTimeBounds,
     };
     use crate::storage::timeseries::HypertableSpec;
-    use crate::storage::unified::ts_block_summary::TS_BLOCK_ROWS;
-    use crate::storage::{EntityData, EntityId, UnifiedEntity};
-    use parking_lot::Mutex;
+    use crate::storage::EntityId;
     use reddb_engine::storage::error::StoreError;
-    use reddb_engine::storage::manager::PinnedBackingView;
+    pub(crate) use reddb_engine::storage::manager::exact_time as extract_exact_i64_timestamp;
+    pub(crate) use reddb_engine::storage::manager::TimeBlockLearner as HypertableFenceLearner;
+    use reddb_engine::storage::manager::{PinnedBackingView, TimeBlocks};
     use reddb_engine::storage::metadata_codec::SealedTimeFilter;
     use reddb_rql::ast::{Filter, TableQuery};
-    use reddb_types::Value;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::sync::{Arc, LazyLock};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
-    const MAX_CACHED_FENCES: usize = 64;
-    const MIN_BLOCKS_FOR_SKIP: usize = 4;
     const TOPK_AUTO_DISABLE_MIN_BLOCKS: usize = 8;
     const TOPK_AUTO_DISABLE_STREAK: u32 = 2;
 
-    /// Compact 32-byte physical block summary covering up to `TS_BLOCK_ROWS`
-    /// contiguous physical records in a backed Hypertable base tree.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct PhysicalTimeBlock {
-        pub first_id: EntityId,
-        pub last_id: EntityId,
-        pub min_ts: i64,
-        pub max_ts: i64,
-        pub prefix_max_ts: i64,
-        pub row_count: u16,
+    /// Two runs in a row that read more than three quarters of the blocks turn
+    /// the newest-rows path off, until a save brings other blocks.
+    pub(crate) fn is_top_k_auto_disabled(blocks: &TimeBlocks) -> bool {
+        blocks.poor_runs.load(Ordering::Relaxed) >= TOPK_AUTO_DISABLE_STREAK
     }
 
-    #[derive(Debug)]
-    pub(crate) struct HypertableBlockFence {
-        pub blocks: Vec<PhysicalTimeBlock>,
-        pub total_rows: u64,
-        top_k_low_prune_streak: AtomicU32,
-        top_k_auto_disabled: AtomicBool,
-    }
-
-    impl HypertableBlockFence {
-        pub(crate) fn is_top_k_auto_disabled(&self) -> bool {
-            self.top_k_auto_disabled.load(Ordering::Relaxed)
+    pub(crate) fn record_top_k_selectivity(blocks: &TimeBlocks, blocks_skipped: usize) {
+        let total = blocks.blocks.len();
+        if total < TOPK_AUTO_DISABLE_MIN_BLOCKS {
+            return;
         }
-
-        pub(crate) fn record_top_k_selectivity(&self, blocks_skipped: usize) -> bool {
-            let total = self.blocks.len();
-            if total < TOPK_AUTO_DISABLE_MIN_BLOCKS {
-                return false;
-            }
-            if blocks_skipped.saturating_mul(4) < total {
-                let streak = self.top_k_low_prune_streak.fetch_add(1, Ordering::Relaxed) + 1;
-                if streak >= TOPK_AUTO_DISABLE_STREAK {
-                    self.top_k_auto_disabled.store(true, Ordering::Relaxed);
-                    TELEMETRY.topk_auto_disabled.fetch_add(1, Ordering::Relaxed);
-                    return true;
-                }
-            } else {
-                self.top_k_low_prune_streak.store(0, Ordering::Relaxed);
-            }
-            false
+        if blocks_skipped.saturating_mul(4) >= total {
+            blocks.poor_runs.store(0, Ordering::Relaxed);
+        } else if blocks.poor_runs.fetch_add(1, Ordering::Relaxed) + 1 == TOPK_AUTO_DISABLE_STREAK {
+            TELEMETRY.topk_auto_disabled.fetch_add(1, Ordering::Relaxed);
         }
     }
-
-    /// Copied value-type cache identity for one immutable backed Hypertable cut.
-    /// Never holds `Arc` or `Weak` references to `backing.source`.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct HypertableFenceKey {
-        source_addr: usize,
-        table_name: String,
-        time_column: String,
-        backing_root_page: u32,
-        backing_revision: u64,
-        total_entities: u64,
-        sealed_image: (u32, [u8; 32]),
-    }
-
-    impl HypertableFenceKey {
-        fn from_view(
-            table_name: &str,
-            time_column: &str,
-            view: &PinnedBackingView<'_>,
-        ) -> Option<Self> {
-            let sealed_image = view.source().sealed_primary_image()?;
-            Some(Self {
-                source_addr: Arc::as_ptr(view.source()) as *const () as usize,
-                table_name: table_name.to_string(),
-                time_column: time_column.to_string(),
-                backing_root_page: view.root_page(),
-                backing_revision: view.backing_revision(),
-                total_entities: view.total_entities(),
-                sealed_image,
-            })
-        }
-    }
-
-    struct CachedFenceEntry {
-        key: HypertableFenceKey,
-        fence: Arc<HypertableBlockFence>,
-    }
-
-    static FENCE_CACHE: LazyLock<Mutex<Vec<CachedFenceEntry>>> =
-        LazyLock::new(|| Mutex::new(Vec::new()));
 
     #[derive(Default)]
     struct TelemetryCounters {
@@ -2525,174 +2449,11 @@ pub(crate) mod hypertable_block_cache {
         Some(Some((lo, hi)))
     }
 
-    /// Strictly extract an exact `i64` timestamp from `entity` without ever
-    /// converting through `f64` (preserving exact ±1 ns fidelity at `1.7e18`).
-    #[inline]
-    pub(crate) fn extract_exact_i64_timestamp(
-        entity: &UnifiedEntity,
-        time_column: &str,
-    ) -> Option<i64> {
-        match &entity.data {
-            EntityData::Row(row) => match row.get_field(time_column)? {
-                Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) | Value::Duration(n) => {
-                    Some(*n)
-                }
-                Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
-                _ => None,
-            },
-            EntityData::TimeSeries(point) => {
-                if time_column == "timestamp" || time_column == "ts" {
-                    i64::try_from(point.timestamp_ns).ok()
-                } else {
-                    match point.fields.get(time_column)? {
-                        Value::Integer(n)
-                        | Value::BigInt(n)
-                        | Value::Timestamp(n)
-                        | Value::Duration(n) => Some(*n),
-                        Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
-                        _ => None,
-                    }
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// Inline 256-row physical block learner used during the first eligible scan.
-    pub(crate) struct HypertableFenceLearner<'a> {
-        time_column: &'a str,
-        blocks: Vec<PhysicalTimeBlock>,
-        cur_first_id: Option<EntityId>,
-        cur_last_id: EntityId,
-        cur_min_ts: i64,
-        cur_max_ts: i64,
-        cur_count: u16,
-        prefix_max_ts: i64,
-        prev_id: Option<EntityId>,
-        total_rows: u64,
-        valid: bool,
-    }
-
-    impl<'a> HypertableFenceLearner<'a> {
-        pub(crate) fn new(time_column: &'a str) -> Self {
-            Self {
-                time_column,
-                blocks: Vec::new(),
-                cur_first_id: None,
-                cur_last_id: EntityId::new(0),
-                cur_min_ts: i64::MAX,
-                cur_max_ts: i64::MIN,
-                cur_count: 0,
-                prefix_max_ts: i64::MIN,
-                prev_id: None,
-                total_rows: 0,
-                valid: true,
-            }
-        }
-
-        #[inline]
-        pub(crate) fn observe(&mut self, entity: &UnifiedEntity) {
-            if !self.valid {
-                return;
-            }
-            if let Some(prev) = self.prev_id {
-                if entity.id <= prev {
-                    self.valid = false;
-                    return;
-                }
-            }
-            let Some(ts) = extract_exact_i64_timestamp(entity, self.time_column) else {
-                self.valid = false;
-                return;
-            };
-            self.prev_id = Some(entity.id);
-            self.total_rows = self.total_rows.saturating_add(1);
-            if self.cur_first_id.is_none() {
-                self.cur_first_id = Some(entity.id);
-                self.cur_min_ts = ts;
-                self.cur_max_ts = ts;
-            } else {
-                if ts < self.cur_min_ts {
-                    self.cur_min_ts = ts;
-                }
-                if ts > self.cur_max_ts {
-                    self.cur_max_ts = ts;
-                }
-            }
-            self.cur_last_id = entity.id;
-            self.cur_count = self.cur_count.saturating_add(1);
-            if usize::from(self.cur_count) >= TS_BLOCK_ROWS {
-                self.flush_block();
-            }
-        }
-
-        fn flush_block(&mut self) {
-            if let Some(first_id) = self.cur_first_id.take() {
-                let block = PhysicalTimeBlock {
-                    first_id,
-                    last_id: self.cur_last_id,
-                    min_ts: self.cur_min_ts,
-                    max_ts: self.cur_max_ts,
-                    prefix_max_ts: self.prefix_max_ts,
-                    row_count: self.cur_count,
-                };
-                if block.max_ts > self.prefix_max_ts {
-                    self.prefix_max_ts = block.max_ts;
-                }
-                self.blocks.push(block);
-                self.cur_min_ts = i64::MAX;
-                self.cur_max_ts = i64::MIN;
-                self.cur_count = 0;
-            }
-        }
-
-        pub(crate) fn total_rows(&self) -> u64 {
-            self.total_rows
-        }
-
-        pub(crate) fn finish(self, expected_rows: u64) -> Option<HypertableBlockFence> {
-            self.finish_in_range(expected_rows, expected_rows)
-        }
-
-        pub(crate) fn finish_in_range(
-            mut self,
-            min_rows: u64,
-            max_rows: u64,
-        ) -> Option<HypertableBlockFence> {
-            if !self.valid
-                || self.total_rows < min_rows
-                || self.total_rows > max_rows
-                || self.total_rows == 0
-            {
-                return None;
-            }
-            self.flush_block();
-            if self.blocks.is_empty() {
-                return None;
-            }
-            Some(HypertableBlockFence {
-                blocks: self.blocks,
-                total_rows: self.total_rows,
-                top_k_low_prune_streak: AtomicU32::new(0),
-                top_k_auto_disabled: AtomicBool::new(false),
-            })
-        }
-    }
-
     pub(crate) fn lookup_cached_fence(
-        table_name: &str,
         time_column: &str,
         view: &PinnedBackingView<'_>,
-    ) -> Option<Arc<HypertableBlockFence>> {
-        let key = HypertableFenceKey::from_view(table_name, time_column, view)?;
-        let cache = FENCE_CACHE.lock();
-        let hit = cache.iter().find_map(|entry| {
-            if entry.key == key {
-                Some(Arc::clone(&entry.fence))
-            } else {
-                None
-            }
-        });
+    ) -> Option<Arc<TimeBlocks>> {
+        let hit = view.time_blocks(time_column);
         if hit.is_some() {
             TELEMETRY.projection_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -2700,30 +2461,10 @@ pub(crate) mod hypertable_block_cache {
     }
 
     pub(crate) fn store_cached_fence(
-        table_name: &str,
-        time_column: &str,
         view: &PinnedBackingView<'_>,
-        fence: HypertableBlockFence,
+        blocks: TimeBlocks,
         from_agg: bool,
-    ) -> Arc<HypertableBlockFence> {
-        let arc = Arc::new(fence);
-        let Some(key) = HypertableFenceKey::from_view(table_name, time_column, view) else {
-            return arc;
-        };
-        let mut cache = FENCE_CACHE.lock();
-        cache.retain(|entry| {
-            !(entry.key == key
-                || (entry.key.source_addr == key.source_addr
-                    && entry.key.table_name == key.table_name
-                    && entry.key.time_column == key.time_column))
-        });
-        if cache.len() >= MAX_CACHED_FENCES {
-            cache.remove(0);
-        }
-        cache.push(CachedFenceEntry {
-            key,
-            fence: Arc::clone(&arc),
-        });
+    ) -> Arc<TimeBlocks> {
         if from_agg {
             TELEMETRY.agg_fences_learned.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -2734,38 +2475,29 @@ pub(crate) mod hypertable_block_cache {
         TELEMETRY
             .projection_rebuilds
             .fetch_add(1, Ordering::Relaxed);
-        arc
+        view.keep_time_blocks(blocks)
     }
 
-    /// Lazily build a [`HypertableBlockFence`] from an immutable pinned backing
-    /// base tree (zero eager write tax; called on cache miss for Top-K).
+    /// The blocks of the saved rows. The first question reads all of them.
     pub(crate) fn get_or_build_fence_for_topk(
-        table_name: &str,
         time_column: &str,
         view: &PinnedBackingView<'_>,
-    ) -> Result<Option<Arc<HypertableBlockFence>>, StoreError> {
-        if let Some(existing) = lookup_cached_fence(table_name, time_column, view) {
+        mut go_on: impl FnMut() -> bool,
+    ) -> Result<Option<Arc<TimeBlocks>>, StoreError> {
+        if let Some(existing) = lookup_cached_fence(time_column, view) {
             return Ok(Some(existing));
         }
         let mut cursor = view.source().cursor()?;
         let mut learner = HypertableFenceLearner::new(time_column);
         while let Some(record) = cursor.next_record(usize::MAX)? {
-            let entity = view.decode_base_record(&record, usize::MAX)?;
-            learner.observe(&entity);
-            if !learner.valid {
+            learner.observe(&view.decode_base_record(&record, usize::MAX)?);
+            if !learner.is_valid() || !go_on() {
                 return Ok(None);
             }
         }
-        let Some(fence) = learner.finish(view.total_entities()) else {
-            return Ok(None);
-        };
-        Ok(Some(store_cached_fence(
-            table_name,
-            time_column,
-            view,
-            fence,
-            false,
-        )))
+        Ok(learner
+            .finish(view.total_entities())
+            .map(|blocks| store_cached_fence(view, blocks, false)))
     }
 
     /// Coalesced physical ID ranges selected by a time window `[low_ts, high_ts]`.
@@ -2776,47 +2508,21 @@ pub(crate) mod hypertable_block_cache {
         pub skipped_blocks: usize,
     }
 
-    /// Pre-committed admission gate (`4 * intersected <= 3 * total`) and
-    /// adjacent-block range coalescing for windowed `GROUP BY` scans.
+    /// The ID ranges to read for a time range, if that leaves out enough.
     pub(crate) fn plan_windowed_block_spans(
-        fence: &HypertableBlockFence,
+        blocks: &TimeBlocks,
         low_ts: i64,
         high_ts: i64,
     ) -> Option<WindowedBlockPlan> {
-        let total_blocks = fence.blocks.len();
-        if total_blocks < MIN_BLOCKS_FOR_SKIP {
-            return None;
-        }
-        let mut intersected_blocks = 0usize;
-        for block in &fence.blocks {
-            if block.max_ts >= low_ts && block.min_ts <= high_ts {
-                intersected_blocks += 1;
-            }
-        }
-        if intersected_blocks.saturating_mul(4) > total_blocks.saturating_mul(3) {
+        let Some(spans) = blocks.spans(low_ts, high_ts) else {
             note_agg_rejected_selectivity();
             return None;
-        }
-        let mut spans: Vec<(EntityId, EntityId)> = Vec::new();
-        let mut in_span: Option<(EntityId, EntityId)> = None;
-        for block in &fence.blocks {
-            if block.max_ts >= low_ts && block.min_ts <= high_ts {
-                match in_span {
-                    Some((first, _)) => in_span = Some((first, block.last_id)),
-                    None => in_span = Some((block.first_id, block.last_id)),
-                }
-            } else if let Some(span) = in_span.take() {
-                spans.push(span);
-            }
-        }
-        if let Some(span) = in_span {
-            spans.push(span);
-        }
+        };
         Some(WindowedBlockPlan {
-            spans,
-            total_blocks,
-            intersected_blocks,
-            skipped_blocks: total_blocks.saturating_sub(intersected_blocks),
+            spans: spans.ids,
+            total_blocks: spans.total,
+            intersected_blocks: spans.read,
+            skipped_blocks: spans.total - spans.read,
         })
     }
 }

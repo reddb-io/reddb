@@ -170,6 +170,10 @@ pub struct PinnedBackingView<'a> {
 }
 
 impl PinnedBackingView<'_> {
+    pub(super) fn manager(&self) -> &SegmentManager {
+        self.manager
+    }
+
     #[inline]
     pub fn source(&self) -> &Arc<dyn CollectionRead + Send + Sync> {
         &self.backing.source
@@ -970,6 +974,7 @@ impl SegmentManager {
         total_entities: u64,
         retain: Option<FirstBaseInserts<'_>>,
     ) -> Option<()> {
+        let time_blocks = self.time_blocks_after_save(backing.as_ref());
         let mut consolidation = self.consolidation.write();
         let mut growing = self.growing.write();
         let mut sealed = self.sealed.write();
@@ -1047,6 +1052,7 @@ impl SegmentManager {
             logged_removals: HashSet::new(),
         });
         self.backing_revision.fetch_add(1, Ordering::Relaxed);
+        self.keep_time_blocks_after_save(time_blocks, total_entities);
         self.unconfirmed_removals.lock().clear();
         Some(())
     }
@@ -1132,6 +1138,7 @@ impl SegmentManager {
         {
             return None;
         }
+        let time_blocks = self.time_blocks_after_save(Some(backing));
         self.backing_revision.fetch_add(1, Ordering::Relaxed);
         let (result, published) = update(backing.source.as_ref(), &backing.removed);
         if let Some((root_page, total_entities)) = published {
@@ -1142,6 +1149,7 @@ impl SegmentManager {
             backing.logged_removals.clear();
             self.unconfirmed_removals.lock().clear();
         }
+        self.keep_time_blocks_after_save(time_blocks, backing.total_entities);
         Some(result)
     }
 

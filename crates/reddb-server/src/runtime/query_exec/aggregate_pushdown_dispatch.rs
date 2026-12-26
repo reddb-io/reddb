@@ -262,8 +262,9 @@ pub(super) fn try_execute_pushdown_aggregate(
             }),
             &[table_name, table_alias],
         );
+        point_times.learn_blocks(&manager)?;
         crate::runtime::function_budget::try_scan_result(
-            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+            |visit| point_times.scan_or_read_all(&manager, snapshot.as_ref(), visit),
             |entity| {
                 if point_times.leave_out(entity) || !db.entity_visible_at_read(table_name, entity) {
                     return Ok(true);
