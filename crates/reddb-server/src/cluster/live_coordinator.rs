@@ -35325,6 +35325,7 @@ mod tests {
             ranges: vec![owned_wire, mirror_wire.clone()],
         });
         assert!(coord.runtime.set(rt.clone()).is_ok());
+        coord.heard_leader(true, true, Vec::new());
 
         // Simulate returning node with persisted catalog recovered before attach:
         // mirror range install fence is pending.
@@ -37255,6 +37256,7 @@ mod tests {
                 if let Some(rt) = c.runtime.get() {
                     c.recover_persisted_owner_cursors(rt);
                 }
+                c.heard_leader(true, true, Vec::new());
             };
             for c in coords.iter().flatten() {
                 apply_catalog(c);
@@ -38272,6 +38274,7 @@ mod tests {
                 if let Some(rt) = c.runtime.get() {
                     c.recover_persisted_owner_cursors(rt);
                 }
+                c.heard_leader(true, true, Vec::new());
             };
             for c in coords.iter().flatten() {
                 apply_catalog(c);
@@ -38651,6 +38654,7 @@ mod tests {
                     ddl.insert("bench_tbl".into(), (create_tbl_sql.into(), "id".into()));
                 }
                 coord.recover_persisted_owner_cursors(&rt);
+                coord.heard_leader(true, true, Vec::new());
                 assert!(rt
                     .db()
                     .store()

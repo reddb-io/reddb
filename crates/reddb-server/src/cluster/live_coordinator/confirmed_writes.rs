@@ -1661,6 +1661,35 @@ enum Disk {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
+    let mut cluster = Cluster::start_quiet().await;
+    cluster.log_the_table().await;
+    cluster.insert(1).await.unwrap();
+    // The gRPC server sends one heartbeat immediately, even with a long interval.
+    // Keep both peers down so the first server cannot have reached a majority.
+    cluster.stop_nodes(&[0, 1, 2]).await;
+    cluster.change_disk(0, None);
+    cluster.start_stopped(&[0]).await;
+    {
+        let _local = LocalExecGuard::enter();
+        cluster.runtimes[0]
+            .execute_query(&format!(
+                "CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"
+            ))
+            .unwrap();
+    }
+    assert!(cluster.sups[0].is_control_leader());
+    assert!(!cluster.sups[0].has_confirmed_leadership());
+    assert_eq!(cluster.coords[0].catalog_snapshot().range_count(), 0);
+    assert!(!cluster.coords[0].ready_to_route());
+    assert!(matches!(
+        cluster.read_at(0).await,
+        Err(RedDBError::ReadOnly(message)) if message == CLUSTER_NOT_READY
+    ));
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_without_its_catalog_cannot_answer_from_an_empty_table() {
     let mut cluster = Cluster::start_quiet().await;
     cluster.log_the_table().await;

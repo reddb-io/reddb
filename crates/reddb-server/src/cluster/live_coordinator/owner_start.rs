@@ -151,8 +151,7 @@ impl LiveClusterCoordinator {
     pub(super) fn has_starting_catalog(&self) -> bool {
         self.owner_start.joined.load(Ordering::Acquire)
             || !self.supervisor.asks_copies_at_start()
-            || (self.supervisor.is_control_leader()
-                && self.supervisor.has_valid_cluster_lease()
+            || (self.supervisor.has_confirmed_leadership()
                 && self.applied_cp_index.load(Ordering::Acquire)
                     >= self.supervisor.cached_control_plane_commit_index())
     }
