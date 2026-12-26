@@ -618,6 +618,9 @@ fn steady(answer: &Answer) -> Answer {
                     let changes = ["_ms", "_us", "_ns", "_at", "time", "duration", "lsn"];
                     !changes.iter().any(|part| name.contains(part))
                 });
+                // Array elements are sorted by their JSON text. Canonicalize
+                // object keys first, even when serde_json preserves input order.
+                fields.sort_keys();
                 fields.values_mut().for_each(clean);
             }
             serde_json::Value::Array(items) => {
@@ -632,6 +635,20 @@ fn steady(answer: &Answer) -> Answer {
         serde_json::from_str(text).unwrap_or_else(|_| text.clone().into());
     clean(&mut value);
     Ok(value.to_string())
+}
+
+#[test]
+fn steady_compares_json_content_independently_of_key_order() {
+    let answer = |text: &str| steady(&Ok(text.to_owned())).expect("normalize answer");
+    let expected = answer(r#"{"records":[{"id":2,"name":"a"},{"id":1,"name":"b"}]}"#);
+    assert_eq!(
+        expected,
+        answer(r#"{"records":[{"name":"b","id":1},{"name":"a","id":2}]}"#)
+    );
+    assert_ne!(
+        expected,
+        answer(r#"{"records":[{"name":"a","id":1},{"name":"b","id":2}]}"#)
+    );
 }
 
 /// A user who may read every collection gets the answers of empty collections
