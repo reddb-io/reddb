@@ -155,6 +155,10 @@ jobs:
       - name: Compile the tests of every crate
         if: steps.changes.outputs.code == 'true'
         run: cargo check --locked --workspace --tests
+      - name: Check the browser package for WebAssembly
+        # The release builds it only after the tag.
+        if: steps.changes.outputs.code == 'true'
+        run: node packages/browser/scripts/check-rust.mjs
 
   test-suite:
     # The unit and integration tests of the nightly run, once the PR is no draft.

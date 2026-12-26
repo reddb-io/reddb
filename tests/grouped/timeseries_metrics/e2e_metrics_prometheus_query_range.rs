@@ -809,10 +809,17 @@ fn prometheus_retention_retires_affected_sealed_batches() {
         rt.checkpoint().expect("release published retirements");
         let (pending, published) = pager.deferred_reclamation_pages().unwrap();
         for id in mixed_pages {
-            assert!(
-                !pending.contains(&id) && !published.contains(&id),
-                "sealed page {id} is still awaiting retirement"
-            );
+            if pending.contains(&id) || published.contains(&id) {
+                // Released by the first checkpoint, used by a tree, and
+                // replaced by the second: it waits again, as another page.
+                let page = pager.read_page(id).expect("page awaiting retirement");
+                assert_ne!(
+                    page.page_type().unwrap(),
+                    PageType::ColumnBlock,
+                    "sealed page {id} is still awaiting retirement"
+                );
+                continue;
+            }
             if pager.validate_owned_pages(&[id]).is_ok() {
                 // The checkpoint can immediately reuse a released page for a tree.
                 let page = pager.read_page(id).expect("reused page");
