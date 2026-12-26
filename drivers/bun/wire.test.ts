@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServer } from 'node:net'
@@ -43,6 +43,21 @@ try {
   assert.deepEqual((await db.queryParsed('SELECT id,name FROM wire_rows', [])).result.records.map((record: any) => record.values), bound.result.records.map((record: any) => record.values))
   assert.deepEqual((await db.queryParsed('SELECT id FROM wire_rows WHERE id=2')).result.records, [])
   await assert.rejects(db.query('SELECT * FROM absent_wire_table'))
+  // B-1178: a program got `{"$int":"9007199254740993"}`.
+  const numbers = JSON.parse(readFileSync(resolve(import.meta.dir, '../../testdata/conformance/results/numbers.json'), 'utf8'))
+  for (const statement of numbers.setup) await db.query(statement)
+  const rows = (await db.queryParsed(numbers.select)).result.records.map((record: any) => record.values)
+  assert.equal(rows.length, numbers.rows.length)
+  for (const [at, expected] of numbers.rows.entries()) {
+    for (const [name, digits] of Object.entries(expected)) {
+      const value = rows[at][name]
+      if (typeof digits === 'string') {
+        assert.notEqual(typeof value, 'object', name)
+        assert.equal(String(value), digits, name)
+      } else assert.deepEqual(value, digits, name)
+    }
+  }
+  assert.equal(typeof rows[0].big, 'bigint')
   const cli = Bun.spawnSync([binary, 'query', '--bind', endpoint, '--json',
     "INSERT INTO wire_rows (id,name) VALUES (2,'CLI')"])
   assert.equal(cli.exitCode, 0, cli.stderr.toString())
