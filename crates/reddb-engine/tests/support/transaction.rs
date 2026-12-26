@@ -484,6 +484,146 @@ fn serializable_write_skew() {
     assert!(manager.is_aborted(second));
 }
 
+fn serializable_read_after_the_other_commit() {
+    let rows = |id| HashSet::from([("doctors".to_string(), EntityId::new(id))]);
+    let secrets = |key: String| HashSet::from([("settings".to_string(), None, key)]);
+    for vault in [false, true] {
+        let state = TransactionState::new();
+        let manager = state.snapshot_manager();
+        let read = |xid| {
+            for id in [1024, 1025] {
+                if vault {
+                    let key = format!("k{id}");
+                    manager.record_serializable_vault_read(xid, "settings", None, Some(&key));
+                } else {
+                    manager.record_serializable_read(xid, "doctors", EntityId::new(id));
+                }
+            }
+        };
+        let refused = |xid, id: u64| {
+            if vault {
+                let changed = secrets(format!("k{id}"));
+                manager.serializable_vault_commit_would_be_dangerous(xid, &changed)
+            } else {
+                manager.serializable_commit_would_be_dangerous(xid, &rows(id))
+            }
+        };
+        let first = state.begin(1, IsolationLevel::Serializable);
+        let second = state.begin(2, IsolationLevel::Serializable);
+        read(second);
+        assert!(!refused(second, 1025));
+        state.commit(2, |_| Ok::<_, ()>(())).expect("no conflict");
+        // The first one reads only now, and still what its snapshot has.
+        read(first);
+        // One that begins now sees the change, which is no conflict.
+        let later = state.begin(3, IsolationLevel::Serializable);
+        read(later);
+        assert!(!refused(later, 1025), "vault: {vault}");
+        state.rollback(3).expect("ends without a change");
+        assert!(refused(first, 1024), "vault: {vault}");
+        state.rollback(1).expect("the first must abort");
+    }
+}
+
+/// A transaction and its savepoints are one: they conflict with others as one,
+/// and nothing of them is kept when nobody needs it any more.
+fn serializable_write_skew_with_savepoints() {
+    for released in [false, true] {
+        let state = TransactionState::new();
+        let manager = state.snapshot_manager();
+        let xids = [1, 2].map(|n| state.begin(n, IsolationLevel::Serializable));
+        for n in [1, 2] {
+            for id in [1024, 1025] {
+                let reader = xids[n as usize - 1];
+                manager.record_serializable_read(reader, "doctors", EntityId::new(id));
+            }
+            for name in ["one", "two"] {
+                state.savepoint(n, name).expect("savepoint");
+                if released {
+                    state.release_savepoint(n, name).expect("released");
+                }
+            }
+        }
+        let refused = |writer, id| {
+            let changed = HashSet::from([("doctors".to_string(), EntityId::new(id))]);
+            manager.serializable_commit_would_be_dangerous(writer, &changed)
+        };
+        assert!(!refused(xids[1], 1025));
+        state.commit(2, |_| Ok::<_, ()>(())).expect("no conflict");
+        // One that begins now sees all of that transaction.
+        let later = state.begin(3, IsolationLevel::Serializable);
+        manager.record_serializable_read(later, "doctors", EntityId::new(1025));
+        assert!(!refused(later, 1025), "released: {released}");
+        state.commit(3, |_| Ok::<_, ()>(())).expect("no conflict");
+        assert!(refused(xids[0], 1024), "released: {released}");
+        assert!(manager.serializable_bytes() > 0);
+        state.rollback(1).expect("the first must abort");
+        assert_eq!(manager.serializable_bytes(), 0, "released: {released}");
+    }
+}
+
+/// Everybody reads the row that the next one changes. Whoever ends last is
+/// refused, or one before it, whether it read before the others ended or after.
+fn serializable_circle_of_three() {
+    let row = |n: u64| ("doctors".to_string(), EntityId::new(1024 + n % 3));
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [2, 1, 0]] {
+        for reads_late in 0..8_u8 {
+            let state = TransactionState::new();
+            let manager = state.snapshot_manager();
+            let xids = [0, 1, 2].map(|n| state.begin(n, IsolationLevel::Serializable));
+            let read = |n: u64| {
+                let (collection, id) = row(n + 1);
+                manager.record_serializable_read(xids[n as usize], &collection, id);
+            };
+            let late = |n: u64| reads_late & (1 << n) != 0;
+            (0..3).filter(|n| !late(*n)).for_each(read);
+            let mut refused = 0;
+            for n in order {
+                if late(n) {
+                    read(n);
+                }
+                let changed = HashSet::from([row(n)]);
+                if manager.serializable_commit_would_be_dangerous(xids[n as usize], &changed) {
+                    refused += 1;
+                    state.rollback(n).expect("must abort");
+                } else {
+                    state.commit(n, |_| Ok::<_, ()>(())).expect("commits");
+                }
+            }
+            assert_eq!(refused, 1, "{order:?}, late: {reads_late:03b}");
+        }
+    }
+}
+
+fn serializable_without_a_circle() {
+    let changed = |id| HashSet::from([("doctors".to_string(), EntityId::new(id))]);
+    // One that only reads is never refused, and nobody because of it alone.
+    let state = TransactionState::new();
+    let manager = state.snapshot_manager();
+    let reader = state.begin(1, IsolationLevel::Serializable);
+    let writer = state.begin(2, IsolationLevel::Serializable);
+    manager.record_serializable_read(writer, "doctors", EntityId::new(1024));
+    assert!(!manager.serializable_commit_would_be_dangerous(writer, &changed(1024)));
+    state.commit(2, |_| Ok::<_, ()>(())).expect("writer");
+    manager.record_serializable_read(reader, "doctors", EntityId::new(1024));
+    assert!(!manager.serializable_commit_would_be_dangerous(reader, &HashSet::new()));
+    state.commit(1, |_| Ok::<_, ()>(())).expect("reader");
+
+    // The change of the other one was rolled back.
+    let state = TransactionState::new();
+    let manager = state.snapshot_manager();
+    let first = state.begin(1, IsolationLevel::Serializable);
+    let second = state.begin(2, IsolationLevel::Serializable);
+    for xid in [first, second] {
+        for id in [1024, 1025] {
+            manager.record_serializable_read(xid, "doctors", EntityId::new(id));
+        }
+    }
+    assert!(!manager.serializable_commit_would_be_dangerous(second, &changed(1025)));
+    state.rollback(2).expect("the writer changes its mind");
+    assert!(!manager.serializable_commit_would_be_dangerous(first, &changed(1024)));
+}
+
 fn serializable_vault_predicates() {
     // Both absent-key reads and listing predicates must detect the skew.
     for key in [Some("b"), None] {
@@ -576,6 +716,22 @@ pub const CASES: &[(&str, fn())] = &[
         unique_keys_follow_outcomes,
     ),
     ("mvcc_serializable_write_skew", serializable_write_skew),
+    (
+        "mvcc_serializable_write_skew_with_savepoints",
+        serializable_write_skew_with_savepoints,
+    ),
+    (
+        "mvcc_serializable_circle_of_three",
+        serializable_circle_of_three,
+    ),
+    (
+        "mvcc_serializable_without_a_circle",
+        serializable_without_a_circle,
+    ),
+    (
+        "mvcc_serializable_read_after_the_other_commit",
+        serializable_read_after_the_other_commit,
+    ),
     (
         "mvcc_serializable_vault_predicates",
         serializable_vault_predicates,
