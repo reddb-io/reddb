@@ -96,6 +96,18 @@ impl Assembly {
         payload.extend_from_slice(bytes);
         if payload.len() < total {
             self.pending = Some((first, size, payload));
+            // A dedicated test process can observe receipt before it sends
+            // another fragment or closes the stream. Never signal on enqueue.
+            #[cfg(test)]
+            if let Some((seq, received)) = tests::FRAGMENT_RECEIVED.get() {
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(frame, _, _)| frame.seq == *seq)
+                {
+                    received.notify_one();
+                }
+            }
             return Ok(None);
         }
         first.change_records_binary = payload;
@@ -120,6 +132,9 @@ mod tests {
     }
 
     mod interrupted_insert;
+
+    pub(super) static FRAGMENT_RECEIVED: std::sync::OnceLock<(u64, tokio::sync::Notify)> =
+        std::sync::OnceLock::new();
 
     fn frame(bytes: usize) -> Frame {
         Frame {

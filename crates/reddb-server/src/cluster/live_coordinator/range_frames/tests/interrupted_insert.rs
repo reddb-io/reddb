@@ -14,7 +14,22 @@ use tokio_stream::wrappers::ReceiverStream;
 const CHILD: &str = "REDDB_TEST_FRAGMENT_RESTART_DIR";
 const CUT: &str = "REDDB_TEST_FRAGMENT_RESTART_CUT";
 const TARGET: usize = 1; // Keep the leader and the owner on the normal write path.
-const POLICY: CommitPolicy = CommitPolicy::AckN(2);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    Complete,
+    Eof,
+    QuorumCrash,
+}
+
+impl Case {
+    fn policy(self) -> CommitPolicy {
+        match self {
+            Self::Complete | Self::Eof => CommitPolicy::AckN(2),
+            Self::QuorumCrash => CommitPolicy::Quorum,
+        }
+    }
+}
+
 const ROWS: i64 = 5000;
 const TABLE: &str = "kept";
 const NODES: [&str; 3] = ["n1", "n2", "n3"];
@@ -29,7 +44,7 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn open(root: &Path) -> Self {
+    fn open(root: &Path, policy: CommitPolicy) -> Self {
         let listeners = NODES.map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         let urls = listeners
             .each_ref()
@@ -66,7 +81,7 @@ impl Cluster {
             .with_timings(3_600_000, 3_600_000, 60, 15_000, 2_500);
             let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
             let cfg = ClusterConfig::new("fragment-restart", NODES[i], &urls[i], "", "", peers)
-                .with_default_commit_policy(POLICY);
+                .with_default_commit_policy(policy);
             let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
             coord
                 .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
@@ -200,9 +215,11 @@ fn check_rows(cluster: &Cluster, cut: bool, phase: &str) {
     );
 }
 
-async fn write_once(root: &Path, cut: bool) {
+async fn write_once(root: &Path, case: Case) {
     std::fs::File::create_new(root.join("attempt")).expect("never replay an uncertain INSERT");
-    let cluster = Cluster::open(root);
+    let cut = case != Case::Complete;
+    let policy = case.policy();
+    let cluster = Cluster::open(root, policy);
     for rt in &cluster.runtimes {
         let _local = LocalExecGuard::enter();
         rt.execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY, v INT)"))
@@ -237,18 +254,31 @@ async fn write_once(root: &Path, cut: bool) {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!("INSERT INTO {TABLE} (id,v) VALUES {values}");
-        owner.intercept_query(&sql, &[], Some(POLICY), 0, false)
+        owner.intercept_query(&sql, &[], Some(policy), 0, false)
     });
 
     // Use the owner's actual changes, epoch and sequence of range LSNs.
-    // End the request stream at a message boundary, independent of TCP timing.
+    // A quorum reply can race the delivery to the second mirror.
     let item = tokio::select! {
         item = queue.recv() => item.expect("owner queued the insert"),
-        reply = &mut client => panic!("client returned before replication: {:?}", reply.unwrap().err()),
+        reply = &mut client, if case != Case::QuorumCrash =>
+            panic!("client returned before replication: {:?}", reply.unwrap().err()),
     };
     assert_eq!(item.record_count, ROWS as u32);
+    // The other mirror's ordinary shipper starts at 1. Only n2 sees this
+    // sequence number. The one-shot observer lives only in this child.
+    let seq = if case == Case::QuorumCrash {
+        u64::MAX
+    } else {
+        1
+    };
+    if case == Case::QuorumCrash {
+        assert!(super::FRAGMENT_RECEIVED
+            .set((seq, tokio::sync::Notify::new()))
+            .is_ok());
+    }
     let frame = ClusterRangeStreamFrame {
-        seq: 1,
+        seq,
         collection: item.collection,
         range_id: item.range_id,
         term: item.term,
@@ -262,33 +292,43 @@ async fn write_once(root: &Path, cut: bool) {
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
         ),
     };
-    let seq = frame.seq;
     let parts = super::split(frame, item.record_count, range_frames::MESSAGE_LIMIT).await;
     assert_eq!(parts.len(), 2);
     let (out, input) = mpsc::channel(2);
     for part in parts.into_iter().take(if cut { 1 } else { 2 }) {
         out.send(part).await.unwrap();
     }
-    drop(out);
+    // Keep the cut stream open until process exit in the quorum case.
+    let _open_stream = (case == Case::QuorumCrash).then_some(out);
     let mut replies = cluster.sups[2]
         .open_replicate_range_stream(&addr, ReceiverStream::new(input), MIRROR_DELIVERY_TIMEOUT)
         .await
         .unwrap();
-    let outcome = if cut {
+    let outcome = if case == Case::QuorumCrash {
+        let (_, received) = super::FRAGMENT_RECEIVED.get().unwrap();
+        tokio::select! {
+            _ = received.notified() => {}
+            reply = replies.message() => panic!("stream ended before the cut: {reply:?}"),
+        }
+        // Leave n2's waiter open. Only the owner and n1 can confirm.
+        None
+    } else if cut {
         let error = replies
             .message()
             .await
             .expect_err("incomplete batch was acknowledged");
         assert_eq!(error.code(), tonic::Code::Aborted);
         assert_eq!(error.message(), "incomplete range batch");
-        assert_eq!(cluster.coords[TARGET].local_range_applied_lsn(TABLE, 1), 0);
-        MirrorShipOutcome::Failed(error.to_string())
+        Some(MirrorShipOutcome::Failed(error.to_string()))
     } else {
         let ack = replies.message().await.unwrap().unwrap();
         assert!(ack.accepted && ack.seq == seq, "{ack:?}");
-        MirrorShipOutcome::Accepted
+        Some(MirrorShipOutcome::Accepted)
     };
-    let delivered = item.ack_tx.unwrap().send(outcome).is_ok();
+    let delivered = match outcome {
+        Some(result) => item.ack_tx.unwrap().send(result).is_ok(),
+        None => true,
+    };
     let (reply, uncertain) = match client.await.unwrap() {
         Ok(Some(result)) => {
             assert_eq!(result.affected_rows, ROWS as u64);
@@ -300,15 +340,25 @@ async fn write_once(root: &Path, cut: bool) {
         Ok(None) => panic!("INSERT bypassed cluster routing"),
         Err(error) => panic!("unexpected client error: {error}"),
     };
-    eprintln!("cut={cut} client={reply}");
+    eprintln!("{case:?} client={reply}");
     std::fs::write(root.join("reply"), &reply).unwrap();
     assert!(
         delivered,
         "client stopped waiting before the stream ended: {reply}"
     );
-    assert_eq!(uncertain, cut, "{reply}");
+    assert_eq!(uncertain, case == Case::Eof, "{reply}");
     assert!(queue.try_recv().is_err(), "unexpected replay");
     check_rows(&cluster, cut, &reply);
+    if cut {
+        assert_eq!(cluster.coords[TARGET].local_range_applied_lsn(TABLE, 1), 0);
+    }
+    if case == Case::QuorumCrash {
+        tokio::select! {
+            biased;
+            reply = replies.message() => panic!("incomplete stream returned: {reply:?}"),
+            _ = std::future::ready(()) => {}
+        }
+    }
     // No graceful shutdown, checkpoint or database destructors.
     std::process::exit(86);
 }
@@ -326,28 +376,52 @@ async fn write_once(root: &Path, cut: bool) {
 // logical attempts. Empty opens and control messages carry no table rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_statement_restart_between_fragments() {
+    run_cases(
+        &[Case::Complete, Case::Eof],
+        "large_statement_restart_between_fragments",
+    )
+    .await;
+}
+
+// One more independent child. Same accounting as above for a single cut
+// with two health passes, each able to repair one mirror of the only range.
+// Include the interrupted mirror's persisted cursor read before repair.
+// 3 + (1 + 3 + 7 + 3*(3 + 2*3) + 2*10)*5000 + 9 + 1 = 290013.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirmed_insert_survives_crash_with_one_fragment_pending() {
+    run_cases(
+        &[Case::QuorumCrash],
+        "confirmed_insert_survives_crash_with_one_fragment_pending",
+    )
+    .await;
+}
+
+async fn run_cases(cases: &[Case], test_name: &str) {
     if let Some(root) = std::env::var_os(CHILD) {
-        tokio::time::timeout(
-            Duration::from_secs(45),
-            write_once(Path::new(&root), std::env::var_os(CUT).is_some()),
-        )
-        .await
-        .expect("child timed out");
+        let case = if std::env::var_os(CUT).is_some() {
+            Case::Eof
+        } else {
+            cases[0]
+        };
+        tokio::time::timeout(Duration::from_secs(45), write_once(Path::new(&root), case))
+            .await
+            .expect("child timed out");
         unreachable!();
     }
 
-    for cut in [false, true] {
+    for &case in cases {
+        let cut = case != Case::Complete;
         let dir = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args([
                 "--exact",
-                "cluster::live_coordinator::range_frames::tests::interrupted_insert::large_statement_restart_between_fragments",
+                &format!("cluster::live_coordinator::range_frames::tests::interrupted_insert::{test_name}"),
                 "--nocapture",
             ])
             .env(CHILD, dir.path())
             .env_remove(CUT);
-        if cut {
+        if case == Case::Eof {
             child.env(CUT, "1");
         }
         let mut child = child.spawn().unwrap();
@@ -365,10 +439,56 @@ async fn large_statement_restart_between_fragments() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let reply = std::fs::read_to_string(dir.path().join("reply")).unwrap();
-        let cluster = Cluster::open(dir.path());
+        let cluster = Cluster::open(dir.path(), case.policy());
         cluster.check_placement();
         // No repair yet. A failed delivery cannot publish even a prefix.
         check_rows(&cluster, cut, &format!("reopened {reply}"));
+        if case == Case::QuorumCrash {
+            let cursor = cluster.runtimes[TARGET]
+                .db()
+                .store()
+                .range_cursor(TABLE, 1)
+                .unwrap();
+            assert_eq!(
+                cursor.map_or(0, |c| c.lsn),
+                0,
+                "incomplete batch advanced durable position"
+            );
+            assert!(cluster.coords[TARGET].range_install_incomplete(TABLE, 1));
+            cluster.elect().await;
+            // Drive the same health decision as the supervisor. No explicit
+            // backfill and no SQL retry, including on failure. Observe the
+            // first converged state after at most two eligible passes.
+            let leader = &cluster.coords[0];
+            let mut delay = Duration::from_millis(leader.config().repair_after_ms().max(250))
+                .saturating_sub(leader.booted_at.elapsed());
+            for _ in 0..2 {
+                tokio::time::sleep(delay).await;
+                cluster.sups[0].broadcast_heartbeat_once().await;
+                tokio::time::timeout(Duration::from_secs(20), leader.reconcile_cluster_health())
+                    .await
+                    .expect("leader health pass timed out");
+                if cluster.coords[..2]
+                    .iter()
+                    .all(|c| !c.range_install_incomplete(TABLE, 1))
+                {
+                    break;
+                }
+                delay = Duration::from_millis(251);
+            }
+            check_rows(
+                &cluster,
+                false,
+                &format!("after health reconciliation {reply}"),
+            );
+            assert!(
+                cluster.coords[..2]
+                    .iter()
+                    .all(|c| !c.range_install_incomplete(TABLE, 1)),
+                "mirror still fenced after {reply}"
+            );
+            continue;
+        }
         // Both returning mirrors must be verified. Only the owner can
         // supply the missing batch. Never resubmit an uncertain INSERT.
         cluster.elect().await;
@@ -390,6 +510,6 @@ async fn large_statement_restart_between_fragments() {
                 "{id} still fenced after {reply}"
             );
         }
-        check_rows(&cluster, false, &format!("after recovery {reply}"));
+        check_rows(&cluster, false, &format!("after explicit backfill {reply}"));
     }
 }
