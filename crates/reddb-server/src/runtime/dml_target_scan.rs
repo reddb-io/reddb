@@ -1237,12 +1237,15 @@ mod tests {
         }
     }
 
-    fn count_delete_visits(rt: &RedDBRuntime) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    fn count_target_visits(
+        rt: &RedDBRuntime,
+        collection: &'static str,
+    ) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let probes = Arc::new(AtomicUsize::new(0));
         let visits = Arc::new(AtomicUsize::new(0));
         let (lookups, scans) = (probes.clone(), visits.clone());
         *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |table, phase| {
-            if table == "pk_probe" {
+            if table == collection {
                 match phase {
                     MutationTestPhase::DmlIndexLookupStarted => &lookups,
                     MutationTestPhase::DmlTargetScanCandidate => &scans,
@@ -1344,7 +1347,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             exec(&rt, &format!("INSERT INTO pk_probe (id,v) VALUES {rows}"));
-            let (probes, visits) = count_delete_visits(&rt);
+            let (probes, visits) = count_target_visits(&rt, "pk_probe");
             // Pin the publication window without relying on scheduling. A
             // single stable hit inside this window used to decode every row.
             let peer = rt.index_store_ref().begin_indexed_mutation("pk_probe");
@@ -1393,7 +1396,7 @@ mod tests {
             "INSERT INTO pk_probe (id,v) VALUES (1,10),(3,30),(5,50)",
         );
         let _peer = rt.index_store_ref().begin_indexed_mutation("pk_probe");
-        let (probes, visits) = count_delete_visits(&rt);
+        let (probes, visits) = count_target_visits(&rt, "pk_probe");
         assert_eq!(
             exec(&rt, "DELETE FROM pk_probe WHERE id = 2").affected_rows,
             0
@@ -1470,7 +1473,7 @@ mod tests {
                 exec(&rt, "INSERT INTO pk_probe (id,v) VALUES (1,100),(2,200)");
             });
         });
-        let (probes, visits) = count_delete_visits(&rt);
+        let (probes, visits) = count_target_visits(&rt, "pk_probe");
         let listed = crate::runtime::closed_rows::LISTED_READS.get();
         let rr = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql)).unwrap();
         {
@@ -1719,6 +1722,209 @@ mod tests {
                 assert_eq!(rows(&exec(&rt, &sql)), &committed[..1], "{sql}");
             }
             rt.graceful_shutdown(false).unwrap();
+        }
+    }
+
+    #[test]
+    fn document_updates_match_full_scans_across_old_snapshots_and_reopen() {
+        use crate::runtime::closed_rows::LISTED_READS;
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        const FIRST: u64 = 121_411;
+        const MIDDLE: u64 = 121_412;
+        const COLUMNS: &str = "slot, rid, id, k, revision";
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct Row {
+            slot: i64,
+            rid: u64,
+            id: Value,
+            key: Value,
+            revision: i64,
+        }
+
+        fn rows(answer: &crate::runtime::RuntimeQueryResult) -> Vec<Row> {
+            let mut rows: Vec<_> = answer
+                .result
+                .records
+                .iter()
+                .map(|row| Row {
+                    slot: i64_field(row, "slot"),
+                    rid: u64_field(row, "rid"),
+                    id: row.get("id").unwrap().clone(),
+                    key: row.get("k").unwrap().clone(),
+                    revision: i64_field(row, "revision"),
+                })
+                .collect();
+            rows.sort_by_key(|row| row.slot);
+            rows
+        }
+
+        fn check(rt: &RedDBRuntime, expected: &[Row], old_index: Option<bool>) {
+            let select = format!("SELECT {COLUMNS} FROM items");
+            assert_eq!(rows(&exec(rt, &select)), expected, "{select}");
+            for key in [5, 6, 7] {
+                let sql = format!("{select} WHERE k = {key}");
+                let before = LISTED_READS.get();
+                let found = rows(&exec(rt, &sql));
+                if let Some(indexed) = old_index {
+                    assert_eq!(LISTED_READS.get() > before, indexed, "{sql}");
+                }
+                let matching: Vec<_> = expected
+                    .iter()
+                    .filter(|row| {
+                        row.key == Value::Integer(key) || (key == 5 && row.key == Value::text("5"))
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(found, matching, "{sql}");
+            }
+        }
+
+        fn update(rt: &RedDBRuntime, change: &str, expected: &[Row], indexed: bool) {
+            let sql = format!("UPDATE items SET {change} RETURNING {COLUMNS}");
+            let (probes, visits) = count_target_visits(rt, "items");
+            let before = LISTED_READS.get();
+            let result = exec(rt, &sql);
+            rt.index_store_ref().set_mutation_test_hook(None);
+            assert_eq!(result.affected_rows, expected.len() as u64, "{sql}");
+            assert_eq!(rows(&result), expected, "{sql}");
+            let scanned = visits.load(Ordering::Relaxed) > 0;
+            assert_eq!(scanned, !indexed, "{sql}");
+            if indexed {
+                assert!(probes.load(Ordering::Relaxed) > 0 || LISTED_READS.get() > before);
+            }
+        }
+
+        for (method, on_disk) in [("HASH", false), ("BTREE", true)] {
+            for indexed in [false, true] {
+                eprintln!("method={method} on_disk={on_disk} indexed={indexed}");
+                let directory = tempfile::tempdir().unwrap();
+                let options = RedDBOptions::persistent(directory.path().join("versions.rdb"))
+                    .with_bounded_disk_residency(on_disk);
+                let open = || {
+                    let rt = RedDBRuntime::with_options(options.clone()).unwrap();
+                    exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+                    rt
+                };
+                let rt = open();
+                exec(&rt, "CREATE DOCUMENT items");
+                if indexed {
+                    let sql = format!("CREATE INDEX items_k ON items (k) USING {method}");
+                    exec(&rt, &sql);
+                }
+                let seed = |body: &str| {
+                    let sql = format!("INSERT INTO items DOCUMENT VALUES ({body}) RETURNING rid");
+                    let inserted = exec(&rt, &sql);
+                    assert_eq!(inserted.affected_rows, 1);
+                    assert_eq!(inserted.result.records.len(), 1);
+                    u64_field(&inserted.result.records[0], "rid")
+                };
+                let initial = [
+                    Row {
+                        slot: 1,
+                        rid: seed(r#"{"slot":1,"id":11,"k":5,"revision":10}"#),
+                        id: Value::Integer(11),
+                        key: Value::Integer(5),
+                        revision: 10,
+                    },
+                    Row {
+                        slot: 2,
+                        rid: seed(r#"{"slot":2,"id":"11","k":"5","revision":20}"#),
+                        id: Value::text("11"),
+                        key: Value::text("5"),
+                        revision: 20,
+                    },
+                    Row {
+                        slot: 3,
+                        rid: seed(r#"{"slot":3,"id":33,"k":5,"revision":30}"#),
+                        id: Value::Integer(33),
+                        key: Value::Integer(5),
+                        revision: 30,
+                    },
+                ];
+                let ids = initial.each_ref().map(|row| row.rid);
+                assert_eq!(std::collections::HashSet::from(ids).len(), 3);
+                rt.checkpoint().unwrap();
+                set_current_connection_id(FIRST);
+                exec(&rt, "BEGIN");
+                check(&rt, &initial, None);
+                clear_current_connection_id();
+
+                let mut middle = initial.clone();
+                middle[0].key = Value::Integer(6);
+                middle[0].revision = 11;
+                let change = "k = 6, revision = revision + 1 WHERE slot = 1";
+                update(&rt, change, &middle[..1], false);
+                set_current_connection_id(MIDDLE);
+                exec(&rt, "BEGIN");
+                check(&rt, &middle, None);
+                clear_current_connection_id();
+
+                let mut latest = middle.clone();
+                latest[0].key = Value::Integer(7);
+                latest[0].revision = 12;
+                let change = "k = 7, revision = revision + 1 WHERE slot = 1";
+                update(&rt, change, &latest[..1], false);
+                check(&rt, &latest, None);
+                set_current_connection_id(MIDDLE);
+                check(&rt, &middle, Some(indexed));
+                set_current_connection_id(FIRST);
+                check(&rt, &initial, Some(indexed));
+
+                let increment = "revision = revision + 1 WHERE k = 7 AND slot = 1";
+                exec(&rt, "SAVEPOINT before_updates");
+                let mut own = latest.clone();
+                own[0].revision = 13;
+                update(&rt, increment, &own[..1], indexed);
+                check(&rt, &own, Some(indexed));
+                let stale = "revision = revision + 1 WHERE k = 7 AND revision = 12";
+                update(&rt, stale, &[], indexed);
+                check(&rt, &own, Some(indexed));
+                exec(&rt, "SAVEPOINT after_first");
+                own[0].revision = 14;
+                update(&rt, increment, &own[..1], indexed);
+                check(&rt, &own, Some(indexed));
+                clear_current_connection_id();
+                check(&rt, &latest, None);
+                set_current_connection_id(MIDDLE);
+                check(&rt, &middle, Some(indexed));
+                set_current_connection_id(FIRST);
+                exec(&rt, "ROLLBACK TO SAVEPOINT after_first");
+                own[0].revision = 13;
+                check(&rt, &own, Some(indexed));
+                exec(&rt, "ROLLBACK TO SAVEPOINT before_updates");
+                check(&rt, &initial, Some(indexed));
+                update(&rt, increment, &own[..1], indexed);
+                let error = rt.execute_query("COMMIT").expect_err("write conflict");
+                assert!(error.to_string().contains("conflict"), "{error}");
+                if rt.current_xid().is_some() {
+                    exec(&rt, "ROLLBACK");
+                }
+                check(&rt, &latest, None);
+                set_current_connection_id(MIDDLE);
+                check(&rt, &middle, Some(indexed));
+                exec(&rt, "ROLLBACK");
+                clear_current_connection_id();
+                check(&rt, &latest, None);
+                rt.graceful_shutdown(false).unwrap();
+                drop(rt);
+
+                let rt = open();
+                check(&rt, &latest, None);
+                exec(&rt, "BEGIN");
+                latest[1].revision += 1;
+                latest[2].revision += 1;
+                let change = "revision = revision + 1 WHERE k = 5";
+                update(&rt, change, &latest[1..], indexed);
+                exec(&rt, "COMMIT");
+                check(&rt, &latest, None);
+                rt.graceful_shutdown(false).unwrap();
+                drop(rt);
+                let rt = open();
+                check(&rt, &latest, None);
+                rt.graceful_shutdown(false).unwrap();
+            }
         }
     }
 
