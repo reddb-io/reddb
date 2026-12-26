@@ -35,6 +35,13 @@ pub use scrub::{
 use source::Source;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Kinds of pages that say nothing when no owner names them, once all trees
+/// with rows are verified: then they are no part of any row. Metadata that the
+/// header names is claimed and verified before, so the rest is a replaced copy.
+fn verified_without(kind: PageType) -> bool {
+    !matches!(kind, PageType::Header | PageType::Vault)
+}
+
 #[derive(Debug)]
 pub struct CompactionReport {
     pub source_bytes: u64,
@@ -51,12 +58,15 @@ pub struct CompactionReport {
     pub reconciled_system_collections: usize,
     /// Legacy-only definitions imported into their canonical catalogs.
     pub imported_system_records: usize,
+    /// Pages without an owner that a recovery found and left out. A plain
+    /// compaction leaves them out without a look.
+    pub lost_pages: u64,
 }
 
 impl CompactionReport {
     pub fn machine_json(&self) -> String {
         format!(
-            r#"{{"source_bytes":{},"destination_bytes":{},"records":{},"trees":{},"repaired_leaf_backlinks":{},"reconciled_system_collections":{},"imported_system_records":{},"source_allocated_bytes":{},"destination_allocated_bytes":{}}}"#,
+            r#"{{"source_bytes":{},"destination_bytes":{},"records":{},"trees":{},"repaired_leaf_backlinks":{},"reconciled_system_collections":{},"imported_system_records":{},"lost_pages":{},"source_allocated_bytes":{},"destination_allocated_bytes":{}}}"#,
             self.source_bytes,
             self.destination_bytes,
             self.records,
@@ -64,6 +74,7 @@ impl CompactionReport {
             self.repaired_leaf_backlinks,
             self.reconciled_system_collections,
             self.imported_system_records,
+            self.lost_pages,
             self.source_allocated_bytes
                 .map_or_else(|| "null".into(), |n| n.to_string()),
             self.destination_allocated_bytes
@@ -378,13 +389,15 @@ fn recover_paged_wal_inner(
         runtime.checkpoint()?;
         runtime.graceful_shutdown(false)?;
     }
+    let mut lost_pages = 0;
     if has_vector_cache {
-        scrub::verify_recovery_vector_pages(&staged_source)?;
+        lost_pages = scrub::verify_recovery_vector_pages(&staged_source)?;
     }
     let validated_dir = stage.join("validated");
     let mut report = compact_paged(&staged_source, &validated_dir)?;
     report.reconciled_system_collections = catalog_plan.reconciled_count();
     report.imported_system_records = catalog_plan.imported_count();
+    report.lost_pages = lost_pages;
     let verified = scrub_paged(&validated_dir.join(name))?;
     ensure(
         verified.assets_verified
@@ -867,6 +880,7 @@ fn compact_paged_inner(
         roots.insert(old_root, tree.root_page_id());
     }
     catalog.claim_retired(&source)?;
+    let mut lost_pages = 0;
     if salvage.is_some() || lost_collections.is_some() {
         if let Some(salvage) = salvage {
             for index in &salvage.indexes {
@@ -922,10 +936,12 @@ fn compact_paged_inner(
                 }
             }
         }
-        ensure(
-            source.unclaimed_pages() == 0,
-            "unclassified source pages require separate recovery verification",
-        )?;
+        lost_pages = if lost_collections.is_some() {
+            // A row in a damaged leaf can have owned any other page.
+            source.lost_pages(|kind| kind == PageType::ColumnBlock)?
+        } else {
+            source.lost_pages(verified_without)?
+        };
     }
     // The unpublished output has no readers or prior authoritative generation.
     let (pending, _) = target.deferred_reclamation_pages()?;
@@ -1010,6 +1026,7 @@ fn compact_paged_inner(
     let report = CompactionReport {
         reconciled_system_collections: 0,
         imported_system_records: 0,
+        lost_pages,
         source_bytes: source.bytes,
         destination_bytes: reopened.bytes,
         source_allocated_bytes: allocated_bytes(&source_path)?,
@@ -1027,13 +1044,13 @@ fn compact_paged_inner(
     if let Some(salvage) = salvage {
         write_new(
             &destination.join("salvage.json"),
-            salvage.machine_json().as_bytes(),
+            salvage.json_with(lost_pages).as_bytes(),
         )?;
     }
     if let Some(losses) = lost_collections {
         write_new(
             &destination.join("salvage.json"),
-            losses.machine_json().as_bytes(),
+            losses.json_with(lost_pages).as_bytes(),
         )?;
     }
     sync_directory(destination)?;

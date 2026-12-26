@@ -1,45 +1,6 @@
 use super::*;
 
 impl RedDB {
-    pub(crate) fn write_column_block_page(
-        &self,
-        bytes: &[u8],
-    ) -> Result<crate::storage::engine::PageLocation, Box<dyn std::error::Error>> {
-        use crate::storage::engine::{Page, PageType};
-        let length = u32::try_from(bytes.len())?;
-
-        let store = self.store();
-        let Some(pager) = store.pager() else {
-            return Ok(crate::storage::engine::PageLocation::new(0, 0, length));
-        };
-        let content_size = crate::storage::engine::page::CONTENT_SIZE;
-        let page_count = bytes.len().max(1).div_ceil(content_size);
-        // A PageLocation records a single extent. Individual allocations
-        // from a fragmented freelist need not be adjacent.
-        let first_page_id = if page_count == 1 {
-            pager.allocate_page(PageType::ColumnBlock)?.page_id()
-        } else {
-            pager
-                .reserve_contig_extent(u32::try_from(page_count)?)?
-                .start_page
-        };
-        for page_index in 0..page_count {
-            let page_id = first_page_id + page_index as u32;
-            let mut page = Page::new(PageType::ColumnBlock, page_id);
-            let start = page_index * content_size;
-            let end = (start + content_size).min(bytes.len());
-            if start < end {
-                page.content_mut()[..end - start].copy_from_slice(&bytes[start..end]);
-            }
-            pager.write_page_encrypted(page_id, page)?;
-        }
-        Ok(crate::storage::engine::PageLocation::new(
-            first_page_id,
-            0,
-            length,
-        ))
-    }
-
     pub(crate) fn read_column_block_page(
         &self,
         loc: crate::storage::engine::PageLocation,

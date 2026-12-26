@@ -19,7 +19,7 @@ use crate::{RedDBError, RedDBResult};
 const SEAL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEALED_ARCHIVES: usize = 4;
 const MAX_HYBRID_ROWS: usize = (MAX_SEALED_ARCHIVES + 1) * MAX_SEALED_SAMPLES;
-const ARCHIVE_KEY_PREFIX: &str = "timeseries.sealed.";
+pub(crate) const ARCHIVE_KEY_PREFIX: &str = "timeseries.sealed.";
 // Use one fragment width for both encrypted and unencrypted databases.
 const ARCHIVE_PAGE_BYTES: usize =
     CONTENT_SIZE - crate::storage::encryption::page_encryptor::OVERHEAD;
@@ -75,6 +75,24 @@ struct ArchiveLocation {
 enum ArchiveCatalog {
     Batches(Vec<ArchiveLocation>),
     Single(ArchiveLocation),
+}
+
+impl ArchiveCatalog {
+    fn locations(self) -> Vec<ArchiveLocation> {
+        match self {
+            ArchiveCatalog::Batches(locations) => locations,
+            ArchiveCatalog::Single(location) => vec![location],
+        }
+    }
+}
+
+/// The pages that a stored list of archives names.
+pub(crate) fn pages(record: &str) -> Vec<u32> {
+    let Ok(catalog) = ::serde_json::from_str::<ArchiveCatalog>(record) else {
+        return Vec::new();
+    };
+    let locations = catalog.locations().into_iter();
+    locations.flat_map(|location| location.pages).collect()
 }
 
 /// Match both resident payload revisions and the checkpoint's base generation.
@@ -172,7 +190,7 @@ impl RedDBRuntime {
             return Ok(0);
         };
         let store = self.db().store();
-        let Some(pager) = store.pager() else {
+        let Some(mut blocks) = store.block_pages() else {
             return Ok(0);
         };
         if UnifiedStore::deferred_store_wal_capture_active() {
@@ -205,7 +223,7 @@ impl RedDBRuntime {
         }
         let archive = SealedSeriesArchive::seal(collection, &samples)
             .map_err(|error| RedDBError::Internal(format!("seal time-series blocks: {error:?}")))?;
-        let blocks = archive.block_count();
+        let sealed = archive.block_count();
         let document = archive.to_json();
         let mut expected = samples;
         expected.sort_unstable_by_key(|sample| sample.entity_id);
@@ -214,39 +232,31 @@ impl RedDBRuntime {
         {
             return Ok(0);
         }
-        let mut pages = Vec::new();
-        for bytes in document.as_bytes().chunks(ARCHIVE_PAGE_BYTES) {
-            let page = self
-                .inner
-                .db
-                .snapshot()
-                .write_column_block_page(bytes)
-                .map_err(|error| {
-                    RedDBError::Internal(format!("write sealed time-series page: {error}"))
-                })?;
-            pages.push(page.page_id);
-        }
-        pager.flush().map_err(|error| {
-            RedDBError::Internal(format!("flush sealed time-series pages: {error}"))
-        })?;
-        seal_crash_point("after_pages_before_publish");
+        let replaced = if locations.is_empty() {
+            self.archive_pages(collection, &previous)
+        } else {
+            Vec::new()
+        };
+        let parts: Vec<_> = document.as_bytes().chunks(ARCHIVE_PAGE_BYTES).collect();
+        let pages = blocks.write(&parts, &replaced)?;
+        let pages = pages.into_iter().map(|page| page.page_id).collect();
         let location = ArchiveLocation {
             pages,
             size: document.len(),
             checksum: Sha256::digest(document.as_bytes()).into(),
         };
-        let replaced = locations.is_empty().then_some(previous);
         locations.push(location);
-        self.publish_sealed_archive_locations(collection, &locations)?;
-        seal_crash_point("after_publish");
+        blocks.publish(|| {
+            seal_crash_point("after_pages_before_publish");
+            self.publish_sealed_archive_locations(collection, &locations)?;
+            seal_crash_point("after_publish");
+            Ok::<_, RedDBError>(())
+        })?;
         self.inner.sealed_series.write().insert(
             collection.to_owned(),
             CachedSealedSeries { source, locations },
         );
-        if let Some(replaced) = replaced {
-            self.retire_sealed_archives(collection, replaced);
-        }
-        Ok(blocks)
+        Ok(sealed)
     }
 
     fn publish_sealed_archive_locations(
@@ -278,10 +288,9 @@ impl RedDBRuntime {
         if descriptor.len() > 4096 {
             return None;
         }
-        let locations = match ::serde_json::from_str(&descriptor).ok()? {
-            ArchiveCatalog::Batches(locations) => locations,
-            ArchiveCatalog::Single(location) => vec![location],
-        };
+        let locations = ::serde_json::from_str::<ArchiveCatalog>(&descriptor)
+            .ok()?
+            .locations();
         (locations.len() <= MAX_SEALED_ARCHIVES).then_some(locations)
     }
 
@@ -318,19 +327,16 @@ impl RedDBRuntime {
         (archive.collection == collection).then_some(archive)
     }
 
-    fn retire_sealed_archives(&self, collection: &str, locations: Vec<ArchiveLocation>) {
-        let store = self.db().store();
-        let Some(pager) = store.pager() else { return };
+    /// The pages of the archives that can be read. A page of another owner must
+    /// not be freed because of a damaged list.
+    fn archive_pages(&self, collection: &str, locations: &[ArchiveLocation]) -> Vec<u32> {
+        let mut pages = std::collections::BTreeSet::new();
         for location in locations {
-            if self.read_sealed_archive(collection, &location).is_none() {
-                continue;
-            }
-            for page in location.pages {
-                if let Err(error) = pager.free_page(page) {
-                    tracing::warn!(page, %error, "could not retire a sealed time-series page");
-                }
+            if self.read_sealed_archive(collection, location).is_some() {
+                pages.extend(&location.pages);
             }
         }
+        pages.into_iter().collect()
     }
 
     pub(super) fn clear_sealed_timeseries(&self, collection: &str) -> RedDBResult<()> {
@@ -338,8 +344,10 @@ impl RedDBRuntime {
         let _publication = store.vault_publication_lock.lock();
         self.inner.sealed_series.write().remove(collection);
         if let Some(locations) = self.sealed_archive_locations(collection) {
-            self.publish_sealed_archive_locations(collection, &[])?;
-            self.retire_sealed_archives(collection, locations);
+            let pages = self.archive_pages(collection, &locations);
+            store.forget_blocks(&pages, || {
+                self.publish_sealed_archive_locations(collection, &[])
+            })?;
         }
         Ok(())
     }
@@ -367,9 +375,11 @@ impl RedDBRuntime {
         });
         if !expired.is_empty() {
             // Any surviving samples in a retired batch still have authoritative rows.
-            self.publish_sealed_archive_locations(collection, &retained)?;
+            let pages = self.archive_pages(collection, &expired);
+            store.forget_blocks(&pages, || {
+                self.publish_sealed_archive_locations(collection, &retained)
+            })?;
             self.inner.sealed_series.write().remove(collection);
-            self.retire_sealed_archives(collection, expired);
         }
         Ok(())
     }
