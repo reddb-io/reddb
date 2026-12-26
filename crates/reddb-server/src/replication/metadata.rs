@@ -44,10 +44,20 @@ pub(crate) fn write_many(store: &UnifiedStore, entries: &[(&str, &[u8])]) -> io:
     for &(key, _) in entries {
         timeline_crash_point(key, "timeline_before_wal");
     }
-    for &(key, bytes) in entries {
+    if entries.len() > 1 && entries.iter().any(|(key, _)| *key == TIMELINE) {
+        let values: Vec<_> = entries
+            .iter()
+            .map(|&(key, bytes)| (key, reddb_types::Value::Blob(bytes.to_vec())))
+            .collect();
         store
-            .try_set_storage_metadata_value(key, reddb_types::Value::Blob(bytes.to_vec()))
+            .publish_replica_control_values_with_wal(&values, &crate::json!({}), Default::default())
             .map_err(io::Error::other)?;
+    } else {
+        for &(key, bytes) in entries {
+            store
+                .try_set_storage_metadata_value(key, reddb_types::Value::Blob(bytes.to_vec()))
+                .map_err(io::Error::other)?;
+        }
     }
     for &(key, _) in entries {
         timeline_crash_point(key, "timeline_after_wal");

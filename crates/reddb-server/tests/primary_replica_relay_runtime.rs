@@ -342,6 +342,27 @@ fn replica_relay_records_and_validates_on_promoted_timeline_ge_2() {
         .record_failover_timeline_promotion("replica-tl2", 12)
         .expect("promote timeline 2 -> 3");
     assert_eq!(history.current(), Some(reddb_file::TimelineId(3)));
+    let current = runtime
+        .replica_relay_manifest("replica-tl2")
+        .expect("read promoted relay")
+        .expect("same receiver can follow again");
+    assert_eq!(current.timeline, reddb_file::TimelineId(3));
+    assert!(current.segments.is_empty());
+    assert_eq!((current.received_lsn, current.applied_lsn), (0, 0));
+    let archive = format!(
+        "replication.relay.{}.timeline.2",
+        hex::encode("replica-tl2")
+    );
+    assert_eq!(
+        runtime
+            .db()
+            .store()
+            .try_get_storage_metadata(&archive)
+            .expect("read previous relay"),
+        Some(reddb_types::Value::Blob(
+            manifest.encode().expect("old manifest")
+        )),
+    );
 
     drop(runtime);
     primary_replica_file::cleanup(&data_path);

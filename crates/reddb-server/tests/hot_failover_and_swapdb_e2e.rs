@@ -238,6 +238,14 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         .expect("hot promote B");
     assert_eq!(promoted.term, 2);
     assert_eq!(promoted.timeline, reddb_file::TimelineId(2));
+    let receiver = node_b.replication_replica_id();
+    assert!(!receiver.is_empty());
+    let relay = node_b
+        .replica_relay_manifest(&receiver)
+        .expect("read relay after promotion")
+        .expect("receiver retains its identity across promotion");
+    assert_eq!(relay.timeline, promoted.timeline);
+    assert!(relay.segments.is_empty());
     assert!(!node_b.is_replica());
 
     // 2) Hot-demote old Primary A to Replica following B at term=2 WITHOUT restarting A!

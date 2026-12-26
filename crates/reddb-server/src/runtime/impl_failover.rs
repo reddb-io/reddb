@@ -278,13 +278,24 @@ impl RedDBRuntime {
         let store = db.store();
 
         self.validate_replica_relay_history(actor_id)?;
+        let receiver = self.replication_replica_id();
+        let relay_id = if receiver.is_empty() {
+            actor_id
+        } else {
+            &receiver
+        };
+        if relay_id != actor_id {
+            self.validate_replica_relay_history(relay_id)?;
+        }
+        let applied_lsn = applied_lsn.max(self.config_u64("replication.last_applied_lsn", 0));
 
         // Persist the new term durably before publishing timeline or opening writes.
         let adopted_term = self.adopt_replication_term(new_term)?;
 
         // Publish timeline history under `store.vault_publication_lock` (blocks
         // until any in-flight checkpoint finishes publishing).
-        let history = self.record_verified_failover_timeline_promotion(actor_id, applied_lsn)?;
+        let history =
+            self.record_verified_failover_timeline_promotion(actor_id, relay_id, applied_lsn)?;
         let timeline = history
             .current()
             .unwrap_or_else(reddb_file::TimelineId::initial);

@@ -683,9 +683,18 @@ impl RedDBRuntime {
         replica_id: &str,
         timeline: reddb_file::TimelineId,
     ) -> RedDBResult<reddb_file::ReplicaRelayLogManifest> {
-        let manifest = match self.replica_relay_manifest(replica_id)? {
-            Some(manifest) => manifest,
-            None => reddb_file::ReplicaRelayLogManifest::new(replica_id, timeline),
+        Ok(self
+            .checked_replica_relay_manifest(replica_id, timeline)?
+            .unwrap_or_else(|| reddb_file::ReplicaRelayLogManifest::new(replica_id, timeline)))
+    }
+
+    fn checked_replica_relay_manifest(
+        &self,
+        replica_id: &str,
+        timeline: reddb_file::TimelineId,
+    ) -> RedDBResult<Option<reddb_file::ReplicaRelayLogManifest>> {
+        let Some(manifest) = self.replica_relay_manifest(replica_id)? else {
+            return Ok(None);
         };
         if manifest.replica_id != replica_id {
             return Err(RedDBError::Internal(format!(
@@ -700,7 +709,7 @@ impl RedDBRuntime {
             )));
         }
 
-        Ok(manifest)
+        Ok(Some(manifest))
     }
 
     pub(super) fn replica_stage_wal_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
@@ -1881,21 +1890,26 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.validate_replica_relay_history(replica_id)?;
-        self.record_verified_failover_timeline_promotion(replica_id, applied_lsn.max(recovered_lsn))
+        self.record_verified_failover_timeline_promotion(
+            replica_id,
+            replica_id,
+            applied_lsn.max(recovered_lsn),
+        )
     }
 
     /// The HTTP promotion path checks the immutable relay before acquiring the writer lease.
     pub(crate) fn record_verified_failover_timeline_promotion(
         &self,
         replica_id: &str,
+        relay_id: &str,
         applied_lsn: u64,
     ) -> RedDBResult<reddb_file::TimelineHistory> {
         let _relay = self.inner.replica_relay_materialization.lock();
-        let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
+        let _ = self.seal_stage_backed_replica_relay_locked(relay_id)?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         // Replay may have published another WAL-backed segment since validation.
-        if let Some(pending) = self.pending_replica_relay(replica_id)? {
+        if let Some(pending) = self.pending_replica_relay(relay_id)? {
             pending.materialize()?;
         }
         let Some(history) = self.primary_replica_timeline_history()? else {
@@ -1917,6 +1931,13 @@ impl RedDBRuntime {
         let promoted = history
             .promotion_history(&candidate, parent.next(), now_ms)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let relay = self.checked_replica_relay_manifest(relay_id, parent)?;
+        if let Some(ahead) = relay.as_ref().filter(|m| m.flushed_lsn > applied_lsn) {
+            return Err(RedDBError::InvalidOperation(format!(
+                "replica relay is durable through {} but promotion only covers {applied_lsn}",
+                ahead.flushed_lsn
+            )));
+        }
         if let Some(mut catalog) = self.primary_replica_slot_catalog()? {
             if !history
                 .entries
@@ -1944,11 +1965,33 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             }
         }
-        crate::replication::metadata::write(
-            &self.inner.db.snapshot().store(),
-            crate::replication::metadata::TIMELINE,
-            &promoted.encode(),
-        )
+        let timeline = promoted.encode();
+        if let Some(relay) = relay {
+            let active_key = format!("replication.relay.{}", hex::encode(relay_id));
+            let archive_key = format!("{active_key}.timeline.{}", parent.0);
+            let pending_key = replica_relay_wal_key(relay_id);
+            let previous = relay
+                .encode()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            let next = reddb_file::ReplicaRelayLogManifest::new(relay_id, parent.next())
+                .encode()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::replication::metadata::write_many(
+                &store,
+                &[
+                    (crate::replication::metadata::TIMELINE, &timeline),
+                    (&archive_key, &previous),
+                    (&active_key, &next),
+                    (&pending_key, &[]),
+                ],
+            )
+        } else {
+            crate::replication::metadata::write(
+                &store,
+                crate::replication::metadata::TIMELINE,
+                &timeline,
+            )
+        }
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
         if let Some(path) = self.primary_replica_timeline_history_path() {
             crate::replication::metadata::retire_legacy(&path)
