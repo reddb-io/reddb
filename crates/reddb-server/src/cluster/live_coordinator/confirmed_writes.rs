@@ -102,6 +102,7 @@ struct Cluster {
     links: BTreeMap<(usize, usize), Link>,
     addrs: Vec<String>,
     silence_ms: Option<u64>,
+    fixed_voters: bool,
     /// The table with its owner and copies at the start.
     table: ClusterCatalogEvent,
     first_owner: usize,
@@ -123,6 +124,15 @@ impl Cluster {
         silence_ms: Option<u64>,
         mirrors: &[&str],
         cut_nodes: Option<usize>,
+    ) -> Self {
+        Self::start_with_voters(silence_ms, mirrors, cut_nodes, false).await
+    }
+
+    async fn start_with_voters(
+        silence_ms: Option<u64>,
+        mirrors: &[&str],
+        cut_nodes: Option<usize>,
+        fixed_voters: bool,
     ) -> Self {
         let nodes = cut_nodes.unwrap_or(3);
         let dir = tempfile::tempdir().unwrap();
@@ -173,6 +183,7 @@ impl Cluster {
             links,
             addrs,
             silence_ms,
+            fixed_voters,
             table,
             first_owner,
             dir,
@@ -250,7 +261,13 @@ impl Cluster {
             sup_cfg.heartbeat_interval_ms = silence_ms;
             sup_cfg.election_timeout_base_ms = silence_ms;
         }
-        let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let sup = if self.fixed_voters {
+            // All three peers vote. Keep their identity independent of proxy addresses.
+            let inventory = NODES[..nodes].join("-");
+            SupervisorNode::new_data_with_inventory(rt.clone(), sup_cfg, Some(inventory))
+        } else {
+            SupervisorNode::new_data(rt.clone(), sup_cfg)
+        };
         let has_lease = sup.has_valid_cluster_lease();
         let mut cfg = ClusterConfig::new(
             "confirmed-writes",
@@ -886,16 +903,18 @@ async fn first_recovery_read(cluster: &Cluster, node: usize, expected: &Recovery
     panic!("{} did not serve a successful read", NODES[node]);
 }
 
+fn local_recovery_rows(cluster: &Cluster, node: usize) -> RecoveryRows {
+    let _local = LocalExecGuard::enter();
+    let sql = format!("SELECT id, value FROM {TABLE}");
+    recovery_rows(&cluster.runtimes[node].execute_query(&sql).unwrap())
+}
+
 // Check local storage independently of routing. Only use all three copies
 // before isolation or after reconnection, never during the partition.
 async fn check_recovery_copies(cluster: &Cluster, expected: &RecoveryRows) {
     let mut quiet = 0;
     for attempt in 1..=225 {
-        let rows: [_; 3] = std::array::from_fn(|node| {
-            let _local = LocalExecGuard::enter();
-            let sql = format!("SELECT id, value FROM {TABLE}");
-            recovery_rows(&cluster.runtimes[node].execute_query(&sql).unwrap())
-        });
+        let rows: [_; 3] = std::array::from_fn(|node| local_recovery_rows(cluster, node));
         if rows.iter().all(|copy| copy == expected) {
             quiet += 1;
             if quiet == 5 {
@@ -2060,6 +2079,190 @@ async fn a_server_without_its_catalog_cannot_answer_from_an_empty_table() {
     );
     cluster.stop().await;
 }
+
+// Only n2 can acknowledge the owner's last write. Drop any delayed delivery
+// to n1 when the owner stops, before the next heartbeat chooses a successor.
+async fn promote_second_member(cluster: &mut Cluster, expected: &mut RecoveryRows) {
+    cluster.links[&(2, 0)].hold();
+    let sql = format!("INSERT INTO {TABLE} (id, value) VALUES (3, 30)");
+    assert!(
+        recovery_write(cluster, sql).await,
+        "missing late acknowledgement"
+    );
+    assert_eq!(local_recovery_rows(cluster, 0), *expected);
+    expected.insert(3, 30);
+    for node in [1, 2] {
+        assert_eq!(local_recovery_rows(cluster, node), *expected);
+    }
+    cluster.stop_nodes(&[2]).await;
+    cluster.links[&(2, 0)].reset();
+    assert!(!local_recovery_rows(cluster, 0).contains_key(&3));
+    let promoted = ("n2".to_owned(), 2);
+    for _ in 0..300 {
+        let placement = cluster.owner_known_to(1);
+        if placement == promoted {
+            first_recovery_read(cluster, 1, expected).await;
+            assert_eq!(cluster.owner_known_to(1), promoted);
+            assert_eq!(cluster.owner_known_to(0), promoted);
+            println!("n2 served the last confirmed row before n3 rejoined");
+            return;
+        }
+        assert_eq!(placement, ("n3".to_owned(), 1), "unexpected promotion");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("n2 did not take over: {:?}", cluster.owner());
+}
+
+// A retained copy can already contain all the rows while it is still excluded
+// from placement. Require the owner and both mirrors back in all three catalogs.
+fn all_copies_assigned(cluster: &Cluster, placement: &(String, u64)) -> bool {
+    (0..3).all(|node| {
+        let mut holders = cluster.holders_known_to(node);
+        holders.sort_unstable();
+        holders == [0, 1, 2] && cluster.owner_known_to(node) == *placement
+    })
+}
+
+async fn verify_rejoined_range(cluster: &Cluster, expected: &RecoveryRows) {
+    let mut placement = cluster.owner();
+    let mut quiet = 0;
+    for _ in 0..150 {
+        let current = cluster.owner();
+        if current != placement {
+            placement = current;
+            quiet = 0;
+        }
+        if all_copies_assigned(cluster, &placement)
+            && (0..3).all(|node| local_recovery_rows(cluster, node) == *expected)
+        {
+            quiet += 1;
+            if quiet == 5 {
+                let owner = cluster.holders_known_to(0)[0];
+                first_recovery_read(cluster, owner, expected).await;
+                assert!(all_copies_assigned(cluster, &placement));
+                for node in 0..3 {
+                    assert_eq!(local_recovery_rows(cluster, node), *expected);
+                }
+                println!("converged owner={placement:?} all three copies={expected:?}");
+                return;
+            }
+        } else {
+            quiet = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let rows: [_; 3] = std::array::from_fn(|node| local_recovery_rows(cluster, node));
+    panic!("did not converge: {placement:?}, copies={rows:?}, expected={expected:?}");
+}
+
+async fn check_member_restart(cluster: &mut Cluster, node: usize, disk: Disk) {
+    println!(
+        "restart {} disk={disk:?} fixed_voters={}",
+        NODES[node], cluster.fixed_voters
+    );
+    cluster.log_the_table().await;
+    let mut expected = seed_recovery_rows(cluster, 2).await;
+    check_recovery_copies(cluster, &expected).await;
+
+    let mut saved = None;
+    let before = expected.clone();
+    if disk == Disk::Old {
+        cluster.stop_nodes(&[node]).await;
+        saved = Some(cluster.save_disk(node));
+        cluster.start_stopped(&[node]).await;
+        first_recovery_read(cluster, node, &before).await;
+        check_recovery_copies(cluster, &before).await;
+        assert_eq!(cluster.owner(), ("n3".to_owned(), 1));
+        for sql in [
+            format!("UPDATE {TABLE} SET value = 73 WHERE id = 1"),
+            format!("DELETE FROM {TABLE} WHERE id = 2"),
+            format!("INSERT INTO {TABLE} (id, value) VALUES (3, 30)"),
+        ] {
+            assert!(recovery_write(cluster, sql).await);
+        }
+        expected = RecoveryRows::from([(1, 73), (3, 30)]);
+        check_recovery_copies(cluster, &expected).await;
+    }
+
+    if node == 2 && disk == Disk::Kept {
+        promote_second_member(cluster, &mut expected).await;
+    } else {
+        cluster.stop_nodes(&[node]).await;
+    }
+    if disk != Disk::Kept {
+        cluster.change_disk(node, saved.as_ref());
+    }
+
+    // Establish the actual disk state before a heartbeat can repair it.
+    cluster.cut(&[node]);
+    cluster.start_stopped(&[node]).await;
+    assert!(cluster
+        .sups
+        .iter()
+        .all(|sup| sup.inventory_id().is_some() == cluster.fixed_voters));
+    if disk == Disk::Empty {
+        // This fixture supplies the definition, never the placement or rows.
+        let _local = LocalExecGuard::enter();
+        cluster.runtimes[node]
+            .execute_query(&format!(
+                "CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"
+            ))
+            .unwrap();
+    }
+    let restored = local_recovery_rows(cluster, node);
+    match disk {
+        Disk::Kept => assert_eq!(restored, expected),
+        Disk::Old => assert_eq!(restored, before),
+        Disk::Empty => assert!(restored.is_empty(), "unexpected rows: {restored:?}"),
+    }
+    println!("reopened {} rows={restored:?}", NODES[node]);
+    cluster.heal();
+    tokio::join!(
+        first_recovery_read(cluster, 0, &expected),
+        first_recovery_read(cluster, 1, &expected),
+        first_recovery_read(cluster, 2, &expected),
+    );
+    verify_rejoined_range(cluster, &expected).await;
+}
+
+macro_rules! restart_case {
+    ($name:ident, $node:expr, $disk:ident, $fixed:literal) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() {
+            let mut cluster =
+                Cluster::start_with_voters(None, &["n1", "n2"], Some(3), $fixed).await;
+            let case = check_member_restart(&mut cluster, $node, Disk::$disk);
+            let result = tokio::time::timeout(
+                Duration::from_secs(90),
+                AssertUnwindSafe(case).catch_unwind(),
+            )
+            .await;
+            cluster.stop().await;
+            if let Err(panic) = result.expect("restart case timed out") {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    };
+}
+
+restart_case!(restart_n3_kept_promotes_n2_dynamic, 2, Kept, false);
+restart_case!(restart_n3_kept_promotes_n2_fixed, 2, Kept, true);
+restart_case!(restart_n1_kept_dynamic, 0, Kept, false);
+restart_case!(restart_n1_kept_fixed, 0, Kept, true);
+restart_case!(restart_n2_kept_dynamic, 1, Kept, false);
+restart_case!(restart_n2_kept_fixed, 1, Kept, true);
+restart_case!(restart_n1_old_dynamic, 0, Old, false);
+restart_case!(restart_n1_old_fixed, 0, Old, true);
+restart_case!(restart_n2_old_dynamic, 1, Old, false);
+restart_case!(restart_n2_old_fixed, 1, Old, true);
+restart_case!(restart_n3_old_dynamic, 2, Old, false);
+restart_case!(restart_n3_old_fixed, 2, Old, true);
+// The provisional-leader case above already covers n1 empty without fixed voters.
+restart_case!(restart_n1_empty_fixed, 0, Empty, true);
+restart_case!(restart_n2_empty_dynamic, 1, Empty, false);
+restart_case!(restart_n2_empty_fixed, 1, Empty, true);
+restart_case!(restart_n3_empty_dynamic, 2, Empty, false);
+restart_case!(restart_n3_empty_fixed, 2, Empty, true);
 
 /// The owner stops and comes back after `away` with this disk. No read may
 /// miss a confirmed row, and no server may lose one.
