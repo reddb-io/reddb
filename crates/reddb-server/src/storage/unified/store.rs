@@ -537,6 +537,7 @@ pub struct UnifiedStore {
         std::sync::OnceLock<Arc<crate::storage::transaction::snapshot::SnapshotManager>>,
     pub(crate) checkpoint_compression: std::sync::OnceLock<CheckpointCompression>,
     embedded_commit_session: std::sync::OnceLock<crate::storage::embedded::EmbeddedCommitSession>,
+    disk_room: disk_room::DiskRoom,
     #[cfg(test)]
     pub(crate) test_fail_deferred_wal_append: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -575,6 +576,7 @@ mod commit;
 #[cfg(test)]
 mod commit_bench;
 mod config_keys;
+pub(crate) mod disk_room;
 mod impl_entities;
 #[cfg(test)]
 pub(crate) use impl_entities::ROW_VERSION_WALKS;
