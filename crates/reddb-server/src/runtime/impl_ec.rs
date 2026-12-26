@@ -200,3 +200,97 @@ impl RedDBRuntime {
             .unwrap_or_else(|| EcFieldConfig::new(collection, field))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ec::config::EcReducer;
+    use crate::RedDBOptions;
+    use reddb_types::Value;
+
+    #[test]
+    fn counters_restart_with_their_settings_and_apply_each_amount_once() {
+        for saved in [true, false] {
+            let dir = tempfile::tempdir().expect("directory");
+            let options = RedDBOptions::persistent(dir.path().join("counters.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0);
+            let open = || RedDBRuntime::with_options(options.clone()).expect("open");
+            let rt = open();
+            for sql in [
+                r#"SET CONFIG ec.wallets.fields = '["balance", "peak"]'"#,
+                "SET CONFIG ec.wallets.balance.mode = 'sync'",
+                "SET CONFIG ec.wallets.peak.reducer = 'max'",
+                "SET CONFIG ec.wallets.peak.interval_secs = 3600",
+            ] {
+                rt.execute_query(sql).expect(sql);
+            }
+            rt.db()
+                .store()
+                .try_set_config_tree(
+                    "ec.wallets.balance.interval_secs",
+                    &crate::serde_json::Value::Integer(120),
+                )
+                .expect("signed interval");
+            if saved {
+                rt.checkpoint().expect("save settings");
+                assert!(rt
+                    .db()
+                    .store()
+                    .get_collection("red.config")
+                    .expect("settings")
+                    .has_backing());
+            }
+            drop(rt);
+            let rt = open();
+            let registry = &rt.inner.ec_registry;
+            let balance = registry
+                .get("wallets", "balance")
+                .expect("missing counter field after restart");
+            assert_eq!(balance.mode, EcMode::Sync);
+            assert_eq!(balance.consolidation_interval_secs, 120);
+            let peak = registry.get("wallets", "peak").expect("peak");
+            assert_eq!(peak.mode, EcMode::Async);
+            assert_eq!(peak.reducer, EcReducer::Max);
+            assert_eq!(peak.consolidation_interval_secs, 3600);
+            assert!(rt.inner.ec_worker.is_running());
+            let id = rt
+                .db()
+                .row(
+                    "wallets",
+                    vec![("balance", Value::Float(10.0)), ("peak", Value::Float(1.0))],
+                )
+                .save()
+                .expect("wallet")
+                .raw();
+            rt.ec_add("wallets", "balance", id, 5.0, None).expect("add");
+            let balance = rt.ec_status("wallets", "balance", id);
+            assert_eq!(
+                (balance.consolidated, balance.pending_transactions),
+                (15.0, 0)
+            );
+            rt.ec_add("wallets", "peak", id, 7.0, None).expect("defer");
+            rt.checkpoint().expect("save amounts");
+            rt.inner.ec_worker.stop();
+            drop(rt);
+            for _ in 0..2 {
+                let rt = open();
+                let balance = rt.ec_status("wallets", "balance", id);
+                assert_eq!(balance.mode, "sync");
+                assert_eq!(
+                    (balance.consolidated, balance.pending_transactions),
+                    (15.0, 0)
+                );
+                let result = rt
+                    .ec_consolidate("wallets", "balance", Some(id))
+                    .expect("repeat");
+                assert_eq!((result.transactions_applied, result.errors), (0, 0));
+                let peak = rt.ec_status("wallets", "peak", id);
+                assert_eq!(peak.reducer, "max");
+                assert_eq!((peak.pending_value, peak.pending_transactions), (7.0, 1));
+                assert!(rt.inner.ec_worker.is_running());
+                rt.inner.ec_worker.stop();
+            }
+        }
+    }
+}

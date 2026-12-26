@@ -1653,7 +1653,7 @@ impl RedDBRuntime {
             runtime
                 .inner
                 .ec_registry
-                .load_from_config_store(runtime.inner.db.snapshot().store().as_ref());
+                .try_load_from_config_store(runtime.inner.db.snapshot().store().as_ref())?;
             if !runtime.inner.db.snapshot().options().read_only
                 && runtime.inner.db.snapshot().options().background_work
                 && !runtime.inner.ec_registry.async_configs().is_empty()

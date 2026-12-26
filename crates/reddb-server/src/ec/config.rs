@@ -160,80 +160,77 @@ impl EcRegistry {
     }
 
     pub fn load_from_config_store(&self, store: &crate::storage::unified::store::UnifiedStore) {
-        let manager = match store.get_collection("red.config") {
-            Some(m) => m,
-            None => return,
+        if let Err(error) = self.try_load_from_config_store(store) {
+            tracing::error!(%error, "could not load counter settings");
+        }
+    }
+
+    pub(crate) fn try_load_from_config_store(
+        &self,
+        store: &crate::storage::unified::store::UnifiedStore,
+    ) -> Result<(), crate::storage::StoreError> {
+        use reddb_types::Value;
+
+        let Some(manager) = store.get_collection("red.config") else {
+            return Ok(());
         };
-
-        let mut ec_collections: HashMap<String, Vec<String>> = HashMap::new();
-
-        manager.for_each_entity(|entity| {
-            if let Some(row) = entity.data.as_row() {
-                let key = row.get_field("key").and_then(|v| match v {
-                    reddb_types::Value::Text(s) => Some(s.as_ref()),
-                    _ => None,
-                });
-                if let Some(k) = key {
-                    if let Some(rest) = k.strip_prefix("ec.") {
-                        if let Some(val) = row.get_field("value") {
-                            if rest.ends_with(".fields") {
-                                let collection = rest.trim_end_matches(".fields");
-                                if let reddb_types::Value::Text(fields_str) = val {
-                                    let fields: Vec<String> = fields_str
-                                        .trim_matches(|c| c == '[' || c == ']')
-                                        .split(',')
-                                        .map(|s| {
-                                            s.trim()
-                                                .trim_matches('"')
-                                                .trim_matches('\'')
-                                                .to_string()
-                                        })
-                                        .filter(|s| !s.is_empty())
-                                        .collect();
-                                    ec_collections.insert(collection.to_string(), fields);
-                                }
-                            }
-                        }
-                    }
+        let mut settings = HashMap::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let Some(row) = entity.data.as_row() else {
+                return true;
+            };
+            let Some(key) = row
+                .get_field("key")
+                .and_then(Value::as_text)
+                .and_then(|key| key.strip_prefix("ec."))
+            else {
+                return true;
+            };
+            if let Some(value) = row.get_field("value") {
+                let entry = settings
+                    .entry(key.to_owned())
+                    .or_insert_with(|| (entity.id, value.clone()));
+                if entity.id > entry.0 {
+                    *entry = (entity.id, value.clone());
                 }
             }
             true
-        });
+        })?;
 
-        for (collection, fields) in ec_collections {
-            for field in fields {
-                let mut config = EcFieldConfig::new(&collection, &field);
-
-                // Load per-field overrides from red.config
-                let prefix = format!("ec.{}.{}", collection, field);
-                manager.for_each_entity(|entity| {
-                    if let Some(row) = entity.data.as_row() {
-                        let key = row.get_field("key").and_then(|v| match v {
-                            reddb_types::Value::Text(s) => Some(s.clone()),
-                            _ => None,
-                        });
-                        let val = row.get_field("value");
-                        if let (Some(k), Some(v)) = (key, val) {
-                            if &*k == format!("{}.reducer", prefix).as_str() {
-                                if let reddb_types::Value::Text(s) = v {
-                                    config.reducer = EcReducer::from_str(s);
-                                }
-                            } else if &*k == format!("{}.mode", prefix).as_str() {
-                                if let reddb_types::Value::Text(s) = v {
-                                    config.mode = EcMode::from_str(s);
-                                }
-                            } else if &*k == format!("{}.interval_secs", prefix).as_str() {
-                                if let reddb_types::Value::Integer(n) = v {
-                                    config.consolidation_interval_secs = *n as u64;
-                                }
-                            }
-                        }
-                    }
-                    true
-                });
-
-                self.register(config);
+        let mut fields = self.fields.write().unwrap_or_else(|err| err.into_inner());
+        for (key, (_, value)) in &settings {
+            let (Some(collection), Some(names)) = (key.strip_suffix(".fields"), value.as_text())
+            else {
+                continue;
+            };
+            for field in names.trim_matches(['[', ']']).split(',') {
+                let field = field.trim().trim_matches(['"', '\'']);
+                if field.is_empty() {
+                    continue;
+                }
+                let mut config = EcFieldConfig::new(collection, field);
+                let setting = |name: &str| {
+                    settings
+                        .get(&format!("{collection}.{field}.{name}"))
+                        .map(|(_, value)| value)
+                };
+                if let Some(reducer) = setting("reducer").and_then(Value::as_text) {
+                    config.reducer = EcReducer::from_str(reducer);
+                }
+                if let Some(mode) = setting("mode").and_then(Value::as_text) {
+                    config.mode = EcMode::from_str(mode);
+                }
+                let interval = match setting("interval_secs") {
+                    Some(Value::UnsignedInteger(n)) => Some(*n),
+                    Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+                    _ => None,
+                };
+                if let Some(seconds) = interval.filter(|n| *n > 0) {
+                    config.consolidation_interval_secs = seconds;
+                }
+                fields.insert((collection.to_owned(), field.to_owned()), config);
             }
         }
+        Ok(())
     }
 }
