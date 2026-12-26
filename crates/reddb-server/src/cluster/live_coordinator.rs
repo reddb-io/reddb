@@ -11351,8 +11351,8 @@ impl LiveClusterCoordinator {
                 };
                 self.record_bloom_shadow_leg_outcome(coll_name, eq_col, proposal, has_hit);
             }
-            if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
-                truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), limit);
+            if let Some(tq) = &parsed_tq {
+                truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), limit);
             }
             Ok(result)
         };
@@ -22526,7 +22526,8 @@ fn record_get_ci<'a>(rec: &'a UnifiedRecord, col: &str) -> Option<&'a Value> {
     None
 }
 
-/// Only plain, fully planned ORDER BY reads can discard candidates locally.
+/// Without ORDER BY any rows will do, so each server sends no more than the
+/// whole answer needs. With it, only fully planned reads can discard candidates.
 /// The coordinator still applies OFFSET once, after merging all legs.
 fn scatter_leg_topk_budget(
     tq: &TableQuery,
@@ -22534,8 +22535,7 @@ fn scatter_leg_topk_budget(
     limit: Option<u64>,
 ) -> Option<usize> {
     let keep = tq.offset.unwrap_or(0).checked_add(limit?)?;
-    if tq.order_by.is_empty()
-        || sort_plan?.keys.len() != tq.order_by.len()
+    if (!tq.order_by.is_empty() && sort_plan?.keys.len() != tq.order_by.len())
         || tq.limit_param.is_some()
         || tq.offset_param.is_some()
         || tq.distinct
@@ -40561,9 +40561,16 @@ mod tests {
         // The parser currently only supports FETCH ... ONLY.
         assert!(parse_multi("SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES").is_err());
 
+        // Without an order every server can stop after enough rows.
+        let any = parse_tq("SELECT id FROM t WHERE score > 3 LIMIT 5 OFFSET 7");
+        assert_eq!(scatter_leg_topk_budget(&any, None, any.limit), Some(12));
+
         // Set operations and windowed or grouped queries cannot be truncated locally.
         for bad_sql in [
-            "SELECT id FROM t LIMIT 5",
+            "SELECT DISTINCT score FROM t LIMIT 5",
+            "SELECT COUNT(*) FROM t LIMIT 5",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY score) AS rn FROM t LIMIT 5",
+            "SELECT id FROM t",
             "SELECT DISTINCT score FROM t ORDER BY score DESC LIMIT 5",
             "SELECT DISTINCT ON (score) score FROM t ORDER BY score LIMIT 5",
             "SELECT grp, COUNT(*) FROM t GROUP BY grp HAVING COUNT(*) > 1 ORDER BY grp LIMIT 5",
