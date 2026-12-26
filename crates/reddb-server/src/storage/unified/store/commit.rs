@@ -79,6 +79,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 #[path = "checkpoint_undo.rs"]
 mod checkpoint_undo;
+#[path = "log_ahead.rs"]
+mod log_ahead;
 
 /// Write the WAL header and every archived (logical) frame in
 /// `[header, end)` of `source` to `destination`. Refuses a WAL that still
@@ -131,8 +133,22 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
     output.sync_all()
 }
 
+/// How many bytes of rows a start keeps from the log before it saves them and
+/// gives their memory back. Such a save comes before any index is registered:
+/// it copies every table it finds changed and leaves the indexes to be built
+/// again, and the server answers nothing meanwhile. So it is only for a log
+/// that doesn't fit in memory. A quarter stays free for the rows of the first
+/// statements, and 64 MiB for the save itself. Small rows take more than is
+/// counted for them, so with little memory it is half.
+fn replayed_bytes_before_a_save(resident_memory_bytes_max: u64) -> u64 {
+    let most = (resident_memory_bytes_max / 4 * 3).saturating_sub(64 * 1024 * 1024);
+    most.max(resident_memory_bytes_max / 2).max(1)
+}
+
+/// `before_its_effects` is what the reader of the log says about the write that
+/// never finished (`incomplete_frame_is_written_before_its_effects`).
 fn validate_incomplete_wal_tail(
-    records: &mut crate::storage::wal::reader::WalIterator,
+    before_its_effects: io::Result<bool>,
     ownership_journal: &[u8],
 ) -> io::Result<()> {
     if ownership_journal.is_empty() {
@@ -145,7 +161,7 @@ fn validate_incomplete_wal_tail(
     // pages they describe are written, so a torn one describes no write the
     // file holds. Recovery then sees the WAL as it was just before this frame
     // was written, pending epoch included, which it already recovers.
-    if records.incomplete_frame_is_written_before_its_effects()? {
+    if before_its_effects? {
         return Ok(());
     }
     Err(io::Error::new(
@@ -3244,7 +3260,10 @@ impl StoreCommitCoordinator {
             let (_, record) = match item {
                 Ok(record) => record,
                 Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    validate_incomplete_wal_tail(&mut tail_records, ownership_journal)?;
+                    validate_incomplete_wal_tail(
+                        tail_records.incomplete_frame_is_written_before_its_effects(),
+                        ownership_journal,
+                    )?;
                     incomplete_wal_tail = Some(tail_records.next_record_lsn());
                     break;
                 }
@@ -3286,6 +3305,7 @@ impl StoreCommitCoordinator {
             wal_path: &'a Path,
             watermark: Option<u64>,
             check_bytes: u64,
+            ahead: &'a log_ahead::Ahead,
             dirty_since_flush: bool,
             actions_since_check: usize,
             bytes_since_check: u64,
@@ -3305,18 +3325,18 @@ impl StoreCommitCoordinator {
                 resume_lsn: u64,
                 ownership_journal: &mut Vec<u8>,
                 latest_ownership_epoch: &mut u64,
-            ) -> io::Result<(bool, bool)> {
+            ) -> io::Result<bool> {
                 let (Some(coordinator), Some(watermark)) = (self.coordinator, self.watermark)
                 else {
-                    return Ok((false, false));
+                    return Ok(false);
                 };
                 if !self.dirty_since_flush {
-                    return Ok((false, false));
+                    return Ok(false);
                 }
                 if self.actions_since_check < REPLAY_FLUSH_CHECK_INTERVAL_ACTIONS
                     && self.bytes_since_check < self.check_bytes
                 {
-                    return Ok((false, false));
+                    return Ok(false);
                 }
                 self.actions_since_check = 0;
                 self.bytes_since_check = 0;
@@ -3326,10 +3346,11 @@ impl StoreCommitCoordinator {
                     .replay_peak_segment_bytes
                     .fetch_max(resident, Ordering::Relaxed);
                 if resident < watermark {
-                    return Ok((false, false));
+                    return Ok(false);
                 }
 
-                let mut prepared_now = false;
+                // Nobody may read the log or the saved rows while they change.
+                let _pause = self.ahead.pause();
                 if !self.ownership_recovered {
                     let end_lsn = StoreCommitCoordinator::prepare_wal_for_mid_replay_flush(
                         coordinator,
@@ -3341,7 +3362,7 @@ impl StoreCommitCoordinator {
                     )?;
                     self.replay_end_lsn = Some(end_lsn);
                     self.ownership_recovered = true;
-                    prepared_now = true;
+                    self.ahead.read_only_up_to(end_lsn);
                 }
 
                 self.store.persist_replay_checkpoint().map_err(|err| {
@@ -3360,7 +3381,7 @@ impl StoreCommitCoordinator {
                     flushes,
                     "mid-replay incremental checkpoint evicted resident segments"
                 );
-                Ok((true, prepared_now))
+                Ok(true)
             }
         }
 
@@ -3411,16 +3432,18 @@ impl StoreCommitCoordinator {
         let replay_watermark = coordinator
             .filter(|_| store.is_paged() && !store.is_read_only())
             .and(store.config.resident_memory_bytes_max)
-            .map(|budget| (budget / 2).max(1));
+            .map(replayed_bytes_before_a_save);
         let check_bytes = replay_watermark
             .map(|wm| (wm / 16).clamp(32 * 1024, 1024 * 1024))
             .unwrap_or(u64::MAX);
+        let ahead = log_ahead::Ahead::new();
         let mut flush_state = ReplayFlushState {
             coordinator,
             store,
             wal_path,
             watermark: replay_watermark,
             check_bytes,
+            ahead: &ahead,
             dirty_since_flush: false,
             actions_since_check: 0,
             bytes_since_check: 0,
@@ -3428,177 +3451,175 @@ impl StoreCommitCoordinator {
             replay_end_lsn: None,
         };
 
-        let mut records = reader.iter();
-        while let Some(record) = records.next() {
-            let (lsn, record) = match record {
-                Ok(record) => record,
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    validate_incomplete_wal_tail(&mut records, &ownership_journal)?;
-                    incomplete_wal_tail = Some(records.next_record_lsn());
-                    break;
-                }
-                Err(err) => return Err(err),
-            };
-            if flush_state.replay_end_lsn.is_some_and(|end| lsn >= end) {
-                break;
+        let mut room = log_ahead::Room::of(store.config.resident_memory_bytes_max);
+        room.window_bytes = room.window_bytes.min(check_bytes);
+        let mut final_lsn = 0;
+        std::thread::scope(|scope| -> io::Result<()> {
+            let _stop = log_ahead::StopReading(&ahead);
+            let (events, incoming) = std::sync::mpsc::channel();
+            let mut log = Some(log_ahead::LogReader {
+                store,
+                wal_path,
+                generation: replay_coordinator.map(|coordinator| &coordinator.wal_generation),
+                room,
+                ahead: &ahead,
+                events,
+                records: reader.iter(),
+                progress: Default::default(),
+            });
+            if !room.alone {
+                let log = log.take();
+                std::thread::Builder::new()
+                    .name("reddb-log-ahead".into())
+                    .spawn_scoped(scope, move || log.map(log_ahead::LogReader::read))?;
             }
-            match record {
-                WalRecord::PageOwnership { record } => {
-                    if !flush_state.ownership_recovered {
-                        latest_ownership_epoch = latest_ownership_epoch.max(record.epoch());
-                        if let Some(coordinator) = coordinator {
-                            coordinator
-                                .ownership_last_epoch
-                                .fetch_max(record.epoch(), Ordering::AcqRel);
+            loop {
+                let next = match &mut log {
+                    // The end of the log is an event too, and the last one.
+                    Some(log) => loop {
+                        match incoming.try_recv() {
+                            Err(std::sync::mpsc::TryRecvError::Empty) => log.step(),
+                            next => break next.ok(),
+                        };
+                    },
+                    None => incoming.recv().ok(),
+                };
+                let (event, bytes) =
+                    next.ok_or_else(|| io::Error::other("the log was not read to its end"))??;
+                let record = match event {
+                    log_ahead::Event::End { lsn, torn } => {
+                        final_lsn = lsn;
+                        // After a recovery the unfinished write is cut already.
+                        if let Some(before_its_effects) =
+                            torn.filter(|_| !flush_state.ownership_recovered)
+                        {
+                            validate_incomplete_wal_tail(before_its_effects, &ownership_journal)?;
+                            incomplete_wal_tail = Some(lsn);
                         }
-                        ownership_journal.extend_from_slice(
-                            &reddb_file::page_ownership_journal::encode(record)?,
-                        );
+                        return Ok(());
                     }
-                }
-                WalRecord::TxCommitBatch { tx_id, actions } => {
-                    max_replayed_tx_id = max_replayed_tx_id.max(tx_id);
-                    let next_lsn = records.next_record_lsn();
-                    if let Some(coordinator) = replay_coordinator {
-                        // The iterator advances only after a complete frame passes its CRC.
-                        let references = super::checkpoint_wal::CheckpointWalBatch::replayed(
-                            lsn..next_lsn,
-                            &actions,
-                            coordinator.wal_generation.load(Ordering::Acquire),
-                        );
-                        store.remember_replayed_rows(references);
-                    }
-                    let mut reopen_reader = false;
-                    for payload in actions {
-                        let payload_bytes = payload.len() as u64;
-                        let action = StoreWalAction::decode(&payload)?;
-                        applied = true;
-                        store.forget_sketch_changes_before(&action).map_err(|err| {
-                            io::Error::other(format!("failed to replay store wal action: {err}"))
-                        })?;
-                        match action {
-                            StoreWalAction::BulkUpsertEntityRecords {
-                                collection,
-                                mut records,
-                            } if flush_state.watermark.is_some()
-                                && records.len() > REPLAY_FLUSH_CHECK_INTERVAL_ACTIONS =>
-                            {
-                                let mut tail_start = 0usize;
-                                for (idx, rec) in records.iter().enumerate() {
-                                    store
-                                        .apply_replayed_upsert(&collection, rec, false)
-                                        .map_err(|err| {
-                                            io::Error::other(format!(
-                                                "failed to replay store wal action: {err}"
-                                            ))
-                                        })?;
-                                    flush_state.note_action(rec.len() as u64);
-                                    let (flushed, prepared_now) = flush_state.maybe_flush(
-                                        next_lsn,
-                                        &mut ownership_journal,
-                                        &mut latest_ownership_epoch,
-                                    )?;
-                                    reopen_reader |= prepared_now;
-                                    if flushed {
-                                        tail_start = idx + 1;
-                                    }
-                                }
-                                if tail_start < records.len() {
-                                    let retained = if tail_start == 0 {
-                                        records
-                                    } else {
-                                        records.split_off(tail_start)
-                                    };
-                                    store.remember_checkpoint_rows(
-                                        vec![StoreWalAction::BulkUpsertEntityRecords {
-                                            collection,
-                                            records: retained,
-                                        }],
-                                        Default::default(),
-                                    );
+                    log_ahead::Event::Record(record) => record,
+                    log_ahead::Event::Window(window) => {
+                        max_replayed_tx_id = max_replayed_tx_id.max(window.max_tx_id);
+                        applied |= !window.actions.is_empty();
+                        if let Some(coordinator) = replay_coordinator {
+                            let generation = coordinator.wal_generation.load(Ordering::Acquire);
+                            for mut references in window.references {
+                                references.carry_past_tail_cut(generation);
+                                store.remember_replayed_rows(references);
+                            }
+                        }
+                        let resume_lsn = window.resume_lsn;
+                        let mut changes = Vec::with_capacity(window.actions.len());
+                        for action in window.actions {
+                            let large = action.is_large(room.window_bytes);
+                            if !large {
+                                flush_state.note_action(action.bytes);
+                                if action.changes_only_rows() {
+                                    changes.push(action);
+                                    continue;
                                 }
                             }
-                            other => {
-                                store.apply_replayed_action(&other, false).map_err(|err| {
-                                    io::Error::other(format!(
-                                        "failed to replay store wal action: {err}"
-                                    ))
-                                })?;
-                                // Retain only the existing bounded exact-row proof.
-                                // These images came from a complete committed WAL batch;
-                                // replay need not rebuild a whole tree for a sparse edit.
-                                store.remember_checkpoint_rows(vec![other], Default::default());
-                                flush_state.note_action(payload_bytes);
-                                let (_, prepared_now) = flush_state.maybe_flush(
-                                    next_lsn,
+                            // Everything before a changed definition is applied
+                            // before it, in every collection.
+                            log_ahead::apply_changes(
+                                store,
+                                std::mem::take(&mut changes),
+                                room.alone,
+                            )?;
+                            if !large {
+                                log_ahead::apply_definition(store, action.action)?;
+                                continue;
+                            }
+                            log_ahead::apply_large(store, action.action, room, |rows_bytes| {
+                                flush_state.note_action(rows_bytes);
+                                flush_state.maybe_flush(
+                                    resume_lsn,
                                     &mut ownership_journal,
                                     &mut latest_ownership_epoch,
-                                )?;
-                                reopen_reader |= prepared_now;
+                                )
+                            })?;
+                        }
+                        log_ahead::apply_changes(store, changes, room.alone)?;
+                        flush_state.maybe_flush(
+                            resume_lsn,
+                            &mut ownership_journal,
+                            &mut latest_ownership_epoch,
+                        )?;
+                        ahead.applied(bytes);
+                        continue;
+                    }
+                };
+                match record {
+                    WalRecord::PageOwnership { record } => {
+                        if !flush_state.ownership_recovered {
+                            latest_ownership_epoch = latest_ownership_epoch.max(record.epoch());
+                            if let Some(coordinator) = coordinator {
+                                coordinator
+                                    .ownership_last_epoch
+                                    .fetch_max(record.epoch(), Ordering::AcqRel);
                             }
+                            ownership_journal.extend_from_slice(
+                                &reddb_file::page_ownership_journal::encode(record)?,
+                            );
                         }
                     }
-                    if reopen_reader {
-                        if flush_state
-                            .replay_end_lsn
-                            .is_some_and(|end| next_lsn >= end)
-                        {
-                            break;
+                    WalRecord::Begin { tx_id } => {
+                        tx_states.insert(tx_id, false);
+                    }
+                    WalRecord::Commit { tx_id } => {
+                        tx_states.insert(tx_id, true);
+                    }
+                    WalRecord::Rollback { tx_id } => {
+                        tx_states.remove(&tx_id);
+                    }
+                    WalRecord::PageWrite { .. } => has_page_writes = true,
+                    WalRecord::VectorInsert {
+                        collection,
+                        entity_id,
+                        vector,
+                    } => {
+                        if let Some(coordinator) = coordinator {
+                            coordinator.runtime_wal_state.store(2, Ordering::Release);
                         }
-                        records = WalReader::open_at(wal_path, next_lsn)?.iter();
+                        // Issue #694 — capture `vector.turbo` WAL inserts so the
+                        // boot-time TurboQuant index rebuild can drain them in
+                        // WAL order (deterministic against the pre-restart
+                        // state under a fixed codec seed). The legacy `vector`
+                        // path doesn't read this map.
+                        let mut map = store.replayed_turbo_inserts.lock();
+                        map.entry(
+                            reddb_engine::storage::system_collection_names::canonical_owned(
+                                collection,
+                            ),
+                        )
+                        .or_default()
+                        .push((entity_id, vector));
                     }
-                }
-                WalRecord::Begin { tx_id } => {
-                    tx_states.insert(tx_id, false);
-                }
-                WalRecord::Commit { tx_id } => {
-                    tx_states.insert(tx_id, true);
-                }
-                WalRecord::Rollback { tx_id } => {
-                    tx_states.remove(&tx_id);
-                }
-                WalRecord::PageWrite { .. } => has_page_writes = true,
-                WalRecord::Checkpoint { .. } => {}
-                WalRecord::VectorInsert {
-                    collection,
-                    entity_id,
-                    vector,
-                } => {
-                    if let Some(coordinator) = coordinator {
-                        coordinator.runtime_wal_state.store(2, Ordering::Release);
+                    WalRecord::ProbabilisticDelta {
+                        kind,
+                        operation,
+                        name,
+                        operands,
+                    } => {
+                        if let Some(coordinator) = coordinator {
+                            coordinator.runtime_wal_state.store(2, Ordering::Release);
+                        }
+                        let mut deltas = store.replayed_probabilistic_deltas.lock();
+                        deltas.push((kind, operation, name, operands));
                     }
-                    // Issue #694 — capture `vector.turbo` WAL inserts so the
-                    // boot-time TurboQuant index rebuild can drain them in
-                    // WAL order (deterministic against the pre-restart
-                    // state under a fixed codec seed). The legacy `vector`
-                    // path doesn't read this map.
-                    let mut map = store.replayed_turbo_inserts.lock();
-                    map.entry(
-                        reddb_engine::storage::system_collection_names::canonical_owned(collection),
-                    )
-                    .or_default()
-                    .push((entity_id, vector));
+                    // Commits come as windows, and the others are not sent.
+                    WalRecord::TxCommitBatch { .. }
+                    | WalRecord::Checkpoint { .. }
+                    | WalRecord::FullPageImage { .. } => {}
                 }
-                WalRecord::ProbabilisticDelta {
-                    kind,
-                    operation,
-                    name,
-                    operands,
-                } => {
-                    if let Some(coordinator) = coordinator {
-                        coordinator.runtime_wal_state.store(2, Ordering::Release);
-                    }
-                    let mut deltas = store.replayed_probabilistic_deltas.lock();
-                    deltas.push((kind, operation, name, operands));
-                }
-                WalRecord::FullPageImage { .. } => {
-                    // Pager-level FPI (gh-478); store replay ignores.
-                }
+                ahead.applied(bytes);
             }
-        }
+        })?;
 
+        #[cfg(test)]
+        log_ahead::MOST_WAITING.set(ahead.most.load(Ordering::Relaxed));
         if !flush_state.ownership_recovered {
-            let final_lsn = incomplete_wal_tail.unwrap_or_else(|| records.next_record_lsn());
             store.check_collection_models()?;
             if let (Some(coordinator), Some(valid_lsn)) = (coordinator, incomplete_wal_tail) {
                 coordinator.truncate_incomplete_tail(valid_lsn)?;
@@ -3753,7 +3774,10 @@ impl StoreCommitCoordinator {
                     }
                     Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
                         if self.lane_id == 0 {
-                            validate_incomplete_wal_tail(&mut self.iter, ownership_journal)?;
+                            validate_incomplete_wal_tail(
+                                self.iter.incomplete_frame_is_written_before_its_effects(),
+                                ownership_journal,
+                            )?;
                         } else if !self.iter.incomplete_frame_is_written_before_its_effects()? {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -10109,6 +10133,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "start_log_test.rs"]
+mod start_log_tests;
+
+#[cfg(test)]
 mod bounded_wal_replay_tests {
     use super::*;
     use crate::api::DurabilityMode;
@@ -10146,6 +10174,14 @@ mod bounded_wal_replay_tests {
         entity.xmin = xmin;
         entity.xmax = xmax;
         entity
+    }
+
+    #[test]
+    fn a_start_with_little_memory_saves_at_half_of_it() {
+        const MIB: u64 = 1024 * 1024;
+        let at = |memory: u64| replayed_bytes_before_a_save(memory * MIB) / MIB;
+        assert_eq!([at(4), at(100), at(256)], [2, 50, 128]);
+        assert_eq!([at(400), at(1024), at(8192)], [236, 704, 6080]);
     }
 
     #[test]

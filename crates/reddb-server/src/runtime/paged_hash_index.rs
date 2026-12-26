@@ -3916,7 +3916,7 @@ mod tests {
 
     #[test]
     fn a_replay_that_saves_in_the_middle_leaves_usable_indexes() {
-        const ROWS: usize = 2_000;
+        const ROWS: usize = 4_000;
         if let Some(path) = std::env::var_os(LONG_REPLAY_CHILD) {
             // More rows than the next start keeps in memory, only in the WAL.
             let runtime = replay_runtime_with(std::path::Path::new(&path), 1024);
