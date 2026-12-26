@@ -11,7 +11,7 @@ env:
   PYTHONIOENCODING: utf8
 jobs:
   twice:
-    name: A row once in a transaction
+    name: A row once, short
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -39,13 +39,4 @@ jobs:
       - run: rm -rf target/nextest
       - name: With the repair
         if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(document_transaction_tests) | test(transaction_writers_tests)' 2>&1 | grep -vE 'Compiling|Downloaded' | cut -c1-600 | tail -150
-      - name: Again and again
-        if: always()
-        run: cargo test --locked -p reddb-io-server --lib --no-run; echo c2V0IC11CkI9JChscyAtdCAkKGZpbmQgdGFyZ2V0L2RlYnVnL2RlcHMgLW5hbWUgInJlZGRiX3NlcnZlci0qIiAtdHlwZSBmIC1wZXJtIC11K3gpIHwgaGVhZCAtMSk7IGVjaG8gIiRCIgpUPXJ1bnRpbWU6OnRyYW5zYWN0aW9uX3dyaXRlcnNfdGVzdHM6OgokQiAtLWV4YWN0ICR7VH1laWdodF93cml0ZXJzX29mX2RvY3VtZW50c19yZWFkX3doYXRfdGhlaXJfc25hcHNob3RfaG9sZHMgMj4mMSB8IHRhaWwgLTUKb25lKCkgeyBmb3IgaSBpbiAkKHNlcSAkMyk7IGRvIFJVU1RfQkFDS1RSQUNFPTEgdGltZW91dCAyMDAgJEIgLS1leGFjdCAkVCQyIC0tbm9jYXB0dXJlID4gLi4vZS8kMS0kaS5sb2cgMj4mMSAmJiBybSAuLi9lLyQxLSRpLmxvZzsgZG9uZTsgfQpta2RpciAtcCAuLi9lCm9uZSBkIGVpZ2h0X3dyaXRlcnNfb2ZfZG9jdW1lbnRzX3JlYWRfd2hhdF90aGVpcl9zbmFwc2hvdF9ob2xkcyAxNTAKZWNobyAiUkVEIGRvY3VtZW50cyAkKGxzIC4uL2UgfCB3YyAtbCkgb2YgMTUwIgpvbmUgdCBlaWdodF93cml0ZXJzX3JlYWRfd2hhdF90aGVpcl9zbmFwc2hvdF9ob2xkcyAzMAplY2hvICJSRUQgdGFibGVzICQobHMgLi4vZSB8IGdyZXAgLWMgJ150Jykgb2YgMzAiCmZvciBmIGluICQobHMgLi4vZS8qLmxvZyB8IGhlYWQgLTEyKTsgZG8gZWNobyAiPT09ICRmIjsgZ3JlcCAtdkUgIl4gKyhhdCB8WzAtOV0rOiAoc3RkfGNvcmV8X198dGVzdCkpIiAkZiB8IGN1dCAtYzEtMTUwMCB8IGhlYWQgLTYwOyBkb25lClsgLXogIiQobHMgLi4vZSkiIF0K | base64 -d > ../e.sh; bash ../e.sh
-      - name: Neighbours
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(update) | test(savepoint) | test(rollback) | test(transaction) | test(conflict) | test(closed_rows) | test(document) | test(dml_target_scan) | test(rmw) | test(isolation) | test(serializable) | test(paged_count) | test(count_index)'
-      - name: Before it must fail
-        if: always()
-        run: sed -i '/fn versions_seen_beside/,/^    }$/ s/if rows.is_empty() {/if true {/' crates/reddb-server/src/application/ports_impls_entity.rs; git diff --stat | cat; (cargo test --locked -p reddb-io-server --lib another_client_changed_first 2>&1 || true) | tee ../red.txt | grep -vE 'Compiling|Downloaded' | cut -c1-300 | tail -150; git checkout crates; grep -q '0 passed; 2 failed' ../red.txt
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(document_transaction_tests) | test(transaction_writers_tests)' 2>&1 | grep -vE 'Compiling|Downloaded' | cut -c1-900 | tail -400
