@@ -110,6 +110,213 @@ mod tests {
         assert_eq!(of(&[1, 5_000, 1]), [(0, 1), (1, 2), (2, 3)]);
     }
 
+    // Two equal pairs and a different value under the same key must survive.
+    // A set comparison would lose the second (2, 21).
+    const KEPT: [(i64, i64); 6] = [(1, 11), (2, 21), (2, 21), (2, 22), (3, 31), (2000, 41)];
+
+    fn check_pairs(runtime: &RedDBRuntime, expected: &[(i64, i64)], phase: &str) {
+        use reddb_types::Value::Integer;
+        let sql = format!("SELECT id, n FROM t LIMIT {}", expected.len() + 1);
+        let result = runtime
+            .execute_query(&sql)
+            .unwrap_or_else(|e| panic!("{phase}: {e}"));
+        let mut pairs: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| match (row.get("id"), row.get("n")) {
+                (Some(Integer(id)), Some(Integer(n))) => (*id, *n),
+                other => panic!("{phase}: invalid pair {other:?}"),
+            })
+            .collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, expected, "{phase}");
+    }
+
+    fn final_pairs() -> [(i64, i64); 6] {
+        let mut rows = KEPT;
+        rows[4] = (3, 32);
+        rows
+    }
+
+    // The child is the only process with a live peer. Its exit code confirms
+    // both sets of replies, both comparisons and the final replica checkpoint.
+    async fn write_pair(root: &Path, deleted: i64, transaction: bool) {
+        let primary =
+            open(&root.join("primary/data.rdb"), ReplicationConfig::primary()).expect("primary");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let _server =
+            tokio::spawn(async move { server.serve_on(listener).await.expect("serve primary") });
+        let endpoint = format!("http://{address}");
+        let mut config = ReplicationConfig::replica(endpoint.clone());
+        config.poll_interval_ms = 20;
+        let replica = open(&root.join("replica/data.rdb"), config).expect("replica");
+        replica.start_replica_loop(endpoint);
+
+        tokio::task::spawn_blocking(move || {
+            let run = |sql: &str| match primary.execute_query(sql) {
+                Ok(reply) => reply.affected_rows,
+                Err(crate::api::RedDBError::CommitUncertain { lsn, detail }) => {
+                    panic!("uncertain at {lsn}, no retry: {detail}")
+                }
+                Err(e) => panic!("failed without retry: {}: {e}", &sql[..sql.len().min(60)]),
+            };
+            let catch_up = |previous| {
+                primary
+                    .primary_replication()
+                    .expect("replication")
+                    .sync_durable_projections()
+                    .expect("publish acknowledged log records");
+                let head = primary.primary_logical_head_lsn();
+                assert!(
+                    head > previous,
+                    "primary LSN did not advance past {previous}"
+                );
+                replica
+                    .wait_for_lsn(head, Duration::from_secs(20))
+                    .expect("watermark")
+                    .expect("replica reached the acknowledged writes");
+                head
+            };
+            run("CREATE TABLE t (id INTEGER, n INTEGER)");
+            let mut seed = KEPT.to_vec();
+            seed.extend((10..10 + deleted).map(|id| (id, 7 * id + 3)));
+            for batch in seed.chunks(1_000) {
+                let values = batch
+                    .iter()
+                    .map(|(id, n)| format!("({id}, {n})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                assert_eq!(
+                    run(&format!("INSERT INTO t (id, n) VALUES {values}")),
+                    batch.len() as u64
+                );
+            }
+            seed.sort_unstable();
+            check_pairs(&primary, &seed, "primary before delete");
+            let seed_lsn = catch_up(0);
+            check_pairs(&replica, &seed, "replica before delete");
+            replica.checkpoint().expect("checkpoint the old values");
+
+            assert_eq!(run("UPDATE t SET n = 32 WHERE id = 3"), 1);
+            if transaction {
+                run("BEGIN");
+            }
+            assert_eq!(
+                run(&format!(
+                    "DELETE FROM t WHERE id >= 10 AND id < {}",
+                    10 + deleted
+                )),
+                deleted as u64
+            );
+            if transaction {
+                run("COMMIT");
+            }
+            check_pairs(&primary, &final_pairs(), "primary after acknowledgements");
+            let end = catch_up(seed_lsn);
+            replica.stop_replica_loop();
+            check_pairs(&replica, &final_pairs(), "disconnected replica");
+            replica.checkpoint().expect("save the disconnected replica");
+            eprintln!(
+                "acknowledged {} inserts, {deleted} deletes, one update, LSN {end}",
+                seed.len()
+            );
+            // Skip all destructors and shutdown checkpoints.
+            std::process::exit(73);
+        })
+        .await
+        .expect("writer")
+    }
+
+    async fn independent_reopen(test: &str, deleted: i64, transaction: bool) {
+        const CHILD: &str = "REDDB_REPLICA_SAVE_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            return write_pair(Path::new(&root), deleted, transaction).await;
+        }
+        let dir = tempfile::tempdir().expect("test directory");
+        for node in ["primary", "replica"] {
+            std::fs::create_dir(dir.path().join(node)).expect("separate node directory");
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(CHILD, dir.path())
+            .spawn()
+            .expect("start writer");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for poll in 0..=600 {
+            if child.try_wait().expect("writer status").is_some() {
+                break;
+            }
+            if poll == 600 || Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("writer timeout, no recovery evidence");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(child.wait().expect("writer exit").code(), Some(73));
+
+        // Read the replica first, while no primary is open. Neither open
+        // starts replication, recontacts a server or performs a second try.
+        for (node, role) in [
+            ("replica", ReplicationConfig::replica("http://127.0.0.1:1")),
+            ("primary", ReplicationConfig::primary()),
+        ] {
+            let path = dir.path().join(node).join("data.rdb");
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_storage_profile(
+                        StorageDeployPreset::PrimaryReplicaProductionHa.selection(),
+                    )
+                    .expect("profile")
+                    .with_replication(role)
+                    .with_replica_loop_enabled(false)
+                    .with_background_work(false),
+            )
+            .unwrap_or_else(|e| panic!("reopen {node}: {e}"));
+            check_pairs(
+                &runtime,
+                &final_pairs(),
+                &format!("independent {node} reopen"),
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replica_reopens_offline_after_delete() {
+        independent_reopen(
+            "runtime::replica_saves::tests::replica_reopens_offline_after_delete",
+            1,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replica_reopens_offline_after_large_transaction() {
+        // Keep the fixture and its budget fixed if the wave policy changes.
+        assert_eq!(ROWS_PER_WAVE, 1_024);
+        independent_reopen(
+            "runtime::replica_saves::tests::replica_reopens_offline_after_large_transaction",
+            1_025,
+            true,
+        )
+        .await;
+    }
+
     /// The replica gets more changes than a save writes one by one, faster than
     /// it applies them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
