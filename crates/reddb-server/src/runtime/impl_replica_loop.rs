@@ -1,5 +1,7 @@
 #[cfg(not(target_family = "wasm"))]
 use super::impl_primary_replica_file::NewCopyError;
+#[cfg(not(target_family = "wasm"))]
+use super::replica_saves::{waves, SavesOfReplica};
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
@@ -855,6 +857,16 @@ enum StageApplyMsg {
     Shutdown,
 }
 
+/// Adds the end of each of `records`, which follow each other in the stage file.
+#[cfg(not(target_family = "wasm"))]
+fn stage_ends(start: u64, records: &[(u64, Vec<u8>)], ends: &mut Vec<u64>) {
+    let mut end = start;
+    ends.extend(records.iter().map(|(_, record)| {
+        end += super::impl_primary_replica_file::staged_len(record);
+        end
+    }));
+}
+
 #[cfg(not(target_family = "wasm"))]
 struct PipelinedReplicaApplier {
     tx: std::sync::mpsc::SyncSender<StageApplyMsg>,
@@ -871,6 +883,7 @@ impl PipelinedReplicaApplier {
         replica_id: String,
         applier: Arc<parking_lot::Mutex<LogicalChangeApplier>>,
         replayed_wal: Arc<parking_lot::Mutex<Option<ReplicaReplayWatermark>>>,
+        saves: Arc<SavesOfReplica>,
         initial_applied_lsn: u64,
     ) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<StageApplyMsg>(512);
@@ -1048,6 +1061,9 @@ impl PipelinedReplicaApplier {
                                     Vec::new()
                                 }
                             };
+                            // Where each record ends in the stage file.
+                            let mut ends = Vec::with_capacity(raw_records.len());
+                            stage_ends(stage_start_offset, &raw_records, &mut ends);
                             let mut pending_drain = None;
                             let mut saw_shutdown = false;
                             let coalesce_deadline =
@@ -1077,6 +1093,7 @@ impl PipelinedReplicaApplier {
                                         }
                                         match decode_batch(more_decoded, &more_raw) {
                                             Ok(more_changes) => {
+                                                stage_ends(more_start, &more_raw, &mut ends);
                                                 changes.extend(more_changes);
                                                 stage_end_offset = more_end;
                                                 primary_lsn = primary_lsn.max(more_primary);
@@ -1142,6 +1159,9 @@ impl PipelinedReplicaApplier {
                                                 }
                                                 match decode_batch(more_decoded, &more_raw) {
                                                     Ok(more_changes) => {
+                                                        stage_ends(
+                                                            more_start, &more_raw, &mut ends,
+                                                        );
                                                         changes.extend(more_changes);
                                                         stage_end_offset = more_end;
                                                         primary_lsn = primary_lsn.max(more_primary);
@@ -1172,11 +1192,17 @@ impl PipelinedReplicaApplier {
                                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                                 }
                             }
-                            if !failed {
+                            let mut wave_start_offset = stage_start_offset;
+                            for wave in waves(&changes) {
+                                if failed {
+                                    break;
+                                }
+                                let wave_end_offset = ends[wave.end - 1];
+                                saves.before_changes(&runtime);
                                 if let Err(err) = apply_wave(
-                                    &changes,
-                                    stage_start_offset,
-                                    stage_end_offset,
+                                    &changes[wave],
+                                    wave_start_offset,
+                                    wave_end_offset,
                                     primary_lsn,
                                     oldest_available_lsn,
                                     bidi_ack_tx.as_ref(),
@@ -1187,6 +1213,7 @@ impl PipelinedReplicaApplier {
                                     failed = true;
                                     *worker_error.lock() = Some(err);
                                 }
+                                wave_start_offset = wave_end_offset;
                             }
                             if let Some(reply) = pending_drain {
                                 if has_buffered_relay && !failed {
@@ -4016,6 +4043,7 @@ impl RedDBRuntime {
                 ),
             ));
             let health_writer = ReplicaHealthWriter::start(self.clone());
+            let saves = Arc::new(SavesOfReplica::default());
             let stage_wal = if std::env::var(REPLICA_LOOP_CRASH_ENV).is_err() {
                 self.replica_stage_wal_path(&replica_id)
                     .and_then(|path| {
@@ -4032,6 +4060,7 @@ impl RedDBRuntime {
                     replica_id.clone(),
                     Arc::clone(&shared_applier),
                     Arc::clone(&shared_replayed_wal),
+                    Arc::clone(&saves),
                     since_lsn,
                 )
             });
@@ -4413,6 +4442,7 @@ impl RedDBRuntime {
                                                 replica_id.clone(),
                                                 Arc::clone(&shared_applier),
                                                 Arc::clone(&shared_replayed_wal),
+                                                Arc::clone(&saves),
                                                 since_lsn,
                                             );
                                             stage_wal_worker =
@@ -4624,6 +4654,7 @@ impl RedDBRuntime {
                                                 replica_id.clone(),
                                                 Arc::clone(&shared_applier),
                                                 Arc::clone(&shared_replayed_wal),
+                                                Arc::clone(&saves),
                                                 since_lsn,
                                             );
                                             stage_wal_worker =
@@ -5022,6 +5053,11 @@ impl RedDBRuntime {
                             if let Some(result) = relay_files.join_next().await {
                                 result.expect("invariant: replica relay worker must complete");
                             }
+                            let (runtime, saves) = (self.clone(), Arc::clone(&saves));
+                            let _ = tokio::task::spawn_blocking(move || {
+                                saves.before_changes(&runtime);
+                            })
+                            .await;
                         }
                         {
                             let mut replayed_wal = *shared_replayed_wal.lock();

@@ -2497,6 +2497,8 @@ pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
 pub mod repair_secrets;
+#[cfg(not(target_family = "wasm"))]
+mod replica_saves;
 pub(crate) mod request_connection;
 mod room_on_disk;
 mod tree_writer;
