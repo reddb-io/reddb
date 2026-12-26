@@ -18,19 +18,7 @@ pub use execution_admission::{
 pub use overload::{render_pre_auth_overload_problem, render_transaction_overload_problem};
 pub use schema_l2_cache::{SchemaL2CacheStats, SharedSchemaL2Cache, DEFAULT_SCHEMA_L2_MAX_ENTRIES};
 
-/// Largest gRPC message accepted on the way in or produced on the way
-/// out. Bulk inserts ride on this, so it is generous, but it is no longer
-/// 256 MiB: that let one request pin a quarter gigabyte of decoded
-/// protobuf per stream before any handler ran. Override with
-/// `REDDB_GRPC_MAX_MESSAGE_BYTES`; a malformed value keeps the default.
-pub(crate) fn grpc_max_message_bytes() -> usize {
-    const DEFAULT: usize = 32 * 1024 * 1024;
-    std::env::var("REDDB_GRPC_MAX_MESSAGE_BYTES")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT)
-}
+pub(crate) use reddb_wire::grpc_max_message_bytes;
 
 /// Kept free in every WAL stream message for its own fields.
 const WAL_STREAM_ENVELOPE_RESERVE: usize = 64 * 1024;

@@ -25,7 +25,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use parking_lot::{Mutex, RwLock};
-use reddb_grpc_proto::supervisor::red_db_supervisor_client::RedDbSupervisorClient;
 use reddb_grpc_proto::supervisor::{
     ClusterForwardReply, ClusterForwardRequest, ClusterTopologyRange, ClusterTopologyReply,
     ClusterTopologyRequest,
@@ -50,6 +49,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 
 use crate::cluster::live_coordinator::{parse_cluster_peers, ClusterPeerInfo};
+use crate::replication::supervisor::{answer_too_large, is_message_too_large, supervisor_client};
 use ::serde_json::{self, json, Value as JsonValue};
 
 const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
@@ -446,7 +446,7 @@ impl StatelessRouterNode {
                     continue;
                 }
             };
-            let mut client = RedDbSupervisorClient::new(channel);
+            let mut client = supervisor_client(channel);
             let req = self.decorate_outbound(ClusterTopologyRequest {
                 collection: String::new(),
             });
@@ -752,7 +752,7 @@ impl StatelessRouterNode {
                 .peer_channel(&target.grpc_addr)
                 .await
                 .map_err(StatelessRouterError::Unavailable)?;
-            let mut client = RedDbSupervisorClient::new(channel);
+            let mut client = supervisor_client(channel);
             let req = ClusterForwardRequest {
                 sql: sql.to_string(),
                 params_json: params_json.clone(),
@@ -787,6 +787,10 @@ impl StatelessRouterNode {
             .await
             {
                 Ok(Ok(resp)) => resp.into_inner(),
+                // The peer is healthy and would answer the same again.
+                Ok(Err(status)) if is_message_too_large(&status) => {
+                    return Err(StatelessRouterError::Upstream(answer_too_large(&status)));
+                }
                 Ok(Err(status)) => {
                     self.evict_channel(&target.grpc_addr);
                     return Err(StatelessRouterError::Unavailable(format!(
