@@ -253,6 +253,74 @@ fn an_update_finds_a_row_whose_other_change_is_taken_back() {
     );
 }
 
+/// An UPDATE that computes works on the last committed version, also on one that
+/// is newer than the snapshot of its transaction. The transaction then sees its
+/// own version and not the older one too.
+#[test]
+fn a_transaction_sees_a_row_once_that_another_client_changed_first() {
+    let mut wrong = Vec::new();
+    for (method, on_disk) in SETUPS {
+        for documents in [false, true] {
+            for checkpoint in [false, true] {
+                let items = if documents {
+                    Items::start_documents(method, on_disk)
+                } else {
+                    Items::start(method, on_disk)
+                };
+                let mut check = |when: &str, owner: i64| {
+                    for condition in [
+                        "id = 5",
+                        "id + 0 = 5",
+                        "v = 5 AND id < 30",
+                        "id < 6 AND id > 4",
+                    ] {
+                        let found = rows(&items, 1, condition);
+                        if found != [(5, 5, owner)] {
+                            wrong.push(format!(
+                                "{method}, on disk: {on_disk}, documents: {documents}, checkpoint: {checkpoint}, {when}, {condition}: {found:?}, not owner {owner}"
+                            ));
+                        }
+                    }
+                    let count = items
+                        .try_run(1, "SELECT COUNT(*) AS n FROM items WHERE id + 0 = 5")
+                        .expect("count");
+                    let count = format!("{:?}", count.result.records[0].get("n"));
+                    if !count.contains("(1)") {
+                        wrong.push(format!(
+                            "{method}, on disk: {on_disk}, documents: {documents}, checkpoint: {checkpoint}, {when}, COUNT: {count}"
+                        ));
+                    }
+                };
+                items.run(1, "BEGIN");
+                check("at the start", 1);
+                items.run(2, "UPDATE items SET owner = owner + 1 WHERE id = 5");
+                if checkpoint {
+                    items.checkpoint();
+                }
+                check("after the other client", 1);
+                items.run(1, "SAVEPOINT s");
+                let change = "UPDATE items SET owner = owner + 1 WHERE id = 5";
+                assert_eq!(items.run(1, change), 1);
+                check("after its own change", 3);
+                assert_eq!(items.run(1, change), 1);
+                check("after two changes", 4);
+                items.run(1, "ROLLBACK TO SAVEPOINT s");
+                check("after ROLLBACK TO SAVEPOINT", 1);
+                assert_eq!(items.run(1, change), 1);
+                if checkpoint {
+                    items.checkpoint();
+                }
+                check("after another change", 3);
+                let ended = items.try_run(1, "COMMIT");
+                assert!(ended.is_err(), "the other client changed the row first");
+                let _ = items.try_run(1, "ROLLBACK");
+                check("after the end", 2);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Six clients count in the same twelve rows or documents. Every transaction
 /// that committed is counted once, also when two of them wanted the same one.
 /// None is told that there is no such row, also not while another client takes
