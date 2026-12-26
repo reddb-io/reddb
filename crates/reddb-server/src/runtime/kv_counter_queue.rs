@@ -536,7 +536,7 @@ fn replicated_increment_with_limit<const LIMIT: usize>(
     } else {
         let projected = if lsn.is_some() || !pending.is_empty() {
             runtime
-                .recover_transactional_replication()
+                .publish_ready_outboxes_fast()
                 .map_err(|e| e.to_string())
         } else {
             Ok(())

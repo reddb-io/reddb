@@ -124,7 +124,7 @@ impl KvAtomicOps<'_> {
             .remove(&write.entity.id);
         self.runtime.invalidate_result_cache_for_table(collection);
         self.runtime
-            .recover_transactional_replication()
+            .publish_ready_outboxes_fast()
             .map_err(|error| self.runtime.stored_but_not_replicated(error))?;
         Ok(write
             .entry()
