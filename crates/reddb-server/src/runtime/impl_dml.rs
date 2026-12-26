@@ -4488,7 +4488,7 @@ impl RedDBRuntime {
         });
 
         // A generated column changes with the columns that it is made of.
-        let mut changed_columns = row_modified_columns.clone();
+        let mut changed_columns = std::borrow::Cow::Borrowed(&row_modified_columns);
         if row_contract_plan
             .as_ref()
             .is_some_and(|plan| plan.has_expressions)
@@ -4496,7 +4496,8 @@ impl RedDBRuntime {
             if let Some(contract) = self.db().collection_contract_arc(&query.table) {
                 let columns = contract.declared_columns.iter();
                 let generated = columns.filter(|column| column.generated.is_some());
-                changed_columns.extend(generated.map(|column| column.name.clone()));
+                let generated = generated.map(|column| column.name.clone());
+                changed_columns.to_mut().extend(generated);
             }
         }
         let touches_unique_index = self
