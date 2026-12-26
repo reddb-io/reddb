@@ -979,47 +979,144 @@ fn an_explicit_checkpoint_never_defers() {
 
 #[test]
 fn a_basebackup_restores_deferred_rows_and_continues_the_serial_at_the_cut() {
-    fn check(db: &RedDBRuntime, sql: &str, expected: &[(i64, &str)]) {
-        let reply = db
-            .execute_query(sql)
-            .unwrap_or_else(|e| panic!("{sql}: {e}"));
-        if !sql.starts_with("SELECT ") {
-            assert_eq!(reply.affected_rows, 1, "{sql}");
-        }
-        assert_eq!(reply.result.records.len(), expected.len(), "{sql}");
-        for (row, &(id, note)) in reply.result.records.iter().zip(expected) {
-            assert_eq!(
-                row.get("id"),
-                Some(&reddb_types::Value::Integer(id)),
-                "{sql}"
-            );
-            assert_eq!(
-                row.get("note").and_then(reddb_types::Value::as_text),
-                Some(note),
-                "{sql}"
-            );
-        }
+    let dir = tempfile::tempdir().expect("temporary store");
+    let target = dir.path().join("restore").join("data.rdb");
+    let (_source, _) = restore_busy_table(dir.path(), &target);
+    verify_restored_items(&target);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_staged_busy_table_restore_survives_interruption_before_publication() {
+    use reddb_file::layout::{
+        rebootstrap_pending_path, rebootstrap_previous_path, rebootstrap_ready_marker_path,
+    };
+    use std::os::unix::process::ExitStatusExt;
+
+    const CHILD: &str = "REDDB_TEST_BUSY_TABLE_RESTORE_DIR";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let _deadline = Deadline::new("stage busy table", Duration::from_secs(60));
+        let root = Path::new(&root);
+        let pending = rebootstrap_pending_path(&root.join("data.rdb"));
+        let (_source, manifest) = restore_busy_table(root, &pending);
+        manifest
+            .write_to_path(root.join("cut.redbase"))
+            .expect("record staged cut");
+        kill_now();
     }
 
-    let insert = |db: &RedDBRuntime, id: i64, note: &str| {
-        check(
-            db,
-            &format!("INSERT INTO items (note) VALUES ('{note}') RETURNING id, note"),
-            &[(id, note)],
-        );
-    };
+    let _deadline = Deadline::new("interrupted busy table restore", Duration::from_secs(120));
     let dir = tempfile::tempdir().expect("temporary store");
-    let source = open_profile(&dir.path().join("source.rdb"), Profile::Unbounded);
+    let target = dir.path().join("data.rdb");
+    let pending = rebootstrap_pending_path(&target);
+    let marker = rebootstrap_ready_marker_path(&target);
+    let previous = rebootstrap_previous_path(&target);
+    let original = RedDBRuntime::with_options(
+        RedDBOptions::embedded_single_file(&target).expect("original file options"),
+    )
+    .expect("original");
+    original
+        .execute_query("CREATE TABLE items (id SERIAL PRIMARY KEY, note TEXT)")
+        .expect("original table");
+    insert_item(&original, 1, "original");
+    insert_item(&original, 2, "kept");
+    original.flush().expect("persist original");
+    drop(original);
+    let original_rows = [(1, "original"), (2, "kept")];
+    check_item_rows(&reopen_items(&target), ALL_ITEMS, &original_rows);
+
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "storage::unified::store::checkpoint_delta::reader_deferral_tests::a_staged_busy_table_restore_survives_interruption_before_publication",
+            "--nocapture",
+        ])
+        .env(CHILD, dir.path())
+        .output()
+        .expect("stage restore in child");
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "child: {:?}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest = reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(
+        dir.path().join("cut.redbase"),
+    )
+    .expect("child reached the cut");
+    let staged = crate::storage::EmbeddedRdbArtifact::try_open_strict_manifest(&pending)
+        .expect("pending database after interruption");
+    assert!(staged.manifest.snapshot_bytes > 0);
+    assert!(!marker.try_exists().expect("check marker"));
+    check_item_rows(&reopen_items(&target), ALL_ITEMS, &original_rows);
+    assert!(!previous.try_exists().expect("no premature promotion"));
+    assert!(!marker.try_exists().expect("no implicit publication"));
+    assert!(pending.is_file());
+
+    reddb_file::write_rebootstrap_ready_marker(
+        &target,
+        &reddb_file::ReplicaRebootstrapReadyMarker {
+            pending_path: pending.clone(),
+            checkpoint_lsn: manifest.checkpoint_lsn,
+            timeline: manifest.timeline,
+        },
+    )
+    .expect("publish staged restore");
+    verify_restored_items(&target);
+    assert!(previous.is_file());
+    assert!(!pending.try_exists().expect("pending consumed"));
+    assert!(!marker.try_exists().expect("marker consumed"));
+}
+
+const ALL_ITEMS: &str = "SELECT id, note FROM items ORDER BY id";
+const RESTORED_ITEMS: [(i64, &str); 2] = [(1, "changed"), (3, "inside")];
+
+fn check_item_rows(db: &RedDBRuntime, sql: &str, expected: &[(i64, &str)]) {
+    let reply = db
+        .execute_query(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    if !sql.starts_with("SELECT ") {
+        assert_eq!(reply.affected_rows, 1, "{sql}");
+    }
+    assert_eq!(reply.result.records.len(), expected.len(), "{sql}");
+    for (row, &(id, note)) in reply.result.records.iter().zip(expected) {
+        assert_eq!(
+            row.get("id"),
+            Some(&reddb_types::Value::Integer(id)),
+            "{sql}"
+        );
+        assert_eq!(
+            row.get("note").and_then(reddb_types::Value::as_text),
+            Some(note),
+            "{sql}"
+        );
+    }
+}
+
+fn insert_item(db: &RedDBRuntime, id: i64, note: &str) {
+    check_item_rows(
+        db,
+        &format!("INSERT INTO items (note) VALUES ('{note}') RETURNING id, note"),
+        &[(id, note)],
+    );
+}
+
+fn restore_busy_table(
+    root: &Path,
+    target: &Path,
+) -> (RedDBRuntime, reddb_file::PrimaryReplicaBaseBackupManifest) {
+    let source = open_profile(&root.join("source.rdb"), Profile::Unbounded);
     source
         .execute_query("CREATE TABLE items (id SERIAL PRIMARY KEY, note TEXT)")
         .expect("table");
     source
         .execute_query("CREATE INDEX items_note ON items (note)")
         .expect("index");
-    insert(&source, 1, "old");
-    insert(&source, 2, "removed");
+    insert_item(&source, 1, "old");
+    insert_item(&source, 2, "removed");
     source.checkpoint().expect("baseline");
-    check(
+    check_item_rows(
         &source,
         "UPDATE items SET note = 'changed' WHERE id = 1 RETURNING id, note",
         &[(1, "changed")],
@@ -1037,12 +1134,12 @@ fn a_basebackup_restores_deferred_rows_and_continues_the_serial_at_the_cut() {
         .expect("checkpoint")
         .expect("deferral available");
     assert_eq!(deferred, vec!["items".to_string()]);
-    check(
+    check_item_rows(
         &source,
         "DELETE FROM items WHERE id = 2 RETURNING id, note",
         &[(2, "removed")],
     );
-    insert(&source, 3, "inside");
+    insert_item(&source, 3, "inside");
     let manifest = source
         .create_primary_replica_basebackup(64 * 1024)
         .expect("backup")
@@ -1050,39 +1147,49 @@ fn a_basebackup_restores_deferred_rows_and_continues_the_serial_at_the_cut() {
     drop(pin);
     assert!(store.checkpoint_deferred_collections().is_empty());
 
-    let all = "SELECT id, note FROM items ORDER BY id";
-    let boundary = [(1, "changed"), (3, "inside")];
-    insert(&source, 4, "outside");
-    check(&source, all, &[boundary[0], boundary[1], (4, "outside")]);
-    let target = dir.path().join("restore").join("data.rdb");
+    insert_item(&source, 4, "outside");
+    check_item_rows(
+        &source,
+        ALL_ITEMS,
+        &[RESTORED_ITEMS[0], RESTORED_ITEMS[1], (4, "outside")],
+    );
     assert!(!target.try_exists().expect("check fresh destination"));
     let plan = source.primary_replica_file_plan().expect("file plan");
     let cut = source
-        .materialize_primary_replica_basebackup_snapshot(&manifest, plan.basebackup_dir(), &target)
+        .materialize_primary_replica_basebackup_snapshot(&manifest, plan.basebackup_dir(), target)
         .expect("restore");
     assert_eq!(cut, manifest.checkpoint_lsn);
-    let reopen = || {
-        let artifact = crate::storage::EmbeddedRdbArtifact::try_open_strict_manifest(&target)
-            .expect("existing embedded restore");
-        assert!(artifact.manifest.snapshot_bytes > 0);
-        let mut options = RedDBOptions::persistent(&target);
-        options.create_if_missing = false;
-        RedDBRuntime::with_options(options).expect("open restore")
-    };
-    check(&reopen(), all, &boundary);
+    (source, manifest)
+}
 
-    let restored = reopen();
-    check(&restored, all, &boundary);
-    check(
+fn reopen_items(target: &Path) -> RedDBRuntime {
+    let artifact = crate::storage::EmbeddedRdbArtifact::try_open_strict_manifest(target)
+        .expect("existing embedded restore");
+    assert!(artifact.manifest.snapshot_bytes > 0);
+    let mut options = RedDBOptions::persistent(target);
+    options.create_if_missing = false;
+    RedDBRuntime::with_options(options).expect("open restore")
+}
+
+fn verify_restored_items(target: &Path) {
+    check_item_rows(&reopen_items(target), ALL_ITEMS, &RESTORED_ITEMS);
+
+    let restored = reopen_items(target);
+    check_item_rows(&restored, ALL_ITEMS, &RESTORED_ITEMS);
+    check_item_rows(
         &restored,
         "SELECT id, note FROM items WHERE note = 'changed'",
-        &boundary[..1],
+        &RESTORED_ITEMS[..1],
     );
-    check(&restored, "SELECT id, note FROM items WHERE id = 2", &[]);
-    insert(&restored, 4, "restored");
+    check_item_rows(&restored, "SELECT id, note FROM items WHERE id = 2", &[]);
+    insert_item(&restored, 4, "restored");
     restored.flush().expect("persist the new row");
     drop(restored);
-    check(&reopen(), all, &[boundary[0], boundary[1], (4, "restored")]);
+    check_item_rows(
+        &reopen_items(target),
+        ALL_ITEMS,
+        &[RESTORED_ITEMS[0], RESTORED_ITEMS[1], (4, "restored")],
+    );
 }
 
 // ---------------------------------------------------------------------------
