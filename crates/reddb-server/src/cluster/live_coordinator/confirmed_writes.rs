@@ -181,8 +181,10 @@ impl Cluster {
         for (coord, rt) in cluster.coords.iter().zip(&cluster.runtimes) {
             coord.apply_catalog_event(cluster.table.clone());
             let _local = LocalExecGuard::enter();
-            rt.execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
-                .unwrap();
+            rt.execute_query(&format!(
+                "CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"
+            ))
+            .unwrap();
         }
 
         let _ = cluster.sups[0].run_election_round().await;
@@ -1178,6 +1180,147 @@ async fn a_late_heartbeat_under_load_loses_no_confirmed_write() {
     }
     println!("SUM load: {lost} rounds lost rows or ended with different copies");
     assert_eq!(lost, 0);
+}
+
+/// What a row may be at the end: its value, or `None` if it isn't there.
+type History = BTreeMap<i64, Vec<Option<i64>>>;
+
+/// One client that inserts, changes and deletes rows which nobody else writes,
+/// until `stop`. After an error it leaves the row alone: the statement may
+/// have run or not.
+fn change_rows(coord: &Arc<LiveClusterCoordinator>, client: i64, stop: &AtomicBool) -> History {
+    let run = |sql: String| {
+        coord
+            .intercept_query(&sql, &[], Some(CommitPolicy::Quorum), 0, false)
+            .map(|result| result.expect("a cluster statement").affected_rows)
+    };
+    let mut history = History::new();
+    for id in (client..).step_by(8) {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        // The new row, the row before it, and the one before that.
+        let insert = format!("INSERT INTO {TABLE} (id, value) VALUES ({id}, 0)");
+        let mut steps = vec![(id, Some(0), insert)];
+        for back in 1..=3 {
+            let (id, value) = (id - 8 * back, back);
+            let update = format!("UPDATE {TABLE} SET value = {value} WHERE id = {id}");
+            steps.push((id, Some(value), update));
+        }
+        if id / 8 % 2 == 0 {
+            let id = id - 8 * 4;
+            steps.push((id, None, format!("DELETE FROM {TABLE} WHERE id = {id}")));
+        }
+        for (id, state, sql) in steps {
+            let is_new = state == Some(0);
+            let before = match history.get(&id).map(Vec::as_slice) {
+                None if is_new => None,
+                Some([Some(value)]) => Some(*value),
+                _ => continue,
+            };
+            let states = match run(sql) {
+                Ok(1) => vec![state],
+                // The row was confirmed, and is not there any more.
+                Ok(rows) => panic!("{rows} rows changed: row {id} had {before:?}"),
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    vec![before, state]
+                }
+            };
+            history.insert(id, states);
+        }
+    }
+    history
+}
+
+/// The owner is replaced while clients insert, change and delete rows, and its
+/// last statements reached no copy. It lives on as a copy: every node ends
+/// with what the clients saw confirmed, also for an `UPDATE` or a `DELETE`
+/// that the former owner has alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_owner_keeps_and_undoes_changes_as_the_clients_saw_them() {
+    let (mut bad, mut undone) = (0, 0);
+    for round in 1..=rounds() {
+        let cluster = Cluster::start().await;
+        cluster.start_loops();
+        let stop = Arc::new(AtomicBool::new(false));
+        let clients: Vec<_> = (1..=8)
+            .map(|client| {
+                let (coord, stop) = (Arc::clone(&cluster.coords[2]), Arc::clone(&stop));
+                tokio::task::spawn_blocking(move || change_rows(&coord, client, &stop))
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        cluster.heartbeats.hold();
+        cluster.writes.hold();
+        cluster.other_writes.hold();
+        let held = Instant::now();
+        let longest = Duration::from_millis(Times::from_env().failover_ms + 10_000);
+        while cluster.owner().1 == 1 && held.elapsed() < longest {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rows = |node: usize| -> BTreeMap<i64, i64> {
+            let _local = LocalExecGuard::enter();
+            let sql = format!("SELECT id, value FROM {TABLE}");
+            let answer = cluster.runtimes[node].execute_query(&sql).unwrap();
+            let records = answer.result.records.iter();
+            records
+                .map(|record| match (record.get("id"), record.get("value")) {
+                    (Some(Value::Integer(id)), Some(Value::Integer(value))) => (*id, *value),
+                    other => panic!("unexpected row: {other:?}"),
+                })
+                .collect()
+        };
+        let (former, new) = (rows(2), rows(1));
+        let alone = former.iter().filter(|(id, v)| new.get(id) != Some(v));
+        let alone = alone.count() + new.keys().filter(|id| !former.contains_key(id)).count();
+        let (owner, epoch) = cluster.owner();
+        cluster.heartbeats.release();
+        cluster.writes.release();
+        cluster.other_writes.release();
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        stop.store(true, Ordering::Release);
+        let mut history = History::new();
+        for client in clients {
+            history.extend(client.await.unwrap());
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut quiet = 0;
+        while quiet < 5 && Instant::now() < deadline {
+            let first = rows(0);
+            quiet = if rows(1) == first && rows(2) == first {
+                quiet + 1
+            } else {
+                0
+            };
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let wrong: [Vec<_>; 3] = std::array::from_fn(|node| {
+            let rows = rows(node);
+            let is_wrong =
+                |(id, states): &(&i64, &Vec<_>)| !states.contains(&rows.get(id).copied());
+            let wrong = history.iter().filter(is_wrong);
+            wrong
+                .map(|(id, states)| (*id, states.clone(), rows.get(id).copied()))
+                .collect()
+        });
+        let open = history.values().filter(|states| states.len() > 1).count();
+        println!(
+            "ROUND {round} changes owner={owner} epoch={epoch} rows={} not_confirmed={open} \
+             other_rows_at_the_former_owner={alone} equal={} wrong={wrong:?}",
+            history.len(),
+            quiet == 5,
+        );
+        assert!(epoch > 1, "nobody took over");
+        undone += alone;
+        bad += usize::from(quiet < 5 || wrong.iter().any(|rows| !rows.is_empty()));
+        cluster.stop().await;
+    }
+    println!("SUM changes: {bad} rounds ended with other rows than the clients saw");
+    assert_eq!(bad, 0);
+    // One round in ten has nothing to undo.
+    assert!(undone > 0 || rounds() < 5, "no former owner had rows alone");
 }
 
 /// The owner dies under load, and its last writes reached only `n2`. The two
