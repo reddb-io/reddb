@@ -4010,7 +4010,9 @@ where
     // The first cell tells it for a declared column of a table. In a short
     // answer the others cost less than to find out which columns those are.
     let declared = if result.records.len() > 64 {
-        super::returning::declared_labels(catalog.0, &response.query)
+        execute_with_pg_auth_context(catalog.1, || {
+            super::returning::declared_labels(catalog.0, &response.query)
+        })
     } else {
         Vec::new()
     };
@@ -6854,14 +6856,15 @@ mod tests {
         }
     }
 
-    /// B-1185: psycopg2 refused the whole answer, because the first value was a
-    /// whole number and the next one 5.5.
     #[tokio::test]
     async fn a_field_with_several_kinds_of_values_gets_a_type_for_all_of_them() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         for sql in [
             "CREATE DOCUMENT d",
-            "INSERT INTO d DOCUMENT VALUES              ({\"k\": 1, \"n\": 5, \"t\": 5, \"b\": true, \"w\": 1, \"f\": 1.5}),              ({\"k\": 2, \"n\": null, \"t\": 5.5, \"b\": 1, \"w\": 2, \"f\": 2.5}),              ({\"k\": 3, \"n\": 5.5, \"t\": \"five\", \"b\": false, \"w\": null, \"f\": 3.5})",
+            r#"INSERT INTO d DOCUMENT VALUES
+                ({"k": 1, "n": 5, "t": 5, "b": true, "w": 1, "f": 1.5}),
+                ({"k": 2, "n": null, "t": 5.5, "b": 1, "w": 2, "f": 2.5}),
+                ({"k": 3, "n": 5.5, "t": "five", "b": false, "w": null, "f": 3.5})"#,
             "CREATE TABLE r (k INTEGER, n FLOAT, w BIGINT)",
             "INSERT INTO r (k, n, w) VALUES (1, 5, 1), (2, 5.5, NULL)",
         ] {
@@ -6878,6 +6881,10 @@ mod tests {
                     ("w", PgOid::Int8),
                     ("f", PgOid::Float8),
                 ],
+            ),
+            (
+                "SELECT n, t FROM d ORDER BY k DESC",
+                vec![("n", PgOid::Numeric), ("t", PgOid::Text)],
             ),
             (
                 "SELECT k, n FROM d WHERE k > 2",
@@ -6909,6 +6916,37 @@ mod tests {
         );
         assert_eq!(declared("SELECT k AS a, n + 1 AS a FROM r"), [""; 0]);
         assert_eq!(declared("SELECT k, n FROM d"), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_late_decimal_in_a_document_column_preserves_every_digit() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        runtime.execute_query("CREATE DOCUMENT d").unwrap();
+        let mut rows = (0..65)
+            .map(|k| format!(r#"({{"k":{k},"n":5}})"#))
+            .collect::<Vec<_>>();
+        rows.push(r#"({"k":65,"n":18446744073709551615})"#.into());
+        runtime
+            .execute_query(&format!("INSERT INTO d DOCUMENT VALUES {}", rows.join(",")))
+            .unwrap();
+        let result = runtime.execute_query("SELECT n FROM d ORDER BY k").unwrap();
+        let mut out = Vec::new();
+        emit_success_result(&mut out, (&runtime, None), &result)
+            .await
+            .unwrap();
+        let frames = decode_frames(&out);
+        let columns = decode_row_description(frames[0].1);
+        assert_eq!(columns, [("n".to_string(), PgOid::Numeric.as_u32())]);
+        let data = frames
+            .iter()
+            .filter(|frame| frame.0 == b'D')
+            .collect::<Vec<_>>();
+        assert_eq!(data.len(), 66);
+        assert_eq!(decode_data_row(data[0].1)[0].as_deref(), Some(&b"5"[..]));
+        assert_eq!(
+            decode_data_row(data[65].1)[0].as_deref(),
+            Some(&b"18446744073709551615"[..])
+        );
     }
 
     #[tokio::test]
