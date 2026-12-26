@@ -31,20 +31,22 @@ impl Case {
 }
 
 const ROWS: i64 = 5000;
+const MAX_PASSES: usize = 2;
 const TABLE: &str = "kept";
 const NODES: [&str; 3] = ["n1", "n2", "n3"];
 
-// The parent owns the directory across process exit. No background elections,
-// repair loop, proxy links or fixture writes on reopen.
+// The parent owns the directory across process exit. Inspect the reopened
+// stores before serving gRPC, which also starts the supervisor loops.
 struct Cluster {
     runtimes: Vec<RedDBRuntime>,
     coords: Vec<Arc<LiveClusterCoordinator>>,
     sups: Vec<Arc<SupervisorNode>>,
+    pending: Vec<(RedDBGrpcServer, std::net::TcpListener)>,
     servers: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Cluster {
-    fn open(root: &Path, policy: CommitPolicy) -> Self {
+    fn open(root: &Path, policy: CommitPolicy, background_repair: bool) -> Self {
         let listeners = NODES.map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         let urls = listeners
             .each_ref()
@@ -53,6 +55,7 @@ impl Cluster {
             runtimes: Vec::new(),
             coords: Vec::new(),
             sups: Vec::new(),
+            pending: Vec::new(),
             servers: Vec::new(),
         };
         for (i, listener) in listeners.into_iter().enumerate() {
@@ -68,6 +71,7 @@ impl Cluster {
                 .zip(&urls)
                 .map(|(&id, url)| ClusterPeerInfo::data(id, url, "", ""))
                 .collect();
+            let heartbeat_ms = if background_repair { 100 } else { 3_600_000 };
             let sup_cfg = SupervisorConfig::from_failover_profile(
                 NODES[i],
                 &urls[i],
@@ -78,11 +82,19 @@ impl Cluster {
                 FailoverProfile::AGGRESSIVE,
             )
             .with_mode(SupervisorMode::ShardedCluster)
-            .with_timings(3_600_000, 3_600_000, 60, 15_000, 2_500);
+            .with_timings(heartbeat_ms, 3_600_000, 60, 15_000, 2_500);
             let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
             let cfg = ClusterConfig::new("fragment-restart", NODES[i], &urls[i], "", "", peers)
                 .with_default_commit_policy(policy);
             let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+            // n1 is the bootstrap leader. Only its two ordinary passes may
+            // do work, even if the first transfer fails or the test stalls.
+            let passes = if background_repair && i == 0 {
+                MAX_PASSES
+            } else {
+                0
+            };
+            *coord.repair_slots.pass_budget.lock() = Some(passes);
             coord
                 .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
                 .unwrap();
@@ -98,14 +110,21 @@ impl Cluster {
                 })),
             )
             .with_supervisor(Arc::clone(&sup));
-            cluster.servers.push(tokio::spawn(async move {
-                server.serve_on(listener).await.unwrap();
-            }));
+            cluster.pending.push((server, listener));
             cluster.runtimes.push(rt);
             cluster.coords.push(coord);
             cluster.sups.push(sup);
         }
         cluster
+    }
+
+    fn start_servers(&mut self) {
+        // Schedule the bootstrap leader last. All sockets are already bound.
+        while let Some((server, listener)) = self.pending.pop() {
+            self.servers.push(tokio::spawn(async move {
+                server.serve_on(listener).await.unwrap();
+            }));
+        }
     }
 
     fn placement() -> ClusterCatalogEvent {
@@ -219,7 +238,8 @@ async fn write_once(root: &Path, case: Case) {
     std::fs::File::create_new(root.join("attempt")).expect("never replay an uncertain INSERT");
     let cut = case != Case::Complete;
     let policy = case.policy();
-    let cluster = Cluster::open(root, policy);
+    let mut cluster = Cluster::open(root, policy, false);
+    cluster.start_servers();
     for rt in &cluster.runtimes {
         let _local = LocalExecGuard::enter();
         rt.execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY, v INT)"))
@@ -439,7 +459,7 @@ async fn run_cases(cases: &[Case], test_name: &str) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let reply = std::fs::read_to_string(dir.path().join("reply")).unwrap();
-        let cluster = Cluster::open(dir.path(), case.policy());
+        let mut cluster = Cluster::open(dir.path(), case.policy(), case == Case::QuorumCrash);
         cluster.check_placement();
         // No repair yet. A failed delivery cannot publish even a prefix.
         check_rows(&cluster, cut, &format!("reopened {reply}"));
@@ -454,33 +474,29 @@ async fn run_cases(cases: &[Case], test_name: &str) {
                 0,
                 "incomplete batch advanced durable position"
             );
-            assert!(cluster.coords[TARGET].range_install_incomplete(TABLE, 1));
-            cluster.elect().await;
-            // Drive the same health decision as the supervisor. No explicit
-            // backfill and no SQL retry, including on failure. Observe the
-            // first converged state after at most two eligible passes.
+            assert!(cluster.coords[..2]
+                .iter()
+                .all(|c| c.range_install_incomplete(TABLE, 1)));
+            cluster.start_servers();
+            // No election, heartbeat, health call or backfill from the test.
+            // Poll only in-memory state. Scan each copy once at the end.
             let leader = &cluster.coords[0];
-            let mut delay = Duration::from_millis(leader.config().repair_after_ms().max(250))
-                .saturating_sub(leader.booted_at.elapsed());
-            for _ in 0..2 {
-                tokio::time::sleep(delay).await;
-                cluster.sups[0].broadcast_heartbeat_once().await;
-                tokio::time::timeout(Duration::from_secs(20), leader.reconcile_cluster_health())
-                    .await
-                    .expect("leader health pass timed out");
-                if cluster.coords[..2]
+            tokio::time::timeout(Duration::from_secs(40), async {
+                while cluster.coords[..2]
                     .iter()
-                    .all(|c| !c.range_install_incomplete(TABLE, 1))
+                    .any(|c| c.range_install_incomplete(TABLE, 1))
+                    || leader.reconcile_in_progress.load(Ordering::Acquire)
                 {
-                    break;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                delay = Duration::from_millis(251);
-            }
-            check_rows(
-                &cluster,
-                false,
-                &format!("after health reconciliation {reply}"),
-            );
+            })
+            .await
+            .expect("background supervisor did not restore both mirrors within two passes");
+            let passes = MAX_PASSES - leader.repair_slots.pass_budget.lock().unwrap();
+            assert_eq!(passes, MAX_PASSES);
+            assert_eq!(leader.healed_ranges_total(), passes as u64);
+            eprintln!("background supervisor passes={passes}");
+            check_rows(&cluster, false, &format!("after background repair {reply}"));
             assert!(
                 cluster.coords[..2]
                     .iter()
@@ -491,6 +507,7 @@ async fn run_cases(cases: &[Case], test_name: &str) {
         }
         // Both returning mirrors must be verified. Only the owner can
         // supply the missing batch. Never resubmit an uncertain INSERT.
+        cluster.start_servers();
         cluster.elect().await;
         let owner = &cluster.coords[2];
         for (i, &id) in NODES[..2].iter().enumerate() {

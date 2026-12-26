@@ -9,6 +9,9 @@ use tokio::sync::oneshot;
 pub(super) struct RepairSlots {
     last_pass: Mutex<(u64, BTreeSet<String>)>,
     handoff: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
+    // Bound work even when a background repair fails and the next tick retries.
+    #[cfg(test)]
+    pub(super) pass_budget: Mutex<Option<usize>>,
 }
 
 impl RepairSlots {
@@ -17,6 +20,10 @@ impl RepairSlots {
         // A returning data member can repair quorum immediately. The
         // per-mirror stall deadline and the active-pass guard still apply.
         if now_ms.saturating_sub(last.0) < 250 && last.1 == *live {
+            return false;
+        }
+        #[cfg(test)]
+        if *self.pass_budget.lock() == Some(0) {
             return false;
         }
         last.0 = now_ms;
@@ -33,6 +40,10 @@ impl RepairSlots {
         urgent: impl Fn(&T) -> bool,
         transfer: impl Fn(T) -> F,
     ) {
+        #[cfg(test)]
+        if let Some(remaining) = self.pass_budget.lock().as_mut() {
+            *remaining -= usize::from(!repairs.is_empty());
+        }
         let queue = Mutex::new(repairs);
         let (queue, urgent, transfer) = (&queue, &urgent, &transfer);
         let worker = |urgent_only: bool| async move {
