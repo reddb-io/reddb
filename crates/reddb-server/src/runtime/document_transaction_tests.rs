@@ -312,7 +312,7 @@ fn a_transaction_sees_a_row_once_that_another_client_changed_first() {
                 }
                 check("after another change", 3);
                 refused(&items);
-                check("after the end", 2);
+                check("after the end", 3);
             }
         }
     }
@@ -421,7 +421,7 @@ fn every_statement_counts_a_row_once_that_another_client_changed_first() {
                 let answer = items
                     .try_run(1, change)
                     .unwrap_or_else(|error| panic!("{setup}: {error}"));
-                assert_eq!(answer.affected_rows, 1, "{setup}");
+                assert_eq!(answer.affected_rows, 1, "the first change: {setup}");
                 if change.contains("RETURNING") {
                     let returned: Vec<_> = answer
                         .result
@@ -437,11 +437,34 @@ fn every_statement_counts_a_row_once_that_another_client_changed_first() {
                 counts("after its own change", owner);
                 if let Some(owner) = owner {
                     let again = "UPDATE items SET owner = owner + 1 WHERE id = 5";
-                    assert_eq!(items.run(1, again), 1, "{setup}");
+                    assert_eq!(items.run(1, again), 1, "a second change: {setup}");
                     counts("after a second change", Some(owner + 1));
+                    let again = "UPDATE items SET owner = owner + 1 WHERE id + 0 = 5 AND v = 5";
+                    assert_eq!(items.run(1, again), 1, "a third change: {setup}");
+                    counts("after a third change", Some(owner + 2));
+                    // What only the version of the other client satisfies.
+                    let other = "UPDATE items SET owner = owner + 1 WHERE id = 5 AND owner = 2";
+                    assert_eq!(items.run(1, other), 0, "the other version: {setup}");
+                    counts("after no change", Some(owner + 2));
+                    if !documents {
+                        let upsert = "INSERT INTO items (id, v, owner) VALUES (5, 5, 1) \
+                                      ON CONFLICT (id) DO UPDATE SET owner = items.owner + 1";
+                        assert_eq!(items.run(1, upsert), 1, "ON CONFLICT: {setup}");
+                        counts("after ON CONFLICT", Some(owner + 3));
+                    }
+                } else {
+                    for condition in ["id = 5", "id + 0 = 5"] {
+                        let gone = format!("UPDATE items SET owner = owner + 1 WHERE {condition}");
+                        assert_eq!(
+                            items.run(1, &gone),
+                            0,
+                            "a deleted row, {condition}: {setup}"
+                        );
+                    }
+                    counts("after an UPDATE of the deleted row", None);
                 }
                 let deleted = items.run(1, "DELETE FROM items WHERE id = 5");
-                assert_eq!(deleted, u64::from(owner.is_some()), "{setup}");
+                assert_eq!(deleted, u64::from(owner.is_some()), "a DELETE: {setup}");
                 counts("after a DELETE", None);
                 refused(&items);
             }

@@ -31,6 +31,20 @@ pub(super) struct DmlTargetScan<'a> {
     declared_table: bool,
     side_values: super::side_values::SideValues,
     stored: super::record_search::StoredRows,
+    changes: Option<TransactionChanges>,
+}
+
+/// What an open transaction changed itself, for an `UPDATE` that chooses its
+/// rows from what is committed now.
+///
+/// The transaction can have changed or deleted a row as its snapshot shows it,
+/// although another client had already stored a newer version. That one is
+/// committed too, but for this transaction the row is what it made of it.
+struct TransactionChanges {
+    /// What the transaction sees without the refresh.
+    context: super::impl_core::SnapshotContext,
+    /// Looked up at the first version that the transaction does not see.
+    rows: std::cell::OnceCell<std::collections::HashSet<EntityId>>,
 }
 
 fn dml_filter_can_retry(filter: &Filter) -> bool {
@@ -135,6 +149,7 @@ impl<'a> DmlTargetScan<'a> {
             declared_table: false,
             side_values: Default::default(),
             stored: super::record_search::StoredRows::of(&runtime.db(), table),
+            changes: None,
         }
     }
 
@@ -162,6 +177,7 @@ impl<'a> DmlTargetScan<'a> {
                 }),
             side_values: Default::default(),
             stored: super::record_search::StoredRows::of(&runtime.db(), table),
+            changes: None,
         }
     }
 
@@ -177,6 +193,41 @@ impl<'a> DmlTargetScan<'a> {
         self.live_table_rows = crate::runtime::impl_core::capture_current_snapshot()
             .is_none_or(|context| context.branch.is_none());
         self
+    }
+
+    /// The rows are chosen from what is committed now, and not from `context`,
+    /// the view of the open transaction.
+    pub(super) fn with_changes_of_transaction(
+        mut self,
+        context: super::impl_core::SnapshotContext,
+    ) -> Self {
+        self.changes = Some(TransactionChanges {
+            context,
+            rows: std::cell::OnceCell::new(),
+        });
+        self
+    }
+
+    /// Whether another client stored `entity`, and the open transaction has its
+    /// own version of the row or deleted it.
+    fn changed_by_transaction(&self, entity: &crate::storage::UnifiedEntity) -> bool {
+        let Some(changes) = &self.changes else {
+            return false;
+        };
+        if changes.context.own_xids.contains(&entity.xmin)
+            || changes.context.snapshot.sees(entity.xmin, 0)
+        {
+            return false;
+        }
+        changes
+            .rows
+            .get_or_init(|| {
+                self.runtime.rows_changed_by_transaction(
+                    crate::runtime::impl_core::current_connection_id(),
+                    self.table,
+                )
+            })
+            .contains(&entity.logical_id())
     }
 
     /// Walk the source collection, apply the (compiled) WHERE clause,
@@ -236,7 +287,11 @@ impl<'a> DmlTargetScan<'a> {
                         .try_resolve_logical_id(&store, self.table, logical_id)?
                 };
                 if let Some(entity) = entity {
-                    return self.target_ids_from_entities([entity], compiled_filter.as_ref());
+                    if !self.changed_by_transaction(&entity) {
+                        return self.target_ids_from_entities([entity], compiled_filter.as_ref());
+                    }
+                    // The version of the transaction itself is another one.
+                    return self.target_ids_from_versions(logical_id, compiled_filter.as_ref());
                 }
                 // Non-table-row entities (e.g. vectors) carry their
                 // physical id as their identity and are invisible to the
@@ -635,15 +690,24 @@ impl<'a> DmlTargetScan<'a> {
         if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
             return Ok(Some(ids));
         }
-        if let Some(ids) =
-            query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)?
-        {
-            return Ok(Some(ids));
+        if !equals_number_or_text(filter) {
+            return query_exec::try_sorted_index_lookup(filter, self.table, index_store, None);
         }
         // HASH-only index on a schemaless JSON numeric field: probe both
         // exact integer and f64 encodings so `WHERE score = 10` matches
         // both `10` and `10.0` documents without a full scan (`B-41`).
-        self.document_numeric_hash_eq_lookup(filter, index_store)
+        if let Some(ids) = self.document_numeric_hash_eq_lookup(filter, index_store)? {
+            return Ok(Some(ids));
+        }
+        // An index in memory names only the number 5 for `n = 5`, and not the
+        // text. Another condition of an `AND` can still answer.
+        let Filter::And(left, right) = filter else {
+            return Ok(None);
+        };
+        match self.lookup_document_index(left)? {
+            Some(ids) => Ok(Some(ids)),
+            None => self.lookup_document_index(right),
+        }
     }
 
     /// `column IN (...)`, alone or as one of the conditions of an `AND`, through
@@ -700,6 +764,12 @@ impl<'a> DmlTargetScan<'a> {
         filter: &Filter,
         index_store: &super::index_store::IndexStore,
     ) -> RedDBResult<Option<HashCandidates>> {
+        if let Filter::And(left, right) = filter {
+            return match self.document_numeric_hash_eq_lookup(left, index_store)? {
+                Some(ids) => Ok(Some(ids)),
+                None => self.document_numeric_hash_eq_lookup(right, index_store),
+            };
+        }
         let Some((column, value)) = extract_document_numeric_eq(filter) else {
             return Ok(None);
         };
@@ -950,6 +1020,24 @@ impl<'a> DmlTargetScan<'a> {
         Ok(ids)
     }
 
+    /// Like `target_ids_from_entities`, for every version of one row.
+    fn target_ids_from_versions(
+        &self,
+        row: EntityId,
+        compiled_filter: Option<&query_exec::CompiledEntityFilter>,
+    ) -> RedDBResult<Vec<EntityId>> {
+        let mut versions = Vec::new();
+        self.runtime.db().store().try_for_each_version_of_rows(
+            self.table,
+            |other| other == row,
+            |version| {
+                versions.push(version.clone());
+                true
+            },
+        )?;
+        self.target_ids_from_entities(versions, compiled_filter)
+    }
+
     fn target_ids_from_entities<I>(
         &self,
         entities: I,
@@ -982,6 +1070,9 @@ impl<'a> DmlTargetScan<'a> {
         if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
             return false;
         }
+        if self.changed_by_transaction(entity) {
+            return false;
+        }
         if matches!(entity.kind, EntityKind::TableRow { .. }) {
             if self.live_table_rows {
                 return entity.xmax == 0;
@@ -1003,7 +1094,9 @@ impl<'a> DmlTargetScan<'a> {
         snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
         entity: &crate::storage::UnifiedEntity,
     ) -> bool {
-        if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
+        if crate::runtime::ai::moderation::entity_moderation_hidden(entity)
+            || self.changed_by_transaction(entity)
+        {
             return false;
         }
         if self.live_table_rows && matches!(entity.kind, EntityKind::TableRow { .. }) {
@@ -1134,6 +1227,22 @@ fn row_value_is_documentish(value: &Value) -> bool {
 fn text_parses_finite_number(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// Whether a condition in `filter` is an equality that a number and a text can
+/// both satisfy: a document can hold `5` and `'5'`.
+fn equals_number_or_text(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(left, right) | Filter::Or(left, right) => {
+            equals_number_or_text(left) || equals_number_or_text(right)
+        }
+        Filter::Not(inner) => equals_number_or_text(inner),
+        Filter::Compare {
+            op: CompareOp::Eq, ..
+        }
+        | Filter::In { .. } => !document_hash_key_is_exact(filter),
+        _ => false,
+    }
 }
 
 fn document_hash_key_is_exact(filter: &Filter) -> bool {

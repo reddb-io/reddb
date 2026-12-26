@@ -3779,6 +3779,9 @@ impl RedDBRuntime {
                             serializable_reader: None,
                         }
                     });
+                if self.current_xid().is_some() && ctx.branch.is_none() {
+                    target_scan = target_scan.with_changes_of_transaction(ctx.clone());
+                }
                 // A writer of this table still in flight would be hidden from
                 // the fresh snapshot and force a scan for the targets. It takes
                 // milliseconds; the scan takes far longer.

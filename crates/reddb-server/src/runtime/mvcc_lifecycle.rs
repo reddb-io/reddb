@@ -907,6 +907,25 @@ impl RedDBRuntime {
             ));
     }
 
+    /// The rows of `table` that the open transaction of `conn_id` changed or
+    /// deleted, without what a savepoint took back.
+    pub(crate) fn rows_changed_by_transaction(
+        &self,
+        conn_id: u64,
+        table: &str,
+    ) -> HashSet<crate::storage::EntityId> {
+        let mut rows = HashSet::new();
+        if let Some(updates) = self.inner.pending_versioned_updates.read().get(&conn_id) {
+            let updates = updates.iter().filter(|update| update.0 == table);
+            rows.extend(updates.map(|(.., replaced)| replaced.row));
+        }
+        if let Some(deleted) = self.inner.pending_tombstones.read().get(&conn_id) {
+            let deleted = deleted.iter().filter(|deleted| deleted.0 == table);
+            rows.extend(deleted.map(|(.., replaced)| replaced.row));
+        }
+        rows
+    }
+
     pub(crate) fn record_pending_versioned_update(
         &self,
         conn_id: u64,
