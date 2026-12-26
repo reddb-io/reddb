@@ -1844,17 +1844,31 @@ async fn the_first_server_does_not_lead_after_the_loss_of_its_files() {
     assert_eq!(bad, 0);
 }
 
-/// Wait until one of the running nodes leads after all it knows. The place in
-/// the list, or none after that time.
-async fn wait_for_a_leader(cluster: &Cluster, decisions: usize, time: Duration) -> Option<usize> {
+async fn wait_for_a_leader(
+    cluster: &Cluster,
+    decisions: &[reddb_file::DurableControlPlaneEntry],
+    time: Duration,
+) -> Option<usize> {
     let start = Instant::now();
     while start.elapsed() < time {
         for (i, sup) in cluster.sups.iter().enumerate() {
             // The first node leads for a moment, until it hears that others
             // know more. It has written nothing then.
             if sup.is_control_leader() && !matches!(sup.control_log().last_index(), Ok(0)) {
-                let known = sup.control_log_entries().unwrap().1.len();
-                assert_eq!(known, decisions, "{} leads without a decision", NODES[i]);
+                let (committed, known) = sup.control_log_entries().unwrap();
+                assert!(
+                    known.starts_with(decisions),
+                    "{} leads without the original decisions: {known:?}",
+                    NODES[i]
+                );
+                assert!(
+                    known[decisions.len()..].iter().any(|entry| {
+                        entry.kind == DurableControlPlaneKind::LeaderConfiguration
+                            && entry.index <= committed
+                    }),
+                    "{} leads without a committed election record: {committed}, {known:?}",
+                    NODES[i]
+                );
                 return Some(i);
             }
         }
@@ -1883,19 +1897,20 @@ async fn a_server_without_its_files_gives_no_majority() {
     let known =
         |cluster: &Cluster, i: usize| cluster.sups[i].control_log_entries().unwrap().1.len();
     assert_eq!((known(&cluster, 0), known(&cluster, 1)), (2, 2));
+    let decisions = cluster.sups[1].control_log_entries().unwrap().1;
     cluster.stop_nodes(&[0, 1]).await;
     cluster.change_disk(0, None);
 
     cluster.start_stopped(&[0, 1]).await;
     assert_eq!((known(&cluster, 0), known(&cluster, 1)), (0, 1));
     cluster.start_loops();
-    let leader = wait_for_a_leader(&cluster, 2, Duration::from_secs(5)).await;
+    let leader = wait_for_a_leader(&cluster, &decisions, Duration::from_secs(5)).await;
     assert_eq!(leader, None);
 
     cluster.start_stopped(&[2]).await;
     cluster.sups[2].start_background_loop(&tokio::runtime::Handle::current());
     let back = Instant::now();
-    let leader = wait_for_a_leader(&cluster, 2, Duration::from_secs(20)).await;
+    let leader = wait_for_a_leader(&cluster, &decisions, Duration::from_secs(20)).await;
     println!("RUN all three: {leader:?} leads after {:?}", back.elapsed());
     assert!(leader.is_some(), "no leader with all three");
     cluster.stop().await;
@@ -1906,12 +1921,14 @@ async fn a_server_without_its_files_gives_no_majority() {
 async fn of_two_servers_the_one_with_its_files_leads() {
     let mut cluster = Cluster::start_with(None, &["n1"], Some(2)).await;
     cluster.log_the_table().await;
+    let decisions = cluster.sups[1].control_log_entries().unwrap().1;
+    assert_eq!(decisions.len(), 1);
     cluster.stop_nodes(&[0, 1]).await;
     cluster.change_disk(0, None);
     cluster.start_stopped(&[0, 1]).await;
     cluster.start_loops();
     let back = Instant::now();
-    let leader = wait_for_a_leader(&cluster, 1, Duration::from_secs(20)).await;
+    let leader = wait_for_a_leader(&cluster, &decisions, Duration::from_secs(20)).await;
     println!("RUN two: {leader:?} leads after {:?}", back.elapsed());
     assert!(leader.is_some(), "no leader with both");
     cluster.stop().await;
