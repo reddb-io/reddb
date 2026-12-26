@@ -1,5 +1,13 @@
 use super::{RedDBError, RedDBOptions, RedDBRuntime};
+use reddb_types::Value;
 use std::time::{Duration, Instant};
+
+pub(super) fn integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(n) => Some(*n),
+        _ => None,
+    }
+}
 
 #[derive(Default, Debug)]
 pub(super) struct Replies {

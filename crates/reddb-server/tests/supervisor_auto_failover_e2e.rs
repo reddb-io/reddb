@@ -1000,23 +1000,19 @@ async fn writes_beside_planned_changes_of_the_primary() {
         if stored.is_empty() || replies.incomplete() {
             faults.push(format!("client {client} incomplete: {replies:?}"));
         }
-        expected.push((*client, *updates));
-        expected.extend(stored.iter().map(|&id| (id, 1)));
+        expected.push((Some(*client), Some(*updates)));
+        expected.extend(stored.iter().map(|&id| (Some(id), Some(1))));
     }
     expected.sort_unstable();
     let table = |node: &RedDBRuntime| {
         let answer = node.execute_query("SELECT id, n FROM moved");
-        let mut rows: Vec<(i64, i64)> = answer
+        let mut rows: Vec<_> = answer
             .expect("rows")
             .result
             .records
             .iter()
             .map(|row| {
-                let cell = |name| {
-                    row.get(name)
-                        .and_then(Value::as_integer)
-                        .expect("integer cell")
-                };
+                let cell = |name| row.get(name).and_then(handoff::integer);
                 (cell("id"), cell("n"))
             })
             .collect();

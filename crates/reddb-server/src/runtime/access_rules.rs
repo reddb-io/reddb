@@ -3104,10 +3104,17 @@ mod tests {
 
     /// The rows by a walk, and some of them by the key.
     fn table_of(runtime: &RedDBRuntime) -> Vec<(Option<i64>, Option<i64>)> {
+        table_with_cells(runtime, Value::as_integer)
+    }
+
+    fn table_with_cells(
+        runtime: &RedDBRuntime,
+        integer: fn(&Value) -> Option<i64>,
+    ) -> Vec<(Option<i64>, Option<i64>)> {
         let read = |sql: &str| -> Vec<_> {
             let rows = answer(runtime, sql).into_iter();
             rows.map(|row| {
-                let cell = |at: usize| row[at].as_ref().and_then(Value::as_integer);
+                let cell = |at: usize| row[at].as_ref().and_then(integer);
                 (cell(0), cell(1))
             })
             .collect()
@@ -3453,11 +3460,16 @@ mod tests {
             documents.sort_unstable();
             nodes.sort_unstable();
             let check = |name: &str, runtime: &RedDBRuntime, faults: &mut Vec<String>| {
-                handoff::compare(&format!("{name} table"), &t, &table_of(runtime), faults);
+                let actual = table_with_cells(runtime, handoff::integer);
+                handoff::compare(&format!("{name} table"), &t, &actual, faults);
                 let text = |cell: &Option<Value>| {
                     cell.as_ref().and_then(Value::as_text).map(str::to_owned)
                 };
-                let number = |cell: &Option<Value>| cell.as_ref().and_then(Value::as_integer);
+                let number = |cell: &Option<Value>| match cell {
+                    Some(Value::Integer(n) | Value::BigInt(n)) => Some(*n),
+                    Some(Value::UnsignedInteger(n)) => i64::try_from(*n).ok(),
+                    _ => None,
+                };
                 let mut kv: Vec<_> = answer(runtime, "SELECT key, value FROM pairs")
                     .iter()
                     .map(|row| (text(&row[0]), number(&row[1])))
