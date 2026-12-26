@@ -407,11 +407,10 @@ impl<'a> DmlTargetScan<'a> {
                 let rows = manager.count();
                 let candidates =
                     super::closed_rows::candidates(index_store, context, self.table, rows, || {
-                        if model == Some(crate::catalog::CollectionModel::Document) {
-                            self.lookup_document_index(filter)
-                        } else {
-                            self.lookup_index(filter)
-                        }
+                        self.lookup_index_for_model(
+                            filter,
+                            model == Some(crate::catalog::CollectionModel::Document),
+                        )
                     });
                 if let Some(ids) = candidates {
                     return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
@@ -642,12 +641,47 @@ impl<'a> DmlTargetScan<'a> {
         &self,
         filter: &Filter,
     ) -> RedDBResult<Option<crate::storage::unified::hash_index::HashCandidates>> {
-        if matches!(self.target, Some(UpdateTarget::Documents)) {
-            return self.lookup_document_index(filter);
-        }
+        self.lookup_index_for_model(filter, matches!(self.target, Some(UpdateTarget::Documents)))
+    }
+
+    fn lookup_index_for_model(
+        &self,
+        filter: &Filter,
+        documents: bool,
+    ) -> RedDBResult<Option<HashCandidates>> {
         let index_store = self.runtime.index_store_ref();
-        if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
-            return Ok(Some(ids));
+        let db = self.runtime.db();
+        if let Some(found) =
+            query_exec::find_equality_index(&db, filter, self.table, index_store, documents)
+        {
+            // `(grp, day)` of a BTREE names a part of the rows of `grp`.
+            if index_store.paged_btree_narrows(self.table, filter, &found.index.columns) {
+                if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+                    return Ok(Some(ids));
+                }
+            }
+            return found.rows(self.table, index_store).map(Some);
+        }
+        if matches!(filter, Filter::In { .. }) {
+            if let Some(ids) = query_exec::try_hash_eq_lookup(&db, filter, self.table, index_store)?
+            {
+                return Ok(Some(ids));
+            }
+        }
+        if documents {
+            if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+                return Ok(Some(ids));
+            }
+            if let Some(ids) =
+                query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)?
+            {
+                return Ok(Some(ids));
+            }
+            // Documents in a collection that is not declared as one.
+            if let Some(ids) = self.document_numeric_hash_eq_lookup(filter, index_store)? {
+                return Ok(Some(ids));
+            }
+            return Ok(None);
         }
         if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
             return Ok(Some(ids));
@@ -656,50 +690,6 @@ impl<'a> DmlTargetScan<'a> {
             return Ok(Some(ids));
         }
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
-    }
-
-    /// The entries for one equality of `filter` whose key is the only one that
-    /// equal values of a document can have. A document can hold `5` and `'5'`,
-    /// so `n = 5` has more keys.
-    fn lookup_exact_document_key(&self, filter: &Filter) -> RedDBResult<Option<HashCandidates>> {
-        if let Filter::And(left, right) = filter {
-            return match self.lookup_exact_document_key(left)? {
-                Some(ids) => Ok(Some(ids)),
-                None => self.lookup_exact_document_key(right),
-            };
-        }
-        if !document_hash_key_is_exact(filter) {
-            return Ok(None);
-        }
-        query_exec::try_hash_eq_lookup(filter, self.table, self.runtime.index_store_ref())
-    }
-
-    fn lookup_document_index(&self, filter: &Filter) -> RedDBResult<Option<HashCandidates>> {
-        let index_store = self.runtime.index_store_ref();
-        if let Some(ids) = self.lookup_exact_document_key(filter)? {
-            return Ok(Some(ids));
-        }
-        if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
-            return Ok(Some(ids));
-        }
-        if !equals_number_or_text(filter) {
-            return query_exec::try_sorted_index_lookup(filter, self.table, index_store, None);
-        }
-        // HASH-only index on a schemaless JSON numeric field: probe both
-        // exact integer and f64 encodings so `WHERE score = 10` matches
-        // both `10` and `10.0` documents without a full scan (`B-41`).
-        if let Some(ids) = self.document_numeric_hash_eq_lookup(filter, index_store)? {
-            return Ok(Some(ids));
-        }
-        // An index in memory names only the number 5 for `n = 5`, and not the
-        // text. Another condition of an `AND` can still answer.
-        let Filter::And(left, right) = filter else {
-            return Ok(None);
-        };
-        match self.lookup_document_index(left)? {
-            Some(ids) => Ok(Some(ids)),
-            None => self.lookup_document_index(right),
-        }
     }
 
     /// `column IN (...)`, alone or as one of the conditions of an `AND`, through
@@ -742,6 +732,7 @@ impl<'a> DmlTargetScan<'a> {
             self.table,
             &index.hash_lookup_name(),
             values,
+            query_exec::ColumnHolds::ItsType,
             index_store,
         )?
         .to_vec();
@@ -768,89 +759,21 @@ impl<'a> DmlTargetScan<'a> {
         let Some(index) = index_store.find_hash_index_for_column(self.table, column) else {
             return Ok(None);
         };
-        let lookup_name = index.hash_lookup_name();
-        const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
-        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(4);
-        let push_signed = |n: i64, out: &mut Vec<Vec<u8>>| -> bool {
-            if n.unsigned_abs() > MAX_EXACT_F64_INT as u64 {
-                return false;
-            }
-            out.push(n.to_le_bytes().to_vec());
-            let as_f64 = n as f64;
-            out.push(as_f64.to_le_bytes().to_vec());
-            if n == 0 {
-                out.push((-0.0f64).to_le_bytes().to_vec());
-            }
-            out.push(n.to_string().into_bytes());
-            true
-        };
-        let push_float = |f: f64, out: &mut Vec<Vec<u8>>| {
-            out.push(f.to_le_bytes().to_vec());
-            if f == 0.0 {
-                out.push((-0.0f64).to_le_bytes().to_vec());
-                out.push(0i64.to_le_bytes().to_vec());
-                out.push(b"0".to_vec());
-            } else if f.fract() == 0.0 && f.abs() <= MAX_EXACT_F64_INT as f64 {
-                let n = f as i64;
-                out.push(n.to_le_bytes().to_vec());
-                out.push(n.to_string().into_bytes());
-            }
-        };
-        match value {
-            Value::Integer(n) | Value::BigInt(n) => {
-                if !push_signed(*n, &mut keys) {
-                    return Ok(None);
-                }
-            }
-            Value::UnsignedInteger(u) => {
-                if *u > MAX_EXACT_F64_INT as u64 {
-                    return Ok(None);
-                }
-                keys.push(u.to_le_bytes().to_vec());
-                keys.push((*u as f64).to_le_bytes().to_vec());
-                if *u == 0 {
-                    keys.push((-0.0f64).to_le_bytes().to_vec());
-                }
-                keys.push(u.to_string().into_bytes());
-            }
-            Value::Float(f) if f.is_finite() => {
-                push_float(*f, &mut keys);
-            }
-            Value::Text(s) => {
-                let trimmed = s.trim();
-                keys.push(s.as_bytes().to_vec());
-                if trimmed != s.as_ref() {
-                    keys.push(trimmed.as_bytes().to_vec());
-                }
-                if let Ok(n) = trimmed.parse::<i64>() {
-                    if !push_signed(n, &mut keys) {
-                        return Ok(None);
-                    }
-                } else if let Ok(f) = trimmed.parse::<f64>() {
-                    if !f.is_finite() {
-                        return Ok(None);
-                    }
-                    push_float(f, &mut keys);
-                } else {
-                    return Ok(None);
-                }
-            }
-            _ => return Ok(None),
+        let holds = query_exec::ColumnHolds::in_document(column);
+        if query_exec::EqualKeys::of(holds, value).is_none() {
+            return Ok(None);
         }
-        keys.sort_unstable();
-        keys.dedup();
-        let mut combined: Vec<EntityId> = Vec::new();
-        for key in &keys {
-            let part = index_store
-                .hash_lookup(self.table, lookup_name.as_ref(), key)
-                .map_err(RedDBError::Internal)?;
-            combined.extend_from_slice(&part);
-        }
-        if combined.len() > 1 {
-            combined.sort_unstable();
-            combined.dedup();
-        }
-        Ok(Some(combined.into()))
+        let mut ids = query_exec::hash_in_lookup_by_key(
+            self.table,
+            &index.hash_lookup_name(),
+            std::slice::from_ref(value),
+            holds,
+            index_store,
+        )?
+        .to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids.into()))
     }
 
     /// The model of the collection if the target is all its rows or all its
@@ -1219,46 +1142,6 @@ fn row_value_is_documentish(value: &Value) -> bool {
 fn text_parses_finite_number(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
-}
-
-/// Whether a condition in `filter` is an equality that a number and a text can
-/// both satisfy: a document can hold `5` and `'5'`.
-fn equals_number_or_text(filter: &Filter) -> bool {
-    match filter {
-        Filter::And(left, right) | Filter::Or(left, right) => {
-            equals_number_or_text(left) || equals_number_or_text(right)
-        }
-        Filter::Not(inner) => equals_number_or_text(inner),
-        Filter::Compare {
-            op: CompareOp::Eq, ..
-        }
-        | Filter::In { .. } => !document_hash_key_is_exact(filter),
-        _ => false,
-    }
-}
-
-fn document_hash_key_is_exact(filter: &Filter) -> bool {
-    match filter {
-        Filter::Compare {
-            op: CompareOp::Eq,
-            value: Value::Boolean(_),
-            ..
-        } => true,
-        Filter::Compare {
-            op: CompareOp::Eq,
-            value: Value::Text(s),
-            ..
-        } => !text_parses_finite_number(s),
-        Filter::In { values, .. } => {
-            !values.is_empty()
-                && values.iter().all(|v| match v {
-                    Value::Boolean(_) => true,
-                    Value::Text(s) => !text_parses_finite_number(s),
-                    _ => false,
-                })
-        }
-        _ => false,
-    }
 }
 
 fn extract_document_numeric_eq(filter: &Filter) -> Option<(&str, &Value)> {

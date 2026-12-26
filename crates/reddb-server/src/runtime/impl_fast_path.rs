@@ -2827,6 +2827,66 @@ impl RedDBRuntime {
         plan: &FastPointLookupPlan,
         raw_param: &Value,
         values_capacity: usize,
+        build_row: F,
+    ) -> Option<(Vec<T>, u64)>
+    where
+        F: FnMut(&crate::storage::UnifiedEntity, &crate::storage::RowData, Vec<Value>) -> T,
+    {
+        let found =
+            self.execute_fast_point_lookup_by_key(plan, raw_param, values_capacity, build_row)?;
+        // After the read: what was stored meanwhile is seen here.
+        if matches!(plan.source, FastPointLookupSource::Document { .. })
+            && self.may_have_equal_documents_elsewhere(plan, raw_param)
+        {
+            return None;
+        }
+        Some(found)
+    }
+
+    /// Whether the index has an entry for an equal value of another type:
+    /// `"5"` beside `5`. The lookup reads one key only.
+    fn may_have_equal_documents_elsewhere(
+        &self,
+        plan: &FastPointLookupPlan,
+        raw_param: &Value,
+    ) -> bool {
+        use super::query_exec::{ColumnHolds, EqualKeys};
+        let own = encode_stack_hash_key(raw_param);
+        let index_store = self.index_store_ref();
+        let same_index = index_store.hash.topology_generation() == plan.hash_index_gen;
+        let has_entry = |key: &[u8]| {
+            if own.as_ref().is_some_and(|own| own.as_bytes() == key) {
+                return false;
+            }
+            let entries = if same_index {
+                plan.hash_index.entries_at_most(key, 1)
+            } else {
+                index_store
+                    .hash
+                    .entries_at_most(&plan.table, &plan.hash_index_name, key, 1)
+            };
+            entries != Some(0)
+        };
+        match raw_param {
+            Value::Boolean(true) => has_entry(b"true"),
+            Value::Boolean(false) => has_entry(b"false"),
+            literal => {
+                let holds = ColumnHolds::in_document(plan.filter_column_name().unwrap_or("."));
+                let no_text = |text: &[u8]| same_index && plan.hash_index.excludes_text(text);
+                EqualKeys::of(holds, literal).is_some_and(|keys| {
+                    keys.without_text(no_text)
+                        .into_iter()
+                        .any(|key| has_entry(key.as_ref()))
+                })
+            }
+        }
+    }
+
+    fn execute_fast_point_lookup_by_key<T, F>(
+        &self,
+        plan: &FastPointLookupPlan,
+        raw_param: &Value,
+        values_capacity: usize,
         mut build_row: F,
     ) -> Option<(Vec<T>, u64)>
     where

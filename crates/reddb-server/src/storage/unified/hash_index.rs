@@ -158,6 +158,16 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     ) -> Result<Option<HashCandidates>, HashIndexError> {
         Ok(None)
     }
+    /// The entries under `key`, counted to `entries_max` and without reading a
+    /// row, so old versions may count too. `None` when it cannot tell.
+    fn entries_at_most(&self, _key: &[u8], _entries_max: usize) -> Option<usize> {
+        None
+    }
+    /// Whether it is certain, without a read, that no row is filed under `text`
+    /// as a text. A value of another type can have the same bytes.
+    fn excludes_text(&self, _text: &[u8]) -> bool {
+        false
+    }
     fn memory_bytes(&self) -> usize;
     /// A row was removed after the last publication; its published posting
     /// is now expected to dangle until the next one.
@@ -1506,6 +1516,22 @@ impl ShardedHashIndex {
         Some(visit(shard.get(key)))
     }
 
+    /// See [`PagedHashIndex::entries_at_most`].
+    pub(crate) fn entries_at_most(&self, key: &[u8], entries_max: usize) -> Option<usize> {
+        match &self.paged {
+            Some(provider) => provider.entries_at_most(key, entries_max),
+            None => Some(self.shard_for(key).read().get(key).len().min(entries_max)),
+        }
+    }
+
+    /// See [`PagedHashIndex::excludes_text`].
+    pub(crate) fn excludes_text(&self, text: &[u8]) -> bool {
+        match &self.paged {
+            Some(provider) => provider.excludes_text(text),
+            None => self.shard_for(text).read().get(text).is_empty(),
+        }
+    }
+
     /// Owned candidate lookup directly on a cached `Arc<ShardedHashIndex>`
     /// (works for both resident and post-checkpoint paged indexes, `M-14`).
     pub(crate) fn lookup_owned_direct(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
@@ -2316,6 +2342,25 @@ impl HashIndexManager {
     ) -> Result<HashCandidates, HashIndexError> {
         self.lookup_candidates(collection, index_name, std::iter::once(key), Some(key))
             .map(|result| result.expect("invariant: a point lookup admits every backing"))
+    }
+
+    /// See [`PagedHashIndex::entries_at_most`]. Only for choosing an index.
+    pub(crate) fn entries_at_most(
+        &self,
+        collection: &str,
+        index_name: &str,
+        key: &[u8],
+        entries_max: usize,
+    ) -> Option<usize> {
+        self.get_index_handle(collection, index_name)
+            .ok()?
+            .entries_at_most(key, entries_max)
+    }
+
+    /// See [`PagedHashIndex::excludes_text`].
+    pub(crate) fn excludes_text(&self, collection: &str, index_name: &str, text: &[u8]) -> bool {
+        self.get_index_handle(collection, index_name)
+            .is_ok_and(|index| index.excludes_text(text))
     }
 
     pub(crate) fn lookup_join_batch(
