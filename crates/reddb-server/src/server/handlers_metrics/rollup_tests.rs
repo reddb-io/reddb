@@ -186,6 +186,70 @@ fn next_write_repairs_duplicate_legacy_sums_from_raw_points() {
 }
 
 #[test]
+fn one_series_can_continue_a_partial_average_after_retention() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    create(&rt, "avg");
+    let start = hour(1);
+    write(&rt, "a", &[(start, 1.0), (start + 1, 5.0)]);
+    write(&rt, "a", &[(start + 2, 12.0)]);
+    assert_eq!(values(&rt, SUMS), [(start, "a".into(), 6.0)]);
+    let contract = rt.db().collection_contract("sre").expect("contract");
+    let points = rows(&rt, "sre");
+    let first = points
+        .iter()
+        .find(|row| matches!(&row.data, EntityData::TimeSeries(point) if point.value == 1.0))
+        .expect("first");
+    for _ in 0..2 {
+        let tiers = rt
+            .changed_metrics(&contract, std::slice::from_ref(first), true)
+            .expect("touched");
+        rt.refresh_metrics("sre", tiers, (start + 1) as u64 * 1_000_000)
+            .expect("retain");
+    }
+    rt.db().store().delete("sre", first.id).expect("expire");
+    rt.checkpoint().expect("save");
+    drop(rt);
+    let rt = open(&dir);
+    write(&rt, "a", &[(start + 3, 22.0)]);
+    assert_eq!(values(&rt, SUMS), [(start, "a".into(), 10.0)]);
+}
+
+#[test]
+fn a_legacy_sum_with_no_remaining_points_stays_final() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    let start = hour(6);
+    create(&rt, "sum");
+    write(&rt, "a", &[(start, 3.0)]);
+    let id = rows(&rt, "sre")[0].id;
+    rt.db().store().delete("sre", id).expect("old sweep");
+    rt.checkpoint().expect("save");
+    drop(rt);
+    let rt = open(&dir);
+    write(&rt, "a", &[(start + 1, 8.0)]);
+    rt.apply_retention_policy().expect("sweep");
+    assert_eq!(values(&rt, SUMS), [(start, "a".into(), 3.0)]);
+}
+
+#[test]
+fn new_writes_and_receipt_replay_do_not_double_count() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    create(&rt, "sum");
+    let start = hour(1);
+    let contract = rt.db().collection_contract("sre").expect("contract");
+    for i in 1..=4 {
+        write(&rt, "a", &[(start + i, i as f64)]);
+        let expected = (i * (i + 1) / 2) as f64;
+        assert_eq!(values(&rt, SUMS), [(start, "a".into(), expected)]);
+        let points = rows(&rt, "sre");
+        let tiers = rt.changed_metrics(&contract, &points, true).expect("retry");
+        rt.refresh_metrics("sre", tiers, 0).expect("already stored");
+        assert_eq!(values(&rt, SUMS), [(start, "a".into(), expected)]);
+    }
+}
+
+#[test]
 #[ignore = "run explicitly on one host for before/after measurements"]
 fn metrics_write_cost() {
     for count in [10_000_i64, 100_000] {
@@ -207,9 +271,10 @@ fn metrics_write_cost() {
                 write(&rt, "a", &[(start + count + seq, 1.0)]);
                 us.push(before.elapsed().as_micros());
             }
+            let first_us = us[0];
             us.sort_unstable();
             eprintln!(
-                "COST count={count} saved={saved} median_us={} samples={us:?} sums={:?}",
+                "COST count={count} saved={saved} first_us={first_us} median_us={} samples={us:?} sums={:?}",
                 us[4],
                 values(&rt, SUMS)
             );

@@ -906,6 +906,7 @@ impl RedDBRuntime {
                 ),
                 kv_stats: crate::runtime::KvStatsCounters::default(),
                 metrics_ingest_stats: crate::runtime::MetricsIngestCounters::default(),
+                last_rollups: parking_lot::Mutex::new(None),
                 metrics_tenant_activity_stats:
                     crate::runtime::MetricsTenantActivityCounters::default(),
                 claim_telemetry: Arc::new(

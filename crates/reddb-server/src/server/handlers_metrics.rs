@@ -740,7 +740,9 @@ impl RedDBServer {
                     let request = PromWriteRequest::decode(decoded.as_slice())
                         .map_err(|err| RedDBError::Query(err.to_string()))?;
                     let batch = decode_metric_batch(&self.runtime, &collection, &scope, request)?;
-                    let tiers = self.runtime.changed_metrics(&contract, &batch.entities)?;
+                    let tiers = self
+                        .runtime
+                        .changed_metrics(&contract, &batch.entities, true)?;
                     self.runtime.refresh_metrics(&collection, tiers, 0)?;
                 }
                 drop(publication);
@@ -755,7 +757,9 @@ impl RedDBServer {
             .decode_remote_write(&collection, &scope, &decoded)?;
         let mut commit_lsn = 0;
         if !batch.entities.is_empty() {
-            let tiers = self.runtime.changed_metrics(&contract, &batch.entities)?;
+            let tiers = self
+                .runtime
+                .changed_metrics(&contract, &batch.entities, false)?;
             if let (Some(lsn), Some(key)) = (replication_lsn, receipt_key) {
                 let expires_at_ms =
                     contract
@@ -2692,7 +2696,7 @@ impl RedDBRuntime {
                 .ok_or_else(|| RedDBError::NotFound(collection.to_owned()))?
                 .row_constraint_lock();
             let _held = lock.lock();
-            let tiers = self.changed_metrics(&contract, &batch.entities)?;
+            let tiers = self.changed_metrics(&contract, &batch.entities, false)?;
             let ids = self.insert_metrics_samples(collection, batch.entities)?;
             self.refresh_metrics(collection, tiers, 0)?;
             ids
