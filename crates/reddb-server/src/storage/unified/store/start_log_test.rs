@@ -301,6 +301,15 @@ fn a_start_applies_rows_that_refer_to_each_other_in_the_order_of_the_log() {
     a_start_applies(32, Some(1024 * 1024), true);
 }
 
+/// With one core there is no thread that reads ahead.
+#[test]
+fn a_start_with_one_core_applies_the_log_as_step_by_step() {
+    super::log_ahead::ALONE.set(true);
+    a_start_applies(41, Some(1024 * 1024 * 1024), false);
+    a_start_applies(42, Some(1024 * 1024), false);
+    a_start_applies(43, Some(1024 * 1024), true);
+}
+
 /// The time at which a row ends belongs to its metadata. The log can leave the
 /// saved metadata, or replace it.
 #[test]

@@ -3449,27 +3449,40 @@ impl StoreCommitCoordinator {
             replay_end_lsn: None,
         };
 
-        // Many rows at a time are worth the way to the other cores.
-        let window_bytes = check_bytes.min(1024 * 1024);
+        let window_bytes = check_bytes.min(log_ahead::window_bytes_max());
         let mut final_lsn = 0;
         std::thread::scope(|scope| -> io::Result<()> {
             let _stop = log_ahead::StopReading(&ahead);
             let (events, incoming) = std::sync::mpsc::channel();
-            let log = log_ahead::LogReader {
+            let mut log = Some(log_ahead::LogReader {
                 store,
                 wal_path,
                 generation: replay_coordinator.map(|coordinator| &coordinator.wal_generation),
                 window_bytes,
                 ahead: &ahead,
                 events,
-            };
-            std::thread::Builder::new()
-                .name("reddb-log-ahead".into())
-                .spawn_scoped(scope, move || log.read(reader.iter()))?;
+                records: reader.iter(),
+                progress: Default::default(),
+            });
+            if !log_ahead::is_alone() {
+                let log = log.take();
+                std::thread::Builder::new()
+                    .name("reddb-log-ahead".into())
+                    .spawn_scoped(scope, move || log.map(log_ahead::LogReader::read))?;
+            }
             loop {
-                let (event, bytes) = incoming
-                    .recv()
-                    .map_err(|_| io::Error::other("the log was not read to its end"))??;
+                let next = match &mut log {
+                    // The end of the log is an event too, and the last one.
+                    Some(log) => loop {
+                        match incoming.try_recv() {
+                            Err(std::sync::mpsc::TryRecvError::Empty) => log.step(),
+                            next => break next.ok(),
+                        };
+                    },
+                    None => incoming.recv().ok(),
+                };
+                let (event, bytes) =
+                    next.ok_or_else(|| io::Error::other("the log was not read to its end"))??;
                 let record = match event {
                     log_ahead::Event::End { lsn, torn } => {
                         final_lsn = lsn;
