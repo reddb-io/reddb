@@ -119,6 +119,8 @@ mod tests {
         parts
     }
 
+    mod interrupted_insert;
+
     fn frame(bytes: usize) -> Frame {
         Frame {
             seq: 1234,
