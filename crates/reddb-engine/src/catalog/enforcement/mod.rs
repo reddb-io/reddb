@@ -10,6 +10,7 @@ use reddb_types::{DataType, Value};
 use std::collections::HashMap;
 
 mod expressions;
+mod numbers;
 pub use expressions::VirtualColumns;
 
 #[derive(Debug)]
@@ -1219,6 +1220,9 @@ fn normalize_contract_value(
     let target = column.data_type;
     if value_matches_declared_type(&value, target) {
         return Ok(value);
+    }
+    if let Some(number) = numbers::whole_number(&value, target) {
+        return Ok(number);
     }
     // Preserve epoch unit conversions directly so TIMESTAMP(0) WITHOUT TIME ZONE
     // (seconds) and TIMESTAMPTZ (milliseconds) never suffer 1000x drift.
