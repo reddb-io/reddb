@@ -579,7 +579,7 @@ pub(super) fn increment(
     }
     // Authorize every participant on its own thread. Keep identities and
     // tenants distinct even when two calls resolve to the same physical key.
-    let _write = runtime.check_write(super::write_gate::WriteKind::Dml)?;
+    let _write = runtime.enter_write(super::write_gate::WriteKind::Dml)?;
     runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)?;
     runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
     let scope = Scope {

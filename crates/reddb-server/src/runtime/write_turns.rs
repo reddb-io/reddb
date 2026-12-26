@@ -22,7 +22,7 @@ thread_local! {
 struct Counter(AtomicUsize);
 
 #[derive(Debug, Default)]
-pub struct RunningWrites {
+pub(crate) struct RunningWrites {
     counters: [Counter; COUNTERS],
 }
 
@@ -79,7 +79,7 @@ impl RunningWrites {
 
 #[must_use = "a change of the primary waits only as long as this lives"]
 #[derive(Debug)]
-pub struct WriteTurn<'a> {
+pub(crate) struct WriteTurn<'a> {
     running: &'a RunningWrites,
     counter: usize,
     remembered: bool,
@@ -126,7 +126,7 @@ impl Drop for PlannedChange {
 }
 
 #[derive(Debug)]
-pub struct SharedWriteTurn {
+pub(crate) struct SharedWriteTurn {
     gate: Arc<WriteGate>,
     counter: usize,
 }

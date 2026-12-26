@@ -1119,7 +1119,7 @@ impl<'a> KvAtomicOps<'a> {
         };
         let _write = self
             .runtime
-            .check_write(super::write_gate::WriteKind::Dml)?;
+            .enter_write(super::write_gate::WriteKind::Dml)?;
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         let mut values = Vec::with_capacity(deltas.len());
@@ -1416,7 +1416,7 @@ impl<'a> KvAtomicOps<'a> {
         reject_red_config_kv(collection)?;
         let _write = self
             .runtime
-            .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            .enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime.check_kv_invalidate_policy(collection)?;
         // HTTP, gRPC and MCP come here without a statement.
         self.runtime
@@ -3508,7 +3508,7 @@ impl RedDBRuntime {
             return Ok(created);
         }
         self.check_transaction_write()?;
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let ops = KvAtomicOps::new(self);
         let (created, _id) = ops.set_with_tags_for_model(
             CollectionModel::KV,
@@ -3569,7 +3569,7 @@ impl RedDBRuntime {
             return Ok(deleted);
         }
         self.check_transaction_write()?;
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let ops = KvAtomicOps::new(self);
         let deleted = ops.delete(CollectionModel::KV, collection, key)?;
         self.invalidate_result_cache();
@@ -3620,7 +3620,7 @@ impl RedDBRuntime {
                     self.check_system_vault_capability("vault:write", collection, key)
                         .map_err(RedDBError::Query)?;
                 }
-                let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
                 let (created, id) = ops.set_with_tags_for_model(
                     *model,
                     collection,
@@ -3705,7 +3705,7 @@ impl RedDBRuntime {
             } => {
                 self.check_system_vault_capability("vault:write", collection, key)
                     .map_err(RedDBError::Query)?;
-                let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
                 let entry = ops.append_vault_version(
                     collection,
                     key,
@@ -3981,7 +3981,7 @@ impl RedDBRuntime {
                     )?;
                     return Err(RedDBError::Query(reason));
                 }
-                let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
                 let purged = ops.purge_vault_versions(collection, key)?;
                 self.audit_vault_lifecycle(
                     "purge",
@@ -4350,7 +4350,7 @@ impl RedDBRuntime {
                 by,
                 ttl_ms,
             } => {
-                let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
                 let new_value = ops.incr(*model, collection, key, *by, *ttl_ms)?;
 
                 let mut result = UnifiedResult::with_columns(vec![
@@ -4387,7 +4387,7 @@ impl RedDBRuntime {
                 new_value,
                 ttl_ms,
             } => {
-                let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
                 let (ok, current) = ops.cas(
                     *model,
                     collection,
@@ -4431,7 +4431,7 @@ impl RedDBRuntime {
                 if *model == crate::catalog::CollectionModel::VAULT {
                     self.check_system_vault_capability("vault:write", collection, key)
                         .map_err(RedDBError::Query)?;
-                    let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                    let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
                     let entry = ops.append_vault_version(
                         collection,
                         key,
@@ -4466,7 +4466,7 @@ impl RedDBRuntime {
                         1,
                     ));
                 }
-                let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
                 let deleted = ops.delete(*model, collection, key)?;
 
                 let mut result = UnifiedResult::with_columns(vec![

@@ -1116,7 +1116,7 @@ impl RedDBRuntime {
     /// that stores client rows must call this itself, because fast paths skip
     /// the general executor.
     pub(crate) fn admit_row_insert(&self, collection: &str) -> RedDBResult<()> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         self.check_legacy_uuid_writable(collection)?;
         if crate::runtime::execution_context::SqlInsertScope::covers(collection) {

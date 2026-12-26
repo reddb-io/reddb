@@ -454,7 +454,7 @@ impl RedDBRuntime {
                 return Err(RedDBError::Query(reason));
             }
         };
-        let _write = match self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+        let _write = match self.enter_write(crate::runtime::write_gate::WriteKind::Dml) {
             Ok(write) => write,
             Err(err) => {
                 let _ = self.emit_config_mutation_event(
@@ -665,7 +665,7 @@ impl RedDBRuntime {
                 return Err(RedDBError::Query(reason));
             }
         };
-        let _write = match self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+        let _write = match self.enter_write(crate::runtime::write_gate::WriteKind::Dml) {
             Ok(write) => write,
             Err(err) => {
                 let _ = self.emit_config_mutation_event(

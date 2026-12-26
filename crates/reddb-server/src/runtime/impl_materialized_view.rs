@@ -636,7 +636,7 @@ impl RedDBRuntime {
         if batch_size == 0 || self.inner.db.snapshot().is_replica_role() {
             return 0;
         }
-        let Ok(_write) = self.check_write(crate::runtime::write_gate::WriteKind::Maintenance)
+        let Ok(_write) = self.enter_write(crate::runtime::write_gate::WriteKind::Maintenance)
         else {
             return 0;
         };

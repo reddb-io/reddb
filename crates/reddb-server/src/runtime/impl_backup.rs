@@ -44,7 +44,7 @@ impl RedDBRuntime {
         scheduled: bool,
     ) -> RedDBResult<crate::replication::scheduler::BackupResult> {
         let result = (|| {
-            let _write = self.check_write(crate::runtime::write_gate::WriteKind::Backup)?;
+            let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Backup)?;
             // Defense in depth — check_write above already rejects when
             // the lease is NotHeld, but log + audit the lease angle here
             // explicitly so dashboards distinguish "lease lost" from a

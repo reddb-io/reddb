@@ -154,7 +154,7 @@ pub(crate) fn create_kv_reply(
     let ops = crate::runtime::impl_kv::KvAtomicOps::new(&runtime.runtime);
     let _write = runtime
         .runtime
-        .check_write(crate::runtime::write_gate::WriteKind::Dml)
+        .enter_write(crate::runtime::write_gate::WriteKind::Dml)
         .and_then(|write| runtime.runtime.check_direct_write().map(|()| write))
         .map_err(entity_error_to_status)?;
     ops.set_with_tags(&request.collection, &key, value, ttl_ms, &tags, false)

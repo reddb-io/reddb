@@ -2547,7 +2547,7 @@ pub(crate) mod where_subquery;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;
-pub mod write_turns;
+pub(crate) mod write_turns;
 
 pub use self::allocator_pressure::register_allocator_trim_hook;
 pub(crate) use self::allocator_pressure::release_unused_pages_now;

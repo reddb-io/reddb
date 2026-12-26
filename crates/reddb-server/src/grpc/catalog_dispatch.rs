@@ -790,12 +790,10 @@ fn authorize_binding(
     // bound to `GrpcAuthClass::Write`, so the gate covers the same set
     // regardless of the command's own auth requirement.
     if binding.auth == GrpcAuthClass::Write {
-        drop(
-            runtime
-                .runtime
-                .check_write(crate::runtime::write_gate::WriteKind::Dml)
-                .map_err(|error| Status::failed_precondition(error.to_string()))?,
-        );
+        runtime
+            .runtime
+            .check_write(crate::runtime::write_gate::WriteKind::Dml)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
     }
 
     Ok(GrpcDispatchContext {

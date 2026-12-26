@@ -1420,7 +1420,7 @@ impl RedDBRuntime {
                 | ProbabilisticCommand::DropFilter { .. }
         );
         let _write = if is_mutation {
-            let write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            let write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
             if self.current_xid().is_some() {
                 return Err(RedDBError::InvalidOperation(
                     "probabilistic sketch/filter mutations are not supported inside an explicit transaction"

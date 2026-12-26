@@ -4834,7 +4834,7 @@ impl RedDBRuntime {
         }
         // A replica or a read-only server has no primary replication and no
         // caller identity, so nothing above refuses this write.
-        let _write = match self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+        let _write = match self.enter_write(crate::runtime::write_gate::WriteKind::Dml) {
             Ok(write) => write,
             Err(err) => return Some(Err(err)),
         };
@@ -5505,7 +5505,7 @@ impl RedDBRuntime {
         if let Err(err) = self.check_transaction_write() {
             return Some(Err(err));
         }
-        let _write = match self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+        let _write = match self.enter_write(crate::runtime::write_gate::WriteKind::Dml) {
             Ok(write) => write,
             Err(err) => return Some(Err(err)),
         };
@@ -5727,7 +5727,7 @@ impl RedDBRuntime {
             return None;
         }
 
-        let _write = match self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+        let _write = match self.enter_write(crate::runtime::write_gate::WriteKind::Dml) {
             Ok(write) => write,
             Err(err) => return Some(Err(err)),
         };

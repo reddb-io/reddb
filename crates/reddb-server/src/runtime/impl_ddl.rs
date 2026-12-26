@@ -28,7 +28,7 @@ const MAX_VECTOR_DIMENSION: usize = 65_536;
 
 impl RedDBRuntime {
     fn validate_create_table_prechecks(&self, query: &CreateTableQuery) -> RedDBResult<()> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -66,7 +66,7 @@ impl RedDBRuntime {
                 "foreign keys require a declared SQL table".into(),
             ));
         }
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -126,7 +126,7 @@ impl RedDBRuntime {
         if !query.if_not_exists {
             return Ok(None);
         }
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.table)?;
         if query.concurrently
             && self.connection_in_transaction(crate::runtime::mvcc::current_connection_id())
@@ -405,7 +405,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -794,7 +794,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateVectorQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -902,7 +902,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -1107,7 +1107,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropCollectionQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -1270,7 +1270,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &AlterTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.name)?;
         self.check_masked_column_stays(query)?;
         let locks = self.locks_to_change(&query.name);
@@ -2086,7 +2086,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateVcsRefQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let connection_id = crate::runtime::request_connection::lasting_connection_id();
         match query.kind {
             VcsRefKind::Branch => {
@@ -2132,7 +2132,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropVcsRefQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         match query.kind {
             VcsRefKind::Branch => self.vcs_branch_delete(&query.name)?,
             VcsRefKind::Tag => self.vcs_tag_delete(&query.name)?,
@@ -2153,7 +2153,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &ForkStoreQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let fork = self.fork_store_at_lsn(&query.name, query.at_lsn)?;
         let path = self
             .fork_store_path(&query.name)?
@@ -2175,7 +2175,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropForkQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if !self.drop_fork_store(&query.name)? && !query.if_exists {
             return Err(RedDBError::NotFound(format!("store fork '{}'", query.name)));
         }
@@ -2191,7 +2191,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &PromoteForkQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let path = self.promote_fork_store(&query.name)?;
         Ok(RuntimeQueryResult::ok_message(raw_query.to_string(),
             &format!("store fork '{}' promoted; reopen the server with database {}; the previous database is preserved", query.name, path.display()), "promote_fork"))
@@ -2323,7 +2323,7 @@ impl RedDBRuntime {
         query: &CreateIndexQuery,
         replaces: bool,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.table)?;
         let named = self.name_index_columns(query)?;
         let query = named.as_ref();
@@ -3009,7 +3009,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if self.current_xid().is_some() {
             return Err(RedDBError::InvalidOperation(
                 "DROP INDEX is not supported inside an explicit transaction".to_string(),
@@ -3074,7 +3074,7 @@ impl RedDBRuntime {
         expected_model: CollectionModel,
         label: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -3156,7 +3156,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &TruncateQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));

@@ -106,7 +106,11 @@ impl RedDBRuntime {
     /// true`. The replica internal logical-WAL apply path reaches into
     /// the store directly and never calls this method, so legitimate
     /// replica catch-up still works.
-    pub fn check_write(
+    pub fn check_write(&self, kind: crate::runtime::write_gate::WriteKind) -> RedDBResult<()> {
+        self.enter_write(kind).map(drop)
+    }
+
+    pub(crate) fn enter_write(
         &self,
         kind: crate::runtime::write_gate::WriteKind,
     ) -> RedDBResult<crate::runtime::write_turns::WriteTurn<'_>> {

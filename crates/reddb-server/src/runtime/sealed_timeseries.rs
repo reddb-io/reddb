@@ -142,7 +142,7 @@ impl RedDBRuntime {
     /// Rewrite the checkpoint for a paged time-series collection using native
     /// sealed blocks, with the usual checkpoint and reader retirement fences.
     pub fn compact_timeseries_history(&self, collection: &str) -> RedDBResult<()> {
-        let _write = self.check_write(super::write_gate::WriteKind::Maintenance)?;
+        let _write = self.enter_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
             .inner
             .db

@@ -378,7 +378,7 @@ impl RedDBRuntime {
     }
 
     pub fn apply_retention_policy(&self) -> RedDBResult<()> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Maintenance)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Maintenance)?;
         self.sweep_retention_tick(crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH);
         self.sweep_individual_ttl_tick(crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH);
         self.inner
@@ -593,7 +593,7 @@ impl RedDBRuntime {
         name: &str,
         enabled: bool,
     ) -> RedDBResult<crate::PhysicalIndexState> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Maintenance)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Maintenance)?;
         let _lifecycle = self.inner.index_store.lifecycle_transition();
         self.close_runtime_index_gate(name);
         let result = self

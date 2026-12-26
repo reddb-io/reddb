@@ -35,7 +35,7 @@ impl RedDBRuntime {
         copy: &CopyFromQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         let start = std::time::Instant::now();
-        let _write = self.check_write(WriteKind::Dml)?;
+        let _write = self.enter_write(WriteKind::Dml)?;
         let Some(table) = ThisCollection::named(&self.db().store(), &copy.table) else {
             return Err(RedDBError::NotFound(copy.table.clone()));
         };

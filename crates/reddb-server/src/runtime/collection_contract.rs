@@ -130,7 +130,7 @@ impl RedDBRuntime {
             reddb_rql::ast::PolicyAction::Delete => MutationKind::Delete,
             _ => MutationKind::Update,
         };
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(action, collection)?;
         if crate::runtime::blockchain_kind::try_is_chain_for_db(&self.db(), collection)? {
             return Err(RedDBError::InvalidOperation(format!(

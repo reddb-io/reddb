@@ -9,7 +9,7 @@ fn definitions_key(table: &str) -> String {
 
 impl RedDBRuntime {
     fn check_rls_ddl(&self) -> RedDBResult<()> {
-        let _write = self.check_write(write_gate::WriteKind::Ddl)?;
+        let _write = self.enter_write(write_gate::WriteKind::Ddl)?;
         if self
             .inner
             .transaction_state

@@ -20,7 +20,7 @@ pub(crate) fn handle_log_append(
     }
     let _write = match runtime
         .check_direct_write()
-        .and_then(|()| runtime.check_write(WriteKind::Dml))
+        .and_then(|()| runtime.enter_write(WriteKind::Dml))
     {
         Ok(write) => write,
         Err(error) => return runtime_error(&error),
@@ -146,7 +146,7 @@ pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> 
     }
     let _write = match runtime
         .check_direct_write()
-        .and_then(|()| runtime.check_write(WriteKind::Dml))
+        .and_then(|()| runtime.enter_write(WriteKind::Dml))
     {
         Ok(write) => write,
         Err(error) => return runtime_error(&error),

@@ -492,7 +492,7 @@ impl RedDBRuntime {
         use reddb_rql::sql_lowering::is_insert_current_timestamp;
         let mut from_select;
         let query = if let Some(source) = &query.source {
-            let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
             let (width, rows) = self.rows_to_insert(source)?;
             from_select = query.clone();
             if from_select.columns.is_empty() {
@@ -626,7 +626,7 @@ impl RedDBRuntime {
         if row_count == 0 {
             return Ok(Vec::new());
         }
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_column_policy(query)?;
         if UnifiedStore::deferred_store_wal_capture_active() {
             return Err(RedDBError::InvalidOperation(
@@ -822,7 +822,7 @@ impl RedDBRuntime {
         batch_upsert: bool,
         identity: &[SqlIdentityRange],
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self.prepare_insert_policies(query)?;
         let table_lock = if identity.is_empty() {
             match self.insert_row_with_key_lock(raw_query, query) {
@@ -3185,7 +3185,7 @@ impl RedDBRuntime {
         if let Some(source) = &query.source {
             return self.execute_joined_update(raw_query, query, source);
         }
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let resolved_subqueries;
         let query = match self.resolve_update_subqueries(query)? {
             Some(resolved) => {
@@ -4713,7 +4713,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DeleteQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let _write = self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _write = self.enter_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self.prepare_row_policies(
             &query.table,
             if query.returning.is_some() {
