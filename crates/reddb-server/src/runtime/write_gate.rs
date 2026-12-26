@@ -294,10 +294,12 @@ impl WriteGate {
         self.is_replica_role.load(Ordering::SeqCst) || self.changing_role.load(Ordering::SeqCst)
     }
 
-    /// Refuses new writes for a planned change of the primary, or takes that
-    /// back when the change doesn't happen.
-    pub(crate) fn set_changing_role(&self, changing: bool) {
-        self.changing_role.store(changing, Ordering::SeqCst);
+    pub(super) fn try_begin_planned_change(&self) -> bool {
+        !self.changing_role.swap(true, Ordering::SeqCst)
+    }
+
+    pub(super) fn end_planned_change(&self) {
+        self.changing_role.store(false, Ordering::SeqCst);
     }
 
     /// The error of a write that this server gives to another one. Nothing of
@@ -1001,6 +1003,18 @@ mod tests {
             ownership: parking_lot::RwLock::new(None),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn a_second_switchover_cannot_reopen_writes() {
+        use crate::runtime::write_turns::PlannedChange;
+        let gate = std::sync::Arc::new(gate(false, ReplicationRole::Primary));
+        let change = PlannedChange::begin(&gate).expect("first switchover");
+        assert!(PlannedChange::begin(&gate).is_none());
+        assert!(gate.begin_write(WriteKind::Dml).is_err());
+        assert_eq!(gate.running().count(), 0);
+        drop(change);
+        assert!(gate.begin_write(WriteKind::Dml).is_ok());
     }
 
     /// The server went on accepting writes until the process ended (B-704).

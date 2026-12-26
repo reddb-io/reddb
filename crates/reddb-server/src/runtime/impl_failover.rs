@@ -492,7 +492,9 @@ impl RedDBRuntime {
 
     /// Refuses new writes until the answer is dropped. The writes that run now
     /// go on: see `running_writes`.
-    pub(crate) fn begin_planned_change_of_the_primary(&self) -> super::write_turns::PlannedChange {
+    pub(crate) fn begin_planned_change_of_the_primary(
+        &self,
+    ) -> Option<super::write_turns::PlannedChange> {
         super::write_turns::PlannedChange::begin(&self.inner.write_gate)
     }
 

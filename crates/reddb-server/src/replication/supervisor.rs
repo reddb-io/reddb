@@ -47,7 +47,6 @@ use crate::replication::election::{
     ElectionRequest, ElectionTransport, FileLastVoteStore, LastVote, LastVoteStore, Member,
     MemberKind, RefusalReason, VoteDecision, VoteRequest, Voter,
 };
-use crate::replication::primary::ReplicaState;
 use crate::replication::request_auth::ReplicaRequestAuth;
 use crate::replication::signal_plane::{
     CatalogVersionHint, LivenessObservation, LivenessStatus, LoadBucket, LoadMetricSample,
@@ -311,18 +310,6 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
         }
     }
     Ok(peers)
-}
-
-/// Whether the target of a planned change has every change up to `lsn`. A
-/// replica can have another name in the registry than its node: then every
-/// replica has to be there.
-fn has_every_change(replicas: &[ReplicaState], target: &str, lsn: u64) -> bool {
-    let reached =
-        |replica: &ReplicaState| replica.last_durable_lsn.max(replica.last_acked_lsn) >= lsn;
-    match replicas.iter().find(|replica| replica.id == target) {
-        Some(replica) => reached(replica),
-        None => !replicas.is_empty() && replicas.iter().all(reached),
-    }
 }
 
 /// Empty for an address that can't be used, so that nothing connects to it.
@@ -2112,7 +2099,13 @@ impl SupervisorNode {
         //    renews the lease, so the lease can't refuse them. If the target
         //    doesn't get there in time, this server stays the primary: every
         //    write that it answered with OK would be missing on the target.
-        let planned = runtime.begin_planned_change_of_the_primary();
+        let Some(planned) = runtime.begin_planned_change_of_the_primary() else {
+            return SupervisorSwitchoverReply {
+                new_term: self.current_term(),
+                error: "a switchover is already in progress".into(),
+                ..Default::default()
+            };
+        };
         let deadline = Instant::now() + timeout;
         let mut target_lsn = None;
         loop {
@@ -2120,14 +2113,14 @@ impl SupervisorNode {
                 let primary = runtime.primary_replication();
                 target_lsn = Some(primary.map_or(0, |primary| primary.current_logical_lsn()));
             }
-            let there = target_lsn.is_some_and(|lsn| {
-                lsn == 0
-                    || runtime.primary_replication().is_some_and(|primary| {
-                        has_every_change(&primary.replica_snapshots(), &req.target_node_id, lsn)
-                    })
-            });
-            if there {
-                break;
+            if let Some(lsn) = target_lsn {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if self
+                    .switchover_target_ready(&target_addr, &req.target_node_id, lsn, remaining)
+                    .await
+                {
+                    break;
+                }
             }
             if Instant::now() >= deadline {
                 let error = match target_lsn {
@@ -3154,6 +3147,30 @@ impl SupervisorNode {
                 Err("request_vote timeout".to_string())
             }
         }
+    }
+
+    async fn switchover_target_ready(
+        &self,
+        addr: &str,
+        node_id: &str,
+        lsn: u64,
+        remaining: Duration,
+    ) -> bool {
+        let timeout = remaining.min(Duration::from_millis(750));
+        let probe = async {
+            let channel = self.peer_channel(addr, timeout).await.ok()?;
+            let mut client = RedDbSupervisorClient::new(channel);
+            let request = self.decorate_outbound(Default::default());
+            let reply = client.supervisor_status(request).await.ok()?;
+            let status = reply.get_ref();
+            Some(
+                status.node_id == node_id
+                    && status.profile == "data"
+                    && status.role == "replica"
+                    && status.last_applied_lsn >= lsn,
+            )
+        };
+        matches!(tokio::time::timeout(timeout, probe).await, Ok(Some(true)))
     }
 
     async fn send_switchover_rpc(

@@ -728,6 +728,24 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     }
     wait_for_row_count(&node_b.runtime, "sw_items", 5, Duration::from_secs(5)).await;
 
+    let wrong_target = leader_client
+        .coordinated_switchover(auth_req(
+            secret,
+            SupervisorSwitchoverRequest {
+                target_node_id: "node-c".into(),
+                target_addr: r_addr.clone(),
+                timeout_ms: 200,
+            },
+        ))
+        .await
+        .expect("mismatched target")
+        .into_inner();
+    assert!(!wrong_target.ok);
+    assert!(matches!(
+        node_a.runtime.replication_role(),
+        ReplicationRole::Primary
+    ));
+
     let sw = leader_client
         .coordinated_switchover(auth_req(
             secret,

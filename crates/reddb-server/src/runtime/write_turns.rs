@@ -132,17 +132,16 @@ pub(crate) struct PlannedChange {
 }
 
 impl PlannedChange {
-    pub(super) fn begin(gate: &Arc<WriteGate>) -> Self {
-        gate.set_changing_role(true);
-        Self {
+    pub(super) fn begin(gate: &Arc<WriteGate>) -> Option<Self> {
+        gate.try_begin_planned_change().then(|| Self {
             gate: Arc::clone(gate),
-        }
+        })
     }
 }
 
 impl Drop for PlannedChange {
     fn drop(&mut self) {
-        self.gate.set_changing_role(false);
+        self.gate.end_planned_change();
     }
 }
 
