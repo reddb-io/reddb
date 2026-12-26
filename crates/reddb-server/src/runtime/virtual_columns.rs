@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use reddb_rql::ast::{
     DeleteQuery, Expr, FieldRef, Filter, JoinQuery, OrderByClause, ReturningItem, SelectItem, Span,
-    TableQuery, TableSource, UpdateQuery,
+    TableQuery, TableSource, UpdateQuery, MASKED_EXPR,
 };
 use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 
@@ -35,12 +35,39 @@ pub(crate) fn contract_has_virtual_generated_columns(
 
 type VirtualExpressions = (Arc<CollectionContract>, HashMap<String, Expr>);
 
-/// What stands for each virtual column of `table`, in terms of stored ones.
-/// `None` if it has no virtual column.
+/// What stands for each virtual column of `table` in a statement, in terms of
+/// stored columns: its value, or what the caller sees in place of it. `None` if
+/// the table has no virtual column.
 fn virtual_expressions(
     runtime: &RedDBRuntime,
     table: &str,
     alias: Option<&str>,
+) -> RedDBResult<Option<VirtualExpressions>> {
+    let plan = super::masking::active_plan_for_table(table);
+    virtual_values(runtime, table, alias, |name, value| {
+        match plan.as_ref().and_then(|plan| plan.function_for(name)) {
+            None => value,
+            Some(ColumnMaskingFunction::Nullify) => Expr::lit(Value::Null),
+            Some(function) => masked(value, function),
+        }
+    })
+}
+
+/// `value` as `function` shows it.
+fn masked(value: Expr, function: &ColumnMaskingFunction) -> Expr {
+    Expr::FunctionCall {
+        name: MASKED_EXPR.to_string(),
+        args: vec![value, Expr::lit(Value::text(function.to_spec()))],
+        span: Span::synthetic(),
+    }
+}
+
+/// The value of each virtual column of `table`, after `shown`.
+fn virtual_values(
+    runtime: &RedDBRuntime,
+    table: &str,
+    alias: Option<&str>,
+    shown: impl Fn(&str, Expr) -> Expr,
 ) -> RedDBResult<Option<VirtualExpressions>> {
     let Some(contract) = runtime.db().collection_contract_arc(table) else {
         return Ok(None);
@@ -61,7 +88,7 @@ fn virtual_expressions(
         }
         let mut expanded = schema_expr.expression().clone();
         rewrite_expr(&mut expanded, table, alias, &virtual_exprs);
-        virtual_exprs.insert(column.name.clone(), expanded);
+        virtual_exprs.insert(column.name.clone(), shown(&column.name, expanded));
     }
     Ok(Some((contract, virtual_exprs)))
 }
@@ -70,12 +97,32 @@ pub(crate) fn expand_virtual_generated_columns(
     runtime: &RedDBRuntime,
     table: &mut TableQuery,
 ) -> RedDBResult<()> {
-    let Some((contract, virtual_exprs)) =
-        virtual_expressions(runtime, &table.table, table.alias.as_deref())?
-    else {
-        return Ok(());
-    };
+    if let Some(expressions) = virtual_expressions(runtime, &table.table, table.alias.as_deref())? {
+        replace_virtual_columns(table, expressions);
+    }
+    Ok(())
+}
 
+/// The same for a check of what a query reads. A column that `plan` masks is a
+/// call of [`MASKED_EXPR`], whatever the mask is, with the columns it reads.
+pub(super) fn expand_with_marks(
+    runtime: &RedDBRuntime,
+    table: &mut TableQuery,
+    plan: Option<&super::masking::TableMaskingPlan>,
+) -> RedDBResult<()> {
+    let marked = |name: &str, value| match plan.and_then(|plan| plan.function_for(name)) {
+        Some(function) => masked(value, function),
+        None => value,
+    };
+    if let Some(expressions) =
+        virtual_values(runtime, &table.table, table.alias.as_deref(), marked)?
+    {
+        replace_virtual_columns(table, expressions);
+    }
+    Ok(())
+}
+
+fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): VirtualExpressions) {
     let table_name = table.table.clone();
     let table_alias = table.alias.clone();
     let mut touched = false;
@@ -181,7 +228,6 @@ pub(crate) fn expand_virtual_generated_columns(
     if touched && !table.select_items.is_empty() {
         table.columns.clear();
     }
-    Ok(())
 }
 
 fn has_virtual_columns(runtime: &RedDBRuntime, table: &str) -> bool {
@@ -379,19 +425,6 @@ pub(super) fn check_rows_to_return(
     Ok(())
 }
 
-/// Rewrite `predicate`, a condition on the rows of `table`.
-pub(super) fn expand_condition(
-    runtime: &RedDBRuntime,
-    table: &str,
-    alias: Option<&str>,
-    predicate: &mut Expr,
-) -> RedDBResult<()> {
-    if let Some((_, expressions)) = virtual_expressions(runtime, table, alias)? {
-        rewrite_expr(predicate, table, alias, &expressions);
-    }
-    Ok(())
-}
-
 fn is_named_table(table: &TableQuery) -> bool {
     matches!(table.source, None | Some(TableSource::Name(_)))
 }
@@ -504,6 +537,64 @@ pub(super) fn add_to_join_side(
         }
     }
     Ok(())
+}
+
+/// `policy`, a row policy of `table`, with the expressions of virtual columns.
+/// A policy tests the value, also where the caller sees a mask.
+pub(super) fn expand_in_policy(
+    runtime: &RedDBRuntime,
+    table: &str,
+    policy: Filter,
+) -> RedDBResult<Filter> {
+    let contract = runtime.db().collection_contract_arc(table);
+    let Some(contract) = contract.filter(|it| contract_has_virtual_generated_columns(it)) else {
+        return Ok(policy);
+    };
+    let mut condition = filter_to_expr(&policy);
+    // A policy also finds a stored column that is written in another case.
+    super::having_exists::rewrite_expr(&mut condition, &mut |expr| {
+        if let Expr::Column {
+            field: FieldRef::TableColumn { column, .. },
+            ..
+        } = expr
+        {
+            let columns = &contract.declared_columns;
+            if !columns.iter().any(|declared| declared.name == *column) {
+                let mut columns = columns.iter();
+                if let Some(declared) = columns.find(|it| it.name.eq_ignore_ascii_case(column)) {
+                    if declared
+                        .generated
+                        .as_ref()
+                        .is_some_and(|it| it.is_virtual())
+                    {
+                        *column = declared.name.clone();
+                    }
+                }
+            }
+        }
+        Ok(false)
+    })?;
+    let Some((_, values)) = virtual_values(runtime, table, None, |_, value| value)? else {
+        return Ok(policy);
+    };
+    Ok(if rewrite_expr(&mut condition, table, None, &values) {
+        expr_to_filter(&condition)
+    } else {
+        policy
+    })
+}
+
+/// Replace the virtual columns of `table` in `expr`. Tells whether it has any.
+pub(super) fn expand_in_expr(
+    runtime: &RedDBRuntime,
+    table: &str,
+    alias: Option<&str>,
+    expr: &mut Expr,
+) -> RedDBResult<bool> {
+    Ok(match virtual_expressions(runtime, table, alias)? {
+        Some((_, expressions)) => rewrite_expr(expr, table, alias, &expressions),
+        None => false,
+    })
 }
 
 fn expand_wildcard_items(

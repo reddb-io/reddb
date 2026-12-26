@@ -414,11 +414,8 @@ impl RedDBRuntime {
             }),
             (policy, predicate) => policy.or(predicate),
         };
-        if let Some(predicate) = &mut inner.where_expr {
-            let alias = inner.alias.as_deref();
-            super::virtual_columns::expand_condition(self, &inner.table, alias, predicate)?;
-        }
         test_one_row(inner);
+        super::virtual_columns::expand_virtual_generated_columns(self, inner)?;
         Ok((parameters, None))
     }
 
@@ -598,9 +595,10 @@ impl<'a> RowExists<'a> {
             let QueryExpr::Table(inner) = query.query.as_mut() else {
                 return Err(query_error("EXISTS requires one inner table"));
             };
-            let (bindings, read) = runtime.bind_exists(inner, &outer, &written, None, scope)?;
-            for binding in &bindings {
+            let (mut bindings, read) = runtime.bind_exists(inner, &outer, &written, None, scope)?;
+            for binding in &mut bindings {
                 collect_expr_columns(binding, table, alias, &mut plan.outer_columns);
+                super::virtual_columns::expand_in_expr(runtime, table, alias, binding)?;
             }
             if let Some(read) = read {
                 for record in &read {
@@ -644,7 +642,6 @@ impl<'a> RowExists<'a> {
             args.extend(bindings);
             Ok(true)
         })?;
-        super::virtual_columns::expand_condition(runtime, table, alias, &mut predicate)?;
         if !plan.outer_columns.is_empty() {
             runtime.check_table_column_projection_authz_with_columns(
                 &outer_query,
