@@ -62,6 +62,12 @@ const MORE_TO_START_AGAIN: u64 = 4;
 #[cfg(test)]
 const REAL_DISK: u64 = u64::MAX;
 
+#[cfg(test)]
+thread_local! {
+    /// The free space that a store finds which this thread opens.
+    pub(crate) static FREE_AT_START: std::cell::Cell<u64> = const { std::cell::Cell::new(REAL_DISK) };
+}
+
 /// What a write does with the room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RoomUse {
@@ -163,7 +169,7 @@ impl Default for DiskRoom {
             next_look: AtomicU64::new(0),
             seen: parking_lot::RwLock::new(None),
             #[cfg(test)]
-            free_for_test: AtomicU64::new(REAL_DISK),
+            free_for_test: AtomicU64::new(FREE_AT_START.get()),
             #[cfg(test)]
             refuse_rows_for_test: AtomicBool::new(false),
         }

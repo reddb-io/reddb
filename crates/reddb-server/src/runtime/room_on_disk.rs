@@ -46,11 +46,18 @@ impl RedDBRuntime {
         }
     }
 
-    /// For rows that come from another server. A copy without room doesn't take
-    /// them, so they are not confirmed and are sent again. The caller holds no
-    /// lock, because this can save.
+    /// For changes that come from another server. A copy without room doesn't
+    /// take them, so they are not confirmed and are sent again. The caller holds
+    /// no lock, because this can save.
+    ///
+    /// The owner refuses new rows at the upper limit. A copy takes all changes
+    /// until the lower one, because a `DELETE` can be among them.
     pub(crate) fn check_room_for_copy(&self) -> RedDBResult<()> {
-        self.check_room_on_disk(WriteKind::Dml)
+        let store = self.inner.db.snapshot().store();
+        if store.check_disk_room(RoomUse::Takes).is_err() && store.a_save_makes_disk_room() {
+            self.save_for_room(&store);
+        }
+        self.check_room_on_disk(WriteKind::Delete)
     }
 
     /// Whether [`Self::check_room_for_copy`] has something to do.
@@ -111,7 +118,10 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::api::RedDBError;
+    use crate::auth::store::AuthStore;
+    use crate::auth::{AuthConfig, Role};
     use crate::health::HealthState;
+    use crate::runtime::masking::tests::as_user;
     use crate::storage::unified::store::disk_room::DISK_RESERVE_BYTES;
     use crate::{RedDBOptions, StorageDeployPreset};
     use std::path::Path;
@@ -216,6 +226,88 @@ mod tests {
         assert_eq!(rows(&runtime), [2, 3, 4]);
         drop((store, runtime));
         assert_eq!(rows(&open(&path)), [2, 3, 4]);
+    }
+
+    /// The owner refuses new rows first. So what a copy gets between the two
+    /// limits can be a `DELETE`, and it must not wait for room.
+    #[test]
+    fn a_copy_takes_changes_until_the_lower_limit() {
+        let folder = tempfile::tempdir().expect("folder");
+        let runtime = open(&folder.path().join("copy.rdb"));
+        let store = runtime.db().store();
+        store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 8 * 5 - 1));
+        refused(&runtime, "CREATE TABLE t (id INTEGER)");
+        assert!(runtime.lacks_room_for_copy());
+        runtime.check_room_for_copy().expect("room for a DELETE");
+        store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2 - 1));
+        assert!(runtime.check_room_for_copy().is_err());
+        store.set_free_disk_for_test(None);
+        assert!(!runtime.lacks_room_for_copy());
+        runtime.check_room_for_copy().expect("room");
+    }
+
+    /// Between the two limits, what takes data away or shuts somebody out.
+    #[test]
+    fn removing_and_shutting_out_work_longer_than_adding() {
+        let folder = tempfile::tempdir().expect("folder");
+        let runtime = open(&folder.path().join("less.rdb"));
+        let store = runtime.db().store();
+        let run = |sql: &str| {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        };
+        for sql in [
+            "CREATE TABLE t (id INTEGER, owner TEXT)",
+            "INSERT INTO t (id, owner) VALUES (1, 'a')",
+            "CREATE MATERIALIZED VIEW some AS SELECT id FROM t",
+            "CREATE VIEW names AS SELECT owner FROM t",
+            "CREATE SCHEMA old",
+            "CREATE SEQUENCE ids",
+            "CREATE QUEUE jobs",
+            "QUEUE GROUP CREATE jobs workers",
+            "QUEUE PUSH jobs 'a'",
+            "QUEUE PUSH jobs 'b'",
+        ] {
+            run(sql);
+        }
+        let auth = Arc::new(AuthStore::new(AuthConfig::default()));
+        auth.bootstrap("admin", "admin-pw").expect("administrator");
+        auth.create_user("reader", "reader-pw", Role::Read)
+            .expect("reader");
+        runtime.set_auth_store(auth);
+        let as_admin = |sql: &str| as_user("admin", Role::Admin, || run(sql));
+        as_admin("GRANT INSERT ON TABLE t TO reader");
+
+        store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 8 * 5 - 1));
+        for sql in [
+            "QUEUE PUSH jobs 'c'",
+            "CREATE VIEW more AS SELECT id FROM t",
+            "CREATE SCHEMA more",
+            "CREATE SEQUENCE more",
+            "CREATE QUEUE more",
+        ] {
+            refused(&runtime, sql);
+        }
+        let read = run("QUEUE READ jobs GROUP workers CONSUMER one COUNT 1");
+        let message = read.result.records[0].get("message_id").expect("message");
+        run(&format!(
+            "QUEUE ACK jobs GROUP workers '{}'",
+            message.plain_text()
+        ));
+        for sql in [
+            "QUEUE PURGE jobs",
+            "CREATE POLICY nobody ON t FOR SELECT USING (owner = 'x')",
+            "DROP POLICY nobody ON t",
+            "DROP VIEW names",
+            "DROP MATERIALIZED VIEW some",
+            "DROP SCHEMA old",
+            "DROP SEQUENCE ids",
+            "DROP QUEUE jobs",
+        ] {
+            run(sql);
+        }
+        as_admin("REVOKE INSERT ON TABLE t FROM reader");
     }
 
     #[test]

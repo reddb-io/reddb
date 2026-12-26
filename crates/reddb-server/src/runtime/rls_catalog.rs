@@ -9,7 +9,9 @@ fn definitions_key(table: &str) -> String {
 
 impl RedDBRuntime {
     fn check_rls_ddl(&self) -> RedDBResult<()> {
-        self.check_write(write_gate::WriteKind::Ddl)?;
+        // Both `CREATE` and `DROP` can shut somebody out, so they work as long
+        // as `DELETE` does on an almost full disk.
+        self.check_write(write_gate::WriteKind::Drop)?;
         if self
             .inner
             .transaction_state

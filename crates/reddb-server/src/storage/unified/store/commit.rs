@@ -10456,6 +10456,41 @@ mod bounded_wal_replay_tests {
         }
     }
 
+    /// The rows need more memory than there is, so the start saves in between
+    /// (B-1151). Without a start nobody could delete anything.
+    #[test]
+    fn a_start_that_saves_in_the_middle_works_on_a_full_disk() {
+        use crate::storage::unified::store::disk_room::FREE_AT_START;
+
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("full.rdb");
+        let config = UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(2 * 1024 * 1024),
+            page_cache_slots: Some(32),
+            durability_mode: DurabilityMode::Strict,
+            ..UnifiedStoreConfig::default()
+        };
+        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("store");
+        store.create_collection("logs").expect("collection");
+        for id in 1..=450u64 {
+            let row = make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0);
+            store.insert("logs", row).expect("row");
+        }
+        // Without a save, so all rows are only in the log.
+        drop(store);
+
+        let before = FREE_AT_START.replace(1 << 20);
+        let store = UnifiedStore::open_with_config(&path, config);
+        FREE_AT_START.set(before);
+        let store = store.expect("start on a full disk");
+        assert!(store.replay_checkpoint_flushes() > 0);
+        assert_eq!(store.get_collection("logs").expect("logs").count(), 450);
+        let error = store.persist().expect_err("a save needs room").to_string();
+        assert!(error.contains("the disk is almost full"), "{error}");
+        store.set_free_disk_for_test(None);
+        store.persist().expect("saved");
+    }
+
     #[test]
     fn bounded_streaming_wal_replay_truncates_torn_tail_before_mid_replay_flush() {
         use std::io::Write;

@@ -3650,8 +3650,12 @@ impl UnifiedStore {
             self.full_compact_clean.store(false, Ordering::Release);
         }
         self.ensure_pager_writeback_available()?;
-        // A save that fails in the middle ends all writes until a restart.
-        self.check_disk_room_for_save()?;
+        // A save that fails in the middle ends all writes until a restart. One in
+        // the middle of the replay keeps the log, so the next start repeats it,
+        // and without a start nobody could delete anything.
+        if truncate_wal {
+            self.check_disk_room_for_save()?;
+        }
         // When invoked directly without a caller-supplied `PreparedPrimary`
         // (for example `store.persist()`) and the caller does not already hold
         // `vault_publication_lock`, run the off-lock staging phase before
