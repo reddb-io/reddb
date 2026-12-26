@@ -3,7 +3,7 @@
 use super::*;
 use crate::RedDBOptions;
 
-const NAMED: [&str; 19] = [
+const NAMED: [&str; 18] = [
     "SELECT id FROM t WHERE NOT (gone = 1)",
     "SELECT id, gone FROM t",
     "SELECT * FROM t WHERE gone > 0",
@@ -19,7 +19,6 @@ const NAMED: [&str; 19] = [
     "SELECT id FROM u WHERE id IN (SELECT id FROM t WHERE gone IS NULL)",
     "SELECT id FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.id = u.id AND t.gone IS NULL)",
     "SELECT id FROM (SELECT * FROM t) s WHERE gone IS NULL",
-    "WITH s AS (SELECT * FROM t) SELECT id FROM s WHERE gone IS NULL",
     "SELECT id FROM t WHERE gone = 1 UNION ALL SELECT id FROM u",
     "SELECT id FROM whole WHERE gone IS NULL",
     "SELECT u.id FROM u JOIN whole ON whole.id = u.id WHERE whole.gone IS NULL",

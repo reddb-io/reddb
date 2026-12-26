@@ -105,14 +105,7 @@ fn add_sides<'q>(query: &'q QueryExpr, depth: usize, sides: &mut Vec<Side<'q>>) 
             add_sides(&join.right, depth, sides);
             return;
         }
-        QueryExpr::Table(table) => {
-            let mut names = table_scopes(table);
-            // A WITH name is already replaced by its SELECT.
-            if let Some(name) = table.table.strip_prefix("__cte_") {
-                names.push(name.to_string());
-            }
-            names
-        }
+        QueryExpr::Table(table) => table_scopes(table),
         other => relation_scopes_for_query(other),
     };
     sides.push(Side {
