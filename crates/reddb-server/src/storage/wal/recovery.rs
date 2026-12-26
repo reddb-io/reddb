@@ -629,6 +629,11 @@ impl PointInTimeRecovery {
             }
         }
 
+        if records_applied > 0 {
+            crate::runtime::note_restore(&db.store()).map_err(|err| {
+                BackendError::Internal(format!("mark the restored database failed: {err}"))
+            })?;
+        }
         db.flush().map_err(|err| {
             BackendError::Internal(format!("flush restored database failed: {err}"))
         })?;
