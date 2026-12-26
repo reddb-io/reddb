@@ -1526,9 +1526,10 @@ impl ShardedHashIndex {
 
     /// See [`PagedHashIndex::excludes_text`].
     pub(crate) fn excludes_text(&self, text: &[u8]) -> bool {
-        self.paged
-            .as_ref()
-            .is_some_and(|provider| provider.excludes_text(text))
+        match &self.paged {
+            Some(provider) => provider.excludes_text(text),
+            None => self.shard_for(text).read().get(text).is_empty(),
+        }
     }
 
     /// Owned candidate lookup directly on a cached `Arc<ShardedHashIndex>`
