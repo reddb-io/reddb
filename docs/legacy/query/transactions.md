@@ -313,16 +313,17 @@ adds SSI rw-antidependency checks for SQL table rows:
 Serializable transactions record visible SQL table-row reads by stable
 logical row id. When a concurrent serializable transaction writes a newer
 version of the same logical row, RedDB records the rw-antidependency edge.
-At commit, a transaction that would complete a dangerous structure of two
+It makes no difference whether the row is read before or after the other
+transaction commits. At commit, a transaction in the middle of two
 consecutive rw-antidependency edges aborts with the existing retryable
-`serialization conflict` error class.
+`serialization conflict` error class. A transaction that only reads is
+never refused.
 
-SSI state is retained while overlapping transactions can still need it:
-read sets and rw edges are dropped when transactions commit or roll back
-and the active serializable overlap drains. This follows the same retention
-boundary as the oldest-active MVCC machinery; a long-running serializable
-transaction can therefore retain concurrent committed SSI metadata until it
-finishes.
+SSI state is retained while overlapping transactions can still need it: the
+rows that a committed transaction read and changed are kept until every
+serializable transaction that began before its commit has ended. There is no
+upper limit, so don't leave a serializable transaction open for long.
+Transactions with other isolation levels keep nothing here.
 
 ## Limitations
 

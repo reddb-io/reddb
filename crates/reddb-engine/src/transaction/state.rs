@@ -73,10 +73,11 @@ impl TransactionState {
         isolation: IsolationLevel,
         read_only: bool,
     ) -> Xid {
-        let xid = self.snapshot_manager.begin_transaction();
-        if isolation == IsolationLevel::Serializable {
-            self.snapshot_manager.begin_serializable(xid);
-        }
+        let xid = if isolation == IsolationLevel::Serializable {
+            self.snapshot_manager.begin_serializable()
+        } else {
+            self.snapshot_manager.begin_transaction()
+        };
         let context = TxnContext {
             xid,
             started_unix_ms: crate::clock::current_unix_ms(),
