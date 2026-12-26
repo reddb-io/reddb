@@ -8,9 +8,9 @@ use crate::{RedDBOptions, RedDBRuntime};
 use std::path::Path;
 use std::sync::mpsc::channel;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const LONG: Duration = Duration::from_secs(30);
+const PHASE: Duration = Duration::from_secs(10);
 
 fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> crate::RedDBResult<RuntimeQueryResult> {
     set_current_connection_id(connection);
@@ -48,7 +48,7 @@ enum Reply {
     Full,
 }
 
-fn beside_the_commit(test: &str, setup: &[&str], first: &str, second: &str, reply: Reply) {
+fn beside_the_commit(test: &str, setup: &[&str], first: &str, second: &'static str, reply: Reply) {
     const CHILD: &str = "REDDB_TEST_QUEUE_COMMIT_DIR";
     let open = |dir: &Path| {
         RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("open")
@@ -88,38 +88,56 @@ fn beside_the_commit(test: &str, setup: &[&str], first: &str, second: &str, repl
     run(&rt, 2, "BEGIN").unwrap();
     let first_id = message_id(run(&rt, 2, first).unwrap());
     let xid = rt.inner.transaction_state.writer_xid(2).unwrap();
-    let (reached, in_commit) = channel();
-    let (go_on, wait) = channel::<()>();
-    let (started, snapshot) = channel();
-    let hook = parking_lot::Mutex::new(Some(wait));
+    let store = rt.db().store();
+    let cold = !store.result_cache_format_fenced();
+    let (started, ready) = channel();
+    let (logged, in_commit) = channel();
+    let (resume, wait) = channel();
+    let (observed, proof) = channel();
+    let in_commit = parking_lot::Mutex::new(in_commit);
+    let wait = parking_lot::Mutex::new(wait);
     rt.index_store_ref()
         .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
-            if phase == MutationTestPhase::TransactionWalCommitted {
-                let wait = hook.lock().take();
-                if let Some(wait) = wait {
-                    reached.send(()).unwrap();
-                    wait.recv_timeout(LONG).expect("resume commit");
+            let fence = &store.vault_publication_lock;
+            if phase == MutationTestPhase::QueuePushStarted {
+                let _ = started.send(store.result_cache_format_fenced());
+                if in_commit.lock().recv_timeout(PHASE).is_ok() {
+                    let hidden = capture_current_snapshot()
+                        .is_some_and(|ctx| ctx.snapshot.in_progress.contains(&xid));
+                    let blocked = !fence.is_owned_by_current_thread() && fence.try_lock().is_none();
+                    let _ = resume.send((hidden, blocked));
                 }
-            } else if phase == MutationTestPhase::QueuePushStarted {
-                let ctx = capture_current_snapshot().expect("push snapshot");
-                started
-                    .send(ctx.snapshot.in_progress.contains(&xid))
-                    .unwrap();
+            } else if phase == MutationTestPhase::TransactionWalCommitted {
+                let exclusive = fence.is_exclusively_owned_by_current_thread();
+                let _ = logged.send(());
+                let probe = wait.lock().recv_timeout(PHASE);
+                let _ = observed.send((exclusive, probe));
             }
         })));
-    let push = std::thread::scope(|scope| {
-        let commit = scope.spawn(|| run(&rt, 2, "COMMIT"));
-        in_commit.recv_timeout(LONG).expect("inside the COMMIT");
-        let push = scope.spawn(|| run(&rt, 3, second));
-        let overlapping = snapshot.recv_timeout(Duration::from_secs(10));
-        go_on.send(()).expect("go on");
-        assert!(
-            overlapping.expect("second push started"),
-            "first transaction must still be open"
-        );
-        commit.join().expect("COMMIT").expect("committed");
-        push.join().expect("QUEUE PUSH")
-    });
+    let issue = |connection, sql: &'static str| {
+        let rt = rt.clone();
+        let (send, reply) = channel();
+        std::thread::spawn(move || {
+            let _ = send.send(run(&rt, connection, sql));
+        });
+        reply
+    };
+    let push = issue(3, second);
+    let framed = ready.recv_timeout(PHASE);
+    let commit = issue(2, "COMMIT");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let commit = commit.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let push = push.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let overlap = proof.try_recv();
+    eprintln!("\n{test} xid={xid} first={first_id} cold={cold} fenced_at_push={framed:?}");
+    eprintln!("COMMIT={commit:?} PUSH={push:?}");
+    framed.expect("second push did not reach its snapshot hook");
+    let (exclusive, probe) = overlap.expect("COMMIT did not reach the WAL hook");
+    let (hidden, blocked) = probe.expect("no snapshot probe while COMMIT held the fence");
+    eprintln!("exclusive={exclusive} xid_in_progress={hidden} contended={blocked}");
+    assert!(exclusive && hidden && blocked, "missing overlap");
+    commit.expect("COMMIT reply").expect("committed");
+    let push = push.expect("QUEUE PUSH reply");
     let mut expected = vec![(first_id.clone(), "first".to_owned())];
     match reply {
         Reply::Same => assert_eq!(message_id(push.unwrap()), first_id),
