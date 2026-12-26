@@ -450,6 +450,45 @@ mod tests {
         }
     }
 
+    /// Asking for the text beside each number costs no read of the index.
+    #[test]
+    fn an_index_with_numbers_alone_excludes_a_text_without_a_read() {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = open(&directory);
+        exec(&runtime, "CREATE DOCUMENT d");
+        exec(&runtime, "CREATE INDEX d_n ON d (n) USING HASH");
+        let known = |key: &[u8]| {
+            let indexes = &runtime.index_store_ref().hash;
+            indexes.with_index("d", "d_n", |index| {
+                index.expect("index").try_contains_key(key)
+            })
+        };
+        let rows = |condition: &str| {
+            let sql = format!("SELECT nr FROM d WHERE {condition}");
+            numbers(&runtime, &sql).len()
+        };
+        exec(
+            &runtime,
+            r#"INSERT INTO d DOCUMENT VALUES ({"nr":1,"n":5}), ({"nr":2,"n":6})"#,
+        );
+        runtime.checkpoint().expect("checkpoint");
+        assert_eq!(known(b"5"), Some(false));
+        assert_eq!(known(&5.0f64.to_le_bytes()), Some(false));
+        assert_eq!(known(&5i64.to_le_bytes()), None, "this needs a read");
+        assert_eq!((rows("n = 5"), rows("n = '5'")), (1, 1));
+
+        exec(
+            &runtime,
+            r#"INSERT INTO d DOCUMENT VALUES ({"nr":3,"n":"5"})"#,
+        );
+        assert_eq!(known(b"5"), Some(true));
+        assert_eq!((rows("n = 5"), rows("n = '5'")), (2, 2));
+        runtime.checkpoint().expect("checkpoint");
+        assert_eq!(known(b"5"), None, "the text is on disk now");
+        assert_eq!((rows("n = 5"), rows("n = '5'")), (2, 2));
+        assert_eq!((rows("n IN (5, 6)"), rows("n = 6")), (3, 1));
+    }
+
     /// A `DELETE` on its own, which takes another way than one in `BEGIN`.
     #[test]
     fn a_delete_by_index_leaves_no_equal_document_behind() {
