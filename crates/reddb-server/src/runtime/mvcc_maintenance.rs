@@ -313,8 +313,10 @@ mod tests {
     /// stopped here with 33,000 old versions that every `UPDATE` walked over.
     #[test]
     fn many_old_versions_do_not_make_a_small_table_a_large_one() {
-        use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
-        for (bounded, first_pass_after) in [(true, 0), (true, 400), (false, 0), (false, 400)] {
+        use crate::storage::unified::store::{
+            MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
+        };
+        for (bounded, first_pass_after) in [(true, 0), (true, 350), (false, 0), (false, 350)] {
             let directory = tempfile::tempdir().unwrap();
             let mut options = RedDBOptions::persistent(directory.path().join("small.rdb"));
             if bounded {
@@ -339,7 +341,7 @@ mod tests {
                     runtime.try_reclaim_history_tick();
                 }
             };
-            for n in 0..340 {
+            for n in 0..400 {
                 if n == first_pass_after {
                     clean(4);
                 }
@@ -349,7 +351,9 @@ mod tests {
             // checkpoint, and nothing changes from here on.
             runtime.checkpoint().unwrap();
             let before = stored();
-            assert!(before as u64 > MAINTENANCE_PACED_FROM_ROWS, "{before}");
+            // Still a large table after the share of this checkpoint.
+            let large = MAINTENANCE_PACED_FROM_ROWS + MAINTENANCE_ROWS_PER_CHECKPOINT as u64;
+            assert!(before as u64 > large, "{before}");
             let mut ticks = 0;
             while stored() > 300 && ticks < 3_000 {
                 clean(1);
@@ -362,7 +366,7 @@ mod tests {
             );
             assert!(stored() <= 300, "{} versions stay", stored());
             assert_eq!(
-                run("SELECT id FROM small WHERE n = 340")
+                run("SELECT id FROM small WHERE n = 400")
                     .result
                     .records
                     .len(),
