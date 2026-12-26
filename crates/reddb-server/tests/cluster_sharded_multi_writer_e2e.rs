@@ -2968,38 +2968,54 @@ async fn check_large_statement(operation: &str) {
             .into_iter()
             .flat_map(|value| (1..=5000).map(move |id| (id, value)))
             .collect();
-        for node in &nodes {
-            let table = node
-                .runtime
-                .db()
-                .store()
-                .get_collection("statement_rows")
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut differences = Vec::new();
+            for node in &nodes {
+                // A checkpoint can replace the collection or page out its rows
+                // while a copy is catching up. Read the current local view.
+                let table = node
+                    .runtime
+                    .db()
+                    .store()
+                    .get_collection("statement_rows")
+                    .unwrap();
                 let mut actual = Vec::new();
-                table.scan_for_each(None, |entity| {
-                    let row = entity.data.as_row().expect("stored row");
-                    actual.push((
-                        val_as_i64(row.get_field("id")).unwrap(),
-                        val_as_i64(row.get_field("v")).unwrap(),
-                    ));
-                    true
-                });
+                table
+                    .try_scan_for_each(None, usize::MAX, |entity| {
+                        let row = entity.data.as_row().expect("stored row");
+                        actual.push((
+                            val_as_i64(row.get_field("id")).unwrap(),
+                            val_as_i64(row.get_field("v")).unwrap(),
+                        ));
+                        true
+                    })
+                    .expect("read local rows including paged data");
                 actual.sort_unstable();
-                if actual == expected {
-                    break;
+                if actual != expected {
+                    let index = actual
+                        .iter()
+                        .zip(&expected)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    differences.push(format!(
+                        "{}: {} rows, first difference at {index}: {:?} vs {:?}",
+                        node.node_id,
+                        actual.len(),
+                        actual.get(index),
+                        expected.get(index)
+                    ));
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "{operation} on {}: {} of {} rows, first difference {:?}",
-                    node.node_id,
-                    actual.len(),
-                    expected.len(),
-                    actual.iter().zip(&expected).find(|(a, b)| a != b)
-                );
-                std::thread::sleep(Duration::from_millis(50));
             }
+            if differences.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{operation}: expected {} rows with v={wanted:?}, {differences:?}",
+                expected.len()
+            );
+            std::thread::sleep(Duration::from_millis(50));
         }
     };
 
