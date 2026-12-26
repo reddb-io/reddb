@@ -1083,7 +1083,7 @@ impl crate::RedDBRuntime {
                             Ok(handoff) => match bg.enqueue_volume_delta(&self.inner, handoff) {
                                 Ok(()) => {
                                     if ending {
-                                        store.pace_in_flight_volume_deltas(touches, left());
+                                        store.pace_in_flight_volume_deltas(touches, rows, left());
                                     }
                                     return Ok(());
                                 }
@@ -1098,7 +1098,7 @@ impl crate::RedDBRuntime {
                                 let collection = returned_trigger.collection.clone();
                                 drop(returned_trigger);
                                 if memory {
-                                    store.wait_for_in_flight_volume_delta(&collection, left());
+                                    store.wait_for_volume_delta_or_slices(&collection, left());
                                 }
                                 return Ok(());
                             }

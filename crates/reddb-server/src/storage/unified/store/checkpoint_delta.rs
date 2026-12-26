@@ -789,6 +789,19 @@ impl VolumeDeltaTelemetry {
     }
 }
 
+fn revisions_delta(current: &[(u64, u64)], before: &[(u64, u64)]) -> u64 {
+    current
+        .iter()
+        .map(|&(segment, revision)| {
+            let prev = before
+                .iter()
+                .find_map(|&(s, r)| (s == segment).then_some(r))
+                .unwrap_or(0);
+            revision.saturating_sub(prev)
+        })
+        .sum()
+}
+
 impl VolumeDeltaCoordinator {
     #[inline]
     pub(super) fn has_in_flight(&self) -> bool {
