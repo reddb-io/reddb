@@ -4,6 +4,7 @@ use crate::runtime::execution_context::{clear_current_connection_id, set_current
 use crate::runtime::index_store::MutationTestPhase;
 use crate::storage::StorageDeployPreset;
 use crate::RedDBOptions;
+use reddb_types::Value;
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -24,17 +25,21 @@ fn primary(path: &Path, enable_pull: bool) -> RedDBRuntime {
     .expect("primary");
     rt.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")
         .expect("create t");
-    rt.execute_query("INSERT INTO t (id, n) VALUES (1, 0), (2, 0)")
+    let seeded = rt
+        .execute_query("INSERT INTO t (id, n) VALUES (1, 0), (2, 0)")
         .expect("seed committed rows");
+    assert_eq!(seeded.affected_rows, 2, "seed committed rows");
     rt
 }
 
 fn update(rt: &RedDBRuntime, client: u64) {
     set_current_connection_id(client);
     rt.execute_query("BEGIN").expect("open transaction");
-    rt.execute_query(&format!("UPDATE t SET n = 1 WHERE id = {client}"))
+    let staged = rt
+        .execute_query(&format!("UPDATE t SET n = 1 WHERE id = {client}"))
         .expect("stage update");
     clear_current_connection_id();
+    assert_eq!(staged.affected_rows, 1, "stage update for client {client}");
 }
 
 fn fail_first_undo(rt: &RedDBRuntime) {
@@ -44,6 +49,26 @@ fn fail_first_undo(rt: &RedDBRuntime) {
         .store(true, Ordering::SeqCst);
 }
 
+fn assert_committed_rows(rt: &RedDBRuntime, context: &str) {
+    let result = rt
+        .execute_query("SELECT id, n FROM t")
+        .expect("read all rows");
+    let mut rows: Vec<_> = result
+        .result
+        .records
+        .iter()
+        .map(|row| {
+            let integer = |column| match row.get(column) {
+                Some(Value::Integer(value)) => *value,
+                other => panic!("{context}: expected INTEGER for {column}, got {other:?}"),
+            };
+            (integer("id"), integer("n"))
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [(1, 0), (2, 0)], "{context}");
+}
+
 fn reopened_replica(path: &Path, cursor: u64) {
     let replica = RedDBRuntime::with_options(
         options(path, ReplicationConfig::replica(PRIMARY)).with_replica_loop_enabled(false),
@@ -51,15 +76,7 @@ fn reopened_replica(path: &Path, cursor: u64) {
     .expect("reopen replica");
     assert!(replica.is_replica());
     assert_eq!(replica.current_durable_logical_lsn(), cursor);
-    assert_eq!(
-        replica
-            .execute_query("SELECT id FROM t WHERE n = 0")
-            .expect("committed data")
-            .result
-            .records
-            .len(),
-        2
-    );
+    assert_committed_rows(&replica, "reopened replica");
 }
 
 fn refuse_reopen(path: &Path) {
@@ -81,9 +98,13 @@ fn assert_fenced(rt: &RedDBRuntime, cursor: u64, reason: &str) {
     assert!(rt.is_replica());
     assert!(rt.primary_replication().is_none());
     assert!(rt.quorum_coordinator().is_none());
-    assert!(rt
+    let refusal = rt
         .execute_query("INSERT INTO t (id, n) VALUES (3, 0)")
-        .is_err());
+        .expect_err("a fenced replica must refuse the insert");
+    assert!(
+        matches!(&refusal, RedDBError::ReadOnly(message) if message.starts_with("instance is a replica")),
+        "expected a replica write refusal, got {refusal:?}"
+    );
     for error in [
         rt.repoint_replica_primary("127.0.0.1:2".into())
             .expect_err("repoint"),
@@ -92,7 +113,10 @@ fn assert_fenced(rt: &RedDBRuntime, cursor: u64, reason: &str) {
         rt.demote_to_replica_in_process(PRIMARY.into(), 6)
             .expect_err("retry"),
     ] {
-        assert!(error.to_string().contains(reason), "{error}");
+        assert!(
+            matches!(&error, RedDBError::Internal(_)) && error.to_string().contains(reason),
+            "{error}"
+        );
     }
     assert_eq!(rt.config_u64("replication.last_applied_lsn", 0), cursor);
     assert!(rt.inner.replication_state.replica_loop.lock().is_none());
@@ -150,13 +174,15 @@ fn fail_first_publication(rt: &RedDBRuntime) {
     let error = rt
         .demote_to_replica_in_process(PRIMARY.into(), term)
         .expect_err("first control write must fail");
-    assert!(
-        error
-            .to_string()
-            .contains("injected row publication failure"),
-        "{error}"
-    );
-    assert!(rt.rollback_connection(1).is_err());
+    let rollback = rt.rollback_connection(1).expect_err("unmarked rollback");
+    for failure in [error, rollback] {
+        assert!(
+            matches!(&failure, RedDBError::Internal(message)
+                if message.starts_with("failed to persist primary demotion:")
+                    && message.contains("injected row publication failure")),
+            "expected failure to publish the pending marker, got {failure:?}"
+        );
+    }
     rt.index_store_ref().set_mutation_test_hook(None);
     assert!(rt.inner.pending_versioned_updates.read().contains_key(&1));
     assert!(rt
@@ -398,16 +424,7 @@ fn failed_undo_survives_process_exit_before_checkpoint() {
             let recovered =
                 RedDBRuntime::with_options(options(&path, ReplicationConfig::primary()))
                     .expect("recover before any undo");
-            assert_eq!(
-                recovered
-                    .execute_query("SELECT id FROM t WHERE n = 0")
-                    .expect("only committed rows")
-                    .result
-                    .records
-                    .len(),
-                2,
-                "{step}"
-            );
+            assert_committed_rows(&recovered, step);
         } else {
             refuse_reopen(&path);
         }
