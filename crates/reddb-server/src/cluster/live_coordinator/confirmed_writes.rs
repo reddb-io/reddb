@@ -2277,6 +2277,13 @@ async fn promote_second_member(cluster: &mut Cluster, expected: &mut RecoveryRow
     let promoted = ("n2".to_owned(), 2);
     let original = ("n3".to_owned(), 1);
     let mut served = false;
+    // The default failure detector needs 7.5 seconds of silence. Spread
+    // bounded observations across that window plus time for propagation.
+    let interval = if cluster.bounded_restart {
+        Duration::from_millis(Times::from_env().failover_ms + 5_000) / (PROMOTE_POLLS - 1) as u32
+    } else {
+        Duration::from_millis(100)
+    };
     for _ in 0..polls {
         let placement = cluster.owner_known_to(1);
         if placement == promoted {
@@ -2297,7 +2304,7 @@ async fn promote_second_member(cluster: &mut Cluster, expected: &mut RecoveryRow
             assert!(!served, "n2 lost ownership before n3 returned");
             assert_eq!(placement, original, "unexpected promotion");
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(interval).await;
     }
     panic!(
         "takeover incomplete: n2 served={served}, n1 sees {:?}",
