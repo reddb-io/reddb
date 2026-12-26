@@ -47,6 +47,9 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const SHORTEST_PAUSE: Duration = Duration::from_millis(75);
 const LONGEST_PAUSE: Duration = Duration::from_millis(200);
 
+/// The most ids to look up one by one. Above it, reading the rows is faster.
+const MOST_IDS: u64 = 1_000_000;
+
 /// The columns that a statement drops, and the rows that have them.
 pub(super) struct DroppedColumns {
     names: Vec<String>,
@@ -54,6 +57,9 @@ pub(super) struct DroppedColumns {
     rows: Option<VecDeque<EntityId>>,
     /// Rows from this id on were stored later than `rows`.
     newer: u64,
+    /// The ids don't tell which rows are newer, so all rows are read again when
+    /// `rows` is empty.
+    read_again: bool,
     /// Those of `names` that an earlier statement did not finish.
     unfinished: Vec<String>,
 }
@@ -165,6 +171,7 @@ impl RedDBRuntime {
         let mut dropped = DroppedColumns {
             unfinished: unfinished.cloned().collect(),
             newer: store.next_entity_id_snapshot(),
+            read_again: false,
             rows: None,
             names,
         };
@@ -284,9 +291,9 @@ impl RedDBRuntime {
         Ok(columns_with_values(&store, table)?.contains(column))
     }
 
-    /// Remember that rows of `table` have values of these columns, unless a rule
-    /// needs the values. The caller holds the publication lock, so that no new
-    /// rule comes in between.
+    /// Remember that rows of `table` have values of these columns, unless a view
+    /// or a rule needs them. The caller holds the publication lock, so that no
+    /// new one comes in between.
     pub(super) fn start_to_drop_columns(
         &self,
         table: &str,
@@ -383,9 +390,9 @@ impl RedDBRuntime {
                 if dropped.names.is_empty() {
                     return Ok(());
                 }
-                others_write = self.find_newer_rows(table, &store, dropped)?;
+                others_write = self.find_newer_rows(table, &store, dropped, open.is_empty())?;
                 let changed = self.remove_batch(table, &store, dropped, &mut layouts, &mut open)?;
-                if changed == 0 && open.is_empty() {
+                if changed == 0 && open.is_empty() && !dropped.read_again {
                     if let Some(rows) = store.get_collection(table) {
                         rows.forget_row_fields(&dropped.names);
                     }
@@ -456,11 +463,12 @@ impl RedDBRuntime {
         let (None, Some(manager)) = (&dropped.rows, store.get_collection(table)) else {
             return Ok(());
         };
+        let every_id = store.has_ids_of_a_cluster();
         let schema = manager.column_schema();
         let mut rows = VecDeque::new();
         manager.try_for_each_entity(usize::MAX, |entity| {
             if let EntityData::Row(row) = &entity.data {
-                if entity.id.raw() < dropped.newer
+                if (every_id || entity.id.raw() < dropped.newer)
                     && has_field(row, schema.as_ref(), &dropped.names)
                 {
                     rows.push_back(entity.id);
@@ -475,21 +483,46 @@ impl RedDBRuntime {
     /// Add the rows that were stored since the last batch: an UPDATE of a row
     /// with the old values stores a new version that has them too. Tells
     /// whether somebody stored any row since then, in this table or another.
+    /// `is_last`: no other row waits for its turn.
     fn find_newer_rows(
         &self,
         table: &str,
         store: &UnifiedStore,
         dropped: &mut DroppedColumns,
+        is_last: bool,
     ) -> RedDBResult<bool> {
         let next = store.next_entity_id_snapshot();
         let Some(manager) = store.get_collection(table) else {
             return Ok(false);
         };
         let schema = manager.column_schema();
-        let ids: Vec<_> = (dropped.newer..next).map(EntityId::new).collect();
-        dropped.newer = next;
-        let DroppedColumns { names, rows, .. } = dropped;
+        let newer = std::mem::replace(&mut dropped.newer, next)..next;
+        // The rows of a cluster come from several servers, each with ids of its
+        // own.
+        dropped.read_again |=
+            store.has_ids_of_a_cluster() || newer.end.saturating_sub(newer.start) > MOST_IDS;
+        let DroppedColumns {
+            names,
+            rows,
+            read_again,
+            ..
+        } = dropped;
         let rows = rows.get_or_insert_default();
+        if *read_again {
+            if rows.is_empty() && is_last {
+                *read_again = false;
+                manager.try_for_each_entity(usize::MAX, |entity| {
+                    if let EntityData::Row(row) = &entity.data {
+                        if has_field(row, schema.as_ref(), names) {
+                            rows.push_back(entity.id);
+                        }
+                    }
+                    true
+                })?;
+            }
+            return Ok(!newer.is_empty());
+        }
+        let ids: Vec<_> = newer.map(EntityId::new).collect();
         manager.try_for_each_sorted_id(&ids, usize::MAX, |_, entity| {
             if let EntityData::Row(row) = &entity.data {
                 if has_field(row, schema.as_ref(), names) {
@@ -789,6 +822,41 @@ mod tests {
         assert_eq!(count(&runtime, "phone IS NOT NULL"), 0);
         assert_eq!(count(&runtime, "id > 0"), 5);
         assert_eq!(count(&runtime, "name = 'new'"), 1);
+    }
+
+    /// In a cluster the rows come from several servers. The upper bits of their
+    /// ids name the server, so a new row can have a smaller id than an old one.
+    #[test]
+    fn values_of_rows_from_other_servers_are_removed_too() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        exec(&runtime, "CREATE TABLE t (id INT, phone TEXT, name TEXT)");
+        let from_server = |runtime: &RedDBRuntime, server: u16, id: i64| {
+            let store = runtime.db().store();
+            store.set_cluster_entity_id_prefix(server);
+            let sql = format!("INSERT INTO t (id, phone, name) VALUES ({id}, 'old', 'a')");
+            exec(runtime, &sql);
+            store.set_cluster_entity_id_prefix(2);
+        };
+        for (server, id) in [(1, 1), (2, 2), (3, 3)] {
+            from_server(&runtime, server, id);
+        }
+        let writer = runtime.clone();
+        AFTER_THE_SEARCH.set(Some(Box::new(move || {
+            std::thread::spawn(move || {
+                for (server, id) in [(1, 4), (2, 5), (3, 6)] {
+                    from_server(&writer, server, id);
+                }
+                exec(&writer, "UPDATE t SET name = 'b' WHERE id = 1");
+                assert_eq!(count(&writer, "phone IS NOT NULL"), 6);
+            })
+            .join()
+            .expect("writer");
+        })));
+        exec(&runtime, "ALTER TABLE t DROP COLUMN phone");
+        assert!(AFTER_THE_SEARCH.take().is_none(), "the writer has run");
+        assert_eq!(count(&runtime, "phone IS NOT NULL"), 0);
+        assert_eq!(count(&runtime, "id > 0"), 6);
+        assert_eq!(count(&runtime, "name = 'b'"), 1);
     }
 
     /// Every row has the value when these writes look at the table, and loses it
