@@ -45,7 +45,7 @@ jobs:
         run: grep -hE '(READ|TIME|COUNTED|WRITERS|ALONE|TAKEN) |PASS|FAIL|tests run' ../before.txt | sort | uniq
       - name: Ten times before
         if: always()
-        run: git checkout 9e0e702bdb636c68506f66d1209452470076507d~1 -- crates; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final --stress-count 10 -E 'test(no_committed_change_is_lost)' 2>&1 | grep -E 'COUNTED|FAIL|tests run' | tee ../ten-before.txt | grep -v ' 0 found no row'; git checkout 9e0e702bdb636c68506f66d1209452470076507d -- crates; echo before: $(grep -c COUNTED ../ten-before.txt) groups, $(grep COUNTED ../ten-before.txt | grep -vc ' 0 found no row') with a miss
+        run: git checkout 9e0e702bdb636c68506f66d1209452470076507d~1 -- crates; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final --stress-count 10 -E 'test(no_committed_change_is_lost)' 2>&1 | grep -E 'COUNTED|FAIL|tests run' | tee ../ten-before.txt | grep -v ' 0 found no row'; git checkout 9e0e702bdb636c68506f66d1209452470076507d -- crates; echo before - $(grep -c COUNTED ../ten-before.txt) groups, $(grep COUNTED ../ten-before.txt | grep -vc ' 0 found no row') with a miss
       - name: With the repair
         if: always()
         run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final -E 'test(document_transaction_tests) | test(eight_writers_of_documents)' 2>&1 | tee ../after.txt | grep -vE '^ +(Compiling|Downloaded)' | tail -400
@@ -54,7 +54,7 @@ jobs:
         run: grep -hE '(READ|TIME|COUNTED|WRITERS|ALONE|TAKEN) |PASS|FAIL|tests run' ../after.txt | sort | uniq
       - name: Ten times with the repair
         if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final --stress-count 10 -E 'test(no_committed_change_is_lost)' 2>&1 | grep -E 'COUNTED|FAIL|tests run' | tee ../ten-after.txt | grep -v ' 0 found no row'; echo with the repair: $(grep -c COUNTED ../ten-after.txt) groups, $(grep COUNTED ../ten-after.txt | grep -vc ' 0 found no row') with a miss
+        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final --stress-count 10 -E 'test(no_committed_change_is_lost)' 2>&1 | grep -E 'COUNTED|FAIL|tests run' | tee ../ten-after.txt | grep -v ' 0 found no row'; echo with the repair - $(grep -c COUNTED ../ten-after.txt) groups, $(grep COUNTED ../ten-after.txt | grep -vc ' 0 found no row') with a miss
       - name: Neighbours
         if: always()
         run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(claim) | test(update) | test(ttl) | test(stored_function) | test(closed_rows) | test(transaction_index_tests) | test(transaction_writers_tests) | test(dml_target_scan) | test(document) | test(delete_publication) | test(savepoint) | test(rollback) | test(paged_btree) | test(geo) | test(spatial) | test(isolation) | test(rmw)'
