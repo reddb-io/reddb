@@ -497,6 +497,13 @@ impl ManagerState {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called each time this thread has made something visible.
+    pub(super) static AFTER_COMMIT: std::cell::RefCell<Option<Box<dyn Fn(&SnapshotManager)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A transaction that has been open for longer will not end soon: nobody
 /// waits for it.
 const SHORT_TRANSACTION_MAX: std::time::Duration = std::time::Duration::from_millis(150);
@@ -1311,30 +1318,51 @@ impl SnapshotManager {
     /// Mark a transaction as committed. Its writes become visible to
     /// future snapshots; earlier snapshots keep their own view.
     pub fn commit(&self, xid: Xid) {
+        self.commit_all([xid]);
+    }
+
+    /// Commit all numbers of one transaction, those of its savepoints too, in
+    /// one step: a snapshot sees all of its changes or none.
+    pub fn commit_all(&self, xids: impl IntoIterator<Item = Xid>) {
         let mut state = self.state.write();
-        self.logged.lock().remove(&xid);
-        state.contested_predecessors.remove(&xid);
-        let was_active = state.active.remove(&xid);
-        state.finish_transaction(xid);
-        state.cache_coherent_updates.remove(&xid);
-        state.snapshot_horizons.remove(&xid);
-        // Also clear from aborted set in case of prior rollback_to call
-        // that touched this xid (defensive; normally a no-op).
-        let was_aborted = state.aborted.remove(&xid);
-        if was_active || was_aborted {
+        let commits = state.serializable_commits + 1;
+        let (mut any_active, mut any_change, mut serializable) = (false, false, false);
+        for xid in xids {
+            self.logged.lock().remove(&xid);
+            state.contested_predecessors.remove(&xid);
+            let was_active = state.active.remove(&xid);
+            state.finish_transaction(xid);
+            state.cache_coherent_updates.remove(&xid);
+            state.snapshot_horizons.remove(&xid);
+            // Also clear from aborted set in case of prior rollback_to call
+            // that touched this xid (defensive; normally a no-op).
+            let was_aborted = state.aborted.remove(&xid);
+            any_active |= was_active;
+            any_change |= was_active || was_aborted;
+            if let Some(ssi) = state.serializable.get_mut(&xid) {
+                ssi.committed_at = Some(commits);
+                serializable = true;
+            }
+        }
+        if any_change {
             self.sync_fast_visibility_atomics(&state);
             self.visibility_revision.fetch_add(1, Ordering::Release);
         }
-        let commits = state.serializable_commits + 1;
-        if let Some(ssi) = state.serializable.get_mut(&xid) {
-            ssi.committed_at = Some(commits);
+        if serializable {
+            // One transaction counts once, however many savepoints it had.
             state.serializable_commits = commits;
             self.prune_serializable_state(&mut state);
         }
         drop(state);
-        if was_active {
+        if any_active {
             self.notify_active_waiters();
         }
+        #[cfg(test)]
+        AFTER_COMMIT.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(self);
+            }
+        });
     }
 
     /// Allocate an xid that is *born committed* — for autocommit
