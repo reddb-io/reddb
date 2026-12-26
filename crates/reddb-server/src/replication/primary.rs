@@ -2913,21 +2913,16 @@ impl PrimaryReplication {
         &self,
         missing: u64,
     ) -> Option<crate::storage::unified::store::disk_room::HeldByLog> {
-        let length = |path: &Path| fs::metadata(path).map_or(0, |file| file.len());
         let spool = self
             .logical_wal_spool
             .as_ref()
-            .map_or(0, |spool| length(&spool.path));
-        let segments: u64 = self
+            .and_then(|spool| fs::metadata(&spool.path).ok())
+            .map_or(0, |file| file.len());
+        let segments = self
             .primary_replica_file_plan
             .as_ref()
-            .and_then(|plan| fs::read_dir(plan.wal_dir()).ok())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|file| length(&file.path()))
-            .sum();
-        let bytes = spool + segments;
+            .map_or(0, |plan| plan.wal_bytes_on_disk().unwrap_or(0));
+        let bytes = spool.saturating_add(segments);
         if bytes == 0 || bytes < missing {
             return None;
         }
