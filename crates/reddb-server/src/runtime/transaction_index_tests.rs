@@ -23,12 +23,22 @@ pub(super) struct Server {
     by_index: Arc<AtomicUsize>,
     /// Connection 1 has the role `read`, all others are administrators.
     login: AtomicBool,
+    documents: bool,
     _directory: tempfile::TempDir,
 }
 
 impl Server {
     /// `items` has the rows 0 to 299, with 30 values of `v`.
     pub(super) fn start(method: &str, on_disk: bool) -> Self {
+        Self::start_with(method, on_disk, false)
+    }
+
+    /// [`start`](Self::start) with a document for each row.
+    pub(super) fn start_documents(method: &str, on_disk: bool) -> Self {
+        Self::start_with(method, on_disk, true)
+    }
+
+    fn start_with(method: &str, on_disk: bool, documents: bool) -> Self {
         let directory = tempfile::tempdir().expect("directory");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"))
             .with_bounded_disk_residency(on_disk);
@@ -38,14 +48,26 @@ impl Server {
             runtime,
             by_index,
             login: Default::default(),
+            documents,
             _directory: directory,
         };
         server.at_phase(|_| {});
+        let [create, index] = if documents {
+            [
+                "CREATE DOCUMENT items",
+                "CREATE INDEX items_id ON items (id)",
+            ]
+        } else {
+            [
+                "CREATE TABLE items (id INTEGER, v INTEGER, owner INTEGER, org TEXT)",
+                "CREATE UNIQUE INDEX items_id ON items (id)",
+            ]
+        };
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
-            "CREATE TABLE items (id INTEGER, v INTEGER, owner INTEGER, org TEXT)",
+            create,
             "CREATE TABLE others (id INTEGER)",
-            "CREATE UNIQUE INDEX items_id ON items (id)",
+            index,
         ] {
             server.run(1, sql);
         }
@@ -53,20 +75,30 @@ impl Server {
             1,
             &format!("CREATE INDEX items_v ON items (v) USING {method}"),
         );
-        let rows: Vec<String> = (0..300)
-            .map(|id| format!("({id}, {}, {owner}, 'org{owner}')", id % 30, owner = id % 4))
-            .collect();
-        server.run(
-            1,
-            &format!(
-                "INSERT INTO items (id, v, owner, org) VALUES {}",
-                rows.join(", ")
-            ),
-        );
+        let rows: Vec<_> = (0..300).map(|id| (id, id % 30, id % 4)).collect();
+        server.run(1, &server.insert(&rows));
         if on_disk {
             server.checkpoint();
         }
         server
+    }
+
+    /// The statement that adds the rows or documents with this `id`, `v` and
+    /// `owner`.
+    pub(super) fn insert(&self, rows: &[(u64, u64, u64)]) -> String {
+        let row = |(id, v, owner): &(u64, u64, u64)| match self.documents {
+            true => format!(
+                "({{\"id\": {id}, \"v\": {v}, \"owner\": {owner}, \"org\": \"org{owner}\"}})"
+            ),
+            false => format!("({id}, {v}, {owner}, 'org{owner}')"),
+        };
+        let start = if self.documents {
+            "INSERT INTO items DOCUMENT VALUES"
+        } else {
+            "INSERT INTO items (id, v, owner, org) VALUES"
+        };
+        let rows: Vec<String> = rows.iter().map(row).collect();
+        format!("{start} {}", rows.join(", "))
     }
 
     /// Calls `action` at every step of a change of `items`.

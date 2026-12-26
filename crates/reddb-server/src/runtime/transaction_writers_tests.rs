@@ -85,7 +85,7 @@ fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id
             8 => format!("DELETE FROM items WHERE id = {id}"),
             9 => {
                 *new_id += 1;
-                format!("INSERT INTO items (id, v, owner) VALUES ({new_id}, {to}, 1)")
+                server.insert(&[(*new_id, to, 1)])
             }
             _ if saved => "ROLLBACK TO SAVEPOINT s".to_string(),
             _ => {
@@ -114,11 +114,20 @@ fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id
 
 #[test]
 fn eight_writers_read_what_their_snapshot_holds() {
+    eight_writers(Server::start);
+}
+
+#[test]
+fn eight_writers_of_documents_read_what_their_snapshot_holds() {
+    eight_writers(Server::start_documents);
+}
+
+fn eight_writers(start: fn(&str, bool) -> Server) {
     const WRITERS: u64 = 8;
     // Four processes of this test at once still end in 40 s.
     const TRANSACTIONS: usize = 5;
     for (setup, (method, on_disk)) in SETUPS.into_iter().enumerate() {
-        let server = Server::start(method, on_disk);
+        let server = start(method, on_disk);
         let (by_index, by_list) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let running = AtomicUsize::new(WRITERS as usize);
         std::thread::scope(|scope| {
