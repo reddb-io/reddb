@@ -3910,3 +3910,6 @@ mod tenant_scope_tests {
         assert!(cross_b_body.contains("\"202\"") && !cross_b_body.contains("\"101\""));
     }
 }
+
+#[cfg(test)]
+mod rollup_tests;
