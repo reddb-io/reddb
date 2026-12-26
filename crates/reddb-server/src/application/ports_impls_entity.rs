@@ -410,7 +410,8 @@ fn document_body_from_row(
         Some(Value::Json(bytes)) => {
             // The stored body may be the native binary container (PRD-1398) or
             // plain JSON; decode either form back to JSON.
-            if let Some(body) = crate::document_body::decode_container_to_json(bytes) {
+            // The caller changes some fields and stores all of them.
+            if let Some(body) = crate::document_body::decode_container_to_stored_json(bytes) {
                 Ok(body)
             } else {
                 crate::json::from_slice(bytes).map_err(|err| {
@@ -450,7 +451,7 @@ fn document_body_set_operation(column: &str, value: Value) -> PatchEntityOperati
     PatchEntityOperation {
         op: PatchEntityOperationType::Set,
         path: field.split('.').map(str::to_string).collect(),
-        value: Some(value.to_json()),
+        value: Some(value.to_stored_json()),
     }
 }
 

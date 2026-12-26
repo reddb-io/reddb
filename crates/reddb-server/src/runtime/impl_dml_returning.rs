@@ -36,7 +36,7 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
         operations.push(PatchEntityOperation {
             op: PatchEntityOperationType::Set,
             path: update_patch_path_for_entity(entity, column),
-            value: Some(value.to_json()),
+            value: Some(value.to_stored_json()),
         });
     }
 
@@ -44,7 +44,7 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
         operations.push(PatchEntityOperation {
             op: PatchEntityOperationType::Set,
             path: update_patch_path_for_entity(entity, &column),
-            value: Some(value.to_json()),
+            value: Some(value.to_stored_json()),
         });
     }
 
