@@ -237,6 +237,8 @@ impl Pager {
         file_lock.map_err(|_| PagerError::Locked)?;
         // Own lock release across both ordinary close and later open failures.
         let file = NativePagerFile::new(file);
+        #[cfg(test)]
+        let faults = file.3.clone();
 
         // ADR 0038 phase 3: the DWB sidecar is retired. When DWB is active,
         // the recovery frame is written to a reserved zone inside the data
@@ -288,6 +290,8 @@ impl Pager {
             core,
             config,
             encryption: None,
+            #[cfg(test)]
+            faults,
             read_stream: parking_lot::Mutex::new(reddb_file::read_stream::ReadStreamPlanner::new(
                 read_stream_cfg,
             )),

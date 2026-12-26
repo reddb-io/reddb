@@ -6400,3 +6400,78 @@ fn joined_writes_read_the_fields_of_documents() {
     }
     assert_eq!(shown(&rt, "other", "tag"), ["1x"]);
 }
+
+/// B-713: `NOT BETWEEN` was a syntax error in `WHERE`.
+#[test]
+fn not_between_selects_what_between_leaves_out() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE stock (id INT, n INT, low INT, high INT)");
+    run("INSERT INTO stock (id, n, low, high) VALUES (1, 5, 1, 9), (2, 15, 1, 9), (3, 25, 20, 30), (4, 35, 1, 9)");
+    let ids = |sql: &str| -> Vec<i64> {
+        run(sql)
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get("id") {
+                Some(reddb_types::Value::Integer(id)) => *id,
+                other => panic!("{sql}: {other:?}"),
+            })
+            .collect()
+    };
+    for (condition, expected) in [
+        ("n NOT BETWEEN 10 AND 30", vec![1, 4]),
+        ("n NOT BETWEEN low AND high", vec![2, 4]),
+        ("n + 10 NOT BETWEEN 10 AND 30", vec![3, 4]),
+        ("n NOT BETWEEN 10 AND 30 AND id > 1", vec![4]),
+        ("stock.n NOT BETWEEN 10 AND 30", vec![1, 4]),
+    ] {
+        assert_eq!(
+            ids(&format!(
+                "SELECT id FROM stock WHERE {condition} ORDER BY id"
+            )),
+            expected,
+            "{condition}"
+        );
+    }
+    // Both spellings give the same rows, also without a value.
+    run("CREATE TABLE gaps (id INT, n INT, low INT, high INT)");
+    run("INSERT INTO gaps (id, n, low, high) VALUES (1, 5, 1, 9), (2, 15, 1, 9), (3, NULL, 1, 9), (4, 5, NULL, 9), (5, 15, NULL, 9), (6, 5, 1, NULL), (7, 0, 1, NULL)");
+    for (value, bounds) in [
+        ("n", "1 AND 9"),
+        ("n", "low AND high"),
+        ("n", "1 AND high"),
+        ("n + 1", "1 AND 9"),
+    ] {
+        assert_eq!(
+            ids(&format!(
+                "SELECT id FROM gaps WHERE {value} NOT BETWEEN {bounds} ORDER BY id"
+            )),
+            ids(&format!(
+                "SELECT id FROM gaps WHERE NOT ({value} BETWEEN {bounds}) ORDER BY id"
+            )),
+            "{value} NOT BETWEEN {bounds}"
+        );
+    }
+    assert_eq!(
+        ids("SELECT id FROM gaps WHERE n NOT BETWEEN 1 AND 9 ORDER BY id"),
+        [2, 3, 5, 7]
+    );
+    run("CREATE INDEX stock_n ON stock (n) USING BTREE");
+    assert_eq!(
+        ids("SELECT id FROM stock WHERE n NOT BETWEEN 10 AND 30 ORDER BY id"),
+        [1, 4]
+    );
+    assert_eq!(
+        run("UPDATE stock SET low = 0 WHERE n NOT BETWEEN 10 AND 30").affected_rows,
+        2
+    );
+    assert_eq!(
+        run("DELETE FROM stock WHERE n NOT BETWEEN 10 AND 30").affected_rows,
+        2
+    );
+    assert_eq!(ids("SELECT id FROM stock ORDER BY id"), [2, 3]);
+}

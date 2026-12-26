@@ -59,6 +59,24 @@ class DumpRestore(unittest.TestCase):
         self.assertEqual([r for r in restored if r.get("collection") == "roundtrip"],
                          [r for r in records if r.get("collection") == "roundtrip"])
 
+    def test_rows_with_generated_columns_come_back(self):
+        source, target = self.root / "source.rdb", self.root / "target.rdb"
+        for sql in ("CREATE TABLE sums (id INTEGER PRIMARY KEY, n INTEGER, "
+                    "twice INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL, "
+                    "triple INTEGER GENERATED ALWAYS AS (n * 3) STORED)",
+                    "INSERT INTO sums (id, n) VALUES (1, 5), (2, 6)"):
+            self.cli("query", "--path", source, sql)
+        dump, records = self.dump(source, "source.jsonl")
+
+        def stored(records):
+            rows = [record["fields"] for record in records if record.get("collection") == "sums"]
+            return [(row["id"], row["n"], row["triple"]) for row in rows]
+
+        self.assertEqual(stored(records), [(1, 5, 15), (2, 6, 18)])
+        self.cli("restore", "--path", target, "-i", dump)
+        _, restored = self.dump(target, "restored.jsonl")
+        self.assertEqual(stored(restored), stored(records))
+
     def test_named_values_survive_single_and_bulk_export(self):
         source = self.root / "source.rdb"
         target = self.root / "restored.rdb"
