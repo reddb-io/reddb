@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  measure:
-    name: Documents in transactions
+  python:
+    name: Numbers of Python
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 9e0e702bdb636c68506f66d1209452470076507d
+          ref: a9a9c7b6d8fa161aa6f47425e6bc7d9520ae94cc
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
@@ -37,24 +37,89 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: Before the repair
+      - name: Server
         if: always()
-        run: git fetch -q --depth 4 origin 9e0e702bdb636c68506f66d1209452470076507d; git checkout 9e0e702bdb636c68506f66d1209452470076507d~1 -- crates; (cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final -E 'test(document_transaction_tests) | test(eight_writers_of_documents)' 2>&1 || true) | tee ../before.txt | grep -vE '^ +(Compiling|Downloaded)' | tail -400; git checkout 9e0e702bdb636c68506f66d1209452470076507d -- crates
-      - name: What it read before
+        run: git fetch -q --depth 4 origin a9a9c7b6d8fa161aa6f47425e6bc7d9520ae94cc; cargo build --locked --bin red
+      - name: Python
         if: always()
-        run: grep -hE '(READ|TIME|COUNTED|WRITERS|ALONE|TAKEN) |PASS|FAIL|tests run' ../before.txt | sort | uniq
-      - name: Ten times before
+        run: python3 -m venv ../venv; source ../venv/bin/activate; python -m pip install -q 'maturin>=1,<2' pytest; cd drivers/python; maturin build --locked --compatibility linux --out ../../../wheel; python -m pip install --force-reinstall ../../../wheel/*.whl; python -m pytest -q tests/test_numbers.py tests/test_smoke.py
+      - name: Python before
         if: always()
-        run: git checkout 9e0e702bdb636c68506f66d1209452470076507d~1 -- crates; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final --stress-count 10 -E 'test(no_committed_change_is_lost)' 2>&1 | grep -E 'COUNTED|FAIL|tests run' | tee ../ten-before.txt | grep -v ' 0 found no row'; git checkout 9e0e702bdb636c68506f66d1209452470076507d -- crates; echo before - $(grep -c COUNTED ../ten-before.txt) groups, $(grep COUNTED ../ten-before.txt | grep -vc ' 0 found no row') with a miss
-      - name: With the repair
+        run: git checkout a9a9c7b6d8fa161aa6f47425e6bc7d9520ae94cc~2 -- drivers/python/src; source ../venv/bin/activate; (cd drivers/python; maturin build --locked --compatibility linux --out ../../../wheel; python -m pip install --force-reinstall ../../../wheel/*.whl; python -m pytest -q tests/test_numbers.py 2>&1 || true) | tee ../python.txt | tail -60; grep -q '3 failed, 1 passed' ../python.txt
+  seven:
+    name: Numbers of seven clients
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: a9a9c7b6d8fa161aa6f47425e6bc7d9520ae94cc
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ubuntu-tests-nodebug-v2
+          save-if: false
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+      - run: rm -rf target/nextest
+      - name: Library
         if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final -E 'test(document_transaction_tests) | test(eight_writers_of_documents)' 2>&1 | tee ../after.txt | grep -vE '^ +(Compiling|Downloaded)' | tail -400
-      - name: What it reads now
-        if: always()
-        run: grep -hE '(READ|TIME|COUNTED|WRITERS|ALONE|TAKEN) |PASS|FAIL|tests run' ../after.txt | sort | uniq
-      - name: Ten times with the repair
-        if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final --stress-count 10 -E 'test(no_committed_change_is_lost)' 2>&1 | grep -E 'COUNTED|FAIL|tests run' | tee ../ten-after.txt | grep -v ' 0 found no row'; echo with the repair - $(grep -c COUNTED ../ten-after.txt) groups, $(grep COUNTED ../ten-after.txt | grep -vc ' 0 found no row') with a miss
-      - name: Neighbours
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(claim) | test(update) | test(ttl) | test(stored_function) | test(closed_rows) | test(transaction_index_tests) | test(transaction_writers_tests) | test(dml_target_scan) | test(document) | test(delete_publication) | test(savepoint) | test(rollback) | test(paged_btree) | test(geo) | test(spatial) | test(isolation) | test(rmw)'
+        run: git fetch -q --depth 4 origin a9a9c7b6d8fa161aa6f47425e6bc7d9520ae94cc; cargo build --locked -p reddb-io-ffi
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: '0.14.1'
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '8.0.x'
+      - uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
+        with:
+          sdk: stable
+          problem-matcher: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: '8.3'
+          extensions: curl, ffi, hash, json, openssl
+      - name: Seven clients, before and with the repair
+        shell: bash
+        run: |
+          export REDDB_EMBEDDED_SMOKE=1 REDDB_FFI_LIBRARY="$PWD/target/debug/libreddb_ffi.so"
+          export LD_LIBRARY_PATH="$PWD/target/debug"
+          root=$PWD; ffi=$root/../zig-ffi; mkdir -p $ffi/include $ffi/lib
+          cp crates/reddb-ffi/include/reddb.h $ffi/include/; cp $REDDB_FFI_LIBRARY $ffi/lib/
+          one() { case $1 in
+            dart) (cd drivers/dart && dart pub get && dart analyze lib test/embedded_test.dart && dart test) ;;
+            dotnet) dotnet test drivers/dotnet/tests/Reddb.Tests/Reddb.Tests.csproj ;;
+            java) (cd drivers/java && ./gradlew --console=plain test --rerun-tasks -i) ;;
+            kotlin) (cd drivers/kotlin && ./gradlew --console=plain test --rerun-tasks -i) ;;
+            php) (cd drivers/php && composer install -q --no-interaction --no-progress && php -d ffi.enable=true vendor/bin/phpunit) ;;
+            cpp) cmake -S drivers/cpp -B ../cpp-$2 -DCMAKE_BUILD_TYPE=Release -DREDDB_FFI_LIBRARY=$REDDB_FFI_LIBRARY && cmake --build ../cpp-$2 -j4 && ctest --test-dir ../cpp-$2 --no-tests=error --output-on-failure ;;
+            zig) (cd drivers/zig && zig build test --summary all && zig build embedded-test -Dreddb-ffi-dir=$ffi --summary all) ;;
+          esac; }
+          bad=0
+          for c in dart dotnet java kotlin php cpp zig; do
+            one $c now > ../$c-now.txt 2>&1 && now=green || { now=RED; bad=1; }
+            git checkout -q HEAD~1 -- drivers/$c/src 2>/dev/null || git checkout -q HEAD~1 -- drivers/$c/lib
+            one $c before > ../$c-before.txt 2>&1 && { before=GREEN; bad=1; } || before=red
+            git checkout -q HEAD -- drivers/$c
+            echo "SUMMARY $c now=$now before=$before"
+          done
+          for c in dart dotnet java kotlin php cpp zig; do
+            echo "=== $c now"; grep -vE "^\s*$|Download|INFO|^Get:|warning" ../$c-now.txt | tail -60
+            echo "=== $c before"; grep -iE "fail|error|expect|actual|numbers" ../$c-before.txt | head -25
+          done
+          exit $bad
