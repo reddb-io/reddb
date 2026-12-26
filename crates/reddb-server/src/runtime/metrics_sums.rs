@@ -196,7 +196,7 @@ impl Rollups {
 
     pub(crate) fn touch(&mut self, point: &TimeSeriesData) {
         if point.value.is_finite() {
-            let start = self.start(point.timestamp_ns);
+            let start = Self::start(point.timestamp_ns, self.policy.bucket_ns);
             self.buckets
                 .entry(Key::of(point, start))
                 .or_default()
@@ -205,8 +205,8 @@ impl Rollups {
         }
     }
 
-    fn start(&self, timestamp: u64) -> u64 {
-        timestamp / self.policy.bucket_ns * self.policy.bucket_ns
+    fn start(timestamp: u64, width: u64) -> u64 {
+        timestamp / width * width
     }
 
     fn add_to_known_totals(&mut self) -> bool {
@@ -274,7 +274,7 @@ impl Rollups {
                 if !point.value.is_finite() {
                     return;
                 }
-                let start = self.start(point.timestamp_ns);
+                let start = Self::start(point.timestamp_ns, self.policy.bucket_ns);
                 let Some(bucket) = self.buckets.get_mut(&Key::of(point, start)) else {
                     return;
                 };

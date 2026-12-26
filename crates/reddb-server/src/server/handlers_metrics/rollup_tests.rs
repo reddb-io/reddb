@@ -273,11 +273,13 @@ fn metrics_write_cost() {
             }
             let first_us = us[0];
             us.sort_unstable();
+            let sums = values(&rt, SUMS);
             eprintln!(
                 "COST count={count} saved={saved} first_us={first_us} median_us={} samples={us:?} sums={:?}",
                 us[4],
-                values(&rt, SUMS)
+                sums
             );
+            assert_eq!(sums, [(start, "a".into(), (count + seq) as f64)]);
         }
     }
 }
