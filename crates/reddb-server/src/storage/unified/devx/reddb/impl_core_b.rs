@@ -408,554 +408,561 @@ impl RedDB {
             self.options.export_retention.to_string(),
         );
         if let Some(path) = self.path() {
-            let metadata_for_native = self.physical_metadata();
-            if let Some(native_state) = self.native_physical_state() {
-                let native = native_state.header;
-                report =
-                    report.with_diagnostic("native_header.sequence", native.sequence.to_string());
+            let mut file = self.health_of_the_file(path);
+            if !file.issues.is_empty() {
+                // The catalog and the header are read one after the other. A
+                // definition published in between looks like a fault, so an
+                // issue counts only if it is there while nothing is published.
+                let _publication = self.store.vault_publication_lock.lock();
+                file = self.health_of_the_file(path);
+            }
+            report.diagnostics.append(&mut file.diagnostics);
+            for issue in file.issues {
+                report.issue(issue.component, issue.message);
+            }
+        }
+        report.with_diagnostic("paged_mode", self.paged_mode.to_string())
+    }
+
+    /// Compares the catalog with what the file says about it.
+    fn health_of_the_file(&self, path: &Path) -> HealthReport {
+        let mut report = HealthReport::healthy();
+        let metadata_for_native = self.physical_metadata();
+        if let Some(native_state) = self.native_physical_state() {
+            let native = native_state.header;
+            report = report.with_diagnostic("native_header.sequence", native.sequence.to_string());
+            report = report.with_diagnostic(
+                "native_header.format_version",
+                native.format_version.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.manifest_root",
+                native.manifest_root.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.manifest_oldest_root",
+                native.manifest_oldest_root.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.free_set_root",
+                native.free_set_root.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.manifest_page",
+                native.manifest_page.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.manifest_checksum",
+                native.manifest_checksum.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.collection_roots_page",
+                native.collection_roots_page.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.collection_roots_checksum",
+                native.collection_roots_checksum.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.collection_root_count",
+                native.collection_root_count.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.snapshot_count",
+                native.snapshot_count.to_string(),
+            );
+            report =
+                report.with_diagnostic("native_header.index_count", native.index_count.to_string());
+            report = report.with_diagnostic(
+                "native_header.catalog_collection_count",
+                native.catalog_collection_count.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.catalog_total_entities",
+                native.catalog_total_entities.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.export_count",
+                native.export_count.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.graph_projection_count",
+                native.graph_projection_count.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.analytics_job_count",
+                native.analytics_job_count.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.manifest_event_count",
+                native.manifest_event_count.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.registry_page",
+                native.registry_page.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.registry_checksum",
+                native.registry_checksum.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.recovery_page",
+                native.recovery_page.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.recovery_checksum",
+                native.recovery_checksum.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.catalog_page",
+                native.catalog_page.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.catalog_checksum",
+                native.catalog_checksum.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.metadata_state_page",
+                native.metadata_state_page.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.metadata_state_checksum",
+                native.metadata_state_checksum.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.vector_artifact_page",
+                native.vector_artifact_page.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_header.vector_artifact_checksum",
+                native.vector_artifact_checksum.to_string(),
+            );
+            report = report.with_diagnostic(
+                "native_collection_roots.entries",
+                native_state.collection_roots.len().to_string(),
+            );
+            if let Some(vector_artifact_pages) = native_state.vector_artifact_pages.as_ref() {
                 report = report.with_diagnostic(
-                    "native_header.format_version",
-                    native.format_version.to_string(),
+                    "native_vector_artifacts.page_count",
+                    vector_artifact_pages.len().to_string(),
                 );
-                report = report.with_diagnostic(
-                    "native_header.manifest_root",
-                    native.manifest_root.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.manifest_oldest_root",
-                    native.manifest_oldest_root.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.free_set_root",
-                    native.free_set_root.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.manifest_page",
-                    native.manifest_page.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.manifest_checksum",
-                    native.manifest_checksum.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.collection_roots_page",
-                    native.collection_roots_page.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.collection_roots_checksum",
-                    native.collection_roots_checksum.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.collection_root_count",
-                    native.collection_root_count.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.snapshot_count",
-                    native.snapshot_count.to_string(),
-                );
+                // Health checks inspect metadata only. Full artifact
+                // decoding belongs to explicit inspection/warmup, where
+                // its payload-sized memory and I/O cost is requested.
                 report = report
-                    .with_diagnostic("native_header.index_count", native.index_count.to_string());
-                report = report.with_diagnostic(
-                    "native_header.catalog_collection_count",
-                    native.catalog_collection_count.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.catalog_total_entities",
-                    native.catalog_total_entities.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.export_count",
-                    native.export_count.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.graph_projection_count",
-                    native.graph_projection_count.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.analytics_job_count",
-                    native.analytics_job_count.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.manifest_event_count",
-                    native.manifest_event_count.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.registry_page",
-                    native.registry_page.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.registry_checksum",
-                    native.registry_checksum.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.recovery_page",
-                    native.recovery_page.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.recovery_checksum",
-                    native.recovery_checksum.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.catalog_page",
-                    native.catalog_page.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.catalog_checksum",
-                    native.catalog_checksum.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.metadata_state_page",
-                    native.metadata_state_page.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.metadata_state_checksum",
-                    native.metadata_state_checksum.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.vector_artifact_page",
-                    native.vector_artifact_page.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_header.vector_artifact_checksum",
-                    native.vector_artifact_checksum.to_string(),
-                );
-                report = report.with_diagnostic(
-                    "native_collection_roots.entries",
-                    native_state.collection_roots.len().to_string(),
-                );
-                if let Some(vector_artifact_pages) = native_state.vector_artifact_pages.as_ref() {
-                    report = report.with_diagnostic(
-                        "native_vector_artifacts.page_count",
-                        vector_artifact_pages.len().to_string(),
-                    );
-                    // Health checks inspect metadata only. Full artifact
-                    // decoding belongs to explicit inspection/warmup, where
-                    // its payload-sized memory and I/O cost is requested.
-                    report = report.with_diagnostic(
-                        "native_vector_artifacts.validation_scope",
-                        "metadata-only",
-                    );
-                    if let Some(registry) = native_state.registry.as_ref() {
-                        let descriptors_match = registry.vector_artifacts.iter().all(|artifact| {
-                            vector_artifact_pages.iter().any(|page| {
-                                page.collection == artifact.collection
-                                    && page.artifact_kind == artifact.artifact_kind
-                                    && page.byte_len == artifact.serialized_bytes
-                                    && page.checksum == artifact.checksum
-                            })
-                        });
-                        if !descriptors_match
-                            || (registry.vector_artifacts_complete
-                                && vector_artifact_pages.len()
-                                    != registry.vector_artifact_count as usize)
-                        {
-                            report.issue(
-                                "native_vector_artifacts",
-                                "native artifact descriptors diverge from the registry",
-                            );
-                        }
-                    }
-                } else if native.vector_artifact_page != 0 {
-                    report.issue(
-                        "native_vector_artifacts",
-                        "native artifact descriptors could not be read",
-                    );
-                }
-                if let Some(metadata) = metadata_for_native.as_ref() {
-                    // The page holds the first roots that fit.
-                    let roots = &metadata.superblock.collection_roots;
-                    let listed = reddb_file::native_collection_roots_page_entries(roots);
-                    if !native_state
-                        .collection_roots
-                        .iter()
-                        .eq(roots.iter().take(listed))
+                    .with_diagnostic("native_vector_artifacts.validation_scope", "metadata-only");
+                if let Some(registry) = native_state.registry.as_ref() {
+                    let descriptors_match = registry.vector_artifacts.iter().all(|artifact| {
+                        vector_artifact_pages.iter().any(|page| {
+                            page.collection == artifact.collection
+                                && page.artifact_kind == artifact.artifact_kind
+                                && page.byte_len == artifact.serialized_bytes
+                                && page.checksum == artifact.checksum
+                        })
+                    });
+                    if !descriptors_match
+                        || (registry.vector_artifacts_complete
+                            && vector_artifact_pages.len()
+                                != registry.vector_artifact_count as usize)
                     {
                         report.issue(
-                            "native_collection_roots",
-                            "native collection roots diverge from physical metadata",
+                            "native_vector_artifacts",
+                            "native artifact descriptors diverge from the registry",
                         );
                     }
                 }
-                if let Some(native_registry) = native_state.registry.as_ref() {
-                    report = report.with_diagnostic(
-                        "native_registry.collection_count",
-                        native_registry.collection_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.index_count",
-                        native_registry.index_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.graph_projection_count",
-                        native_registry.graph_projection_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.analytics_job_count",
-                        native_registry.analytics_job_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.vector_artifact_count",
-                        native_registry.vector_artifact_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.collection_sample_count",
-                        native_registry.collection_names.len().to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.collections_complete",
-                        native_registry.collections_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.omitted_collection_count",
-                        native_registry.omitted_collection_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.index_sample_count",
-                        native_registry.indexes.len().to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.indexes_complete",
-                        native_registry.indexes_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.omitted_index_count",
-                        native_registry.omitted_index_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.graph_projection_sample_count",
-                        native_registry.graph_projections.len().to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.graph_projections_complete",
-                        native_registry.graph_projections_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.omitted_graph_projection_count",
-                        native_registry.omitted_graph_projection_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.analytics_job_sample_count",
-                        native_registry.analytics_jobs.len().to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.analytics_jobs_complete",
-                        native_registry.analytics_jobs_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.vector_artifacts_complete",
-                        native_registry.vector_artifacts_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.omitted_analytics_job_count",
-                        native_registry.omitted_analytics_job_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_registry.omitted_vector_artifact_count",
-                        native_registry.omitted_vector_artifact_count.to_string(),
-                    );
-
-                    if let Some(metadata) = metadata_for_native.as_ref() {
-                        let expected_registry = self.native_registry_summary_from_metadata(
-                            metadata,
-                            &native_registry.vector_artifacts,
-                            native_registry.vector_artifact_count as usize,
-                        );
-                        if *native_registry != expected_registry {
-                            report.issue(
-                                "native_registry",
-                                "native registry summary diverges from physical metadata",
-                            );
-                        }
-                    }
-                }
-                if let Some(native_catalog) = native_state.catalog.as_ref() {
-                    report = report.with_diagnostic(
-                        "native_catalog.collection_count",
-                        native_catalog.collection_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_catalog.total_entities",
-                        native_catalog.total_entities.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_catalog.collection_sample_count",
-                        native_catalog.collections.len().to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_catalog.collections_complete",
-                        native_catalog.collections_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_catalog.omitted_collection_count",
-                        native_catalog.omitted_collection_count.to_string(),
-                    );
-                    if let Some(metadata) = metadata_for_native.as_ref() {
-                        let expected_catalog = Self::native_catalog_summary_from_metadata(metadata);
-                        if *native_catalog != expected_catalog {
-                            report.issue(
-                                "native_catalog",
-                                "native catalog summary diverges from physical metadata",
-                            );
-                        }
-                    }
-                }
-                if let Some(metadata_state) = native_state.metadata_state.as_ref() {
-                    report = report.with_diagnostic(
-                        "native_metadata_state.protocol_version",
-                        metadata_state.protocol_version.clone(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_metadata_state.generated_at_unix_ms",
-                        metadata_state.generated_at_unix_ms.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_metadata_state.last_loaded_from",
-                        metadata_state
-                            .last_loaded_from
-                            .clone()
-                            .unwrap_or_else(|| "null".to_string()),
-                    );
-                    report = report.with_diagnostic(
-                        "native_metadata_state.last_healed_at_unix_ms",
-                        metadata_state
-                            .last_healed_at_unix_ms
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "null".to_string()),
-                    );
-                    if let Some(metadata) = metadata_for_native.as_ref() {
-                        let expected_metadata_state =
-                            Self::native_metadata_state_summary_from_metadata(metadata);
-                        if metadata_state != &expected_metadata_state {
-                            report.issue(
-                                "native_metadata_state",
-                                "native metadata state summary diverges from physical metadata",
-                            );
-                        }
-                    }
-                }
-                report = report.with_diagnostic(
-                    "native_bootstrap.ready",
-                    Self::native_state_is_bootstrap_complete(&native_state).to_string(),
+            } else if native.vector_artifact_page != 0 {
+                report.issue(
+                    "native_vector_artifacts",
+                    "native artifact descriptors could not be read",
                 );
-                if !Self::native_state_is_bootstrap_complete(&native_state)
-                    && metadata_for_native.is_none()
+            }
+            if let Some(metadata) = metadata_for_native.as_ref() {
+                // The page holds the first roots that fit.
+                let roots = &metadata.superblock.collection_roots;
+                let listed = reddb_file::native_collection_roots_page_entries(roots);
+                if !native_state
+                    .collection_roots
+                    .iter()
+                    .eq(roots.iter().take(listed))
                 {
                     report.issue(
-                        "native_bootstrap",
-                        "native physical publication is partial and cannot rebuild physical metadata without a sidecar",
+                        "native_collection_roots",
+                        "native collection roots diverge from physical metadata",
                     );
                 }
-                if let Some(native_recovery) = native_state.recovery.as_ref() {
-                    report = report.with_diagnostic(
-                        "native_recovery.snapshot_count",
-                        native_recovery.snapshot_count.to_string(),
+            }
+            if let Some(native_registry) = native_state.registry.as_ref() {
+                report = report.with_diagnostic(
+                    "native_registry.collection_count",
+                    native_registry.collection_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.index_count",
+                    native_registry.index_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.graph_projection_count",
+                    native_registry.graph_projection_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.analytics_job_count",
+                    native_registry.analytics_job_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.vector_artifact_count",
+                    native_registry.vector_artifact_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.collection_sample_count",
+                    native_registry.collection_names.len().to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.collections_complete",
+                    native_registry.collections_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.omitted_collection_count",
+                    native_registry.omitted_collection_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.index_sample_count",
+                    native_registry.indexes.len().to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.indexes_complete",
+                    native_registry.indexes_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.omitted_index_count",
+                    native_registry.omitted_index_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.graph_projection_sample_count",
+                    native_registry.graph_projections.len().to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.graph_projections_complete",
+                    native_registry.graph_projections_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.omitted_graph_projection_count",
+                    native_registry.omitted_graph_projection_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.analytics_job_sample_count",
+                    native_registry.analytics_jobs.len().to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.analytics_jobs_complete",
+                    native_registry.analytics_jobs_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.vector_artifacts_complete",
+                    native_registry.vector_artifacts_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.omitted_analytics_job_count",
+                    native_registry.omitted_analytics_job_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_registry.omitted_vector_artifact_count",
+                    native_registry.omitted_vector_artifact_count.to_string(),
+                );
+
+                if let Some(metadata) = metadata_for_native.as_ref() {
+                    let expected_registry = self.native_registry_summary_from_metadata(
+                        metadata,
+                        &native_registry.vector_artifacts,
+                        native_registry.vector_artifact_count as usize,
                     );
-                    report = report.with_diagnostic(
-                        "native_recovery.export_count",
-                        native_recovery.export_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_recovery.snapshot_sample_count",
-                        native_recovery.snapshots.len().to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_recovery.snapshots_complete",
-                        native_recovery.snapshots_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_recovery.omitted_snapshot_count",
-                        native_recovery.omitted_snapshot_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_recovery.export_sample_count",
-                        native_recovery.exports.len().to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_recovery.exports_complete",
-                        native_recovery.exports_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_recovery.omitted_export_count",
-                        native_recovery.omitted_export_count.to_string(),
-                    );
-                    if let Some(metadata) = metadata_for_native.as_ref() {
-                        let expected_recovery =
-                            Self::native_recovery_summary_from_metadata(metadata);
-                        if *native_recovery != expected_recovery {
-                            report.issue(
-                                "native_recovery",
-                                "native recovery summary diverges from physical metadata",
-                            );
-                        }
+                    if *native_registry != expected_registry {
+                        report.issue(
+                            "native_registry",
+                            "native registry summary diverges from physical metadata",
+                        );
                     }
                 }
-                if let Some(native_manifest) = native_state.manifest.as_ref() {
-                    report = report.with_diagnostic(
-                        "native_manifest.sequence",
-                        native_manifest.sequence.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_manifest.event_count",
-                        native_manifest.event_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_manifest.events_complete",
-                        native_manifest.events_complete.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_manifest.omitted_event_count",
-                        native_manifest.omitted_event_count.to_string(),
-                    );
-                    report = report.with_diagnostic(
-                        "native_manifest.sample_count",
-                        native_manifest.recent_events.len().to_string(),
-                    );
-                    if let Some(metadata) = metadata_for_native.as_ref() {
-                        if native_manifest.event_count != metadata.manifest_events.len() as u32 {
-                            report.issue(
-                                "native_manifest",
-                                "native manifest summary diverges from physical metadata",
-                            );
-                        }
+            }
+            if let Some(native_catalog) = native_state.catalog.as_ref() {
+                report = report.with_diagnostic(
+                    "native_catalog.collection_count",
+                    native_catalog.collection_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_catalog.total_entities",
+                    native_catalog.total_entities.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_catalog.collection_sample_count",
+                    native_catalog.collections.len().to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_catalog.collections_complete",
+                    native_catalog.collections_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_catalog.omitted_collection_count",
+                    native_catalog.omitted_collection_count.to_string(),
+                );
+                if let Some(metadata) = metadata_for_native.as_ref() {
+                    let expected_catalog = Self::native_catalog_summary_from_metadata(metadata);
+                    if *native_catalog != expected_catalog {
+                        report.issue(
+                            "native_catalog",
+                            "native catalog summary diverges from physical metadata",
+                        );
                     }
                 }
-            } else if self.store.physical_file_header().is_some() {
-                report.issue(
-                    "native_state",
-                    "native physical state is not fully readable from the paged file",
-                );
             }
-            let metadata_path = PhysicalMetadataFile::metadata_path_for(path);
-            let metadata_binary_path = PhysicalMetadataFile::metadata_binary_path_for(path);
-            report = report.with_diagnostic("metadata.path", metadata_path.display().to_string());
-            report = report.with_diagnostic(
-                "metadata.binary_path",
-                metadata_binary_path.display().to_string(),
-            );
-            report = report.with_diagnostic("metadata.exists", metadata_path.exists().to_string());
-            report = report.with_diagnostic(
-                "metadata.binary_exists",
-                metadata_binary_path.exists().to_string(),
-            );
-            if let Some(preference) = self.physical_metadata_preference() {
-                report = report.with_diagnostic("metadata.preference", preference);
-            }
-            if let Ok(metadata) = self.load_or_bootstrap_physical_metadata(false) {
-                let journal_count = PhysicalMetadataFile::journal_paths_for_data_path(path)
-                    .map(|paths| paths.len())
-                    .unwrap_or(0);
+            if let Some(metadata_state) = native_state.metadata_state.as_ref() {
                 report = report.with_diagnostic(
-                    "metadata.loaded_from",
-                    self.physical_metadata_preference().unwrap_or("unknown"),
+                    "native_metadata_state.protocol_version",
+                    metadata_state.protocol_version.clone(),
                 );
-                report =
-                    report.with_diagnostic("metadata.journal_entries", journal_count.to_string());
                 report = report.with_diagnostic(
-                    "metadata.last_loaded_from",
-                    metadata
+                    "native_metadata_state.generated_at_unix_ms",
+                    metadata_state.generated_at_unix_ms.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_metadata_state.last_loaded_from",
+                    metadata_state
                         .last_loaded_from
                         .clone()
-                        .unwrap_or_else(|| "unknown".to_string()),
+                        .unwrap_or_else(|| "null".to_string()),
                 );
                 report = report.with_diagnostic(
-                    "metadata.last_healed_at_unix_ms",
-                    metadata
+                    "native_metadata_state.last_healed_at_unix_ms",
+                    metadata_state
                         .last_healed_at_unix_ms
                         .map(|value| value.to_string())
                         .unwrap_or_else(|| "null".to_string()),
                 );
-                report = report.with_diagnostic(
-                    "metadata.sequence",
-                    metadata.superblock.sequence.to_string(),
+                if let Some(metadata) = metadata_for_native.as_ref() {
+                    let expected_metadata_state =
+                        Self::native_metadata_state_summary_from_metadata(metadata);
+                    if metadata_state != &expected_metadata_state {
+                        report.issue(
+                            "native_metadata_state",
+                            "native metadata state summary diverges from physical metadata",
+                        );
+                    }
+                }
+            }
+            report = report.with_diagnostic(
+                "native_bootstrap.ready",
+                Self::native_state_is_bootstrap_complete(&native_state).to_string(),
+            );
+            if !Self::native_state_is_bootstrap_complete(&native_state)
+                && metadata_for_native.is_none()
+            {
+                report.issue(
+                    "native_bootstrap",
+                    "native physical publication is partial and cannot rebuild physical metadata without a sidecar",
                 );
-                report = report
-                    .with_diagnostic("metadata.snapshots", metadata.snapshots.len().to_string());
-                report =
-                    report.with_diagnostic("metadata.indexes", metadata.indexes.len().to_string());
-                report =
-                    report.with_diagnostic("metadata.exports", metadata.exports.len().to_string());
-                if let Some(native) = self.store.physical_file_header() {
-                    let inspection =
-                        Self::inspect_native_header_against_metadata(native, &metadata);
-                    report = report.with_diagnostic(
-                        "native_header.matches_metadata",
-                        inspection.consistent.to_string(),
-                    );
-                    let policy = Self::repair_policy_for_inspection(&inspection);
-                    report = report.with_diagnostic(
-                        "native_header.repair_policy",
-                        match policy {
-                            NativeHeaderRepairPolicy::InSync => "in_sync",
-                            NativeHeaderRepairPolicy::RepairNativeFromMetadata => {
-                                "repair_native_from_metadata"
-                            }
-                            NativeHeaderRepairPolicy::NativeAheadOfMetadata => {
-                                "native_ahead_of_metadata"
-                            }
-                        },
-                    );
-                    if !inspection.consistent {
-                        match policy {
-                            NativeHeaderRepairPolicy::RepairNativeFromMetadata => {
-                                report.issue(
-                                    "native_header",
-                                    format!(
-                                        "native header diverges from physical metadata on {} field(s); repairable from metadata",
-                                        inspection.mismatches.len()
-                                    ),
-                                );
-                            }
-                            NativeHeaderRepairPolicy::NativeAheadOfMetadata => {
-                                report.issue(
-                                    "native_header",
-                                    format!(
-                                        "native header diverges from physical metadata on {} field(s); native header appears ahead of metadata",
-                                        inspection.mismatches.len()
-                                    ),
-                                );
-                            }
-                            NativeHeaderRepairPolicy::InSync => {}
+            }
+            if let Some(native_recovery) = native_state.recovery.as_ref() {
+                report = report.with_diagnostic(
+                    "native_recovery.snapshot_count",
+                    native_recovery.snapshot_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_recovery.export_count",
+                    native_recovery.export_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_recovery.snapshot_sample_count",
+                    native_recovery.snapshots.len().to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_recovery.snapshots_complete",
+                    native_recovery.snapshots_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_recovery.omitted_snapshot_count",
+                    native_recovery.omitted_snapshot_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_recovery.export_sample_count",
+                    native_recovery.exports.len().to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_recovery.exports_complete",
+                    native_recovery.exports_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_recovery.omitted_export_count",
+                    native_recovery.omitted_export_count.to_string(),
+                );
+                if let Some(metadata) = metadata_for_native.as_ref() {
+                    let expected_recovery = Self::native_recovery_summary_from_metadata(metadata);
+                    if *native_recovery != expected_recovery {
+                        report.issue(
+                            "native_recovery",
+                            "native recovery summary diverges from physical metadata",
+                        );
+                    }
+                }
+            }
+            if let Some(native_manifest) = native_state.manifest.as_ref() {
+                report = report.with_diagnostic(
+                    "native_manifest.sequence",
+                    native_manifest.sequence.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_manifest.event_count",
+                    native_manifest.event_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_manifest.events_complete",
+                    native_manifest.events_complete.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_manifest.omitted_event_count",
+                    native_manifest.omitted_event_count.to_string(),
+                );
+                report = report.with_diagnostic(
+                    "native_manifest.sample_count",
+                    native_manifest.recent_events.len().to_string(),
+                );
+                if let Some(metadata) = metadata_for_native.as_ref() {
+                    if native_manifest.event_count != metadata.manifest_events.len() as u32 {
+                        report.issue(
+                            "native_manifest",
+                            "native manifest summary diverges from physical metadata",
+                        );
+                    }
+                }
+            }
+        } else if self.store.physical_file_header().is_some() {
+            report.issue(
+                "native_state",
+                "native physical state is not fully readable from the paged file",
+            );
+        }
+        let metadata_path = PhysicalMetadataFile::metadata_path_for(path);
+        let metadata_binary_path = PhysicalMetadataFile::metadata_binary_path_for(path);
+        report = report.with_diagnostic("metadata.path", metadata_path.display().to_string());
+        report = report.with_diagnostic(
+            "metadata.binary_path",
+            metadata_binary_path.display().to_string(),
+        );
+        report = report.with_diagnostic("metadata.exists", metadata_path.exists().to_string());
+        report = report.with_diagnostic(
+            "metadata.binary_exists",
+            metadata_binary_path.exists().to_string(),
+        );
+        if let Some(preference) = self.physical_metadata_preference() {
+            report = report.with_diagnostic("metadata.preference", preference);
+        }
+        if let Ok(metadata) = self.load_or_bootstrap_physical_metadata(false) {
+            let journal_count = PhysicalMetadataFile::journal_paths_for_data_path(path)
+                .map(|paths| paths.len())
+                .unwrap_or(0);
+            report = report.with_diagnostic(
+                "metadata.loaded_from",
+                self.physical_metadata_preference().unwrap_or("unknown"),
+            );
+            report = report.with_diagnostic("metadata.journal_entries", journal_count.to_string());
+            report = report.with_diagnostic(
+                "metadata.last_loaded_from",
+                metadata
+                    .last_loaded_from
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+            );
+            report = report.with_diagnostic(
+                "metadata.last_healed_at_unix_ms",
+                metadata
+                    .last_healed_at_unix_ms
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "null".to_string()),
+            );
+            report = report.with_diagnostic(
+                "metadata.sequence",
+                metadata.superblock.sequence.to_string(),
+            );
+            report =
+                report.with_diagnostic("metadata.snapshots", metadata.snapshots.len().to_string());
+            report = report.with_diagnostic("metadata.indexes", metadata.indexes.len().to_string());
+            report = report.with_diagnostic("metadata.exports", metadata.exports.len().to_string());
+            if let Some(native) = self.store.physical_file_header() {
+                let inspection = Self::inspect_native_header_against_metadata(native, &metadata);
+                report = report.with_diagnostic(
+                    "native_header.matches_metadata",
+                    inspection.consistent.to_string(),
+                );
+                let policy = Self::repair_policy_for_inspection(&inspection);
+                report = report.with_diagnostic(
+                    "native_header.repair_policy",
+                    match policy {
+                        NativeHeaderRepairPolicy::InSync => "in_sync",
+                        NativeHeaderRepairPolicy::RepairNativeFromMetadata => {
+                            "repair_native_from_metadata"
                         }
-                        for mismatch in inspection.mismatches {
-                            report = report.with_diagnostic(
-                                format!("native_header.mismatch.{}", mismatch.field),
+                        NativeHeaderRepairPolicy::NativeAheadOfMetadata => {
+                            "native_ahead_of_metadata"
+                        }
+                    },
+                );
+                if !inspection.consistent {
+                    match policy {
+                        NativeHeaderRepairPolicy::RepairNativeFromMetadata => {
+                            report.issue(
+                                "native_header",
                                 format!(
-                                    "native={} expected={}",
-                                    mismatch.native, mismatch.expected
+                                    "native header diverges from physical metadata on {} field(s); repairable from metadata",
+                                    inspection.mismatches.len()
                                 ),
                             );
                         }
+                        NativeHeaderRepairPolicy::NativeAheadOfMetadata => {
+                            report.issue(
+                                "native_header",
+                                format!(
+                                    "native header diverges from physical metadata on {} field(s); native header appears ahead of metadata",
+                                    inspection.mismatches.len()
+                                ),
+                            );
+                        }
+                        NativeHeaderRepairPolicy::InSync => {}
+                    }
+                    for mismatch in inspection.mismatches {
+                        report = report.with_diagnostic(
+                            format!("native_header.mismatch.{}", mismatch.field),
+                            format!("native={} expected={}", mismatch.native, mismatch.expected),
+                        );
                     }
                 }
-                report = report.with_diagnostic(
-                    "metadata.collection_roots",
-                    metadata.superblock.collection_roots.len().to_string(),
-                );
-                report = report.with_diagnostic(
-                    "metadata.manifest_events",
-                    metadata.manifest_events.len().to_string(),
-                );
-                report = report.with_diagnostic(
-                    "metadata.graph_projections",
-                    metadata.graph_projections.len().to_string(),
-                );
-                report = report.with_diagnostic(
-                    "metadata.analytics_jobs",
-                    metadata.analytics_jobs.len().to_string(),
-                );
-                report = report.with_diagnostic(
-                    "metadata.tree_definitions",
-                    metadata.tree_definitions.len().to_string(),
-                );
-            } else if self.options.mode == StorageMode::Persistent
-                && !(self.options.storage_profile.deploy_profile
-                    == crate::storage::DeployProfile::Embedded
-                    && self.options.storage_profile.packaging
-                        == crate::storage::StoragePackaging::SingleFile)
-            {
-                report.issue("metadata", "physical metadata is missing or unreadable");
             }
+            report = report.with_diagnostic(
+                "metadata.collection_roots",
+                metadata.superblock.collection_roots.len().to_string(),
+            );
+            report = report.with_diagnostic(
+                "metadata.manifest_events",
+                metadata.manifest_events.len().to_string(),
+            );
+            report = report.with_diagnostic(
+                "metadata.graph_projections",
+                metadata.graph_projections.len().to_string(),
+            );
+            report = report.with_diagnostic(
+                "metadata.analytics_jobs",
+                metadata.analytics_jobs.len().to_string(),
+            );
+            report = report.with_diagnostic(
+                "metadata.tree_definitions",
+                metadata.tree_definitions.len().to_string(),
+            );
+        } else if self.options.mode == StorageMode::Persistent
+            && !(self.options.storage_profile.deploy_profile
+                == crate::storage::DeployProfile::Embedded
+                && self.options.storage_profile.packaging
+                    == crate::storage::StoragePackaging::SingleFile)
+        {
+            report.issue("metadata", "physical metadata is missing or unreadable");
         }
-        report.with_diagnostic("paged_mode", self.paged_mode.to_string())
+        report
     }
 }
