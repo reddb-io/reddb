@@ -8,6 +8,62 @@ pub(super) enum CatalogPublication {
     WithCheckpoint,
 }
 
+/// The pages that describe the metadata for readers of the file without its
+/// records. They are written while a catalog is published: only there a power
+/// cut takes back their content together with the pages that they were given.
+pub(super) struct NativePages {
+    header: PhysicalFileHeader,
+    manifest_events: Vec<crate::physical::ManifestEvent>,
+    collection_roots: BTreeMap<String, u64>,
+    registry: NativeRegistrySummary,
+    recovery: NativeRecoverySummary,
+    catalog: NativeCatalogSummary,
+    metadata_state: NativeMetadataStateSummary,
+    vector_artifacts: Vec<(String, String, Vec<u8>)>,
+}
+
+impl NativePages {
+    pub(super) fn write(
+        self,
+        store: &crate::storage::UnifiedStore,
+    ) -> Result<(), crate::storage::StoreError> {
+        let old = store.physical_file_header().unwrap_or_default();
+        let existing = |page: u32| (page != 0).then_some(page);
+        let mut header = self.header;
+        (header.manifest_page, header.manifest_checksum) = store.write_native_manifest_summary(
+            header.sequence,
+            &self.manifest_events,
+            existing(old.manifest_page),
+        )?;
+        let roots = store.write_native_collection_roots(
+            &self.collection_roots,
+            existing(old.collection_roots_page),
+        )?;
+        (
+            header.collection_roots_page,
+            header.collection_roots_checksum,
+        ) = roots;
+        (header.registry_page, header.registry_checksum) =
+            store.write_native_registry_summary(&self.registry, existing(old.registry_page))?;
+        (header.recovery_page, header.recovery_checksum) =
+            store.write_native_recovery_summary(&self.recovery, existing(old.recovery_page))?;
+        (header.catalog_page, header.catalog_checksum) =
+            store.write_native_catalog_summary(&self.catalog, existing(old.catalog_page))?;
+        (header.metadata_state_page, header.metadata_state_checksum) = store
+            .write_native_metadata_state_summary(
+                &self.metadata_state,
+                existing(old.metadata_state_page),
+            )?;
+        let (page, checksum, _) = store.write_native_vector_artifact_store(
+            &self.vector_artifacts,
+            existing(old.vector_artifact_page),
+        )?;
+        header.vector_artifact_page = page;
+        header.vector_artifact_checksum = checksum;
+        store.update_physical_file_header(header)
+    }
+}
+
 #[cfg(test)]
 fn metadata_qualification_phase(started: &std::time::Instant, name: &str) {
     if std::env::var_os("REDDB_QUALIFICATION_CHECKPOINT_PHASES").is_some() {
@@ -704,23 +760,25 @@ impl RedDB {
     }
 
     pub(crate) fn persist_metadata(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.persist_metadata_with(CatalogPublication::Immediate)
+        self.persist_metadata_with(CatalogPublication::Immediate)?;
+        Ok(())
     }
 
+    /// `WithCheckpoint` returns the pages that the checkpoint has to write.
     pub(super) fn persist_metadata_with(
         &self,
         publication: CatalogPublication,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Option<NativePages>, Box<dyn std::error::Error>> {
         if self.options.mode != StorageMode::Persistent || self.options.read_only {
-            return Ok(());
+            return Ok(None);
         }
         // Default embedded options can reopen an existing paged file. Its
         // native headers and index artifacts still require publication.
         if self.is_one_file_without_pages() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(_) = self.path() else {
-            return Ok(());
+            return Ok(None);
         };
 
         #[cfg(test)]
@@ -791,10 +849,10 @@ impl RedDB {
         metadata.hypertables = self.hypertable_registry_snapshot();
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "metadata-assembled");
-        self.write_physical_metadata(&metadata, publication)?;
+        let pages = self.write_physical_metadata(&metadata, publication)?;
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "native-header");
-        Ok(())
+        Ok(pages)
     }
 
     /// Add the full-text index of document collections.
@@ -1747,62 +1805,21 @@ impl RedDB {
         &self,
         metadata: &PhysicalMetadataFile,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.write_physical_metadata(metadata, CatalogPublication::Immediate)
+        self.write_physical_metadata(metadata, CatalogPublication::Immediate)?;
+        Ok(())
     }
 
     fn write_physical_metadata(
         &self,
         metadata: &PhysicalMetadataFile,
         publication: CatalogPublication,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Option<NativePages>, Box<dyn std::error::Error>> {
         if !self.paged_mode {
-            return self.persist_physical_metadata_record(metadata);
+            self.persist_physical_metadata_record(metadata)?;
+            return Ok(None);
         }
 
         let _publication = self.store.vault_publication_lock.lock();
-        let existing_page = self
-            .store
-            .physical_file_header()
-            .map(|header| header.collection_roots_page)
-            .filter(|page| *page != 0);
-        let existing_registry_page = self
-            .store
-            .physical_file_header()
-            .map(|header| header.registry_page)
-            .filter(|page| *page != 0);
-        let existing_recovery_page = self
-            .store
-            .physical_file_header()
-            .map(|header| header.recovery_page)
-            .filter(|page| *page != 0);
-        let existing_catalog_page = self
-            .store
-            .physical_file_header()
-            .map(|header| header.catalog_page)
-            .filter(|page| *page != 0);
-        let existing_metadata_state_page = self
-            .store
-            .physical_file_header()
-            .map(|header| header.metadata_state_page)
-            .filter(|page| *page != 0);
-        let existing_vector_artifact_page = self
-            .store
-            .physical_file_header()
-            .map(|header| header.vector_artifact_page)
-            .filter(|page| *page != 0);
-        let existing_manifest_page = self
-            .store
-            .physical_file_header()
-            .map(|header| header.manifest_page)
-            .filter(|page| *page != 0);
-        let (manifest_page, manifest_checksum) = self.store.write_native_manifest_summary(
-            metadata.superblock.sequence,
-            &metadata.manifest_events,
-            existing_manifest_page,
-        )?;
-        let (collection_roots_page, collection_roots_checksum) = self
-            .store
-            .write_native_collection_roots(&metadata.superblock.collection_roots, existing_page)?;
         // Build payload artifacts once, on the publication path. Observers use
         // the persisted summaries instead of rebuilding search indexes.
         let build = self.native_vector_artifact_records()?;
@@ -1842,80 +1859,33 @@ impl RedDB {
             &artifact_summaries,
             artifact_summaries.len(),
         );
-        let (registry_page, registry_checksum) = self
-            .store
-            .write_native_registry_summary(&registry_summary, existing_registry_page)?;
         let recovery_summary = Self::native_recovery_summary_from_metadata(metadata);
-        let (recovery_page, recovery_checksum) = self
-            .store
-            .write_native_recovery_summary(&recovery_summary, existing_recovery_page)?;
         let catalog_summary = Self::native_catalog_summary_from_metadata(metadata);
-        let (catalog_page, catalog_checksum) = self
-            .store
-            .write_native_catalog_summary(&catalog_summary, existing_catalog_page)?;
         let metadata_state_summary = Self::native_metadata_state_summary_from_metadata(metadata);
-        let (metadata_state_page, metadata_state_checksum) =
-            self.store.write_native_metadata_state_summary(
-                &metadata_state_summary,
-                existing_metadata_state_page,
-            )?;
-        let vector_artifact_payloads = vector_artifact_records
-            .iter()
-            .map(|(summary, bytes)| {
-                (
-                    summary.collection.clone(),
-                    summary.artifact_kind.clone(),
-                    bytes.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let (vector_artifact_page, vector_artifact_checksum, _vector_artifact_pages) =
-            self.store.write_native_vector_artifact_store(
-                &vector_artifact_payloads,
-                existing_vector_artifact_page,
-            )?;
-        let mut header = Self::native_header_from_metadata(metadata);
-        header.manifest_page = manifest_page;
-        header.manifest_checksum = manifest_checksum;
-        header.collection_roots_page = collection_roots_page;
-        header.collection_roots_checksum = collection_roots_checksum;
-        header.registry_page = registry_page;
-        header.registry_checksum = registry_checksum;
-        header.recovery_page = recovery_page;
-        header.recovery_checksum = recovery_checksum;
-        header.catalog_page = catalog_page;
-        header.catalog_checksum = catalog_checksum;
-        header.metadata_state_page = metadata_state_page;
-        header.metadata_state_checksum = metadata_state_checksum;
-        header.vector_artifact_page = vector_artifact_page;
-        header.vector_artifact_checksum = vector_artifact_checksum;
-        let will_flush_registry = publication != CatalogPublication::WithCheckpoint
-            || self.store.has_detached_native_blob_pages();
-        let publish = || self.persist_physical_metadata_record(metadata);
-        let publish_record = || {
-            if publication == CatalogPublication::WithCheckpoint {
-                self.store.with_non_data_publication(publish)
-            } else {
-                publish()
-            }
+        let pages = NativePages {
+            header: Self::native_header_from_metadata(metadata),
+            manifest_events: metadata.manifest_events.clone(),
+            collection_roots: metadata.superblock.collection_roots.clone(),
+            registry: registry_summary,
+            recovery: recovery_summary,
+            catalog: catalog_summary,
+            metadata_state: metadata_state_summary,
+            vector_artifacts: vector_artifact_records
+                .into_iter()
+                .map(|(summary, bytes)| (summary.collection, summary.artifact_kind, bytes))
+                .collect(),
         };
-        if will_flush_registry {
-            self.store
-                .with_deferred_paged_registry_flush(publish_record)
-                .0?;
-        } else {
-            publish_record()?;
+        let publish = || self.persist_physical_metadata_record(metadata);
+        if publication == CatalogPublication::WithCheckpoint {
+            // The caller holds the publication fence until the checkpoint has
+            // published this record, the pages and the data together.
+            self.store.with_non_data_publication(publish)?;
+            return Ok(Some(pages));
         }
-        self.store.update_physical_file_header(header)?;
-        // The checkpoint caller holds the publication fence until persist()
-        // seals the data roots and syncs this header. Detached blob pages need
-        // the earlier durable header before they can enter reclamation.
-        if !will_flush_registry {
-            return Ok(());
-        }
-        self.store.flush_paged_registry()?;
-        self.store.publish_detached_native_blob_pages()?;
-        Ok(())
+        self.store.with_deferred_paged_registry_flush(publish).0?;
+        self.store
+            .flush_paged_registry_with(|| pages.write(&self.store))?;
+        Ok(None)
     }
 
     pub(crate) fn native_header_from_metadata(
@@ -2121,6 +2091,54 @@ mod catalog_observation_tests {
                 assert!(same, "{model}: {name:?} changed");
             }
         }
+    }
+
+    /// A power cut before the catalog of a save is published takes back only
+    /// the pages that were written after its publication had begun.
+    #[test]
+    fn a_save_writes_its_native_pages_only_with_its_catalog() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let options = RedDBOptions::persistent(directory.path().join("data.rdb"))
+            .with_capability(crate::api::Capability::FullText)
+            .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
+            .expect("paged profile");
+        let runtime = crate::RedDBRuntime::with_options(options).expect("runtime");
+        let insert = |ids: std::ops::Range<u32>| {
+            let rows: Vec<_> = ids
+                .map(|id| format!("({id}, 'alpha beta gamma delta epsilon zeta')"))
+                .collect();
+            let sql = format!("INSERT INTO words (id, body) VALUES {}", rows.join(","));
+            runtime.execute_query(&sql).expect("rows");
+        };
+        runtime
+            .execute_query("CREATE TABLE words (id INT, body TEXT)")
+            .expect("table");
+        insert(0..500);
+        runtime.checkpoint().expect("first save");
+        let db = runtime.db();
+        let store = db.store();
+        let state = || {
+            let header = store.physical_file_header().expect("header");
+            let artifact = store
+                .read_native_vector_artifact_blob(
+                    header.vector_artifact_page,
+                    "words",
+                    Some("text.fulltext"),
+                )
+                .expect("read the stored index")
+                .expect("a stored index");
+            let pages = store.pager().expect("pager").page_count().expect("pages");
+            (header, artifact, pages)
+        };
+        let before = state();
+        insert(500..2_000);
+        let pages = db
+            .persist_metadata_with(CatalogPublication::WithCheckpoint)
+            .expect("metadata");
+        assert!(pages.is_some(), "the save has pages to write");
+        assert!(state() == before, "written before the publication began");
+        runtime.checkpoint().expect("second save");
+        assert!(state().1 .1.len() > before.1 .1.len());
     }
 
     #[test]

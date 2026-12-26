@@ -2476,6 +2476,22 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(self.freelist_write()?.total_free())
     }
 
+    /// Those of `pages` that are neither free nor waiting to become free.
+    pub fn pages_in_use(
+        &self,
+        pages: &[u32],
+    ) -> Result<std::collections::HashSet<u32>, PagerError> {
+        let _ownership = self.lock_ownership_mutations();
+        let (pending, published) = self.deferred_reclamation_pages()?;
+        let page_count = self.page_count()?;
+        let freelist = self.freelist_write()?;
+        let mut used = self.pages_not_in_freelist(pages, &freelist, page_count)?;
+        for page in pending.iter().chain(&published) {
+            used.remove(page);
+        }
+        Ok(used)
+    }
+
     /// True if any free pages exist in memory or on persisted freelist trunks
     /// (accurate even immediately after reopen before trunks are loaded).
     pub fn has_free_pages(&self) -> Result<bool, PagerError> {
