@@ -3246,6 +3246,102 @@ mod tests {
         drop(second);
     }
 
+    /// Clients that send single statements, without a transaction, while the
+    /// role changes. What was answered with OK is on the new primary, and the
+    /// former primary has nothing that the new one doesn't have.
+    #[test]
+    fn a_change_of_role_beside_single_statements() {
+        const CLIENTS: u64 = 8;
+        let mut wrong = Vec::new();
+        for round in 0..10_u64 {
+            let directory = tempfile::tempdir().expect("directory");
+            let (first, second) = two_servers(directory.path());
+            let log = first.primary_replication().expect("primary");
+            let start = first.primary_logical_head_lsn();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            // For each client: the new rows and the number of updates that
+            // were answered with OK, and the statements that were refused.
+            let (sent, records) = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..CLIENTS)
+                    .map(|writer| {
+                        let (first, stop) = (&first, &stop);
+                        scope.spawn(move || {
+                            let client = 100 + writer;
+                            let (mut rows, mut updates, mut refused) = (Vec::new(), 0_i64, 0);
+                            for n in 0.. {
+                                let id = (10_000 + n * CLIENTS + writer) as usize;
+                                match run_as(first, client, &some_rows(id, id + 1, 1)) {
+                                    Ok(_) => rows.push(id as i64),
+                                    Err(_) => refused += 1,
+                                }
+                                let update = format!("UPDATE t SET n = n + 1 WHERE id = {writer}");
+                                match run_as(first, client, &update) {
+                                    Ok(_) => updates += 1,
+                                    Err(_) => refused += 1,
+                                }
+                                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return (writer as i64, rows, updates, refused);
+                                }
+                            }
+                            unreachable!()
+                        })
+                    })
+                    .collect();
+                std::thread::sleep(std::time::Duration::from_millis(60 + round * 7));
+                first
+                    .demote_to_replica_in_process("127.0.0.1:1".into(), 5)
+                    .expect("becomes a replica");
+                // A replica gets nothing from this server after this moment.
+                let records = log.wal_buffer.read_since(start, usize::MAX);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let sent: Vec<_> = writers
+                    .into_iter()
+                    .map(|writer| writer.join().expect("writer"))
+                    .collect();
+                (sent, records)
+            });
+            let applier = LogicalChangeApplier::new(start);
+            for (_, bytes) in &records {
+                let record = ChangeRecord::decode(bytes).expect("record");
+                applier
+                    .apply(&second.db(), &record, ApplyMode::Replica)
+                    .expect("apply");
+                impl_replica_loop::sync_replicated_change_aux_state(&second, &record);
+            }
+            let (new_primary, former) = (table_of(&second), table_of(&first));
+            let mut lost_rows = 0;
+            let mut lost_updates = 0;
+            for (writer, rows, updates, _) in &sent {
+                let there = |id: i64, n: i64| new_primary.contains(&(Some(id), Some(n)));
+                lost_rows += rows.iter().filter(|id| !there(**id, 1)).count();
+                let found = new_primary.iter().find(|row| row.0 == Some(*writer));
+                let found = found.and_then(|row| row.1).unwrap_or(-1);
+                lost_updates += (*updates - found).max(0);
+            }
+            let missing = |from: &[(Option<i64>, Option<i64>)],
+                           other: &[(Option<i64>, Option<i64>)]| {
+                from.iter().filter(|row| !other.contains(*row)).count()
+            };
+            let more = missing(&former, &new_primary);
+            let less = missing(&new_primary, &former);
+            let stored: usize = sent.iter().map(|client| client.1.len()).sum();
+            let updated: i64 = sent.iter().map(|client| client.2).sum();
+            let refused: i32 = sent.iter().map(|client| client.3).sum();
+            println!(
+                "RESULT round {round}: {stored} rows and {updated} updates answered with OK, \
+                 {refused} refused; not on the new primary: {lost_rows} rows, {lost_updates} \
+                 updates; only on the former one: {more}, only on the new one: {less}"
+            );
+            assert!(stored > 0 && updated > 0, "the clients changed nothing");
+            assert!(refused > 0, "no statement came after the change of role");
+            if lost_rows > 0 || lost_updates > 0 || more > 0 || less > 0 {
+                wrong.push(round);
+            }
+        }
+        assert!(wrong.is_empty(), "wrong in the rounds {wrong:?}");
+    }
+
     /// Rows of other models that a former primary receives after an undone
     /// transaction of its own.
     #[test]
