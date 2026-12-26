@@ -20,20 +20,33 @@ const STACK: usize = 8 * 1024 * 1024;
 
 type Outcome = Result<(), String>;
 
+fn reply(runtime: &RedDBRuntime, sql: &str) -> Result<u64, String> {
+    match runtime.execute_query(sql) {
+        Ok(answer) => Ok(answer.affected_rows),
+        Err(crate::api::RedDBError::CommitUncertain { lsn, detail }) => {
+            panic!("{sql}: uncertain at {lsn}, cannot infer a refusal: {detail}")
+        }
+        Err(error) => Err(format!("{sql}: {error}")),
+    }
+}
+
 fn run(runtime: &RedDBRuntime, sql: &str) -> Outcome {
-    let result = runtime.execute_query(sql);
-    result
-        .map(|_| ())
-        .map_err(|error| format!("{sql}: {error}"))
+    reply(runtime, sql).map(|_| ())
+}
+
+fn change_one(runtime: &RedDBRuntime, sql: &str) -> Outcome {
+    let affected = reply(runtime, sql)?;
+    assert_eq!(affected, 1, "{sql}");
+    Ok(())
 }
 
 /// `sql` alone, or between `BEGIN` and `COMMIT`.
 fn change(runtime: &RedDBRuntime, sql: &str, transaction: bool) -> Outcome {
     if !transaction {
-        return run(runtime, sql);
+        return change_one(runtime, sql);
     }
     run(runtime, "BEGIN").expect("BEGIN");
-    let result = run(runtime, sql).and_then(|()| run(runtime, "COMMIT"));
+    let result = change_one(runtime, sql).and_then(|()| run(runtime, "COMMIT"));
     if result.is_err() {
         let _ = run(runtime, "ROLLBACK");
     }
@@ -88,10 +101,10 @@ fn pair(
     set_current_connection_id(114_601);
     let result = if matches!(at, At::Alone) {
         pause_at_next(PausePoint::Checked, start);
-        run(runtime, first)
+        change_one(runtime, first)
     } else {
         run(runtime, "BEGIN").expect("BEGIN");
-        run(runtime, first).expect("the first statement runs alone");
+        change_one(runtime, first).expect("the first statement runs alone");
         match at {
             At::Commit => pause_at_next(PausePoint::BeforeFence, start),
             At::Checked => pause_at_next(PausePoint::Checked, start),
@@ -114,41 +127,141 @@ fn pair(
     (result, peer.join().expect("second"))
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    Insert(i64, i64),
+    MoveChild,
+    DeleteParent,
+    RekeyParent,
+}
+
+impl Edit {
+    fn sql(self) -> String {
+        match self {
+            Self::Insert(num, parent) => {
+                format!("INSERT INTO children (num, parent) VALUES ({num}, {parent})")
+            }
+            Self::MoveChild => "UPDATE children SET parent = 1 WHERE num = 2".into(),
+            Self::DeleteParent => "DELETE FROM parents WHERE id = 1".into(),
+            Self::RekeyParent => "UPDATE parents SET id = 99 WHERE id = 1".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Rows {
+    parents: Vec<(i64, &'static str)>,
+    children: Vec<(i64, i64)>,
+}
+
+impl Rows {
+    // The only possible refusal in these pairs is a broken reference.
+    // Apply each change to a copy so a refusal leaves both tables intact.
+    fn apply(&mut self, edit: Edit) -> bool {
+        let mut next = self.clone();
+        match edit {
+            Edit::Insert(num, parent) => next.children.push((num, parent)),
+            Edit::MoveChild => next.children.iter_mut().find(|r| r.0 == 2).unwrap().1 = 1,
+            Edit::DeleteParent => next.parents.retain(|r| r.0 != 1),
+            Edit::RekeyParent => next.parents.iter_mut().find(|r| r.0 == 1).unwrap().0 = 99,
+        }
+        if next
+            .children
+            .iter()
+            .any(|(_, parent)| !next.parents.iter().any(|(id, _)| id == parent))
+        {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
+    fn after(self, edits: [Edit; 2], replies: [&Outcome; 2]) -> Self {
+        let accepted = replies.map(|reply| match reply {
+            Ok(()) => true,
+            Err(error) if error.contains("foreign key violation") => false,
+            Err(error) => panic!("{edits:?}: unexpected failure: {error}"),
+        });
+        // The calls overlap. Either may publish first. When both succeed,
+        // the two edits touch different rows and give the same final state.
+        for [a, b] in [[0, 1], [1, 0]] {
+            let mut rows = self.clone();
+            if rows.apply(edits[a]) == accepted[a] && rows.apply(edits[b]) == accepted[b] {
+                rows.parents.sort_unstable();
+                rows.children.sort_unstable();
+                return rows;
+            }
+        }
+        panic!("no serial order for {edits:?}: {replies:?}");
+    }
+
+    fn check(&self, runtime: &RedDBRuntime, case: &str) {
+        use reddb_types::Value;
+        let parents = runtime
+            .execute_query("SELECT id, name FROM parents ORDER BY id")
+            .expect("parents");
+        let children = runtime
+            .execute_query("SELECT num, parent FROM children ORDER BY num")
+            .expect("children");
+        assert_eq!(
+            parents.result.records.len(),
+            self.parents.len(),
+            "{case}: parents"
+        );
+        assert_eq!(
+            children.result.records.len(),
+            self.children.len(),
+            "{case}: children"
+        );
+        for (row, &(id, name)) in parents.result.records.iter().zip(&self.parents) {
+            assert_eq!(
+                row.get("id"),
+                Some(&Value::Integer(id)),
+                "{case}: parent {id}"
+            );
+            assert_eq!(
+                row.get("name"),
+                Some(&Value::text(name)),
+                "{case}: parent {id}"
+            );
+        }
+        for (row, &(num, parent)) in children.result.records.iter().zip(&self.children) {
+            assert_eq!(
+                row.get("num"),
+                Some(&Value::Integer(num)),
+                "{case}: child {num}"
+            );
+            assert_eq!(
+                row.get("parent"),
+                Some(&Value::Integer(parent)),
+                "{case}: child {num}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_child_and_its_parent_do_not_pass_each_other() {
-    const DELETE: &str = "DELETE FROM parents WHERE id = 1";
+    use Edit::*;
     // Two changes, and whether they contradict each other.
     let pairs = [
-        (
-            "INSERT INTO children (num, parent) VALUES (1, 1)",
-            DELETE,
-            true,
-        ),
-        ("UPDATE children SET parent = 1 WHERE num = 2", DELETE, true),
-        (
-            "UPDATE children SET parent = 1 WHERE num = 2",
-            "UPDATE parents SET id = 99 WHERE id = 1",
-            true,
-        ),
-        (
-            "INSERT INTO children (num, parent) VALUES (1, 3)",
-            DELETE,
-            false,
-        ),
+        (Insert(1, 1), DeleteParent, true),
+        (MoveChild, DeleteParent, true),
+        (MoveChild, RekeyParent, true),
+        (Insert(1, 3), DeleteParent, false),
         // Two children of one parent.
-        (
-            "INSERT INTO children (num, parent) VALUES (1, 1)",
-            "INSERT INTO children (num, parent) VALUES (3, 1)",
-            false,
-        ),
+        (Insert(1, 1), Insert(3, 1), false),
     ];
     let mut wrong = Vec::new();
     for parent_key in ["PRIMARY KEY", "UNIQUE"] {
         for child_index in [true, false] {
             for saved in [false, true] {
                 let directory = tempfile::tempdir().expect("directory");
-                let options = RedDBOptions::persistent(directory.path().join("pairs.rdb"));
-                let runtime = RedDBRuntime::with_options(options).expect("runtime");
+                let path = directory.path().join("pairs.rdb");
+                let open = || {
+                    RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime")
+                };
+                let mut runtime = open();
                 let sql = |sql: &str| run(&runtime, sql).unwrap();
                 sql(&format!(
                     "CREATE TABLE parents (id INT {parent_key}, name TEXT)"
@@ -160,8 +273,11 @@ fn a_child_and_its_parent_do_not_pass_each_other() {
                 let mut first_case = true;
                 for (child, parent, contradict) in pairs {
                     for (first, second) in [(child, parent), (parent, child)] {
+                        let edits = [first, second];
+                        let (first, second) = (first.sql(), second.sql());
                         for at in [At::Statement, At::Saved, At::Commit, At::Checked, At::Alone] {
                             for transaction in [false, true] {
+                                let sql = |sql: &str| run(&runtime, sql).unwrap();
                                 sql("DELETE FROM children");
                                 sql("DELETE FROM parents");
                                 sql("INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')");
@@ -169,7 +285,7 @@ fn a_child_and_its_parent_do_not_pass_each_other() {
                                 if saved && std::mem::take(&mut first_case) {
                                     runtime.checkpoint().expect("checkpoint");
                                 }
-                                let results = pair(&runtime, first, second, at, transaction);
+                                let results = pair(&runtime, &first, &second, at, transaction);
                                 let passed = [&results.0, &results.1]
                                     .iter()
                                     .filter(|result| result.is_ok())
@@ -181,6 +297,24 @@ fn a_child_and_its_parent_do_not_pass_each_other() {
                                         "{parent_key}, index: {child_index}, saved: {saved}, {at:?}, second in a transaction: {transaction}\n  {first}: {:?}\n  {second}: {:?}\n  all rows: {whole:?}",
                                         results.0, results.1
                                     ));
+                                }
+                                let rows = Rows {
+                                    parents: vec![(1, "a"), (2, "b"), (3, "c")],
+                                    children: vec![(2, 2)],
+                                }
+                                .after(edits, [&results.0, &results.1]);
+                                let case = format!("{parent_key}, index={child_index}, saved={saved}, {at:?}, transaction={transaction}, {edits:?}, {results:?}");
+                                rows.check(&runtime, &case);
+                                // One checkpoint-between-commits case for each
+                                // ordered pair and key/index layout, 40 reopens.
+                                if saved && transaction && matches!(at, At::Saved) {
+                                    runtime.stop_background_tasks_for_test();
+                                    drop(runtime);
+                                    runtime = open();
+                                    runtime
+                                        .check_imported_references()
+                                        .expect("references after reopen");
+                                    rows.check(&runtime, &format!("{case} after reopen"));
                                 }
                             }
                         }
@@ -210,8 +344,8 @@ impl Loss {
     fn run(self, runtime: &RedDBRuntime, id: EntityId) -> Outcome {
         let collection = "parents".to_string();
         let result = match self {
-            Self::Delete => return run(runtime, "DELETE FROM parents WHERE id = 1"),
-            Self::Update => return run(runtime, "UPDATE parents SET id = 99 WHERE id = 1"),
+            Self::Delete => return change_one(runtime, "DELETE FROM parents WHERE id = 1"),
+            Self::Update => return change_one(runtime, "UPDATE parents SET id = 99 WHERE id = 1"),
             Self::DeleteById => runtime
                 .delete_entity(DeleteEntityInput { collection, id })
                 .map(|answer| assert!(answer.deleted)),
@@ -224,7 +358,12 @@ impl Loss {
                 })
                 .map(|_| ()),
         };
-        result.map_err(|error| format!("{self:?}: {error}"))
+        match result {
+            Err(crate::api::RedDBError::CommitUncertain { lsn, detail }) => {
+                panic!("{self:?}: uncertain at {lsn}, cannot infer a refusal: {detail}")
+            }
+            other => other.map_err(|error| format!("{self:?}: {error}")),
+        }
     }
 }
 
@@ -270,7 +409,7 @@ impl NewTable {
                 );
                 let _ = note.send(());
                 let _ = wait.recv();
-                let child = run(&runtime, "INSERT INTO children (num, parent) VALUES (1, 1)");
+                let child = change_one(&runtime, "INSERT INTO children (num, parent) VALUES (1, 1)");
                 let _ = note.send(());
                 clear_current_connection_id();
                 (table, child)
@@ -390,6 +529,19 @@ fn a_new_foreign_key_sees_a_parent_that_is_going_away() {
                     "{loss:?}, {created:?}, in a transaction: {transaction}\n  parent: {result:?}\n  table: {table:?}\n  child: {child:?}\n  all rows: {whole:?}"
                 ));
             }
+            let parent = match loss {
+                Delete | DeleteById => Edit::DeleteParent,
+                Update | PatchById => Edit::RekeyParent,
+            };
+            Rows {
+                parents: vec![(1, "a"), (2, "b")],
+                children: vec![],
+            }
+            .after([parent, Edit::Insert(1, 1)], [&result, &child])
+            .check(
+                &runtime,
+                &format!("{loss:?}, {created:?}, transaction={transaction}"),
+            );
         }
     }
     assert!(
