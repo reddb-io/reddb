@@ -5,6 +5,7 @@ use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::runtime::execution_context::current_connection_id;
 use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
+use crate::storage::unified::store::TheseRows;
 use crate::storage::unified::{DeferredStoreWalActions, EntityData, RowData};
 use reddb_engine::storage::store_wal::StoreWalAction;
 use std::sync::atomic::Ordering;
@@ -203,7 +204,8 @@ impl Drop for CommitReceiptScope {
 
 #[derive(Default)]
 pub(super) struct PendingLogicalChanges {
-    records: Vec<(u64, ChangeRecord)>,
+    /// Each with its transaction and the rows that it changes.
+    records: Vec<(u64, ChangeRecord, Option<TheseRows>)>,
     encoded_bytes: usize,
     rejected: bool,
 }
@@ -218,11 +220,11 @@ impl PendingLogicalChanges {
         self.encoded_bytes = self
             .records
             .iter()
-            .map(|(_, record)| record.encode_compact().len())
+            .map(|(_, record, _)| record.encode_compact().len())
             .sum();
     }
 
-    fn push(&mut self, xid: u64, record: ChangeRecord) -> RedDBResult<()> {
+    fn push(&mut self, xid: u64, record: ChangeRecord, rows: Option<TheseRows>) -> RedDBResult<()> {
         let bytes = record.encode_compact().len();
         if self.rejected
             || self.records.len() >= MAX_PENDING_RECORDS
@@ -232,7 +234,7 @@ impl PendingLogicalChanges {
             return Err(Self::limit_error());
         }
         self.encoded_bytes += bytes;
-        self.records.push((xid, record));
+        self.records.push((xid, record, rows));
         Ok(())
     }
 
@@ -242,6 +244,7 @@ impl PendingLogicalChanges {
         collection: &str,
         new_entity_id: EntityId,
         record: ChangeRecord,
+        rows: Option<TheseRows>,
     ) -> RedDBResult<()> {
         let bytes = record.encode_compact().len();
         if self.rejected
@@ -252,15 +255,15 @@ impl PendingLogicalChanges {
             return Err(Self::limit_error());
         }
         self.encoded_bytes += bytes;
-        if let Some(pos) = self.records.iter().rposition(|(entry_xid, entry)| {
+        if let Some(pos) = self.records.iter().rposition(|(entry_xid, entry, _)| {
             *entry_xid == xid
                 && entry.operation == ChangeOperation::Insert
                 && entry.collection == collection
                 && entry.entity_id == new_entity_id.raw()
         }) {
-            self.records.insert(pos, (xid, record));
+            self.records.insert(pos, (xid, record, rows));
         } else {
-            self.records.push((xid, record));
+            self.records.push((xid, record, rows));
         }
         Ok(())
     }
@@ -477,10 +480,11 @@ impl RedDBRuntime {
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
             .map(OpenXid::for_bookkeeping)
         {
+            let rows: Vec<_> = records.iter().map(|record| self.rows_of(record)).collect();
             let mut pending = self.inner.pending_logical_records.lock();
             let entry = pending.entry(current_connection_id()).or_default();
-            for record in records {
-                entry.push(xid, record)?;
+            for (record, rows) in records.into_iter().zip(rows) {
+                entry.push(xid, record, rows)?;
             }
             return Ok(());
         }
@@ -738,13 +742,14 @@ impl RedDBRuntime {
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
             .map(OpenXid::for_bookkeeping)
         {
+            let rows = self.rows_of(&record);
             return self
                 .inner
                 .pending_logical_records
                 .lock()
                 .entry(current_connection_id())
                 .or_default()
-                .push(xid, record);
+                .push(xid, record, rows);
         }
         let mut records = vec![record];
         if self.primary_replication().is_none() || self.keep_records_for_statement(&mut records) {
@@ -787,12 +792,13 @@ impl RedDBRuntime {
             ownership_epoch: None,
         };
         self.capture_publication(&mut record);
+        let rows = self.rows_of(&record);
         self.inner
             .pending_logical_records
             .lock()
             .entry(current_connection_id())
             .or_default()
-            .push(xid, record)
+            .push(xid, record, rows)
     }
 
     /// Stage a predecessor `Delete(old_id)` immediately before the matching
@@ -833,12 +839,13 @@ impl RedDBRuntime {
             ownership_epoch: None,
         };
         self.capture_publication(&mut record);
+        let rows = self.rows_of(&record);
         self.inner
             .pending_logical_records
             .lock()
             .entry(current_connection_id())
             .or_default()
-            .insert_before_matching_insert(xid, collection, new_id, record)
+            .insert_before_matching_insert(xid, collection, new_id, record, rows)
     }
 
     /// Atomically delete one or more non-versioned KV entities in autocommit
@@ -1099,7 +1106,14 @@ impl RedDBRuntime {
         let retained: Vec<_> = pending
             .records
             .into_iter()
-            .filter(|(xid, _)| !self.snapshot_manager().is_aborted(*xid))
+            .filter(|(xid, ..)| !self.snapshot_manager().is_aborted(*xid))
+            // Rows that another client has dropped or emptied meanwhile. The
+            // replicas have followed that already.
+            .filter(|(_, _, rows)| {
+                rows.as_ref()
+                    .is_none_or(|rows| rows.are_still_there(&store))
+            })
+            .map(|(xid, record, _)| (xid, record))
             .collect();
         let mut outbox_xid = retained.first().map(|(xid, _)| *xid).unwrap_or(0);
         // Published deletes were staged at the mutation, in statement order. Other
@@ -2078,6 +2092,8 @@ impl RedDBRuntime {
     ) -> RedDBResult<LoggedRecords> {
         let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
+        let gone = actions.leave_out_rows_that_are_gone(&store);
+        records.retain(|record| !changes_rows(record) || !gone.contains(&record.collection));
         forget_outdated_rows(&store, &mut records)?;
         if records.is_empty() {
             store
@@ -2604,7 +2620,15 @@ impl RedDBRuntime {
         record: ChangeRecord,
     ) -> RedDBResult<()> {
         let mut pending = self.inner.pending_logical_records.lock();
-        pending.entry(connection_id).or_default().push(xid, record)
+        let entry = pending.entry(connection_id).or_default();
+        entry.push(xid, record, None)
+    }
+
+    /// The rows that `record` changes, as they are now.
+    fn rows_of(&self, record: &ChangeRecord) -> Option<TheseRows> {
+        changes_rows(record)
+            .then(|| TheseRows::now(&self.inner.db.snapshot().store(), &record.collection))
+            .flatten()
     }
 
     fn create_replicated_catalog(
@@ -3003,6 +3027,13 @@ impl RedDBRuntime {
         }
         Ok(())
     }
+}
+
+fn changes_rows(record: &ChangeRecord) -> bool {
+    matches!(
+        record.operation,
+        ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
+    )
 }
 
 /// Rows can still wait to be sent when their collection is dropped, or when the

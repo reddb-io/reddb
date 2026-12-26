@@ -1904,6 +1904,64 @@ mod tests {
         }
     }
 
+    /// A transaction has changed a table when another client empties it or makes
+    /// a new one with its name. The replica gets none of its changes.
+    #[test]
+    fn a_table_changed_beside_an_open_transaction_is_the_same_on_a_replica() {
+        use crate::runtime::mvcc::set_current_connection_id;
+
+        let drop_and_create = ["DROP TABLE t", "CREATE TABLE t (id INT PRIMARY KEY, n INT)"];
+        let mut wrong = Vec::new();
+        for write in [
+            "INSERT INTO t (id, n) VALUES (99, 99)",
+            "UPDATE t SET n = 77 WHERE id = 1",
+            "DELETE FROM t WHERE id = 1",
+        ] {
+            for change in [&["TRUNCATE TABLE t"][..], &drop_and_create[..]] {
+                let directory = tempfile::tempdir().expect("directory");
+                let (primary, _users) = open(
+                    &directory.path().join("primary.rdb"),
+                    ReplicationConfig::primary(),
+                );
+                let (replica, _copied) = open(
+                    &directory.path().join("replica.rdb"),
+                    ReplicationConfig::standalone(),
+                );
+                let applier = LogicalChangeApplier::new(0);
+                let on = |client: u64, sql: &str| {
+                    set_current_connection_id(client);
+                    primary.execute_query(sql).expect(sql);
+                };
+                on(2, "CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+                on(2, "CREATE TABLE other (id INT PRIMARY KEY)");
+                on(2, "INSERT INTO t (id, n) VALUES (1, 1), (2, 2)");
+                on(1, "BEGIN");
+                on(1, write);
+                on(1, "INSERT INTO other (id) VALUES (1)");
+                for sql in change {
+                    on(2, sql);
+                }
+                on(1, "INSERT INTO t (id, n) VALUES (3, 3)");
+                on(1, "COMMIT");
+                follow(&primary, &replica, &applier);
+                set_current_connection_id(3);
+                let rows =
+                    |server: &RedDBRuntime| answer(server, "SELECT id, n FROM t ORDER BY id");
+                let (there, here) = (rows(&primary), rows(&replica));
+                println!(
+                    "RESULT REPLICA {write}, {}: primary {there:?}, replica {here:?}",
+                    change[0]
+                );
+                if there != here || there.len() != 1 {
+                    wrong.push(format!("{write}, {}: {there:?}, {here:?}", change[0]));
+                }
+                assert_eq!(stored_rows(&replica, "other"), Some(1));
+            }
+        }
+        crate::runtime::mvcc::clear_current_connection_id();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn dropped_and_emptied_collections_follow_the_primary() {
         let directory = tempfile::tempdir().expect("directory");
