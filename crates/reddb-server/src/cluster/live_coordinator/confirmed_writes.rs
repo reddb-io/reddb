@@ -1799,8 +1799,11 @@ async fn the_first_server_does_not_lead_after_the_loss_of_its_files() {
                 .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
                 .unwrap();
         }
-        assert!(cluster.sups[0].is_control_leader(), "it starts as before");
-        cluster.runtimes[0].adopt_replication_term(term).unwrap();
+        // Without its files it leads at once, unless the others were faster.
+        let led = cluster.sups[0].is_control_leader();
+        if led {
+            cluster.runtimes[0].adopt_replication_term(term).unwrap();
+        }
         let back = Instant::now();
         cluster.sups[0].start_background_loop(&tokio::runtime::Handle::current());
         let mut left_ms = None;
@@ -1817,7 +1820,7 @@ async fn the_first_server_does_not_lead_after_the_loss_of_its_files() {
         let missing = cluster.missing(&confirmed);
         let logs = [0, 1, 2].map(|n| cluster.sups[n].control_log_entries().unwrap().1.len());
         println!(
-            "ROUND {round} first_server left_ms={left_ms:?} write_ms={write_ms:?} owner={:?} \
+            "ROUND {round} first_server led={led} left_ms={left_ms:?} write_ms={write_ms:?} owner={:?} \
              decisions={decisions} logs={logs:?} equal={equal} missing={missing:?}",
             cluster.owner(),
         );

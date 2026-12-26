@@ -3166,7 +3166,6 @@ impl SupervisorNode {
                 }
             };
 
-        let lease_clock_ms = self.tracker.lock().peer_lease_clock.get(peer_id).copied();
         PeerHeartbeatPlan {
             request: SupervisorHeartbeatRequest {
                 leader_id: self.config.node_id.clone(),
@@ -3177,7 +3176,8 @@ impl SupervisorNode {
                 control_plane_commit_index: effective_commit,
                 control_plane_entries: cp_entries,
                 leader_head_lsn: head_lsn,
-                lease_clock_ms: Some(lease_clock_ms.unwrap_or(0)),
+                // Set by the round, which reads it before the marks.
+                lease_clock_ms: Some(0),
                 compares_owners: true,
                 start_waits_for: self
                     .cluster_coordinator()
@@ -3220,6 +3220,10 @@ impl SupervisorNode {
             self.config.lease_window_ms
         };
 
+        // The clocks first, then the marks. A takeover sets the mark and then
+        // reads how long the owner is silent. So a round that does not see the
+        // mark sends a clock from before the takeover, and renews no lease.
+        let lease_clocks = self.tracker.lock().peer_lease_clock.clone();
         let replaced = if in_cluster {
             self.owners_being_replaced()
         } else {
@@ -3241,7 +3245,7 @@ impl SupervisorNode {
         let mut full_entries_cache: Option<(u64, Vec<SupervisorControlPlaneEntry>)> = None;
         for peer in peers {
             let node = Arc::clone(self);
-            let plan = self.prepare_peer_heartbeat(
+            let mut plan = self.prepare_peer_heartbeat(
                 &peer.id,
                 term,
                 watermark,
@@ -3255,6 +3259,7 @@ impl SupervisorNode {
                 cp_last_index,
                 &mut full_entries_cache,
             );
+            plan.request.lease_clock_ms = Some(lease_clocks.get(&peer.id).copied().unwrap_or(0));
             let tx_peer = tx.clone();
             tokio::spawn(async move {
                 let PeerHeartbeatPlan {
