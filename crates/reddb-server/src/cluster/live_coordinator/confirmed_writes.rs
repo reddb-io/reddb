@@ -1656,13 +1656,13 @@ enum Disk {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
-    let mut cluster = Cluster::start_quiet().await;
+    let mut cluster = Cluster::start_with(None, &["n1", "n2"], Some(3)).await;
     cluster.log_the_table().await;
     cluster.insert(1).await.unwrap();
-    // The gRPC server sends one heartbeat immediately, even with a long interval.
-    // Keep both peers down so the first server cannot have reached a majority.
-    cluster.stop_nodes(&[0, 1, 2]).await;
+    cluster.stop_nodes(&[0]).await;
     cluster.change_disk(0, None);
+    // serve_on starts a heartbeat before its first sleep. Hold both directions.
+    cluster.cut(&[0]);
     cluster.start_stopped(&[0]).await;
     {
         let _local = LocalExecGuard::enter();
@@ -1672,14 +1672,62 @@ async fn a_provisional_leader_cannot_serve_an_empty_catalog() {
             ))
             .unwrap();
     }
-    assert!(cluster.sups[0].is_control_leader());
-    assert!(!cluster.sups[0].has_confirmed_leadership());
+    let first = &cluster.sups[0];
+    assert!(first.is_control_leader());
+    assert!(!first.has_confirmed_leadership());
     assert_eq!(cluster.coords[0].catalog_snapshot().range_count(), 0);
-    assert!(!cluster.coords[0].ready_to_route());
-    assert!(matches!(
-        cluster.read_at(0).await,
-        Err(RedDBError::ReadOnly(message)) if message == CLUSTER_NOT_READY
-    ));
+    let ready = cluster.coords[0].ready_to_route();
+    let read = cluster.read_at(0).await;
+    assert!(
+        matches!(
+            &read,
+            Err(RedDBError::ReadOnly(message)) if message == CLUSTER_NOT_READY
+        ),
+        "isolated first server, ready={ready}, read={read:?}"
+    );
+    assert!(!ready);
+
+    // Let the two intact peers elect a leader before the empty node rejoins.
+    let until = Instant::now() + Duration::from_secs(30);
+    while !cluster.sups[1..]
+        .iter()
+        .any(|peer| peer.has_confirmed_leadership() && peer.current_term() > first.current_term())
+    {
+        assert!(
+            Instant::now() < until,
+            "the intact peers did not elect a leader"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    cluster.heal();
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        match cluster.read_at(0).await {
+            Ok(rows) => {
+                assert_eq!(rows, BTreeSet::from([1]));
+                break;
+            }
+            Err(error) => assert!(Instant::now() < until, "recovery stayed closed: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_with_quorum_waits_for_its_local_catalog() {
+    let cluster = Cluster::start_quiet().await;
+    cluster.log_the_table().await;
+    let leader = &cluster.sups[0];
+    assert!(leader.has_confirmed_leadership());
+    assert!(leader.cached_control_plane_commit_index() > 0);
+    // Rebuild the local routing state against an already committed log.
+    let coord = LiveClusterCoordinator::new(cluster.coords[0].config().clone(), Arc::clone(leader));
+    assert_eq!(coord.catalog_snapshot().range_count(), 0);
+    assert!(!coord.ready_to_route());
+    coord.sync_from_supervisor_log();
+    assert_eq!(coord.catalog_snapshot().range_count(), 1);
+    assert!(coord.ready_to_route());
     cluster.stop().await;
 }
 
