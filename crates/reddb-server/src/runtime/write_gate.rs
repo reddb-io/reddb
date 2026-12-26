@@ -987,6 +987,8 @@ mod tests {
     fn gate(read_only: bool, role: ReplicationRole) -> WriteGate {
         let is_replica = matches!(role, ReplicationRole::Replica { .. });
         WriteGate {
+            running: Default::default(),
+            changing_role: AtomicBool::new(false),
             read_only: AtomicBool::new(read_only),
             is_replica_role: AtomicBool::new(is_replica),
             role: parking_lot::RwLock::new(role),
@@ -1308,6 +1310,8 @@ mod tests {
 
     fn gate_with_flow(soft_target: u64, quorum: crate::replication::QuorumConfig) -> WriteGate {
         WriteGate {
+            running: Default::default(),
+            changing_role: AtomicBool::new(false),
             read_only: AtomicBool::new(false),
             is_replica_role: AtomicBool::new(false),
             role: parking_lot::RwLock::new(ReplicationRole::Primary),

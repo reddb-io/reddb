@@ -703,7 +703,8 @@ impl RedDBServer {
                 .map(|_| ());
         }
         let decoded = decompress_remote_write(&body)?;
-        self.runtime
+        let _write = self
+            .runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let store = self.runtime.db().store();
         let publication = self
