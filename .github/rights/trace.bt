@@ -1,0 +1,29 @@
+#include <linux/fs.h>
+#include <linux/uio.h>
+
+// S time thread file, E time thread: one flush of a file. W time thread bytes flags file: one write.
+// $1 is the number of the device. Stops after 9 seconds.
+kprobe:ext4_sync_file
+{
+  $f = (struct file *)arg0;
+  if ((uint64)$f->f_path.dentry->d_sb->s_dev == (uint64)$1) {
+    @in[tid] = 1;
+    printf("S %llu %d %s\n", nsecs, tid, str($f->f_path.dentry->d_name.name));
+  }
+}
+kretprobe:ext4_sync_file
+/@in[tid]/
+{
+  delete(@in[tid]);
+  printf("E %llu %d\n", nsecs, tid);
+}
+kprobe:ext4_file_write_iter
+{
+  $k = (struct kiocb *)arg0;
+  $i = (struct iov_iter *)arg1;
+  if ((uint64)$k->ki_filp->f_path.dentry->d_sb->s_dev == (uint64)$1) {
+    printf("W %llu %d %llu %d %s\n", nsecs, tid, (uint64)$i->count, $k->ki_flags, str($k->ki_filp->f_path.dentry->d_name.name));
+  }
+}
+interval:s:9 { exit(); }
+END { clear(@in); }
