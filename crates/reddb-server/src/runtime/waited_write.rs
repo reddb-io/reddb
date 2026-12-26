@@ -105,11 +105,19 @@ impl RedDBRuntime {
         if !matches!(expr, QueryExpr::Update(_) | QueryExpr::Delete(_)) {
             return Ok(());
         }
+        // We hold the statement lock. A drop or rename advances the epoch
+        // before releasing its lock, including between retries of a write.
+        if self.ddl_epoch() == definitions {
+            return Ok(());
+        }
         let Some(lost) = self.inner.lost_names.since(definitions) else {
             return Err(RedDBError::Query(
                 "too many tables changed while this statement waited; run it again".into(),
             ));
         };
+        if lost.is_empty() {
+            return Ok(());
+        }
         let mut tables = collections_referenced(expr);
         collect_nested_reads(expr, &mut tables);
         for Note { table, column, .. } in lost {

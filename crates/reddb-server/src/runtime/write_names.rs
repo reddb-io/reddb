@@ -534,8 +534,7 @@ impl RedDBRuntime {
         set: &[(String, Expr)],
         order_by: &[OrderByClause],
     ) -> bool {
-        let written = Relation::written(table);
-        let Some((_, contract)) = self.stored_table(&written) else {
+        let Some(contract) = self.stored_table_contract(table) else {
             return false;
         };
         let is_own = |field: &FieldRef| match field {
@@ -643,7 +642,11 @@ impl RedDBRuntime {
         let mut strict = None;
         let mut unsure = Vec::new();
         for relation in relations {
-            let Some((table, contract)) = self.stored_table(relation) else {
+            let stored = relation.table.as_deref().and_then(|table| {
+                self.stored_table_contract(table)
+                    .map(|contract| (table, contract))
+            });
+            let Some((table, contract)) = stored else {
                 has_unknown_columns = true;
                 continue;
             };
@@ -732,19 +735,12 @@ impl RedDBRuntime {
 
     /// `None` for a view, for documents, points and the like, and for a table
     /// that this server doesn't know.
-    fn stored_table<'r>(
-        &self,
-        relation: &'r Relation,
-    ) -> Option<(&'r str, Arc<CollectionContract>)> {
-        let table = relation.table.as_deref()?;
+    fn stored_table_contract(&self, table: &str) -> Option<Arc<CollectionContract>> {
         if self.inner.views.read().contains_key(table) {
             return None;
         }
         let contract = self.db().collection_contract_arc(table)?;
-        contract
-            .declared_model
-            .is_table()
-            .then_some((table, contract))
+        contract.declared_model.is_table().then_some(contract)
     }
 
     /// Whether a row of `table` has `field`. If the table has row policies, only
