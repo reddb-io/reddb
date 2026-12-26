@@ -1511,6 +1511,14 @@ impl ShardedHashIndex {
         Some(visit(shard.get(key)))
     }
 
+    /// See [`PagedHashIndex::entries_at_most`].
+    pub(crate) fn entries_at_most(&self, key: &[u8], entries_max: usize) -> Option<usize> {
+        match &self.paged {
+            Some(provider) => provider.entries_at_most(key, entries_max),
+            None => Some(self.shard_for(key).read().get(key).len().min(entries_max)),
+        }
+    }
+
     /// Owned candidate lookup directly on a cached `Arc<ShardedHashIndex>`
     /// (works for both resident and post-checkpoint paged indexes, `M-14`).
     pub(crate) fn lookup_owned_direct(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
@@ -2331,11 +2339,9 @@ impl HashIndexManager {
         key: &[u8],
         entries_max: usize,
     ) -> Option<usize> {
-        let handle = self.get_index_handle(collection, index_name).ok()?;
-        match &handle.paged {
-            Some(provider) => provider.entries_at_most(key, entries_max),
-            None => Some(handle.shard_for(key).read().get(key).len().min(entries_max)),
-        }
+        self.get_index_handle(collection, index_name)
+            .ok()?
+            .entries_at_most(key, entries_max)
     }
 
     pub(crate) fn lookup_join_batch(

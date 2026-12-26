@@ -1587,7 +1587,7 @@ impl PagedHashIndex for RuntimeHashIndex {
         let runtime = self.runtime.upgrade()?;
         let store = runtime.db.snapshot().store();
         let manager = store.get_collection(&self.collection)?;
-        let mut entries = self
+        let entries = self
             .overlay
             .with_postings(key, |ids| ids.len())
             .min(entries_max);
@@ -1597,11 +1597,10 @@ impl PagedHashIndex for RuntimeHashIndex {
         let generation = self.generation.0.load(std::sync::atomic::Ordering::Acquire);
         let index =
             self.resolve_published_secondary_for_candidates(&store, &manager, generation)?;
-        let mut published = index.candidates(&self.projection.digest(key)).ok()?;
-        while entries < entries_max && published.next_id().ok()?.is_some() {
-            entries += 1;
-        }
-        Some(entries)
+        let published = index
+            .count_candidates(&self.projection.digest(key), entries_max - entries)
+            .ok()?;
+        Some(entries + published)
     }
 
     fn lookup_join_batch(
