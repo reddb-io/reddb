@@ -7032,7 +7032,7 @@ fn own_copy_of_staff(
     if let Some(staff) = db.store().get_collection("staff") {
         for entity in staff.query_all(|_| true) {
             let row = entity.data.as_row().unwrap();
-            let fields = ["name", "phone", "level", "city"].map(|name| row.get_field(name));
+            let fields = ["name", "phone", "grade", "city"].map(|name| row.get_field(name));
             let id = val_as_i64(row.get_field("id")).unwrap();
             rows.insert(id, format!("{fields:?}"));
         }
@@ -7138,7 +7138,7 @@ async fn check_new_copy(how: NewCopy) {
         )
     };
     let create = "CREATE TABLE staff (id BIGINT PRIMARY KEY, name TEXT, phone TEXT, \
-                  level INT DEFAULT 1) PARTITION BY HASH (id)";
+                  grade INT DEFAULT 1) PARTITION BY HASH (id)";
     run(&nodes[0], create.into()).await.unwrap();
     let first = insert(1, "name, phone", "'a', '555'");
     run(&nodes[0], first).await.unwrap();
@@ -7166,7 +7166,7 @@ async fn check_new_copy(how: NewCopy) {
         insert(21, "name, phone, city", "'b', '555', 'Lyon'"),
         "ALTER TABLE staff DROP COLUMN phone".to_string(),
         insert(41, "name, city", "'c', 'Lyon'"),
-        "ALTER TABLE staff ALTER COLUMN level SET DEFAULT 7".to_string(),
+        "ALTER TABLE staff ALTER COLUMN grade SET DEFAULT 7".to_string(),
         "ALTER TABLE staff ALTER COLUMN name SET NOT NULL".to_string(),
         insert(61, "name, city", "'d', 'Lyon'"),
         "CREATE INDEX staff_city ON staff (city)".to_string(),
@@ -7277,7 +7277,7 @@ async fn check_new_copy(how: NewCopy) {
         for (step, node) in [(0, &nodes[0]), (100, &nodes[new])] {
             let id = number(step);
             let insert = format!("INSERT INTO staff (id, name) VALUES ({id}, 'f')");
-            let select = format!("SELECT level FROM staff WHERE id = {id}");
+            let select = format!("SELECT grade FROM staff WHERE id = {id}");
             let answer = match run(node, insert).await {
                 Ok(_) => run(node, select).await,
                 error => error,
