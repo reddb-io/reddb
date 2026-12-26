@@ -2481,6 +2481,8 @@ pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
 pub(crate) mod probe_answers;
+#[cfg(test)]
+mod push_beside_commit_tests;
 pub mod query_audit;
 pub(crate) mod query_budget;
 pub(crate) mod query_exec;

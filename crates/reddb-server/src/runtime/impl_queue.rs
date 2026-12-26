@@ -22,8 +22,10 @@ use reddb_engine::query::runtime::filter::like_matches;
 
 use super::*;
 
+use super::execution_context::{fresh_current_snapshot, with_snapshot_bundle, SnapshotBundle};
 use super::primary_queue_store::PrimaryQueueStore;
 use super::queue_lifecycle::{QueueLifecycle, RetirementOutcome};
+use super::queue_policies::KnownKey;
 use super::vcs_queue::Access;
 use crate::storage::queue::lifecycle::{
     QueueSide as LcQueueSide, QueueStore as _, QueueStoreError, QueueTxn,
@@ -1708,23 +1710,26 @@ impl RedDBRuntime {
     /// The last checks of an autocommit PUSH, for
     /// [`Self::store_queue_rows_unless`]. Other PUSHes can have stored a
     /// message since the first checks, or can be stored in the same write.
-    /// Returns the message that has the same key already.
+    /// `key` is the deduplication key, with the rows that the first look found.
     ///
-    /// With row policies, only the first checks count: a policy can run a
-    /// query, and this runs while no one else can write.
+    /// No one else can write while this runs, so it runs no query. Where only a
+    /// query can tell, the first checks count for the size, and a key that
+    /// somebody else has pushed since then is only reported.
     fn refuse_queue_push(
         &self,
         queue: &str,
         this: ThisCollection,
-        dedup_key: Option<&str>,
+        key: Option<(&str, Vec<EntityId>)>,
         max_size: Option<usize>,
         added: usize,
-    ) -> impl FnOnce(&UnifiedStore, &[RowPublication]) -> RedDBResult<Option<EntityId>> + Send + 'static
+    ) -> impl FnOnce(&UnifiedStore, &[RowPublication]) -> RedDBResult<Option<SameKey>> + Send + 'static
     {
-        let checks = (dedup_key.is_some() || max_size.is_some()) && !self.is_rls_enabled(queue);
+        let max_size = max_size.filter(|_| !self.is_rls_enabled(queue));
+        let report = key.is_some() && self.checks_queue_messages(queue);
+        let checks = key.is_some() || max_size.is_some();
         let caller = checks.then(|| (self.clone(), super::execution_context::snapshot_bundle()));
         let queue = queue.to_string();
-        let dedup_key = dedup_key.map(str::to_string);
+        let key = key.map(|(key, known)| (key.to_string(), known));
         move |store, previous| {
             if !this.is_still(store, &queue) {
                 return Err(queue_not_found(&queue));
@@ -1732,9 +1737,14 @@ impl RedDBRuntime {
             let Some((runtime, caller)) = caller else {
                 return Ok(None);
             };
-            super::execution_context::with_snapshot_bundle(&caller, || {
+            with_snapshot_bundle(&caller, || {
+                // The snapshot is from before the wait for this turn. It hides
+                // a transaction that has committed in the meantime.
+                if let Some(now) = fresh_current_snapshot() {
+                    super::execution_context::set_current_snapshot(now);
+                }
                 let waiting = || previous.iter().flat_map(|rows| &rows.inserts);
-                if let Some(dedup_key) = &dedup_key {
+                if let Some((dedup_key, known)) = &key {
                     let same_key = waiting().find_map(|(collection, entity, _)| {
                         let row = entity.data.as_row()?;
                         (collection == QUEUE_META_COLLECTION
@@ -1743,11 +1753,25 @@ impl RedDBRuntime {
                             && row_text(row, "dedup_key").as_deref() == Some(dedup_key.as_str()))
                         .then(|| row_u64(row, "message_id"))?
                     });
+                    if report {
+                        // One more row than the known ones is a new one.
+                        let new = same_key.is_some()
+                            || super::queue_storage_index::dedup_rows(
+                                store,
+                                &queue,
+                                Some(dedup_key.as_str()),
+                                now_ns(),
+                                known.len() + 1,
+                            )?
+                            .iter()
+                            .any(|(row, _)| !known.contains(row));
+                        return Ok(new.then_some(SameKey::LookAgain));
+                    }
                     if let Some(message) = same_key {
-                        return Ok(Some(EntityId::new(message)));
+                        return Ok(Some(SameKey::Message(EntityId::new(message))));
                     }
                     if let Some(message) = find_queue_dedup(store, &queue, dedup_key, now_ns())? {
-                        return Ok(Some(message));
+                        return Ok(Some(SameKey::Message(message)));
                     }
                 }
                 if let Some(max_size) = max_size {
@@ -1918,6 +1942,11 @@ impl RedDBRuntime {
         raw_query: &str,
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
+        #[cfg(test)]
+        if let QueueCommand::Push { queue, .. } = cmd {
+            self.index_store_ref()
+                .mutation_test_hook(queue, super::MutationTestPhase::QueuePushStarted);
+        }
         let queues = match cmd {
             QueueCommand::Move {
                 source,
@@ -2029,6 +2058,7 @@ impl RedDBRuntime {
                     )));
                 }
                 self.check_queue_push(queue, [(value, *priority)], config.max_attempts)?;
+                let mut known_rows = Vec::new();
                 if let Some(dedup_key) = dedup_key.as_deref() {
                     let now = now_ns();
                     let expired = reclaim_expired_queue_dedup(store.as_ref(), queue, now)?;
@@ -2037,18 +2067,19 @@ impl RedDBRuntime {
                         crate::replication::cdc::ChangeOperation::Delete,
                         &expired,
                     );
-                    if let Some(existing_id) =
-                        self.find_queue_duplicate(store.as_ref(), queue, dedup_key, now)?
-                    {
-                        self.wait_for_queued_log()?;
-                        return Ok(queue_push_answer(raw_query, queue, *side, existing_id));
+                    match self.find_queue_duplicate(store.as_ref(), queue, dedup_key, now)? {
+                        KnownKey::Duplicate(existing_id) => {
+                            self.wait_for_queued_log()?;
+                            return Ok(queue_push_answer(raw_query, queue, *side, existing_id));
+                        }
+                        KnownKey::Free { rows } => known_rows = rows,
                     }
                 }
                 let PreparedQueuePush {
                     mut entity,
                     position,
                     guard: push_guard,
-                    admission: _admission,
+                    admission,
                 } = self.prepare_queue_push(
                     store.as_ref(),
                     queue,
@@ -2104,7 +2135,7 @@ impl RedDBRuntime {
                     let refuse = self.refuse_queue_push(
                         queue,
                         this,
-                        dedup_key.as_deref(),
+                        dedup_key.as_deref().map(|key| (key, known_rows)),
                         config.max_size,
                         1,
                     );
@@ -2126,8 +2157,18 @@ impl RedDBRuntime {
                     };
                     match self.store_queue_rows_unless(rows, dedup_key.is_some(), refuse)? {
                         Ok(rows) => stored = Some(rows),
-                        Err(existing_id) => {
+                        Err(SameKey::Message(existing_id)) => {
                             return Ok(queue_push_answer(raw_query, queue, *side, existing_id))
+                        }
+                        Err(SameKey::LookAgain) => {
+                            drop((push_guard, admission));
+                            let now = SnapshotBundle {
+                                snapshot: fresh_current_snapshot(),
+                                ..super::execution_context::snapshot_bundle()
+                            };
+                            return with_snapshot_bundle(&now, || {
+                                self.execute_queue_command_inner(raw_query, cmd)
+                            });
                         }
                     }
                     id
@@ -4054,6 +4095,14 @@ fn ensure_queue_exists(store: &UnifiedStore, queue: &str) -> RedDBResult<ThisCol
 
 fn queue_not_found(queue: &str) -> RedDBError {
     RedDBError::NotFound(format!("queue '{queue}' not found"))
+}
+
+/// Why a push is not stored: somebody else has pushed its key.
+enum SameKey {
+    /// This message has it.
+    Message(EntityId),
+    /// The first look has to be repeated, without the lock.
+    LookAgain,
 }
 
 /// Keeps `queue` from being dropped until a message of a transaction or of a
