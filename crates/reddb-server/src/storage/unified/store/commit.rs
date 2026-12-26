@@ -133,6 +133,16 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
     output.sync_all()
 }
 
+/// How many bytes of rows a start keeps from the log before it saves them and
+/// gives their memory back. Such a save comes before any index is registered:
+/// it copies every table it finds changed and leaves the indexes to be built
+/// again, and the server answers nothing meanwhile. So it is only for a log
+/// that doesn't fit in memory. A quarter stays free for the rows of the first
+/// statements.
+fn replayed_bytes_before_a_save(resident_memory_bytes_max: u64) -> u64 {
+    (resident_memory_bytes_max / 4 * 3).max(1)
+}
+
 /// `before_its_effects` is what the reader of the log says about the write that
 /// never finished (`incomplete_frame_is_written_before_its_effects`).
 fn validate_incomplete_wal_tail(
@@ -3420,7 +3430,7 @@ impl StoreCommitCoordinator {
         let replay_watermark = coordinator
             .filter(|_| store.is_paged() && !store.is_read_only())
             .and(store.config.resident_memory_bytes_max)
-            .map(|budget| (budget / 2).max(1));
+            .map(replayed_bytes_before_a_save);
         let check_bytes = replay_watermark
             .map(|wm| (wm / 16).clamp(32 * 1024, 1024 * 1024))
             .unwrap_or(u64::MAX);
@@ -10153,7 +10163,7 @@ mod bounded_wal_replay_tests {
     fn bounded_streaming_wal_replay_evicts_stays_under_budget_and_is_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("bounded_replay.rdb");
-        let budget: u64 = 4 * 1024 * 1024; // 4 MiB tight cap -> 2 MiB replay watermark
+        let budget: u64 = 4 * 1024 * 1024; // 4 MiB tight cap -> 3 MiB replay watermark
         let config = UnifiedStoreConfig {
             resident_memory_bytes_max: Some(budget),
             page_cache_slots: Some(64),
@@ -10432,7 +10442,7 @@ mod bounded_wal_replay_tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("torn_tail_bounded_replay.rdb");
-        let budget: u64 = 2 * 1024 * 1024; // 2 MiB -> 1 MiB watermark
+        let budget: u64 = 2 * 1024 * 1024; // 2 MiB -> 1.5 MiB watermark
         let config = UnifiedStoreConfig {
             resident_memory_bytes_max: Some(budget),
             page_cache_slots: Some(32),

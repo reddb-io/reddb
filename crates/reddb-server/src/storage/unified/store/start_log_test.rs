@@ -286,7 +286,7 @@ fn a_start_applies_the_log_as_step_by_step() {
 #[test]
 fn a_start_with_little_memory_applies_the_log_as_step_by_step() {
     for seed in 11..=13 {
-        a_start_applies(seed, Some(4 * 1024 * 1024), false);
+        a_start_applies(seed, Some(1024 * 1024), false);
     }
 }
 
@@ -298,7 +298,7 @@ fn a_start_that_keeps_all_rows_in_memory_applies_the_log_as_step_by_step() {
 #[test]
 fn a_start_applies_rows_that_refer_to_each_other_in_the_order_of_the_log() {
     a_start_applies(31, Some(1024 * 1024 * 1024), true);
-    a_start_applies(32, Some(4 * 1024 * 1024), true);
+    a_start_applies(32, Some(1024 * 1024), true);
 }
 
 /// The time at which a row ends belongs to its metadata. The log can leave the
