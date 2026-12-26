@@ -2,7 +2,8 @@
 //!
 //! One thread did everything, a row at a time: 400 MB of log took 13 seconds
 //! on one busy core. Now a thread reads the log and prepares its rows, on all
-//! cores, while the start applies what is ready.
+//! cores, while the start applies what is ready. With one core the start does
+//! both itself, a little at a time: two threads would only take turns.
 //!
 //! - A commit counts only once all of it was read and its checksum is right,
 //!   also if its rows lie in several collections.
@@ -23,6 +24,33 @@ use std::sync::mpsc::Sender;
 
 /// Log that is read and not yet applied.
 const AHEAD_WINDOWS: u64 = 4;
+
+/// Many rows at a time are worth the way to the other cores. A core alone
+/// applies rows soon after it has read them.
+const WINDOW_BYTES: u64 = 1024 * 1024;
+const WINDOW_BYTES_ALONE: u64 = 64 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the start has one core only.
+pub(super) fn is_alone() -> bool {
+    #[cfg(test)]
+    if ALONE.get() {
+        return true;
+    }
+    rayon::current_num_threads() == 1
+}
+
+pub(super) fn window_bytes_max() -> u64 {
+    if is_alone() {
+        WINDOW_BYTES_ALONE
+    } else {
+        WINDOW_BYTES
+    }
+}
 
 pub(super) enum Event {
     /// Any record that has no row changes.
@@ -160,6 +188,15 @@ pub(super) struct LogReader<'a> {
     pub(super) ahead: &'a Ahead,
     /// Each event with the bytes to give back once it is applied.
     pub(super) events: Sender<io::Result<(Event, u64)>>,
+    pub(super) records: WalIterator,
+    pub(super) progress: Progress,
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    waiting: Waiting,
+    large: Option<Large>,
+    known_end: Option<u64>,
 }
 
 /// Commits that wait for more to fill a window.
@@ -172,10 +209,30 @@ struct Waiting {
     resume_lsn: u64,
 }
 
+/// The rest of a commit with more than a window of rows. It is in memory as a
+/// whole. Its rows are prepared a part at a time, so that they are not there
+/// twice.
+struct Large {
+    tx_id: u64,
+    references: Vec<CheckpointWalBatch>,
+    payloads: std::vec::IntoIter<Vec<u8>>,
+    next_lsn: u64,
+}
+
 impl LogReader<'_> {
-    pub(super) fn read(self, records: WalIterator) {
-        if let Err(error) = self.read_records(records) {
-            let _ = self.events.send(Err(error));
+    /// Read everything, as far ahead of the start as there is room.
+    pub(super) fn read(mut self) {
+        while self.ahead.wait_for_room(self.window_bytes) && self.step() {}
+    }
+
+    /// Read a little more. False at the end, which is an event too.
+    pub(super) fn step(&mut self) -> bool {
+        match self.read_on() {
+            Ok(more) => more,
+            Err(error) => {
+                let _ = self.events.send(Err(error));
+                false
+            }
         }
     }
 
@@ -185,17 +242,14 @@ impl LogReader<'_> {
     }
 
     /// The next record with its position, or the end of the log.
-    fn next(
-        &self,
-        records: &mut WalIterator,
-        known_end: &mut u64,
-    ) -> io::Result<ControlFlow<Event, (u64, WalRecord)>> {
+    fn next(&mut self) -> io::Result<ControlFlow<Event, (u64, WalRecord)>> {
         let _reading = self.ahead.pause();
+        let records = &mut self.records;
         let end = self.ahead.end.load(Ordering::Acquire);
-        if end != *known_end {
+        if end != self.progress.known_end.unwrap_or(u64::MAX) {
             // An unfinished write was cut off there, and there are new records
             // behind it. Forget what was read of the file in advance.
-            *known_end = end;
+            self.progress.known_end = Some(end);
             let position = records.next_record_lsn();
             *records = WalReader::open_at(self.wal_path, position)?.iter_until(end);
         }
@@ -211,68 +265,74 @@ impl LogReader<'_> {
         Ok(ControlFlow::Break(Event::End { lsn, torn }))
     }
 
-    fn read_records(&self, mut records: WalIterator) -> io::Result<()> {
-        let mut waiting = Waiting::default();
-        let mut known_end = u64::MAX;
-        while self.ahead.wait_for_room(self.window_bytes) {
-            let (lsn, record) = match self.next(&mut records, &mut known_end) {
-                Ok(ControlFlow::Continue(record)) => record,
-                Ok(ControlFlow::Break(end)) => {
-                    self.send_waiting(&mut waiting)?;
-                    self.send(end, 0);
-                    return Ok(());
-                }
-                Err(error) => {
-                    self.send_waiting(&mut waiting)?;
-                    return Err(error);
-                }
-            };
-            let next_lsn = records.next_record_lsn();
-            let bytes = next_lsn.saturating_sub(lsn);
-            match record {
-                WalRecord::TxCommitBatch { tx_id, actions } => {
-                    // The iterator advances only after a complete frame passes its CRC.
-                    let references = self.generation.map(|generation| {
-                        CheckpointWalBatch::replayed(
-                            lsn..next_lsn,
-                            &actions,
-                            generation.load(Ordering::Acquire),
-                        )
+    fn read_on(&mut self) -> io::Result<bool> {
+        if let Some(large) = self.progress.large.take() {
+            self.progress.large = self.send_part(large)?;
+            return Ok(true);
+        }
+        let (lsn, record) = match self.next() {
+            Ok(ControlFlow::Continue(record)) => record,
+            Ok(ControlFlow::Break(end)) => {
+                self.send_waiting()?;
+                self.send(end, 0);
+                return Ok(false);
+            }
+            Err(error) => {
+                self.send_waiting()?;
+                return Err(error);
+            }
+        };
+        let next_lsn = self.records.next_record_lsn();
+        let bytes = next_lsn.saturating_sub(lsn);
+        match record {
+            WalRecord::TxCommitBatch { tx_id, actions } => {
+                // The iterator advances only after a complete frame passes its CRC.
+                let references = self.generation.map(|generation| {
+                    CheckpointWalBatch::replayed(
+                        lsn..next_lsn,
+                        &actions,
+                        generation.load(Ordering::Acquire),
+                    )
+                });
+                if bytes > self.window_bytes {
+                    self.send_waiting()?;
+                    self.progress.large = Some(Large {
+                        tx_id,
+                        references: references.into_iter().collect(),
+                        payloads: actions.into_iter(),
+                        next_lsn,
                     });
-                    if bytes > self.window_bytes {
-                        self.send_waiting(&mut waiting)?;
-                        self.send_large(tx_id, references, actions, next_lsn)?;
-                        continue;
-                    }
-                    waiting.references.extend(references);
-                    waiting.max_tx_id = waiting.max_tx_id.max(tx_id);
-                    waiting.payloads.extend(actions);
-                    waiting.bytes += bytes;
-                    waiting.resume_lsn = next_lsn;
-                    if waiting.bytes >= self.window_bytes {
-                        self.send_waiting(&mut waiting)?;
-                    }
+                    return Ok(true);
                 }
-                // The start has no use for them. Page images are the pager's (gh-478).
-                WalRecord::Checkpoint { .. } | WalRecord::FullPageImage { .. } => {}
-                record => {
-                    self.send_waiting(&mut waiting)?;
-                    self.ahead.take(bytes);
-                    self.send(Event::Record(record), bytes);
+                let waiting = &mut self.progress.waiting;
+                waiting.references.extend(references);
+                waiting.max_tx_id = waiting.max_tx_id.max(tx_id);
+                waiting.payloads.extend(actions);
+                waiting.bytes += bytes;
+                waiting.resume_lsn = next_lsn;
+                if waiting.bytes >= self.window_bytes {
+                    self.send_waiting()?;
                 }
             }
+            // The start has no use for them. Page images are the pager's (gh-478).
+            WalRecord::Checkpoint { .. } | WalRecord::FullPageImage { .. } => {}
+            record => {
+                self.send_waiting()?;
+                self.ahead.take(bytes);
+                self.send(Event::Record(record), bytes);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn send_waiting(&self, waiting: &mut Waiting) -> io::Result<()> {
+    fn send_waiting(&mut self) -> io::Result<()> {
         let Waiting {
             references,
             max_tx_id,
             payloads,
             bytes,
             resume_lsn,
-        } = std::mem::take(waiting);
+        } = std::mem::take(&mut self.progress.waiting);
         if bytes == 0 {
             return Ok(());
         }
@@ -287,63 +347,57 @@ impl LogReader<'_> {
         Ok(())
     }
 
-    /// A commit is in memory as a whole. Its rows are prepared a part at a
-    /// time, so that they are not there twice.
-    fn send_large(
-        &self,
-        tx_id: u64,
-        references: Option<CheckpointWalBatch>,
-        payloads: Vec<Vec<u8>>,
-        next_lsn: u64,
-    ) -> io::Result<()> {
-        let mut references: Vec<_> = references.into_iter().collect();
-        let mut payloads = payloads.into_iter().peekable();
-        while payloads.peek().is_some() && self.ahead.wait_for_room(self.window_bytes) {
-            let (mut part, mut bytes) = (Vec::new(), 0);
-            while bytes < self.window_bytes {
-                let Some(payload) = payloads.next() else {
-                    break;
-                };
-                bytes += payload.len() as u64;
-                part.push(payload);
-            }
-            self.ahead.take(bytes);
-            let window = Window {
-                references: std::mem::take(&mut references),
-                max_tx_id: tx_id,
-                actions: self.prepare(part)?,
-                resume_lsn: next_lsn,
+    /// Send the next window of a large commit, and give back what is left.
+    fn send_part(&self, mut large: Large) -> io::Result<Option<Large>> {
+        let (mut part, mut bytes) = (Vec::new(), 0);
+        while bytes < self.window_bytes {
+            let Some(payload) = large.payloads.next() else {
+                break;
             };
-            self.send(Event::Window(window), bytes);
+            bytes += payload.len() as u64;
+            part.push(payload);
         }
-        Ok(())
+        self.ahead.take(bytes);
+        let window = Window {
+            references: std::mem::take(&mut large.references),
+            max_tx_id: large.tx_id,
+            actions: self.prepare(part)?,
+            resume_lsn: large.next_lsn,
+        };
+        self.send(Event::Window(window), bytes);
+        Ok((large.payloads.len() > 0).then_some(large))
     }
 
     fn prepare(&self, payloads: Vec<Vec<u8>>) -> io::Result<Vec<LoggedAction>> {
         let _reading = self.ahead.pause();
+        let (store, window_bytes) = (self.store, self.window_bytes);
+        let prepare = |payload: Vec<u8>| -> io::Result<LoggedAction> {
+            let mut logged = LoggedAction {
+                action: StoreWalAction::decode(&payload)?,
+                bytes: payload.len() as u64,
+                rows: None,
+            };
+            if !logged.is_large(window_bytes) {
+                logged.rows = match &logged.action {
+                    StoreWalAction::UpsertEntityRecord { collection, record } => {
+                        read_rows(store, collection, std::slice::from_ref(record))?
+                    }
+                    StoreWalAction::BulkUpsertEntityRecords {
+                        collection,
+                        records,
+                    } => read_rows(store, collection, records)?,
+                    _ => None,
+                };
+            }
+            Ok(logged)
+        };
+        if is_alone() {
+            return payloads.into_iter().map(prepare).collect();
+        }
         payloads
             .into_par_iter()
             .with_min_len(16)
-            .map(|payload| -> io::Result<LoggedAction> {
-                let mut logged = LoggedAction {
-                    action: StoreWalAction::decode(&payload)?,
-                    bytes: payload.len() as u64,
-                    rows: None,
-                };
-                if !logged.is_large(self.window_bytes) {
-                    logged.rows = match &logged.action {
-                        StoreWalAction::UpsertEntityRecord { collection, record } => {
-                            read_rows(self.store, collection, std::slice::from_ref(record))?
-                        }
-                        StoreWalAction::BulkUpsertEntityRecords {
-                            collection,
-                            records,
-                        } => read_rows(self.store, collection, records)?,
-                        _ => None,
-                    };
-                }
-                Ok(logged)
-            })
+            .map(prepare)
             .collect()
     }
 }
@@ -364,12 +418,13 @@ fn read_rows(
         return Ok(None);
     };
     let version = store.format_version();
-    let rows = records
-        .par_iter()
-        .with_min_len(64)
-        .map(|record| LoggedRow::read(&manager, record, version))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(failed)?;
+    let read = |record: &Vec<u8>| LoggedRow::read(&manager, record, version);
+    let rows: Result<Vec<_>, _> = if is_alone() {
+        records.iter().map(read).collect()
+    } else {
+        records.par_iter().with_min_len(64).map(read).collect()
+    };
+    let rows = rows.map_err(failed)?;
     Ok(Some(LoggedRows { manager, rows }))
 }
 
@@ -507,18 +562,25 @@ pub(super) fn apply_changes(store: &UnifiedStore, actions: Vec<LoggedAction>) ->
         }
         changes.push((collection, change));
     }
-    let (applied, ()) = rayon::join(
-        || {
+    let in_order = |changes: Vec<(String, Change)>| {
+        changes
+            .into_iter()
+            .try_for_each(|(collection, change)| change.apply(store, &collection))
+    };
+    let applied = if is_alone() {
+        let applied = in_order(changes);
+        remember(store, images);
+        applied
+    } else {
+        let apply = || {
             if independent {
                 apply_by_collection(store, changes)
             } else {
-                changes
-                    .into_iter()
-                    .try_for_each(|(collection, change)| change.apply(store, &collection))
+                in_order(changes)
             }
-        },
-        || remember(store, images),
-    );
+        };
+        rayon::join(apply, || remember(store, images)).0
+    };
     applied.map_err(failed)?;
     remember(store, deletions);
     Ok(())
