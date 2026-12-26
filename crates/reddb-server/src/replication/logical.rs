@@ -2061,7 +2061,8 @@ impl LogicalChangeApplier {
                                     .rows(crate::storage::Versions::All)
                                     .collect(|entity| entity.xmax == 0)
                             })
-                            .transpose()?
+                            .transpose()
+                            .map_err(|error| error.to_string())?
                             .unwrap_or_default(),
                         ChangeOperation::Insert | ChangeOperation::Update => incoming
                             .into_iter()
