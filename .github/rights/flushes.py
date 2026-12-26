@@ -38,7 +38,7 @@ def start(role, slots, window):
         env["REDDB_GROUP_COMMIT_WINDOW_US"] = window
     out = open(WORK + "/log", "ab")
     process = subprocess.Popen(["taskset", "-c", "0-2", RED, "server", f"--path={WORK}/a.rdb", "--no-auth", "--role", role,
-                                *(["--http-execution-workers", str(slots)] if slots else []),
+                                *(["--http-max-handlers", "768", "--http-execution-workers", str(slots)] if slots else []),
                                 "--http-bind", f"127.0.0.1:{PORT}", "--grpc-bind", f"127.0.0.1:{PORT + 1}",
                                 "--wire-bind", f"127.0.0.1:{PORT + 2}"], env=env, stdout=out, stderr=out, cwd=WORK)
     for _ in range(600):
@@ -75,6 +75,12 @@ def flushed():
     """Flushes that reached the device under the slow one."""
     fields = open(f"/sys/block/{DISK}/stat").read().split()
     return int(fields[15]) if len(fields) > 15 else -1
+
+
+def door():
+    """Waits for a place, and their sum in microseconds, as the server counts them."""
+    text = http("/metrics")
+    return [sum(float(l.split()[-1]) for l in text.splitlines() if l.startswith("reddb_execution_admission_class_" + name)) for name in ("queued_total", "wait_us_total")]
 
 
 def middle(values, part=.5):
@@ -122,13 +128,14 @@ def case(process, title, kind, connections, whole=False):
             raise SystemExit("the client failed " + line + client.stdout.read()[:600] + log()[-1000:])
         return int(line)
 
-    before, used, device = second(), cpu(process), flushed()
+    before, used, device, waited = second(), cpu(process), flushed(), door()
     tracer = None
     if TRACE:
         # It needs a second to attach and stops by itself, so its part is counted by its own clock.
         tracer = subprocess.Popen(["sudo", "bpftrace", "-q", "trace.bt", os.environ["DEVICE_NUMBER"]], stdout=open("trace.txt", "w"), stderr=open("trace.err", "w"))
     counts = [before] + [second() for _ in range(SECONDS)]
     used, device = cpu(process) - used, flushed() - device
+    times, spent = (b - a for a, b in zip(waited, door()))
     done = json.loads(client.stdout.readlines()[-1])
     if client.wait():
         raise SystemExit("the client failed")
@@ -136,7 +143,7 @@ def case(process, title, kind, connections, whole=False):
     speed = count / SECONDS
     place = {"0,100": 2, "100,0": 1}.get(kind, 1)
     print(f"CASE {title}: {speed:.0f}/s, ms p50 {done['p50_us'][place] / 1000:.1f} p99 {done['p99_us'][place] / 1000:.1f} longest {done['longest_us'][place] / 1000:.0f}, "
-          f"cpu {used / max(count, 1) * 1e6:.0f} us, device flushes {device / SECONDS:.1f}/s, a second {[b - a for a, b in zip(counts, counts[1:])]}", flush=True)
+          f"cpu {used / max(count, 1) * 1e6:.0f} us, device flushes {device / SECONDS:.1f}/s, waited for a place {times / max(count, 1):.2f} times and {spent / max(count, 1) / 1000:.1f} ms for each, a second {[b - a for a, b in zip(counts, counts[1:])]}", flush=True)
     if tracer:
         try:
             tracer.wait(30)

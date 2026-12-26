@@ -3,10 +3,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 env:
-  # The programs of this run are used again, nothing is built here.
-  FROM: "51868585695"
+  # The published program, nothing is built here.
+  VERSION: v1.62.34
 defaults:
   run:
     shell: bash
@@ -22,8 +21,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download "$FROM" -R "$GITHUB_REPOSITORY" -n far-programs -D programs
-          chmod +x programs/red-*; sha256sum programs/red-*; ./programs/red-main --version
+          gh release download "$VERSION" -R "$GITHUB_REPOSITORY" -p "red-linux-x86_64*" -D programs
+          (cd programs; cat red-linux-x86_64.sha256; sha256sum red-linux-x86_64)
+          mv programs/red-linux-x86_64 programs/red-main; chmod +x programs/red-main; ./programs/red-main --version
           rustc --edition 2021 -O -o client .github/rights/count-client.rs
           lscpu | grep "Model name"; uname -r
       - name: The tracer
