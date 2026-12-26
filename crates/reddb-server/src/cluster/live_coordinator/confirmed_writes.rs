@@ -409,12 +409,15 @@ impl Cluster {
 
     /// What a client at this node reads.
     async fn read_at(&self, node: usize) -> RedDBResult<BTreeSet<i64>> {
-        let coord = Arc::clone(&self.coords[node]);
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+        let runtime = self.runtimes[node].clone();
         tokio::task::spawn_blocking(move || {
             let sql = format!("SELECT id FROM {TABLE}");
-            let result = coord
-                .intercept_query(&sql, &[], None, 0, false)?
-                .ok_or_else(|| RedDBError::Query("the table is not known here yet".into()))?;
+            // Ok(None) from the router runs the query locally. Replacing that
+            // result with an error would hide a successful but empty read.
+            let prepared = PreparedRegistry::new();
+            let result = QueryRequestExecutor::new(&runtime, &prepared)
+                .execute(QueryRequest::sql(sql, Vec::new()))?;
             Ok(ids_of(&result))
         })
         .await
@@ -1651,6 +1654,43 @@ enum Disk {
     Empty,
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_without_its_catalog_cannot_answer_from_an_empty_table() {
+    let mut cluster = Cluster::start_quiet().await;
+    cluster.log_the_table().await;
+    cluster.insert(1).await.unwrap();
+    assert!(cluster.settle().await);
+    cluster.stop_nodes(&[2]).await;
+    cluster.change_disk(2, None);
+    cluster.start_stopped(&[2]).await;
+    // Recreate the definition before the first heartbeat brings the placement.
+    {
+        let _local = LocalExecGuard::enter();
+        cluster.runtimes[2]
+            .execute_query(&format!(
+                "CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"
+            ))
+            .unwrap();
+    }
+    assert_eq!(cluster.coords[2].catalog_snapshot().range_count(), 0);
+    let read = cluster.read_at(2).await;
+    assert!(
+        matches!(&read, Err(RedDBError::ReadOnly(message)) if message == CLUSTER_NOT_READY),
+        "read before the first catalog: {read:?}"
+    );
+    assert!(!cluster.coords[2].ready_to_route());
+    for _ in 0..3 {
+        cluster.sups[0].broadcast_heartbeat_once().await;
+    }
+    assert!(cluster.coords[2].ready_to_route());
+    assert_eq!(cluster.coords[2].catalog_snapshot().range_count(), 1);
+    assert!(
+        cluster.read_at(2).await.is_err(),
+        "owner still needs its copies"
+    );
+    cluster.stop().await;
+}
+
 /// The owner stops and comes back after `away` with this disk. No read may
 /// miss a confirmed row, and no server may lose one.
 async fn the_owner_comes_back(disk: Disk, away: Duration) {
@@ -1689,7 +1729,9 @@ async fn the_owner_comes_back(disk: Disk, away: Duration) {
             // Not part of this test: the definition comes from the other nodes.
             let _local = LocalExecGuard::enter();
             cluster.runtimes[2]
-                .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"))
+                .execute_query(&format!(
+                    "CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"
+                ))
                 .unwrap();
         }
         let started = Instant::now();
@@ -1872,7 +1914,9 @@ async fn a_copy_keeps_the_rows_that_its_owner_lacks() {
     {
         let _local = LocalExecGuard::enter();
         cluster.runtimes[2]
-            .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"))
+            .execute_query(&format!(
+                "CREATE TABLE {TABLE} (id INT PRIMARY KEY, value INT)"
+            ))
             .unwrap();
     }
     for _ in 0..3 {
