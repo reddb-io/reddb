@@ -564,6 +564,22 @@ async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
         assert_eq!(read_count_star(first, "blobs"), 49);
         let answer = exec_sql(first, "SELECT id FROM blobs").unwrap();
         assert_eq!(answer.result.records.len(), 49);
+
+        let from = blobs.iter().copied().max().unwrap();
+        for (rest, rows) in [
+            ("LIMIT 5".to_owned(), 5),
+            ("LIMIT 5 OFFSET 10".to_owned(), 5),
+            (format!("WHERE id = {from} LIMIT 5"), 1),
+            (format!("WHERE id < {from} LIMIT 3 OFFSET 2"), 3),
+        ] {
+            let sql = format!("SELECT * FROM blobs {rest}");
+            let answer = exec_sql(first, &sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            assert_eq!(answer.result.records.len(), rows, "{sql}");
+        }
+        let refusal = exec_sql(first, "SELECT * FROM blobs LIMIT 1 OFFSET 48")
+            .expect_err("the offset still needs all 49 rows")
+            .to_string();
+        assert!(refusal.contains("too large for one message"), "{refusal}");
     })
     .await
     .unwrap();

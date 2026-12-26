@@ -11351,8 +11351,8 @@ impl LiveClusterCoordinator {
                 };
                 self.record_bloom_shadow_leg_outcome(coll_name, eq_col, proposal, has_hit);
             }
-            if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
-                truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), limit);
+            if let Some(tq) = &parsed_tq {
+                truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), limit);
             }
             Ok(result)
         };
@@ -13495,8 +13495,8 @@ impl LiveClusterCoordinator {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
         self.check_read_generation(coll_name, generation)?;
-        if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
-            truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), tq.limit);
+        if let Some(tq) = &parsed_tq {
+            truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), tq.limit);
         }
         Ok(result)
     }
@@ -22526,7 +22526,6 @@ fn record_get_ci<'a>(rec: &'a UnifiedRecord, col: &str) -> Option<&'a Value> {
     None
 }
 
-/// Only plain, fully planned ORDER BY reads can discard candidates locally.
 /// The coordinator still applies OFFSET once, after merging all legs.
 fn scatter_leg_topk_budget(
     tq: &TableQuery,
@@ -22534,8 +22533,7 @@ fn scatter_leg_topk_budget(
     limit: Option<u64>,
 ) -> Option<usize> {
     let keep = tq.offset.unwrap_or(0).checked_add(limit?)?;
-    if tq.order_by.is_empty()
-        || sort_plan?.keys.len() != tq.order_by.len()
+    if (!tq.order_by.is_empty() && sort_plan?.keys.len() != tq.order_by.len())
         || tq.limit_param.is_some()
         || tq.offset_param.is_some()
         || tq.distinct
@@ -39741,6 +39739,33 @@ mod tests {
                 let mirrored_id = local_mirror_id_on_n1.expect("key mirrored on n1");
                 let owned_id = local_owned_id_on_n1.expect("key owned by n1");
 
+                let local_cuts: Vec<_> = coords_bg[0]
+                    .catalog
+                    .read()
+                    .ranges_for(&coll)
+                    .filter(|range| range.role_of(&coords_bg[0].local_identity) == RangeRole::Replica)
+                    .map(LegRangeCut::from_range)
+                    .collect();
+                let mirror_rows = |sql: &str| {
+                    coords_bg[0]
+                        .execute_local_mirror_leg(
+                            &coll,
+                            &local_cuts,
+                            sql,
+                            &[],
+                            Some(parse_multi(sql).expect("parse mirror query")),
+                            false,
+                            false,
+                            ClusterReadPreference::MirrorOnly,
+                        )
+                        .expect("read local mirrors")
+                        .result
+                        .records
+                        .len()
+                };
+                assert!(mirror_rows("SELECT id FROM b118b_items") > 2);
+                assert_eq!(mirror_rows("SELECT id FROM b118b_items LIMIT 1 OFFSET 1"), 2);
+
                 // 2. Single-key MirrorOnly read on local mirror -> ZERO owner hops!
                 let local_before = coords_bg[0].local_handled_total();
                 let fwd_before = coords_bg[0].forwarded_requests_total();
@@ -40561,9 +40586,15 @@ mod tests {
         // The parser currently only supports FETCH ... ONLY.
         assert!(parse_multi("SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES").is_err());
 
+        let any = parse_tq("SELECT id FROM t WHERE score > 3 LIMIT 5 OFFSET 7");
+        assert_eq!(scatter_leg_topk_budget(&any, None, any.limit), Some(12));
+
         // Set operations and windowed or grouped queries cannot be truncated locally.
         for bad_sql in [
-            "SELECT id FROM t LIMIT 5",
+            "SELECT DISTINCT score FROM t LIMIT 5",
+            "SELECT COUNT(*) FROM t LIMIT 5",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY score) AS rn FROM t LIMIT 5",
+            "SELECT id FROM t",
             "SELECT DISTINCT score FROM t ORDER BY score DESC LIMIT 5",
             "SELECT DISTINCT ON (score) score FROM t ORDER BY score LIMIT 5",
             "SELECT grp, COUNT(*) FROM t GROUP BY grp HAVING COUNT(*) > 1 ORDER BY grp LIMIT 5",
