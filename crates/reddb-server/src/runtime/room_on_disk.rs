@@ -1,6 +1,7 @@
 //! Statements on an almost full disk (B-1151). `store::disk_room` says how much
 //! room there is. Here a statement is refused, or a save makes the room.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,9 @@ const BETWEEN_SAVES: Duration = Duration::from_secs(5);
 pub(super) struct RoomOnDisk {
     /// When the last save for room ended. Held during a save.
     last_save: Mutex<Option<Instant>>,
+    /// The last save for room failed, for example because it has to copy a
+    /// table that doesn't fit.
+    save_failed: AtomicBool,
 }
 
 impl RedDBRuntime {
@@ -26,8 +30,8 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let room_use = kind.room_use();
         let mut answer = store.check_disk_room(room_use);
-        if answer.is_err() && room_use == RoomUse::Takes && store.a_save_makes_disk_room() {
-            self.save_for_room(&store);
+        if answer.is_err() && store.a_save_makes_disk_room(room_use) {
+            self.save_for_room(&store, room_use);
             answer = store.check_disk_room(room_use);
         }
         match answer {
@@ -54,8 +58,10 @@ impl RedDBRuntime {
     /// until the lower one, because a `DELETE` can be among them.
     pub(crate) fn check_room_for_copy(&self) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
-        if store.check_disk_room(RoomUse::Takes).is_err() && store.a_save_makes_disk_room() {
-            self.save_for_room(&store);
+        if store.check_disk_room(RoomUse::Takes).is_err()
+            && store.a_save_makes_disk_room(RoomUse::Takes)
+        {
+            self.save_for_room(&store, RoomUse::Takes);
         }
         self.check_room_on_disk(WriteKind::Delete)
     }
@@ -70,10 +76,12 @@ impl RedDBRuntime {
     pub(super) fn no_room_on_disk(&self) -> Option<NoRoom> {
         let store = self.inner.db.snapshot().store();
         let no_room = store.check_disk_room(RoomUse::Takes).err()?;
-        (!store.a_save_makes_disk_room()).then_some(no_room)
+        let a_save_helps = store.a_save_makes_disk_room(RoomUse::Takes)
+            && !self.inner.room_on_disk.save_failed.load(Ordering::Acquire);
+        (!a_save_helps).then_some(no_room)
     }
 
-    fn save_for_room(&self, store: &Arc<UnifiedStore>) {
+    fn save_for_room(&self, store: &Arc<UnifiedStore>, room_use: RoomUse) {
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready || !store.is_paged() {
             return;
         }
@@ -83,7 +91,7 @@ impl RedDBRuntime {
             || UnifiedStore::deferred_store_wal_capture_active()
             || self.current_xid().is_some();
         if !holds_locks {
-            return self.save_for_room_once();
+            return self.save_for_room_once(room_use);
         }
         if self.inner.room_on_disk.last_save.is_locked() {
             return;
@@ -91,22 +99,25 @@ impl RedDBRuntime {
         let runtime = self.clone();
         let started = std::thread::Builder::new()
             .name("red-room".into())
-            .spawn(move || runtime.save_for_room_once());
+            .spawn(move || runtime.save_for_room_once(room_use));
         if let Err(error) = started {
             tracing::warn!(%error, "no thread for a save that makes room on the disk");
         }
     }
 
     /// Others that need room wait here for the one save.
-    fn save_for_room_once(&self) {
+    fn save_for_room_once(&self, room_use: RoomUse) {
         let mut last = self.inner.room_on_disk.last_save.lock();
         let store = self.inner.db.snapshot().store();
         if last.is_some_and(|ended| ended.elapsed() < BETWEEN_SAVES)
-            || store.check_disk_room(RoomUse::Takes).is_ok()
+            || store.check_disk_room(room_use).is_ok()
         {
             return;
         }
-        if let Err(error) = self.checkpoint_local() {
+        let saved = self.checkpoint_local();
+        let failed = &self.inner.room_on_disk.save_failed;
+        failed.store(saved.is_err(), Ordering::Release);
+        if let Err(error) = saved {
             tracing::warn!(%error, "a save that makes room on the disk failed");
         }
         store.look_at_the_disk_again();
@@ -414,6 +425,91 @@ mod tests {
         drop(take().expect("room again"));
         drop(second);
         assert!(store.check_disk_room(RoomUse::Takes).is_ok());
+    }
+
+    /// After many changed rows a save writes the whole table again. Without
+    /// room for that it doesn't begin, because one that fails in the middle ends
+    /// all writes until a restart.
+    #[test]
+    fn a_save_copies_no_table_that_does_not_fit() {
+        const ROWS: i64 = 40_000;
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("copy.rdb");
+        let runtime = open(&path);
+        let store = runtime.db().store();
+        let run = |sql: &str| {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{}: {error}", &sql[..sql.len().min(60)]))
+        };
+        run("CREATE TABLE t (id INTEGER, v TEXT)");
+        let text = long_text();
+        for from in (0..ROWS).step_by(1_000) {
+            let values: Vec<_> = (from..from + 1_000)
+                .map(|id| {
+                    let start = id as usize * 7 % (text.len() - 700);
+                    format!("({id}, '{}')", &text[start..start + 700])
+                })
+                .collect();
+            run(&format!(
+                "INSERT INTO t (id, v) VALUES {}",
+                values.join(", ")
+            ));
+        }
+        runtime.checkpoint().expect("saved");
+        // Enough for the `DELETE` and its log, not for the 23,000 rows that are
+        // left.
+        store.set_disk_reserve(4 * MB);
+        store.set_free_disk_for_test(Some(3 * MB));
+        let left = ROWS - 17_000;
+        run("DELETE FROM t WHERE id < 17000");
+        assert!(store.wal_bytes() < 3 * MB, "{}", store.wal_bytes());
+        let error = runtime.checkpoint().expect_err("no room").to_string();
+        assert!(error.contains("the disk is almost full"), "{error}");
+        assert_eq!(store.write_failure(), None, "no restart is needed");
+        assert_eq!(rows(&runtime).len() as i64, left);
+
+        store.set_free_disk_for_test(None);
+        runtime.checkpoint().expect("saved");
+        run("INSERT INTO t (id, v) VALUES (1, 'a')");
+        drop((store, runtime));
+        assert_eq!(rows(&open(&path)).len() as i64, left + 1);
+    }
+
+    /// `DELETE` stops at its limit only when a save can't help.
+    #[test]
+    fn a_delete_gets_the_room_of_the_log() {
+        let folder = tempfile::tempdir().expect("folder");
+        let runtime = open(&folder.path().join("delete.rdb"));
+        let store = runtime.db().store();
+        let run = |sql: &str| {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{}: {error}", &sql[..sql.len().min(60)]))
+        };
+        run("CREATE TABLE t (id INTEGER, v TEXT)");
+        run("CREATE TABLE old (id INTEGER, v TEXT)");
+        let text = long_text();
+        let fill = |table: &str| {
+            for id in 0..11 {
+                run(&format!(
+                    "INSERT INTO {table} (id, v) VALUES ({id}, '{text}')"
+                ));
+            }
+        };
+        // Free pages for the next save.
+        fill("old");
+        runtime.checkpoint().expect("saved");
+        run("DROP TABLE old");
+        runtime.checkpoint().expect("saved");
+        fill("t");
+        let before = store.wal_bytes();
+        assert!(before > 6 * MB, "{before}");
+        store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2 - 1));
+        // The free space of the test stays as it is, so the answer does too.
+        refused(&runtime, "DELETE FROM t WHERE id = 1");
+        let after = store.wal_bytes();
+        assert!(after < MB, "{before} then {after}");
     }
 
     /// The log would need the room that is left. A save gives it back, also

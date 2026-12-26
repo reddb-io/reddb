@@ -3654,7 +3654,14 @@ impl UnifiedStore {
         // the middle of the replay keeps the log, so the next start repeats it,
         // and without a start nobody could delete anything.
         if truncate_wal {
-            self.check_disk_room_for_save()?;
+            self.check_disk_room_for_save(|name| match repack_scope {
+                RepackScope::All => Some(true),
+                RepackScope::Collection(target) if target == name => Some(true),
+                // Its copy is on the disk already.
+                _ => prepared
+                    .is_some_and(|copies| copies.get(name).is_some())
+                    .then_some(false),
+            })?;
         }
         // When invoked directly without a caller-supplied `PreparedPrimary`
         // (for example `store.persist()`) and the caller does not already hold
@@ -4049,8 +4056,17 @@ impl UnifiedStore {
                     let copy_waits_for_reader = !by_reader
                         && backing_wait()
                             .is_some_and(|wait| manager.reserve_backing(wait).is_none());
-                    if may_defer && (by_reader || copy_waits_for_reader) {
-                        let reason = if copy_waits_for_reader {
+                    // A copy that uses up the disk ends all writes until a
+                    // restart. Without room it waits like one for a reader.
+                    let no_room = deferral == super::checkpoint_delta::ReaderDeferral::Allowed
+                        && self.commit.is_some()
+                        && !by_reader
+                        && !copy_waits_for_reader
+                        && !self.disk_has_room_for_copy(name, manager, tree);
+                    if no_room || may_defer && (by_reader || copy_waits_for_reader) {
+                        let reason = if no_room {
+                            "the disk has no room for a copy"
+                        } else if copy_waits_for_reader {
                             "installing a copy would wait for a reader of the base"
                         } else {
                             reason

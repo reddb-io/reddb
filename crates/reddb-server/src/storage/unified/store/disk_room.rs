@@ -351,18 +351,116 @@ impl UnifiedStore {
     }
 
     /// Whether a save may begin. It uses the room that statements leave alone.
-    pub(crate) fn check_disk_room_for_save(&self) -> Result<(), NoRoom> {
+    ///
+    /// `is_copied` answers for a table whether this save writes all of it again,
+    /// `None` if that depends on its changes.
+    pub(crate) fn check_disk_room_for_save(
+        &self,
+        is_copied: impl Fn(&str) -> Option<bool>,
+    ) -> Result<(), NoRoom> {
         self.look_at_the_disk_again();
         let Some(seen) = self.disk_room() else {
             return Ok(());
         };
-        seen.has((seen.reserve / 8).max(seen.save()))
+        seen.has((seen.reserve / 8).max(seen.save()))?;
+        if self.whole_file_fits_again(seen) {
+            return Ok(());
+        }
+        let names = self.list_collections();
+        let copied = names.iter().filter(|name| {
+            is_copied(name.as_str()).unwrap_or_else(|| self.next_save_copies(name.as_str()))
+        });
+        let copies = copied
+            .filter_map(|name| {
+                let manager = self.get_collection(name)?;
+                let table = self.btree_indices.read().get(name).cloned()?;
+                Some(self.bytes_of_a_copy(name, &manager, table))
+            })
+            .sum();
+        seen.has_for_copies(copies)
+    }
+
+    /// Whether the disk has room for another copy of `collection` now. `table`
+    /// is the last one. The caller, a save, holds the lists of both.
+    pub(super) fn disk_has_room_for_copy(
+        &self,
+        collection: &str,
+        manager: &SegmentManager,
+        table: &Arc<BTree>,
+    ) -> bool {
+        self.look_at_the_disk_again();
+        self.disk_room().is_none_or(|seen| {
+            self.whole_file_fits_again(seen)
+                || seen
+                    .has_for_copies(self.bytes_of_a_copy(collection, manager, Arc::clone(table)))
+                    .is_ok()
+        })
+    }
+
+    /// Then no table has to be looked at. That is the usual case.
+    fn whole_file_fits_again(&self, seen: Seen) -> bool {
+        let page_count = self.pager.as_ref().and_then(|file| file.page_count().ok());
+        page_count.is_some_and(|pages| {
+            let file = u64::from(pages) * reddb_file::PAGED_PAGE_SIZE as u64;
+            seen.has_for_copies(file.saturating_sub(seen.pages)).is_ok()
+        })
+    }
+
+    /// Whether the next save writes all of `collection` again, because more
+    /// rows changed than it can write one by one.
+    fn next_save_copies(&self, collection: &str) -> bool {
+        let Some(manager) = self.get_collection(collection) else {
+            return false;
+        };
+        if manager.checkpoint_revisions().is_empty() {
+            return false;
+        }
+        let changed = {
+            let versions = self.checkpoint_versions.read();
+            let before = versions
+                .get(collection)
+                .map_or(&[][..], |version| version.segments.as_slice());
+            manager.checkpoint_mutations_since(before)
+        };
+        changed.is_none_or(|rows| {
+            !rows.is_empty() && self.delta_not_ready(collection, &manager, &rows).is_some()
+        })
+    }
+
+    /// About how long a new copy of `collection` and its indexes is: as long as
+    /// the last one, without the rows that were removed since. A table that was
+    /// never saved is in the log, which counts already.
+    fn bytes_of_a_copy(
+        &self,
+        collection: &str,
+        manager: &SegmentManager,
+        table: Arc<BTree>,
+    ) -> u64 {
+        let mut trees = vec![table];
+        if let Some(keys) = self.key_indices.read_recursive().get(collection) {
+            trees.extend(keys.trees().cloned());
+        }
+        let pages: usize = trees
+            .iter()
+            .map(|tree| match tree.published_owned_pages() {
+                Ok(Some(pages)) => pages.len(),
+                _ => tree.retired_pages().map_or(0, |pages| pages.len()),
+            })
+            .sum();
+        let rows = manager.count() as u64;
+        let removed = manager.backing_removed_count() as u64;
+        let bytes = pages as u64 * reddb_file::PAGED_PAGE_SIZE as u64;
+        bytes / (rows + removed).max(1) * rows
     }
 
     /// Whether statements lack room only because the log has grown. A save
     /// gives that room back.
-    pub(crate) fn a_save_makes_disk_room(&self) -> bool {
+    pub(crate) fn a_save_makes_disk_room(&self, room_use: RoomUse) -> bool {
         self.disk_room().is_some_and(|seen| {
+            if room_use == RoomUse::Frees {
+                let after = seen.free.saturating_add(seen.log.min(seen.pages));
+                return seen.free >= seen.save() && after >= seen.reserve / 2;
+            }
             let after = seen.free.saturating_add(seen.log);
             let pages = seen.pages.saturating_sub(seen.log);
             // Without this a save after the other would give back nothing.
@@ -391,6 +489,12 @@ impl Seen {
         pages
             .saturating_sub(self.spare_pages())
             .saturating_add(bytes.saturating_mul(self.logs))
+    }
+
+    /// `bytes` of tables that a save writes again, beside the log.
+    fn has_for_copies(self, bytes: u64) -> Result<(), NoRoom> {
+        let on_disk = self.log.saturating_add(bytes).saturating_sub(self.pages);
+        self.has(on_disk.saturating_add(self.reserve / 8))
     }
 
     fn has(self, needed: u64) -> Result<(), NoRoom> {

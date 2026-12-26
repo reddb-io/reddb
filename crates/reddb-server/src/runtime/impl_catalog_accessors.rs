@@ -272,7 +272,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .store()
-            .check_disk_room_for_save()?;
+            .check_disk_room_for_save(|name| (repack_collection == Some(name)).then_some(true))?;
         let started = std::time::Instant::now();
         if !is_volume_delta {
             checkpoint_phase(started, "seal_hypertable_chunks");
