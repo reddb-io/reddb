@@ -6451,6 +6451,11 @@ impl UnifiedStore {
         DeferredFsyncScope { store: self, owned }
     }
 
+    #[cfg(test)]
+    pub(crate) fn deferred_fsync_count_for_test() -> Option<usize> {
+        DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().as_ref().map(Vec::len))
+    }
+
     /// Runs `f` outside the [`DeferredFsyncScope`] of this thread, so what it
     /// logs is on disk when it returns. The leader of a group needs this: it
     /// answers for the writes of other threads.

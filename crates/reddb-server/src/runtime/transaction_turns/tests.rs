@@ -133,6 +133,16 @@ fn fail_first_publication(rt: &RedDBRuntime) {
     let cursor = rt.config_u64("replication.last_applied_lsn", 0);
     let watermark = rt.inner.replica_watermark_signal.current();
     let term = rt.current_replication_term();
+    rt.index_store_ref()
+        .set_mutation_test_hook(Some(Arc::new(|_, phase| {
+            assert!(
+                !matches!(
+                    phase,
+                    MutationTestPhase::BeforeUndoTopology | MutationTestPhase::BeforeUndoVersion
+                ),
+                "unmarked undo reached {phase:?}"
+            );
+        })));
     rt.db()
         .store()
         .test_fail_deferred_wal_append
@@ -147,6 +157,7 @@ fn fail_first_publication(rt: &RedDBRuntime) {
         "{error}"
     );
     assert!(rt.rollback_connection(1).is_err());
+    rt.index_store_ref().set_mutation_test_hook(None);
     assert!(rt.inner.pending_versioned_updates.read().contains_key(&1));
     assert!(rt
         .db()
@@ -172,9 +183,15 @@ fn concurrent_rollback(pause: MutationTestPhase) {
     let dir = tempfile::tempdir().expect("database directory");
     let path = dir.path().join("former.rdb");
     let rt = primary(&path, true);
-    let cursor = rt.config_u64("replication.last_applied_lsn", 0);
     update(&rt, 1);
-    fail_first_undo(&rt);
+    race_client_undo(&rt, pause, false);
+    drop(rt);
+    refuse_reopen(&path);
+}
+
+fn race_client_undo(rt: &RedDBRuntime, pause: MutationTestPhase, exit_before_undo: bool) {
+    let cursor = rt.config_u64("replication.last_applied_lsn", 0);
+    fail_first_undo(rt);
     let timeout = Duration::from_secs(10);
     let (taken, journal) = mpsc::channel();
     let (fenced, resume) = mpsc::channel();
@@ -205,11 +222,25 @@ fn concurrent_rollback(pause: MutationTestPhase) {
                     Some(reddb_types::Value::Boolean(true)),
                     "{phase:?}"
                 );
+                if phase == MutationTestPhase::BeforeUndoVersion {
+                    assert!(UnifiedStore::deferred_store_wal_capture_active());
+                    assert_eq!(UnifiedStore::deferred_fsync_count_for_test(), Some(0));
+                    if exit_before_undo {
+                        std::process::exit(73);
+                    }
+                }
             }
         })));
-    let client = rt.clone();
+    let client = RedDBRuntime::clone(rt);
     let rollback = std::thread::spawn(move || {
+        let store = client.db().store();
+        let scope = store.begin_deferred_fsync_scope();
+        UnifiedStore::begin_deferred_store_wal_capture();
         let error = client.rollback_connection(1).expect_err("client undo");
+        assert!(UnifiedStore::deferred_store_wal_capture_active());
+        assert!(UnifiedStore::take_deferred_store_wal_capture().is_empty());
+        assert_eq!(UnifiedStore::deferred_fsync_count_for_test(), Some(0));
+        assert_eq!(scope.finish().len(), 0);
         rolled_back.send(()).expect("resume demotion");
         error.to_string()
     });
@@ -228,9 +259,7 @@ fn concurrent_rollback(pause: MutationTestPhase) {
         "{error}"
     );
     assert!(rt.inner.transaction_turns.turns.read().is_empty());
-    assert_fenced(&rt, cursor, "injected version undo failure");
-    drop(rt);
-    refuse_reopen(&path);
+    assert_fenced(rt, cursor, "injected version undo failure");
 }
 
 #[test]
@@ -329,13 +358,7 @@ fn failed_undo_survives_process_exit_before_checkpoint() {
             "ordinary" => {}
             "first-write" => fail_first_publication(&rt),
             "marked" => {
-                rt.index_store_ref()
-                    .set_mutation_test_hook(Some(Arc::new(|_, phase| {
-                        if phase == MutationTestPhase::BeforeUndoVersion {
-                            std::process::exit(73);
-                        }
-                    })));
-                let _ = rt.demote_to_replica_in_process(PRIMARY.into(), 5);
+                race_client_undo(&rt, MutationTestPhase::BeforeUndoTopology, true);
                 panic!("undo not reached");
             }
             "undo" => {
