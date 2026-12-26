@@ -886,6 +886,85 @@ mod tests {
     }
 
     #[test]
+    fn oversized_resident_row_does_not_publish_a_partial_hash_index() {
+        use crate::runtime::index_store::{IndexMethodKind, RegisteredIndex};
+        use crate::storage::unified::memory_size::entity_bytes;
+
+        for oversized in [true, false] {
+            let runtime = RedDBRuntime::with_options(
+                crate::api::RedDBOptions::in_memory()
+                    .with_background_work(false)
+                    .with_bounded_disk_residency(false)
+                    .with_memory_budget(64 * 1024 * 1024),
+            )
+            .unwrap();
+            let manager = runtime.db().store().get_or_create_collection("items");
+            manager.set_column_schema_if_empty(vec!["tag".into(), "payload".into()]);
+            let limit = runtime.index_read_bytes_max();
+            let row = |id, tag: &str, bytes| {
+                UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "items",
+                    id,
+                    vec![Value::text(tag.to_owned()), Value::Blob(vec![0; bytes])],
+                )
+            };
+            // The first bulk batch uses flat storage. Check the actual scan order
+            // so a failure on the first row cannot satisfy the regression case.
+            manager
+                .bulk_insert(vec![
+                    row(1, "first", 1),
+                    row(2, "second", if oversized { limit + 1 } else { 1 }),
+                ])
+                .unwrap();
+            assert!(!manager.has_backing());
+            let mut seen = Vec::new();
+            manager
+                .rows(crate::storage::Versions::All)
+                .each(|entity| {
+                    seen.push((entity.id.raw(), entity_bytes(entity)));
+                    true
+                })
+                .unwrap();
+            let [(1, first), (2, second)] = seen.as_slice() else {
+                panic!("unexpected resident scan order: {seen:?}");
+            };
+            assert!(*first <= limit);
+            assert_eq!(*second > limit, oversized);
+
+            let index = RegisteredIndex {
+                collection: "items".into(),
+                name: "by_tag".into(),
+                columns: vec!["tag".into()],
+                method: IndexMethodKind::Hash,
+                unique: false,
+            };
+            let result = runtime.restore_index_collection("items", &manager, vec![index]);
+            let live = &runtime.inner.index_store;
+            if oversized {
+                let expected = crate::storage::StoreError::ReadLimitExceeded {
+                    required_bytes: *second,
+                    limit_bytes: limit,
+                };
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, RedDBError::Catalog(msg) if msg == &expected.to_string()),
+                    "unexpected restore error: {error}"
+                );
+                assert!(live.list_indices("items").is_empty());
+                assert!(live.hash.index_stats("items", "by_tag").is_none());
+            } else {
+                result.unwrap();
+                assert_eq!(live.list_indices("items").len(), 1);
+                for (tag, id) in [("first", 1), ("second", 2)] {
+                    let hits = live.hash_lookup("items", "by_tag", tag.as_bytes()).unwrap();
+                    assert_eq!(&*hits, &[EntityId::new(id)]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resident_index_backfill_borrows_payloads_and_still_enforces_workspace_budget() {
         const MIB: u64 = 1024 * 1024;
         let runtime = RedDBRuntime::with_options(
