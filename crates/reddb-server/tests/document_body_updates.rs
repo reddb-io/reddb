@@ -552,15 +552,15 @@ fn a_patch_with_operations_leaves_the_other_columns() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     run(
         &runtime,
-        "CREATE TABLE t (id INT, note TEXT, price DECIMAL, data BLOB, at TIMESTAMP, big BIGINT)",
+        "CREATE TABLE t (id INT, note TEXT, price DECIMAL, bytes BLOB, at TIMESTAMP, big BIGINT)",
     );
     run(
         &runtime,
-        "INSERT INTO t (id, note, price, data, at, big)
+        "INSERT INTO t (id, note, price, bytes, at, big)
          VALUES (1, 'a', 12.34, 'abc', 1700000000, 9007199254740993)",
     );
     let columns = || {
-        ["price", "data", "at", "big"].map(|column| {
+        ["price", "bytes", "at", "big"].map(|column| {
             value(
                 &runtime,
                 &format!("SELECT {column} FROM t WHERE id = 1"),

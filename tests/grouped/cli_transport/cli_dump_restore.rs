@@ -1001,7 +1001,7 @@ fn b1199_numbers_with_many_digits_stay_numbers() {
             "CREATE DOCUMENT docs",
             r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"note":"a","n":18446744073709551615,"long":3.14159265358979323846,"own":{"$decimal":"18446744073709551615"}})"#,
             "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT, n DECIMAL)",
-            "INSERT INTO t (id, note, n) VALUES (1, 'a', '18446744073709551615')",
+            "INSERT INTO t (id, note, n) VALUES (1, 'a', '123456789012345.6789')",
         ],
     );
     let file = fixture.path("dump.jsonl");
@@ -1012,8 +1012,12 @@ fn b1199_numbers_with_many_digits_stay_numbers() {
 
     for update in [false, true] {
         for table in ["docs", "t"] {
-            let columns = if table == "docs" { "n, long, own" } else { "n" };
-            let sql = format!("SELECT {columns} FROM {table} WHERE n = '18446744073709551615'");
+            let (columns, n) = if table == "docs" {
+                ("n, long, own", "18446744073709551615")
+            } else {
+                ("n", "123456789012345.6789")
+            };
+            let sql = format!("SELECT {columns} FROM {table} WHERE n = '{n}'");
             for database in [&source, &restored] {
                 if update {
                     let change = format!("UPDATE {table} SET note = 'b' WHERE id = 1");
