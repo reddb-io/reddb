@@ -3760,8 +3760,10 @@ impl RedDBRuntime {
             }
         }
         // Fallback: materialize `CreateRowInput` for tables with TTL/VCS/RLS/
-        // tenant/moderation/generated/CHECK/subset columns. It checks the
-        // rights on the columns again, so only those of the statement go there.
+        // tenant/moderation/generated/CHECK/subset columns. It completes the
+        // rows itself, so only the columns of the statement and its numbers go
+        // there. The rights on the columns were checked above: the caller did
+        // not name the ones with numbers.
         let inputs = rows_slot
             .expect("rows retained on fallback")
             .into_iter()
@@ -3784,7 +3786,7 @@ impl RedDBRuntime {
             suppress_events,
         };
         let (_, outputs, pending) =
-            self.create_rows_batch_internal(batch, stored.is_some(), false)?;
+            self.create_checked_rows_batch(batch, stored.is_some(), false)?;
         debug_assert!(pending.is_none());
         let ids = outputs.iter().map(|output| output.id).collect();
         if let Some(stored) = stored {
@@ -4697,6 +4699,21 @@ impl RedDBRuntime {
             self.check_insert_columns(&input.collection, batch_columns(&input))?;
             self.fill_identity_fields(&input.collection, &mut input.rows)?;
         }
+        self.create_checked_rows_batch(input, fetch_entities, return_pending_to_caller)
+    }
+
+    /// The caller has checked the rights on the columns, and the numbers of
+    /// identity columns are there.
+    fn create_checked_rows_batch(
+        &self,
+        input: CreateRowsBatchInput,
+        fetch_entities: bool,
+        return_pending_to_caller: bool,
+    ) -> RedDBResult<(
+        usize,
+        Vec<CreateEntityOutput>,
+        Option<crate::runtime::mutation::PendingSingleRowCommit>,
+    )> {
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let branch_locks = (self.vcs_is_versioned(&input.collection)?
