@@ -707,6 +707,7 @@ impl LiveClusterCoordinator {
         let proposal = SupervisorControlPlaneProposal {
             kind: u32::from(DurableControlPlaneKind::OwnershipTransition.as_u8()),
             payload,
+            ..Default::default()
         };
         // Another leader has not heard these answers. It asks for itself.
         let reply = self.supervisor.propose_in_term(proposal, Some(term)).await;
