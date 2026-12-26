@@ -582,6 +582,37 @@ fn a_denied_column_is_denied_on_every_road() {
     })
     .expect("the denied column has a default");
     assert_eq!(contents(&runtime, "defaulted"), (1, 5));
+
+    // The same for the numbers of a `SERIAL` column, also where a `CHECK` needs
+    // the rows with their names.
+    for rule in ["", " CHECK (id > 0)"] {
+        for sql in [
+            "DROP TABLE IF EXISTS t".to_string(),
+            format!("CREATE TABLE t (id INTEGER{rule}, n SERIAL)"),
+        ] {
+            runtime.execute_query(&sql).expect(&sql);
+        }
+        let mut stored = 0;
+        for rows in [1, 2] {
+            let ids: Vec<i64> = (0..rows).map(|_| next_id()).collect();
+            let wire: Vec<_> = ids.iter().map(|id| vec![WireValue::I64(*id)]).collect();
+            for road in super::bulk_rule_tests::ROADS {
+                with_snapshot_bundle(&not_n, || {
+                    super::bulk_rule_tests::load(&runtime, road, &["id"], &wire)
+                })
+                .unwrap_or_else(|error| panic!("{road} of {rows} row(s){rule}: {error}"));
+            }
+            let values = ids.iter().map(|id| vec![Value::Integer(*id)]).collect();
+            with_snapshot_bundle(&not_n, || {
+                let names = Arc::new(vec!["id".to_string()]);
+                runtime.create_rows_batch_columnar_count("t".to_string(), names, values, false)
+            })
+            .unwrap_or_else(|error| panic!("copy of {rows} row(s){rule}: {error}"));
+            stored += 4 * rows;
+        }
+        let sum = (stored * (stored + 1) / 2) as i64;
+        assert_eq!(contents(&runtime, "t"), (stored, sum), "{rule}");
+    }
 }
 
 /// The refusal of a caller who may not insert is the same for a key that is

@@ -281,9 +281,9 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
 
 /// `MSG_BULK_INSERT_PREVALIDATED` handler — same wire format as
 /// `MSG_BULK_INSERT_BINARY`, but routes through the port's
-/// pre-validated path which skips per-row contract + uniqueness
-/// checks. Used by typed-bench-style workloads where the client
-/// already validated types before sending.
+/// pre-validated path. A table with declared columns checks its types and
+/// rules all the same (B-1161); only a collection without them takes the
+/// rows as they are.
 pub(crate) fn handle_bulk_insert_binary_prevalidated(
     runtime: &RedDBRuntime,
     payload: &[u8],
@@ -413,9 +413,7 @@ fn value_bytes_estimate(v: &reddb_types::Value) -> usize {
 
 /// Drain `session.pending` into the runtime's columnar insert path.
 /// Called from ROWS when a threshold trips and from COMMIT for any
-/// residual rows. Same entry MSG_BULK_INSERT_PREVALIDATED uses —
-/// contract / uniqueness checks are skipped because the stream's
-/// semantics are "caller pre-validated".
+/// residual rows. Same entry MSG_BULK_INSERT_PREVALIDATED uses.
 ///
 /// On error, the session is left untouched so the caller can emit
 /// MSG_ERROR and the connection can discard or re-open a new stream.

@@ -1607,6 +1607,8 @@ struct RuntimeInner {
     /// Per-connection keys written by an open transaction, as `(xid,
     /// collection, key)`. COMMIT looks for rows that others stored for them.
     pending_kv_keys: parking_lot::RwLock<HashMap<u64, Vec<(u64, String, String)>>>,
+    /// Per-connection keys of foreign keys that an open transaction touched.
+    touched_foreign_keys: parking_lot::Mutex<HashMap<u64, foreign_key::TouchedKeys>>,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
     pending_store_wal_actions: parking_lot::RwLock<
         HashMap<u64, Vec<(u64, crate::storage::unified::DeferredStoreWalActions)>>,
@@ -2238,6 +2240,12 @@ mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
+mod identity_columns;
+#[cfg(test)]
+mod identity_load_tests;
+#[cfg(test)]
+mod identity_tests;
+pub(crate) use identity_columns::note_restore;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
@@ -2360,6 +2368,8 @@ mod impl_vcs;
 mod index_columns;
 mod index_rights;
 mod index_store;
+#[cfg(test)]
+mod bulk_rule_tests;
 #[cfg(test)]
 mod insert_admission_tests;
 pub(crate) mod lock_order;

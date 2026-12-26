@@ -216,6 +216,11 @@ impl RedDBRuntime {
         };
         self.validate_create_table_prechecks(query)?;
         let store = self.inner.db.snapshot().store();
+        // This can be the first table that refers to its parents. Whoever changes
+        // them has finished, or sees the foreign key.
+        let parents = super::foreign_key::parents_of(query);
+        let parents = (!parents.is_empty()).then(|| self.locks_of(&parents));
+        let held_parents = parents.as_ref().map(|parents| parents.lock());
         // Check if the collection already exists.
         let publication = store.vault_publication_lock.lock();
         let exists = store.get_collection(&query.name).is_some();
@@ -325,6 +330,9 @@ impl RedDBRuntime {
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
+        if held_parents.is_some() {
+            self.check_open_changes_at_commit(&query.name);
+        }
         if let Some(saved_contract) = self.inner.db.snapshot().collection_contract(&query.name) {
             self.sync_table_masking_from_contract(&saved_contract);
         }
@@ -340,6 +348,7 @@ impl RedDBRuntime {
             }
         }
         drop(publication);
+        drop(held_parents);
         self.refresh_table_planner_stats(&query.name);
         self.invalidate_result_cache();
         // Issue #120 — feed the create into the schema-vocabulary
@@ -378,6 +387,7 @@ impl RedDBRuntime {
         if let Some(column) = &query.tenant_by {
             self.ensure_tenant_index(&query.name, column);
         }
+        self.index_referenced_keys(&query.name);
 
         let ttl_suffix = query
             .default_ttl_ms
@@ -2328,6 +2338,16 @@ impl RedDBRuntime {
         let named = self.name_index_columns(query)?;
         let query = named.as_ref();
         self.check_index_rights(query)?;
+        self.create_admitted_index(raw_query, query, replaces)
+    }
+
+    /// The caller has checked the rights, and the columns have their names.
+    pub(super) fn create_admitted_index(
+        &self,
+        raw_query: &str,
+        query: &CreateIndexQuery,
+        replaces: bool,
+    ) -> RedDBResult<RuntimeQueryResult> {
         if query.concurrently {
             return self.create_concurrent_btree(raw_query, query);
         }

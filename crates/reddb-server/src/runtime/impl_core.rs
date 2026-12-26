@@ -2154,17 +2154,25 @@ impl RedDBRuntime {
                         let had_writes = has_vault_writes || has_store_writes;
                         let store = self.inner.db.snapshot().store();
                         let has_graph_contracts = self.db().has_graph_rules();
-                        let has_foreign_keys = self.db().has_foreign_keys(None);
                         // A COMMIT that fails undoes its updates while it holds the
-                        // keys and the store lock.
-                        let updated = self.topologies_of_updates(conn_id);
-                        let updated: Vec<_> = updated.iter().map(|lock| lock.read()).collect();
+                        // keys and the store lock. Until these locks are taken, a
+                        // new table can refer to the changed ones. It leaves its
+                        // foreign keys for this COMMIT to check.
+                        let changed = self.topologies_of_changes(conn_id);
+                        let changed: Vec<_> = changed.iter().map(|lock| lock.read()).collect();
+                        let touched_keys = self
+                            .take_touched_keys(conn_id)
+                            .filter(|_| self.current_xid().is_some());
+                        #[cfg(test)]
+                        super::foreign_key::reached(super::foreign_key::PausePoint::Taken);
                         let written_keys = self.lock_written_keys(conn_id);
+                        #[cfg(test)]
+                        super::foreign_key::reached(super::foreign_key::PausePoint::BeforeFence);
                         let _vault_guard =
-                            (has_vault_writes || has_graph_contracts || has_foreign_keys)
+                            (has_vault_writes || has_graph_contracts || touched_keys.is_some())
                                 .then(|| store.vault_publication_lock.lock());
-                        if has_foreign_keys && self.current_xid().is_some() {
-                            if let Err(error) = self.validate_foreign_key_changes(None, &[], &[]) {
+                        if let Some(touched_keys) = &touched_keys {
+                            if let Err(error) = self.check_touched_keys(touched_keys) {
                                 self.rollback_connection(conn_id)?;
                                 return Err(error);
                             }
@@ -2279,7 +2287,7 @@ impl RedDBRuntime {
                                     .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 drop(written_keys);
-                                drop(updated);
+                                drop(changed);
                                 if had_writes {
                                     let pace_scope =
                                         if !has_vault_writes && !committed_collections.is_empty() {

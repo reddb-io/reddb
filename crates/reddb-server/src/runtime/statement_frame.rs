@@ -1192,6 +1192,14 @@ pub(super) fn lock_statement(
     for collection in collections_referenced(expr) {
         acquire(&mut guard, Resource::Collection(collection), coll_mode)?;
     }
+    // A write that could not take the fast lock isn't stopped by `Catalog`, and
+    // it has perhaps decided already that no foreign key refers to its table.
+    // So wait for the writes to the parents. Reads go on.
+    if let QueryExpr::CreateTable(table) = expr {
+        for parent in super::foreign_key::parents_of(table) {
+            acquire(&mut guard, Resource::Collection(parent), LockMode::Shared)?;
+        }
+    }
     Ok(Some(guard))
 }
 

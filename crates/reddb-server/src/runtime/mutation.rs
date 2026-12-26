@@ -619,7 +619,7 @@ impl<'rt> MutationEngine<'rt> {
 
         if has_fk {
             self.runtime.validate_foreign_key_changes(
-                Some(&collection),
+                &collection,
                 &entities.iter().collect::<Vec<_>>(),
                 &[],
             )?;
@@ -1055,7 +1055,7 @@ impl<'rt> MutationEngine<'rt> {
 
         if self.runtime.participates_in_foreign_key(&collection) {
             self.runtime.validate_foreign_key_changes(
-                Some(&collection),
+                &collection,
                 &[&entity],
                 self.keyed_previous.flatten().as_slice(),
             )?;
@@ -1581,7 +1581,7 @@ impl<'rt> MutationEngine<'rt> {
 
         if self.runtime.participates_in_foreign_key(&collection) {
             self.runtime.validate_foreign_key_changes(
-                Some(&collection),
+                &collection,
                 &entities.iter().collect::<Vec<_>>(),
                 &[],
             )?;

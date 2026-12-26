@@ -395,7 +395,7 @@ impl RedDBRuntime {
         self.reserve_index_scan_with_limit(manager, self.index_read_bytes_max())
     }
 
-    fn index_read_bytes_max(&self) -> usize {
+    pub(super) fn index_read_bytes_max(&self) -> usize {
         usize::try_from(self.memory_accounting().budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .max(1)

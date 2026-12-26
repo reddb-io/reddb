@@ -2381,6 +2381,20 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
+    let checked = |runtime: &RedDBRuntime, collection, column_names, rows| {
+        let count =
+            runtime.create_rows_batch_columnar_count(collection, column_names, rows, false)?;
+        Ok((0..count)
+            .map(|_| CreateEntityOutput {
+                id: EntityId::new(0),
+                entity: None,
+            })
+            .collect())
+    };
+    // The client says that its rows are right, but the table decides (B-1161).
+    if runtime.has_declared_columns(&collection) {
+        return checked(runtime, collection, column_names, rows);
+    }
     if crate::runtime::execution_context::current_auth_identity().is_some()
         || runtime.insert_needs_named_rows(&collection)?
     {
@@ -2400,23 +2414,9 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
             suppress_events: false,
         });
     }
-    // Schema prevalidation does not admit standalone index keys. Route these
-    // collections through the guarded columnar kernel (O(1) batch uniqueness +
-    // zero per-row tuple cloning) before installing any row. The same kernel
-    // checks the types of SECRET and PASSWORD columns.
-    if runtime.index_store_ref().has_unique_index(&collection)
-        || runtime.insert_needs_typed_secrets(&collection)
-    {
-        return runtime
-            .create_rows_batch_columnar_count(collection, column_names, rows, false)
-            .map(|count| {
-                (0..count)
-                    .map(|_| CreateEntityOutput {
-                        id: EntityId::new(0),
-                        entity: None,
-                    })
-                    .collect()
-            });
+    // An index can be unique without a declared table.
+    if runtime.index_store_ref().has_unique_index(&collection) {
+        return checked(runtime, collection, column_names, rows);
     }
     runtime.admit_row_insert(&collection)?;
     runtime.check_batch_size(rows.len())?;
@@ -2541,7 +2541,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         RedDBRuntime::check_direct_write(self)
     }
 
-    fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
+    fn create_row(&self, mut input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(
             &input.collection,
@@ -2552,6 +2552,8 @@ impl RuntimeEntityPort for RedDBRuntime {
             &input.collection,
             fields.map(|(name, value)| (name.as_str(), value)),
         )?;
+        let table = input.collection.clone();
+        self.fill_identity_fields(&table, std::slice::from_mut(&mut input))?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let branch_locks = (self.vcs_is_versioned(&input.collection)?
@@ -2674,17 +2676,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         // bench `bench_users` shape (no contract declared by the
         // adapter's `setup_schema`).
         let needs_normalisation = self.index_store_ref().has_unique_index(&collection)
-            || match db.collection_contract(&collection) {
-                Some(c) => {
-                    c.declared_model == crate::catalog::CollectionModel::TABLE
-                        && (!c.declared_columns.is_empty()
-                            || c.table_def
-                                .as_ref()
-                                .map(|t| !t.columns.is_empty())
-                                .unwrap_or(false))
-                }
-                None => false,
-            };
+            || self.has_declared_columns(&collection);
         if !needs_normalisation {
             return create_rows_batch_prevalidated_columnar_with_outputs(
                 self,
@@ -3360,6 +3352,8 @@ impl RedDBRuntime {
         } = input;
         let db = self.db();
         let store = db.store();
+        let _late_fence =
+            self.fence_for_new_constraint(&collection, &store, branch_locks.is_some());
         let Some(_) = store.get_collection(&collection) else {
             return Err(crate::RedDBError::NotFound(format!(
                 "collection not found: {collection}"
@@ -3441,6 +3435,8 @@ impl RedDBRuntime {
             .collection_topology_lock(&input.collection);
         let topology_guard = topology_lock.read();
         let store = self.db().store();
+        let _late_fence =
+            self.fence_for_new_constraint(&input.collection, &store, branch_locks.is_some());
         // Snapshot row fields before delete so we can mirror the removal
         // into every secondary index. The fetch is best-effort: if the
         // entity is already gone, the delete below is a no-op anyway.
@@ -3568,6 +3564,19 @@ impl RedDBRuntime {
             || self.vcs_is_versioned(collection)?)
     }
 
+    /// Whether the collection is a table with columns, which can have types,
+    /// defaults and rules.
+    fn has_declared_columns(&self, collection: &str) -> bool {
+        self.db()
+            .collection_contract_arc(collection)
+            .is_some_and(|contract| {
+                let table = contract.table_def.as_ref();
+                contract.declared_model == crate::catalog::CollectionModel::TABLE
+                    && (!contract.declared_columns.is_empty()
+                        || table.is_some_and(|table| !table.columns.is_empty()))
+            })
+    }
+
     /// Whether a prevalidated insert must check column types after all. A text
     /// value for a SECRET or PASSWORD column is not encrypted or hashed, so it
     /// must be refused. SQL `INSERT` has already prepared its values.
@@ -3624,8 +3633,9 @@ impl RedDBRuntime {
             crate::reserved_fields::ensure_no_moderation_mark_set(values.clone(), &collection)?;
         }
         self.check_fields_inserted(&collection, values)?;
-        let given_columns = std::sync::Arc::clone(&column_names);
         let (mut column_names, mut rows) = (column_names, rows);
+        self.fill_identity_columns(&collection, &mut column_names, &mut rows)?;
+        let given_columns = std::sync::Arc::clone(&column_names);
         let columnar = !self.insert_needs_named_rows(&collection)?;
         let mut left_out = Vec::new();
         if columnar {
@@ -3751,8 +3761,10 @@ impl RedDBRuntime {
             }
         }
         // Fallback: materialize `CreateRowInput` for tables with TTL/VCS/RLS/
-        // tenant/moderation/generated/CHECK/subset columns. It checks the
-        // rights on the columns again, so only those of the statement go there.
+        // tenant/moderation/generated/CHECK/subset columns. It completes the
+        // rows itself, so only the columns of the statement and its numbers go
+        // there. The rights on the columns were checked above: the caller did
+        // not name the ones with numbers.
         let inputs = rows_slot
             .expect("rows retained on fallback")
             .into_iter()
@@ -3775,7 +3787,7 @@ impl RedDBRuntime {
             suppress_events,
         };
         let (_, outputs, pending) =
-            self.create_rows_batch_internal(batch, stored.is_some(), false)?;
+            self.create_checked_rows_batch(batch, stored.is_some(), false)?;
         debug_assert!(pending.is_none());
         let ids = outputs.iter().map(|output| output.id).collect();
         if let Some(stored) = stored {
@@ -4676,6 +4688,25 @@ impl RedDBRuntime {
 
     fn create_rows_batch_internal(
         &self,
+        mut input: CreateRowsBatchInput,
+        fetch_entities: bool,
+        return_pending_to_caller: bool,
+    ) -> RedDBResult<(
+        usize,
+        Vec<CreateEntityOutput>,
+        Option<crate::runtime::mutation::PendingSingleRowCommit>,
+    )> {
+        if !input.rows.is_empty() {
+            self.check_insert_columns(&input.collection, batch_columns(&input))?;
+            self.fill_identity_fields(&input.collection, &mut input.rows)?;
+        }
+        self.create_checked_rows_batch(input, fetch_entities, return_pending_to_caller)
+    }
+
+    /// The caller has checked the rights on the columns, and the numbers of
+    /// identity columns are there.
+    fn create_checked_rows_batch(
+        &self,
         input: CreateRowsBatchInput,
         fetch_entities: bool,
         return_pending_to_caller: bool,
@@ -4698,7 +4729,6 @@ impl RedDBRuntime {
         if input.rows.is_empty() {
             return Ok((0, Vec::new(), None));
         }
-        self.check_insert_columns(&input.collection, batch_columns(&input))?;
         self.check_new_values(&input.collection, batch_fields(&input))?;
         self.check_batch_size(input.rows.len())?;
         self.check_db_size()?;
