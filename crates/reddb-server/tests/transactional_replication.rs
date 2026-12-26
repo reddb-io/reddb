@@ -2245,3 +2245,190 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
         }
     }
 }
+
+#[cfg(debug_assertions)]
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ReplicatedEntry {
+    Item(i64, i64),
+    Key(String, i64),
+}
+
+#[cfg(debug_assertions)]
+fn items_and_keys(runtime: &RedDBRuntime) -> Vec<ReplicatedEntry> {
+    let mut all = Vec::new();
+    let items = runtime
+        .execute_query("SELECT id, n FROM items")
+        .expect("items");
+    for row in &items.result.records {
+        let [id, n] = ["id", "n"].map(|name| row.get(name).expect(name).as_integer().expect(name));
+        all.push(ReplicatedEntry::Item(id, n));
+    }
+    let cache = runtime
+        .execute_query("SELECT key, value FROM cache")
+        .expect("cache");
+    for row in &cache.result.records {
+        let key = row.get("key").expect("key").as_text().expect("key text");
+        let value = row
+            .get("value")
+            .expect("value")
+            .as_integer()
+            .expect("value integer");
+        all.push(ReplicatedEntry::Key(key.to_owned(), value));
+    }
+    all.sort();
+    all
+}
+
+#[cfg(debug_assertions)]
+async fn follow_until_level(
+    primary: &RedDBRuntime,
+    path: std::path::PathBuf,
+) -> Vec<ReplicatedEntry> {
+    use reddb_server::auth::{AuthConfig, AuthStore};
+    use reddb_server::{GrpcServerOptions, RedDBGrpcServer};
+    use reddb_types::Value;
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind primary");
+    let address = listener.local_addr().expect("primary address").to_string();
+    let server = RedDBGrpcServer::with_options(
+        primary.clone(),
+        GrpcServerOptions {
+            bind_addr: address.clone(),
+            tls: None,
+        },
+        std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: false,
+            ..AuthConfig::default()
+        })),
+    );
+    let service = tokio::spawn(async move {
+        let _ = server.serve_on(listener).await;
+    });
+    let mut config = ReplicationConfig::replica(format!("http://{address}"));
+    config.poll_interval_ms = 20;
+    let options = RedDBOptions::persistent(path).with_replication(config);
+    let replica = tokio::task::spawn_blocking(|| RedDBRuntime::with_options(options))
+        .await
+        .expect("join replica start")
+        .expect("open replica");
+    let head = primary.primary_logical_head_lsn();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let store = replica.db().store();
+        let applied = match store.get_config("replication.last_applied_lsn") {
+            Some(Value::UnsignedInteger(lsn)) => lsn,
+            Some(Value::Integer(lsn)) => lsn as u64,
+            _ => 0,
+        };
+        if applied >= head {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replica stays at {applied} of {head}: {:?}",
+            store.get_config("replication.last_error")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let found = items_and_keys(&replica);
+    service.abort();
+    found
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(debug_assertions)]
+async fn a_replica_that_was_away_gets_the_commits_before_a_restart() {
+    use ReplicatedEntry::{Item, Key};
+
+    for point in ["after_wal", "after_projection"] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for name in ["primary", "replica"] {
+            std::fs::create_dir(directory.path().join(name)).expect("data directory");
+        }
+        let path = directory.path().join("primary/primary.rdb");
+        let replica = directory.path().join("replica/replica.rdb");
+        let options =
+            RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
+        {
+            let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+            for sql in [
+                "CREATE TABLE items (id INT PRIMARY KEY, n INT)",
+                "CREATE KV cache",
+                "INSERT INTO items (id, n) VALUES (0, 0)",
+                "KV PUT cache.'first' = 0",
+            ] {
+                primary.execute_query(sql).expect(sql);
+            }
+            let there = follow_until_level(&primary, replica.clone()).await;
+            assert_eq!(there, [Item(0, 0), Key("first".into(), 0)]);
+        }
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "commits_without_a_replica_child", "--nocapture"])
+            .env("REDDB_COMMITS_WITHOUT_A_REPLICA_PATH", &path)
+            .env("REDDB_COMMITS_WITHOUT_A_REPLICA_POINT", point)
+            .status()
+            .expect("primary that stops");
+        assert_eq!(status.code(), Some(173), "stop at {point}");
+        assert!(
+            path.with_extension("committing").exists(),
+            "{point}: the process stopped before the last commit"
+        );
+
+        let primary = RedDBRuntime::with_options(options).expect("primary after the stop");
+        let here = items_and_keys(&primary);
+        let mut expected = vec![
+            Item(0, 50),
+            Key("first".into(), 0),
+            Key("counted".into(), 50),
+        ];
+        expected.extend((1..=50).map(|id| Item(id, id)));
+        expected.extend((2..=50).step_by(2).map(|id| Key(format!("k{id}"), id)));
+        expected.sort();
+        assert_eq!(here, expected, "primary after {point}");
+        let records = every_logical_record(&primary);
+        let numbers: Vec<_> = records.iter().map(|record| record.lsn).collect();
+        let gap = numbers.windows(2).find(|pair| pair[1] != pair[0] + 1);
+        assert_eq!(gap, None, "{point}: a record is missing or twice");
+        assert_eq!(numbers.last(), Some(&primary.primary_logical_head_lsn()));
+        let there = follow_until_level(&primary, replica).await;
+        assert_eq!(there, here, "{point}");
+        assert_eq!(primary.replication_full_resync_count(), 0, "{point}");
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn commits_without_a_replica_child() {
+    let Ok(path) = std::env::var("REDDB_COMMITS_WITHOUT_A_REPLICA_PATH") else {
+        return;
+    };
+    let point = std::env::var("REDDB_COMMITS_WITHOUT_A_REPLICA_POINT").expect("point");
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    set_current_connection_id(9031);
+    for id in 1..=50 {
+        for sql in [
+            "KV INCR cache.counted",
+            &format!("KV PUT cache.k{id} = {id}"),
+            "BEGIN",
+            &format!("INSERT INTO items (id, n) VALUES ({id}, {id})"),
+            &format!("UPDATE items SET n = {id} WHERE id = 0"),
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        if id == 50 {
+            let marker = std::path::Path::new(&path).with_extension("committing");
+            std::fs::write(marker, b"").expect("marker");
+            std::env::set_var("REDDB_TRANSACTION_REPLICATION_CRASH_AT", &point);
+        }
+        runtime.execute_query("COMMIT").expect("commit");
+        if id % 2 == 1 {
+            let delete = format!("KV DELETE cache.k{id}");
+            runtime.execute_query(&delete).expect("delete a key");
+        }
+    }
+    panic!("the last commit did not stop");
+}

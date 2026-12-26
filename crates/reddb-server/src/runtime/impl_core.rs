@@ -2275,7 +2275,7 @@ impl RedDBRuntime {
                                 self.finalize_pending_kv_watch_events(conn_id);
                                 self.finalize_pending_queue_wakes(conn_id);
                                 self.release_pending_claim_locks(conn_id);
-                                self.recover_transactional_replication()
+                                self.publish_ready_outboxes_fast()
                                     .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 drop(written_keys);
