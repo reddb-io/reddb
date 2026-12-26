@@ -373,6 +373,12 @@ thread_local! {
     static PAUSE_CATALOG: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
 }
 
+/// The next publication of this thread stops for good when only its catalog is
+/// missing on the disk.
+pub(crate) fn stop_before_next_catalog(ready: mpsc::Sender<()>) {
+    PAUSE_CATALOG.set(Some(ready));
+}
+
 pub(super) fn pause_catalog_publication() {
     PAUSE_CATALOG.with_borrow_mut(|slot| {
         if let Some(ready) = slot.take() {

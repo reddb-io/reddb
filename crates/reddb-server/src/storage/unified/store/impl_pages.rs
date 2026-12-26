@@ -535,7 +535,7 @@ fn verify_catalog_digest(pager: &Pager, digest: [u8; 32]) -> Result<(), PagerErr
 
 fn publish_paged_metadata(pager: &Pager, meta_data: &[u8]) -> Result<(), PagerError> {
     let _ownership = pager.lock_ownership_mutations();
-    let retired = switch_paged_catalog(pager, meta_data, Vec::new(), &[])?;
+    let retired = switch_paged_catalog(pager, meta_data, Vec::new(), &[], None)?;
     if !retired.is_empty() {
         pager.free_already_retired_pages(&retired)?;
         pager.sync()?;
@@ -551,6 +551,7 @@ fn switch_paged_catalog(
     meta_data: &[u8],
     mut retired: Vec<u32>,
     released_deferred: &[u32],
+    physical: Option<PhysicalFileHeader>,
 ) -> Result<Vec<u32>, PagerError> {
     let preparing = std::time::Instant::now();
     retired.extend(existing_overflow_chain(pager)?);
@@ -588,6 +589,10 @@ fn switch_paged_catalog(
     #[cfg(test)]
     if std::env::var_os("REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION").is_some() {
         std::process::exit(197);
+    }
+    // Not before: the sync above writes the header with the old catalog.
+    if let Some(physical) = physical {
+        pager.update_physical_header(physical)?;
     }
     pager.publish_manifest_reference(reddb_file::page_proof::PageReference {
         page_id: root,
@@ -1320,7 +1325,8 @@ impl UnifiedStore {
         let resume_ms = lap();
         #[cfg(test)]
         let retires_trees = !reclaim.is_empty();
-        let reclaim = switch_paged_catalog(pager, metadata, reclaim, &released_pages)
+        let physical = self.next_physical_header.lock().take();
+        let reclaim = switch_paged_catalog(pager, metadata, reclaim, &released_pages, physical)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         let catalog_switch_ms = lap();
         // PAGE_RESULT_CACHE_FILE_VERSION predates the disk-resident cache
@@ -1665,7 +1671,30 @@ impl UnifiedStore {
         self.flush_paged_registry()
     }
 
-    pub(super) fn flush_paged_registry_with(
+    /// The first save of a file from before the proofs gives every tree one. If
+    /// it was interrupted, the file asks for proofs that only the next save can
+    /// write. A publication without one would fail halfway and stop all writes.
+    fn require_page_proofs(&self, pager: &Pager) -> Result<(), StoreError> {
+        let header = pager
+            .header()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        if header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS == 0
+        {
+            return Ok(());
+        }
+        let missing = |tree: &Arc<BTree>| tree.root_page_id() != 0 && !tree.has_page_proofs();
+        if self.btree_indices.read().values().any(missing)
+            || (self.key_indices.read().values()).any(|index| index.trees().any(missing))
+        {
+            return Err(StoreError::Io(std::io::Error::other(
+                "the first save of this older file was interrupted; the next checkpoint completes it",
+            )));
+        }
+        Ok(())
+    }
+
+    /// `change` writes pages that this publication makes valid.
+    pub(crate) fn flush_paged_registry_with(
         &self,
         change: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
@@ -1676,6 +1705,7 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
+        self.require_page_proofs(pager)?;
         // First the preparation, then the lock: it takes the lock for every
         // page it writes, and would wait for this thread while this thread
         // waits for it. The publication lock keeps another from starting.
@@ -1955,7 +1985,7 @@ impl UnifiedStore {
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
-            detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
+            next_physical_header: parking_lot::Mutex::default(),
             commit: None,
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
@@ -2235,7 +2265,7 @@ impl UnifiedStore {
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
-            detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
+            next_physical_header: parking_lot::Mutex::default(),
             commit,
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
@@ -3542,6 +3572,7 @@ impl UnifiedStore {
                 pass_scope,
                 &HashMap::new(),
                 true,
+                Box::new(|| Ok(())),
             )?;
             for _ in 0..2 {
                 let has_retired = !self.retired_btrees.lock().is_empty();
@@ -3705,6 +3736,27 @@ impl UnifiedStore {
         repack_collection: Option<&str>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
     ) -> Result<(), StoreError> {
+        self.persist_checkpoint_with(
+            runtime_snapshots_durable,
+            prepared,
+            deferral,
+            repack_collection,
+            row_blocks,
+            || Ok(()),
+        )
+    }
+
+    /// `write_first` writes further pages of this generation. A power cut
+    /// before its publication takes them back, and frees what they allocated.
+    pub(crate) fn persist_checkpoint_with(
+        &self,
+        runtime_snapshots_durable: bool,
+        prepared: Option<&PreparedPrimary>,
+        deferral: super::checkpoint_delta::ReaderDeferral,
+        repack_collection: Option<&str>,
+        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+        write_first: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let scope = match repack_collection {
             None => RepackScope::None,
             Some("*") => RepackScope::All,
@@ -3717,6 +3769,7 @@ impl UnifiedStore {
             scope,
             row_blocks,
             true,
+            Box::new(write_first),
         )
     }
 
@@ -3733,6 +3786,7 @@ impl UnifiedStore {
             RepackScope::None,
             &HashMap::new(),
             false,
+            Box::new(|| Ok(())),
         )
     }
 
@@ -3744,6 +3798,7 @@ impl UnifiedStore {
         repack_scope: RepackScope<'_>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
         truncate_wal: bool,
+        write_first: Box<dyn FnOnce() -> Result<(), StoreError> + '_>,
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
@@ -3878,6 +3933,7 @@ impl UnifiedStore {
         } else {
             None
         };
+        write_first()?;
 
         let wal_sync_ms = phase();
         let (visibility_revision, excluded, untracked_visibility_revision) =
@@ -4872,7 +4928,7 @@ mod checkpoint_open_reads;
 
 #[cfg(test)]
 #[path = "checkpoint_overlap_test.rs"]
-mod checkpoint_overlap;
+pub(super) mod checkpoint_overlap;
 
 #[cfg(test)]
 mod checkpoint_work_tests {

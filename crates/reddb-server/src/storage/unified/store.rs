@@ -490,8 +490,9 @@ pub struct UnifiedStore {
     /// and zero retired/deferred pages; cleared by any subsequent non-compact
     /// checkpoint or reopen so repeat no-op `VACUUM FULL` calls return early.
     full_compact_clean: std::sync::atomic::AtomicBool,
-    /// Detached artifact pages stay unavailable until native metadata is durable.
-    detached_native_blob_pages: parking_lot::Mutex<std::collections::BTreeSet<u32>>,
+    /// The header of a publication in progress. It names pages that a power cut
+    /// takes back, so it reaches the disk together with the catalog.
+    next_physical_header: parking_lot::Mutex<Option<PhysicalFileHeader>>,
     /// Logical store WAL / grouped durability coordinator for paged mode.
     commit: Option<Arc<StoreCommitCoordinator>>,
     /// WAL-replayed `VectorInsert` records, captured at open time and
