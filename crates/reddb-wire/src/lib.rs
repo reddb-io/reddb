@@ -39,7 +39,7 @@ pub use conn_string::{
     DEFAULT_PORT_GRPC, DEFAULT_PORT_GRPCS, DEFAULT_PORT_RED, DEFAULT_PORT_WS, DEFAULT_PORT_WSS,
     SUPPORTED_SCHEMES,
 };
-pub use grpc_address::grpc_endpoint;
+pub use grpc_address::{grpc_endpoint, grpc_max_message_bytes};
 pub use knowledge::*;
 pub use moved::{
     build_moved_redirect_frame, decode_moved_redirect, encode_moved_redirect, MovedRedirect,

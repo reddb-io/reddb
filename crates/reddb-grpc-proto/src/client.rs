@@ -1,6 +1,7 @@
 use std::error::Error;
 
 use reddb_wire::auth::{bearer_authorization_value, login_payload_json, AUTHORIZATION_HEADER};
+use reddb_wire::grpc_max_message_bytes;
 use tonic::transport::Channel;
 use tonic::Request;
 
@@ -34,19 +35,15 @@ impl RedDBClient {
             .tcp_nodelay(true)
             .connect()
             .await?;
-        let inner = RedDbClient::new(channel);
-        Ok(Self {
-            inner,
-            token,
-            addr: endpoint,
-        })
+        Ok(Self::from_channel(endpoint, token, channel))
     }
 
     /// Build on a caller-configured channel without enabling TLS in the
     /// generated-protocol crate's otherwise transport-neutral feature set.
     pub fn from_channel(addr: String, token: Option<String>, channel: Channel) -> Self {
         Self {
-            inner: RedDbClient::new(channel),
+            // The library's own limit is 4 MiB, less than a server sends.
+            inner: RedDbClient::new(channel).max_decoding_message_size(grpc_max_message_bytes()),
             token,
             addr,
         }
