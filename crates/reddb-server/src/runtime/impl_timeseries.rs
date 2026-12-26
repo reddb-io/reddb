@@ -1030,9 +1030,13 @@ impl TimeseriesBatchInterner {
             return Ok(existing_id);
         }
 
-        let ceiling = *cache
-            .ceiling
-            .get_or_insert_with(|| timeseries_max_series_per_collection(store, collection));
+        let ceiling = match cache.ceiling {
+            Some(ceiling) => ceiling,
+            None => {
+                let ceiling = timeseries_max_series_per_collection(store, collection)?;
+                *cache.ceiling.insert(ceiling)
+            }
+        };
         if cache.count >= ceiling {
             return Err(RedDBError::Query(format!(
                 "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
@@ -1196,7 +1200,7 @@ pub(crate) fn intern_timeseries_series(
         }
     };
 
-    let ceiling = timeseries_max_series_per_collection(store, collection);
+    let ceiling = timeseries_max_series_per_collection(store, collection)?;
     if current_count >= ceiling {
         return Err(RedDBError::Query(format!(
             "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
@@ -1529,36 +1533,27 @@ fn row_u64(row: &crate::storage::RowData, field: &str) -> Option<u64> {
     }
 }
 
+/// Read as a setting and not from the rows in memory: a save moves the rows of
+/// the settings out of them.
 fn timeseries_max_series_per_collection(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
-) -> usize {
-    let collection_key = format!("storage.time_series.collections.{collection}.max_series");
-    latest_usize_config(store, &collection_key)
-        .or_else(|| latest_usize_config(store, TIMESERIES_MAX_SERIES_GLOBAL_CONFIG))
-        .unwrap_or(DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION)
-}
-
-fn latest_usize_config(store: &crate::storage::unified::UnifiedStore, key: &str) -> Option<usize> {
-    let manager = store.get_collection("red.config")?;
-    let mut newest: Option<(u64, usize)> = None;
-    manager.for_each_entity(|entity| {
-        let Some(row) = entity.data.as_row() else {
-            return true;
-        };
-        if !row_text(row, "key").is_some_and(|value| value.eq_ignore_ascii_case(key)) {
-            return true;
+) -> RedDBResult<usize> {
+    let own = format!("storage.time_series.collections.{collection}.max_series");
+    let keys = [
+        own.as_str(),
+        &own.to_ascii_lowercase(),
+        TIMESERIES_MAX_SERIES_GLOBAL_CONFIG,
+    ];
+    for key in keys {
+        let value = store
+            .try_get_config(key)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if let Some(limit) = value.as_ref().and_then(value_as_usize) {
+            return Ok(limit);
         }
-        let Some(value) = row.get_field("value").and_then(value_as_usize) else {
-            return true;
-        };
-        let id = entity.id.raw();
-        if newest.is_none_or(|(best_id, _)| id >= best_id) {
-            newest = Some((id, value));
-        }
-        true
-    });
-    newest.map(|(_, value)| value)
+    }
+    Ok(DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION)
 }
 
 fn value_as_usize(value: &Value) -> Option<usize> {

@@ -1599,7 +1599,7 @@ impl LogicalChangeApplier {
             ));
         }
         // Range copies transport native series tags inline. Rebuild the local
-        // dictionary and its tag index in the same WAL capture as the point.
+        // dictionary in the same WAL capture as the point.
         if record.range_id.is_some() && record.entity_kind != RANGE_METRICS_KIND {
             if let Some(crate::storage::EntityData::TimeSeries(point)) =
                 incoming.as_mut().map(|entity| &mut entity.data)

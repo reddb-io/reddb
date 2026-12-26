@@ -326,6 +326,42 @@ mod tests {
         check(&ask(&runtime, &dashboard("seen")).0, 3_000, "s");
     }
 
+    /// The limit and the series are both saved, and then only on disk.
+    #[test]
+    fn the_limit_of_series_stays_after_a_save() {
+        for key in [
+            "storage.time_series.max_series_per_collection",
+            "storage.time_series.collections.seen.max_series",
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let mut runtime = open(&directory, true);
+            exec(&runtime, "CREATE TIMESERIES seen");
+            exec(&runtime, &format!("SET CONFIG {key} = 2"));
+            add(&runtime, "seen", 0..10, "s");
+            for state in ["new", "saved", "opened again"] {
+                match state {
+                    "saved" => runtime.checkpoint().expect("checkpoint"),
+                    "opened again" => {
+                        drop(runtime);
+                        runtime = open(&directory, true);
+                    }
+                    _ => {}
+                }
+                let time = START + 10_000_000_000;
+                let third = format!(
+                    r#"INSERT INTO seen (metric, value, tags, timestamp)
+                       VALUES ('people', 1, {{"session_id":"third"}}, {time})"#
+                );
+                let error = runtime.execute_query(&third).expect_err(state);
+                assert!(error.to_string().contains("ceiling of 2"), "{key}: {error}");
+                // Sets of tags that exist already are welcome.
+                add(&runtime, "seen", 0..10, "s");
+            }
+            exec(&runtime, &format!("SET CONFIG {key} = 3"));
+            add(&runtime, "seen", 10..15, "s");
+        }
+    }
+
     #[test]
     fn a_table_made_again_does_not_show_the_old_tags() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
