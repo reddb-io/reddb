@@ -28,6 +28,7 @@ use crate::runtime::record_search::set_source_collection;
 use crate::storage::query::planner::{CanonicalLogicalNode, CanonicalPlanner};
 use crate::storage::unified::hash_index::HashCandidates;
 use reddb_rql::ast::TableSource;
+use reddb_rql::schema_expression::SchemaExpression;
 use reddb_rql::sql_lowering::effective_table_projections;
 use reddb_types::{CanonicalKey, DataType};
 use std::collections::BTreeMap;
@@ -187,7 +188,8 @@ impl<'a> Side<'a> {
             .declared_columns
             .iter()
             .find(|declared| declared.name == column)?;
-        if ROW_COLUMNS.contains(&column) {
+        let is_virtual = |expression: &SchemaExpression| expression.is_virtual();
+        if ROW_COLUMNS.contains(&column) || declared.generated.as_ref().is_some_and(is_virtual) {
             return None;
         }
         match reddb_types::knowledge::resolve_type_name(&declared.data_type)? {

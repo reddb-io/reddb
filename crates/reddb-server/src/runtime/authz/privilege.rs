@@ -5,6 +5,7 @@
 use super::super::execution_context::{
     caller_account, current_auth_identity, current_auth_principal, current_tenant, StatementCaller,
 };
+use super::super::spatial_read::spatial_target;
 use super::super::*;
 use super::policy_columns::*;
 
@@ -2405,6 +2406,21 @@ impl RedDBRuntime {
             }
             QueryExpr::SearchCommand(cmd) => {
                 use reddb_rql::ast::SearchCommand;
+                if let Some((collection, column)) = spatial_target(cmd) {
+                    // The search asks again. Here it also refuses the plan.
+                    self.check_spatial_search(collection, column)
+                        .map_err(gate_reason)?;
+                    return match auth_store.iam_authorization_enabled() {
+                        true => Ok(()),
+                        false => auth_store
+                            .check_grant(
+                                &ctx,
+                                Action::Select,
+                                &Resource::table_from_name(collection),
+                            )
+                            .map_err(|error| error.to_string()),
+                    };
+                }
                 if auth_store.iam_authorization_enabled() {
                     // `SEARCH SIMILAR [..] COLLECTION <c>` and `SEARCH
                     // HYBRID ... COLLECTION <c>` are the same UI
