@@ -3022,14 +3022,17 @@ mod tests {
         format!("INSERT INTO t (id, n) VALUES {}", rows.join(", "))
     }
 
-    /// Two servers with the same 400 rows. The second one follows the first.
+    /// A primary and its replica, with the same 400 rows.
     fn two_servers(directory: &Path) -> (RedDBRuntime, RedDBRuntime) {
-        let open_one = |name: &str| {
-            let options = small(&directory.join(name), ReplicationConfig::primary())
-                .with_replica_loop_enabled(false);
+        let open_one = |name: &str, replication: ReplicationConfig| {
+            let options =
+                small(&directory.join(name), replication).with_replica_loop_enabled(false);
             open_with(options).0
         };
-        let (first, second) = (open_one("first.rdb"), open_one("second.rdb"));
+        let first = open_one("first.rdb", ReplicationConfig::primary());
+        // An empty replica asks its primary for a copy when it starts.
+        drop(open_one("second.rdb", ReplicationConfig::standalone()));
+        let second = open_one("second.rdb", ReplicationConfig::replica("127.0.0.1:1"));
         for sql in [
             "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)".to_string(),
             some_rows(0, 400, 0),
@@ -3038,6 +3041,19 @@ mod tests {
         }
         follow(&first, &second, &LogicalChangeApplier::new(0));
         (first, second)
+    }
+
+    /// The replica `second` becomes the primary. Returns the position in the log
+    /// from which `first` has to follow it.
+    fn change_roles(first: &RedDBRuntime, second: &RedDBRuntime, term: u64) -> u64 {
+        let applied = first.primary_logical_head_lsn();
+        first
+            .demote_to_replica_in_process("127.0.0.1:1".into(), term)
+            .expect("becomes a replica");
+        second
+            .promote_to_primary_in_process("second", term, applied)
+            .expect("becomes the primary");
+        second.primary_logical_head_lsn()
     }
 
     /// The rows by a walk, and some of them by the key.
@@ -3095,11 +3111,7 @@ mod tests {
                             client("ROLLBACK").expect("ROLLBACK before the change of role");
                         }
                     }
-                    first
-                        .demote_to_replica_in_process("127.0.0.1:1".into(), 5)
-                        .expect("becomes a replica");
-
-                    let position = second.primary_logical_head_lsn();
+                    let position = change_roles(&first, &second, 5);
                     let update = "UPDATE t SET n = 2 WHERE id >= 200".to_string();
                     let changes = match change {
                         "INSERT" => vec![some_rows(1_000, 1_100, 2)],
@@ -3140,14 +3152,7 @@ mod tests {
                     }
 
                     // The first server is the primary again.
-                    let applied = second.primary_logical_head_lsn();
-                    first
-                        .promote_to_primary_in_process("first", 6, applied)
-                        .expect("becomes the primary again");
-                    second
-                        .demote_to_replica_in_process("127.0.0.1:1".into(), 6)
-                        .expect("follows again");
-                    let position = first.primary_logical_head_lsn();
+                    let position = change_roles(&second, &first, 6);
                     if open && end == "never" {
                         client("ROLLBACK").expect("ROLLBACK as a primary again");
                     }
@@ -3279,14 +3284,11 @@ mod tests {
         follow(&first, &second, &LogicalChangeApplier::new(position));
         run_as(&first, FORMER_CLIENT, "BEGIN").expect("BEGIN");
         run_as(&first, FORMER_CLIENT, &some_rows(5_000, 5_300, 1)).expect("rows");
-        first
-            .demote_to_replica_in_process("127.0.0.1:1".into(), 5)
-            .expect("becomes a replica");
-        let position = second.primary_logical_head_lsn();
+        let position = change_roles(&first, &second, 5);
         for n in 0..20 {
             for sql in [
                 format!("INSERT INTO pairs KV (key, value) VALUES ('k{n}', {n})"),
-                format!("INSERT INTO docs DOCUMENT (body) VALUES ('{{\"n\": {n}}}')"),
+                format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"n": {n}}})"#),
                 format!("INSERT INTO net NODE (label, node_type) VALUES ('n{n}', 'x')"),
                 format!("INSERT INTO emb VECTOR (embedding, content) VALUES ([1, {n}], 'c{n}')"),
             ] {
