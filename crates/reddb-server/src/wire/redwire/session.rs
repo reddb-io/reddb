@@ -1082,8 +1082,8 @@ fn can_run_redwire_inline_for_runtime(runtime: &RedDBRuntime) -> bool {
     runtime.cluster_coordinator().is_none() && runtime.primary_replication().is_none()
 }
 
-/// Tests use the loop with a task for each direction unless they ask for the
-/// direct one.
+// Tests use the loop with a task for each direction unless they ask for the
+// direct one.
 #[cfg(test)]
 tokio::task_local! { pub(crate) static DIRECT_LOOP: bool; }
 
