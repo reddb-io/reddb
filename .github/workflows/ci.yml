@@ -49,10 +49,10 @@ jobs:
         run: |
           set -euo pipefail
           cp .github/rights/trace.bt slow/; cd slow
-          sudo timeout -s INT 12 bpftrace -q trace.bt "$DEVICE_NUMBER" > try.txt 2> try.err &
-          sleep 6
           python3 - <<'E'
-          import os, statistics, time
+          import os, statistics, subprocess, time
+          tracer = subprocess.Popen(["sudo", "bpftrace", "-q", "trace.bt", os.environ["DEVICE_NUMBER"], str(os.getpid())], stdout=open("try.txt", "w"), stderr=open("try.err", "w"))
+          time.sleep(5)
           for flags, word in ((0, "write and fdatasync"), (os.O_DSYNC, "O_DSYNC")):
               f = os.open("tried", os.O_CREAT | os.O_WRONLY | flags)
               took = []
@@ -64,10 +64,14 @@ jobs:
                   took.append((time.perf_counter() - began) * 1000)
               print("FLUSH", word, "median", round(statistics.median(took[10:]), 2), "ms")
               assert 9 < statistics.median(took[10:]) < 25
+          tracer.wait(40)
+          error, seen = open("try.err").read(), open("try.txt").read().splitlines()
+          print("TRACER", tracer.returncode, error[:1500], error[-1500:] if len(error) > 1500 else "", len(seen), "lines", seen[:6])
+          inode = str(os.stat("tried").st_ino)
+          assert sum(l.startswith("S ") and l.split()[3] == inode for l in seen) >= 80, "it does not see the flushes"
+          # The flushes decide. Without the writes only the lines about their size and order are missing.
+          print("WRITES SEEN", sum(l.startswith("W ") and l.split()[3] == "4096" for l in seen), "of 80;", [l for l in seen if l[:2] not in ("S ", "E ")][:12], "process", os.getpid())
           E
-          wait || true
-          head -c 600 try.err; grep -c "^S .* tried" try.txt; head -6 try.txt
-          test "$(grep -c '^S .* tried' try.txt)" -ge 80
       - name: The count
         run: |
           set -euo pipefail

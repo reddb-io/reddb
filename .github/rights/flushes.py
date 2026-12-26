@@ -88,22 +88,42 @@ def middle(values, part=.5):
     return values[min(len(values) - 1, int(len(values) * part))] if values else 0
 
 
-def flushes(text, writes, seconds, title):
-    """Lines of the kernel: S ns thread file, E ns thread, W ns thread bytes flags file."""
+def names(process):
+    """The files of the server by inode and by descriptor, without a socket."""
+    inodes, descriptors = {}, {}
+    for folder, _, files in os.walk(WORK):
+        for file in files:
+            try:
+                inodes[str(os.stat(os.path.join(folder, file)).st_ino)] = file
+            except OSError:
+                pass
+    for fd in os.listdir(f"/proc/{process.pid}/fd"):
+        try:
+            target = os.readlink(f"/proc/{process.pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith(WORK) and not target.endswith("/log"):
+            descriptors[fd] = os.path.basename(target)
+    return inodes, descriptors
+
+
+def flushes(text, writes, seconds, title, inodes, descriptors):
+    """Lines of the kernel: S ns thread inode, E ns thread, W ns thread bytes descriptor."""
     open_, done, wrote = {}, collections.defaultdict(list), collections.defaultdict(list)
     order, spans = [], collections.defaultdict(list)
     for line in text.splitlines():
         p = line.split(None, 5)
         if len(p) > 3 and p[0] == "S":
-            open_[p[2]] = (int(p[1]), p[3])
-            order.append("flush " + p[3])
+            name = inodes.get(p[3], "inode " + p[3])
+            open_[p[2]] = (int(p[1]), name)
+            order.append("flush " + name)
         elif len(p) > 2 and p[0] == "E" and p[2] in open_:
             began, name = open_.pop(p[2])
             done[name].append((int(p[1]) - began) / 1e6)
             spans[name].append((began, int(p[1])))
-        elif len(p) > 5 and p[0] == "W":
-            wrote[p[5]].append(int(p[3]))
-            order.append("write " + p[5])
+        elif len(p) > 4 and p[0] == "W" and p[4] in descriptors:
+            wrote[descriptors[p[4]]].append(int(p[3]))
+            order.append("write " + descriptors[p[4]])
     for name, took in sorted(done.items(), key=lambda x: -len(x[1]))[:6]:
         near = sorted(spans[name])
         gaps = [(b[0] - a[1]) / 1e6 for a, b in zip(near, near[1:])]
@@ -132,7 +152,7 @@ def case(process, title, kind, connections, whole=False):
     tracer = None
     if TRACE:
         # It needs a second to attach and stops by itself, so its part is counted by its own clock.
-        tracer = subprocess.Popen(["sudo", "bpftrace", "-q", "trace.bt", os.environ["DEVICE_NUMBER"]], stdout=open("trace.txt", "w"), stderr=open("trace.err", "w"))
+        tracer = subprocess.Popen(["sudo", "bpftrace", "-q", "trace.bt", os.environ["DEVICE_NUMBER"], str(process.pid)], stdout=open("trace.txt", "w"), stderr=open("trace.err", "w"))
     counts = [before] + [second() for _ in range(SECONDS)]
     used, device = cpu(process) - used, flushed() - device
     times, spent = (b - a for a, b in zip(waited, door()))
@@ -151,12 +171,13 @@ def case(process, title, kind, connections, whole=False):
             subprocess.run(["sudo", "pkill", "bpftrace"])
             tracer.wait(30)
         text = open("trace.txt", errors="replace").read()
+        text = "\n".join(sorted((l for l in text.splitlines() if l[:2] in ("S ", "E ", "W ")), key=lambda l: int(l.split()[1])))
         times = [int(l.split()[1]) for l in text.splitlines() if l[:2] in ("S ", "E ", "W ")]
         if len(times) < 10:
             raise SystemExit("NO TRACE " + open("trace.err").read()[:1500])
         seconds = (max(times) - min(times)) / 1e9
         part = {"50,0": .5}.get(kind, 1)
-        flushes(text, speed * seconds * part, seconds, title)
+        flushes(text, speed * seconds * part, seconds, title, *names(process))
     sys.stdout.flush()
     time.sleep(1)
 
@@ -164,7 +185,10 @@ def case(process, title, kind, connections, whole=False):
 def server(role, slots, window, cases):
     name = f"{role}, {slots or 'usual'} slots" + (f", window {window}" if window else "")
     process = start(role, slots, window)
-    print("SERVER", name, flush=True)
+    limit = [l.split()[1] for l in http("/metrics").splitlines() if l.startswith("reddb_execution_active_limit ")]
+    print("SERVER", name, "| places in use", limit, flush=True)
+    if slots and limit != [str(slots)]:
+        raise SystemExit("the setting has no effect")
     for kind, connections, whole in cases:
         word = {"100,0": "UPDATE", "0,100": "INSERT", "50,0": "UPDATE half, reads half"}[kind]
         case(process, f"{name} | {word}{' in BEGIN' if whole else ''} | {connections}", kind, connections, whole)
