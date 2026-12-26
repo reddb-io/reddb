@@ -2257,6 +2257,8 @@ mod locked_rows_tests;
 mod row_reservation;
 #[cfg(test)]
 mod rows_after_begin_tests;
+#[cfg(test)]
+mod rows_on_disk_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
 #[cfg(not(target_family = "wasm"))]
