@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use super::write_gate::WriteKind;
 use super::RedDBRuntime;
 use crate::api::RedDBResult;
-use crate::storage::unified::store::disk_room::{NoRoom, RoomUse};
+use crate::storage::unified::store::disk_room::{NoRoom, RoomUse, WORTH_A_SAVE};
 use crate::storage::UnifiedStore;
 
 /// A save that made too little room is not repeated by each statement.
@@ -18,8 +18,9 @@ const BETWEEN_SAVES: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct RoomOnDisk {
-    /// When the last save for room ended. Held during a save.
-    last_save: Mutex<Option<Instant>>,
+    /// When the last save for room ended, and how long it left the log. Held
+    /// during a save.
+    last_save: Mutex<Option<(Instant, u64)>>,
     /// The last save for room failed, for example because it has to copy a
     /// table that doesn't fit.
     save_failed: AtomicBool,
@@ -29,12 +30,10 @@ impl RedDBRuntime {
     pub(super) fn check_room_on_disk(&self, kind: WriteKind) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let room_use = kind.room_use();
-        let mut answer = store.check_disk_room(room_use);
-        if answer.is_err() && store.a_save_makes_disk_room(room_use) {
+        if store.wants_a_save_for_room(room_use) && store.a_save_makes_disk_room(room_use) {
             self.save_for_room(&store, room_use);
-            answer = store.check_disk_room(room_use);
         }
-        match answer {
+        match store.check_disk_room(room_use) {
             Ok(()) => {
                 if room_use == RoomUse::Takes && store.set_refusing_for_disk_room(false) {
                     tracing::info!("the disk has room again; writes go on");
@@ -109,9 +108,10 @@ impl RedDBRuntime {
     fn save_for_room_once(&self, room_use: RoomUse) {
         let mut last = self.inner.room_on_disk.last_save.lock();
         let store = self.inner.db.snapshot().store();
-        if last.is_some_and(|ended| ended.elapsed() < BETWEEN_SAVES)
-            || store.check_disk_room(room_use).is_ok()
-        {
+        let too_soon = last.is_some_and(|(ended, log)| {
+            ended.elapsed() < BETWEEN_SAVES && store.wal_bytes() < log + WORTH_A_SAVE
+        });
+        if too_soon || !store.wants_a_save_for_room(room_use) {
             return;
         }
         let saved = self.checkpoint_local();
@@ -121,7 +121,7 @@ impl RedDBRuntime {
             tracing::warn!(%error, "a save that makes room on the disk failed");
         }
         store.look_at_the_disk_again();
-        *last = Some(Instant::now());
+        *last = Some((Instant::now(), store.wal_bytes()));
     }
 }
 
@@ -502,14 +502,27 @@ mod tests {
         runtime.checkpoint().expect("saved");
         run("DROP TABLE old");
         runtime.checkpoint().expect("saved");
+        let is_saved = |before: u64| {
+            let after = store.wal_bytes();
+            assert!(before > 6 * MB && after < MB, "{before} then {after}");
+        };
         fill("t");
         let before = store.wal_bytes();
-        assert!(before > 6 * MB, "{before}");
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2 - 1));
         // The free space of the test stays as it is, so the answer does too.
         refused(&runtime, "DELETE FROM t WHERE id = 1");
-        let after = store.wal_bytes();
-        assert!(after < MB, "{before} then {after}");
+        is_saved(before);
+
+        // Not only at the limit, where a `DELETE` of many rows has no room any
+        // more. The log is long again, so it doesn't matter that the last save
+        // was just now.
+        store.set_free_disk_for_test(None);
+        run("CREATE TABLE more (id INTEGER, v TEXT)");
+        fill("more");
+        let before = store.wal_bytes();
+        store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2 + 4 * MB));
+        run("DELETE FROM t WHERE id = 1");
+        is_saved(before);
     }
 
     /// The log would need the room that is left. A save gives it back, also

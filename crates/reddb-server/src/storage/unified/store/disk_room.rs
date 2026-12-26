@@ -47,6 +47,8 @@ const RESERVE_PART_OF_DISK: u64 = 10;
 /// further log file does the same.
 const LOG_AHEAD: u64 = 8 << 20;
 const SMALL_WRITE: u64 = 64 << 10;
+/// So much of the log is one of its steps, which a save gives back.
+pub(crate) const WORTH_A_SAVE: u64 = 4 << 20;
 /// The largest amount of records that a primary has not written yet for its
 /// replicas.
 const REPLICAS_BEHIND: u64 = 16 << 20;
@@ -300,6 +302,19 @@ impl UnifiedStore {
             && refusing.swap(refuse, Ordering::AcqRel) != refuse
     }
 
+    /// Whether a save should make room before such a statement begins.
+    ///
+    /// A `DELETE` of many rows needs more than the lower limit, which shows only
+    /// on its way to the log, too late for a save. So the save comes a little
+    /// earlier.
+    pub(crate) fn wants_a_save_for_room(&self, room_use: RoomUse) -> bool {
+        self.check_disk_room(room_use).is_err()
+            || room_use == RoomUse::Frees
+                && self.disk_room().is_some_and(|seen| {
+                    seen.free < seen.reserve / 8 * 5 && seen.log >= WORTH_A_SAVE
+                })
+    }
+
     /// The free space that a statement needs to begin.
     fn to_begin(&self, seen: Seen) -> u64 {
         self.limit(seen)
@@ -366,18 +381,34 @@ impl UnifiedStore {
         if self.whole_file_fits_again(seen) {
             return Ok(());
         }
-        let names = self.list_collections();
-        let copied = names.iter().filter(|name| {
-            is_copied(name.as_str()).unwrap_or_else(|| self.next_save_copies(name.as_str()))
-        });
-        let copies = copied
-            .filter_map(|name| {
-                let manager = self.get_collection(name)?;
-                let table = self.btree_indices.read().get(name).cloned()?;
-                Some(self.bytes_of_a_copy(name, &manager, table))
-            })
-            .sum();
-        seen.has_for_copies(copies)
+        let mut copies = Vec::new();
+        for name in self.list_collections() {
+            let reason = match is_copied(&name) {
+                Some(false) => None,
+                Some(true) => Some("it was asked for"),
+                None => self.why_next_save_copies(&name),
+            };
+            let table = self.btree_indices.read().get(&name).cloned();
+            if let (Some(reason), Some(manager), Some(table)) =
+                (reason, self.get_collection(&name), table)
+            {
+                let bytes = self.bytes_of_a_copy(&name, &manager, table);
+                copies.push((name, reason, bytes));
+            }
+        }
+        let answer = seen.has_for_copies(copies.iter().map(|(.., bytes)| bytes).sum());
+        if answer.is_err() {
+            for (collection, reason, bytes) in copies {
+                tracing::warn!(
+                    collection,
+                    reason,
+                    megabytes = bytes >> 20,
+                    free_pages_megabytes = seen.pages >> 20,
+                    "the disk has no room for a save, which writes this collection again"
+                );
+            }
+        }
+        answer
     }
 
     /// Whether the disk has room for another copy of `collection` now. `table`
@@ -406,14 +437,12 @@ impl UnifiedStore {
         })
     }
 
-    /// Whether the next save writes all of `collection` again, because more
-    /// rows changed than it can write one by one.
-    fn next_save_copies(&self, collection: &str) -> bool {
-        let Some(manager) = self.get_collection(collection) else {
-            return false;
-        };
+    /// Why the next save writes all of `collection` again, if it does. Mostly
+    /// because more rows changed than it can write one by one.
+    fn why_next_save_copies(&self, collection: &str) -> Option<&'static str> {
+        let manager = self.get_collection(collection)?;
         if manager.checkpoint_revisions().is_empty() {
-            return false;
+            return None;
         }
         let changed = {
             let versions = self.checkpoint_versions.read();
@@ -422,9 +451,11 @@ impl UnifiedStore {
                 .map_or(&[][..], |version| version.segments.as_slice());
             manager.checkpoint_mutations_since(before)
         };
-        changed.is_none_or(|rows| {
-            !rows.is_empty() && self.delta_not_ready(collection, &manager, &rows).is_some()
-        })
+        match changed {
+            None => Some("too many rows changed since the last save"),
+            Some(rows) if rows.is_empty() => None,
+            Some(rows) => self.delta_not_ready(collection, &manager, &rows),
+        }
     }
 
     /// About how long a new copy of `collection` and its indexes is: as long as
