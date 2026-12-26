@@ -10,24 +10,6 @@ pub(super) fn parse_json_value(
         .map_err(|err| RdbFileError::InvalidOperation(format!("invalid {label}: {err}")))
 }
 
-pub(super) fn parse_json_fragment(
-    label: &'static str,
-    json: &str,
-) -> RdbFileResult<serde_json::Value> {
-    parse_json_value(json, label)
-}
-
-pub(super) fn parse_json_fragment_array(
-    label: &'static str,
-    fragments: &[String],
-) -> RdbFileResult<serde_json::Value> {
-    fragments
-        .iter()
-        .map(|fragment| parse_json_fragment(label, fragment))
-        .collect::<RdbFileResult<Vec<_>>>()
-        .map(serde_json::Value::Array)
-}
-
 pub(super) fn expect_object<'a>(
     value: &'a serde_json::Value,
     context: &'static str,
