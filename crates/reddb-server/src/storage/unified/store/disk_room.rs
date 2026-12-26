@@ -80,10 +80,13 @@ pub(crate) enum RoomUse {
 }
 
 /// Too little room, in bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NoRoom {
     pub(crate) free: u64,
     pub(crate) needed: u64,
+    /// The tables that a save has to write again as a whole. Only for whoever
+    /// asked for the save.
+    pub(crate) copied: Vec<String>,
 }
 
 impl std::fmt::Display for NoRoom {
@@ -91,10 +94,20 @@ impl std::fmt::Display for NoRoom {
         let megabytes = |bytes: u64| bytes.div_ceil(1 << 20);
         write!(
             f,
-            "the disk is almost full: {} MB free, {} MB needed. Nothing was changed. Reads and \
-             DELETE still work, and writes go on by themselves when there is room",
+            "the disk is almost full: {} MB free, {} MB needed",
             self.free >> 20,
             megabytes(self.needed)
+        )?;
+        if !self.copied.is_empty() {
+            write!(
+                f,
+                ", because so many rows changed that this has to be written again as a whole: {}",
+                self.copied.join(", ")
+            )?;
+        }
+        f.write_str(
+            ". Nothing was changed. Reads and DELETE still work, and writes go on by themselves \
+             when there is room",
         )
     }
 }
@@ -349,7 +362,11 @@ impl UnifiedStore {
         };
         #[cfg(test)]
         if bytes > 0 && self.disk_room.refuse_rows_for_test.load(Ordering::Acquire) {
-            return Err(NoRoom { free: 0, needed: 1 });
+            return Err(NoRoom {
+                free: 0,
+                needed: 1,
+                copied: Vec::new(),
+            });
         }
         let all = &self.disk_room.taken;
         let before = all.fetch_add(bytes, Ordering::AcqRel);
@@ -367,10 +384,13 @@ impl UnifiedStore {
 
     /// Whether a save may begin. It uses the room that statements leave alone.
     ///
-    /// `is_copied` answers for a table whether this save writes all of it again,
-    /// `None` if that depends on its changes.
+    /// A save that may leave tables for later writes the others, also when one
+    /// has to be written again as a whole and doesn't fit. `is_copied` answers
+    /// for a table whether this save does that, `None` if it depends on its
+    /// changes.
     pub(crate) fn check_disk_room_for_save(
         &self,
+        deferral: super::checkpoint_delta::ReaderDeferral,
         is_copied: impl Fn(&str) -> Option<bool>,
     ) -> Result<(), NoRoom> {
         self.look_at_the_disk_again();
@@ -378,7 +398,9 @@ impl UnifiedStore {
             return Ok(());
         };
         seen.has((seen.reserve / 8).max(seen.save()))?;
-        if self.whole_file_fits_again(seen) {
+        if deferral == super::checkpoint_delta::ReaderDeferral::Allowed
+            || self.whole_file_fits_again(seen)
+        {
             return Ok(());
         }
         let mut copies = Vec::new();
@@ -397,7 +419,7 @@ impl UnifiedStore {
             }
         }
         let answer = seen.has_for_copies(copies.iter().map(|(.., bytes)| bytes).sum());
-        if answer.is_err() {
+        answer.map_err(|mut no_room| {
             for (collection, reason, bytes) in copies {
                 tracing::warn!(
                     collection,
@@ -406,9 +428,10 @@ impl UnifiedStore {
                     free_pages_megabytes = seen.pages >> 20,
                     "the disk has no room for a save, which writes this collection again"
                 );
+                no_room.copied.push(collection);
             }
-        }
-        answer
+            no_room
+        })
     }
 
     /// Whether the disk has room for another copy of `collection` now. `table`
@@ -535,6 +558,7 @@ impl Seen {
         Err(NoRoom {
             free: self.free,
             needed,
+            copied: Vec::new(),
         })
     }
 }

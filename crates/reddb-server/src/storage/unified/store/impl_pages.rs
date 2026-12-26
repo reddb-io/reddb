@@ -3654,7 +3654,7 @@ impl UnifiedStore {
         // the middle of the replay keeps the log, so the next start repeats it,
         // and without a start nobody could delete anything.
         if truncate_wal {
-            self.check_disk_room_for_save(|name| match repack_scope {
+            self.check_disk_room_for_save(deferral, |name| match repack_scope {
                 RepackScope::All => Some(true),
                 RepackScope::Collection(target) if target == name => Some(true),
                 // Its copy is on the disk already.

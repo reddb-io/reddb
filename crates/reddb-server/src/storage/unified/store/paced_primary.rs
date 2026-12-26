@@ -1617,6 +1617,17 @@ impl UnifiedStore {
         // 16,384 changed-ID final cut window (`M-14` Stage 1).
         let mut prepared_collections = HashMap::with_capacity(candidates.len());
         for candidate in candidates {
+            // The checkpoint leaves it for later too, or it is refused.
+            let last = self
+                .btree_indices
+                .read()
+                .get(&candidate.collection)
+                .cloned();
+            if last.is_some_and(|last| {
+                !self.disk_has_room_for_copy(&candidate.collection, &candidate.manager, &last)
+            }) {
+                continue;
+            }
             if let Some(staged) = self.stage_candidate_off_lock(
                 pager,
                 candidate,

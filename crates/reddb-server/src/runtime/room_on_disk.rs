@@ -443,6 +443,8 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", &sql[..sql.len().min(60)]))
         };
         run("CREATE TABLE t (id INTEGER, v TEXT)");
+        run("CREATE TABLE other (id INTEGER)");
+        run("INSERT INTO other (id) VALUES (1), (2)");
         let text = long_text();
         for from in (0..ROWS).step_by(1_000) {
             let values: Vec<_> = (from..from + 1_000)
@@ -465,9 +467,18 @@ mod tests {
         run("DELETE FROM t WHERE id < 17000");
         assert!(store.wal_bytes() < 3 * MB, "{}", store.wal_bytes());
         let error = runtime.checkpoint().expect_err("no room").to_string();
-        assert!(error.contains("the disk is almost full"), "{error}");
+        assert!(error.contains("the disk is almost full: 3 MB"), "{error}");
+        assert!(error.contains("as a whole: t. "), "{error}");
         assert_eq!(store.write_failure(), None, "no restart is needed");
         assert_eq!(rows(&runtime).len() as i64, left);
+
+        // A save in the background writes the other tables.
+        run("DELETE FROM other WHERE id = 1");
+        let put_off = runtime.checkpoint_deferring_read_collections();
+        assert_eq!(put_off.expect("saved"), Some(vec!["t".to_string()]));
+        assert_eq!(store.write_failure(), None, "no restart is needed");
+        run("DELETE FROM t WHERE id = 17000");
+        let left = left - 1;
 
         store.set_free_disk_for_test(None);
         runtime.checkpoint().expect("saved");
