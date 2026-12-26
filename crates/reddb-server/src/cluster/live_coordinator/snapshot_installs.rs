@@ -81,6 +81,34 @@ impl SnapshotInstalls {
         }
     }
 
+    /// Closed since the start, with all rows that were there before it.
+    pub(super) fn is_unchecked(&self, collection: &str, range_id: u64) -> bool {
+        self.state
+            .read()
+            .unchecked
+            .contains(&(collection.into(), range_id))
+    }
+
+    /// Open a range that [`Self::begin_unchecked`] closed. That mark is only in
+    /// memory, so nothing has to be saved.
+    pub(super) fn open_unchecked(&self, collection: &str, range_id: u64) {
+        let _durable = self.durable_at.lock();
+        let mut state = self.state.write();
+        if !state.unchecked.remove(&(collection.into(), range_id)) {
+            return;
+        }
+        if let Some(ranges) = state.pending.get_mut(collection) {
+            ranges.remove(&range_id);
+            if ranges.is_empty() {
+                state.pending.remove(collection);
+            }
+        }
+        *state.generations.entry(collection.into()).or_default() += 1;
+        if state.pending.is_empty() {
+            self.all_finished.store(true, Ordering::Release);
+        }
+    }
+
     pub(super) fn begin(
         &self,
         path: Option<&Path>,

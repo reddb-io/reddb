@@ -567,6 +567,7 @@ fn retryable(err: &RedDBError) -> bool {
                     | MIRROR_QUORUM_UNAVAILABLE
                     | CLUSTER_NOT_READY
             ) || msg.contains("cluster owner lease expired")
+                || msg.starts_with(owner_start::RANGE_NOT_COMPARED)
                 || is_transient_epoch_transition_error(err)
         }
         _ => is_transient_epoch_transition_error(err),

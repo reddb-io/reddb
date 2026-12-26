@@ -261,6 +261,9 @@ impl Cluster {
                 .collect(),
         );
         cfg.default_commit_policy = CommitPolicy::Quorum;
+        if let ClusterCatalogEvent::EstablishCollection { ranges, .. } = &self.table {
+            cfg.replication_factor = ranges[0].replication_factor.into();
+        }
         cfg.failover_unreachable_ms = times.failover_ms;
         cfg.repair_after_ms = Some(times.failover_ms.min(600));
         let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
@@ -309,6 +312,11 @@ impl Cluster {
     /// Stop these nodes, all of them, and only then start them again.
     /// True if one of them could write before it heard from anybody.
     async fn restart(&mut self, nodes: &[usize]) -> bool {
+        self.stop_nodes(nodes).await;
+        self.start_stopped(nodes).await
+    }
+
+    async fn stop_nodes(&mut self, nodes: &[usize]) {
         for coord in &self.coords {
             coord.clear_mirror_shippers();
         }
@@ -342,6 +350,9 @@ impl Cluster {
                 link.reset();
             }
         }
+    }
+
+    async fn start_stopped(&mut self, nodes: &[usize]) -> bool {
         let mut has_lease = false;
         for &i in nodes {
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -355,6 +366,59 @@ impl Cluster {
             has_lease |= self.start_node(i, listener).await;
         }
         has_lease
+    }
+
+    /// The files of a stopped node.
+    fn files_of(&self, node: usize) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(self.dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with(NODES[node])
+            })
+            .collect()
+    }
+
+    /// Keep the disk of a stopped node as it is now.
+    fn save_disk(&self, node: usize) -> tempfile::TempDir {
+        let saved = tempfile::tempdir().unwrap();
+        for path in self.files_of(node) {
+            copy_all(&path, &saved.path().join(path.file_name().unwrap()));
+        }
+        saved
+    }
+
+    /// The stopped node gets the saved disk, or an empty one.
+    fn change_disk(&self, node: usize, saved: Option<&tempfile::TempDir>) {
+        for path in self.files_of(node) {
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        let Some(saved) = saved else {
+            return;
+        };
+        for entry in std::fs::read_dir(saved.path()).unwrap() {
+            let path = entry.unwrap().path();
+            copy_all(&path, &self.dir.path().join(path.file_name().unwrap()));
+        }
+    }
+
+    /// What a client at this node reads.
+    async fn read_at(&self, node: usize) -> RedDBResult<BTreeSet<i64>> {
+        let coord = Arc::clone(&self.coords[node]);
+        tokio::task::spawn_blocking(move || {
+            let sql = format!("SELECT id FROM {TABLE}");
+            let result = coord
+                .intercept_query(&sql, &[], None, 0, false)?
+                .ok_or_else(|| RedDBError::Query("the table is not known here yet".into()))?;
+            Ok(ids_of(&result))
+        })
+        .await
+        .unwrap()
     }
 
     /// A client at this node repeats its write until one is confirmed. The
@@ -397,17 +461,11 @@ impl Cluster {
 
     fn ids(&self, node: usize) -> BTreeSet<i64> {
         let _local = LocalExecGuard::enter();
-        self.runtimes[node]
-            .execute_query(&format!("SELECT id FROM {TABLE}"))
-            .unwrap()
-            .result
-            .records
-            .iter()
-            .map(|record| match record.get("id") {
-                Some(Value::Integer(id)) => *id,
-                other => panic!("unexpected id: {other:?}"),
-            })
-            .collect()
+        ids_of(
+            &self.runtimes[node]
+                .execute_query(&format!("SELECT id FROM {TABLE}"))
+                .unwrap(),
+        )
     }
 
     fn owner(&self) -> (String, u64) {
@@ -541,6 +599,26 @@ impl Cluster {
             rt.detach_cluster_coordinator();
             let _ = rt.graceful_shutdown(false);
         }
+    }
+}
+
+fn ids_of(result: &RuntimeQueryResult) -> BTreeSet<i64> {
+    let id = |record: &UnifiedRecord| match record.get("id") {
+        Some(Value::Integer(id)) => *id,
+        other => panic!("unexpected id: {other:?}"),
+    };
+    result.result.records.iter().map(id).collect()
+}
+
+fn copy_all(from: &std::path::Path, to: &std::path::Path) {
+    if from.is_dir() {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            copy_all(&path, &to.join(path.file_name().unwrap()));
+        }
+    } else {
+        std::fs::copy(from, to).unwrap();
     }
 }
 
@@ -760,7 +838,7 @@ async fn a_range_waits_for_a_copy_that_may_have_more() {
     // Its position on the disk is enough. It is the newest of both copies.
     let copy = n2.range_mirror_state(TABLE, 1);
     copy.state.lock().resume_epoch = Some(1);
-    let position = n2.unchecked_copies_proto().pop().unwrap();
+    let position = n2.copies_at_start_proto().0.pop().unwrap();
     assert_eq!((position.row_epoch, position.applied_lsn), (Some(1), 25));
     assert_eq!(cluster.ask_and_decide().await, 1, "with its position");
     assert!(!n2.range_install_incomplete(TABLE, 1));
@@ -792,7 +870,7 @@ async fn the_newest_copy_takes_over_after_its_restart() {
         cluster.servers[2].abort();
         cluster.heartbeats.hold();
         cluster.restart(&[1]).await;
-        let position = cluster.coords[1].unchecked_copies_proto().pop().unwrap();
+        let position = cluster.coords[1].copies_at_start_proto().0.pop().unwrap();
         assert_eq!((position.row_epoch, position.applied_lsn), (Some(1), 25));
 
         cluster.start_loops();
@@ -937,7 +1015,11 @@ async fn a_takeover_that_its_leader_left_open_is_finished() {
         catalog_version: 2,
         shard_key_mode: "hash".into(),
     }];
-    let payload = serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges { ranges }).unwrap();
+    let payload = serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges {
+        ranges,
+        starts: BTreeMap::new(),
+    })
+    .unwrap();
     leader
         .control_log()
         .append(
@@ -1020,7 +1102,11 @@ async fn an_owner_gets_no_lease_while_its_takeover_is_open() {
         catalog_version: 2,
         shard_key_mode: "hash".into(),
     }];
-    let payload = serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges { ranges }).unwrap();
+    let payload = serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges {
+        ranges,
+        starts: BTreeMap::new(),
+    })
+    .unwrap();
     let kind = DurableControlPlaneKind::OwnershipTransition;
     leader
         .control_log()
@@ -1547,4 +1633,255 @@ async fn a_healthy_owner_on_a_busy_machine_keeps_its_ranges() {
         .filter(|e| e.contains("lease expired"))
         .count();
     assert_eq!(without_lease, 0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Disk {
+    Kept,
+    /// From before the last confirmed writes.
+    Old,
+    Empty,
+}
+
+/// The owner stops and comes back after `away` with this disk. No read may
+/// miss a confirmed row, and no server may lose one.
+async fn the_owner_comes_back(disk: Disk, away: Duration) {
+    let mut bad = 0;
+    for round in 1..=rounds() {
+        let mut cluster = Cluster::start().await;
+        cluster.log_the_table().await;
+        let mut confirmed = BTreeSet::new();
+        for id in 1..=20 {
+            cluster.insert(id).await.unwrap();
+            confirmed.insert(id);
+        }
+        assert!(cluster.settle().await, "the first rows did not arrive");
+        let mut saved = None;
+        if disk == Disk::Old {
+            cluster.stop_nodes(&[2]).await;
+            saved = Some(cluster.save_disk(2));
+            cluster.start_stopped(&[2]).await;
+        }
+        cluster.start_loops();
+        let written = cluster.write_until_confirmed(2, 21, &mut confirmed).await;
+        assert!(written.is_some(), "the owner does not write");
+        for id in 101..=140 {
+            cluster.insert(id).await.unwrap();
+            confirmed.insert(id);
+        }
+        assert!(cluster.settle().await, "the last rows did not arrive");
+
+        cluster.stop_nodes(&[2]).await;
+        if disk != Disk::Kept {
+            cluster.change_disk(2, saved.as_ref());
+        }
+        tokio::time::sleep(away).await;
+        cluster.start_stopped(&[2]).await;
+        if disk == Disk::Empty {
+            // Not part of this test: the definition comes from the other nodes.
+            let _local = LocalExecGuard::enter();
+            cluster.runtimes[2]
+                .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
+                .unwrap();
+        }
+        let started = Instant::now();
+        cluster.sups[2].start_background_loop(&tokio::runtime::Handle::current());
+
+        let (mut short, mut open_ms) = (Vec::new(), [None; 3]);
+        while started.elapsed() < Duration::from_secs(60) && open_ms.contains(&None) {
+            for node in 0..3 {
+                let Ok(read) = cluster.read_at(node).await else {
+                    continue;
+                };
+                let missing = confirmed.difference(&read).count();
+                if missing > 0 {
+                    short.push((node, started.elapsed().as_millis(), missing));
+                }
+                open_ms[node].get_or_insert(started.elapsed().as_millis());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for first_id in [1_000, 2_000, 3_000] {
+            let written = cluster
+                .write_until_confirmed(0, first_id, &mut confirmed)
+                .await;
+            assert!(written.is_some(), "the range stays closed");
+        }
+        let write_ms = started.elapsed().as_millis();
+        let equal = cluster.settle().await;
+        let missing = cluster.missing(&confirmed);
+        println!(
+            "ROUND {round} owner_back disk={disk:?} away_ms={} read_ms={open_ms:?} \
+             write_ms={write_ms} owner={:?} equal={equal} short_reads={:?} missing={missing:?}",
+            away.as_millis(),
+            cluster.owner(),
+            short.first(),
+        );
+        if disk != Disk::Kept {
+            assert_ne!(cluster.owner().0, "n3", "it lacked rows");
+        }
+        bad +=
+            usize::from(!equal || !short.is_empty() || missing.iter().any(|ids| !ids.is_empty()));
+        cluster.stop().await;
+    }
+    println!(
+        "SUM owner_back disk={disk:?} away_ms={}: {bad} rounds lost rows",
+        away.as_millis()
+    );
+    assert_eq!(bad, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_that_comes_back_at_once_with_an_empty_disk_loses_no_row() {
+    the_owner_comes_back(Disk::Empty, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_that_comes_back_after_two_seconds_with_an_empty_disk_loses_no_row() {
+    the_owner_comes_back(Disk::Empty, Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_that_was_replaced_and_comes_back_with_an_empty_disk_loses_no_row() {
+    the_owner_comes_back(Disk::Empty, Duration::from_secs(10)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_that_comes_back_at_once_with_an_old_disk_loses_no_row() {
+    the_owner_comes_back(Disk::Old, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_that_comes_back_after_two_seconds_with_an_old_disk_loses_no_row() {
+    the_owner_comes_back(Disk::Old, Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_that_comes_back_with_its_own_disk_opens_at_once() {
+    the_owner_comes_back(Disk::Kept, Duration::ZERO).await;
+}
+
+/// A range that never had a row, after a restart of all nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_range_opens_after_a_restart_of_all_nodes() {
+    let mut cluster = Cluster::start().await;
+    cluster.log_the_table().await;
+    cluster.restart(&[0, 1, 2]).await;
+    cluster.start_loops();
+    let mut confirmed = BTreeSet::new();
+    let closed_ms = cluster.write_until_confirmed(1, 1, &mut confirmed).await;
+    println!(
+        "ROUND 1 empty_range closed_ms={closed_ms:?} owner={:?}",
+        cluster.owner()
+    );
+    assert!(closed_ms.is_some());
+    assert!(cluster.settle().await);
+    assert_eq!(cluster.ids(0), confirmed);
+    cluster.stop().await;
+}
+
+/// The owner is back with all its rows, and the only copy is down. The leader
+/// knows the owner's last position, so it opens the range. With an older disk
+/// the range waits, and the error names the server that it waits for.
+async fn an_owner_without_its_only_copy(disk: Disk) {
+    let mut cluster = Cluster::start_with(None, &["n2"], None).await;
+    cluster.log_the_table().await;
+    let mut confirmed = BTreeSet::new();
+    for id in 1..=20 {
+        cluster.insert(id).await.unwrap();
+        confirmed.insert(id);
+    }
+    assert!(cluster.settle_nodes(&[1, 2]).await);
+    let mut saved = None;
+    if disk == Disk::Old {
+        cluster.stop_nodes(&[2]).await;
+        saved = Some(cluster.save_disk(2));
+        cluster.start_stopped(&[2]).await;
+    }
+    cluster.start_loops();
+    let written = cluster.write_until_confirmed(2, 21, &mut confirmed).await;
+    assert!(written.is_some());
+    // The next heartbeat brings the position to the leader.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    cluster.sups[1].stop();
+    cluster.servers[1].abort();
+    cluster.stop_nodes(&[2]).await;
+    if let Some(saved) = &saved {
+        cluster.change_disk(2, Some(saved));
+    }
+    cluster.start_stopped(&[2]).await;
+    cluster.sups[2].start_background_loop(&tokio::runtime::Handle::current());
+    let started = Instant::now();
+    let mut answer = cluster.read_at(2).await;
+    while answer.is_err() && started.elapsed() < Duration::from_secs(6) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        answer = cluster.read_at(2).await;
+    }
+    println!(
+        "ROUND 1 only_copy_down disk={disk:?} ms={} answer={answer:?}",
+        started.elapsed().as_millis()
+    );
+    if disk == Disk::Kept {
+        assert_eq!(answer.unwrap(), confirmed);
+    } else {
+        let error = answer.unwrap_err().to_string();
+        assert!(error.contains("kept/1 on n3 waits for n2"), "{error}");
+        let ready = cluster.coords[2].readiness_snapshot();
+        assert_eq!(ready.ranges_not_compared, 1);
+        assert_eq!(ready.waits_for, ["n2"]);
+    }
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_with_all_its_rows_opens_without_its_only_copy() {
+    an_owner_without_its_only_copy(Disk::Kept).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_with_an_old_disk_waits_for_its_only_copy() {
+    an_owner_without_its_only_copy(Disk::Old).await;
+}
+
+/// The rule of the copy, whatever opened the owner: here a leader of an older
+/// version, which compares nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_keeps_the_rows_that_its_owner_lacks() {
+    let mut cluster = Cluster::start_quiet().await;
+    cluster.log_the_table().await;
+    let mut confirmed = BTreeSet::new();
+    for id in 1..=20 {
+        cluster.insert(id).await.unwrap();
+        confirmed.insert(id);
+    }
+    assert!(cluster.settle().await);
+    cluster.stop_nodes(&[2]).await;
+    cluster.change_disk(2, None);
+    cluster.start_stopped(&[2]).await;
+    {
+        let _local = LocalExecGuard::enter();
+        cluster.runtimes[2]
+            .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
+            .unwrap();
+    }
+    for _ in 0..3 {
+        cluster.sups[0].broadcast_heartbeat_once().await;
+    }
+    assert_eq!(cluster.coords[2].owned_at_start_proto().len(), 1);
+    cluster.coords[2].heard_leader(false, true, Vec::new());
+    assert!(cluster.coords[2].owned_at_start_proto().is_empty());
+    for node in [0, 1] {
+        let answer = cluster.coords[2]
+            .stream_range_snapshot_to_peer(
+                TABLE,
+                1,
+                NODES[node],
+                &format!("http://{}", cluster.addrs[node]),
+            )
+            .await;
+        println!("ROUND 1 copy_keeps_rows node={node} answer={answer:?}");
+        assert!(answer.is_err(), "the empty owner replaced the rows");
+        assert_eq!(cluster.ids(node), confirmed);
+    }
+    cluster.stop().await;
 }
