@@ -319,6 +319,8 @@ pub(super) fn ordered_update_target_ids(
     let mut keys = Vec::with_capacity(key_count);
     let mut targets = Vec::with_capacity(entity_ids.len());
     let mut budget_failure = None;
+    // A virtual column was replaced by its expression.
+    let computes = order_by.iter().any(|clause| clause.expr.is_some());
     manager.try_for_each_id(entity_ids, usize::MAX, |_, entity| {
         if let Err(error) = super::query_budget::charge(1) {
             budget_failure = Some(error);
@@ -342,11 +344,15 @@ pub(super) fn ordered_update_target_ids(
             logical_id: entity.logical_id(),
             key_offset: keys.len(),
         });
-        keys.extend(
-            order_by
-                .iter()
-                .map(|clause| update_order_value(entity, &clause.field)),
-        );
+        let record = computes
+            .then(|| runtime_any_record_from_entity_ref(entity))
+            .flatten();
+        keys.extend(order_by.iter().map(|clause| match &clause.expr {
+            Some(expr) => {
+                super::expr_eval::evaluate_runtime_expr(expr, record.as_ref()?, None, None)
+            }
+            None => update_order_value(entity, &clause.field),
+        }));
         true
     })?;
     if let Some(error) = budget_failure {

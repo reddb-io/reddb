@@ -3195,6 +3195,7 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         .expect("resume");
     let root = resume.collections["records"].secondary_indices["record_value"].root_page;
     assert_ne!(root, 0);
+    let rows_root = resume.collections["records"].root_page;
     drop(pager);
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -3361,6 +3362,79 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     pager.sync().unwrap();
     drop(pager);
 
+    // Older versions lost such pages in a kill (B-1000): blocks that were
+    // written, and none of the rows names them, and pages from the free list
+    // that still have the content of a dropped table.
+    let pager = Pager::open(
+        &source,
+        PagerConfig {
+            disk_residency: true,
+            ..PagerConfig::default()
+        },
+    )
+    .expect("allocate lost blocks");
+    for kind in [
+        PageType::ColumnBlock,
+        PageType::BTreeLeaf,
+        PageType::Overflow,
+        PageType::NativeMeta,
+    ] {
+        let page = pager.allocate_page(kind).unwrap();
+        pager.write_page(page.page_id(), page).unwrap();
+    }
+    pager.sync().unwrap();
+    drop(pager);
+    let recovered = directory.path().join("recovered-without-lost-pages");
+    let report = salvage_paged_indexes(&source, &recovered).expect("lost pages are left out");
+    assert_eq!(report.lost_pages, 4);
+    let saved = std::fs::read_to_string(recovered.join("salvage.json")).expect("loss report");
+    assert!(saved.contains("\"lost_pages\":4"), "{saved}");
+    let checked = scrub_paged(&recovered.join("source.rdb")).expect("scrub");
+    assert_eq!(checked.unclassified_pages, 0);
+    // Every row is there, with the same values, and no other one.
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(recovered.join("source.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true),
+    )
+    .expect("open the store without lost pages");
+    let rows = runtime
+        .execute_query("SELECT id, value FROM records ORDER BY id")
+        .unwrap();
+    let rows: Vec<_> = rows
+        .result
+        .records
+        .iter()
+        .map(|row| {
+            (
+                row.get("id").unwrap().display_string(),
+                row.get("value").unwrap().display_string(),
+            )
+        })
+        .collect();
+    let expected: Vec<_> = (0..80)
+        .filter(|id| *id != 20)
+        .map(|id| match id {
+            10 => (id.to_string(), "'changed'".to_owned()),
+            _ => (id.to_string(), format!("'value-{id}'")),
+        })
+        .collect();
+    assert_eq!(rows, expected);
+    runtime.graceful_shutdown(false).expect("close");
+    drop(runtime);
+
+    // With a damaged tree of rows, a page without an owner can be a part of a
+    // row that can't be read. Then nothing is left out and nothing is written.
+    let intact = std::fs::read(&source).unwrap();
+    damage_page(&source, rows_root);
+    let damaged_rows = std::fs::read(&source).unwrap();
+    let rejected = directory.path().join("rejected-damaged-rows");
+    let err = salvage_paged_indexes(&source, &rejected).expect_err("damaged rows");
+    assert!(err.to_string().contains("cannot safely recover"), "{err}");
+    assert!(!rejected.exists());
+    assert_eq!(std::fs::read(&source).unwrap(), damaged_rows);
+    std::fs::write(&source, &intact).unwrap();
+
     // An allocation with unknown ownership must not be silently discarded.
     let pager = Pager::open(
         &source,
@@ -3370,7 +3444,7 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
         },
     )
     .expect("allocate unclassified page");
-    let page = pager.allocate_page(PageType::Overflow).unwrap();
+    let page = pager.allocate_page(PageType::Vault).unwrap();
     pager.write_page(page.page_id(), page).unwrap();
     pager.sync().unwrap();
     drop(pager);

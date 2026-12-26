@@ -10,7 +10,7 @@ use reddb_types::{DataType, Value};
 use std::collections::HashMap;
 
 mod expressions;
-pub use expressions::evaluate_virtual_generated_columns;
+pub use expressions::VirtualColumns;
 
 #[derive(Debug)]
 pub enum ContractError {
