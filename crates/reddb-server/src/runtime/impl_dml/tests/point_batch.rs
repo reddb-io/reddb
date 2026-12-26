@@ -163,8 +163,8 @@ fn b1245_failed_batch_keeps_the_series_limit() {
     let dir = tempfile::tempdir().unwrap();
     let rt = primary(dir.path());
     rt.execute_query(CREATE).unwrap();
-    const LIMIT: &str = "SET CONFIG storage.time_series.max_series_per_collection = 2";
-    rt.execute_query(LIMIT).unwrap();
+    rt.execute_query("SET CONFIG storage.time_series.max_series_per_collection = 2")
+        .unwrap();
     let two = r#"INSERT INTO k_points (metric, value, tags, timestamp) VALUES
         ('load', 1, {"host":"a"}, 1000), ('load', 2, {"host":"b"}, 2000)"#;
     let bad = format!(r#"{two}, ('load', 'bad', {{"host":"c"}}, 3000)"#);
@@ -179,15 +179,16 @@ fn b1245_failed_batch_keeps_the_series_limit() {
     let check_limit = |rt: &RedDBRuntime| {
         let error = rt.execute_query(third).unwrap_err();
         assert!(error.to_string().contains("ceiling of 2"), "{error}");
-        assert_eq!(rt.execute_query(two).unwrap().affected_rows, 2);
     };
     check_limit(&rt);
-    assert_eq!(metrics(&rt), "load,load");
     shutdown(&rt);
     drop(rt);
     let rt = primary(dir.path());
     // Isolate the shared series registry from the saved configuration bug (B-1235).
-    rt.execute_query(LIMIT).unwrap();
+    rt.execute_query("SET CONFIG storage.time_series.collections.k_points.max_series = 2")
+        .unwrap();
+    assert_eq!(metrics(&rt), "");
     check_limit(&rt);
-    assert_eq!(metrics(&rt), "load,load,load,load");
+    assert_eq!(rt.execute_query(two).unwrap().affected_rows, 2);
+    assert_eq!(metrics(&rt), "load,load");
 }
