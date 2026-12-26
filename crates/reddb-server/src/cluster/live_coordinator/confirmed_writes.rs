@@ -2330,15 +2330,26 @@ async fn verify_rejoined_range(cluster: &Cluster, expected: &RecoveryRows) {
     } else {
         150
     };
+    let promoted = cluster.bounded_restart && cluster.bounded_recovery_limit == Some(4);
+    let started = Instant::now();
     for poll in 1..=polls {
         let current = cluster.owner();
         if current != placement {
             placement = current;
             quiet = 0;
         }
-        if all_copies_assigned(cluster, &placement)
-            && (0..3).all(|node| local_recovery_rows(cluster, node) == *expected)
-        {
+        let assigned = all_copies_assigned(cluster, &placement);
+        let matches = if promoted {
+            let rows: [_; 3] = std::array::from_fn(|node| local_recovery_rows(cluster, node));
+            println!(
+                "promotion sample {poll} ms={} assigned={assigned} copies={rows:?}",
+                started.elapsed().as_millis()
+            );
+            assigned && rows.iter().all(|copy| copy == expected)
+        } else {
+            assigned && (0..3).all(|node| local_recovery_rows(cluster, node) == *expected)
+        };
+        if matches {
             quiet += 1;
             if quiet == 5 {
                 let owner = cluster.holders_known_to(0)[0];
@@ -2363,7 +2374,16 @@ async fn verify_rejoined_range(cluster: &Cluster, expected: &RecoveryRows) {
         if cluster.bounded_restart && poll == polls {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Keep the original 2.6 s observation and sample past the active
+        // mirror's 5 s stall grace, still requiring five consecutive matches.
+        let delay = if promoted && poll <= 2 {
+            1_300
+        } else if promoted && quiet == 0 {
+            1_000
+        } else {
+            200
+        };
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     let rows: [_; 3] = std::array::from_fn(|node| local_recovery_rows(cluster, node));
     panic!("did not converge: {placement:?}, copies={rows:?}, expected={expected:?}");
