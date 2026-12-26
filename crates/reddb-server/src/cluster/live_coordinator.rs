@@ -8597,6 +8597,42 @@ impl LiveClusterCoordinator {
         })
     }
 
+    /// Why an `INSERT ... ON CONFLICT (column) DO UPDATE` can't run here, if it
+    /// can't. The new row decides which server runs the statement. The row that
+    /// it collides with can belong to another server, unless both have the same
+    /// value in the column that places the rows (B-1202).
+    fn refused_upsert(&self, expr: Option<&QueryExpr>) -> Option<String> {
+        let Some(QueryExpr::Insert(insert)) = expr else {
+            return None;
+        };
+        let clause = insert.on_conflict.as_ref()?;
+        if !matches!(
+            clause.action,
+            reddb_rql::ast::OnConflictAction::DoUpdate { .. }
+        ) || is_system_collection(&insert.table)
+        {
+            return None;
+        }
+        let members = self.peers.read().values().filter(|p| !p.is_witness).count();
+        if members < 2 {
+            return None;
+        }
+        let placing = match self.shard_column_for(&insert.table) {
+            column if column == DOCUMENT_SHARD_COLUMN => "id".to_string(),
+            column => column,
+        };
+        if clause.target.iter().flatten().any(|column| {
+            let column = column.strip_prefix("body.").unwrap_or(column);
+            column.eq_ignore_ascii_case(&placing)
+        }) {
+            return None;
+        }
+        Some(format!(
+            "unsupported in a cluster: ON CONFLICT ... DO UPDATE on `{}` must name the column `{placing}`, because its value decides which server keeps a row. The row to update can be on another server. Read the row first, then UPDATE it by `{placing}`",
+            insert.table
+        ))
+    }
+
     fn route_query_with_expr(
         self: &Arc<Self>,
         sql: &str,
@@ -8626,6 +8662,10 @@ impl LiveClusterCoordinator {
             |coll| self.shard_column_for(coll),
             |coll| self.time_bucket_ns_for(coll),
         );
+        let classified = match self.refused_upsert(parsed_expr.as_ref()) {
+            Some(reason) => ClusterStatement::Unsupported(reason),
+            None => classified,
+        };
 
         // B-85 abort-only session fence: once an explicit cluster transaction
         // fails a write or replication step, reject EVERY subsequent statement

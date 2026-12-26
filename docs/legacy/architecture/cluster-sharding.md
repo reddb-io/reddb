@@ -285,6 +285,7 @@ The current contract is deliberately conservative.
 | Single-key point read/write | Route to one range owner; may be forwarded from a non-owner when safe |
 | Write transaction touching one writer's ranges | Admitted to that writer, even if it touches several ranges owned by that writer |
 | Write transaction touching multiple writers | Rejected as unsupported; there is no hidden two-phase commit |
+| `INSERT ... ON CONFLICT (column) DO UPDATE` | Runs if the conflict columns include the shard key; refused otherwise, because the row to update can belong to another server |
 | Best-effort multi-key read | Requires explicit fanout when it crosses owners, enforces owner/range/target budgets, and is not a global snapshot |
 | Consistent multi-key read | Requires a global safe watermark covering every touched range |
 | Distributed two-phase metrics aggregations (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`) | Shipped via per-owner partial-state merge with zero RF=3 double-counting |
