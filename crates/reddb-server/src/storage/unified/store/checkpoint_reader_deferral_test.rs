@@ -977,6 +977,107 @@ fn an_explicit_checkpoint_never_defers() {
     assert_eq!(state(&runtime), expected(0));
 }
 
+#[test]
+fn a_basebackup_restores_deferred_rows_and_continues_the_serial_at_the_cut() {
+    fn check(db: &RedDBRuntime, sql: &str, expected: &[(i64, &str)]) {
+        let reply = db
+            .execute_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        if !sql.starts_with("SELECT ") {
+            assert_eq!(reply.affected_rows, 1, "{sql}");
+        }
+        assert_eq!(reply.result.records.len(), expected.len(), "{sql}");
+        for (row, &(id, note)) in reply.result.records.iter().zip(expected) {
+            assert_eq!(
+                row.get("id"),
+                Some(&reddb_types::Value::Integer(id)),
+                "{sql}"
+            );
+            assert_eq!(
+                row.get("note").and_then(reddb_types::Value::as_text),
+                Some(note),
+                "{sql}"
+            );
+        }
+    }
+
+    let insert = |db: &RedDBRuntime, id: i64, note: &str| {
+        check(
+            db,
+            &format!("INSERT INTO items (note) VALUES ('{note}') RETURNING id, note"),
+            &[(id, note)],
+        );
+    };
+    let dir = tempfile::tempdir().expect("temporary store");
+    let source = open_profile(&dir.path().join("source.rdb"), Profile::Unbounded);
+    source
+        .execute_query("CREATE TABLE items (id SERIAL PRIMARY KEY, note TEXT)")
+        .expect("table");
+    source
+        .execute_query("CREATE INDEX items_note ON items (note)")
+        .expect("index");
+    insert(&source, 1, "old");
+    insert(&source, 2, "removed");
+    source.checkpoint().expect("baseline");
+    check(
+        &source,
+        "UPDATE items SET note = 'changed' WHERE id = 1 RETURNING id, note",
+        &[(1, "changed")],
+    );
+
+    let store = source.db().store();
+    let pin = store
+        .btree_indices
+        .read()
+        .get("items")
+        .cloned()
+        .expect("published tree");
+    let deferred = source
+        .checkpoint_deferring_read_collections()
+        .expect("checkpoint")
+        .expect("deferral available");
+    assert_eq!(deferred, vec!["items".to_string()]);
+    check(
+        &source,
+        "DELETE FROM items WHERE id = 2 RETURNING id, note",
+        &[(2, "removed")],
+    );
+    insert(&source, 3, "inside");
+    let manifest = source
+        .create_primary_replica_basebackup(64 * 1024)
+        .expect("backup")
+        .expect("manifest");
+    drop(pin);
+    assert!(store.checkpoint_deferred_collections().is_empty());
+
+    let all = "SELECT id, note FROM items ORDER BY id";
+    let boundary = [(1, "changed"), (3, "inside")];
+    insert(&source, 4, "outside");
+    check(&source, all, &[boundary[0], boundary[1], (4, "outside")]);
+    let target = dir.path().join("restore").join("data.rdb");
+    let plan = source.primary_replica_file_plan().expect("file plan");
+    let cut = source
+        .materialize_primary_replica_basebackup_snapshot(&manifest, plan.basebackup_dir(), &target)
+        .expect("restore");
+    assert_eq!(cut, manifest.checkpoint_lsn);
+    let reopen =
+        || RedDBRuntime::with_options(RedDBOptions::persistent(&target)).expect("open restore");
+    check(&reopen(), all, &boundary);
+
+    let restored = reopen();
+    check(&restored, all, &boundary);
+    check(
+        &restored,
+        "SELECT id, note FROM items WHERE note = 'changed'",
+        &boundary[..1],
+    );
+    check(&restored, "SELECT id, note FROM items WHERE id = 2", &[]);
+    insert(&restored, 4, "restored");
+    restored.flush().expect("persist the new row");
+    drop(restored);
+    check(&reopen(), all, &[boundary[0], boundary[1], (4, "restored")]);
+}
+
 // ---------------------------------------------------------------------------
 // Durability of a deferral: a process killed (SIGKILL) at any point between a
 // checkpoint that defers a table and the checkpoint that finally publishes it
