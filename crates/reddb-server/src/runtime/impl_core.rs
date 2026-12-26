@@ -440,6 +440,8 @@ impl RedDBRuntime {
         super::execution_watchdog::label_current_execution(|| redact_sql_for_slow_log(query));
         let started = std::time::Instant::now();
         self.inner.node_load_telemetry.query_start();
+        #[cfg(test)]
+        super::foreign_key::reached(super::foreign_key::PausePoint::QueryEntered);
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
         let result = self.again_after_locked_rows(query, || {
             self.with_definitions(|| self.execute_query_inner(query))

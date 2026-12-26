@@ -40,17 +40,24 @@ fn change_one(runtime: &RedDBRuntime, sql: &str) -> Outcome {
     Ok(())
 }
 
-/// `sql` alone, or between `BEGIN` and `COMMIT`.
-fn change(runtime: &RedDBRuntime, sql: &str, transaction: bool) -> Outcome {
-    if !transaction {
-        return change_one(runtime, sql);
+fn pair_reply(runtime: &RedDBRuntime, sql: &str) -> Outcome {
+    match runtime.execute_query(sql) {
+        Ok(answer) => {
+            if sql != "COMMIT" {
+                assert_eq!(answer.affected_rows, 1, "{sql}");
+            }
+            Ok(())
+        }
+        Err(crate::api::RedDBError::Query(detail)) => {
+            assert_eq!(
+                detail,
+                "foreign key violation: constraint 'child_fk' on 'children' references 'parents'",
+                "{sql}"
+            );
+            Err(detail)
+        }
+        Err(error) => panic!("{sql}: unexpected or uncertain result: {error:?}"),
     }
-    run(runtime, "BEGIN").expect("BEGIN");
-    let result = change_one(runtime, sql).and_then(|()| run(runtime, "COMMIT"));
-    if result.is_err() {
-        let _ = run(runtime, "ROLLBACK");
-    }
-    result
 }
 
 /// Where the first transaction is while the second one runs.
@@ -76,32 +83,57 @@ fn pair(
     at: At,
     transaction: bool,
 ) -> (Outcome, Outcome) {
-    let started = Rc::new(RefCell::new(None));
-    let start = {
-        let started = Rc::clone(&started);
-        let runtime = runtime.clone();
-        let second = second.to_owned();
-        move || {
-            let (done, wait) = std::sync::mpsc::channel();
-            let peer = std::thread::Builder::new()
-                .stack_size(STACK)
-                .spawn(move || {
-                    set_current_connection_id(114_602);
-                    let result = change(&runtime, &second, transaction);
-                    clear_current_connection_id();
-                    let _ = done.send(());
-                    result
-                })
-                .expect("thread");
-            // It can't end while this one holds the fence.
-            let _ = wait.recv_timeout(Duration::from_millis(100));
-            *started.borrow_mut() = Some(peer);
+    const LIMIT: Duration = Duration::from_secs(10);
+    let (ready, prepared) = channel();
+    let (go, paused) = channel();
+    let (entered, overlap) = channel();
+    let (done, finished) = channel();
+    let other = runtime.clone();
+    let second = second.to_owned();
+    let peer = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            set_current_connection_id(114_602);
+            if transaction {
+                run(&other, "BEGIN").expect("peer BEGIN");
+            }
+            ready.send(()).expect("first writer");
+            paused.recv_timeout(LIMIT).expect("first writer paused");
+            if !matches!(at, At::Alone) {
+                assert!(other.inner.transaction_state.in_transaction(114_601));
+            }
+            pause_at_next(PausePoint::QueryEntered, move || {
+                entered.send(()).expect("overlapping writes");
+            });
+            let mut result = pair_reply(&other, &second);
+            if transaction {
+                if result.is_ok() {
+                    result = pair_reply(&other, "COMMIT");
+                } else {
+                    run(&other, "ROLLBACK").expect("peer ROLLBACK");
+                }
+            }
+            clear_current_connection_id();
+            done.send(()).expect("waiting for peer");
+            result
+        })
+        .expect("peer thread");
+    prepared.recv_timeout(LIMIT).expect("peer ready");
+    let finished = Rc::new(finished);
+    let before_commit = Rc::clone(&finished);
+    let start = move || {
+        go.send(()).expect("peer waiting");
+        overlap.recv_timeout(LIMIT).expect("peer entered DML");
+        if matches!(at, At::Statement | At::Saved) {
+            before_commit
+                .recv_timeout(LIMIT)
+                .expect("peer committed first");
         }
     };
     set_current_connection_id(114_601);
     let result = if matches!(at, At::Alone) {
         pause_at_next(PausePoint::Checked, start);
-        change_one(runtime, first)
+        pair_reply(runtime, first)
     } else {
         run(runtime, "BEGIN").expect("BEGIN");
         change_one(runtime, first).expect("the first statement runs alone");
@@ -116,15 +148,17 @@ fn pair(
             }
             _ => start(),
         }
-        let result = run(runtime, "COMMIT");
-        if result.is_err() {
-            let _ = run(runtime, "ROLLBACK");
-        }
-        result
+        pair_reply(runtime, "COMMIT")
     };
     clear_current_connection_id();
-    let peer = started.borrow_mut().take().expect("the second one ran");
-    (result, peer.join().expect("second"))
+    if !matches!(at, At::Statement | At::Saved) {
+        finished.recv_timeout(LIMIT).expect("peer finished");
+    }
+    let second = peer.join().expect("second");
+    for id in [114_601, 114_602] {
+        assert!(!runtime.inner.transaction_state.in_transaction(id), "{id}");
+    }
+    (result, second)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -330,7 +364,8 @@ fn a_child_and_its_parent_do_not_pass_each_other() {
         // Two children of one parent.
         (Insert(1, 1), Insert(3, 1), false),
     ];
-    let mut wrong = Vec::new();
+    let mut outcomes = [0; 3];
+    let mut reopened = [0; 3];
     for parent_key in ["PRIMARY KEY", "UNIQUE"] {
         for child_index in [true, false] {
             for saved in [false, true] {
@@ -344,48 +379,60 @@ fn a_child_and_its_parent_do_not_pass_each_other() {
                 sql(&format!(
                     "CREATE TABLE parents (id INT {parent_key}, name TEXT)"
                 ));
-                sql("CREATE TABLE children (num INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES parents (id))");
+                sql("CREATE TABLE children (num INT PRIMARY KEY, parent INT, CONSTRAINT child_fk FOREIGN KEY (parent) REFERENCES parents (id))");
                 if child_index {
                     sql("CREATE INDEX children_parent ON children (parent) USING HASH");
                 }
                 let mut first_case = true;
+                let mut previous = (0, 0);
                 for (child, parent, contradict) in pairs {
                     for (first, second) in [(child, parent), (parent, child)] {
                         let edits = [first, second];
                         let (first, second) = (first.sql(), second.sql());
                         for at in [At::Statement, At::Saved, At::Commit, At::Checked, At::Alone] {
                             for transaction in [false, true] {
-                                let sql = |sql: &str| run(&runtime, sql).unwrap();
-                                sql("DELETE FROM children");
-                                sql("DELETE FROM parents");
-                                sql("INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')");
-                                sql("INSERT INTO children (num, parent) VALUES (2, 2)");
+                                let clear = |sql: &str| reply(&runtime, sql).expect(sql);
+                                assert_eq!(clear("DELETE FROM children"), previous.0);
+                                assert_eq!(clear("DELETE FROM parents"), previous.1);
+                                let seed = "INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')";
+                                assert_eq!(reply(&runtime, seed).expect(seed), 3);
+                                change_one(
+                                    &runtime,
+                                    "INSERT INTO children (num, parent) VALUES (2, 2)",
+                                )
+                                .expect("seed child");
                                 if saved && std::mem::take(&mut first_case) {
                                     runtime.checkpoint().expect("checkpoint");
                                 }
                                 let results = pair(&runtime, &first, &second, at, transaction);
-                                let passed = [&results.0, &results.1]
-                                    .iter()
-                                    .filter(|result| result.is_ok())
-                                    .count();
-                                let whole = runtime.check_imported_references();
-                                let expected = if contradict { 1 } else { 2 };
-                                if passed != expected || whole.is_err() {
-                                    wrong.push(format!(
-                                        "{parent_key}, index: {child_index}, saved: {saved}, {at:?}, second in a transaction: {transaction}\n  {first}: {:?}\n  {second}: {:?}\n  all rows: {whole:?}",
-                                        results.0, results.1
-                                    ));
-                                }
+                                let case = format!("{parent_key}, index={child_index}, saved={saved}, {at:?}, transaction={transaction}, {edits:?}");
+                                let outcome =
+                                    match (results.0.is_ok(), results.1.is_ok(), contradict) {
+                                        (true, false, true)
+                                            if !matches!(at, At::Statement | At::Saved) =>
+                                        {
+                                            0
+                                        }
+                                        (false, true, true)
+                                            if !matches!(at, At::Checked | At::Alone) =>
+                                        {
+                                            1
+                                        }
+                                        (true, true, false) => 2,
+                                        _ => {
+                                            panic!("{case}: invalid order or replies: {results:?}")
+                                        }
+                                    };
+                                runtime.check_imported_references().expect(&case);
                                 let rows = Rows {
                                     parents: vec![(1, "a"), (2, "b"), (3, "c")],
                                     children: vec![(2, 2)],
                                 }
                                 .after(edits, [&results.0, &results.1]);
-                                let case = format!("{parent_key}, index={child_index}, saved={saved}, {at:?}, transaction={transaction}, {edits:?}, {results:?}");
                                 rows.check(&runtime, &case);
-                                // One checkpoint-between-commits case for each
-                                // ordered pair and key/index layout, 40 reopens.
-                                if saved && transaction && matches!(at, At::Saved) {
+                                previous = (rows.children.len() as u64, rows.parents.len() as u64);
+                                outcomes[outcome] += 1;
+                                if saved && transaction && matches!(at, At::Saved | At::Checked) {
                                     runtime.stop_background_tasks_for_test();
                                     drop(runtime);
                                     runtime = open();
@@ -393,6 +440,8 @@ fn a_child_and_its_parent_do_not_pass_each_other() {
                                         .check_imported_references()
                                         .expect("references after reopen");
                                     rows.check(&runtime, &format!("{case} after reopen"));
+                                    reopened[outcome] += 1;
+                                    eprintln!("FK reopened {case} outcome={outcome} {rows:?}");
                                 }
                             }
                         }
@@ -401,12 +450,12 @@ fn a_child_and_its_parent_do_not_pass_each_other() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} wrong:\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    let [first, second, both] = outcomes;
+    assert_eq!(first + second, 480);
+    assert!(first >= 192 && second >= 192);
+    assert_eq!(both, 320);
+    assert_eq!(reopened, [24, 24, 32]);
+    eprintln!("FK overlaps=800 first={first} second={second} both={both} reopened={reopened:?}");
 }
 
 /// How the parent with the key 1 goes away.

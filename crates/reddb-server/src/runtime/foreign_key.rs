@@ -20,6 +20,7 @@ thread_local! {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PausePoint {
+    QueryEntered,
     /// A statement knows whether foreign keys refer to its table, and has
     /// changed nothing yet.
     Decided,
