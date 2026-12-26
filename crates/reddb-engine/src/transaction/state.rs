@@ -35,6 +35,19 @@ pub struct RollbackToSavepoint {
     pub aborted_xids: Vec<Xid>,
 }
 
+/// The isolation level a connection chose for the transactions it begins without
+/// naming one. `None` is the level of the server.
+#[derive(Debug, Clone, Copy, Default)]
+struct ChosenIsolation {
+    /// What the connection began with. `RESET` returns to it.
+    initial: Option<IsolationLevel>,
+    chosen: Option<IsolationLevel>,
+    /// `chosen` before the open transaction changed it, for a rollback.
+    before: Option<Option<IsolationLevel>>,
+    /// Until the open transaction ends.
+    local: Option<Option<IsolationLevel>>,
+}
+
 /// Volatile connection state for a host transaction dispatcher.
 ///
 /// The host serializes lifecycle calls per connection and validates transaction
@@ -50,6 +63,9 @@ pub struct TransactionState {
     local_tenants: RwLock<HashMap<u64, Option<String>>>,
     /// Lock-free count of `local_tenants.len()` (`M-14`).
     local_tenants_count: AtomicUsize,
+    chosen_isolation: RwLock<HashMap<u64, ChosenIsolation>>,
+    /// Lock-free count of `chosen_isolation.len()`.
+    chosen_isolation_count: AtomicUsize,
 }
 
 impl TransactionState {
@@ -60,6 +76,8 @@ impl TransactionState {
             contexts_count: AtomicUsize::new(0),
             local_tenants: RwLock::new(HashMap::new()),
             local_tenants_count: AtomicUsize::new(0),
+            chosen_isolation: RwLock::new(HashMap::new()),
+            chosen_isolation_count: AtomicUsize::new(0),
         }
     }
 
@@ -133,6 +151,7 @@ impl TransactionState {
             Ok(publication) => publication,
             Err(error) => {
                 self.rollback_context(&context);
+                self.end_isolation_changes(connection_id, false);
                 return Err(error);
             }
         };
@@ -141,6 +160,7 @@ impl TransactionState {
         let released = context.released_sub_xids.iter().copied();
         self.snapshot_manager
             .commit_all(savepoints.chain(released).chain([context.xid]));
+        self.end_isolation_changes(connection_id, true);
         Ok(Some(context))
     }
 
@@ -161,6 +181,7 @@ impl TransactionState {
             removed
         }?;
         self.rollback_context(&context);
+        self.end_isolation_changes(connection_id, false);
         Some(context)
     }
 
@@ -382,6 +403,81 @@ impl TransactionState {
         self.local_tenants.read().get(&connection_id).cloned()
     }
 
+    fn change_isolation(&self, connection_id: u64, change: impl FnOnce(&mut ChosenIsolation)) {
+        let mut all = self.chosen_isolation.write();
+        let entry = all.entry(connection_id).or_default();
+        change(entry);
+        let unused = entry.initial.is_none()
+            && entry.chosen.is_none()
+            && entry.before.is_none()
+            && entry.local.is_none();
+        if unused {
+            all.remove(&connection_id);
+        }
+        self.chosen_isolation_count
+            .store(all.len(), Ordering::Release);
+    }
+
+    /// The level for transactions of this connection that name none. `None` if
+    /// it chose none.
+    pub fn chosen_isolation(&self, connection_id: u64) -> Option<IsolationLevel> {
+        if self.chosen_isolation_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let all = self.chosen_isolation.read();
+        let entry = all.get(&connection_id)?;
+        entry.local.unwrap_or(entry.chosen)
+    }
+
+    /// The level the connection begins with, and returns to with `RESET`.
+    pub fn set_initial_isolation(&self, connection_id: u64, level: Option<IsolationLevel>) {
+        self.change_isolation(connection_id, |entry| {
+            entry.initial = level;
+            entry.chosen = level;
+        });
+    }
+
+    /// Choose a level, or with `None` the one the connection began with. A
+    /// rollback of the open transaction takes the choice back.
+    pub fn choose_isolation(&self, connection_id: u64, level: Option<IsolationLevel>) {
+        let in_transaction = self.in_transaction(connection_id);
+        self.change_isolation(connection_id, |entry| {
+            if in_transaction {
+                entry.before.get_or_insert(entry.chosen);
+            }
+            entry.local = None;
+            entry.chosen = level.or(entry.initial);
+        });
+    }
+
+    /// The same until the open transaction ends. Without one it does nothing.
+    pub fn choose_local_isolation(&self, connection_id: u64, level: Option<IsolationLevel>) {
+        if self.in_transaction(connection_id) {
+            self.change_isolation(connection_id, |entry| {
+                entry.local = Some(level.or(entry.initial));
+            });
+        }
+    }
+
+    /// For a connection that closes.
+    pub fn forget_isolation(&self, connection_id: u64) {
+        if self.chosen_isolation_count.load(Ordering::Acquire) > 0 {
+            self.change_isolation(connection_id, |entry| *entry = ChosenIsolation::default());
+        }
+    }
+
+    fn end_isolation_changes(&self, connection_id: u64, committed: bool) {
+        if self.chosen_isolation_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.change_isolation(connection_id, |entry| {
+            entry.local = None;
+            if let Some(before) = entry.before.take().filter(|_| !committed) {
+                entry.chosen = before;
+            }
+        });
+    }
+
     pub fn snapshot_manager(&self) -> Arc<SnapshotManager> {
         Arc::clone(&self.snapshot_manager)
     }
@@ -516,6 +612,52 @@ mod tests {
         assert!(state.snapshot_manager().is_aborted(released_xid));
         assert!(!state.snapshot_manager().is_aborted(prior));
         assert!(!state.snapshot_manager().is_active(prior));
+    }
+
+    #[test]
+    fn a_chosen_isolation_follows_its_connection_and_its_transaction() {
+        use IsolationLevel::{ReadCommitted, Serializable, SnapshotIsolation};
+        let state = TransactionState::new();
+        assert_eq!(state.chosen_isolation(1), None);
+        state.choose_isolation(1, Some(ReadCommitted));
+        assert_eq!(state.chosen_isolation(1), Some(ReadCommitted));
+        assert_eq!(state.chosen_isolation(2), None);
+
+        // A rollback takes the change back, a commit keeps it.
+        state.begin(1, SnapshotIsolation);
+        state.choose_isolation(1, Some(Serializable));
+        state.choose_isolation(1, None);
+        assert_eq!(state.chosen_isolation(1), None);
+        state.rollback(1);
+        assert_eq!(state.chosen_isolation(1), Some(ReadCommitted));
+        state.begin(1, SnapshotIsolation);
+        state.choose_isolation(1, Some(Serializable));
+        assert!(state.commit(1, |_| Ok::<_, ()>(())).is_ok());
+        assert_eq!(state.chosen_isolation(1), Some(Serializable));
+        state.begin(1, SnapshotIsolation);
+        state.choose_isolation(1, Some(ReadCommitted));
+        assert!(state.commit(1, |_| Err::<(), _>("refused")).is_err());
+        assert_eq!(state.chosen_isolation(1), Some(Serializable));
+
+        // A local one ends with its transaction, and needs one.
+        state.choose_local_isolation(1, Some(ReadCommitted));
+        assert_eq!(state.chosen_isolation(1), Some(Serializable));
+        state.begin(1, SnapshotIsolation);
+        state.choose_local_isolation(1, Some(ReadCommitted));
+        assert_eq!(state.chosen_isolation(1), Some(ReadCommitted));
+        assert!(state.commit(1, |_| Ok::<_, ()>(())).is_ok());
+        assert_eq!(state.chosen_isolation(1), Some(Serializable));
+
+        // RESET returns to what the connection began with.
+        state.set_initial_isolation(2, Some(ReadCommitted));
+        state.choose_isolation(2, Some(Serializable));
+        state.choose_isolation(2, None);
+        assert_eq!(state.chosen_isolation(2), Some(ReadCommitted));
+        state.forget_isolation(1);
+        state.forget_isolation(2);
+        assert_eq!(state.chosen_isolation(1), None);
+        assert_eq!(state.chosen_isolation(2), None);
+        assert!(state.chosen_isolation.read().is_empty());
     }
 
     #[test]

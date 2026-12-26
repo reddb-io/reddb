@@ -3,12 +3,14 @@ use super::returning::column_descriptor;
 use super::server::send_error;
 use super::session::SESSION;
 use super::types::PgOid;
+use crate::runtime::session_isolation::{parse_isolation_command, IsolationCommand};
 use reddb_rql::{Lexer, Token};
 use tokio::io::AsyncWrite;
 
 pub(super) async fn settings<S: AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &crate::runtime::RedDBRuntime,
+    auth: Option<&super::server::PgAuthContext>,
     sql: &str,
 ) -> Result<bool, PgWireError> {
     let first = sql.split_ascii_whitespace().next().unwrap_or("");
@@ -40,10 +42,9 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
         (&name.token, args, false)
     };
     if first.eq_ignore_ascii_case("SHOW") && args.is_empty() {
-        use crate::storage::transaction::IsolationLevel;
-        let (isolation, read_only) = runtime
+        let read_only = runtime
             .transaction_characteristics()
-            .unwrap_or((IsolationLevel::SnapshotIsolation, false));
+            .is_some_and(|(_, read_only)| read_only);
         let session_read_only = SESSION.with(super::session::Session::is_read_only);
         let setting = if word(name, "transaction_read_only") {
             Some((
@@ -59,14 +60,6 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
                 "default_transaction_read_only",
                 if session_read_only { "on" } else { "off" },
             ))
-        } else if word(name, "transaction_isolation") {
-            let value = match isolation {
-                IsolationLevel::ReadUncommitted => "read uncommitted",
-                IsolationLevel::ReadCommitted => "read committed",
-                IsolationLevel::SnapshotIsolation => "repeatable read",
-                IsolationLevel::Serializable => "serializable",
-            };
-            Some(("transaction_isolation", value))
         } else {
             None
         };
@@ -89,6 +82,41 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
                 "read-only violation: cannot switch to read-write mode in a read-only session",
             )
             .await?;
+            return Ok(true);
+        }
+    }
+    match parse_isolation_command(sql) {
+        Ok(None) => {}
+        Ok(Some(IsolationCommand::ResetAll))
+            if SESSION.with(|session| session.status()) != TransactionStatus::Idle =>
+        {
+            send_error(
+                stream,
+                "0A000",
+                "RESET ALL inside a transaction is not supported",
+            )
+            .await?;
+            return Ok(true);
+        }
+        command => {
+            let result = super::server::execute_with_pg_auth_context(auth, || {
+                runtime
+                    .execute_query(sql)
+                    .and_then(|result| runtime.own_query_result(result))
+            });
+            match result {
+                Ok(result) => {
+                    if matches!(command, Ok(Some(IsolationCommand::ResetAll))) {
+                        reset_settings(stream).await?;
+                    }
+                    super::server::emit_success_result(stream, (runtime, auth), &result).await?;
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let code = super::server::classify_sqlstate(&message);
+                    send_error(stream, code, &message).await?;
+                }
+            }
             return Ok(true);
         }
     }
@@ -236,6 +264,45 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
     )
     .await?;
     Ok(true)
+}
+
+/// The settings that only a PostgreSQL connection has, back to those it began with.
+async fn reset_settings<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<(), PgWireError> {
+    let (application_name, read_only) = SESSION.with(|session| {
+        session.set_read_only(session.initial_read_only());
+        (
+            session.application_name(Some(None)),
+            session.initial_read_only(),
+        )
+    });
+    crate::runtime::execution_context::set_session_read_only(read_only);
+    for (name, value) in [
+        ("application_name", application_name),
+        (
+            "default_transaction_read_only",
+            if read_only { "on" } else { "off" }.into(),
+        ),
+    ] {
+        write_frame(
+            stream,
+            &BackendMessage::ParameterStatus {
+                name: name.into(),
+                value,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The part of `DISCARD ALL` that is not a prepared statement: the connection
+/// is then as it was when it began.
+pub(super) async fn discard_session<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), PgWireError> {
+    clear_cursors();
+    SESSION.with(super::session::Session::discard);
+    reset_settings(stream).await
 }
 
 async fn show_text_setting<S: AsyncWrite + Unpin>(
