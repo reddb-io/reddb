@@ -2307,7 +2307,7 @@ impl SupervisorNode {
             coord.wake_waits_of_stopped_node();
         }
         if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
-            runtime.detach_cluster_coordinator();
+            runtime.detach_cluster_coordinator_for(self);
         }
     }
 
