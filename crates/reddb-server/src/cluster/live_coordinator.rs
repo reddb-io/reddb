@@ -10750,6 +10750,15 @@ impl LiveClusterCoordinator {
         let reply = match forward_result {
             Ok(outcome) => match outcome.into_response()? {
                 Ok(reply) => reply,
+                // Only a write that reached the owner may have been stored.
+                Err(ForwardQueryError::TooLarge { message, sent })
+                    if !sent || read_until.is_some() =>
+                {
+                    return Err(RedDBError::Query(message));
+                }
+                Err(ForwardQueryError::TooLarge { .. }) => {
+                    return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
+                }
                 Err(ForwardQueryError::Connect(_))
                     if self.supervisor.inventory_id().is_some() && read_until.is_none() =>
                 {
@@ -11512,7 +11521,7 @@ impl LiveClusterCoordinator {
                                 ..Default::default()
                             };
                             snap_owned.apply_to(&mut fwd_req);
-                            let rpc = coord.supervisor.send_forward_query_rpc(
+                            let rpc = coord.supervisor.forward_query_with_stage(
                                 &peer.grpc_addr,
                                 fwd_req,
                                 timeout,
@@ -11538,7 +11547,14 @@ impl LiveClusterCoordinator {
                             };
                             let reply = match reply {
                                 Ok(reply) => reply,
-                                Err(err) => {
+                                // The owner lives. A new one would answer the same.
+                                Err(ForwardQueryError::TooLarge { message, .. }) => {
+                                    return Err(RedDBError::Query(message));
+                                }
+                                Err(
+                                    ForwardQueryError::Connect(err)
+                                    | ForwardQueryError::Dispatched(err),
+                                ) => {
                                     if coord.cluster_bloom_shadow_mode()
                                         == ClusterBloomShadowMode::Shadow
                                     {
