@@ -1708,7 +1708,7 @@ impl UnifiedStore {
                 && (records.len() >= primary_batch_rows
                     || batch_bytes.saturating_add(entry_bytes) > batch_byte_limit)
             {
-                self.write_staged_primary_batch(&candidate.tree, &records)?;
+                self.write_staged_primary_batch(&candidate.tree, &mut records)?;
                 if let Some(guard) = &candidate._staging_first_pub_guard {
                     guard.drain_if_needed();
                 }
@@ -1872,7 +1872,7 @@ impl UnifiedStore {
             return Ok(None);
         }
         if !records.is_empty() {
-            self.write_staged_primary_batch(&candidate.tree, &records)?;
+            self.write_staged_primary_batch(&candidate.tree, &mut records)?;
             if let Some(guard) = &candidate._staging_first_pub_guard {
                 guard.drain_if_needed();
             }
@@ -1922,8 +1922,9 @@ impl UnifiedStore {
     fn write_staged_primary_batch(
         &self,
         tree: &Arc<BTree>,
-        records: &[(Vec<u8>, Vec<u8>)],
+        records: &mut [(Vec<u8>, Vec<u8>)],
     ) -> Result<(), StoreError> {
+        self.pack_new_points(tree, records)?;
         self.write_staged_trees_batch(&[(tree, records)])?;
         #[cfg(test)]
         super::checkpoint_overlap::after_primary_batch(records);

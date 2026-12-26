@@ -132,6 +132,9 @@ fn a_checkpoint_writes_only_the_new_points() {
     }
     runtime.checkpoint().expect("first copy");
     points.check(&runtime, "first copy");
+    let (packed, all) = saved(&runtime);
+    assert_eq!(all, points.known.len());
+    assert!(packed * 10 > all * 9, "first copy packed {packed} of {all}");
 
     for round in 0..4u64 {
         // New points, one that comes late, and one more at a known time.
