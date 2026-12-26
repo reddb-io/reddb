@@ -429,15 +429,16 @@ impl RedDBServer {
                     return json_response(422, crate::json::Value::Object(object));
                 }
                 use crate::cluster::live_coordinator::{
-                    CLUSTER_NOT_READY, FORWARD_UNCERTAIN, MIRROR_QUORUM_UNAVAILABLE,
-                    OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
+                    owner_start::RANGE_NOT_COMPARED, CLUSTER_NOT_READY, FORWARD_UNCERTAIN,
+                    MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
                 };
                 match &err {
                     RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
                         return json_error_code(503, "cluster_unavailable", msg);
                     }
                     RedDBError::Query(msg)
-                        if msg == OWNER_UNAVAILABLE
+                        if msg.starts_with(RANGE_NOT_COMPARED)
+                            || msg == OWNER_UNAVAILABLE
                             || msg == MIRROR_QUORUM_UNAVAILABLE
                             || msg == SCATTER_UNAVAILABLE =>
                     {

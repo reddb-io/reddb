@@ -1802,6 +1802,9 @@ mod universal_ttl_tests {
                 coord
                     .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
                     .expect("attach coordinator");
+                // These new nodes share a test catalog outside their supervisor logs.
+                // Establish initial admission before assigning the fresh ranges.
+                coord.heard_leader(true, true, Vec::new());
                 coord.sync_from_control_log(&cp_log);
                 rt.execute_query("CREATE KV bench_kv").expect("create kv");
 

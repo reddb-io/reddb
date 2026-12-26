@@ -41,6 +41,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Endpoint;
 use tonic::Request;
 
+use crate::cluster::live_coordinator::owner_start::StartingOwner;
 use crate::cluster::{ClusterVoterIdentity, NodeIdentity, SystemRangeOwnerProof};
 use crate::replication::election::{
     quorum_threshold, randomized_election_timeout, ElectionCoordinator, ElectionOutcome,
@@ -368,6 +369,10 @@ fn lease_clock_instant(clock_ms: u64) -> Option<Instant> {
     Some(start + Duration::from_millis(clock_ms.checked_sub(start_ms)?))
 }
 
+/// The pause between two heartbeats while a server that has just started waits
+/// for the answers of its copies.
+const ASK_AGAIN: Duration = Duration::from_millis(20);
+
 /// How far the rows of one copy go, for the choice of a new owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CopyPosition {
@@ -378,6 +383,8 @@ pub(crate) struct CopyPosition {
     pub(crate) unchecked: bool,
 }
 
+type RangeKey = (String, u64);
+
 #[derive(Clone, Copy)]
 struct PeerCopy {
     term: u64,
@@ -385,6 +392,8 @@ struct PeerCopy {
     applied_epoch: u64,
     pending_write: bool,
     position: CopyPosition,
+    /// It has no stored position at all.
+    empty: bool,
 }
 
 struct SupervisorTracker {
@@ -403,6 +412,13 @@ struct SupervisorTracker {
     heartbeat_seq: u64,
     peer_heartbeat_seq: HashMap<String, u64>,
     peer_copies: HashMap<(String, String, u64), PeerCopy>,
+    peer_start_ids: HashMap<String, u64>,
+    /// Peers with ranges of their own that no leader has compared with their
+    /// copies since the peer started.
+    starting_owners: HashMap<String, StartingOwner>,
+    /// The last position that a peer reported before it stopped, for its ranges
+    /// that `starting_owners` names.
+    last_positions: HashMap<(String, String, u64), (u64, u64)>,
     peer_watermark_requested_at: HashMap<String, Instant>,
     /// Per-peer acknowledged control-plane log progress on the leader:
     /// `peer_id -> (term, matched_last_index)`. Cleared on term/leadership
@@ -530,11 +546,18 @@ impl SupervisorTracker {
         }
         self.peer_watermark_requested_at
             .insert(peer.to_owned(), requested_at);
+        let usable = reply.accepted && reply.peer_id == peer && reply.peer_term == term;
+        self.keep_last_positions(peer, reply, usable);
         self.peer_copies.retain(|(id, _, _), _| id != peer);
-        if reply.accepted && reply.peer_id == peer && reply.peer_term == term {
-            let checked = reply.peer_range_watermarks.iter().map(|wm| (wm, false));
-            let unchecked = reply.unchecked_ranges.iter().map(|wm| (wm, true));
-            for (wm, unchecked) in checked.chain(unchecked) {
+        if usable {
+            self.record_start(peer, reply);
+            let checked = reply
+                .peer_range_watermarks
+                .iter()
+                .map(|wm| (wm, false, false));
+            let unchecked = reply.unchecked_ranges.iter().map(|wm| (wm, true, false));
+            let empty = reply.empty_ranges.iter().map(|wm| (wm, true, true));
+            for (wm, unchecked, empty) in checked.chain(unchecked).chain(empty) {
                 self.peer_copies.insert(
                     (peer.to_owned(), wm.collection.clone(), wm.range_id),
                     PeerCopy {
@@ -546,10 +569,68 @@ impl SupervisorTracker {
                             lsn: wm.applied_lsn,
                             unchecked,
                         },
+                        empty,
                     },
                 );
             }
         }
+    }
+
+    /// Before the positions of `peer` are replaced: keep the ones that it had as
+    /// an owner before it stopped. Its next position must not be below them.
+    fn keep_last_positions(&mut self, peer: &str, reply: &SupervisorHeartbeatReply, usable: bool) {
+        if usable && reply.owned_at_start.is_empty() {
+            return;
+        }
+        let closed: HashSet<(&str, u64)> = reply
+            .owned_at_start
+            .iter()
+            .map(|range| (range.collection.as_str(), range.range_id))
+            .collect();
+        for (key, copy) in &self.peer_copies {
+            if key.0 != peer || copy.position.unchecked {
+                continue;
+            }
+            if usable && !closed.contains(&(key.1.as_str(), key.2)) {
+                continue;
+            }
+            if let Some(epoch) = copy.position.row_epoch {
+                self.last_positions
+                    .insert(key.clone(), (epoch, copy.position.lsn));
+            }
+        }
+    }
+
+    fn record_start(&mut self, peer: &str, reply: &SupervisorHeartbeatReply) {
+        if reply.start_id != 0 {
+            self.peer_start_ids.insert(peer.to_owned(), reply.start_id);
+        }
+        let before = self.starting_owners.remove(peer);
+        if reply.owned_at_start.is_empty() {
+            return;
+        }
+        let mut before = before.filter(|owner| owner.start_id == reply.start_id);
+        let now = Instant::now();
+        let ranges = reply
+            .owned_at_start
+            .iter()
+            .map(|range| {
+                let key: RangeKey = (range.collection.clone(), range.range_id);
+                let since = before
+                    .as_mut()
+                    .and_then(|owner| owner.ranges.remove(&key))
+                    .filter(|(_, old)| old.ownership_epoch == range.ownership_epoch)
+                    .and_then(|(since, _)| since);
+                (key, (Some(since.unwrap_or(now)), range.clone()))
+            })
+            .collect();
+        self.starting_owners.insert(
+            peer.to_owned(),
+            StartingOwner {
+                start_id: reply.start_id,
+                ranges,
+            },
+        );
     }
 }
 
@@ -728,6 +809,9 @@ impl SupervisorNode {
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
                 peer_copies: HashMap::new(),
+                peer_start_ids: HashMap::new(),
+                starting_owners: HashMap::new(),
+                last_positions: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
                 peer_control_match_index: HashMap::new(),
                 peer_delta_rejects: HashMap::new(),
@@ -806,6 +890,9 @@ impl SupervisorNode {
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
                 peer_copies: HashMap::new(),
+                peer_start_ids: HashMap::new(),
+                starting_owners: HashMap::new(),
+                last_positions: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
                 peer_control_match_index: HashMap::new(),
                 peer_delta_rejects: HashMap::new(),
@@ -1051,7 +1138,69 @@ impl SupervisorNode {
         let copy = tracker
             .peer_copies
             .get(&(peer.to_owned(), collection.to_owned(), range_id))?;
-        (copy.applied_epoch == epoch).then_some(copy.position)
+        (copy.applied_epoch == epoch && !copy.empty).then_some(copy.position)
+    }
+
+    /// `peer` said at `asked_from` or later that this copy has no position.
+    pub(crate) fn peer_copy_is_empty(
+        &self,
+        peer: &str,
+        collection: &str,
+        range_id: u64,
+        epoch: u64,
+        asked_from: Instant,
+    ) -> bool {
+        let tracker = self.tracker.lock();
+        tracker
+            .peer_watermark_requested_at
+            .get(peer)
+            .is_some_and(|at| *at >= asked_from)
+            && tracker
+                .peer_copies
+                .get(&(peer.to_owned(), collection.to_owned(), range_id))
+                .is_some_and(|copy| copy.applied_epoch == epoch && copy.empty)
+    }
+
+    /// Whether an owner has to wait at its start until the leader has compared
+    /// it with its copies.
+    pub(crate) fn asks_copies_at_start(&self) -> bool {
+        self.config.self_fence_on_quorum_loss && !self.is_alone()
+    }
+
+    pub(crate) fn has_confirmed_leadership(&self) -> bool {
+        let tracker = self.tracker.lock();
+        let now = Instant::now();
+        tracker.is_control_leader
+            && tracker.lease_deadline.is_some_and(|end| end > now)
+            && tracker.cluster_lease_deadline.is_some_and(|end| end > now)
+    }
+
+    pub(crate) fn leader_since(&self) -> Option<Instant> {
+        self.tracker.lock().leader_since
+    }
+
+    pub(crate) fn peer_start_id(&self, peer: &str) -> Option<u64> {
+        self.tracker.lock().peer_start_ids.get(peer).copied()
+    }
+
+    pub(crate) fn starting_owners(&self) -> std::collections::BTreeMap<String, StartingOwner> {
+        let tracker = self.tracker.lock();
+        tracker
+            .starting_owners
+            .iter()
+            .map(|(peer, owner)| (peer.clone(), owner.clone()))
+            .collect()
+    }
+
+    /// Where `owner` was before its start, if it told this leader.
+    pub(crate) fn last_position_before_start(
+        &self,
+        owner: &str,
+        collection: &str,
+        range_id: u64,
+    ) -> Option<(u64, u64)> {
+        let key = (owner.to_owned(), collection.to_owned(), range_id);
+        self.tracker.lock().last_positions.get(&key).copied()
     }
 
     /// Decisions in the log of this node that are not committed.
@@ -1859,24 +2008,23 @@ impl SupervisorNode {
         };
         drop(ballot);
 
-        // Materialize newly committed cluster catalog updates immediately.
-        let (peer_range_watermarks, unchecked_ranges) =
-            if let Some(coord) = self.cluster_coordinator() {
-                // Replication just refreshed the cached commit index. No second
-                // disk read or JSON decode when the catalog is already current.
-                coord.sync_from_supervisor_log();
-                (
-                    coord.local_range_watermarks_proto(),
-                    coord.unchecked_copies_proto(),
-                )
-            } else {
-                Default::default()
-            };
         // Without the last decisions this node may not know its successor.
         let knows_decisions = self
             .control_log()
             .summary()
             .is_ok_and(|(commit, ..)| commit >= req.control_plane_commit_index);
+        // Materialize newly committed cluster catalog updates immediately.
+        let mut ranges = SupervisorHeartbeatReply::default();
+        if let Some(coord) = self.cluster_coordinator() {
+            // Replication just refreshed the cached commit index. No second
+            // disk read or JSON decode when the catalog is already current.
+            coord.sync_from_supervisor_log();
+            coord.heard_leader(req.compares_owners, knows_decisions, req.start_waits_for);
+            ranges.peer_range_watermarks = coord.local_range_watermarks_proto();
+            (ranges.unchecked_ranges, ranges.empty_ranges) = coord.copies_at_start_proto();
+            ranges.owned_at_start = coord.owned_at_start_proto();
+            ranges.start_id = coord.start_id();
+        }
 
         // Catalog publication may outlive this term. Never restore the old
         // leader's lease after a concurrent vote.
@@ -1984,9 +2132,8 @@ impl SupervisorNode {
             peer_id: self.config.node_id.clone(),
             known_leader_id: req.leader_id,
             known_leader_addr: req.leader_addr,
-            peer_range_watermarks,
             lease_clock_ms: lease_clock_ms(),
-            unchecked_ranges,
+            ..ranges
         }
     }
 
@@ -2566,6 +2713,9 @@ impl SupervisorNode {
                             for dead_id in dead_peers {
                                 let _ = coord.failover_unreachable_member(&dead_id).await;
                             }
+                            if coord.check_starting_owners().await {
+                                tick = tick.min(ASK_AGAIN);
+                            }
                             let coord_heal = Arc::clone(&coord);
                             tokio::spawn(async move {
                                 coord_heal.reconcile_cluster_health().await;
@@ -2938,6 +3088,11 @@ impl SupervisorNode {
                 control_plane_entries: cp_entries,
                 leader_head_lsn: head_lsn,
                 lease_clock_ms: Some(lease_clock_ms.unwrap_or(0)),
+                compares_owners: true,
+                start_waits_for: self
+                    .cluster_coordinator()
+                    .map(|coord| coord.silent_copies_of(peer_id))
+                    .unwrap_or_default(),
             },
             sent_is_delta,
             sent_matched_base,
@@ -4074,6 +4229,8 @@ impl ElectionTransport for GrpcElectionTransport {
             // Only the leader polls all peers. Time spent as a follower must
             // not count towards the new leader's unreachable-peer deadline.
             tracker.peer_copies.clear();
+            tracker.starting_owners.clear();
+            tracker.last_positions.clear();
             for peer in self.node.remote_peers() {
                 tracker
                     .peer_watermark_requested_at
@@ -4395,8 +4552,11 @@ mod tests {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
         });
-        let payload =
-            serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges { ranges: vec![] }).unwrap();
+        let payload = serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![],
+            starts: Default::default(),
+        })
+        .unwrap();
         let proposal = leader.handle_propose_control_plane_entry(SupervisorControlPlaneProposal {
             kind: DurableControlPlaneKind::OwnershipTransition.as_u8().into(),
             payload: payload.clone(),
@@ -5334,6 +5494,7 @@ mod tests {
             control_plane_entries: vec![],
             leader_head_lsn: 42,
             lease_clock_ms: None,
+            ..Default::default()
         });
         assert!(hb.accepted);
         assert_eq!(hb.peer_watermark, 42);

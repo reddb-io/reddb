@@ -136,10 +136,12 @@ impl Reconciliation {
 
 impl LiveClusterCoordinator {
     pub(crate) fn ready_to_route(&self) -> bool {
-        self.supervisor.inventory_id().is_none()
-            || (!self.supervisor.is_stopped()
-                && self.supervisor.has_valid_cluster_lease()
-                && self.peers.read().contains_key(&self.config.node_id))
+        if self.supervisor.inventory_id().is_none() {
+            return self.has_starting_catalog();
+        }
+        !self.supervisor.is_stopped()
+            && self.supervisor.has_valid_cluster_lease()
+            && self.peers.read().contains_key(&self.config.node_id)
     }
 
     pub(super) fn wait_for_admission(&self, deadline: Option<Instant>) -> RedDBResult<()> {

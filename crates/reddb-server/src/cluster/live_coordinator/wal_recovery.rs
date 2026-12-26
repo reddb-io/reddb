@@ -2005,6 +2005,7 @@ mod tests {
                 );
                 peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
                     ranges: vec![WireRangeOwnership::from_range(&promoted)],
+                    starts: BTreeMap::new(),
                 });
             }
             let probed = peer.handle_recover_range_wal(position.clone());
@@ -2121,6 +2122,7 @@ mod tests {
             );
             peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
                 ranges: vec![WireRangeOwnership::from_range(&promoted)],
+                starts: BTreeMap::new(),
             });
             let position = ClusterRangeWalRequest {
                 by_position: true,
@@ -2213,6 +2215,7 @@ mod tests {
         let wire = WireRangeOwnership::from_range(&promoted);
         peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
             ranges: vec![wire.clone()],
+            starts: BTreeMap::new(),
         });
         // Catalog replay canonicalizes slot zero to RangeBound::Min. Use
         // the installed placement, just as a repair scheduled after replay does.
@@ -2413,6 +2416,7 @@ mod tests {
                 lower = prior.transfer_to(lower.owner().clone(), [third]);
                 peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
                     ranges: vec![WireRangeOwnership::from_range(&lower)],
+                    starts: BTreeMap::new(),
                 });
                 assert_eq!(peer.evicted_range_rows_total(), 0);
                 assert_eq!(lower.role_of(&peer.local_identity), RangeRole::NoCopy);
@@ -2564,6 +2568,7 @@ mod tests {
             lower = prior.transfer_to(lower.owner().clone(), [third.clone()]);
             peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
                 ranges: vec![WireRangeOwnership::from_range(&lower)],
+                starts: BTreeMap::new(),
             });
 
             // Former owner must retain its local rows fenced while the RF=3 vacancy is open.

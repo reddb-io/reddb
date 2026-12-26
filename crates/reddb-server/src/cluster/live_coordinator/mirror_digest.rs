@@ -522,6 +522,7 @@ mod tests {
         let wire = WireRangeOwnership::from_range(&owner);
         peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
             ranges: vec![wire.clone()],
+            starts: BTreeMap::new(),
         });
         let range = wire.to_range_ownership().unwrap();
         let cold = || peer.range_hashes(&range, &wire, false);
@@ -616,6 +617,7 @@ mod tests {
         let range = wire.to_range_ownership().unwrap();
         peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
             ranges: vec![wire.clone()],
+            starts: BTreeMap::new(),
         });
         let store = rt.db().store();
         let before = peer.range_watermarks.read().clone();
@@ -776,6 +778,7 @@ mod tests {
         let wire = WireRangeOwnership::from_range(&owner);
         peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
             ranges: vec![wire.clone()],
+            starts: BTreeMap::new(),
         });
         let range = wire.to_range_ownership().unwrap();
         let store = rt.db().store();

@@ -123,6 +123,11 @@ message SupervisorHeartbeatRequest {
   // The newest `lease_clock_ms` that the leader has from this node, 0 before
   // the first one. The lease starts there. Missing: an older leader.
   optional uint64 lease_clock_ms = 9;
+  // This leader compares an owner that has just started with its copies.
+  // Missing: an older leader. The owner then opens its ranges by itself.
+  bool compares_owners = 10;
+  // The servers whose answers a range of this node still waits for.
+  repeated string start_waits_for = 11;
 }
 
 message RangeWatermark {
@@ -152,6 +157,26 @@ message SupervisorHeartbeatReply {
   // Copies that no owner has checked since this node started. They can't become
   // the owner, but they still say how far their rows go.
   repeated RangeWatermark unchecked_ranges = 11;
+  // Copies from the start of this node without any stored position. A range
+  // that never had a row looks like this, and so does an empty disk.
+  repeated RangeWatermark empty_ranges = 12;
+  // Ranges that this node owns and keeps closed since its start, until the
+  // leader has compared them with their copies.
+  repeated OwnedRangeAtStart owned_at_start = 13;
+  // Another number at every start of this node.
+  uint64 start_id = 14;
+}
+
+message OwnedRangeAtStart {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 ownership_epoch = 3;
+  uint64 row_epoch = 4;
+  uint64 applied_lsn = 5;
+  // The log on this node's disk already named it as the owner.
+  bool in_own_log = 6;
+  // The rows are not complete. Never evidence that the range is empty.
+  bool only_a_part = 7;
 }
 
 message SupervisorSignalMessage {
@@ -365,6 +390,10 @@ message ClusterRangeBatchRequest {
   // epoch of the position before it. Zero when the owner doesn't know.
   uint64 epoch_first_lsn = 12;
   uint64 previous_epoch = 13;
+  // The epoch for which the owner vouches that it has every confirmed row up
+  // to `snapshot_watermark_lsn`. A copy with a newer position keeps its rows.
+  // Missing: an older owner.
+  optional uint64 owner_row_epoch = 14;
 }
 
 message ClusterRangeBatchReply {

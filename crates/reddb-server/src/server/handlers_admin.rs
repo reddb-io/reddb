@@ -1201,10 +1201,20 @@ impl RedDBServer {
                 "data_complete".to_string(),
                 JsonValue::Bool(snap.data_complete),
             );
+            if snap.ranges_not_compared > 0 {
+                cluster_obj.insert(
+                    "ranges_waiting_for_copies".to_string(),
+                    JsonValue::Number(snap.ranges_not_compared as f64),
+                );
+                let names = snap.waits_for.iter().cloned().map(JsonValue::String);
+                cluster_obj.insert("waits_for".to_string(), JsonValue::Array(names.collect()));
+            }
             object.insert("cluster".to_string(), JsonValue::Object(cluster_obj));
 
             if startup {
                 // Peers start one after the other and need no lease for that.
+            } else if snap.ranges_not_compared > 0 {
+                cluster_unready_reason = Some("cluster_ranges_wait_for_copies");
             } else if !snap.start_copies_done {
                 cluster_unready_reason = Some("cluster_snapshot_install_in_progress");
             } else if !snap.has_quorum_lease {
