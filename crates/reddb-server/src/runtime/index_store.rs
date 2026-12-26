@@ -2663,6 +2663,7 @@ pub(crate) enum MutationTestPhase {
     StoragePublished,
     BeforeResultCacheInvalidation,
     TransactionWalCommitted,
+    QueuePushStarted,
     /// The log record of a change is on disk, its xid is still open.
     LoggedBeforeCommit,
     ResultCacheFormatCheckpointed,

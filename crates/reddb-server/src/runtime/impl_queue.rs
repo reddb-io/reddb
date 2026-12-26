@@ -1942,6 +1942,11 @@ impl RedDBRuntime {
         raw_query: &str,
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
+        #[cfg(test)]
+        if let QueueCommand::Push { queue, .. } = cmd {
+            self.index_store_ref()
+                .mutation_test_hook(queue, super::MutationTestPhase::QueuePushStarted);
+        }
         let queues = match cmd {
             QueueCommand::Move {
                 source,

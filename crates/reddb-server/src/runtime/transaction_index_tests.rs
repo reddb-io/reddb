@@ -13,6 +13,100 @@ use reddb_types::Value;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[test]
+fn committed_savepoints_survive_restart_together() {
+    const CHILD: &str = "REDDB_TEST_SAVEPOINT_COMMIT_PATH";
+    let open = |path: &std::path::Path| {
+        RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open")
+    };
+    let query = |rt: &RedDBRuntime, client, sql: &str| {
+        set_current_connection_id(client);
+        let result = rt.execute_query(sql);
+        clear_current_connection_id();
+        result.unwrap_or_else(|error| panic!("{client}: {sql}: {error}"))
+    };
+    let rows = |rt: &RedDBRuntime, client| {
+        let answer = query(rt, client, "SELECT id, v FROM ledger ORDER BY id");
+        answer
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                (
+                    row.get("id").unwrap().clone(),
+                    row.get("v").unwrap().clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = vec![(Value::Integer(1), Value::Integer(10))];
+    let after = vec![
+        (Value::Integer(1), Value::Integer(7)),
+        (Value::Integer(2), Value::Integer(2)),
+        (Value::Integer(3), Value::Integer(1)),
+    ];
+    if let Some(path) = std::env::var_os(CHILD) {
+        let rt = open(std::path::Path::new(&path));
+        query(
+            &rt,
+            1,
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, v INTEGER)",
+        );
+        assert_eq!(
+            query(&rt, 1, "INSERT INTO ledger (id, v) VALUES (1, 10)").affected_rows,
+            1
+        );
+        query(&rt, 2, "BEGIN");
+        assert_eq!(
+            query(&rt, 2, "UPDATE ledger SET v = 7 WHERE id = 1").affected_rows,
+            1
+        );
+        query(&rt, 2, "SAVEPOINT kept");
+        assert_eq!(
+            query(&rt, 2, "INSERT INTO ledger (id, v) VALUES (2, 2)").affected_rows,
+            1
+        );
+        query(&rt, 2, "RELEASE SAVEPOINT kept");
+        query(&rt, 2, "SAVEPOINT undone");
+        assert_eq!(
+            query(&rt, 2, "INSERT INTO ledger (id, v) VALUES (4, 99)").affected_rows,
+            1
+        );
+        query(&rt, 2, "ROLLBACK TO SAVEPOINT undone");
+        query(&rt, 2, "SAVEPOINT last_part");
+        assert_eq!(
+            query(&rt, 2, "INSERT INTO ledger (id, v) VALUES (3, 1)").affected_rows,
+            1
+        );
+        query(&rt, 3, "BEGIN");
+        assert_eq!(rows(&rt, 3), before);
+        query(&rt, 2, "COMMIT");
+        assert_eq!(rows(&rt, 3), before);
+        query(&rt, 3, "ROLLBACK");
+        assert_eq!(rows(&rt, 3), after);
+        eprintln!("\nwriter-ok committed_savepoints_survive_restart_together");
+        std::process::exit(72);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("savepoint.rdb");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::transaction_index_tests::committed_savepoints_survive_restart_together",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(72), "missing commit or comparison");
+    assert_eq!(rows(&open(&path), 4), after);
+    eprintln!(
+        "\nreopen-ok committed_savepoints_survive_restart_together child={} rows={}",
+        status.code().unwrap(),
+        after.len()
+    );
+}
+
 thread_local! {
     /// [`Server::by_index`] of this thread alone.
     pub(super) static READS_BY_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
