@@ -2930,7 +2930,7 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
     stream
 }
 
-async fn check_large_statement(operation: &str) {
+async fn check_large_statement(operation: &str, count: i64) {
     use reddb_wire::legacy::WireValue;
     use reddb_wire::redwire::{decode_bulk_ok_count_payload, MessageKind};
 
@@ -2966,7 +2966,7 @@ async fn check_large_statement(operation: &str) {
     let check_copies = |wanted: Option<i64>| {
         let expected: Vec<_> = wanted
             .into_iter()
-            .flat_map(|value| (1..=5000).map(move |id| (id, value)))
+            .flat_map(|value| (1..=count).map(move |id| (id, value)))
             .collect();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -3020,10 +3020,10 @@ async fn check_large_statement(operation: &str) {
     };
 
     match operation {
-        "insert" => insert(1, 5000),
+        "insert" => insert(1, count),
         "update" | "delete" => {
-            for start in (1..=5000).step_by(1000) {
-                insert(start, 1000);
+            for start in (1..=count).step_by(1000) {
+                insert(start, (count + 1 - start).min(1000));
             }
             tokio::task::block_in_place(|| check_copies(Some(7)));
             run_sql(if operation == "update" {
@@ -3041,7 +3041,7 @@ async fn check_large_statement(operation: &str) {
                     reddb_server::wire::redwire::start_redwire_listener_on(listener, runtime).await;
             });
             let mut stream = redwire_connect_anonymous(address).await;
-            let rows: Vec<_> = (1..=5000)
+            let rows: Vec<_> = (1..=count)
                 .map(|id| vec![WireValue::I64(id), WireValue::I64(7)])
                 .collect();
             let reply = b98_send_bulk(
@@ -3060,7 +3060,10 @@ async fn check_large_statement(operation: &str) {
                 "{}",
                 String::from_utf8_lossy(&reply.payload)
             );
-            assert_eq!(decode_bulk_ok_count_payload(&reply.payload).unwrap(), 5000);
+            assert_eq!(
+                decode_bulk_ok_count_payload(&reply.payload).unwrap() as i64,
+                count
+            );
         }
         _ => unreachable!(),
     }
@@ -3077,22 +3080,24 @@ async fn check_large_statement(operation: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn large_statement_insert_reaches_each_copy() {
-    check_large_statement("insert").await;
+    for count in [4095, 4096, 4097, 5000] {
+        check_large_statement("insert", count).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn large_statement_update_reaches_each_copy() {
-    check_large_statement("update").await;
+    check_large_statement("update", 5000).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn large_statement_delete_reaches_each_copy() {
-    check_large_statement("delete").await;
+    check_large_statement("delete", 5000).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn large_statement_bulk_reaches_each_copy() {
-    check_large_statement("bulk").await;
+    check_large_statement("bulk", 5000).await;
 }
 
 /// Phase E Pillar 1: Cluster-aware zero-SQL-parse `BulkInsertBinary` and

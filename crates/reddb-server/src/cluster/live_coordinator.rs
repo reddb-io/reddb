@@ -112,6 +112,7 @@ pub(crate) mod deterministic_sim;
 mod failure_domains;
 mod managed;
 mod mirror_rebalance;
+pub(crate) mod range_frames;
 mod read_coalescer;
 pub use read_coalescer::ReadCoalescerTelemetry;
 #[cfg(test)]
@@ -9901,7 +9902,7 @@ impl LiveClusterCoordinator {
                 };
                 let capture = runtime.current_xid().is_none()
                     && match &parsed_expr {
-                        Some(QueryExpr::Insert(query)) => query.on_conflict.is_some(),
+                        Some(QueryExpr::Insert(query)) => batch_insert::needs_insert_ids(query),
                         // Local fragments are parsed inside the mutation engine.
                         None => true,
                         _ => false,
@@ -9919,15 +9920,14 @@ impl LiveClusterCoordinator {
                 } else {
                     (write()?, None)
                 };
-                // A global CDC poll can truncate a large batch or include concurrent writers.
-                // For keyed replays use the exact mutation outputs instead.
                 let cdc = if let Some(batch) = &captured {
                     if result.affected_rows != batch.inserted.len() as u64 {
                         return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
                     }
                     Vec::new()
                 } else {
-                    runtime.cdc_poll(before, 4096)
+                    let affected = usize::try_from(result.affected_rows).unwrap_or(usize::MAX);
+                    runtime.cdc_poll(before, affected.max(range_frames::ROWS_PER_PART))
                 };
                 // Atomic non-versioned KV replacements (`kv_write::create(..., Some(old_id))`)
                 // physically remove `old_id` and insert `new_id` on the owner while emitting
@@ -17043,7 +17043,8 @@ impl LiveClusterCoordinator {
                         && last.range_id == item.range_id
                         && last.term == item.term
                         && last.ownership_epoch == item.ownership_epoch
-                        && last.total_records < 4096
+                        && last.total_records.saturating_add(item.record_count)
+                            <= range_frames::ROWS_PER_PART as u32
                     {
                         last.total_records = last.total_records.saturating_add(item.record_count);
                         last.expected_peers = last.expected_peers.min(item.expected_peers);
@@ -17143,6 +17144,14 @@ impl LiveClusterCoordinator {
                 epoch_first_lsn: batch.epoch_start.first_lsn,
                 previous_epoch: batch.epoch_start.previous,
             };
+            if prost::Message::encoded_len(&req) > range_frames::MESSAGE_LIMIT {
+                for tx in batch.waiters {
+                    let _ = tx.send(MirrorShipOutcome::Failed(
+                        "large range batch requires a replication stream".into(),
+                    ));
+                }
+                return;
+            }
             let outcome = match sup
                 .send_replicate_range_batch_rpc(addr, req, MIRROR_DELIVERY_TIMEOUT)
                 .await
@@ -17170,6 +17179,7 @@ impl LiveClusterCoordinator {
 
         handle.spawn(async move {
             let mut next_seq: u64 = 1;
+            let message_limit = crate::transport::grpc_max_message_bytes();
             let mut active: Option<ActivePeerStream> = None;
             let mut use_unary_fallback = false;
             let mut encoder = MirrorFrameEncoder::default();
@@ -17443,9 +17453,14 @@ impl LiveClusterCoordinator {
                             waiters: batch.waiters,
                         },
                     );
-                    if stream.out_tx.send(frame).await.is_err() {
+                    if let Err(reason) = range_frames::send(
+                        &stream.out_tx,
+                        frame,
+                        batch.total_records,
+                        message_limit,
+                    ).await {
                         stream_broken = true;
-                        broken_reason = "mirror stream send closed".to_string();
+                        broken_reason = reason.to_owned();
                     }
                 }
 
