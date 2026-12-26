@@ -1854,7 +1854,7 @@ mod tests {
                 let mut middle = initial.clone();
                 middle[0].key = Value::Integer(6);
                 middle[0].revision = 11;
-                let change = "k = 6, revision = revision + 1 WHERE slot = 1";
+                let change = "\"k\" = 6, revision = revision + 1 WHERE slot = 1";
                 update(&rt, change, &middle[..1], false);
                 set_current_connection_id(MIDDLE);
                 exec(&rt, "BEGIN");
@@ -1864,7 +1864,7 @@ mod tests {
                 let mut latest = middle.clone();
                 latest[0].key = Value::Integer(7);
                 latest[0].revision = 12;
-                let change = "k = 7, revision = revision + 1 WHERE slot = 1";
+                let change = "\"k\" = 7, revision = revision + 1 WHERE slot = 1";
                 update(&rt, change, &latest[..1], false);
                 check(&rt, &latest, None);
                 set_current_connection_id(MIDDLE);
