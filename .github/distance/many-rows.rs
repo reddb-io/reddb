@@ -1,12 +1,11 @@
-//! many-rows ADDR CONNECTIONS ROWS_EACH TABLES SECONDS: INSERTs of many new rows, one open request per connection.
-//! Prints the number of confirmed rows every half second, and one line of JSON at the end.
-//! It ends without an error when the server goes away: the last number is what was confirmed.
+//! many-rows ADDR CONNECTIONS ROWS_EACH TABLES ROWS: INSERTs of ROWS new rows, one open request per connection.
+//! Prints one line of JSON. `per_s` leaves out the first quarter, with the first save of each table.
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 struct Wire {
     stream: TcpStream,
@@ -71,44 +70,45 @@ fn statement(table: u64, first: u64, rows: u64) -> Vec<u8> {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let n = |k: usize| a[k].parse::<u64>().unwrap();
-    let (connections, rows, tables, seconds) = (n(1), n(2), n(3), n(4));
+    let (connections, rows, tables, all) = (n(1), n(2), n(3), n(4));
     let next: Arc<Vec<AtomicU64>> = Arc::new((0..tables).map(|_| AtomicU64::new(0)).collect());
-    let (stop, done, gone) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (done, quarter) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let began = Instant::now();
     let threads: Vec<_> = (0..connections)
         .map(|k| {
-            let (addr, next, stop, done, gone) = (a[0].clone(), next.clone(), stop.clone(), done.clone(), gone.clone());
+            let (addr, next, done, quarter) = (a[0].clone(), next.clone(), done.clone(), quarter.clone());
             std::thread::spawn(move || {
                 let mut waits: Vec<u64> = Vec::new();
                 let mut wire = Wire::open(&addr).unwrap();
                 let table = k % tables;
-                while !stop.load(SeqCst) {
+                loop {
                     let first = next[table as usize].fetch_add(rows, SeqCst) + 1;
+                    if first > all / tables {
+                        return waits;
+                    }
                     let body = statement(table, first, rows);
                     let sent = Instant::now();
-                    if wire.ask(0x28, &body, 2).is_err() {
-                        gone.fetch_add(1, SeqCst);
-                        break;
-                    }
+                    wire.ask(0x28, &body, 2).unwrap();
                     waits.push(sent.elapsed().as_micros() as u64);
-                    done.fetch_add(rows, SeqCst);
+                    let before = done.fetch_add(rows, SeqCst);
+                    if before < all / 4 && before + rows >= all / 4 {
+                        quarter.store(began.elapsed().as_micros() as u64, SeqCst);
+                    }
                 }
-                waits
             })
         })
         .collect();
-    for half in 1..=2 * seconds {
-        std::thread::sleep((began + Duration::from_millis(500 * half)).saturating_duration_since(Instant::now()));
-        println!("{}", done.load(SeqCst));
-        std::io::stdout().flush().unwrap();
-        if gone.load(SeqCst) == connections {
-            break;
-        }
-    }
-    let took = began.elapsed().as_secs_f64();
-    stop.store(true, SeqCst);
     let mut waits: Vec<u64> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+    let took = began.elapsed().as_secs_f64();
+    let later = took - quarter.load(SeqCst) as f64 / 1e6;
     waits.sort_unstable();
     let part = |thousandth: usize| waits.get(waits.len() * thousandth / 1000).copied().unwrap_or(0) as f64 / 1000.0;
-    println!("{{\"rows\":{},\"seconds\":{took:.1},\"p50_ms\":{:.1},\"p99_ms\":{:.1},\"longest_ms\":{:.1},\"gone\":{}}}", done.load(SeqCst), part(500), part(990), waits.last().copied().unwrap_or(0) as f64 / 1000.0, gone.load(SeqCst));
+    println!(
+        "{{\"rows\":{},\"seconds\":{took:.1},\"per_s\":{:.0},\"p50_ms\":{:.1},\"p99_ms\":{:.1},\"longest_ms\":{:.1}}}",
+        done.load(SeqCst),
+        (all - all / 4) as f64 / later,
+        part(500),
+        part(990),
+        waits.last().copied().unwrap_or(0) as f64 / 1000.0
+    );
 }

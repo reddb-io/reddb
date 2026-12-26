@@ -12,9 +12,9 @@ defaults:
     shell: bash
 jobs:
   load:
-    name: Loads of new rows, three distances between two saves
+    name: One million new rows, three distances between two saves
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
@@ -38,19 +38,13 @@ jobs:
           lscpu | grep "Model name"; free -m | head -2; df -hT . | tail -1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: red-distance, path: red-distance, retention-days: 30 }
-      - name: One short case first
-        env: { CASES: "8/1/0", WAYS: "16384 131072", WINDOW_S: "10" }
-        run: |
-          set -euo pipefail
-          mkdir -p short && cd short
-          python3 -u ../.github/distance/distance_load.py ../many-rows ../red-distance 2 2>&1 | tee ../short.txt
-          grep -q '^END' ../short.txt
       - name: The loads
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p load && cd load
-          python3 -u ../.github/distance/distance_load.py ../many-rows ../red-distance 4 2>&1 | tee ../result.txt
+          python3 -u ../.github/distance/distance_light.py ../many-rows ../red-distance 2>&1 | tee ../result.txt
           grep -q '^END' ../result.txt
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: load-distance, path: "result.txt\nshort.txt\nload/whole/*", retention-days: 30, if-no-files-found: ignore }
+        with: { name: load-distance, path: "result.txt\nload/whole/*", retention-days: 30, if-no-files-found: ignore }
