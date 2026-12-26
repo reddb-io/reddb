@@ -1,5 +1,6 @@
 //! What a start makes of a log, against a model that applies it step by step.
 
+use super::log_ahead::{is_enough, Room, ALONE, MOST_WAITING, WAITING_SHARE};
 use super::*;
 use reddb_engine::storage::metadata::MetadataValue;
 use std::collections::BTreeMap;
@@ -262,6 +263,13 @@ fn a_start_applies(seed: u64, resident_memory_bytes_max: Option<u64>, references
         // The fourth reads the same log, beside what the third saved of it.
         let store = UnifiedStore::open_with_config(&path, config.clone()).expect(start);
         assert_has_the_rows(&store, &model, &format!("{case}, {start}"));
+        let waited = MOST_WAITING.get();
+        assert!(waited > 0, "{case}: no log was read");
+        if let (Some(memory), None) = (resident_memory_bytes_max, ALONE.get()) {
+            // A core alone has one small window at a time.
+            let most = (memory / WAITING_SHARE).max(2 * 64 * 1024);
+            assert!(waited <= most, "{case}: {waited} bytes of log waited");
+        }
         if resident_memory_bytes_max.is_some_and(|bytes| bytes < 10_000_000) {
             assert!(
                 store.replay_checkpoint_flushes() > 0,
@@ -285,9 +293,43 @@ fn a_start_applies_the_log_as_step_by_step() {
 
 #[test]
 fn a_start_with_little_memory_applies_the_log_as_step_by_step() {
-    for seed in 11..=13 {
+    // By itself it works alone. Then with a thread that reads ahead, also
+    // while the start saves.
+    a_start_applies(11, Some(1024 * 1024), false);
+    ALONE.set(Some(false));
+    for seed in 12..=14 {
         a_start_applies(seed, Some(1024 * 1024), false);
     }
+}
+
+/// What waits between the thread that reads the log and the start that applies
+/// it is a small part of the memory. In a container of 256 MB, 6 MB of log with
+/// rows of 20 bytes were enough to end the server.
+#[test]
+fn the_memory_decides_how_much_log_waits() {
+    const MIB: u64 = 1024 * 1024;
+    for memory in [1, 64, 107, 200, 202, 256, 400, 768, 4_096, 65_536].map(|mib| mib * MIB) {
+        for cores in [1, 2, 4, 64] {
+            let room = Room::on(cores, Some(memory));
+            if room.alone {
+                assert!(cores == 1 || memory < 202 * MIB, "{memory} {cores}");
+                assert_eq!(room.window_bytes, 64 * 1024);
+                continue;
+            }
+            // The reader fills a window with commits that are as large as they
+            // can be there, while nothing is applied.
+            let mut waiting = 0;
+            while !is_enough(waiting, room.window_bytes) {
+                waiting += 2 * room.window_bytes - 1;
+            }
+            assert!(
+                cores > 1 && waiting <= memory / WAITING_SHARE,
+                "{memory} {cores}: {waiting}"
+            );
+        }
+    }
+    assert_eq!(Room::on(4, None), Room::on(4, Some(1024 * MIB)));
+    assert_eq!(Room::on(4, None).window_bytes, MIB);
 }
 
 #[test]
@@ -298,13 +340,14 @@ fn a_start_that_keeps_all_rows_in_memory_applies_the_log_as_step_by_step() {
 #[test]
 fn a_start_applies_rows_that_refer_to_each_other_in_the_order_of_the_log() {
     a_start_applies(31, Some(1024 * 1024 * 1024), true);
+    ALONE.set(Some(false));
     a_start_applies(32, Some(1024 * 1024), true);
 }
 
 /// With one core there is no thread that reads ahead.
 #[test]
 fn a_start_with_one_core_applies_the_log_as_step_by_step() {
-    super::log_ahead::ALONE.set(true);
+    ALONE.set(Some(true));
     a_start_applies(41, Some(1024 * 1024 * 1024), false);
     a_start_applies(42, Some(1024 * 1024), false);
     a_start_applies(43, Some(1024 * 1024), true);

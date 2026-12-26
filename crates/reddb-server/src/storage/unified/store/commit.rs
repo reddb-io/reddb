@@ -3449,7 +3449,8 @@ impl StoreCommitCoordinator {
             replay_end_lsn: None,
         };
 
-        let window_bytes = check_bytes.min(log_ahead::window_bytes_max());
+        let mut room = log_ahead::Room::of(store.config.resident_memory_bytes_max);
+        room.window_bytes = room.window_bytes.min(check_bytes);
         let mut final_lsn = 0;
         std::thread::scope(|scope| -> io::Result<()> {
             let _stop = log_ahead::StopReading(&ahead);
@@ -3458,13 +3459,13 @@ impl StoreCommitCoordinator {
                 store,
                 wal_path,
                 generation: replay_coordinator.map(|coordinator| &coordinator.wal_generation),
-                window_bytes,
+                room,
                 ahead: &ahead,
                 events,
                 records: reader.iter(),
                 progress: Default::default(),
             });
-            if !log_ahead::is_alone() {
+            if !room.alone {
                 let log = log.take();
                 std::thread::Builder::new()
                     .name("reddb-log-ahead".into())
@@ -3509,7 +3510,7 @@ impl StoreCommitCoordinator {
                         let resume_lsn = window.resume_lsn;
                         let mut changes = Vec::with_capacity(window.actions.len());
                         for action in window.actions {
-                            let large = action.is_large(window_bytes);
+                            let large = action.is_large(room.window_bytes);
                             if !large {
                                 flush_state.note_action(action.bytes);
                                 if action.changes_only_rows() {
@@ -3519,26 +3520,25 @@ impl StoreCommitCoordinator {
                             }
                             // Everything before a changed definition is applied
                             // before it, in every collection.
-                            log_ahead::apply_changes(store, std::mem::take(&mut changes))?;
+                            log_ahead::apply_changes(
+                                store,
+                                std::mem::take(&mut changes),
+                                room.alone,
+                            )?;
                             if !large {
                                 log_ahead::apply_definition(store, action.action)?;
                                 continue;
                             }
-                            log_ahead::apply_large(
-                                store,
-                                action.action,
-                                window_bytes,
-                                |rows_bytes| {
-                                    flush_state.note_action(rows_bytes);
-                                    flush_state.maybe_flush(
-                                        resume_lsn,
-                                        &mut ownership_journal,
-                                        &mut latest_ownership_epoch,
-                                    )
-                                },
-                            )?;
+                            log_ahead::apply_large(store, action.action, room, |rows_bytes| {
+                                flush_state.note_action(rows_bytes);
+                                flush_state.maybe_flush(
+                                    resume_lsn,
+                                    &mut ownership_journal,
+                                    &mut latest_ownership_epoch,
+                                )
+                            })?;
                         }
-                        log_ahead::apply_changes(store, changes)?;
+                        log_ahead::apply_changes(store, changes, room.alone)?;
                         flush_state.maybe_flush(
                             resume_lsn,
                             &mut ownership_journal,
@@ -3615,6 +3615,8 @@ impl StoreCommitCoordinator {
             }
         })?;
 
+        #[cfg(test)]
+        log_ahead::MOST_WAITING.set(ahead.most.load(Ordering::Relaxed));
         if !flush_state.ownership_recovered {
             store.check_collection_models()?;
             if let (Some(coordinator), Some(valid_lsn)) = (coordinator, incomplete_wal_tail) {

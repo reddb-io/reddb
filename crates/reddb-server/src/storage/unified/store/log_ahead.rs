@@ -28,27 +28,65 @@ const AHEAD_WINDOWS: u64 = 4;
 /// Many rows at a time are worth the way to the other cores. A core alone
 /// applies rows soon after it has read them.
 const WINDOW_BYTES: u64 = 1024 * 1024;
+const WINDOW_BYTES_MIN: u64 = 256 * 1024;
 const WINDOW_BYTES_ALONE: u64 = 64 * 1024;
+
+/// One part in so many of the memory for rows is for log that waits. A small
+/// row takes several times its bytes in the log.
+pub(super) const WAITING_SHARE: u64 = 128;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the start works alone, instead of what [`Room::of`] finds.
+    pub(super) static ALONE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The most bytes of log that waited in the last start of this thread.
+    pub(super) static MOST_WAITING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether the start has one core only.
-pub(super) fn is_alone() -> bool {
-    #[cfg(test)]
-    if ALONE.get() {
-        return true;
+/// How a start works through the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Room {
+    /// The start reads the log itself, on one core.
+    pub(super) alone: bool,
+    pub(super) window_bytes: u64,
+}
+
+impl Room {
+    /// The memory decides how much log may wait. If that is too little to keep
+    /// several cores busy, the start works alone.
+    pub(super) fn of(resident_memory_bytes_max: Option<u64>) -> Self {
+        let room = Self::on(rayon::current_num_threads(), resident_memory_bytes_max);
+        #[cfg(test)]
+        if let Some(alone) = ALONE.get() {
+            return Self {
+                alone,
+                window_bytes: if alone {
+                    WINDOW_BYTES_ALONE
+                } else {
+                    WINDOW_BYTES
+                },
+            };
+        }
+        room
     }
-    rayon::current_num_threads() == 1
-}
 
-pub(super) fn window_bytes_max() -> u64 {
-    if is_alone() {
-        WINDOW_BYTES_ALONE
-    } else {
-        WINDOW_BYTES
+    pub(super) fn on(cores: usize, resident_memory_bytes_max: Option<u64>) -> Self {
+        // One more window is being applied, and the last commit of a window
+        // may reach into the next one.
+        let window_bytes = resident_memory_bytes_max.map_or(WINDOW_BYTES, |bytes| {
+            (bytes / WAITING_SHARE / (AHEAD_WINDOWS + 2)).min(WINDOW_BYTES)
+        });
+        if cores == 1 || window_bytes < WINDOW_BYTES_MIN {
+            Self {
+                alone: true,
+                window_bytes: WINDOW_BYTES_ALONE,
+            }
+        } else {
+            Self {
+                alone: false,
+                window_bytes,
+            }
+        }
     }
 }
 
@@ -123,6 +161,9 @@ pub(super) struct Ahead {
     reading: parking_lot::Mutex<()>,
     /// Where the log ended before the start wrote to it.
     end: AtomicU64,
+    /// The most that `taken` was.
+    #[cfg(test)]
+    pub(super) most: AtomicU64,
 }
 
 impl Ahead {
@@ -132,6 +173,8 @@ impl Ahead {
             freed: parking_lot::Condvar::new(),
             reading: parking_lot::Mutex::new(()),
             end: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            most: AtomicU64::new(0),
         }
     }
 
@@ -149,7 +192,7 @@ impl Ahead {
     /// has failed.
     fn wait_for_room(&self, window_bytes: u64) -> bool {
         let mut taken = self.taken.lock();
-        while taken.is_some_and(|taken| taken > AHEAD_WINDOWS * window_bytes) {
+        while taken.is_some_and(|taken| is_enough(taken, window_bytes)) {
             self.freed.wait(&mut taken);
         }
         taken.is_some()
@@ -158,6 +201,8 @@ impl Ahead {
     fn take(&self, bytes: u64) {
         if let Some(taken) = self.taken.lock().as_mut() {
             *taken += bytes;
+            #[cfg(test)]
+            self.most.fetch_max(*taken, Ordering::Relaxed);
         }
     }
 
@@ -167,6 +212,11 @@ impl Ahead {
         }
         self.freed.notify_all();
     }
+}
+
+/// Whether so much log waits that the reader waits too.
+pub(super) fn is_enough(taken: u64, window_bytes: u64) -> bool {
+    taken > AHEAD_WINDOWS * window_bytes
 }
 
 /// Ends the reading however the start leaves the log.
@@ -184,7 +234,7 @@ pub(super) struct LogReader<'a> {
     pub(super) wal_path: &'a Path,
     /// Of the log that the references name; none are kept without it.
     pub(super) generation: Option<&'a AtomicU64>,
-    pub(super) window_bytes: u64,
+    pub(super) room: Room,
     pub(super) ahead: &'a Ahead,
     /// Each event with the bytes to give back once it is applied.
     pub(super) events: Sender<io::Result<(Event, u64)>>,
@@ -222,7 +272,7 @@ struct Large {
 impl LogReader<'_> {
     /// Read everything, as far ahead of the start as there is room.
     pub(super) fn read(mut self) {
-        while self.ahead.wait_for_room(self.window_bytes) && self.step() {}
+        while self.ahead.wait_for_room(self.room.window_bytes) && self.step() {}
     }
 
     /// Read a little more. False at the end, which is an event too.
@@ -294,7 +344,7 @@ impl LogReader<'_> {
                         generation.load(Ordering::Acquire),
                     )
                 });
-                if bytes > self.window_bytes {
+                if bytes > self.room.window_bytes {
                     self.send_waiting()?;
                     self.progress.large = Some(Large {
                         tx_id,
@@ -310,7 +360,7 @@ impl LogReader<'_> {
                 waiting.payloads.extend(actions);
                 waiting.bytes += bytes;
                 waiting.resume_lsn = next_lsn;
-                if waiting.bytes >= self.window_bytes {
+                if waiting.bytes >= self.room.window_bytes {
                     self.send_waiting()?;
                 }
             }
@@ -350,7 +400,7 @@ impl LogReader<'_> {
     /// Send the next window of a large commit, and give back what is left.
     fn send_part(&self, mut large: Large) -> io::Result<Option<Large>> {
         let (mut part, mut bytes) = (Vec::new(), 0);
-        while bytes < self.window_bytes {
+        while bytes < self.room.window_bytes {
             let Some(payload) = large.payloads.next() else {
                 break;
             };
@@ -370,7 +420,11 @@ impl LogReader<'_> {
 
     fn prepare(&self, payloads: Vec<Vec<u8>>) -> io::Result<Vec<LoggedAction>> {
         let _reading = self.ahead.pause();
-        let (store, window_bytes) = (self.store, self.window_bytes);
+        let store = self.store;
+        let Room {
+            alone,
+            window_bytes,
+        } = self.room;
         let prepare = |payload: Vec<u8>| -> io::Result<LoggedAction> {
             let mut logged = LoggedAction {
                 action: StoreWalAction::decode(&payload)?,
@@ -380,18 +434,18 @@ impl LogReader<'_> {
             if !logged.is_large(window_bytes) {
                 logged.rows = match &logged.action {
                     StoreWalAction::UpsertEntityRecord { collection, record } => {
-                        read_rows(store, collection, std::slice::from_ref(record))?
+                        read_rows(store, collection, std::slice::from_ref(record), alone)?
                     }
                     StoreWalAction::BulkUpsertEntityRecords {
                         collection,
                         records,
-                    } => read_rows(store, collection, records)?,
+                    } => read_rows(store, collection, records, alone)?,
                     _ => None,
                 };
             }
             Ok(logged)
         };
-        if is_alone() {
+        if alone {
             return payloads.into_iter().map(prepare).collect();
         }
         payloads
@@ -413,13 +467,14 @@ fn read_rows(
     store: &UnifiedStore,
     collection: &str,
     records: &[Vec<u8>],
+    alone: bool,
 ) -> io::Result<Option<LoggedRows>> {
     let Some(manager) = store.get_collection(collection) else {
         return Ok(None);
     };
     let version = store.format_version();
     let read = |record: &Vec<u8>| LoggedRow::read(&manager, record, version);
-    let rows: Result<Vec<_>, _> = if is_alone() {
+    let rows: Result<Vec<_>, _> = if alone {
         records.iter().map(read).collect()
     } else {
         records.par_iter().with_min_len(64).map(read).collect()
@@ -456,12 +511,12 @@ pub(super) fn apply_definition(store: &UnifiedStore, action: StoreWalAction) -> 
     Ok(())
 }
 
-/// Rows of a large action, `window_bytes` at a time. `applied` hears the bytes
+/// Rows of a large action, a window at a time. `applied` hears the bytes
 /// of the last ones, and answers whether all rows so far are saved.
 pub(super) fn apply_large(
     store: &UnifiedStore,
     action: StoreWalAction,
-    window_bytes: u64,
+    room: Room,
     mut applied: impl FnMut(u64) -> io::Result<bool>,
 ) -> io::Result<()> {
     store
@@ -480,11 +535,11 @@ pub(super) fn apply_large(
     let (mut end, mut saved) = (0, 0);
     while end < records.len() {
         let (begin, mut bytes) = (end, 0);
-        while end < records.len() && bytes < window_bytes {
+        while end < records.len() && bytes < room.window_bytes {
             bytes += records[end].len() as u64;
             end += 1;
         }
-        let rows = read_rows(store, &collection, &records[begin..end])?
+        let rows = read_rows(store, &collection, &records[begin..end], room.alone)?
             .ok_or_else(|| failed(StoreError::CollectionNotFound(collection.clone())))?;
         rows.apply(store, &collection).map_err(failed)?;
         if applied(bytes)? {
@@ -519,7 +574,11 @@ impl Change {
 }
 
 /// Apply actions that only change rows.
-pub(super) fn apply_changes(store: &UnifiedStore, actions: Vec<LoggedAction>) -> io::Result<()> {
+pub(super) fn apply_changes(
+    store: &UnifiedStore,
+    actions: Vec<LoggedAction>,
+    alone: bool,
+) -> io::Result<()> {
     if actions.is_empty() {
         return Ok(());
     }
@@ -567,7 +626,7 @@ pub(super) fn apply_changes(store: &UnifiedStore, actions: Vec<LoggedAction>) ->
             .into_iter()
             .try_for_each(|(collection, change)| change.apply(store, &collection))
     };
-    let applied = if is_alone() {
+    let applied = if alone {
         let applied = in_order(changes);
         remember(store, images);
         applied
