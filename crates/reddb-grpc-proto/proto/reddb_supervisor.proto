@@ -101,6 +101,9 @@ message SupervisorVoteReply {
   uint64 voter_watermark = 4;
   string voted_for = 5;
   string voter_id = 6;
+  // The voter knows no decision: a new cluster, or its files are lost. Then it
+  // can't say that the candidate lacks one.
+  bool knows_no_decision = 7;
 }
 
 message SupervisorControlPlaneEntry {

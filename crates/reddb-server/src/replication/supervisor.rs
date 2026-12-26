@@ -1769,8 +1769,8 @@ impl SupervisorNode {
                     refusal_reason: "leader_alive".to_string(),
                     voter_term: self.current_term(),
                     voter_watermark: required_lsn,
-                    voted_for: String::new(),
                     voter_id: self.config.node_id.clone(),
+                    ..Default::default()
                 };
             }
         }
@@ -1828,8 +1828,8 @@ impl SupervisorNode {
                     refusal_reason: "leader_alive".to_string(),
                     voter_term: self.current_term(),
                     voter_watermark: required_lsn,
-                    voted_for: String::new(),
                     voter_id: self.config.node_id.clone(),
+                    ..Default::default()
                 };
             }
         }
@@ -1872,6 +1872,7 @@ impl SupervisorNode {
                         req.candidate_id
                     },
                     voter_id: self.config.node_id.clone(),
+                    knows_no_decision: matches!(self.control_log().last_index(), Ok(0)),
                 }
             }
             Ok(VoteDecision::Refused(reason)) => {
@@ -1891,6 +1892,7 @@ impl SupervisorNode {
                     voter_watermark: watermark,
                     voted_for,
                     voter_id: self.config.node_id.clone(),
+                    ..Default::default()
                 }
             }
             Err(err) => {
@@ -1904,8 +1906,8 @@ impl SupervisorNode {
                     refusal_reason: format!("store_error: {err}"),
                     voter_term: self.current_term(),
                     voter_watermark: watermark,
-                    voted_for: String::new(),
                     voter_id: self.config.node_id.clone(),
+                    ..Default::default()
                 }
             }
         }
@@ -4150,6 +4152,10 @@ impl GrpcElectionTransport {
         let mut peers = self.node.remote_peers();
         peers.retain(|peer| self.node.is_voter(&peer.id));
         let needed = quorum_threshold(&self.node.voting_members());
+        let asked = peers.len();
+        // In a new cluster nobody knows a decision, and every vote counts.
+        let has_decisions = self.node.config.mode == SupervisorMode::ShardedCluster
+            && !matches!(self.node.control_log().last_index(), Ok(0));
         let node = Arc::clone(&self.node);
         let rpc_timeout = self.rpc_timeout;
         let req_term = req.term;
@@ -4167,6 +4173,7 @@ impl GrpcElectionTransport {
                 let n = Arc::clone(&node);
                 let r = proto_req.clone();
                 set.spawn(async move {
+                    let mut unknowing = None;
                     let dry_run = r.dry_run;
                     let sent = Instant::now();
                     let response = n.send_request_vote_rpc(&peer.addr, r, rpc_timeout).await;
@@ -4207,6 +4214,9 @@ impl GrpcElectionTransport {
                                 && reply.voter_term <= req_term
                                 && (n.inventory_id.is_none() || reply.voter_id == peer.id) =>
                         {
+                            if has_decisions && reply.knows_no_decision {
+                                unknowing = Some(peer.addr);
+                            }
                             VoteDecision::Granted
                         }
                         Ok(reply) => {
@@ -4236,14 +4246,17 @@ impl GrpcElectionTransport {
                             voter_term: req_term,
                         }),
                     };
-                    (peer.id, decision)
+                    (peer.id, decision, unknowing)
                 });
             }
             let mut map = HashMap::new();
+            let mut unknowing = Vec::new();
             let mut grants = 1usize; // self-vote
             while let Some(joined) = set.join_next().await {
-                if let Ok((peer_id, decision)) = joined {
-                    if decision.is_granted() {
+                if let Ok((peer_id, decision, addr)) = joined {
+                    if let Some(addr) = addr {
+                        unknowing.push((peer_id.clone(), addr));
+                    } else if decision.is_granted() {
                         grants += 1;
                     }
                     map.insert(peer_id, decision);
@@ -4254,6 +4267,20 @@ impl GrpcElectionTransport {
                         set.abort_all();
                         break;
                     }
+                }
+            }
+            // A server that lost its files can't say that a decision is missing
+            // here. Its vote counts only if every other one has voted for this
+            // server too: then nobody is left who could know more.
+            let everybody = map.len() == asked && map.values().all(VoteDecision::is_granted);
+            if grants < needed && !everybody {
+                for (peer_id, addr) in unknowing {
+                    node.log_vote_refusal(&peer_id, &addr, "knows_no_decision", None);
+                    let refused = RefusalReason::StaleTerm {
+                        candidate_term: req_term,
+                        voter_term: req_term,
+                    };
+                    map.insert(peer_id, VoteDecision::Refused(refused));
                 }
             }
             map
