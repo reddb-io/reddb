@@ -1,11 +1,3 @@
-//! Statements that may write and have not ended yet.
-//!
-//! A statement asks once whether this server may write. Without a trace of the
-//! statement, a server that became a replica right afterwards could still store
-//! its rows, and answer OK, although no other server gets them any more. So a
-//! change of the primary first refuses new statements, and then waits here until
-//! the running ones have ended.
-
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,8 +6,6 @@ use std::time::{Duration, Instant};
 
 use super::write_gate::WriteGate;
 
-/// Threads share these counters. One for all would be one more place where all
-/// writers meet.
 const COUNTERS: usize = 16;
 const PAUSE: Duration = Duration::from_millis(1);
 const TELL_AFTER: Duration = Duration::from_secs(5);
@@ -24,11 +14,9 @@ static NEXT_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static COUNTER: usize = NEXT_COUNTER.fetch_add(1, Ordering::Relaxed) % COUNTERS;
-    /// The server for which this thread has a turn, and how many of them.
     static HELD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
-/// Alone in its cache lines, so that two threads don't slow each other down.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 struct Counter(AtomicUsize);
@@ -47,8 +35,6 @@ impl RunningWrites {
         let counter = COUNTER.with(|counter| *counter);
         self.counters[counter].0.fetch_add(1, Ordering::SeqCst);
         let (server, turns) = HELD.with(Cell::get);
-        // A statement can write into a second server of the same process. The
-        // thread remembers only the first one.
         let remembered = turns == 0 || server == self.name();
         if remembered {
             HELD.with(|held| held.set((self.name(), turns + 1)));
@@ -62,7 +48,6 @@ impl RunningWrites {
         }
     }
 
-    /// How many statements run on other threads.
     pub(crate) fn count(&self) -> usize {
         let (server, turns) = HELD.with(Cell::get);
         let own = if server == self.name() { turns } else { 0 };
@@ -73,8 +58,6 @@ impl RunningWrites {
         all.saturating_sub(own)
     }
 
-    /// Waits until every statement that began before has ended. Whoever calls
-    /// this has refused new ones already.
     pub(crate) fn wait_until_ended(&self) {
         let (started, mut told) = (Instant::now(), false);
         loop {
@@ -94,7 +77,6 @@ impl RunningWrites {
     }
 }
 
-/// The permission of a statement to write. It belongs to the thread that asked.
 #[must_use = "a change of the primary waits only as long as this lives"]
 #[derive(Debug)]
 pub struct WriteTurn<'a> {
@@ -106,7 +88,6 @@ pub struct WriteTurn<'a> {
 }
 
 impl WriteTurn<'_> {
-    /// The thread already had a turn: this is a part of the same statement.
     pub(super) fn is_part_of_another(&self) -> bool {
         self.part_of_another
     }
@@ -126,7 +107,6 @@ impl Drop for WriteTurn<'_> {
     }
 }
 
-/// While this lives, a planned change of the primary refuses new writes.
 pub(crate) struct PlannedChange {
     gate: Arc<WriteGate>,
 }
@@ -145,7 +125,6 @@ impl Drop for PlannedChange {
     }
 }
 
-/// The same for a request, which can go from thread to thread.
 #[derive(Debug)]
 pub struct SharedWriteTurn {
     gate: Arc<WriteGate>,
@@ -189,7 +168,6 @@ mod tests {
                 let first = running.begin();
                 let part = running.begin();
                 assert!(!first.is_part_of_another() && part.is_part_of_another());
-                // The first can end before its part.
                 drop(first);
                 began.send(()).expect("test");
                 wait_for_end.recv().expect("test");
@@ -199,7 +177,6 @@ mod tests {
         });
         wait_for_begin.recv().expect("writer");
         assert_eq!(running.count(), 1);
-        // Another server in the same process has its own statements.
         let other = RunningWrites::default();
         let turn = other.begin();
         assert!(!running.begin().is_part_of_another());

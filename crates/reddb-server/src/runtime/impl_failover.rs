@@ -390,18 +390,12 @@ impl RedDBRuntime {
         };
         self.inner.write_gate.set_role(new_role);
 
-        // What the running statements store still belongs to the log of this
-        // primary. They must not wait for each other here: for replicas, or
-        // for rows of an open transaction.
         if let Some(primary) = self.primary_replication() {
             primary.commit_waiter.cancel_all();
         }
-        // Before the first row of the new primary, which can have the row id of
-        // one of theirs.
         self.end_transactions_of_the_former_primary();
         self.inner.write_gate.running().wait_until_ended();
 
-        // Their records carry the owner and the term of this primary.
         let new_owner_subject = owner_subject_for_actor(&primary_addr);
         let _ = self
             .inner
@@ -490,8 +484,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Refuses new writes until the answer is dropped. The writes that run now
-    /// go on: see `running_writes`.
     pub(crate) fn begin_planned_change_of_the_primary(
         &self,
     ) -> Option<super::write_turns::PlannedChange> {

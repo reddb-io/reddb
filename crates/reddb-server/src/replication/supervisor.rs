@@ -2094,11 +2094,8 @@ impl SupervisorNode {
             };
         }
 
-        // 1. Refuse new writes, let the running ones end, and only then read
-        //    the position that the target has to reach. A heartbeat meanwhile
-        //    renews the lease, so the lease can't refuse them. If the target
-        //    doesn't get there in time, this server stays the primary: every
-        //    write that it answered with OK would be missing on the target.
+        // 1. Freeze new public writes on the current primary before draining
+        //    the final LSN to the target replica so zero writes slip through.
         let Some(planned) = runtime.begin_planned_change_of_the_primary() else {
             return SupervisorSwitchoverReply {
                 new_term: self.current_term(),
@@ -2151,7 +2148,6 @@ impl SupervisorNode {
                 error: format!("primary demotion failed during switchover: {err}"),
             };
         }
-        // This server is a replica now, which refuses writes by itself.
         drop(planned);
         {
             let mut tracker = self.tracker.lock();

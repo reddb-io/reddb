@@ -1740,8 +1740,8 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// A COMMIT that waited for the store lock while this server gave its
-    /// writes to another one must not store anything.
+    /// A COMMIT that waited for the store lock while this server became a
+    /// replica must not store anything.
     pub(crate) fn check_changes_can_be_stored(&self, has_changes: bool) -> RedDBResult<()> {
         if has_changes && self.inner.write_gate.primary_is_elsewhere() {
             return Err(self.inner.write_gate.not_the_primary("COMMIT"));

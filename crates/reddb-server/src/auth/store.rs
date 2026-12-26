@@ -1618,8 +1618,6 @@ impl AuthStore {
     }
 
     /// The next record of the primary would silently undo a change made here.
-    /// Keep the answer until the change is saved: a change of the primary waits
-    /// for it.
     fn refuse_on_replica(
         &self,
     ) -> Result<Option<crate::runtime::write_turns::SharedWriteTurn>, AuthError> {

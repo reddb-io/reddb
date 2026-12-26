@@ -3246,14 +3246,10 @@ mod tests {
         drop(second);
     }
 
-    /// Clients that write without a transaction while the role changes. What was
-    /// answered with OK is on the new primary, and the former primary has nothing
-    /// that the new one doesn't have.
     #[test]
     fn a_change_of_role_beside_single_statements() {
         const CLIENTS: u64 = 8;
         const BULK: usize = 300;
-        // Each client writes in its own way, one row after the other.
         let statement = |writer: u64, id: usize| match writer {
             0..=3 => some_rows(id, id + 1, 1),
             4 => some_rows(1_000_000 + id * BULK, 1_000_000 + (id + 1) * BULK, 1),
@@ -3286,8 +3282,6 @@ mod tests {
                 answer(runtime, &format!("SELECT * FROM {name}")).len()
             };
             let stop = std::sync::atomic::AtomicBool::new(false);
-            // For each client: how many of its new rows and of its updates were
-            // answered with OK, and the refused statements.
             let (sent, records) = std::thread::scope(|scope| {
                 let writers: Vec<_> = (0..CLIENTS)
                     .map(|writer| {
@@ -3318,7 +3312,6 @@ mod tests {
                 first
                     .demote_to_replica_in_process("127.0.0.1:1".into(), 5)
                     .expect("becomes a replica");
-                // A replica gets nothing from this server after this moment.
                 let records = log.wal_buffer.read_since(start, usize::MAX);
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);

@@ -788,8 +788,7 @@ fn authorize_binding(
 
     // Replica write gate. Every RPC that used to call `authorize_write` is
     // bound to `GrpcAuthClass::Write`, so the gate covers the same set
-    // regardless of the command's own auth requirement. The body of the call
-    // has not arrived yet, so the command asks again when it writes.
+    // regardless of the command's own auth requirement.
     if binding.auth == GrpcAuthClass::Write {
         drop(
             runtime

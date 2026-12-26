@@ -782,8 +782,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     witness.stop();
 }
 
-/// Clients write all the time while the primary changes on purpose, there and
-/// back. Every write is either answered with an error, or on both servers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn writes_beside_planned_changes_of_the_primary() {
     const CLIENTS: i64 = 8;
@@ -847,7 +845,6 @@ async fn writes_beside_planned_changes_of_the_primary() {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     };
-                    // One client loads many rows with each statement.
                     let first = 1_000 + (n * CLIENTS + client) * BULK;
                     let ids = first..first + if client == 0 { BULK } else { 1 };
                     let values: Vec<_> = ids.clone().map(|id| format!("({id}, 1)")).collect();
@@ -903,7 +900,6 @@ async fn writes_beside_planned_changes_of_the_primary() {
                 refused_changes < 10,
                 "the primary doesn't change: {answer:?}"
             );
-            // Somebody has to be the primary again before the next change.
             let end = Instant::now() + FAILOVER_DEADLINE;
             while node_a.runtime.is_replica() && node_b.runtime.is_replica() {
                 assert!(Instant::now() < end, "no primary");

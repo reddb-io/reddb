@@ -106,9 +106,6 @@ impl RedDBRuntime {
     /// true`. The replica internal logical-WAL apply path reaches into
     /// the store directly and never calls this method, so legitimate
     /// replica catch-up still works.
-    ///
-    /// Keep the answer until the statement has ended: a change of the primary
-    /// waits for it, so that nothing is stored here afterwards.
     pub fn check_write(
         &self,
         kind: crate::runtime::write_gate::WriteKind,
@@ -129,8 +126,6 @@ impl RedDBRuntime {
         Ok(turn)
     }
 
-    /// For a change that has its own rules about who may write. `None` when
-    /// this server gives the writes to another one.
     pub(crate) fn write_turn_of_a_primary(
         &self,
     ) -> Option<crate::runtime::write_turns::SharedWriteTurn> {

@@ -135,9 +135,7 @@ impl LeaseGateState {
 /// the data-safety plan), and shouldn't be a single-flag decision.
 #[derive(Debug)]
 pub struct WriteGate {
-    /// Statements that may write and have not ended yet.
     running: super::write_turns::RunningWrites,
-    /// A planned change of the primary waits for them. No others may start.
     changing_role: AtomicBool,
     /// Operator-set read-only flag. Mutated by `POST /admin/readonly`
     /// and by boot-time resolution (CLI/env/persisted state). Sticky:
@@ -250,8 +248,6 @@ impl WriteGate {
         })
     }
 
-    /// [`Self::check_consent`] for a request. A change of the primary waits
-    /// until the consent is gone.
     pub(crate) fn consent_for_request(
         self: &std::sync::Arc<Self>,
         kind: WriteKind,
@@ -265,22 +261,15 @@ impl WriteGate {
         })
     }
 
-    /// The permission of one statement to write, until it ends. A statement
-    /// can ask again for one of its parts: that part may end too, also when
-    /// this server has become a replica in between.
     pub(crate) fn begin_write(
         &self,
         kind: WriteKind,
     ) -> RedDBResult<super::write_turns::WriteTurn<'_>> {
-        // Counted before the role is read. `set_role` writes the role before it
-        // counts, so one of the two sees the other.
         let turn = self.running.begin();
         self.admit(kind, turn.is_part_of_another())?;
         Ok(turn)
     }
 
-    /// The same for a COMMIT, which asks only when it has something to store,
-    /// and for the work of the server itself.
     pub(crate) fn begin_own_write(&self) -> super::write_turns::WriteTurn<'_> {
         self.running.begin()
     }
@@ -289,7 +278,6 @@ impl WriteGate {
         &self.running
     }
 
-    /// Whether this server gives the writes to another one, now or already.
     pub(crate) fn primary_is_elsewhere(&self) -> bool {
         self.is_replica_role.load(Ordering::SeqCst) || self.changing_role.load(Ordering::SeqCst)
     }
@@ -302,8 +290,6 @@ impl WriteGate {
         self.changing_role.store(false, Ordering::SeqCst);
     }
 
-    /// The error of a write that this server gives to another one. Nothing of
-    /// the write is stored, so it can be sent again.
     pub(crate) fn not_the_primary(&self, what: &str) -> RedDBError {
         if let ReplicationRole::Replica { primary_addr } = self.role() {
             let place = match primary_addr.trim() {
@@ -342,7 +328,6 @@ impl WriteGate {
                 kind.label()
             )));
         }
-        // The owner changes together with the role.
         if !running {
             self.check_ownership(kind)?;
         }
