@@ -52,101 +52,87 @@ impl UnifiedStore {
         })
     }
 
-    fn read_native_blob_chain_page_ids(&self, root_page: u32) -> Result<Vec<u32>, StoreError> {
-        let Some(pager) = &self.pager else {
-            return Err(StoreError::Serialization(
-                "native blob chain requires paged mode".to_string(),
-            ));
+    /// The pages of a stored artifact, if they hold what its entry says. A
+    /// power cut could leave older files with an entry whose pages were given
+    /// to somebody else.
+    fn native_artifact_pages(&self, entry: &NativeVectorArtifactPageSummary) -> Option<Vec<u32>> {
+        let read = || -> Result<Vec<u32>, String> {
+            let pager = self.pager.as_ref().ok_or("no pages")?;
+            let (mut pages, mut bytes, mut checksum) = (Vec::new(), 0, 0);
+            let mut current = entry.root_page;
+            while current != 0 {
+                if pages.len() >= entry.page_count as usize {
+                    return Err("more pages than its entry says".into());
+                }
+                let page = pager.read_page(current).map_err(|err| err.to_string())?;
+                let content = &page.as_bytes()[crate::storage::engine::HEADER_SIZE..];
+                let (next, chunk) =
+                    reddb_file::decode_native_blob_page(content).map_err(|err| err.to_string())?;
+                pages.push(current);
+                bytes += chunk.len() as u64;
+                checksum = reddb_engine::storage::crc32::crc32_update(checksum, &chunk);
+                current = next;
+            }
+            if bytes != entry.byte_len || u64::from(checksum) != entry.checksum {
+                return Err("other content than its entry says".into());
+            }
+            Ok(pages)
         };
-        if root_page == 0 {
-            return Ok(Vec::new());
-        }
-        let mut pages = Vec::new();
-        let mut current = root_page;
-        while current != 0 {
-            pages.push(current);
-            let page = pager
-                .read_page(current)
-                .map_err(|err| StoreError::Serialization(err.to_string()))?;
-            let bytes = page.as_bytes();
-            let content = &bytes[crate::storage::engine::HEADER_SIZE..];
-            let (next_page, _) = reddb_file::decode_native_blob_page(content)
-                .map_err(|err| StoreError::Serialization(err.to_string()))?;
-            current = next_page;
-        }
-        Ok(pages)
+        read()
+            .inspect_err(|error| {
+                tracing::warn!(
+                    collection = %entry.collection, kind = %entry.artifact_kind, %error,
+                    "a stored search index is not usable and is written again"
+                );
+            })
+            .ok()
     }
 
-    fn write_native_blob_chain(
-        &self,
-        payload: &[u8],
-        existing_root: Option<u32>,
-    ) -> Result<(u32, u32, u64), StoreError> {
+    /// Give back the pages of an artifact that no entry names any more. The
+    /// allocator gets them after the publication of the catalog.
+    fn free_native_artifact(&self, pages: &[u32]) -> Result<(), StoreError> {
+        let Some(pager) = &self.pager else {
+            return Ok(());
+        };
+        let failed = |err: PagerError| StoreError::Io(std::io::Error::other(err.to_string()));
+        // Older files can also name pages here that are free already.
+        let used = pager.pages_in_use(pages).map_err(failed)?;
+        for &page in pages.iter().filter(|page| used.contains(page)) {
+            pager.free_page(page).map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// Always to new pages: the old ones belong to the published catalog.
+    fn write_native_blob_chain(&self, payload: &[u8]) -> Result<(u32, u32, u64), StoreError> {
         let Some(pager) = &self.pager else {
             return Ok((0, 0, 0));
         };
-        if payload.is_empty() {
-            if let Some(root) = existing_root {
-                self.detached_native_blob_pages
-                    .lock()
-                    .extend(self.read_native_blob_chain_page_ids(root)?);
-            }
-            return Ok((0, 0, 0));
-        }
-
         let chunk_capacity = reddb_file::native_blob_chunk_capacity(
             crate::storage::engine::PAGE_SIZE,
             crate::storage::engine::HEADER_SIZE,
         );
-        let page_count = payload.len().div_ceil(chunk_capacity) as u32;
-        let mut page_ids = existing_root
-            .map(|root| self.read_native_blob_chain_page_ids(root))
-            .transpose()?
-            .unwrap_or_default();
-        while page_ids.len() < page_count as usize {
-            page_ids.push(
-                pager
-                    .allocate_page(crate::storage::engine::PageType::NativeMeta)
-                    .map_err(|err| StoreError::Serialization(err.to_string()))?
-                    .page_id(),
-            );
-        }
-
+        let mut pages = payload
+            .chunks(chunk_capacity)
+            .map(|_| pager.allocate_page(crate::storage::engine::PageType::NativeMeta))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| StoreError::Serialization(err.to_string()))?;
+        let ids: Vec<u32> = pages.iter().map(|page| page.page_id()).collect();
         for (index, chunk) in payload.chunks(chunk_capacity).enumerate() {
-            let page_id = page_ids[index];
-            let next_page = if index + 1 < page_count as usize {
-                page_ids[index + 1]
-            } else {
-                0
-            };
+            let next_page = ids.get(index + 1).copied().unwrap_or(0);
             let data = reddb_file::encode_native_blob_page(next_page, chunk);
-
-            let mut page = crate::storage::engine::Page::new(
-                crate::storage::engine::PageType::NativeMeta,
-                page_id,
-            );
-            let bytes = page.as_bytes_mut();
-            let content_start = crate::storage::engine::HEADER_SIZE;
-            let copy_len = data.len().min(bytes.len() - content_start);
-            bytes[content_start..content_start + copy_len].copy_from_slice(&data[..copy_len]);
+            let start = crate::storage::engine::HEADER_SIZE;
+            pages[index].as_bytes_mut()[start..start + data.len()].copy_from_slice(&data);
+        }
+        for (id, page) in ids.iter().zip(pages) {
             pager
-                .write_page(page_id, page)
+                .write_page(*id, page)
                 .map_err(|err| StoreError::Serialization(err.to_string()))?;
         }
-
-        let root_page = page_ids[0];
-        let mut detached = self.detached_native_blob_pages.lock();
-        // A retry after an unsuccessful summary publication may retain a root
-        // previously staged for removal. Its current pages are live again.
-        for page in &page_ids[..page_count as usize] {
-            detached.remove(page);
-        }
-        detached.extend(page_ids.into_iter().skip(page_count as usize));
-
         Ok((
-            root_page,
-            page_count,
-            crate::storage::engine::crc32(payload) as u64,
+            ids.first().copied().unwrap_or(0),
+            ids.len() as u32,
+            u64::from(crate::storage::engine::crc32(payload)),
         ))
     }
 
@@ -189,7 +175,8 @@ impl UnifiedStore {
         // This data is derived. Older versions cut the list at the end of its
         // page, and such a list must not stop this publication: its artifacts
         // are written again to new pages, and the old ones stay as they are.
-        let existing = existing_page
+        let existing_page = existing_page.filter(|page| *page != 0);
+        let mut existing = existing_page
             .map(|page| {
                 self.read_native_vector_artifact_store(page)
                     .unwrap_or_else(|error| {
@@ -205,7 +192,14 @@ impl UnifiedStore {
             room = left.unwrap_or(0);
             left.is_some()
         });
-        let page_id = match existing_page.filter(|page| *page != 0) {
+        // A page with other content belongs to somebody else.
+        let existing_page = existing_page.filter(|page| {
+            pager.read_page(*page).is_ok_and(|page| {
+                page.as_bytes()[crate::storage::engine::HEADER_SIZE..]
+                    .starts_with(reddb_file::NATIVE_VECTOR_ARTIFACT_MAGIC)
+            })
+        });
+        let page_id = match existing_page {
             Some(page) => page,
             None => pager
                 .allocate_page(crate::storage::engine::PageType::NativeMeta)
@@ -215,14 +209,23 @@ impl UnifiedStore {
 
         let mut summaries = Vec::new();
         for (collection, artifact_kind, bytes) in artifacts {
-            let existing_root = existing
-                .iter()
-                .find(|entry| {
-                    entry.collection == *collection && entry.artifact_kind == *artifact_kind
-                })
-                .map(|entry| entry.root_page);
-            let (root_page, page_count, checksum) =
-                self.write_native_blob_chain(bytes, existing_root)?;
+            let previous = existing.iter().position(|entry| {
+                entry.collection == *collection && entry.artifact_kind == *artifact_kind
+            });
+            let previous = previous.map(|index| existing.swap_remove(index));
+            let pages = previous
+                .as_ref()
+                .and_then(|entry| self.native_artifact_pages(entry));
+            if let (Some(entry), Some(_)) = (&previous, &pages) {
+                if entry.byte_len == bytes.len() as u64
+                    && entry.checksum == u64::from(crate::storage::engine::crc32(bytes))
+                {
+                    summaries.extend(previous);
+                    continue;
+                }
+            }
+            let (root_page, page_count, checksum) = self.write_native_blob_chain(bytes)?;
+            self.free_native_artifact(&pages.unwrap_or_default())?;
             summaries.push(NativeVectorArtifactPageSummary {
                 collection: collection.clone(),
                 artifact_kind: artifact_kind.clone(),
@@ -232,16 +235,9 @@ impl UnifiedStore {
                 checksum,
             });
         }
-
-        for previous in &existing {
-            if !summaries.iter().any(|summary| {
-                previous.collection == summary.collection
-                    && previous.artifact_kind == summary.artifact_kind
-            }) {
-                self.detached_native_blob_pages
-                    .lock()
-                    .extend(self.read_native_blob_chain_page_ids(previous.root_page)?);
-            }
+        for entry in &existing {
+            let pages = self.native_artifact_pages(entry).unwrap_or_default();
+            self.free_native_artifact(&pages)?;
         }
 
         let data = reddb_file::encode_native_vector_artifact_store_page(&summaries);
@@ -298,88 +294,61 @@ impl UnifiedStore {
         let bytes = self.read_native_blob_chain(summary.root_page)?;
         Ok(Some((summary, bytes)))
     }
-
-    pub(crate) fn has_detached_native_blob_pages(&self) -> bool {
-        !self.detached_native_blob_pages.lock().is_empty()
-    }
-
-    /// Call only after the native summary and physical header have been synced.
-    /// A failed publication retains these pages; a crash before ledger admission
-    /// can leave conservative garbage, but never returns a live page for reuse.
-    pub(crate) fn publish_detached_native_blob_pages(&self) -> Result<(), StoreError> {
-        let _publication = self.vault_publication_lock.lock();
-        let Some(pager) = &self.pager else {
-            return Ok(());
-        };
-        let mut detached = self.detached_native_blob_pages.lock();
-        if detached.is_empty() {
-            return Ok(());
-        }
-        while let Some(&page) = detached.first() {
-            pager
-                .free_page(page)
-                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
-            detached.remove(&page);
-        }
-        drop(detached);
-        // Use the existing RDF1 publication fence. Pages cannot enter the
-        // allocator until a later durable catalog forgets this quarantine.
-        self.flush_paged_registry()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::engine::{Page, PageType, HEADER_SIZE, PAGE_SIZE};
 
-    #[test]
-    fn shrinking_native_blob_does_not_read_the_previous_tail() {
-        let directory = tempfile::tempdir().expect("temporary store");
-        let store = UnifiedStore::open(&directory.path().join("blob.rdb")).expect("paged store");
-        let capacity = reddb_file::native_blob_chunk_capacity(
-            crate::storage::engine::PAGE_SIZE,
-            crate::storage::engine::HEADER_SIZE,
-        );
-        let original = vec![7; capacity * 3];
-        let (root, count, _) = store
-            .write_native_blob_chain(&original, None)
-            .expect("original blob");
-        assert_eq!(count, 3);
-        store.persist().expect("publish original blob");
+    type Artifact = (String, String, Vec<u8>);
 
-        let replacement = vec![9; capacity / 2];
-        let (root, count, checksum) = store
-            .write_native_blob_chain(&replacement, Some(root))
-            .expect("smaller replacement");
-        assert_eq!(count, 1);
-        let actual = store
-            .read_native_blob_chain(root)
-            .expect("read replacement");
-        assert_eq!(
-            actual.len(),
-            replacement.len(),
-            "old artifact tail survived shrink"
-        );
-        assert_eq!(actual, replacement);
-        assert_eq!(checksum, crate::storage::engine::crc32(&actual) as u64);
+    /// As many bytes of `value` as fit into `pages` pages.
+    fn artifact(kind: &str, value: u8, pages: usize) -> Artifact {
+        let capacity = reddb_file::native_blob_chunk_capacity(PAGE_SIZE, HEADER_SIZE);
+        ("rows".into(), kind.into(), vec![value; capacity * pages])
     }
 
-    fn publish_artifacts(store: &UnifiedStore, artifacts: &[(String, String, Vec<u8>)]) -> u32 {
+    fn list_page(store: &UnifiedStore) -> Option<u32> {
+        let header = store.physical_file_header().expect("physical header");
+        (header.vector_artifact_page != 0).then_some(header.vector_artifact_page)
+    }
+
+    fn write_artifacts(store: &UnifiedStore, artifacts: &[Artifact]) -> Result<(), StoreError> {
+        let (page, checksum, _) =
+            store.write_native_vector_artifact_store(artifacts, list_page(store))?;
         let mut header = store.physical_file_header().expect("physical header");
-        let previous = (header.vector_artifact_page != 0).then_some(header.vector_artifact_page);
-        let (page, checksum, _) = store
-            .write_native_vector_artifact_store(artifacts, previous)
-            .expect("write artifact summary");
         header.vector_artifact_page = page;
         header.vector_artifact_checksum = checksum;
+        store.update_physical_file_header(header)
+    }
+
+    fn publish_artifacts(store: &UnifiedStore, artifacts: &[Artifact]) -> u32 {
         store
-            .update_physical_file_header(header)
-            .expect("new header");
-        store.persist().expect("durable native publication");
-        store
-            .publish_detached_native_blob_pages()
-            .expect("quarantine detached pages");
-        page
+            .flush_paged_registry_with(|| write_artifacts(store, artifacts))
+            .expect("publish artifacts");
+        list_page(store).expect("a list of artifacts")
+    }
+
+    fn read_artifacts(store: &UnifiedStore) -> Vec<Artifact> {
+        let Some(page) = list_page(store) else {
+            return Vec::new();
+        };
+        let list = store
+            .read_native_vector_artifact_store(page)
+            .expect("read the list");
+        list.into_iter()
+            .map(|entry| {
+                assert!(store.native_artifact_pages(&entry).is_some(), "{entry:?}");
+                let bytes = store.read_native_blob_chain(entry.root_page).unwrap();
+                (entry.collection, entry.artifact_kind, bytes)
+            })
+            .collect()
+    }
+
+    fn assert_no_lost_page(path: &Path) {
+        let report = crate::storage::compact::scrub_paged(path).expect("scrub");
+        assert_eq!(report.unclassified_pages, 0);
     }
 
     #[test]
@@ -387,58 +356,39 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary store");
         let path = directory.path().join("retired-blob.rdb");
         let store = UnifiedStore::open(&path).expect("paged store");
-        let capacity = reddb_file::native_blob_chunk_capacity(
-            crate::storage::engine::PAGE_SIZE,
-            crate::storage::engine::HEADER_SIZE,
-        );
-        let large = ("rows".into(), "text.fulltext".into(), vec![7; capacity * 4]);
-        let small = ("rows".into(), "text.fulltext".into(), vec![9; capacity / 2]);
+        let large = artifact("text.fulltext", 7, 4);
+        let small = artifact("text.fulltext", 9, 1);
         publish_artifacts(&store, std::slice::from_ref(&large));
         // The first publication has no previous allocatable catalog root.
         // Prime the copy-on-write root swap before measuring blob churn.
-        let pager = store.pager().expect("pager");
-        let first_root = pager.manifest_page_id().expect("first catalog root");
-        let first_size = std::fs::metadata(&path).expect("first publication").len();
         store.persist().expect("rotate catalog with unchanged blob");
-        assert_ne!(
-            pager.manifest_page_id().expect("second catalog root"),
-            first_root
-        );
         let size = std::fs::metadata(&path).expect("allocated file").len();
-        assert!(size <= first_size + crate::storage::engine::PAGE_SIZE as u64);
         let page = publish_artifacts(&store, std::slice::from_ref(&small));
         let (pending, published) = store
             .pager()
             .expect("pager")
             .deferred_reclamation_pages()
             .expect("quarantine");
-        assert_eq!(pending.len(), 3, "shrunk tail must remain quarantined");
-        assert_eq!(published.len(), 3);
+        assert_eq!(pending.len(), 4, "the old pages must remain quarantined");
+        assert_eq!(published.len(), 4);
         drop(store);
 
         let store = UnifiedStore::open(&path).expect("reopen published quarantine");
-        let (summary, bytes) = store
-            .read_native_vector_artifact_blob(page, "rows", Some("text.fulltext"))
-            .expect("read artifact")
-            .expect("artifact survives");
-        assert_eq!(summary.page_count, 1);
-        assert_eq!(summary.byte_len as usize, bytes.len());
-        assert_eq!(bytes, small.2);
-        store
-            .flush_paged_registry()
-            .expect("release published tail");
+        assert_eq!(list_page(&store), Some(page));
+        assert_eq!(read_artifacts(&store), std::slice::from_ref(&small));
+        store.flush_paged_registry().expect("release old pages");
         assert!(
             store
                 .pager()
                 .expect("pager")
                 .free_page_count()
                 .expect("free pages")
-                >= 2,
+                >= 3,
             "one reclaimed page hosts the allocator trunk"
         );
-        // One three-page tail may still be quarantined when the next large
-        // artifact is allocated. After that warmup, equal churn must plateau.
-        let maximum_size = size + 3 * crate::storage::engine::PAGE_SIZE as u64;
+        // Every artifact gets new pages, and its old ones are free two
+        // publications later. After that warmup, equal churn must plateau.
+        let maximum_size = size + 12 * PAGE_SIZE as u64;
         let mut plateau = None;
         for cycle in 0..8 {
             publish_artifacts(&store, std::slice::from_ref(&large));
@@ -453,7 +403,7 @@ mod tests {
                 .expect("pager")
                 .free_page_count()
                 .expect("free pages");
-            if cycle >= 2 {
+            if cycle >= 3 {
                 assert_eq!(
                     Some((current_size, free)),
                     plateau,
@@ -466,10 +416,7 @@ mod tests {
         store
             .flush_paged_registry()
             .expect("release dropped artifact");
-        assert!(store
-            .read_native_vector_artifact_store(page)
-            .expect("empty summary")
-            .is_empty());
+        assert!(read_artifacts(&store).is_empty());
         assert!(store
             .pager()
             .expect("pager")
@@ -481,47 +428,108 @@ mod tests {
         // rather than counting only the free IDs stored inside those trunks.
         publish_artifacts(&store, std::slice::from_ref(&large));
         assert!(std::fs::metadata(&path).expect("reuse after drop").len() <= maximum_size);
-        assert_eq!(
-            store
-                .read_native_vector_artifact_blob(page, "rows", Some("text.fulltext"))
-                .expect("recreated artifact")
-                .expect("artifact exists")
-                .1,
-            large.2
-        );
+        assert_eq!(read_artifacts(&store), [large]);
+        store.persist().expect("save");
+        drop(store);
+        assert_no_lost_page(&path);
     }
 
     #[test]
-    fn retained_blob_retry_cancels_its_unpublished_retirement() {
+    fn an_unchanged_artifact_keeps_its_pages() {
         let directory = tempfile::tempdir().expect("temporary store");
-        let store =
-            UnifiedStore::open(&directory.path().join("retry-blob.rdb")).expect("paged store");
-        let bytes = vec![42; 1024];
-        let (root, _, _) = store
-            .write_native_blob_chain(&bytes, None)
-            .expect("original blob");
-        store
-            .write_native_blob_chain(&[], Some(root))
-            .expect("stage removal");
-        store
-            .write_native_blob_chain(&bytes, Some(root))
-            .expect("retain on retry");
-        store.persist().expect("retry publication");
-        store
-            .publish_detached_native_blob_pages()
-            .expect("no live retirement");
-        store.flush_paged_registry().expect("later publication");
-        assert_eq!(
-            store.read_native_blob_chain(root).expect("retained page"),
-            bytes
-        );
-        assert_eq!(
-            store
-                .pager()
-                .expect("pager")
-                .free_page_count()
-                .expect("no live free"),
-            0
-        );
+        let store = UnifiedStore::open(&directory.path().join("same.rdb")).expect("paged store");
+        let artifacts = [artifact("hnsw", 1, 2), artifact("ivf", 2, 3)];
+        let page = publish_artifacts(&store, &artifacts);
+        let before = store.read_native_vector_artifact_store(page).unwrap();
+        publish_artifacts(&store, &artifacts);
+        let after = store.read_native_vector_artifact_store(page).unwrap();
+        assert_eq!(before, after);
+        let changed = [artifact("hnsw", 1, 2), artifact("ivf", 3, 3)];
+        publish_artifacts(&store, &changed);
+        let after = store.read_native_vector_artifact_store(page).unwrap();
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1].root_page, after[1].root_page);
+        assert_eq!(read_artifacts(&store), changed);
+    }
+
+    /// The power goes off while larger artifacts are being published, after
+    /// all their pages have reached the disk.
+    #[test]
+    fn an_interrupted_publication_keeps_the_stored_artifacts() {
+        for old in [vec![], vec![artifact("hnsw", 1, 2), artifact("ivf", 2, 2)]] {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let path = directory.path().join("cut.rdb");
+            let store = UnifiedStore::open(&path).expect("paged store");
+            if !old.is_empty() {
+                publish_artifacts(&store, &old);
+            }
+            store.persist().expect("save");
+            let new = [artifact("hnsw", 3, 4), artifact("ivf", 4, 3)];
+            let answer = store.flush_paged_registry_with(|| {
+                write_artifacts(&store, &new)?;
+                store.pager().unwrap().flush().expect("pages on the disk");
+                Err(StoreError::Io(std::io::Error::other("power cut")))
+            });
+            assert!(answer.is_err());
+            drop(store);
+
+            let store = UnifiedStore::open(&path).expect("open after the cut");
+            assert_eq!(read_artifacts(&store), old);
+            for artifacts in [&new[..], &new[..1], &new[..]] {
+                publish_artifacts(&store, artifacts);
+                store.persist().expect("save after the cut");
+                assert_eq!(read_artifacts(&store), artifacts);
+            }
+            drop(store);
+            assert_no_lost_page(&path);
+        }
+    }
+
+    /// Files of earlier versions can name pages that a power cut gave to
+    /// somebody else. Their owner keeps them, and a save works again.
+    #[test]
+    fn an_artifact_with_a_foreign_page_is_written_again() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let path = directory.path().join("foreign.rdb");
+        let store = UnifiedStore::open(&path).expect("paged store");
+        let artifacts = [artifact("hnsw", 1, 3), artifact("ivf", 2, 2)];
+        let page = publish_artifacts(&store, &artifacts);
+        let list = store.read_native_vector_artifact_store(page).unwrap();
+        let tail = store.native_artifact_pages(&list[0]).unwrap()[2];
+        let pager = store.pager().unwrap();
+        let mut foreign = Page::new(PageType::Overflow, tail);
+        foreign.as_bytes_mut()[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(b"RDR2");
+        pager.write_page(tail, foreign).unwrap();
+        assert!(store.native_artifact_pages(&list[0]).is_none());
+
+        for artifacts in [&artifacts[..], &artifacts[1..], &artifacts[..]] {
+            publish_artifacts(&store, artifacts);
+            store.persist().expect("save");
+            assert_eq!(read_artifacts(&store), artifacts);
+        }
+        drop(store);
+        let store = UnifiedStore::open(&path).expect("open again");
+        assert_eq!(read_artifacts(&store), artifacts);
+        let pager = store.pager().unwrap();
+        let kept = pager.read_page(tail).unwrap();
+        assert_eq!(&kept.as_bytes()[HEADER_SIZE..HEADER_SIZE + 4], b"RDR2");
+        assert!(pager.pages_in_use(&[tail]).unwrap().contains(&tail));
+    }
+
+    /// The list itself belongs to somebody else.
+    #[test]
+    fn a_foreign_list_of_artifacts_is_left_alone() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let store = UnifiedStore::open(&directory.path().join("list.rdb")).expect("paged store");
+        let artifacts = [artifact("hnsw", 1, 2)];
+        let page = publish_artifacts(&store, &artifacts);
+        let pager = store.pager().unwrap();
+        let mut foreign = Page::new(PageType::Overflow, page);
+        foreign.as_bytes_mut()[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(b"RDR2");
+        pager.write_page(page, foreign).unwrap();
+        assert_ne!(publish_artifacts(&store, &artifacts), page);
+        assert_eq!(read_artifacts(&store), artifacts);
+        let kept = pager.read_page(page).unwrap();
+        assert_eq!(&kept.as_bytes()[HEADER_SIZE..HEADER_SIZE + 4], b"RDR2");
     }
 }

@@ -1654,7 +1654,8 @@ impl UnifiedStore {
         self.flush_paged_registry()
     }
 
-    pub(super) fn flush_paged_registry_with(
+    /// `change` writes pages that this publication makes valid.
+    pub(crate) fn flush_paged_registry_with(
         &self,
         change: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
@@ -1944,7 +1945,6 @@ impl UnifiedStore {
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
-            detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit: None,
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
@@ -2224,7 +2224,6 @@ impl UnifiedStore {
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
             full_compact_clean: std::sync::atomic::AtomicBool::new(false),
-            detached_native_blob_pages: parking_lot::Mutex::new(Default::default()),
             commit,
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
@@ -3530,6 +3529,7 @@ impl UnifiedStore {
                 pass_scope,
                 &HashMap::new(),
                 true,
+                Box::new(|| Ok(())),
             )?;
             for _ in 0..2 {
                 let has_retired = !self.retired_btrees.lock().is_empty();
@@ -3693,6 +3693,27 @@ impl UnifiedStore {
         repack_collection: Option<&str>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
     ) -> Result<(), StoreError> {
+        self.persist_checkpoint_with(
+            runtime_snapshots_durable,
+            prepared,
+            deferral,
+            repack_collection,
+            row_blocks,
+            || Ok(()),
+        )
+    }
+
+    /// `write_first` writes further pages of this generation. A power cut
+    /// before its publication takes them back, and frees what they allocated.
+    pub(crate) fn persist_checkpoint_with(
+        &self,
+        runtime_snapshots_durable: bool,
+        prepared: Option<&PreparedPrimary>,
+        deferral: super::checkpoint_delta::ReaderDeferral,
+        repack_collection: Option<&str>,
+        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+        write_first: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let scope = match repack_collection {
             None => RepackScope::None,
             Some("*") => RepackScope::All,
@@ -3705,6 +3726,7 @@ impl UnifiedStore {
             scope,
             row_blocks,
             true,
+            Box::new(write_first),
         )
     }
 
@@ -3721,6 +3743,7 @@ impl UnifiedStore {
             RepackScope::None,
             &HashMap::new(),
             false,
+            Box::new(|| Ok(())),
         )
     }
 
@@ -3732,6 +3755,7 @@ impl UnifiedStore {
         repack_scope: RepackScope<'_>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
         truncate_wal: bool,
+        write_first: Box<dyn FnOnce() -> Result<(), StoreError> + '_>,
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
@@ -3866,6 +3890,7 @@ impl UnifiedStore {
         } else {
             None
         };
+        write_first()?;
 
         let wal_sync_ms = phase();
         let (visibility_revision, excluded, untracked_visibility_revision) =
