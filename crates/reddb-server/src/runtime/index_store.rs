@@ -4646,6 +4646,59 @@ impl IndexStore {
             .cloned()
     }
 
+    /// The indexes whose columns all have one of these equalities, with the keys
+    /// under which such rows are filed. An equality is a column and its keys.
+    pub(crate) fn equality_indexes(
+        &self,
+        collection: &str,
+        equalities: &[(&str, &[Vec<u8>])],
+    ) -> Vec<super::query_exec::EqualityIndex> {
+        /// Three columns whose literals have four keys each.
+        const KEYS_MAX: usize = 64;
+        self.registry
+            .read()
+            .values()
+            .filter(|index| {
+                index.collection == collection
+                    && match index.columns.len() {
+                        1 => matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree),
+                        _ => index.composite_key_pocket().is_some(),
+                    }
+            })
+            .filter_map(|index| {
+                let mut of_columns = Vec::with_capacity(index.columns.len());
+                for column in &index.columns {
+                    let (_, keys) = equalities.iter().find(|(name, _)| name == column)?;
+                    of_columns.push(*keys);
+                }
+                let keys = if let [keys] = of_columns.as_slice() {
+                    keys.to_vec()
+                } else {
+                    let combinations = of_columns.iter().map(|keys| keys.len()).product::<usize>();
+                    if combinations > KEYS_MAX {
+                        return None;
+                    }
+                    let mut joined = vec![Vec::new()];
+                    for keys in of_columns {
+                        joined = joined
+                            .iter()
+                            .flat_map(|start| {
+                                keys.iter().map(move |part| {
+                                    let mut key = start.clone();
+                                    append_composite_key_part(&mut key, part);
+                                    key
+                                })
+                            })
+                            .collect();
+                    }
+                    joined
+                };
+                let index = index.clone();
+                Some(super::query_exec::EqualityIndex { keys, index })
+            })
+            .collect()
+    }
+
     /// List all indices for a collection
     pub fn list_indices(&self, collection: &str) -> Vec<RegisteredIndex> {
         let registry = read_unpoisoned(&self.registry);
@@ -6922,13 +6975,16 @@ pub(crate) fn hash_index_key_for_entity(
                 if matches!(value.as_ref(), Value::Null) {
                     return None;
                 }
-                let bytes = value_to_bytes(value.as_ref());
-                key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                key.extend_from_slice(&bytes);
+                append_composite_key_part(&mut key, &value_to_bytes(value.as_ref()));
             }
             Some(key)
         }
     }
+}
+
+fn append_composite_key_part(key: &mut Vec<u8>, value: &[u8]) {
+    key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    key.extend_from_slice(value);
 }
 
 /// Bound composite/debug key expansion before materializing the canonical key.

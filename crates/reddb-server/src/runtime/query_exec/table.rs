@@ -13,7 +13,6 @@
 
 use super::helpers::{
     extract_all_eq_candidates, extract_select_column_names, extract_zone_predicates,
-    find_equality_index,
 };
 use super::indexed_scan::{
     extract_cross_index_predicates, find_range_predicate_with_sorted_index,
@@ -1697,18 +1696,16 @@ fn try_row_by_unique_key(
         return None;
     }
     let filter = super::bound_table_filter(db, query)?;
-    let (key, index) = find_equality_index(&filter, &query.table, index_store)?;
+    let found = super::find_equality_index(db, &filter, &query.table, index_store, false)?;
     // With a literal of another type, two different keys could equal it.
-    if !index.unique || !super::helpers::hash_miss_answers_filter(db, &query.table, &filter) {
+    if !found.index.unique || !super::helpers::hash_miss_answers_filter(db, &query.table, &filter) {
         return None;
     }
     let mut snapshot = snapshot.clone();
     snapshot.requires_index_fallback = false;
     snapshot.hidden_writers_only = false;
     let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
-    let ids = index_store
-        .hash_lookup(&query.table, index.hash_lookup_name().as_ref(), &key)
-        .ok()?;
+    let ids = found.rows(&query.table, index_store).ok()?;
     // The executor walks the collection for a version that it doesn't see.
     // It must see one of them, and the others must be the same row.
     if ids.is_empty() || ids.len() > 1 && query.limit.is_some() {
@@ -2570,6 +2567,7 @@ fn execute_runtime_canonical_table_query_inner(
                 super::expression_residual::lookup_filter(filter, &query.table, store)
             {
                 let Some(ids) = super::expression_residual::candidates(
+                    db,
                     &lookup,
                     &query.table,
                     store,
@@ -2648,12 +2646,20 @@ fn execute_runtime_canonical_table_query_inner(
             extract_cross_index_predicates(filter, &query.table, idx_store)
         })
         .is_some();
+    // `v > 5 AND name = 'x'`: the one row called `x` before the many above 5.
+    let equality_first = !requires_mvcc_index_fallback
+        && index_store
+            .zip(effective_filter.as_ref())
+            .and_then(|(idx_store, filter)| {
+                super::equality_index::equality_before_btree(db, filter, &query.table, idx_store)
+            })
+            .is_some_and(|found| equality_index.set(Some(found)).is_ok());
     if let (false, false, Some(idx_store), Some(ref filter), false, false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
         index_store,
         &effective_filter,
-        has_cross_index_candidate,
+        has_cross_index_candidate || equality_first,
         uses_document_projection,
     ) {
         static INDEX_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2706,7 +2712,9 @@ fn execute_runtime_canonical_table_query_inner(
                 .find_hash_index_for_column(&query.table, column)
                 .is_some(),
             _ => equality_index
-                .get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+                .get_or_init(|| {
+                    super::find_equality_index(db, filter, &query.table, idx_store, false)
+                })
                 .is_some(),
         };
         if sorted_res.is_none() && needs_every_row(query) && !has_equality_index() {
@@ -2838,18 +2846,19 @@ fn execute_runtime_canonical_table_query_inner(
         &effective_filter,
         uses_document_projection,
     ) {
-        if let Some((eq_col, eq_bytes, range_filter)) =
+        if let Some((eq_col, literal, range_filter)) =
             extract_cross_index_predicates(filter, &query.table, idx_store)
         {
-            if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, &eq_col) {
+            let contract = db.collection_contract_arc(&query.table);
+            let holds = super::ColumnHolds::beside(contract.as_deref(), eq_col, literal);
+            if let (Some(idx), Some(keys)) = (
+                idx_store.find_hash_index_for_column(&query.table, eq_col),
+                super::EqualKeys::of(holds, literal),
+            ) {
                 // Keep candidate ownership through the resident intersection.
                 if let Some(hash_ids) = idx_store
                     .hash
-                    .lookup_union_owned(
-                        &query.table,
-                        &idx.hash_lookup_name(),
-                        std::iter::once(eq_bytes.as_slice()),
-                    )
+                    .lookup_union_owned(&query.table, &idx.hash_lookup_name(), keys.into_iter())
                     .map_err(|error| RedDBError::Internal(error.to_string()))?
                 {
                     if !hash_ids.is_empty() {
@@ -2972,13 +2981,13 @@ fn execute_runtime_canonical_table_query_inner(
         &effective_filter,
         uses_document_projection,
     ) {
-        let mut eq_candidates: Vec<(String, Vec<u8>, reddb_types::Value)> = Vec::new();
+        let mut eq_candidates: Vec<(String, reddb_types::Value)> = Vec::new();
         extract_all_eq_candidates(filter, &mut eq_candidates);
         // Avoid allocating candidate metadata for predicates without resident
         // postings. Each lookup below rechecks the backing after this hint.
         // One equality has nothing to intersect with.
         if eq_candidates.len() >= 2 {
-            eq_candidates.retain(|(column, _, _)| {
+            eq_candidates.retain(|(column, _)| {
                 idx_store
                     .find_hash_index_for_column(&query.table, column)
                     .is_some_and(|index| {
@@ -3003,15 +3012,16 @@ fn execute_runtime_canonical_table_query_inner(
             candidate_lists
                 .try_reserve_exact(eq_candidates.len())
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
-            for (col, val_bytes, _val) in &eq_candidates {
-                if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, col) {
+            let contract = db.collection_contract_arc(&query.table);
+            for (col, literal) in &eq_candidates {
+                let holds = super::ColumnHolds::beside(contract.as_deref(), col, literal);
+                if let (Some(idx), Some(keys)) = (
+                    idx_store.find_hash_index_for_column(&query.table, col),
+                    super::EqualKeys::of(holds, literal),
+                ) {
                     if let Some(ids) = idx_store
                         .hash
-                        .lookup_union_owned(
-                            &query.table,
-                            &idx.hash_lookup_name(),
-                            std::iter::once(val_bytes.as_slice()),
-                        )
+                        .lookup_union_owned(&query.table, &idx.hash_lookup_name(), keys.into_iter())
                         .map_err(|error| RedDBError::Internal(error.to_string()))?
                     {
                         candidate_lists.push(ids);
@@ -3140,14 +3150,12 @@ fn execute_runtime_canonical_table_query_inner(
         &effective_filter,
         uses_document_projection,
     ) {
-        if let Some((value_bytes, idx)) =
-            equality_index.get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+        if let Some(found) = equality_index
+            .get_or_init(|| super::find_equality_index(db, filter, &query.table, idx_store, false))
         {
             cluster_scatter_read_record_hash_probe(&query.table);
             let generation = idx_store.indexed_mutation_generation_for(&query.table);
-            let entity_ids = idx_store
-                .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
-                .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
+            let entity_ids = found.rows(&query.table, idx_store)?;
             // No row has the key: answer now instead of walking the
             // collection to find nothing. UPDATE and DELETE already take
             // the index at its word, under the same mutation guard.
@@ -3176,7 +3184,14 @@ fn execute_runtime_canonical_table_query_inner(
                         ..
                     })
                 );
-                if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) {
+                // Not when they are a small part of the table: without a match
+                // among them the scan would read all of it.
+                let small_part = || {
+                    db.store()
+                        .get_collection(&query.table)
+                        .is_some_and(|manager| entity_ids.len() <= (manager.count() / 32).max(64))
+                };
+                if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) || small_part() {
                     // Compile and re-apply the FULL filter.
                     // The hash lookup extracted only one equality predicate from the AND tree
                     // (e.g. city = 'X'); secondary predicates (e.g. age > 30) would be silently
@@ -3255,9 +3270,14 @@ fn execute_runtime_canonical_table_query_inner(
                 .max(128);
             if !values.is_empty() && values.len() <= keys_max.max(1024) {
                 if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, column) {
+                    let contract = db.collection_contract_arc(&query.table);
+                    let declared =
+                        super::helpers::hash_in_miss_answers_filter(db, &query.table, filter);
+                    let holds =
+                        super::ColumnHolds::beside_list(contract.as_deref(), column, declared);
                     if values
                         .iter()
-                        .all(|value| super::helpers::hash_lookup_key(value).is_some())
+                        .all(|value| super::EqualKeys::of(holds, value).is_some())
                     {
                         let generation = idx_store.indexed_mutation_generation_for(&query.table);
                         let lookup_name = idx.hash_lookup_name();
@@ -3266,10 +3286,10 @@ fn execute_runtime_canonical_table_query_inner(
                             .lookup_union_owned(
                                 &query.table,
                                 lookup_name.as_ref(),
-                                values.iter().map(|value| {
-                                    super::helpers::hash_lookup_key(value)
-                                        .expect("invariant: validated IN hash keys")
-                                }),
+                                values
+                                    .iter()
+                                    .filter_map(|value| super::EqualKeys::of(holds, value))
+                                    .flatten(),
                             )
                             .map_err(|err| {
                                 RedDBError::Internal(format!("hash IN index lookup failed: {err}"))
@@ -3283,6 +3303,7 @@ fn execute_runtime_canonical_table_query_inner(
                                     &query.table,
                                     lookup_name.as_ref(),
                                     values,
+                                    holds,
                                     idx_store,
                                 )?)
                             }
@@ -3302,11 +3323,7 @@ fn execute_runtime_canonical_table_query_inner(
                                 entity_ids.truncate(unique);
                             }
                             if entity_ids.is_empty()
-                                && super::helpers::hash_in_miss_answers_filter(
-                                    db,
-                                    &query.table,
-                                    filter,
-                                )
+                                && declared
                                 && !idx_store.indexed_mutation_active_for(&query.table)
                                 && generation
                                     == idx_store.indexed_mutation_generation_for(&query.table)
@@ -6529,8 +6546,9 @@ mod tests {
             panic!("table query")
         };
         let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
-        let (column, bytes) =
-            super::super::helpers::extract_index_candidate(&filter).expect("index candidate");
+        let (column, literal) =
+            super::super::helpers::index_candidate_literal(&filter).expect("index candidate");
+        let bytes = super::super::helpers::hash_lookup_key(literal).expect("key");
         assert_eq!(column, "seq");
         for reopen in [false, true] {
             let runtime =
@@ -6546,11 +6564,11 @@ mod tests {
             }
             let index = runtime
                 .index_store_ref()
-                .find_index_for_column("indexed", &column)
+                .find_index_for_column("indexed", column)
                 .expect("registered index");
             let candidates = runtime
                 .index_store_ref()
-                .hash_lookup("indexed", index.hash_lookup_name().as_ref(), &bytes)
+                .hash_lookup("indexed", index.hash_lookup_name().as_ref(), bytes.as_ref())
                 .expect("lookup");
             assert_eq!(candidates.len(), 1, "reopen={reopen}, filter={filter:?}");
             let _ = super::take_last_segment_scan_stats();

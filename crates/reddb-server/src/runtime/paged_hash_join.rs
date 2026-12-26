@@ -3,8 +3,11 @@ use super::*;
 use reddb_engine::query::runtime::values::{runtime_value_number, runtime_value_text_cow};
 use reddb_types::encoding::hex;
 use reddb_types::Value;
+use std::ops::Bound;
 
 const UNCOVERED: [u8; 1] = [0];
+const NUMBER: u8 = 1;
+const TEXT: u8 = 2;
 const POSTINGS_MAX: usize = 1024;
 // Bound the resident projection work under the publication lock.
 const RESIDENT_ROWS_MAX: usize = 4096;
@@ -132,19 +135,78 @@ impl SecondaryIndexProjector for JoinProjection {
 fn write_posting_key(value: JoinHashKey, key: &mut [u8]) -> &[u8] {
     match value {
         JoinHashKey::Number(bits) => {
-            key[0] = 1;
+            key[0] = NUMBER;
             key[1..9].copy_from_slice(&bits.to_le_bytes());
             &key[..9]
         }
         JoinHashKey::Text(digest) => {
-            key[0] = 2;
+            key[0] = TEXT;
             key[1..33].copy_from_slice(&digest);
             &key[..33]
         }
     }
 }
 
+/// Whether no key of the tree begins with one of these bytes. `None` when it
+/// cannot be read.
+pub(in crate::runtime) fn without_classes(
+    index: &SecondaryIndexRead,
+    classes: &[u8],
+) -> Option<bool> {
+    for class in classes {
+        let next = class.checked_add(1).map(|next| [next]);
+        let end = next
+            .as_ref()
+            .map_or(Bound::Unbounded, |next| Bound::Excluded(&next[..]));
+        let (found, _) = index
+            .highest_postings(Bound::Included(&[*class]), end, 1)
+            .ok()?;
+        if !found.is_empty() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 impl RuntimeHashIndex {
+    /// Whether no published row has a text in the column. The keys of the
+    /// tree for joins begin with their class, and those of a BTREE too, so
+    /// two reads for each `generation` tell.
+    pub(super) fn published_without_text(&self, generation: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let known = self.published_texts.load(Ordering::Acquire);
+        if known & !1 == generation {
+            return known & 1 == 0;
+        }
+        let Some(inner) = self.runtime.upgrade() else {
+            return false;
+        };
+        let runtime = RedDBRuntime {
+            inner,
+            background_tasks: None,
+        };
+        let store = runtime.db().store();
+        let without = if let Some((name, identity)) = &self.join_index {
+            store
+                .secondary_index_unfenced(&self.collection, name, identity)
+                .and_then(|index| without_classes(&index, &[UNCOVERED[0], TEXT]))
+        } else {
+            runtime.index_store_ref().published_btree_without_text(
+                &store,
+                &self.collection,
+                &self.name,
+            )
+        };
+        let Some(without) = without else {
+            return false;
+        };
+        if self.generation.0.load(Ordering::Acquire) == generation {
+            self.published_texts
+                .store(generation | u64::from(!without), Ordering::Release);
+        }
+        without
+    }
+
     pub(super) fn join_postings(
         &self,
         keys: &[JoinHashKey],
