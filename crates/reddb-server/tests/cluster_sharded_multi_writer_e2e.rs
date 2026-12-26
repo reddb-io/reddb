@@ -2170,6 +2170,135 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     }
 }
 
+/// `ON CONFLICT (email) DO UPDATE` runs where the new row belongs, but the row
+/// with that email can belong to another server (B-1202).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            "CREATE TABLE people (id BIGINT PRIMARY KEY, email TEXT UNIQUE, visits BIGINT)",
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|n| {
+        n.coordinator.catalog_snapshot().range_count() == 3
+            && n.runtime.db().collection_contract("people").is_some()
+    }) {
+        assert!(Instant::now() < deadline, "missing ranges or definition");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let key = |node: &str| keys_owned_by(&nodes[0].coordinator, "people", node, 1, 2);
+    let (first, second) = (key(&nodes[0].node_id), key(&nodes[1].node_id));
+
+    let rows = |rt: &RedDBRuntime| -> Vec<(i64, i64)> {
+        let mut rows: Vec<_> = exec_sql(rt, "SELECT id, visits FROM people")
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .map(|r| {
+                (
+                    val_as_i64(r.get("id")).unwrap(),
+                    val_as_i64(r.get("visits")).unwrap(),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let runtimes: Vec<_> = nodes.iter().map(|n| n.runtime.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let upsert = |id: i64, target: &str| {
+            format!(
+                "INSERT INTO people (id, email, visits) VALUES ({id}, 'a@x', 5) \
+                 ON CONFLICT ({target}) DO UPDATE SET visits = 5"
+            )
+        };
+        exec_sql(
+            &runtimes[0],
+            &format!(
+                "INSERT INTO people (id, email, visits) VALUES ({}, 'a@x', 1)",
+                first[0]
+            ),
+        )
+        .unwrap();
+        let until_equal = |expected: &[(i64, i64)]| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            for rt in &runtimes {
+                while rows(rt) != expected {
+                    assert!(Instant::now() < deadline, "{:?}", rows(rt));
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+        };
+        until_equal(&[(first[0], 1)]);
+
+        // Every server refuses it: the owner of the new row, the owner of the
+        // old one and the third. Also for a new email.
+        for rt in &runtimes {
+            for id in [first[0], first[1], second[0]] {
+                for sql in [
+                    upsert(id, "email"),
+                    upsert(id, "email").replace("a@x", "new@x"),
+                ] {
+                    let error = exec_sql(rt, &sql).expect_err(&sql).to_string();
+                    assert!(error.contains("must name the column `id`"), "{error}");
+                }
+            }
+            let error = rt
+                .execute_query_with_params(
+                    "INSERT INTO people (id, email, visits) VALUES ($1, $2, $3) \
+                     ON CONFLICT (email) DO UPDATE SET visits = EXCLUDED.visits",
+                    &[
+                        Value::Integer(second[0]),
+                        Value::text("a@x"),
+                        Value::Integer(5),
+                    ],
+                )
+                .expect_err("with parameters")
+                .to_string();
+            assert!(error.contains("must name the column `id`"), "{error}");
+
+            exec_sql(rt, "BEGIN").unwrap();
+            exec_sql(rt, &upsert(second[0], "email")).expect_err("inside BEGIN");
+            exec_sql(rt, "COMMIT").expect_err("the transaction is over");
+            exec_sql(rt, "ROLLBACK").unwrap();
+        }
+        until_equal(&[(first[0], 1)]);
+
+        // By the column that places the rows, from every server.
+        for rt in &runtimes {
+            exec_sql(rt, &upsert(first[0], "id")).unwrap();
+        }
+        until_equal(&[(first[0], 5)]);
+        // `DO NOTHING` is as before.
+        exec_sql(
+            &runtimes[2],
+            &format!(
+                "INSERT INTO people (id, email, visits) VALUES ({}, 'b@x', 2) \
+                 ON CONFLICT (email) DO NOTHING",
+                second[0]
+            ),
+        )
+        .unwrap();
+        let mut expected = vec![(first[0], 5), (second[0], 2)];
+        expected.sort();
+        until_equal(&expected);
+    })
+    .await
+    .unwrap();
+    for node in nodes {
+        node.kill();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn cross_range_write_transaction_rejected_explicitly() {
     let dir = tempfile::tempdir().expect("tempdir");
