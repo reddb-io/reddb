@@ -48,4 +48,4 @@ jobs:
         run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(update) | test(savepoint) | test(rollback) | test(transaction) | test(conflict) | test(closed_rows) | test(document) | test(dml_target_scan) | test(rmw) | test(isolation) | test(serializable) | test(paged_count) | test(count_index)'
       - name: Before it must fail
         if: always()
-        run: sed -i 's/if rows.is_empty() {/if true {/' crates/reddb-server/src/application/ports_impls_entity.rs; git diff --stat | cat; (cargo test --locked -p reddb-io-server --lib another_client_changed_first 2>&1 || true) | tee ../red.txt | grep -vE 'Compiling|Downloaded' | cut -c1-300 | tail -150; git checkout crates; grep -q '0 passed; 2 failed' ../red.txt
+        run: sed -i '/fn versions_seen_beside/,/^    }$/ s/if rows.is_empty() {/if true {/' crates/reddb-server/src/application/ports_impls_entity.rs; git diff --stat | cat; (cargo test --locked -p reddb-io-server --lib another_client_changed_first 2>&1 || true) | tee ../red.txt | grep -vE 'Compiling|Downloaded' | cut -c1-300 | tail -150; git checkout crates; grep -q '0 passed; 2 failed' ../red.txt
