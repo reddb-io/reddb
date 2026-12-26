@@ -1732,7 +1732,7 @@ mod tests {
 
         const FIRST: u64 = 121_411;
         const MIDDLE: u64 = 121_412;
-        const COLUMNS: &str = "slot, rid, id, k, revision";
+        const COLUMNS: &str = "slot, rid, id, \"k\", revision";
 
         #[derive(Clone, Debug, PartialEq)]
         struct Row {
