@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  measure:
-    name: Documents in transactions
+  clippy:
+    name: Documents Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -22,6 +22,8 @@ jobs:
           ref: 71f63d5dcac077a0e7fc196aebda0716074ff963
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          components: clippy
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -33,28 +35,6 @@ jobs:
           workspaces: |
             . -> target
             . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-      - run: rm -rf target/nextest
-      - name: Before the repair
+      - name: Clippy
         if: always()
-        run: git fetch -q --depth 4 origin 71f63d5dcac077a0e7fc196aebda0716074ff963; git checkout 71f63d5dcac077a0e7fc196aebda0716074ff963~1 -- crates; (cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final -E 'test(document_transaction_tests) | test(eight_writers_of_documents)' 2>&1 || true) | tee ../before.txt | grep -vE '^ +(Compiling|Downloaded)' | tail -400; git checkout 71f63d5dcac077a0e7fc196aebda0716074ff963 -- crates
-      - name: What it read before
-        if: always()
-        run: grep -hE '(READ|TIME|COUNTED|WRITERS|ALONE|TAKEN) |PASS|FAIL|tests run' ../before.txt | sort | uniq
-      - name: Ten times before
-        if: always()
-        run: git checkout 71f63d5dcac077a0e7fc196aebda0716074ff963~1 -- crates; (cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final --stress-count 10 -E 'test(document_transaction_tests) | test(eight_writers_of_documents)' 2>&1 || true) > ../ten-before.log; git checkout 71f63d5dcac077a0e7fc196aebda0716074ff963 -- crates; echo IiIidGVuX3J1bnMucHkgTE9HICAgaG93IG1hbnkgVVBEQVRFcyBmb3VuZCBubyByb3csIGFuZCB3aGljaCB0ZXN0cyBmYWlsZWQgaG93IG9mdGVuIiIiCmltcG9ydCByZQppbXBvcnQgc3lzCgp0ZXh0ID0gb3BlbihzeXMuYXJndlsxXSwgZW5jb2Rpbmc9InV0ZjgiLCBlcnJvcnM9Imlnbm9yZSIpLnJlYWQoKQpncm91cHMgPSByZS5maW5kYWxsKAogICAgciJDT1VOVEVEICguKj8pLCBvbiBkaXNrOiAoXHcrKSwgZG9jdW1lbnRzOiAoXHcrKSwgV0hFUkUgKC4qPyk6IChcZCspIGNoYW5nZXMgY29tbWl0dGVkLCAoXGQrKSBmb3VuZCIsIHRleHQpCmdyb3VwcyA9IFtnIGZvciBnIGluIGdyb3Vwc10KZm9yIGRvY3VtZW50cywgd2hhdCBpbiAoKCJ0cnVlIiwgImRvY3VtZW50cyIpLCAoImZhbHNlIiwgInRhYmxlcyIpKToKICAgIG1pbmUgPSBbZyBmb3IgZyBpbiBncm91cHMgaWYgZ1syXSA9PSBkb2N1bWVudHNdCiAgICBwcmludCgiVEVOICVzOiAlZCBncm91cHMsICVkIGNoYW5nZXMsICVkIFVQREFURXMgZm91bmQgbm8gcm93LCBpbiAlZCBncm91cHMiICUgKAogICAgICAgIHdoYXQsIGxlbihtaW5lKSwgc3VtKGludChnWzRdKSBmb3IgZyBpbiBtaW5lKSwgc3VtKGludChnWzVdKSBmb3IgZyBpbiBtaW5lKSwgc3VtKGludChnWzVdKSA+IDAgZm9yIGcgaW4gbWluZSkpKQpmb3IgZyBpbiBncm91cHM6CiAgICBpZiBpbnQoZ1s1XSk6CiAgICAgICAgcHJpbnQoIk1JU1MiLCBnKQpmYWlsZWQgPSByZS5maW5kYWxsKHIiXlxzK0ZBSUwgXFsuKj8oXHcrKVxzKiQiLCB0ZXh0LCByZS5NKQpmb3IgbmFtZSBpbiBzb3J0ZWQoc2V0KGZhaWxlZCkpOgogICAgcHJpbnQoIkZBSUxFRCIsIG5hbWUsIGZhaWxlZC5jb3VudChuYW1lKSwgImxpbmVzIikKZm9yIGxpbmUgaW4gcmUuZmluZGFsbChyIl4uKig/Oml0ZXJhdGlvbiBcZCsvXGQrOiAuKnxzdHJlc3MgcnVuIGl0ZXJhdGlvbnMuKnxeZXJyb3IuKikkIiwgdGV4dCwgcmUuTSk6CiAgICBwcmludChsaW5lKQpzeXMuZXhpdCgwIGlmIGdyb3VwcyBlbHNlIDEpCg== | base64 -d > ../ten.py; python3 ../ten.py ../ten-before.log
-      - name: With the repair
-        if: always()
-        run: git diff --quiet 71f63d5dcac077a0e7fc196aebda0716074ff963 -- crates; set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final -E 'test(document_transaction_tests) | test(eight_writers_of_documents)' 2>&1 | tee ../after.txt | grep -vE '^ +(Compiling|Downloaded)' | tail -400
-      - name: What it reads now
-        if: always()
-        run: grep -hE '(READ|TIME|COUNTED|WRITERS|ALONE|TAKEN) |PASS|FAIL|tests run' ../after.txt | sort | uniq
-      - name: Ten times with the repair
-        if: always()
-        run: git diff --quiet 71f63d5dcac077a0e7fc196aebda0716074ff963 -- crates; bad=0; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final --stress-count 10 -E 'test(document_transaction_tests) | test(eight_writers_of_documents)' > ../ten-after.log 2>&1 || bad=1; echo IiIidGVuX3J1bnMucHkgTE9HICAgaG93IG1hbnkgVVBEQVRFcyBmb3VuZCBubyByb3csIGFuZCB3aGljaCB0ZXN0cyBmYWlsZWQgaG93IG9mdGVuIiIiCmltcG9ydCByZQppbXBvcnQgc3lzCgp0ZXh0ID0gb3BlbihzeXMuYXJndlsxXSwgZW5jb2Rpbmc9InV0ZjgiLCBlcnJvcnM9Imlnbm9yZSIpLnJlYWQoKQpncm91cHMgPSByZS5maW5kYWxsKAogICAgciJDT1VOVEVEICguKj8pLCBvbiBkaXNrOiAoXHcrKSwgZG9jdW1lbnRzOiAoXHcrKSwgV0hFUkUgKC4qPyk6IChcZCspIGNoYW5nZXMgY29tbWl0dGVkLCAoXGQrKSBmb3VuZCIsIHRleHQpCmdyb3VwcyA9IFtnIGZvciBnIGluIGdyb3Vwc10KZm9yIGRvY3VtZW50cywgd2hhdCBpbiAoKCJ0cnVlIiwgImRvY3VtZW50cyIpLCAoImZhbHNlIiwgInRhYmxlcyIpKToKICAgIG1pbmUgPSBbZyBmb3IgZyBpbiBncm91cHMgaWYgZ1syXSA9PSBkb2N1bWVudHNdCiAgICBwcmludCgiVEVOICVzOiAlZCBncm91cHMsICVkIGNoYW5nZXMsICVkIFVQREFURXMgZm91bmQgbm8gcm93LCBpbiAlZCBncm91cHMiICUgKAogICAgICAgIHdoYXQsIGxlbihtaW5lKSwgc3VtKGludChnWzRdKSBmb3IgZyBpbiBtaW5lKSwgc3VtKGludChnWzVdKSBmb3IgZyBpbiBtaW5lKSwgc3VtKGludChnWzVdKSA+IDAgZm9yIGcgaW4gbWluZSkpKQpmb3IgZyBpbiBncm91cHM6CiAgICBpZiBpbnQoZ1s1XSk6CiAgICAgICAgcHJpbnQoIk1JU1MiLCBnKQpmYWlsZWQgPSByZS5maW5kYWxsKHIiXlxzK0ZBSUwgXFsuKj8oXHcrKVxzKiQiLCB0ZXh0LCByZS5NKQpmb3IgbmFtZSBpbiBzb3J0ZWQoc2V0KGZhaWxlZCkpOgogICAgcHJpbnQoIkZBSUxFRCIsIG5hbWUsIGZhaWxlZC5jb3VudChuYW1lKSwgImxpbmVzIikKZm9yIGxpbmUgaW4gcmUuZmluZGFsbChyIl4uKig/Oml0ZXJhdGlvbiBcZCsvXGQrOiAuKnxzdHJlc3MgcnVuIGl0ZXJhdGlvbnMuKnxeZXJyb3IuKikkIiwgdGV4dCwgcmUuTSk6CiAgICBwcmludChsaW5lKQpzeXMuZXhpdCgwIGlmIGdyb3VwcyBlbHNlIDEpCg== | base64 -d > ../ten.py; python3 ../ten.py ../ten-after.log; exit $bad
-      - name: Neighbours
-        if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(claim) | test(update) | test(ttl) | test(stored_function) | test(closed_rows) | test(transaction_index_tests) | test(transaction_writers_tests) | test(dml_target_scan) | test(document) | test(delete_publication) | test(savepoint) | test(rollback) | test(paged_btree) | test(geo) | test(spatial) | test(isolation) | test(rmw) | test(equality_index) | test(probe_answers) | test(hash_candidate) | test(index_store) | test(nested_document_field)'
+        run: cargo clippy --locked --all -- -D warnings
