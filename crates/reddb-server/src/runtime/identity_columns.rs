@@ -112,12 +112,18 @@ impl RedDBRuntime {
         }
         self.check_write(WriteKind::Dml)?;
         self.check_batch_size(rows.len())?;
+        // Rows in the order of the table are not sorted again.
+        let declared = &contract.declared_columns;
+        let place = |name: &str| declared.iter().position(|column| column.name == name);
         let mut all = names.as_ref().clone();
         for range in self.allocate_identity_ranges(&missing, rows.len())? {
-            all.push(range.column);
+            let later = |name: &String| place(name) > place(&range.column);
+            let at = all.iter().position(later).unwrap_or(all.len());
             for (number, row) in (range.first..).zip(rows.iter_mut()) {
-                row.push(Value::Integer(number));
+                row.reserve_exact(1);
+                row.insert(at, Value::Integer(number));
             }
+            all.insert(at, range.column);
         }
         *names = Arc::new(all);
         Ok(())
