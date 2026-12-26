@@ -900,7 +900,7 @@ impl RedDBRuntime {
         self.rehydrate_materialized_view_descriptors()?;
         self.inner
             .ec_registry
-            .load_from_config_store(fresh_db.store().as_ref());
+            .try_load_from_config_store(fresh_db.store().as_ref())?;
         fresh_db.store().reserve_user_id_floor();
         self.inner
             .ddl_epoch
