@@ -184,7 +184,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropTreeQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         let dropped = self.change_tree(&query.collection, &query.name, |writer| {
             let Some((definition, state)) = self.find_tree(&query.collection, &query.name)? else {
                 return Ok(None);
