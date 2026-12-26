@@ -658,6 +658,7 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
             SupervisorControlPlaneProposal {
                 kind: 2, // OwnershipTransition
                 payload: b"range=0;owner=node-a;epoch=2".to_vec(),
+                ..Default::default()
             },
         ))
         .await
@@ -683,6 +684,7 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
             SupervisorControlPlaneProposal {
                 kind: 1,
                 payload: b"admit=node-x".to_vec(),
+                ..Default::default()
             },
         ))
         .await

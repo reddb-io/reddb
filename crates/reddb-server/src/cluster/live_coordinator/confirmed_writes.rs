@@ -298,9 +298,15 @@ impl Cluster {
 
     /// Put the table into the log of decisions, where a restarted node finds it.
     async fn log_the_table(&self) {
+        self.decide(&self.table).await;
+    }
+
+    /// The first node leads and writes this decision into the log.
+    async fn decide(&self, event: &ClusterCatalogEvent) {
         let proposal = SupervisorControlPlaneProposal {
             kind: u32::from(DurableControlPlaneKind::OwnershipTransition.as_u8()),
-            payload: serde_json::to_vec(&self.table).unwrap(),
+            payload: serde_json::to_vec(event).unwrap(),
+            ..Default::default()
         };
         let reply = self.sups[0]
             .handle_propose_control_plane_entry(proposal)
@@ -2173,6 +2179,171 @@ async fn an_owner_that_comes_back_after_two_seconds_with_an_old_disk_loses_no_ro
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_owner_that_comes_back_with_its_own_disk_opens_at_once() {
     the_owner_comes_back(Disk::Kept, Duration::ZERO).await;
+}
+
+/// The first server led the cluster and comes back without its files, in the
+/// term of the others. It must not lead without the decisions that they have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_server_does_not_lead_after_the_loss_of_its_files() {
+    let mut bad = 0;
+    for round in 1..=rounds() {
+        let mut cluster = Cluster::start().await;
+        cluster.log_the_table().await;
+        let mut confirmed = BTreeSet::new();
+        for id in 1..=20 {
+            cluster.insert(id).await.unwrap();
+            confirmed.insert(id);
+        }
+        assert!(cluster.settle().await, "the first rows did not arrive");
+        cluster.start_loops();
+        let written = cluster.write_until_confirmed(2, 21, &mut confirmed).await;
+        assert!(written.is_some(), "the owner does not write");
+        let term = cluster.sups[0].current_term();
+        let decisions = cluster.sups[1].control_log_entries().unwrap().1.len();
+
+        cluster.stop_nodes(&[0]).await;
+        cluster.change_disk(0, None);
+        cluster.start_stopped(&[0]).await;
+        {
+            let _local = LocalExecGuard::enter();
+            cluster.runtimes[0]
+                .execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
+                .unwrap();
+        }
+        // Without its files it leads at once, unless the others were faster.
+        let led = cluster.sups[0].is_control_leader();
+        if led {
+            cluster.runtimes[0].adopt_replication_term(term).unwrap();
+        }
+        let back = Instant::now();
+        cluster.sups[0].start_background_loop(&tokio::runtime::Handle::current());
+        let mut left_ms = None;
+        while left_ms.is_none() && back.elapsed() < Duration::from_secs(5) {
+            if !cluster.sups[0].is_control_leader() {
+                left_ms = Some(back.elapsed().as_millis());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let write_ms = cluster
+            .write_until_confirmed(1, 1_000, &mut confirmed)
+            .await;
+        let equal = cluster.settle().await;
+        let missing = cluster.missing(&confirmed);
+        let logs = [0, 1, 2].map(|n| cluster.sups[n].control_log_entries().unwrap().1.len());
+        println!(
+            "ROUND {round} first_server led={led} left_ms={left_ms:?} write_ms={write_ms:?} owner={:?} \
+             decisions={decisions} logs={logs:?} equal={equal} missing={missing:?}",
+            cluster.owner(),
+        );
+        bad += usize::from(
+            left_ms.is_none()
+                || write_ms.is_none()
+                || !equal
+                || logs.iter().any(|len| *len < decisions)
+                || missing.iter().any(|ids| !ids.is_empty()),
+        );
+        cluster.stop().await;
+    }
+    println!("SUM first_server: {bad} rounds lost rows or decisions");
+    assert_eq!(bad, 0);
+}
+
+async fn wait_for_a_leader(
+    cluster: &Cluster,
+    decisions: &[reddb_file::DurableControlPlaneEntry],
+    time: Duration,
+) -> Option<usize> {
+    let start = Instant::now();
+    while start.elapsed() < time {
+        for (i, sup) in cluster.sups.iter().enumerate() {
+            if !sup.is_control_leader() {
+                continue;
+            }
+            // The initial cluster lease on an empty disk precedes any vote.
+            // Even that server must have the prefix as soon as it can serve.
+            let provisional =
+                !sup.has_confirmed_leadership() && !cluster.coords[i].ready_to_route();
+            let (committed, known) = sup.control_log_entries().unwrap();
+            if known.is_empty() && provisional {
+                continue;
+            }
+            // A stale leader is a failure even if it never commits its marker.
+            assert!(
+                known.starts_with(decisions),
+                "{} leads without the original decisions: {known:?}",
+                NODES[i]
+            );
+            // Without a fixed voter list, promotion appends the marker and
+            // finish_open_decision commits it on a later heartbeat round.
+            let term = sup.current_term();
+            if known[decisions.len()..].iter().any(|entry| {
+                entry.kind == DurableControlPlaneKind::LeaderConfiguration
+                    && entry.term == term
+                    && entry.index <= committed
+            }) {
+                return Some(i);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    None
+}
+
+/// The first node lost its files, the second one missed a decision, and the
+/// third one, which knows it, is away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_without_its_files_gives_no_majority() {
+    let mut cluster = Cluster::start().await;
+    cluster.log_the_table().await;
+    cluster.stop_nodes(&[1]).await;
+    let mut later = cluster.table.clone();
+    if let ClusterCatalogEvent::EstablishCollection {
+        collection, ranges, ..
+    } = &mut later
+    {
+        *collection = "later".into();
+        ranges[0].collection = "later".into();
+    }
+    cluster.decide(&later).await;
+    // Now `n1` and `n3`, in the first two places.
+    let known =
+        |cluster: &Cluster, i: usize| cluster.sups[i].control_log_entries().unwrap().1.len();
+    assert_eq!((known(&cluster, 0), known(&cluster, 1)), (2, 2));
+    let decisions = cluster.sups[1].control_log_entries().unwrap().1;
+    cluster.stop_nodes(&[0, 1]).await;
+    cluster.change_disk(0, None);
+
+    cluster.start_stopped(&[0, 1]).await;
+    assert_eq!((known(&cluster, 0), known(&cluster, 1)), (0, 1));
+    cluster.start_loops();
+    let leader = wait_for_a_leader(&cluster, &decisions, Duration::from_secs(5)).await;
+    assert_eq!(leader, None);
+
+    cluster.start_stopped(&[2]).await;
+    cluster.sups[2].start_background_loop(&tokio::runtime::Handle::current());
+    let back = Instant::now();
+    let leader = wait_for_a_leader(&cluster, &decisions, Duration::from_secs(20)).await;
+    println!("RUN all three: {leader:?} leads after {:?}", back.elapsed());
+    assert!(leader.is_some(), "no leader with all three");
+    cluster.stop().await;
+}
+
+/// Of two nodes one lost its files. The other one can't get another vote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_servers_the_one_with_its_files_leads() {
+    let mut cluster = Cluster::start_with(None, &["n1"], Some(2)).await;
+    cluster.log_the_table().await;
+    let decisions = cluster.sups[1].control_log_entries().unwrap().1;
+    assert_eq!(decisions.len(), 1);
+    cluster.stop_nodes(&[0, 1]).await;
+    cluster.change_disk(0, None);
+    cluster.start_stopped(&[0, 1]).await;
+    cluster.start_loops();
+    let back = Instant::now();
+    let leader = wait_for_a_leader(&cluster, &decisions, Duration::from_secs(20)).await;
+    println!("RUN two: {leader:?} leads after {:?}", back.elapsed());
+    assert!(leader.is_some(), "no leader with both");
+    cluster.stop().await;
 }
 
 /// A range that never had a row, after a restart of all nodes.
