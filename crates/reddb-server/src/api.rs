@@ -1176,14 +1176,17 @@ pub enum RedDBError {
 /// The text a wire client may see for `err`.
 ///
 /// `Io` and `Internal` carry OS messages, filesystem paths and storage
-/// invariants meant for the operator's log, not for a peer; every other
-/// variant is a statement-level message the caller needs verbatim.
+/// invariants meant for the operator's log, not for a peer. This writes them
+/// there, so call it once for each answer. Every other variant is a
+/// statement-level message the caller needs verbatim.
 pub fn client_facing_message(err: &RedDBError) -> String {
-    match err {
+    let shown = match err {
         RedDBError::Io(inner) => format!("io error: {:?}", inner.kind()),
         RedDBError::Internal(_) => "internal error; see the server log".to_string(),
-        other => other.to_string(),
-    }
+        other => return other.to_string(),
+    };
+    tracing::error!(target: "reddb::wire", detail = %err, "internal error");
+    shown
 }
 
 impl fmt::Display for RedDBError {
@@ -1342,5 +1345,37 @@ mod client_facing_message_tests {
         );
         let query = RedDBError::Query("unknown column `x`".to_string());
         assert_eq!(client_facing_message(&query), query.to_string());
+    }
+
+    /// What a client does not see is in the log, once.
+    #[test]
+    fn client_facing_message_logs_what_it_hides() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log").write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let sink = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("off,reddb::wire=error")
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            client_facing_message(&RedDBError::Internal("broken at /srv/db.wal".into()));
+            client_facing_message(&RedDBError::Io(std::io::Error::other("bad disk")));
+            client_facing_message(&RedDBError::Query("unknown column `x`".into()));
+        });
+        let text = String::from_utf8(log.0.lock().expect("log").clone()).expect("text");
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("broken at /srv/db.wal"), "{text}");
+        assert!(text.contains("bad disk"), "{text}");
     }
 }
