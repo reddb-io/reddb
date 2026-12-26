@@ -226,6 +226,15 @@ pub trait Vfs: Clone {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StdVfs;
 
+/// Best-effort directory sync after replacing a file. As in `Vfs::sync_dir`,
+/// Windows has no directory flush for this operation.
+pub(crate) fn fsync_parent_dir(_path: &Path) {
+    #[cfg(not(windows))]
+    if let Some(parent) = _path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
+}
+
 /// A real `std::fs::File` implementing [`VfsFile`].
 #[derive(Debug)]
 pub struct StdFile {

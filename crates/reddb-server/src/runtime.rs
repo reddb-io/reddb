@@ -1593,11 +1593,10 @@ struct RuntimeInner {
         >,
     >,
     /// Per-connection push idempotency keys written by an open transaction.
-    /// Each entry is `(queue, dedup_key, metadata_entity_id)`. COMMIT checks
-    /// the queue/key subject for first-committer-wins conflicts; ROLLBACK
+    /// COMMIT checks each of them for first-committer-wins conflicts; ROLLBACK
     /// removes the uncommitted metadata row so later producer retries enqueue
     /// normally.
-    pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<(String, String, EntityId)>>>,
+    pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<mvcc_lifecycle::PushedKey>>>,
     /// Per-connection changes to queue deliveries, each with its transaction
     /// or savepoint. ROLLBACK undoes them, the newest first.
     pending_queue_changes:
