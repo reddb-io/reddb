@@ -1,5 +1,7 @@
-use super::{RedDBError, RedDBOptions, RedDBRuntime};
+use super::{RedDB, RedDBError, RedDBOptions, RedDBRuntime, UnifiedStore};
 use reddb_types::Value;
+use std::path::Path;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 pub(super) fn integer(value: &Value) -> Option<i64> {
@@ -78,31 +80,110 @@ impl Insert {
     }
 }
 
-pub(super) fn restart_options(node: &RedDBRuntime) -> RedDBOptions {
-    let mut options = node.db().options().clone().with_replica_loop_enabled(false);
-    options.replication.role = node.replication_role();
-    options.replication.term = node.current_replication_term();
-    options.create_if_missing = false;
-    options.force_create = false;
-    options
+// The embedded writer lives on RedDB, the pager on the store. Observe
+// both without extending either lifetime across shutdown.
+pub(super) struct Original {
+    options: RedDBOptions,
+    db: Weak<RedDB>,
+    store: Weak<UnifiedStore>,
 }
 
-pub(super) fn reopen(options: RedDBOptions) -> RedDBRuntime {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for _ in 0..=200 {
-        match RedDBRuntime::with_options(options.clone()) {
-            Err(error)
-                if error.to_string().contains("Database is locked")
-                    && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(50))
-            }
-            result => {
-                return result.expect("reopen original data file without pulling from a peer")
-            }
+fn writer_locked(error: &RedDBError, path: &Path) -> bool {
+    let message = match error {
+        RedDBError::Internal(message)
+        | RedDBError::Engine(message)
+        | RedDBError::Catalog(message)
+        | RedDBError::InvalidOperation(message) => message,
+        _ => return false,
+    };
+    if message.rsplit(": ").next() == Some("Database is locked") {
+        return true;
+    }
+    let writer = format!(
+        "{} is already open for writing by another process",
+        path.display()
+    );
+    let reason = message
+        .strip_prefix("INVALID_OPERATION: ")
+        .unwrap_or(message);
+    reason == writer
+        || reason
+            == format!("{writer}; an embedded single-file store has exactly one writer process")
+}
+
+impl Original {
+    pub fn capture(node: &RedDBRuntime) -> Self {
+        let db = node.db();
+        let mut options = db.options().clone().with_replica_loop_enabled(false);
+        options.replication.role = node.replication_role();
+        options.replication.term = node.current_replication_term();
+        options.create_if_missing = false;
+        options.force_create = false;
+        Self {
+            options,
+            db: Arc::downgrade(&db),
+            store: Arc::downgrade(&db.store()),
         }
     }
-    panic!("original data file stayed locked");
+
+    pub fn report_owners(&self, name: &str) {
+        println!(
+            "RESULT before final drop {name} db={} store={}",
+            self.db.strong_count(),
+            self.store.strong_count()
+        );
+    }
+
+    pub fn reopen(self, name: &str) -> Result<RedDBRuntime, String> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut attempts = 0;
+        let mut polls = 0;
+        let mut waited = Duration::ZERO;
+        let mut last_lock = None;
+        let result = loop {
+            if polls == 201 || Instant::now() >= deadline {
+                break Err(format!(
+                    "{name} writer release failed: db={} store={} last_lock={last_lock:?}",
+                    self.db.strong_count(),
+                    self.store.strong_count()
+                ));
+            }
+            polls += 1;
+            if self.db.strong_count() == 0 && self.store.strong_count() == 0 {
+                let Some(path) = self.options.data_path.as_deref() else {
+                    break Err(format!("{name} has no original file"));
+                };
+                if !path.is_file()
+                    || self.options.remote_backend.is_some()
+                    || self.options.remote_backend_atomic.is_some()
+                {
+                    break Err(format!(
+                        "{name} requires an existing local file: {}",
+                        path.display()
+                    ));
+                }
+                attempts += 1;
+                match RedDBRuntime::with_options(self.options.clone()) {
+                    Ok(node) => break Ok(node),
+                    Err(error) => {
+                        if !writer_locked(&error, path) {
+                            break Err(format!("{name} open failed: {error:?}"));
+                        }
+                        last_lock = Some(error.to_string());
+                    }
+                }
+            }
+            let sleep = Instant::now();
+            std::thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(sleep)),
+            );
+            waited += sleep.elapsed();
+        };
+        println!("RESULT reopen {name} polls={polls} attempts={attempts} waited_us={} elapsed_us={} db={} store={} last_lock={last_lock:?} ok={}",
+            waited.as_micros(), started.elapsed().as_micros(), self.db.strong_count(), self.store.strong_count(), result.is_ok());
+        result
+    }
 }
 
 pub(super) fn compare<T: Eq + std::fmt::Debug>(

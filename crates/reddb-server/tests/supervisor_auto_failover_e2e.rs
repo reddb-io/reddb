@@ -34,7 +34,7 @@ use reddb_server::replication::{
     FailoverProfile, QuorumConfig, ReplicationConfig, ReplicationRole, RuntimeProfile,
 };
 use reddb_server::runtime::RedDBRuntime;
-use reddb_server::storage::DeployProfile;
+use reddb_server::storage::{DeployProfile, RedDB, UnifiedStore};
 use reddb_types::Value;
 use tonic::Request;
 
@@ -813,12 +813,26 @@ fn report_handoff_progress(source: &RedDBRuntime, target: &RedDBRuntime, name: &
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn writes_beside_planned_changes_of_the_primary_bounded() {
+#[test]
+fn writes_beside_planned_changes_of_the_primary_bounded() {
+    let dir = tempfile::tempdir().expect("folder");
+    let executor = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(6)
+        .enable_all()
+        .build()
+        .expect("live cluster executor");
+    let verify_disks = executor.block_on(planned_handoffs(&dir));
+    // Stopping the listeners alone leaves accepted connections, WAL senders
+    // and inline ACK readers with runtime clones. Drain their executor before
+    // opening either file. The directory outlives both phases.
+    drop(executor);
+    verify_disks();
+}
+
+async fn planned_handoffs(dir: &tempfile::TempDir) -> impl FnOnce() + 'static {
     const CLIENTS: i64 = 8;
     const BULK: i64 = 200;
     const CHANGES: usize = 20;
-    let dir = tempfile::tempdir().expect("folder");
     let (a_tcp, a_addr) = bind_free_tcp();
     let (b_tcp, b_addr) = bind_free_tcp();
     let (w_tcp, w_addr) = bind_free_tcp();
@@ -1162,36 +1176,69 @@ async fn writes_beside_planned_changes_of_the_primary_bounded() {
         }
     }
     let disks = [
-        ("node-a reopened", handoff::restart_options(&node_a.runtime)),
-        ("node-b reopened", handoff::restart_options(&node_b.runtime)),
+        (
+            "node-a reopened",
+            handoff::Original::capture(&node_a.runtime),
+        ),
+        (
+            "node-b reopened",
+            handoff::Original::capture(&node_b.runtime),
+        ),
     ];
-    let runtimes = [node_a.runtime.clone(), node_b.runtime.clone()];
-    node_a.kill();
-    node_b.kill();
-    witness.stop();
-    let shutdown = tokio::task::spawn_blocking(move || {
-        runtimes.map(|runtime| runtime.graceful_shutdown(false))
-    })
-    .await
-    .expect("stop the replica loops");
-    for ((name, options), outcome) in disks.into_iter().zip(shutdown) {
-        if !outcome.is_ok_and(|report| report.flushed_wal && report.final_checkpoint) {
-            faults.push(format!("{name} incomplete shutdown"));
-        }
-        match tokio::task::spawn_blocking(move || table(&handoff::reopen(options))).await {
-            Ok(rows) => handoff::compare(name, &expected, &rows, &mut faults),
-            Err(error) => faults.push(format!("inconclusive: {name} read failed: {error}")),
+    // End elections and heartbeats on all nodes before closing any listener.
+    node_a.supervisor.stop();
+    node_b.supervisor.stop();
+    witness.supervisor.stop();
+    let servers = [
+        ("node-a", node_a.server_task),
+        ("node-b", node_b.server_task),
+        ("witness", witness.server_task),
+    ];
+    for (_, task) in &servers {
+        task.abort();
+    }
+    for (name, task) in servers {
+        match task.await {
+            Err(error) if error.is_cancelled() => {}
+            other => faults.push(format!("{name} listener ended unexpectedly: {other:?}")),
         }
     }
-    println!(
-        "RESULT planned ledger: {} expected rows, faults={faults:?}",
-        expected.len()
-    );
-    assert!(faults.is_empty(), "{faults:?}");
-    assert!(of_a == of_b, "the two servers differ");
-    assert!(
-        refused_changes < 10,
-        "ten handoffs refused after {done} successes"
-    );
-    assert_eq!(done, CHANGES);
+    drop((node_a.supervisor, node_b.supervisor, witness.supervisor));
+    // Move the original foreground owners into shutdown. This stops and
+    // joins the replica and maintenance threads before the final flush.
+    for (name, runtime) in [("node-a", node_a.runtime), ("node-b", node_b.runtime)] {
+        let outcome = tokio::task::spawn_blocking(move || runtime.graceful_shutdown(false)).await;
+        match outcome {
+            Ok(Ok(report)) if report.flushed_wal && report.final_checkpoint => {
+                println!("RESULT shutdown {name} flushed_wal=true final_checkpoint=true");
+            }
+            other => faults.push(format!("{name} incomplete shutdown: {other:?}")),
+        }
+    }
+
+    for (name, disk) in &disks {
+        disk.report_owners(name);
+    }
+    move || {
+        for (name, disk) in disks {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                disk.reopen(name).map(|node| table(&node))
+            })) {
+                Ok(Ok(rows)) => handoff::compare(name, &expected, &rows, &mut faults),
+                Ok(Err(error)) => faults.push(error),
+                Err(_) => faults.push(format!("inconclusive: {name} read failed")),
+            }
+        }
+        println!(
+            "RESULT planned ledger: {} expected rows, faults={faults:?}",
+            expected.len()
+        );
+        assert!(faults.is_empty(), "{faults:?}");
+        assert!(of_a == of_b, "the two servers differ");
+        assert!(
+            refused_changes < 10,
+            "ten handoffs refused after {done} successes"
+        );
+        assert_eq!(done, CHANGES);
+    }
 }

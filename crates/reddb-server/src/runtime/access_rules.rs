@@ -3639,16 +3639,29 @@ mod tests {
                 }
             }
             let disks = [
-                ("former primary reopened", handoff::restart_options(&first)),
+                (
+                    "former primary reopened",
+                    handoff::Original::capture(&first),
+                ),
                 (
                     "receiving replica reopened",
-                    handoff::restart_options(&second),
+                    handoff::Original::capture(&second),
                 ),
             ];
-            drop((log, first, second));
-            for (name, options) in disks {
+            // The writers have joined and the fence hook is gone. Neither
+            // node runs a pull loop. Keep the direct test's ordinary close
+            // without adding a checkpoint that could hide a replay failure.
+            drop(log);
+            for (name, disk) in &disks {
+                disk.report_owners(name);
+            }
+            drop((first, second));
+            for (name, disk) in disks {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    check(name, &handoff::reopen(options), &mut faults)
+                    match disk.reopen(name) {
+                        Ok(node) => check(name, &node, &mut faults),
+                        Err(error) => faults.push(error),
+                    }
                 }))
                 .is_err()
                 {
