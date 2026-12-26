@@ -1587,7 +1587,7 @@ impl PrimaryQueueStore {
                 .record_queue_wake(&super::impl_queue::queue_wait_scope(), target);
         }
         if self.runtime.primary_replication().is_some() {
-            if let Err(error) = self.runtime.recover_transactional_replication() {
+            if let Err(error) = self.runtime.publish_ready_outboxes_fast() {
                 tracing::warn!(error = %error, "a stored queue change is not in the replication log yet");
             }
         }
