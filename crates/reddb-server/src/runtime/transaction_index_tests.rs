@@ -84,6 +84,7 @@ fn committed_savepoints_survive_restart_together() {
         assert_eq!(rows(&rt, 3), before);
         query(&rt, 3, "ROLLBACK");
         assert_eq!(rows(&rt, 3), after);
+        eprintln!("\nwriter-ok committed_savepoints_survive_restart_together");
         std::process::exit(72);
     }
     let directory = tempfile::tempdir().unwrap();
@@ -99,6 +100,11 @@ fn committed_savepoints_survive_restart_together() {
         .unwrap();
     assert_eq!(status.code(), Some(72), "missing commit or comparison");
     assert_eq!(rows(&open(&path), 4), after);
+    eprintln!(
+        "\nreopen-ok committed_savepoints_survive_restart_together child={} rows={}",
+        status.code().unwrap(),
+        after.len()
+    );
 }
 
 thread_local! {

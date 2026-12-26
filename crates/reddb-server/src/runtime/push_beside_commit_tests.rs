@@ -48,16 +48,8 @@ enum Reply {
     Full,
 }
 
-fn beside_the_commit(
-    test: &str,
-    case: usize,
-    setup: &[&str],
-    first: &str,
-    second: &str,
-    reply: Reply,
-) {
+fn beside_the_commit(test: &str, setup: &[&str], first: &str, second: &str, reply: Reply) {
     const CHILD: &str = "REDDB_TEST_QUEUE_COMMIT_DIR";
-    const CASE: &str = "REDDB_TEST_QUEUE_COMMIT_CASE";
     let open = |dir: &Path| {
         RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("open")
     };
@@ -70,23 +62,24 @@ fn beside_the_commit(
                 "--nocapture",
             ])
             .env(CHILD, dir.path())
-            .env(CASE, case.to_string())
             .status()
             .unwrap();
         assert_eq!(
             status.code(),
             Some(72),
-            "{test} case {case}: missing reply or comparison"
+            "{test}: missing reply or comparison"
         );
         let expected: Vec<(String, String)> =
             serde_json::from_slice(&std::fs::read(dir.path().join("replies.json")).unwrap())
                 .unwrap();
-        assert_eq!(messages(&open(dir.path())), expected, "{test} case {case}");
+        assert_eq!(messages(&open(dir.path())), expected, "{test}");
+        eprintln!(
+            "\nreopen-ok {test} child={} rows={}",
+            status.code().unwrap(),
+            expected.len()
+        );
         return;
     };
-    if std::env::var(CASE).unwrap() != case.to_string() {
-        return;
-    }
     let dir = Path::new(&dir);
     let rt = open(dir);
     for sql in setup {
@@ -149,38 +142,58 @@ fn beside_the_commit(
         serde_json::to_vec(&expected).unwrap(),
     )
     .unwrap();
+    eprintln!("\nwriter-ok {test}");
     std::process::exit(72);
 }
 
-#[test]
-fn the_message_of_a_transaction_counts_for_a_push_with_its_key() {
-    const TEST: &str = "the_message_of_a_transaction_counts_for_a_push_with_its_key";
-    for (i, setup) in [
-        &["CREATE QUEUE jobs"] as &[&str],
-        &["CREATE QUEUE jobs", "ALTER TABLE jobs SET VERSIONED = true"],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let first = "QUEUE PUSH jobs 'first' DEDUP 'k'";
-        let same = "QUEUE PUSH jobs 'second' DEDUP 'k'";
-        beside_the_commit(TEST, i * 2, setup, first, same, Reply::Same);
-        let other = "QUEUE PUSH jobs 'second' DEDUP 'other'";
-        beside_the_commit(TEST, i * 2 + 1, setup, first, other, Reply::New);
-    }
+const PLAIN: &[&str] = &["CREATE QUEUE jobs"];
+const VERSIONED: &[&str] = &["CREATE QUEUE jobs", "ALTER TABLE jobs SET VERSIONED = true"];
+const FIRST: &str = "QUEUE PUSH jobs 'first' DEDUP 'k'";
+const SAME: &str = "QUEUE PUSH jobs 'second' DEDUP 'k'";
+const OTHER: &str = "QUEUE PUSH jobs 'second' DEDUP 'other'";
+
+macro_rules! restart_case {
+    ($name:ident, $setup:expr, $first:expr, $second:expr, $reply:expr) => {
+        #[test]
+        fn $name() {
+            beside_the_commit(stringify!($name), $setup, $first, $second, $reply);
+        }
+    };
 }
 
-#[test]
-fn the_messages_of_a_transaction_count_for_the_size_of_a_queue() {
-    const TEST: &str = "the_messages_of_a_transaction_count_for_the_size_of_a_queue";
-    for (size, reply) in [(1, Reply::Full), (2, Reply::New)] {
-        beside_the_commit(
-            TEST,
-            size,
-            &[&format!("CREATE QUEUE jobs MAX_SIZE {size}")],
-            "QUEUE PUSH jobs 'first'",
-            "QUEUE PUSH jobs 'second'",
-            reply,
-        );
-    }
-}
+restart_case!(same_key_stored_once, PLAIN, FIRST, SAME, Reply::Same);
+restart_case!(
+    different_keys_stored_once_each,
+    PLAIN,
+    FIRST,
+    OTHER,
+    Reply::New
+);
+restart_case!(
+    versioned_same_key_stored_once,
+    VERSIONED,
+    FIRST,
+    SAME,
+    Reply::Same
+);
+restart_case!(
+    versioned_different_keys_stored_once_each,
+    VERSIONED,
+    FIRST,
+    OTHER,
+    Reply::New
+);
+restart_case!(
+    full_queue_refuses_second_push,
+    &["CREATE QUEUE jobs MAX_SIZE 1"],
+    "QUEUE PUSH jobs 'first'",
+    "QUEUE PUSH jobs 'second'",
+    Reply::Full
+);
+restart_case!(
+    room_for_both_pushes,
+    &["CREATE QUEUE jobs MAX_SIZE 2"],
+    "QUEUE PUSH jobs 'first'",
+    "QUEUE PUSH jobs 'second'",
+    Reply::New
+);
