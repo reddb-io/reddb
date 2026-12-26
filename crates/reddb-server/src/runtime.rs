@@ -2239,6 +2239,10 @@ mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
+mod identity_columns;
+#[cfg(test)]
+mod identity_tests;
+pub(crate) use identity_columns::note_restore;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
