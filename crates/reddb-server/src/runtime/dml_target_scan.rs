@@ -43,8 +43,7 @@ pub(super) struct DmlTargetScan<'a> {
 struct TransactionChanges {
     /// What the transaction sees without the refresh.
     context: super::impl_core::SnapshotContext,
-    /// Looked up at the first version that the transaction does not see.
-    rows: std::cell::OnceCell<std::collections::HashSet<EntityId>>,
+    rows: std::collections::HashSet<EntityId>,
 }
 
 fn dml_filter_can_retry(filter: &Filter) -> bool {
@@ -195,16 +194,17 @@ impl<'a> DmlTargetScan<'a> {
         self
     }
 
-    /// The rows are chosen from what is committed now, and not from `context`,
-    /// the view of the open transaction.
+    /// Read the undo journals before scanning. Savepoint rollback can hold a
+    /// journal while waiting for the same backing store that a scan holds.
     pub(super) fn with_changes_of_transaction(
         mut self,
         context: super::impl_core::SnapshotContext,
     ) -> Self {
-        self.changes = Some(TransactionChanges {
-            context,
-            rows: std::cell::OnceCell::new(),
-        });
+        let rows = self.runtime.rows_changed_by_transaction(
+            crate::runtime::impl_core::current_connection_id(),
+            self.table,
+        );
+        self.changes = (!rows.is_empty()).then_some(TransactionChanges { context, rows });
         self
     }
 
@@ -219,15 +219,7 @@ impl<'a> DmlTargetScan<'a> {
         {
             return false;
         }
-        changes
-            .rows
-            .get_or_init(|| {
-                self.runtime.rows_changed_by_transaction(
-                    crate::runtime::impl_core::current_connection_id(),
-                    self.table,
-                )
-            })
-            .contains(&entity.logical_id())
+        changes.rows.contains(&entity.logical_id())
     }
 
     /// Walk the source collection, apply the (compiled) WHERE clause,
@@ -1377,6 +1369,84 @@ mod tests {
             }
         }));
         (probes, visits)
+    }
+
+    #[test]
+    fn checking_a_row_does_not_wait_for_a_savepoint_undo_journal() {
+        use crate::runtime::impl_core::{current_connection_id, SnapshotContext};
+        use crate::runtime::mvcc_lifecycle::ReplacedVersion;
+        use crate::storage::{EntityId, UnifiedEntity};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let context = SnapshotContext {
+            snapshot: rt.current_snapshot(),
+            manager: rt.snapshot_manager(),
+            branch: None,
+            own_xids: Default::default(),
+            requires_index_fallback: false,
+            hidden_writers_only: false,
+            serializable_reader: None,
+        };
+        let mut row = UnifiedEntity::table_row(EntityId::new(1), "items", 1, Vec::new());
+        row.set_xmin(context.snapshot.xid + 1);
+        rt.record_pending_versioned_update(
+            current_connection_id(),
+            "items",
+            row.id,
+            EntityId::new(2),
+            row.xmin + 1,
+            0,
+            ReplacedVersion::of(&row, None),
+        );
+        let mut deleted = UnifiedEntity::table_row(EntityId::new(3), "items", 3, Vec::new());
+        deleted.set_xmin(row.xmin);
+        rt.record_pending_tombstone(
+            current_connection_id(),
+            "items",
+            deleted.id,
+            deleted.xmin + 1,
+            0,
+            None,
+            ReplacedVersion::of(&deleted, None),
+        );
+        let mut untouched = UnifiedEntity::table_row(EntityId::new(4), "items", 4, Vec::new());
+        untouched.set_xmin(row.xmin);
+        let scan = super::DmlTargetScan::new(&rt, "items", None, None)
+            .with_changes_of_transaction(context);
+        std::thread::scope(|scope| {
+            let (locked, ready) = channel();
+            let (release, done) = channel();
+            let runtime = &rt;
+            let undo = scope.spawn(move || {
+                let _updates = runtime
+                    .inner
+                    .pending_versioned_updates
+                    .try_write()
+                    .expect("scan released update journal");
+                let _deletes = runtime
+                    .inner
+                    .pending_tombstones
+                    .try_write()
+                    .expect("scan released delete journal");
+                locked.send(()).expect("scan waits for journals");
+                done.recv_timeout(Duration::from_secs(5))
+            });
+            ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("undo holds both journals");
+            let changed = [
+                scan.changed_by_transaction(&row),
+                scan.changed_by_transaction(&deleted),
+                scan.changed_by_transaction(&untouched),
+            ];
+            let _ = release.send(());
+            undo.join()
+                .expect("undo")
+                .expect("row check waited for undo");
+            assert_eq!(changed, [true, true, false]);
+        });
     }
 
     #[test]
