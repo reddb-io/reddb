@@ -403,7 +403,8 @@ mod tests {
                 .execute_query("CREATE TABLE before_it (id INT)")
                 .expect("table");
             runtime.checkpoint().expect("checkpoint");
-            crate::storage::engine::pager::test_fail_next_pager_write(None, 0);
+            let faults = runtime.db().store().pager().expect("pager").faults.clone();
+            faults.fail_next_write(None, 0);
             let mut failed = false;
             for table in 0..5 {
                 let create = format!("CREATE TABLE t{table} (id INT)");
