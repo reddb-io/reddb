@@ -306,6 +306,69 @@ impl RedDBRuntime {
 mod tests {
     use crate::{RedDBOptions, RedDBRuntime};
 
+    /// 100 rows, updated until their old versions are more than what counts as
+    /// a large table. The cleanup of a large table waits for a checkpoint, and
+    /// stopped here with 33,000 old versions that every `UPDATE` walked over.
+    #[test]
+    fn many_old_versions_do_not_make_a_small_table_a_large_one() {
+        use crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS;
+        for (bounded, first_pass_after) in [(true, 0), (true, 400), (false, 0), (false, 400)] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut options = RedDBOptions::persistent(directory.path().join("small.rdb"));
+            if bounded {
+                options = options
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true);
+            }
+            let mut runtime = RedDBRuntime::with_options(options).unwrap();
+            runtime.stop_background_tasks_for_test();
+            let run = |sql: &str| runtime.execute_query(sql).unwrap();
+            run("CREATE TABLE small (id INTEGER PRIMARY KEY, n INTEGER)");
+            let rows: Vec<_> = (0..100).map(|id| format!("({id}, 0)")).collect();
+            run(&format!(
+                "INSERT INTO small (id, n) VALUES {}",
+                rows.join(", ")
+            ));
+            runtime.checkpoint().unwrap();
+            let store = runtime.db().store();
+            let stored = || store.get_collection("small").unwrap().count();
+            let clean = |ticks: usize| {
+                for _ in 0..ticks {
+                    runtime.try_reclaim_history_tick();
+                }
+            };
+            for n in 0..340 {
+                if n == first_pass_after {
+                    clean(4);
+                }
+                run("UPDATE small SET n = n + 1");
+            }
+            // The cleanup may follow what statements changed since the last
+            // checkpoint, and nothing changes from here on.
+            runtime.checkpoint().unwrap();
+            let before = stored();
+            assert!(before as u64 > MAINTENANCE_PACED_FROM_ROWS, "{before}");
+            let mut ticks = 0;
+            while stored() > 300 && ticks < 3_000 {
+                clean(1);
+                ticks += 1;
+            }
+            println!(
+                "RESULT bounded {bounded}, first pass after {first_pass_after}: {before} \
+                 versions, {} left after {ticks} ticks",
+                stored()
+            );
+            assert!(stored() <= 300, "{} versions stay", stored());
+            assert_eq!(
+                run("SELECT id FROM small WHERE n = 340")
+                    .result
+                    .records
+                    .len(),
+                100
+            );
+        }
+    }
+
     /// Reclaim took 512 rows a second. Over a large backlog it changed more
     /// rows between two checkpoints than a delta takes, and every checkpoint
     /// copied the collection again with the writers waiting.
@@ -326,9 +389,10 @@ mod tests {
         runtime
             .execute_query("CREATE TABLE paced_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();
-        // A large table whose every row is dead: two shares above the size
-        // from which a table is paced.
-        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 2 * MAINTENANCE_ROWS_PER_CHECKPOINT + 500;
+        // A large table, and above that two shares and a half of dead rows.
+        let kept = MAINTENANCE_PACED_FROM_ROWS as usize + 500;
+        let dead = 2 * MAINTENANCE_ROWS_PER_CHECKPOINT + 500;
+        let rows = kept + dead;
         for start in (0..rows).step_by(512) {
             let values = (start..(start + 512).min(rows))
                 .map(|id| format!("({id}, 'payload-{id}')"))
@@ -342,21 +406,17 @@ mod tests {
         }
         runtime.checkpoint().unwrap();
         runtime
-            .execute_query("DELETE FROM paced_rows WHERE id >= 0")
+            .execute_query(&format!("DELETE FROM paced_rows WHERE id >= {kept}"))
             .unwrap();
-        // The statement changed every row; this checkpoint is the baseline.
+        // This checkpoint is the baseline.
         runtime.checkpoint().unwrap();
 
         let store = runtime.db().store();
-        let manager = store.get_collection("paced_rows").unwrap();
         let mut total = 0;
         let mut paced_periods = 0;
         for period in 1.. {
-            assert!(period <= 12, "reclaim stopped at {total} of {rows} rows");
-            // Large for the whole period: a table that shrinks below the
-            // size from which it is paced is reclaimed at once from there.
-            let large = manager.count() as u64
-                > MAINTENANCE_PACED_FROM_ROWS + MAINTENANCE_ROWS_PER_CHECKPOINT as u64;
+            assert!(period <= 12, "reclaim stopped at {total} of {dead} rows");
+            let whole_share = dead - total >= MAINTENANCE_ROWS_PER_CHECKPOINT;
             let mut cursor = store.mvcc_reclaim_cursor("paced_rows".into()).unwrap();
             let mut reclaimed = 0;
             for _ in 0..1_000 {
@@ -378,7 +438,7 @@ mod tests {
             total += reclaimed;
             take_republished_collections();
             runtime.checkpoint().unwrap();
-            if large {
+            if whole_share {
                 paced_periods += 1;
                 assert_eq!(
                     reclaimed, MAINTENANCE_ROWS_PER_CHECKPOINT,
@@ -393,7 +453,7 @@ mod tests {
                     "after {reclaimed} reclaimed rows the checkpoint copied {copied:?}"
                 );
             }
-            if total == rows {
+            if total == dead {
                 break;
             }
         }
@@ -403,7 +463,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
-            "0"
+            kept.to_string()
         );
     }
 

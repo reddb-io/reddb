@@ -28,6 +28,8 @@ pub(crate) struct MvccReclaimCursor {
     /// The collection has used its share of the next checkpoint's delta.
     waits_for_checkpoint: bool,
     invalidated: bool,
+    /// Rows this pass met and had to keep.
+    kept: u64,
 }
 
 impl MvccReclaimCursor {
@@ -144,6 +146,7 @@ impl UnifiedStore {
             ordered_done: false,
             waits_for_checkpoint: false,
             invalidated: false,
+            kept: 0,
         })
     }
 
@@ -442,14 +445,22 @@ impl UnifiedStore {
             }
             let allowance =
                 self.maintenance_allowance_up_to(&cursor.collection, RECLAIM_DELETE_BATCH_MAX);
-            if allowance == 0 {
+            // The first pass goes on without removing anything: only at its end
+            // is it known whether the table is large, or only its old versions
+            // are many.
+            let counts_only = allowance == 0 && manager.rows_in_use().is_none();
+            if allowance == 0 && !counts_only {
                 // The pass ends here: the caller moves on to the next collection
                 // and comes back to this one after the checkpoint.
                 cursor.waits_for_checkpoint = true;
                 publication.unlock_fair();
                 break;
             }
-            let slice_reclaim_budget = reclaim_left.min(allowance).min(RECLAIM_DELETE_BATCH_MAX);
+            let slice_reclaim_budget = if counts_only {
+                RECLAIM_DELETE_BATCH_MAX
+            } else {
+                reclaim_left.min(allowance).min(RECLAIM_DELETE_BATCH_MAX)
+            };
             let slice_cutoff = match cutoff(&cursor.collection) {
                 Ok(c) => c,
                 Err(err) => {
@@ -484,10 +495,15 @@ impl UnifiedStore {
                     if has_versions(&entity.kind)
                         && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                     {
+                        if counts_only {
+                            return;
+                        }
                         reclaim.push(entity.id);
                         if snapshots.is_aborted(entity.xmin) {
                             aborted.push(entity.id);
                         }
+                    } else {
+                        cursor.kept += 1;
                     }
                 });
                 if (test_slice_max_rows > 0 && slice_scanned >= test_slice_max_rows)
@@ -609,20 +625,27 @@ impl UnifiedStore {
                             if has_versions(&entity.kind)
                                 && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                             {
-                                reclaim.push(id);
-                                if snapshots.is_aborted(entity.xmin) {
-                                    aborted.push(id);
+                                if !counts_only {
+                                    reclaim.push(id);
+                                    if snapshots.is_aborted(entity.xmin) {
+                                        aborted.push(id);
+                                    }
                                 }
+                            } else {
+                                cursor.kept += 1;
                             }
                         }
                         if slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX {
                             break;
                         }
-                    } else if slice_scanned >= RECLAIM_SLICE_CHECK_STRIDE
-                        && slice_scanned.is_multiple_of(RECLAIM_SLICE_CHECK_STRIDE)
-                        && slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX
-                    {
-                        break;
+                    } else {
+                        cursor.kept += 1;
+                        if slice_scanned >= RECLAIM_SLICE_CHECK_STRIDE
+                            && slice_scanned.is_multiple_of(RECLAIM_SLICE_CHECK_STRIDE)
+                            && slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX
+                        {
+                            break;
+                        }
                     }
                 }
             } // Release primary and visibility generation pins before publication.
@@ -637,6 +660,12 @@ impl UnifiedStore {
                 self.charge_maintenance(&cursor.collection, reclaimed, before);
                 total_reclaimed = total_reclaimed.saturating_add(reclaimed);
                 reclaim_left = reclaim_left.saturating_sub(reclaimed);
+            }
+            // A pass that meets many rows says so before its end.
+            if cursor.visited_every_position()
+                || manager.rows_in_use().is_some_and(|rows| rows < cursor.kept)
+            {
+                manager.set_rows_in_use(cursor.kept);
             }
 
             #[cfg(test)]

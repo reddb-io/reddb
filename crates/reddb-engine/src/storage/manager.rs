@@ -818,6 +818,9 @@ pub struct SegmentManager {
     /// Replaces stats.total_entities on the write path to eliminate a lock
     /// acquisition per row (from 4 lock ops per insert → 2).
     total_entities_atomic: CachePadded<AtomicU64>,
+    /// Rows that the last cleanup of old versions had to keep, or `u64::MAX`
+    /// before the first one. `count` has the old versions too.
+    rows_in_use: AtomicU64,
     sealed_row_count: Arc<parking_lot::Mutex<super::segment::SealedRowCount>>,
     /// Currently active growing segment (reader-sharded to eliminate cross-core
     /// MESI cache-line bouncing on concurrent point reads).
@@ -928,6 +931,7 @@ impl SegmentManager {
             next_sequence_id: CachePadded::new(AtomicU64::new(0)),
             next_row_id: CachePadded::new(AtomicU64::new(1)),
             total_entities_atomic: CachePadded::new(AtomicU64::new(0)),
+            rows_in_use: AtomicU64::new(u64::MAX),
             sealed_row_count: Default::default(),
             growing: ShardedRwLock::new(None),
             sealed: ShardedRwLock::new(Vec::new()),
@@ -4995,6 +4999,19 @@ impl SegmentManager {
     /// Count entities
     pub fn count(&self) -> usize {
         self.total_entities_atomic.load(Ordering::Relaxed) as usize
+    }
+
+    /// How many rows the last cleanup of old versions had to keep. `None`
+    /// before the first one.
+    #[doc(hidden)]
+    pub fn rows_in_use(&self) -> Option<u64> {
+        let rows = self.rows_in_use.load(Ordering::Relaxed);
+        (rows != u64::MAX).then_some(rows)
+    }
+
+    #[doc(hidden)]
+    pub fn set_rows_in_use(&self, rows: u64) {
+        self.rows_in_use.store(rows, Ordering::Relaxed);
     }
 
     /// Returns `true` when this manager has at most one non-empty resident

@@ -1745,6 +1745,11 @@ impl UnifiedStore {
     /// after 830,000 updates of 100,000 rows, 594,000 old versions were left
     /// (B-516). What maintenance changed counts towards the next checkpoint by
     /// volume (`collection_outgrowing_its_delta`), so a delta does not grow.
+    ///
+    /// A table of 100 rows that is updated again and again is not large, however
+    /// many old versions it has: without them there is little to copy (B-1215).
+    /// A checkpoint that comes before they are gone copies those that are left,
+    /// so this holds only up to `SHORT_COPY_ROWS`.
     pub(crate) fn maintenance_allowance(&self, collection: &str) -> usize {
         self.maintenance_allowance_up_to(collection, usize::MAX)
     }
@@ -1759,7 +1764,13 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection(collection) else {
             return usize::MAX;
         };
-        if manager.count() as u64 <= MAINTENANCE_PACED_FROM_ROWS {
+        let stored = manager.count() as u64;
+        if stored <= MAINTENANCE_PACED_FROM_ROWS
+            || (stored <= SHORT_COPY_ROWS
+                && manager
+                    .rows_in_use()
+                    .is_some_and(|rows| rows <= MAINTENANCE_PACED_FROM_ROWS))
+        {
             return usize::MAX;
         }
         // Writers wait once the rows changed behind a checkpoint in progress
