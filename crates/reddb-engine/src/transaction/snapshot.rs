@@ -186,6 +186,8 @@ pub struct SnapshotManager {
     closed: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<ClosedRows>>>>,
     /// First number that no row had when this database was opened.
     opened_at: AtomicU64,
+    /// Changed under `state.write()`.
+    serializable_bytes: AtomicU64,
     /// Condition variable notified on writer commit/rollback so waiters wake
     /// in microseconds instead of sleeping on the OS timer quantum.
     active_wait_mu: parking_lot::Mutex<u64>,
@@ -193,14 +195,56 @@ pub struct SnapshotManager {
 }
 
 pub type LogicalRowKey = (String, EntityId);
+/// Collection, tenant and key of a secret.
+type VaultKey = (String, Option<String>, String);
+
+/// About what an entry of a set takes: its place, as much again for the free
+/// places of the table, and its text.
+fn entry_bytes<T>(texts: [&str; 3]) -> u64 {
+    let text: usize = texts.iter().map(|text| text.len()).sum();
+    (2 * std::mem::size_of::<T>() + text) as u64
+}
 
 #[derive(Default)]
 struct SerializableTxnState {
     read_set: HashSet<LogicalRowKey>,
     vault_reads: HashSet<(String, Option<String>, Option<String>)>,
+    /// What it changed, known from its COMMIT on. A transaction that reads the
+    /// older version only after that COMMIT finds the change here.
+    write_set: HashSet<LogicalRowKey>,
+    vault_writes: HashSet<VaultKey>,
     incoming_rw: HashSet<Xid>,
     outgoing_rw: HashSet<Xid>,
-    committed: bool,
+    /// What its sets take, in [`SnapshotManager::serializable_bytes`] too.
+    bytes: u64,
+    /// [`ManagerState::serializable_commits`] when it began.
+    began_at: u64,
+    /// The same at its COMMIT, with itself counted.
+    committed_at: Option<u64>,
+}
+
+impl SerializableTxnState {
+    fn read_secret_of(&self, written: &HashSet<VaultKey>) -> bool {
+        self.vault_reads.iter().any(|(collection, tenant, key)| {
+            written
+                .iter()
+                .any(|(written_collection, written_tenant, written_key)| {
+                    collection == written_collection
+                        && tenant == written_tenant
+                        && key.as_ref().is_none_or(|key| key == written_key)
+                })
+        })
+    }
+
+    /// `other` had committed before this one began. It sees those changes, so
+    /// nothing it does conflicts with them.
+    fn began_after(&self, other: &Self) -> bool {
+        other.committed_at.is_some_and(|at| at <= self.began_at)
+    }
+
+    fn read_a_change_of(&self, writer: &Self) -> bool {
+        !self.read_set.is_disjoint(&writer.write_set) || self.read_secret_of(&writer.vault_writes)
+    }
 }
 
 #[derive(Default)]
@@ -258,6 +302,8 @@ struct ManagerState {
     /// here so its row versions stay readable.
     pinned: HashMap<Xid, u32>,
     serializable: HashMap<Xid, SerializableTxnState>,
+    /// Serializable transactions that have committed so far.
+    serializable_commits: u64,
     /// The collections that a finished transaction or an autocommit writer
     /// changes, for writers that named them. One that is not here may change
     /// any collection; a bounded history only ever forgets towards that answer.
@@ -501,6 +547,7 @@ impl SnapshotManager {
             cached_read_snapshot: CachePadded::new(parking_lot::RwLock::new(None)),
             closed: parking_lot::RwLock::new(HashMap::new()),
             opened_at: AtomicU64::new(u64::MAX),
+            serializable_bytes: AtomicU64::new(0),
             active_wait_mu: parking_lot::Mutex::new(0),
             active_wait_cv: parking_lot::Condvar::new(),
         }
@@ -1263,10 +1310,12 @@ impl SnapshotManager {
             self.sync_fast_visibility_atomics(&state);
             self.visibility_revision.fetch_add(1, Ordering::Release);
         }
+        let commits = state.serializable_commits + 1;
         if let Some(ssi) = state.serializable.get_mut(&xid) {
-            ssi.committed = true;
+            ssi.committed_at = Some(commits);
+            state.serializable_commits = commits;
+            self.prune_serializable_state(&mut state);
         }
-        Self::prune_serializable_state(&mut state);
         drop(state);
         if was_active {
             self.notify_active_waiters();
@@ -1343,12 +1392,15 @@ impl SnapshotManager {
             self.sync_fast_visibility_atomics(&state);
             self.visibility_revision.fetch_add(1, Ordering::Release);
         }
-        state.serializable.remove(&xid);
-        for ssi in state.serializable.values_mut() {
-            ssi.incoming_rw.remove(&xid);
-            ssi.outgoing_rw.remove(&xid);
+        if let Some(ssi) = state.serializable.remove(&xid) {
+            self.serializable_bytes
+                .fetch_sub(ssi.bytes, Ordering::Relaxed);
+            for ssi in state.serializable.values_mut() {
+                ssi.incoming_rw.remove(&xid);
+                ssi.outgoing_rw.remove(&xid);
+            }
+            self.prune_serializable_state(&mut state);
         }
-        Self::prune_serializable_state(&mut state);
         drop(state);
         if was_active {
             self.notify_active_waiters();
@@ -1356,13 +1408,17 @@ impl SnapshotManager {
     }
 
     pub fn begin_serializable(&self, xid: Xid) {
-        self.state.write().serializable.entry(xid).or_default();
+        let mut state = self.state.write();
+        let began_at = state.serializable_commits;
+        state.serializable.entry(xid).or_default().began_at = began_at;
     }
 
     pub fn record_serializable_read(&self, reader: Xid, collection: &str, logical_id: EntityId) {
         let mut state = self.state.write();
         if let Some(ssi) = state.serializable.get_mut(&reader) {
-            ssi.read_set.insert((collection.to_string(), logical_id));
+            if ssi.read_set.insert((collection.to_string(), logical_id)) {
+                self.count_serializable(ssi, entry_bytes::<LogicalRowKey>([collection, "", ""]));
+            }
         }
     }
 
@@ -1374,41 +1430,34 @@ impl SnapshotManager {
         key: Option<&str>,
     ) {
         if let Some(ssi) = self.state.write().serializable.get_mut(&reader) {
-            ssi.vault_reads.insert((
+            if ssi.vault_reads.insert((
                 collection.into(),
                 tenant.map(str::to_owned),
                 key.map(str::to_owned),
-            ));
+            )) {
+                let texts = [collection, tenant.unwrap_or(""), key.unwrap_or("")];
+                self.count_serializable(ssi, entry_bytes::<VaultKey>(texts));
+            }
         }
     }
 
     pub fn serializable_vault_commit_would_be_dangerous(
         &self,
         writer: Xid,
-        write_set: &HashSet<(String, Option<String>, String)>,
+        write_set: &HashSet<VaultKey>,
     ) -> bool {
         let mut state = self.state.write();
-        if !state.serializable.contains_key(&writer) {
+        let Some(ssi) = state.serializable.get_mut(&writer) else {
             return false;
+        };
+        for written in write_set {
+            if ssi.vault_writes.insert(written.clone()) {
+                let (collection, tenant, key) = written;
+                let texts = [collection, tenant.as_deref().unwrap_or(""), key];
+                self.count_serializable(ssi, entry_bytes::<VaultKey>(texts));
+            }
         }
-        let readers = state
-            .serializable
-            .iter()
-            .filter_map(|(&reader, ssi)| {
-                (reader != writer
-                    && ssi.vault_reads.iter().any(|(collection, tenant, key)| {
-                        write_set
-                            .iter()
-                            .any(|(written_collection, written_tenant, written_key)| {
-                                collection == written_collection
-                                    && tenant == written_tenant
-                                    && key.as_ref().is_none_or(|key| key == written_key)
-                            })
-                    }))
-                .then_some(reader)
-            })
-            .collect();
-        Self::serializable_readers_would_be_dangerous(&mut state, writer, readers)
+        Self::serializable_writer_would_be_dangerous(&mut state, writer)
     }
 
     pub fn serializable_commit_would_be_dangerous(
@@ -1421,30 +1470,53 @@ impl SnapshotManager {
         }
 
         let mut state = self.state.write();
-        if !state.serializable.contains_key(&writer) {
+        let Some(ssi) = state.serializable.get_mut(&writer) else {
             return false;
+        };
+        for written in write_set {
+            if ssi.write_set.insert(written.clone()) {
+                let bytes = entry_bytes::<LogicalRowKey>([&written.0, "", ""]);
+                self.count_serializable(ssi, bytes);
+            }
         }
-
-        let readers: Vec<Xid> = state
-            .serializable
-            .iter()
-            .filter_map(|(&reader, ssi)| {
-                if reader != writer && !ssi.read_set.is_disjoint(write_set) {
-                    Some(reader)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        Self::serializable_readers_would_be_dangerous(&mut state, writer, readers)
+        Self::serializable_writer_would_be_dangerous(&mut state, writer)
     }
 
-    fn serializable_readers_would_be_dangerous(
-        state: &mut ManagerState,
-        writer: Xid,
-        readers: Vec<Xid>,
-    ) -> bool {
+    fn count_serializable(&self, ssi: &mut SerializableTxnState, bytes: u64) {
+        ssi.bytes += bytes;
+        self.serializable_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Memory for the lists of what serializable transactions read and changed.
+    pub fn serializable_bytes(&self) -> u64 {
+        self.serializable_bytes.load(Ordering::Relaxed)
+    }
+
+    fn serializable_writer_would_be_dangerous(state: &mut ManagerState, writer: Xid) -> bool {
+        let own = &state.serializable[&writer];
+        let mut readers = Vec::new();
+        let mut overwriters = Vec::new();
+        for (&xid, other) in &state.serializable {
+            if xid == writer || own.began_after(other) {
+                continue;
+            }
+            if other.read_a_change_of(own) {
+                readers.push(xid);
+            }
+            // At the COMMIT of `xid` this transaction had possibly not read
+            // the row yet. It reads the version of its snapshot, whenever.
+            if other.committed_at.is_some() && own.read_a_change_of(other) {
+                overwriters.push(xid);
+            }
+        }
+        for xid in overwriters {
+            if let Some(other) = state.serializable.get_mut(&xid) {
+                other.incoming_rw.insert(writer);
+            }
+            if let Some(own) = state.serializable.get_mut(&writer) {
+                own.outgoing_rw.insert(xid);
+            }
+        }
         for reader in readers {
             if let Some(reader_state) = state.serializable.get_mut(&reader) {
                 reader_state.outgoing_rw.insert(writer);
@@ -1458,17 +1530,31 @@ impl SnapshotManager {
             return false;
         };
         let has_incoming = !writer_state.incoming_rw.is_empty();
-        let has_outgoing_to_committed = writer_state
-            .outgoing_rw
-            .iter()
-            .any(|xid| state.serializable.get(xid).is_some_and(|ssi| ssi.committed));
+        let has_outgoing_to_committed = writer_state.outgoing_rw.iter().any(|xid| {
+            state
+                .serializable
+                .get(xid)
+                .is_some_and(|ssi| ssi.committed_at.is_some())
+        });
         has_incoming && has_outgoing_to_committed
     }
 
-    fn prune_serializable_state(state: &mut ManagerState) {
-        if state.active.is_empty() {
-            state.serializable.clear();
-        }
+    fn prune_serializable_state(&self, state: &mut ManagerState) {
+        // A committed one matters only to those that began before its COMMIT.
+        let open = state.serializable.values();
+        let oldest = open
+            .filter(|ssi| ssi.committed_at.is_none())
+            .map(|ssi| ssi.began_at)
+            .min()
+            .unwrap_or(u64::MAX);
+        state.serializable.retain(|_, ssi| {
+            let wanted = ssi.committed_at.is_none_or(|at| at > oldest);
+            if !wanted {
+                self.serializable_bytes
+                    .fetch_sub(ssi.bytes, Ordering::Relaxed);
+            }
+            wanted
+        });
     }
 
     /// Whether every transaction in a projection is visible to this snapshot.
@@ -1810,6 +1896,45 @@ mod tests {
         let b = m.begin();
         let c = m.begin();
         assert!(a < b && b < c);
+    }
+
+    #[test]
+    fn serializable_history_goes_with_the_oldest_transaction_that_needs_it() {
+        let m = SnapshotManager::new();
+        let kept = || m.state.read().serializable.len();
+        let commits = |id| {
+            let xid = m.begin();
+            m.begin_serializable(xid);
+            m.record_serializable_read(xid, "t", EntityId::new(id));
+            let changed = HashSet::from([("t".to_string(), EntityId::new(id))]);
+            assert!(!m.serializable_commit_would_be_dangerous(xid, &changed));
+            m.commit(xid);
+        };
+        // Open for the whole test, but it compares nothing.
+        let other_isolation = m.begin();
+        commits(1);
+        assert_eq!((kept(), m.serializable_bytes()), (0, 0));
+
+        let old = m.begin();
+        m.begin_serializable(old);
+        commits(1);
+        commits(2);
+        let young = m.begin();
+        m.begin_serializable(young);
+        commits(3);
+        assert_eq!(kept(), 5);
+        // Each of the three committed ones read one row and changed it.
+        let one = m.serializable_bytes() / 3;
+        assert!(one >= 2 * std::mem::size_of::<LogicalRowKey>() as u64);
+        m.rollback(old);
+        assert_eq!(kept(), 2, "the young one and what committed after it began");
+        assert_eq!(m.serializable_bytes(), one);
+        m.record_serializable_read(young, "t", EntityId::new(1));
+        m.record_serializable_read(young, "t", EntityId::new(1));
+        assert_eq!(m.serializable_bytes(), one + one / 2, "a row counts once");
+        m.commit(young);
+        assert_eq!((kept(), m.serializable_bytes()), (0, 0));
+        m.commit(other_isolation);
     }
 
     #[test]
