@@ -10,8 +10,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   PYTHONIOENCODING: utf8
 jobs:
-  order:
-    name: Order and limit of documents
+  eight:
+    name: Writers of documents
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -37,40 +37,9 @@ jobs:
         with:
           tool: nextest
       - run: rm -rf target/nextest
-      - name: New test
+      - name: Build
         if: always()
-        run: set -o pipefail; cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib --success-output final --failure-output final -E 'test(waiting_document_update)' 2>&1 | grep -vE '^ +(Compiling|Downloaded)' | tail -200
-      - name: Neighbours
+        run: cargo test --locked -p reddb-io-server --lib --no-run
+      - name: Again and again
         if: always()
-        run: cargo nextest run --locked --profile ci --no-fail-fast -p reddb-io-server --lib -E 'test(dml_target_scan) | test(document_transaction_tests)'
-      - name: Format
-        if: always()
-        run: cargo fmt --all --check
-  clippy:
-    name: Order and limit Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      RUST_MIN_STACK: "8388608"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: fdbb6c8ed314b394620e3fddb31e198b6b8220a3
-      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-        with:
-          components: clippy
-      - uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ubuntu-tests-nodebug-v2
-          save-if: false
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - name: Clippy
-        if: always()
-        run: cargo clippy --locked --all -- -D warnings
+        run: echo c2V0IC11CkI9JChscyAtdCAkKGZpbmQgdGFyZ2V0L2RlYnVnL2RlcHMgLW5hbWUgInJlZGRiX3NlcnZlci0qIiAtdHlwZSBmIC1wZXJtIC11K3gpIHwgaGVhZCAtMSk7IGVjaG8gIiRCIgpUPXJ1bnRpbWU6OnRyYW5zYWN0aW9uX3dyaXRlcnNfdGVzdHM6OgokQiAtLWV4YWN0ICR7VH1laWdodF93cml0ZXJzX29mX2RvY3VtZW50c19yZWFkX3doYXRfdGhlaXJfc25hcHNob3RfaG9sZHMgMj4mMSB8IHRhaWwgLTUKb25lKCkgeyBmb3IgaSBpbiAkKHNlcSAkMyk7IGRvIFJVU1RfQkFDS1RSQUNFPTEgdGltZW91dCAyMDAgJEIgLS1leGFjdCAkVCQyIC0tbm9jYXB0dXJlID4gLi4vZS8kMS0kaS5sb2cgMj4mMSAmJiBybSAuLi9lLyQxLSRpLmxvZzsgZG9uZTsgfQpta2RpciAtcCAuLi9lCm9uZSBhIGVpZ2h0X3dyaXRlcnNfb2ZfZG9jdW1lbnRzX3JlYWRfd2hhdF90aGVpcl9zbmFwc2hvdF9ob2xkcyA1MCAmCm9uZSBiIGVpZ2h0X3dyaXRlcnNfb2ZfZG9jdW1lbnRzX3JlYWRfd2hhdF90aGVpcl9zbmFwc2hvdF9ob2xkcyA1MCAmCm9uZSBjIGVpZ2h0X3dyaXRlcnNfb2ZfZG9jdW1lbnRzX3JlYWRfd2hhdF90aGVpcl9zbmFwc2hvdF9ob2xkcyA1MCAmCndhaXQKZWNobyAiUkVEIGRvY3VtZW50cyAkKGxzIC4uL2UgfCB3YyAtbCkgb2YgMTUwIgpvbmUgdCBlaWdodF93cml0ZXJzX3JlYWRfd2hhdF90aGVpcl9zbmFwc2hvdF9ob2xkcyAzMCAmCm9uZSB1IGVpZ2h0X3dyaXRlcnNfcmVhZF93aGF0X3RoZWlyX3NuYXBzaG90X2hvbGRzIDMwICYKd2FpdAplY2hvICJSRUQgdGFibGVzICQobHMgLi4vZSB8IGdyZXAgLWMgJ15bdHVdJykgb2YgNjAiCmZvciBmIGluICQobHMgLi4vZS8qLmxvZyB8IGhlYWQgLTEyKTsgZG8gZWNobyAiPT09ICRmIjsgZ3JlcCAtdkUgIl4gKyhhdCB8WzAtOV0rOiAoc3RkfGNvcmV8X198dGVzdCkpIiAkZiB8IGN1dCAtYzEtMTUwMCB8IGhlYWQgLTYwOyBkb25lClsgLXogIiQobHMgLi4vZSkiIF0K | base64 -d > ../e.sh; bash ../e.sh
