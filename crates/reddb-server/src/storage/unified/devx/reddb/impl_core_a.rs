@@ -1301,7 +1301,7 @@ impl RedDB {
                 // publication as the data: one publication per checkpoint
                 // instead of a second one for the metadata alone. Nothing in
                 // the metadata depends on the data publication.
-                self.persist_metadata_with(
+                let pages = self.persist_metadata_with(
                     super::impl_metadata::CatalogPublication::WithCheckpoint,
                 )?;
                 #[cfg(test)]
@@ -1310,12 +1310,13 @@ impl RedDB {
                     "metadata-publication",
                 );
                 let row_blocks = self.append_only_block_policies()?;
-                self.store.persist_checkpoint(
+                self.store.persist_checkpoint_with(
                     runtime_snapshots_durable,
                     prepared,
                     deferral,
                     repack_collection,
                     &row_blocks,
+                    || pages.map_or(Ok(()), |pages| pages.write(&self.store)),
                 )?;
             } else if embedded_single_file_selected(&self.options) {
                 self.write_embedded_snapshot(path, "flush")?;
