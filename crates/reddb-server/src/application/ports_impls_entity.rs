@@ -1675,14 +1675,16 @@ impl RedDBRuntime {
         }
         // This reads for the server and not for the transaction.
         context.serializable_reader = None;
-        let resolver = crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(
-            Some(context),
-        );
         self.db().store().try_for_each_version_of_rows(
             collection,
             |row| rows.contains(&row),
             |version| {
-                if version.xmax != 0 && resolver.resolve_candidate(version).is_some() {
+                if version.xmax != 0
+                    && crate::runtime::impl_core::entity_visible_with_context(
+                        Some(&context),
+                        version,
+                    )
+                {
                     found
                         .entry(version.logical_id())
                         .or_insert_with(Vec::new)
