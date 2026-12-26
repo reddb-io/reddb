@@ -525,6 +525,43 @@ fn serializable_read_after_the_other_commit() {
     }
 }
 
+/// A transaction and its savepoints are one: they conflict with others as one,
+/// and nothing of them is kept when nobody needs it any more.
+fn serializable_write_skew_with_savepoints() {
+    for released in [false, true] {
+        let state = TransactionState::new();
+        let manager = state.snapshot_manager();
+        let xids = [1, 2].map(|n| state.begin(n, IsolationLevel::Serializable));
+        for n in [1, 2] {
+            for id in [1024, 1025] {
+                let reader = xids[n as usize - 1];
+                manager.record_serializable_read(reader, "doctors", EntityId::new(id));
+            }
+            for name in ["one", "two"] {
+                state.savepoint(n, name).expect("savepoint");
+                if released {
+                    state.release_savepoint(n, name).expect("released");
+                }
+            }
+        }
+        let refused = |writer, id| {
+            let changed = HashSet::from([("doctors".to_string(), EntityId::new(id))]);
+            manager.serializable_commit_would_be_dangerous(writer, &changed)
+        };
+        assert!(!refused(xids[1], 1025));
+        state.commit(2, |_| Ok::<_, ()>(())).expect("no conflict");
+        // One that begins now sees all of that transaction.
+        let later = state.begin(3, IsolationLevel::Serializable);
+        manager.record_serializable_read(later, "doctors", EntityId::new(1025));
+        assert!(!refused(later, 1025), "released: {released}");
+        state.commit(3, |_| Ok::<_, ()>(())).expect("no conflict");
+        assert!(refused(xids[0], 1024), "released: {released}");
+        assert!(manager.serializable_bytes() > 0);
+        state.rollback(1).expect("the first must abort");
+        assert_eq!(manager.serializable_bytes(), 0, "released: {released}");
+    }
+}
+
 /// Everybody reads the row that the next one changes. Whoever ends last is
 /// refused, or one before it, whether it read before the others ended or after.
 fn serializable_circle_of_three() {
@@ -679,6 +716,10 @@ pub const CASES: &[(&str, fn())] = &[
         unique_keys_follow_outcomes,
     ),
     ("mvcc_serializable_write_skew", serializable_write_skew),
+    (
+        "mvcc_serializable_write_skew_with_savepoints",
+        serializable_write_skew_with_savepoints,
+    ),
     (
         "mvcc_serializable_circle_of_three",
         serializable_circle_of_three,

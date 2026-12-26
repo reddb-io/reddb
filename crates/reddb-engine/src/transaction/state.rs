@@ -137,13 +137,10 @@ impl TransactionState {
             }
         };
 
-        for (_, xid) in &context.savepoints {
-            self.snapshot_manager.commit(*xid);
-        }
-        for xid in &context.released_sub_xids {
-            self.snapshot_manager.commit(*xid);
-        }
-        self.snapshot_manager.commit(context.xid);
+        let savepoints = context.savepoints.iter().map(|(_, xid)| *xid);
+        let released = context.released_sub_xids.iter().copied();
+        self.snapshot_manager
+            .commit_all(savepoints.chain(released).chain([context.xid]));
         Ok(Some(context))
     }
 
@@ -393,7 +390,10 @@ impl TransactionState {
 #[cfg(test)]
 mod tests {
     use super::SavepointError;
+    use crate::transaction::snapshot::{AFTER_COMMIT, XID_NONE};
     use crate::transaction::IsolationLevel;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     use super::TransactionState;
 
@@ -422,6 +422,27 @@ mod tests {
         assert_eq!(aborted.xid, aborted_xid);
         assert!(!state.in_transaction(11));
         assert!(state.snapshot_manager().is_aborted(aborted_xid));
+    }
+
+    #[test]
+    fn a_transaction_with_savepoints_becomes_visible_in_one_step() {
+        let state = TransactionState::new();
+        let main = state.begin(11, IsolationLevel::SnapshotIsolation);
+        let released = state.savepoint(11, "released").expect("savepoint");
+        state.release_savepoint(11, "released").expect("released");
+        let open = state.savepoint(11, "open").expect("savepoint");
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let looks = Rc::clone(&seen);
+        AFTER_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |manager| {
+                let snapshot = manager.fresh_read_snapshot();
+                let parts = [main, released, open].map(|xid| snapshot.sees(xid, XID_NONE));
+                looks.borrow_mut().push(parts);
+            }));
+        });
+        state.commit(11, |_| Ok::<_, ()>(())).expect("commit");
+        AFTER_COMMIT.with(|hook| hook.borrow_mut().take());
+        assert_eq!(*seen.borrow(), [[true; 3]], "seen in part");
     }
 
     #[test]
