@@ -29,10 +29,11 @@ def ready(r):
 def measure():
     c = Cluster("./red-new", "1")
     try:
-        rows = 1000000
+        limit = 1_000_000
+        rows = limit - 1_000  # Include every attempted insert after the stop.
         begin = time.monotonic()
         for first in range(1, rows + 1, 1000):
-            batch = ",".join(f"({i}, 'a value of about forty characters, no more')" for i in range(first, first+1000))
+            batch = ",".join(f"({i}, 'a value of about forty characters, no more')" for i in range(first, min(first + 1000, rows + 1)))
             ok, answer = sql(c.ports[0][0], "INSERT INTO t (id, v) VALUES " + batch)
             assert ok, answer[:300]
         print("LOAD seconds", round(time.monotonic()-begin, 3), flush=True)
@@ -52,6 +53,8 @@ def measure():
         begin = time.monotonic()
         attempt, show = 0, 0
         while True:
+            if rows + attempt >= limit:
+                raise RuntimeError('insert budget exhausted')
             attempt += 1
             ok, answer = sql(c.ports[other][0], f"INSERT INTO t (id, v) VALUES ({rows+attempt}, 'later')", 20)
             elapsed = time.monotonic()-begin
