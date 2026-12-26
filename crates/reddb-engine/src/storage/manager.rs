@@ -20,6 +20,8 @@ pub use backing::{
     CleanBackingCut, PagedEntityCursor, PinnedBackingView, ProjectedGroupScanItem,
 };
 mod graph_index_merge;
+mod rows;
+pub use rows::{ResidentRows, Rows, Versions};
 #[cfg(test)]
 mod key_overlay_tests;
 
@@ -3722,7 +3724,8 @@ impl SegmentManager {
     /// Callbacks must not re-enter storage while that guard is held.
     #[doc(hidden)]
     pub fn for_each_entity_in_id_order(&self, mut visit: impl FnMut(&UnifiedEntity) -> bool) {
-        self.for_each_entity_source_in_id_order(|_, entity| visit(entity));
+        self.resident_rows()
+            .visit_in_id_order(|_, entity| visit(entity));
     }
 
     /// Keep the physical scan's global ID order while cloning only its page.
@@ -3747,49 +3750,8 @@ impl SegmentManager {
         &self,
         mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) {
-        self.for_each_entity_source_in_id_order(|segment, entity| {
-            visit(entity, segment.get_metadata(entity.id))
-        });
-    }
-
-    fn for_each_entity_source_in_id_order(
-        &self,
-        mut visit: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
-    ) {
-        let (segments, order) = self.rows_in_id_order();
-        for (id, source) in order {
-            let segment = segments[source].read();
-            if let Some(entity) = segment.get(id) {
-                if !visit(&segment, entity) {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Every row in memory by ID, with the position of its segment. An ID that
-    /// is in several segments keeps their order.
-    #[allow(clippy::type_complexity)]
-    fn rows_in_id_order(
-        &self,
-    ) -> (
-        Vec<Arc<ShardedRwLock<GrowingSegment>>>,
-        Vec<(EntityId, usize)>,
-    ) {
-        let (growing, sealed) = self.segments_at_once();
-        let segments: Vec<_> = growing.into_iter().chain(sealed).collect();
-        let mut order = Vec::new();
-        for (source, segment) in segments.iter().enumerate() {
-            let segment = segment.read();
-            // Growing by doubling would need up to three times the memory.
-            order.reserve_exact(segment.stats().entity_count);
-            segment.for_each_fast(|entity| {
-                order.push((entity.id, source));
-                true
-            });
-        }
-        order.sort_by_key(|(id, _)| id.raw());
-        (segments, order)
+        self.resident_rows()
+            .visit_in_id_order(|segment, entity| visit(entity, segment.get_metadata(entity.id)));
     }
 
     /// Visit borrowed rows with metadata under the same segment read guard.
@@ -3799,9 +3761,8 @@ impl SegmentManager {
         &self,
         mut callback: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) {
-        self.for_each_entity_source(|segment, entity| {
-            callback(entity, segment.get_metadata(entity.id))
-        });
+        self.resident_rows()
+            .visit(|segment, entity| callback(entity, segment.get_metadata(entity.id)));
     }
 
     /// The growing segment and the sealed ones as they are at one moment, in
@@ -3818,25 +3779,6 @@ impl SegmentManager {
         let growing = self.growing.read();
         let sealed = self.sealed.read();
         (growing.clone(), sealed.clone())
-    }
-
-    fn for_each_entity_source(
-        &self,
-        mut callback: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
-    ) {
-        let (growing, sealed) = self.segments_at_once();
-        if let Some(growing_arc) = growing {
-            let growing = growing_arc.read();
-            if !growing.for_each_fast(|entity| callback(&growing, entity)) {
-                return;
-            }
-        }
-        for segment_arc in sealed.iter() {
-            let segment = segment_arc.read();
-            if !segment.for_each_fast(|entity| callback(&segment, entity)) {
-                return;
-            }
-        }
     }
 
     fn for_each_entity_in_segments<F>(

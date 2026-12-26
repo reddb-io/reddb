@@ -193,10 +193,18 @@ impl BaseWalk {
 
     /// `SegmentManager::get_with` for the segments of this walk.
     fn get_with<T>(&self, id: EntityId, visit: impl FnOnce(&UnifiedEntity) -> T) -> Option<T> {
+        self.get_with_source(id, |_, entity| visit(entity))
+    }
+
+    fn get_with_source<T>(
+        &self,
+        id: EntityId,
+        visit: impl FnOnce(&GrowingSegment, &UnifiedEntity) -> T,
+    ) -> Option<T> {
         for segment in &self.segments {
             let segment = segment.read();
             if let Some(entity) = segment.get(id) {
-                return Some(visit(entity));
+                return Some(visit(&segment, entity));
             }
         }
         None
@@ -1648,7 +1656,7 @@ impl SegmentManager {
         let walk = self.base_walk(base);
         drop(guard);
         let backing = &walk.in_id_order();
-        self.try_for_each_backed_entity_with_projection(
+        self.try_for_each_backed_entity_with_projection::<false>(
             backing,
             limit_bytes,
             0,
@@ -2586,7 +2594,7 @@ impl SegmentManager {
         time_filter: Option<SealedTimeFilter<'_>>,
         mut callback: impl FnMut(std::borrow::Cow<'_, UnifiedEntity>) -> bool,
     ) -> Result<(), StoreError> {
-        self.try_for_each_backed_entity_with_projection(
+        self.try_for_each_backed_entity_with_projection::<false>(
             backing,
             limit_bytes,
             skip,
@@ -2596,7 +2604,57 @@ impl SegmentManager {
         )
     }
 
-    fn try_for_each_backed_entity_with_projection(
+    pub(super) fn walk_collection<const METADATA: bool>(
+        &self,
+        ordered: bool,
+        limit_bytes: usize,
+        time_filter: Option<SealedTimeFilter<'_>>,
+        mut visit: impl FnMut(std::borrow::Cow<'_, UnifiedEntity>, Option<Metadata>) -> bool,
+    ) -> Result<(), StoreError> {
+        let guard = self.backing_for_a_walk();
+        if let Some(base) = guard.as_ref() {
+            let walk = self.base_walk(base);
+            drop(guard);
+            return self.try_for_each_backed_entity_with_projection::<METADATA>(
+                &walk.in_id_order(),
+                limit_bytes,
+                0,
+                time_filter,
+                |_| false,
+                |_, row, metadata| visit(row.expect("unprojected row"), metadata),
+            );
+        }
+
+        let rows = self.resident_rows();
+        drop(guard);
+        let mut result = Ok(());
+        let read = |segment: &GrowingSegment, row: &UnifiedEntity| {
+            if limit_bytes != usize::MAX {
+                let required_bytes = crate::storage::memory_size::entity_bytes(row);
+                if required_bytes > limit_bytes {
+                    result = Err(StoreError::ReadLimitExceeded {
+                        required_bytes,
+                        limit_bytes,
+                    });
+                    return false;
+                }
+            }
+            let metadata = if METADATA {
+                segment.get_metadata(row.id)
+            } else {
+                None
+            };
+            visit(std::borrow::Cow::Borrowed(row), metadata)
+        };
+        if ordered {
+            rows.visit_in_id_order(read);
+        } else {
+            rows.visit(read);
+        }
+        result
+    }
+
+    fn try_for_each_backed_entity_with_projection<const METADATA: bool>(
         &self,
         backing: &BaseWalk,
         limit_bytes: usize,
@@ -2625,7 +2683,7 @@ impl SegmentManager {
                     cursor.skip_record()?;
                 }
                 identities.next();
-                let result = backing.get_with(id, |entity| {
+                let result = backing.get_with_source(id, |segment, entity| {
                     if skip > 0 {
                         skip -= 1;
                         return Ok(true);
@@ -2640,7 +2698,16 @@ impl SegmentManager {
                             limit_bytes,
                         });
                     }
-                    Ok(callback(id, Some(std::borrow::Cow::Borrowed(entity)), None))
+                    let metadata = if METADATA {
+                        segment.get_metadata(id)
+                    } else {
+                        None
+                    };
+                    Ok(callback(
+                        id,
+                        Some(std::borrow::Cow::Borrowed(entity)),
+                        metadata,
+                    ))
                 });
                 if result.transpose()? == Some(false) {
                     return Ok(());
@@ -3349,7 +3416,7 @@ impl SegmentManager {
                 }
                 Ok(())
             };
-        let (segments, order) = self.rows_in_id_order();
+        let (segments, order) = self.resident_rows().rows_in_id_order();
         for same_id in order.chunk_by(|left, right| left.0 == right.0) {
             let mut changed = None;
             for &(id, source) in same_id {
@@ -3415,7 +3482,7 @@ impl SegmentManager {
             self.rows_walked
                 .fetch_add(backing.removed.len() as u64, Ordering::Relaxed);
             overlay.extend(backing.removed.iter().map(|id| (*id, None)));
-            self.for_each_entity_source(|_, entity| {
+            self.resident_rows().visit(|_, entity| {
                 overlay.insert(entity.id, None);
                 true
             });
