@@ -251,27 +251,27 @@ pub(super) fn lookup_filter(filter: &Filter, table: &str, store: &IndexStore) ->
 /// answers it. Admission failures are authoritative. `every_row`: the
 /// statement does not stop at a `LIMIT`.
 pub(super) fn candidates(
-    db: &RedDB,
     lookup: &Filter,
     table: &str,
     store: &IndexStore,
     every_row: bool,
 ) -> RedDBResult<Option<HashCandidates>> {
-    let mut ids = match super::equality_index::equality_before_btree(db, lookup, table, store) {
-        Some(found) => Some(found.rows(table, store)?).filter(|ids| !ids.is_empty()),
-        None => None,
-    };
-    if ids.is_none() {
-        ids = store.paged_btree_lookup_for_query(table, lookup, &[])?.0;
-    }
+    let mut ids = store.paged_btree_lookup_for_query(table, lookup, &[])?.0;
     if ids.is_none() {
         ids = super::indexed_scan::try_sorted_index_lookup(lookup, table, store, None)?;
     }
     if ids.is_none() {
-        if let Some(found) = super::find_equality_index(db, lookup, table, store, false) {
-            // A miss does not rule out rows equal to the literal under
-            // SQL coercion: only a hit names candidates.
-            ids = Some(found.rows(table, store)?).filter(|ids| !ids.is_empty());
+        if let Some((column, key)) = super::helpers::extract_index_candidate(lookup) {
+            if let Some(index) = store.find_hash_index_for_column(table, &column) {
+                let found = store
+                    .hash_lookup(table, index.hash_lookup_name().as_ref(), &key)
+                    .map_err(|error| {
+                        RedDBError::Internal(format!("hash index lookup failed: {error}"))
+                    })?;
+                // A miss does not rule out rows equal to the literal under
+                // SQL coercion: only a hit names candidates.
+                ids = (!found.is_empty()).then_some(found);
+            }
         }
     }
     if ids.is_none() && every_row {

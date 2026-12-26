@@ -599,7 +599,7 @@ impl<'a> DmlTargetScan<'a> {
             return self.lookup_document_index(filter);
         }
         let index_store = self.runtime.index_store_ref();
-        if let Some(ids) = self.lookup_equality_index(filter, false)? {
+        if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
             return Ok(Some(ids));
         }
         if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
@@ -611,36 +611,26 @@ impl<'a> DmlTargetScan<'a> {
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
     }
 
-    fn lookup_equality_index(
-        &self,
-        filter: &Filter,
-        documents: bool,
-    ) -> RedDBResult<Option<HashCandidates>> {
-        let index_store = self.runtime.index_store_ref();
-        let db = self.runtime.db();
-        if let Some(found) =
-            query_exec::find_equality_index(&db, filter, self.table, index_store, documents)
-        {
-            // `(grp, day)` of a BTREE names a part of the rows of `grp`.
-            if index_store.paged_btree_narrows(self.table, filter, &found.index.columns) {
-                if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
-                    return Ok(Some(ids));
-                }
-            }
-            return found.rows(self.table, index_store).map(Some);
+    /// The entries for one equality of `filter` whose key is the only one that
+    /// equal values of a document can have. A document can hold `5` and `'5'`,
+    /// so `n = 5` has more keys.
+    fn lookup_exact_document_key(&self, filter: &Filter) -> RedDBResult<Option<HashCandidates>> {
+        if let Filter::And(left, right) = filter {
+            return match self.lookup_exact_document_key(left)? {
+                Some(ids) => Ok(Some(ids)),
+                None => self.lookup_exact_document_key(right),
+            };
         }
-        if matches!(filter, Filter::In { .. }) {
-            return query_exec::try_hash_eq_lookup(&db, filter, self.table, index_store);
+        if !document_hash_key_is_exact(filter) {
+            return Ok(None);
         }
-        Ok(None)
+        query_exec::try_hash_eq_lookup(filter, self.table, self.runtime.index_store_ref())
     }
 
     fn lookup_document_index(&self, filter: &Filter) -> RedDBResult<Option<HashCandidates>> {
         let index_store = self.runtime.index_store_ref();
-        if document_hash_key_is_exact(filter) {
-            if let Some(ids) = self.lookup_equality_index(filter, true)? {
-                return Ok(Some(ids));
-            }
+        if let Some(ids) = self.lookup_exact_document_key(filter)? {
+            return Ok(Some(ids));
         }
         if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
             return Ok(Some(ids));
@@ -1141,7 +1131,7 @@ fn row_value_is_documentish(value: &Value) -> bool {
     matches!(value, Value::Json(_) | Value::Blob(_))
 }
 
-pub(super) fn text_parses_finite_number(s: &str) -> bool {
+fn text_parses_finite_number(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
 }
@@ -1165,9 +1155,6 @@ fn document_hash_key_is_exact(filter: &Filter) -> bool {
                     Value::Text(s) => !text_parses_finite_number(s),
                     _ => false,
                 })
-        }
-        Filter::And(left, right) => {
-            document_hash_key_is_exact(left) || document_hash_key_is_exact(right)
         }
         _ => false,
     }

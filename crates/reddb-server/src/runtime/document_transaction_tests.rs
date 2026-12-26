@@ -555,8 +555,8 @@ fn no_committed_change_is_lost_and_no_row_is_missed() {
 /// statement finds the same ones by an index as without it.
 #[test]
 fn an_index_finds_the_same_documents_as_a_full_read_beside_another_client() {
-    let odd = "INSERT INTO items DOCUMENT VALUES ({\"id\": 1000, \"v\": 5.0}), \
-               ({\"id\": 1001, \"v\": \"5\"}), ({\"id\": 1002, \"v\": null}), ({\"id\": 1003}), \
+    let odd = "INSERT INTO items DOCUMENT VALUES ({\"id\": 1000, \"v\": 5.0, \"org\": \"x\"}), \
+               ({\"id\": 1001, \"v\": \"5\", \"org\": \"x\"}), ({\"id\": 1002, \"v\": null}), ({\"id\": 1003}), \
                ({\"id\": 1004, \"v\": 5.5}), ({\"id\": 1005, \"v\": true}), \
                ({\"id\": 1006, \"v\": [5]}), ({\"id\": 1007, \"v\": \"x\"})";
     let conditions = [
@@ -570,6 +570,7 @@ fn an_index_finds_the_same_documents_as_a_full_read_beside_another_client() {
         "v IN (5, 6)",
         "v IN ('x', '5')",
         "v = 5 AND owner > 1",
+        "v = 5 AND org = 'x'",
         "v = 777",
     ];
     let mut wrong = Vec::new();

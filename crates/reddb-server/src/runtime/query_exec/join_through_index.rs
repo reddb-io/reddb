@@ -468,7 +468,7 @@ pub(super) fn try_inputs(
         Some(condition) => {
             let side = &sides[small];
             let found = reader.read_found(side, &conditions[small], |table, _| {
-                super::super::expression_residual::candidates(db, &condition, table, indexes, true)
+                super::super::expression_residual::candidates(&condition, table, indexes, true)
             })?;
             match found {
                 Some(rows) => rows,

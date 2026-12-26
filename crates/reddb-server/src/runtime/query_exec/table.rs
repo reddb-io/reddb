@@ -13,6 +13,7 @@
 
 use super::helpers::{
     extract_all_eq_candidates, extract_select_column_names, extract_zone_predicates,
+    find_equality_index,
 };
 use super::indexed_scan::{
     extract_cross_index_predicates, find_range_predicate_with_sorted_index,
@@ -1701,8 +1702,7 @@ fn try_row_by_unique_key(
         return None;
     }
     let filter = super::bound_table_filter(db, query)?;
-    let super::EqualityIndex { key, index } =
-        super::find_equality_index(db, &filter, &query.table, index_store, false)?;
+    let (key, index) = find_equality_index(&filter, &query.table, index_store)?;
     // With a literal of another type, two different keys could equal it.
     if !index.unique || !super::helpers::hash_miss_answers_filter(db, &query.table, &filter) {
         return None;
@@ -2577,7 +2577,6 @@ fn execute_runtime_canonical_table_query_inner(
                 super::expression_residual::lookup_filter(filter, &query.table, store)
             {
                 let Some(ids) = super::expression_residual::candidates(
-                    db,
                     &lookup,
                     &query.table,
                     store,
@@ -2656,20 +2655,12 @@ fn execute_runtime_canonical_table_query_inner(
             extract_cross_index_predicates(filter, &query.table, idx_store)
         })
         .is_some();
-    // `v > 5 AND name = 'x'`: the one row called `x` before the many above 5.
-    let equality_first = !requires_mvcc_index_fallback
-        && index_store
-            .zip(effective_filter.as_ref())
-            .and_then(|(idx_store, filter)| {
-                super::equality_index::equality_before_btree(db, filter, &query.table, idx_store)
-            })
-            .is_some_and(|found| equality_index.set(Some(found)).is_ok());
     if let (false, false, Some(idx_store), Some(ref filter), false, false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
         index_store,
         &effective_filter,
-        has_cross_index_candidate || equality_first,
+        has_cross_index_candidate,
         uses_document_projection,
     ) {
         static INDEX_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2722,9 +2713,7 @@ fn execute_runtime_canonical_table_query_inner(
                 .find_hash_index_for_column(&query.table, column)
                 .is_some(),
             _ => equality_index
-                .get_or_init(|| {
-                    super::find_equality_index(db, filter, &query.table, idx_store, false)
-                })
+                .get_or_init(|| find_equality_index(filter, &query.table, idx_store))
                 .is_some(),
         };
         if sorted_res.is_none() && needs_every_row(query) && !has_equality_index() {
@@ -3158,12 +3147,14 @@ fn execute_runtime_canonical_table_query_inner(
         &effective_filter,
         uses_document_projection,
     ) {
-        if let Some(found) = equality_index
-            .get_or_init(|| super::find_equality_index(db, filter, &query.table, idx_store, false))
+        if let Some((value_bytes, idx)) =
+            equality_index.get_or_init(|| find_equality_index(filter, &query.table, idx_store))
         {
             cluster_scatter_read_record_hash_probe(&query.table);
             let generation = idx_store.indexed_mutation_generation_for(&query.table);
-            let entity_ids = found.rows(&query.table, idx_store)?;
+            let entity_ids = idx_store
+                .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
+                .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
             // No row has the key: answer now instead of walking the
             // collection to find nothing. UPDATE and DELETE already take
             // the index at its word, under the same mutation guard.
@@ -3192,14 +3183,7 @@ fn execute_runtime_canonical_table_query_inner(
                         ..
                     })
                 );
-                // Not when they are a small part of the table: without a match
-                // among them the scan would read all of it.
-                let small_part = || {
-                    db.store()
-                        .get_collection(&query.table)
-                        .is_some_and(|manager| entity_ids.len() <= (manager.count() / 32).max(64))
-                };
-                if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) || small_part() {
+                if is_simple_eq || entity_ids.len() <= limit.saturating_mul(20) {
                     // Compile and re-apply the FULL filter.
                     // The hash lookup extracted only one equality predicate from the AND tree
                     // (e.g. city = 'X'); secondary predicates (e.g. age > 30) would be silently
