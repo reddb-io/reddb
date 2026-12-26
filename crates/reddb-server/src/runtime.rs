@@ -1936,8 +1936,19 @@ impl RedDBRuntime {
         queued_max: usize,
         queue_timeout_ms: u64,
     ) -> crate::transport::execution_admission::ExecutionAdmission {
-        let admission =
-            crate::transport::execution_admission::ExecutionAdmission::new(active_max, queued_max);
+        self.configure_execution_admission_with_writes(active_max, queued_max, 0, queue_timeout_ms)
+    }
+
+    pub(crate) fn configure_execution_admission_with_writes(
+        &self,
+        active_max: usize,
+        queued_max: usize,
+        write_max: usize,
+        queue_timeout_ms: u64,
+    ) -> crate::transport::execution_admission::ExecutionAdmission {
+        let admission = crate::transport::execution_admission::ExecutionAdmission::with_write_slots(
+            active_max, queued_max, write_max,
+        );
         {
             let mut slot = self.inner.execution_admission.write();
             let prev_policy = slot.analytics_reserve_policy();

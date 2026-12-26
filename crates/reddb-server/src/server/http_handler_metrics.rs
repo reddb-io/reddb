@@ -301,7 +301,7 @@ impl HttpHandlerMetrics {
         if let Some(execution) = execution {
             let execution_active = execution.active();
             let execution_queued = execution.queued();
-            let execution_workers = execution.active_max();
+            let execution_workers = execution.active_max_with_writes();
             let execution_queue_capacity = execution.queued_max();
             let _ = writeln!(
                 body,
@@ -350,12 +350,19 @@ impl HttpHandlerMetrics {
             );
             let _ = writeln!(
                 body,
-                "# HELP reddb_execution_queue_limit Runtime-wide bounded execution wait-queue limit."
+                "# HELP reddb_execution_queue_limit Maximum waiting requests when no extra writes are active. Each extra write uses one of these places."
             );
             let _ = writeln!(body, "# TYPE reddb_execution_queue_limit gauge");
             let _ = writeln!(
                 body,
                 "reddb_execution_queue_limit {execution_queue_capacity}"
+            );
+            let _ = writeln!(body, "# HELP reddb_execution_handler_limit Shared limit for running and waiting engine calls across server transports.");
+            let _ = writeln!(body, "# TYPE reddb_execution_handler_limit gauge");
+            let _ = writeln!(
+                body,
+                "reddb_execution_handler_limit {}",
+                execution.handler_limit()
             );
             execution.render_gate_metrics(body);
         }
@@ -529,6 +536,36 @@ mod tests {
         // HTTPS labelset present but empty.
         assert!(body
             .contains("http_handler_duration_seconds_bucket{transport=\"https\",le=\"+Inf\"} 0"));
+    }
+
+    #[test]
+    fn write_permits_match_the_runtime_and_class_metrics() {
+        use crate::transport::execution_admission::Work;
+
+        let execution = ExecutionAdmission::with_write_slots(2, 2, 1);
+        let _bulk = execution.try_acquire_for(Work::Bulk).unwrap();
+        let _read = execution.try_acquire_for(Work::Short).unwrap();
+        let _write = execution.try_acquire_for(Work::Write).unwrap();
+        let snap = execution.metrics_snapshot();
+        assert_eq!((snap.active_max, snap.queued_max), (3, 2));
+        assert_eq!((snap.analytics.active, snap.oltp.active), (1, 2));
+        let mut body = String::new();
+        HttpHandlerMetrics::new().render_with_execution(
+            &mut body,
+            &HttpConnectionLimiter::new(4),
+            &execution,
+        );
+        for line in [
+            "reddb_execution_active_limit 3",
+            "reddb_execution_handler_limit 4",
+            "reddb_execution_active 3",
+            "reddb_execution_queue_limit 2",
+            "reddb_execution_queued 0",
+            "reddb_execution_admission_class_active{class=\"oltp\"} 2",
+            "reddb_execution_admission_class_active{class=\"analytics\"} 1",
+        ] {
+            assert!(body.lines().any(|value| value == line), "{line}");
+        }
     }
 
     #[test]

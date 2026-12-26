@@ -130,6 +130,7 @@ pub struct HttpLimitsResolved {
     /// configuration are clamped to `max_handlers`, which is the outer
     /// admitted-request envelope.
     pub execution_workers: usize,
+    pub write_workers: usize,
     pub handler_timeout_ms: u64,
     pub retry_after_secs: u64,
     /// Per-principal concurrent in-flight cap (issue #934). `0` disables.
@@ -142,6 +143,7 @@ impl HttpLimitsResolved {
         Self {
             max_handlers,
             execution_workers: default_execution_workers().min(max_handlers),
+            write_workers: 0,
             handler_timeout_ms: DEFAULT_HANDLER_TIMEOUT_MS,
             retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
             max_inflight_per_principal: default_max_inflight_per_principal(max_handlers),
@@ -161,6 +163,9 @@ impl HttpLimitsResolved {
         Self {
             max_handlers,
             execution_workers,
+            write_workers: plan
+                .write_execution_workers
+                .min(max_handlers - execution_workers),
             handler_timeout_ms: DEFAULT_HANDLER_TIMEOUT_MS,
             retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
             max_inflight_per_principal: default_max_inflight_per_principal(max_handlers),
@@ -217,16 +222,21 @@ where
         .or(input.max_handlers_env)
         .unwrap_or(defaults.max_handlers);
 
-    let execution_workers = input
+    let set_execution_workers = input
         .execution_workers_flag
         .or_else(|| {
             config_lookup("http.execution_workers")
                 .and_then(|raw| raw.parse::<usize>().ok())
                 .and_then(|value| validate_execution_workers(value).ok())
         })
-        .or(input.execution_workers_env)
+        .or(input.execution_workers_env);
+    let execution_workers = set_execution_workers
         .unwrap_or(defaults.execution_workers)
         .min(max_handlers);
+    let write_workers = match set_execution_workers {
+        Some(_) => 0,
+        None => defaults.write_workers.min(max_handlers - execution_workers),
+    };
 
     let handler_timeout_ms = input
         .handler_timeout_ms_flag
@@ -261,6 +271,7 @@ where
     HttpLimitsResolved {
         max_handlers,
         execution_workers,
+        write_workers,
         handler_timeout_ms,
         retry_after_secs,
         max_inflight_per_principal,
@@ -534,6 +545,36 @@ mod tests {
             resolved.execution_workers
         );
         assert!(resolved.max_handlers > resolved.execution_workers);
+        assert_eq!(resolved.write_workers, 96);
+
+        let set = HttpLimitsCliInput {
+            execution_workers_flag: Some(32),
+            ..Default::default()
+        };
+        let from_env = HttpLimitsCliInput {
+            execution_workers_env: Some(32),
+            ..Default::default()
+        };
+        let from_config = map_lookup(HashMap::from([("http.execution_workers", "32")]));
+        for resolved in [
+            resolve_http_limits_with_plan(&set, &plan, no_config()),
+            resolve_http_limits_with_plan(&from_env, &plan, no_config()),
+            resolve_http_limits_with_plan(&HttpLimitsCliInput::default(), &plan, from_config),
+        ] {
+            assert_eq!(
+                (resolved.execution_workers, resolved.write_workers),
+                (32, 0)
+            );
+        }
+        let few_handlers = HttpLimitsCliInput {
+            max_handlers_flag: Some(40),
+            ..Default::default()
+        };
+        let resolved = resolve_http_limits_with_plan(&few_handlers, &plan, no_config());
+        assert_eq!(
+            (resolved.execution_workers, resolved.write_workers),
+            (32, 8)
+        );
 
         // Explicit CLI flags still take precedence over AutoTuningPlan defaults.
         let overridden = resolve_http_limits_with_plan(
