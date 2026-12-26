@@ -114,20 +114,6 @@ impl RedDBRuntime {
             .collect()
     }
 
-    /// The identity columns of `table`, and the last number each gave out.
-    pub fn identity_values(&self, table: &str) -> RedDBResult<Vec<(String, i64)>> {
-        let store = self.db().store();
-        let mut values = Vec::new();
-        for (column, key) in self.identity_keys(table) {
-            let last = match store.try_get_storage_metadata(&key)? {
-                Some(Value::Text(last)) => last.parse().unwrap_or(0),
-                _ => 0,
-            };
-            values.push((column, last));
-        }
-        Ok(values)
-    }
-
     /// Let the identity `column` go on after `last`, unless it is further already.
     pub fn advance_identity(&self, table: &str, column: &str, last: i64) -> RedDBResult<()> {
         let current = self.identity_values(table)?;

@@ -30,6 +30,9 @@ const SORTED_FAMILIES: [u8; 11] = [1, 2, 3, 4, 5, 6, 8, 13, 24, 25, 28];
 /// The keys of every value but NULL are not below this one.
 const FIRST_VALUE: &[u8] = &[1];
 
+/// Integer and BigInt: the tag of the family, and the one after it.
+const WHOLE_NUMBERS: [[u8; 2]; 2] = [[2, 3], [3, 4]];
+
 /// Whether no other key sorts as equal to `key`. SQL compares the two zeros of
 /// a float as equal, and a timestamp as a float.
 fn sorts_alone(key: &[u8]) -> bool {
@@ -361,6 +364,52 @@ impl OrderedEnd {
 }
 
 impl RuntimeBtreeIndex {
+    /// The highest whole number in this index of one column, or 0 if it has
+    /// none. Its row can be gone or rolled back. `None` if only the table tells.
+    fn highest_whole_number(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::unified::SegmentManager,
+    ) -> Result<Option<i64>, StoreError> {
+        for _ in 0..UNFENCED_ATTEMPTS {
+            let generation = self.generation.load(Ordering::Acquire);
+            let Some(published) = self.postings(store, manager, false) else {
+                return Ok(None);
+            };
+            if Self::has_unfiled_row(&published, &mut [0; SECONDARY_KEY_BYTES_MAX])? {
+                return Ok(None);
+            }
+            let mut keys = Vec::new();
+            for family in WHOLE_NUMBERS {
+                let (lower, upper) = (Included(&family[..1]), Excluded(&family[1..]));
+                let (last, _) = published.highest_postings(lower, upper, 1)?;
+                keys.extend(last.into_iter().map(|(key, _)| key));
+            }
+            drop(published);
+            let overlay = self.overlay.read();
+            if !overlay.scan_required.is_empty() {
+                return Ok(None);
+            }
+            for family in WHOLE_NUMBERS {
+                let bounds = (Included(&family[..1]), Excluded(&family[1..]));
+                let last = overlay.postings.range::<[u8], _>(bounds).next_back();
+                keys.extend(last.map(|(key, _)| key.clone()));
+            }
+            drop(overlay);
+            // A checkpoint moves entries of the overlay to the pages.
+            if self.generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
+            let number = |key: Vec<u8>| {
+                let bytes = key.get(1..9)?.try_into().ok()?;
+                Some((u64::from_be_bytes(bytes) ^ (1 << 63)) as i64)
+            };
+            let highest = keys.into_iter().filter_map(number).max();
+            return Ok(Some(highest.unwrap_or(0).max(0)));
+        }
+        Ok(None)
+    }
+
     /// Whether at most `postings_max` postings lie in `range`.
     fn names_at_most(
         &self,
@@ -394,6 +443,36 @@ impl RuntimeBtreeIndex {
 }
 
 impl IndexStore {
+    /// The highest whole number that a `BTREE` index on `column` has, or 0 if it
+    /// has none. Its row can be gone or rolled back. `None` if only the table
+    /// tells.
+    pub(in crate::runtime) fn highest_whole_number(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        collection: &str,
+        column: &str,
+    ) -> Option<i64> {
+        let paged = self
+            .paged_btrees
+            .read()
+            .values()
+            .find(|index| {
+                index.collection == collection
+                    && index.projection.columns == [column]
+                    && !index.projection.is_document
+            })
+            .cloned();
+        let highest = match paged {
+            Some(index) => {
+                let manager = store.get_collection(collection)?;
+                index.highest_whole_number(store, &manager).ok()??
+            }
+            None => self.sorted.highest_whole_number(collection, column)?,
+        };
+        self.collection_indexes_queryable(collection)
+            .then_some(highest)
+    }
+
     /// The end of an index on `column` that `ORDER BY column LIMIT n` can be
     /// read from. `None` also if another index names the few rows that
     /// `filter` admits.
