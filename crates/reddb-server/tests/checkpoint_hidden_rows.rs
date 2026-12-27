@@ -241,7 +241,7 @@ fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
 }
 
 /// Maintenance loads a row from disk to remove it, and leaves it alone when a
-/// statement is reading the collection. Nothing about the row changed (B-538).
+/// statement pins the saved part. Nothing about the row changed (B-538).
 #[test]
 fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     let _turn = captured();
@@ -265,24 +265,21 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     let on_disk = ids.into_iter().min().expect("a published row");
     assert!(manager.get_with(on_disk, |_| ()).is_none(), "not on disk");
 
-    let mut asked = false;
-    manager
-        .try_for_each_entity(usize::MAX, |_| {
-            // Part-way through the walk, on another thread as maintenance is.
-            if !std::mem::replace(&mut asked, true) {
-                let wait = std::time::Duration::from_millis(5);
-                let removed = std::thread::scope(|scope| {
-                    scope
-                        .spawn(|| manager.delete_batch_between_walks(&[on_disk], wait))
-                        .join()
-                        .expect("maintenance")
-                });
-                assert!(removed.expect("removal").is_empty(), "nothing was walking");
-            }
-            true
+    // Somebody pins the saved part, as a grouped read does. Maintenance runs on
+    // another thread.
+    let removed = manager
+        .try_with_pinned_backing(|_| {
+            let wait = std::time::Duration::from_millis(5);
+            Ok(std::thread::scope(|scope| {
+                scope
+                    .spawn(|| manager.delete_batch_between_walks(&[on_disk], wait))
+                    .join()
+                    .expect("maintenance")
+            }))
         })
-        .expect("walk");
-    assert!(asked);
+        .expect("pin")
+        .expect("the table was saved");
+    assert!(removed.expect("removal").is_empty(), "nothing kept it out");
     assert!(manager.get_with(on_disk, |_| ()).is_some(), "not loaded");
     // The rows on disk are read through this reference, so it keeps the file open.
     drop(manager);

@@ -145,8 +145,32 @@ impl HeldScan {
         Self { release, thread }
     }
 
-    /// A scan that stops on the first row it visits, resident or not, holding
-    /// the collection's base lock (and, on a resident row, a segment lock).
+    /// A reader that holds the base's lock itself, which a scan does only while
+    /// it begins. Installing a copy waits for it.
+    fn start_locked(runtime: &RedDBRuntime, table: &str) -> Self {
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection(table)
+            .expect("read table");
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            manager
+                .try_with_pinned_backing(|_| {
+                    let _ = entered.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .expect("reader")
+                .expect("the table must have a base");
+        });
+        entered_rx.recv().expect("the reader began");
+        Self { release, thread }
+    }
+
+    /// A scan that stops on the first row it visits, resident or not, pinning
+    /// the collection's base (and, on a resident row, holding a segment lock).
     fn start_any(runtime: &RedDBRuntime, table: &str, hold: Duration) -> Self {
         let manager = runtime
             .db()
@@ -695,12 +719,12 @@ fn load_scored(runtime: &RedDBRuntime, from: u64, to: u64) {
 }
 
 /// A scan that never ends: no checkpoint copies the table for it or holds the
-/// writers longer than its bounded wait, and the WAL kept for the table stops
-/// at its bound, past which the table is published as before deferral.
+/// writers longer than its bounded wait, also with the WAL past its bound. The
+/// first one after the scan publishes the table and cuts the WAL.
 #[test]
-fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() {
+fn a_scan_that_never_ends_is_deferred_until_it_ends() {
     let deadline = Deadline::new(
-        "a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing",
+        "a_scan_that_never_ends_is_deferred_until_it_ends",
         Duration::from_secs(300),
     );
     let directory = tempfile::tempdir().expect("temporary store");
@@ -757,7 +781,6 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         let stats = runtime.db().store().checkpoint_deferral_stats();
         assert_eq!(stats.deferrals_total, checkpoint);
         assert_eq!(stats.deferred_collections, 1);
-        assert_eq!(stats.forced_publications_total, 0);
         assert!(stats.retained_wal_bytes > 0);
         wal_bytes.push(stats.retained_wal_bytes);
     }
@@ -767,25 +790,110 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
     );
     assert_eq!(state(&runtime), expected(inserted));
 
-    // Force the fallback while the scan still holds the base. Release it
-    // only after the copy has been made, just before installation.
+    // At the bound of the WAL the scan is left alone as well.
     set_reader_deferral_wal_bytes_max_for_test(*wal_bytes.last().unwrap());
-    set_checkpoint_hook(move || scan.release());
     deadline.step("checkpoint at the WAL bound");
-    runtime
+    let started = Instant::now();
+    let deferred = runtime
         .checkpoint_deferring_read_collections()
         .map(|deferred| deferred.expect("deferral available"))
         .expect("checkpoint at the bound");
+    eprintln!("checkpoint at the WAL bound: {:?}", started.elapsed());
+    assert_eq!(deferred, vec!["ratings".to_string()]);
+    assert!(of_ratings(take_republished_collections()).is_empty());
+    assert_eq!(of_ratings(take_deferred_collections()).len(), 1);
+    assert!(
+        runtime
+            .db()
+            .store()
+            .checkpoint_deferral_stats()
+            .retained_wal_bytes
+            > 0
+    );
+
+    scan.release();
+    deadline.step("checkpoint after the scan");
+    runtime
+        .checkpoint_deferring_read_collections()
+        .map(|deferred| deferred.expect("deferral available"))
+        .expect("checkpoint after the scan");
     set_reader_deferral_wal_bytes_max_for_test(0);
     assert!(of_ratings(take_deferred_collections()).is_empty());
-    assert_eq!(of_ratings(take_republished_collections()).len(), 1);
     let stats = runtime.db().store().checkpoint_deferral_stats();
-    assert_eq!(stats.forced_publications_total, 1);
     assert_eq!(stats.deferred_collections, 0);
     assert_eq!(
         stats.retained_wal_bytes, 0,
         "the WAL was not cut: {stats:?}"
     );
+    assert_eq!(state(&runtime), expected(inserted));
+    drop(runtime);
+    deadline.step("reopen");
+    let reopened = open(&path);
+    assert_eq!(state(&reopened), expected(inserted));
+}
+
+/// Scans of a table that overlap without a gap leave no moment in which it is
+/// free. Checkpoints defer it a few times, and then one makes new scans queue
+/// behind it for a moment: the table is published and the WAL cut.
+#[test]
+fn a_table_that_is_always_read_is_still_saved() {
+    let deadline = Deadline::new(
+        "a_table_that_is_always_read_is_still_saved",
+        Duration::from_secs(300),
+    );
+    let directory = tempfile::tempdir().expect("temporary store");
+    let path = directory.path().join("read.rdb");
+    let runtime = open(&path);
+    prepare(&runtime);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
+    let readers: Vec<_> = [230, 310, 370, 430]
+        .into_iter()
+        .map(|hold| {
+            let (runtime, stop, reads) = (runtime.clone(), Arc::clone(&stop), Arc::clone(&reads));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let HeldScan { release, thread } =
+                        HeldScan::start(&runtime, Some(Duration::from_millis(hold)));
+                    thread.join().expect("scan");
+                    drop(release);
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    while reads.load(Ordering::Relaxed) < 8 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut inserted = 0;
+    let mut deferrals = 0;
+    for checkpoint in 1..=8 {
+        deadline.step(format!("checkpoint {checkpoint} beside the scans"));
+        load_scored(&runtime, ROWS + inserted, ROWS + inserted + 20);
+        inserted += 20;
+        let started = Instant::now();
+        let deferred = runtime
+            .checkpoint_deferring_read_collections()
+            .map(|deferred| deferred.expect("deferral available"))
+            .expect("checkpoint");
+        eprintln!(
+            "checkpoint {checkpoint}: {:?}, deferred {deferred:?}, {} scans ended",
+            started.elapsed(),
+            reads.load(Ordering::Relaxed)
+        );
+        if deferred.is_empty() {
+            break;
+        }
+        deferrals += 1;
+    }
+    let stats = runtime.db().store().checkpoint_deferral_stats();
+    stop.store(true, Ordering::Relaxed);
+    for reader in readers {
+        reader.join().expect("reader");
+    }
+    assert!(deferrals >= 1, "the scans left a gap");
+    assert!(deferrals < 8, "the table was never saved");
+    assert_eq!(stats.retained_wal_bytes, 0, "the WAL was not cut");
     assert_eq!(state(&runtime), expected(inserted));
     drop(runtime);
     deadline.step("reopen");
@@ -1517,7 +1625,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     });
     // `late` has no base yet; a scan of it keeps its first base from being
     // installed. A reader of `copied` arrives once the copy is made, before
-    // its base is locked for installation.
+    // its base is locked for installation: the copy is installed beside it.
     // Held until the checkpoint returns: one that ended during the wait for
     // the scans of `ratings` and `side` let the first base be installed.
     let late_scan =
@@ -1526,7 +1634,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         let reader = runtime.clone();
         set_checkpoint_hook(move || {
             // Every row of `copied` changed and is resident: the scan stops
-            // on the first one, holding the base's lock all the same.
+            // on the first one and keeps the old base for itself.
             HeldScan::start_any(&reader, "copied", Duration::from_secs(3)).abandon();
         });
     }
@@ -1534,7 +1642,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     if let Some(scan) = late_scan {
         scan.release();
     }
-    expect_deferred(deferred, &["copied", "ratings", "side"], "second deferral");
+    expect_deferred(deferred, &["ratings", "side"], "second deferral");
     stop_after(&scenario, "after-second-deferral");
 
     // More changes, then an operator's checkpoint while both scans still run.
@@ -1751,13 +1859,12 @@ fn fill_side(runtime: &RedDBRuntime, first: u64, count: u64) {
     }
 }
 
-/// The WAL a deferral keeps is replayed into resident memory by recovery, so
-/// it is bounded by a quarter of the store's resident memory as well as by
-/// 256 MiB. A store killed with that much WAL recovers under its limit, and a
-/// checkpoint past the bound defers nothing and cuts the WAL.
+/// A store killed with as much WAL as a deferral keeps before it warns
+/// recovers under its memory limit. A checkpoint past that size leaves a table
+/// that is still read alone, and the first one after the read cuts the WAL.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
+fn the_wal_kept_for_a_long_read_recovers_under_the_memory_limit() {
     const CHILD: &str = "REDDB_TEST_DEFERRAL_WAL_BOUND_DIR";
     if let Some(directory) = std::env::var_os(CHILD) {
         let deadline = Deadline::new("WAL bound child", Duration::from_secs(420));
@@ -1803,7 +1910,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([
             "--exact",
-            "storage::unified::store::checkpoint_delta::reader_deferral_tests::the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it",
+            "storage::unified::store::checkpoint_delta::reader_deferral_tests::the_wal_kept_for_a_long_read_recovers_under_the_memory_limit",
             "--nocapture",
         ])
         .env(CHILD, directory.path())
@@ -1825,7 +1932,7 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
     let runtime = open(&path);
     assert_eq!(state(&runtime), expected(0));
     assert_side_holds(&runtime, rows, "recovered under the memory limit");
-    // Past the bound a checkpoint that may defer does not: it cuts the WAL.
+    // Past the bound a checkpoint still leaves the table to its reader.
     deadline.step("past the bound");
     let store = runtime.db().store();
     let cap = store.reader_deferral_wal_bytes_max();
@@ -1838,16 +1945,16 @@ fn the_wal_kept_for_deferrals_is_bounded_by_memory_and_recovers_under_it() {
         .execute_query("UPDATE ratings SET score = score + 1 WHERE id < 10")
         .expect("change ratings");
     let scan = HeldScan::start(&runtime, None);
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1_500));
-        scan.release();
-    });
-    let deferred = runtime
-        .checkpoint_deferring_read_collections()
-        .map(|deferred| deferred.expect("deferral available"))
-        .expect("checkpoint past the bound");
-    release.join().expect("release");
-    assert!(deferred.is_empty(), "deferred past the bound: {deferred:?}");
+    let deferring = || {
+        runtime
+            .checkpoint_deferring_read_collections()
+            .map(|deferred| deferred.expect("deferral available"))
+            .expect("checkpoint past the bound")
+    };
+    assert_eq!(deferring(), vec!["ratings".to_string()]);
+    assert!(store.checkpoint_deferral_stats().retained_wal_bytes >= cap);
+    scan.release();
+    assert!(deferring().is_empty(), "deferred without a reader");
     let stats = store.checkpoint_deferral_stats();
     assert_eq!(stats.retained_wal_bytes, 0, "{stats:?}");
     assert_side_holds(&runtime, next, "past the bound");
@@ -1987,8 +2094,6 @@ fn wide_store(directory: &Path) -> RedDBRuntime {
 #[test]
 fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
     let _deadline = Deadline::new("volume backoff", Duration::from_secs(300));
-    // Off by default; this test is about what it does when turned on.
-    crate::storage::unified::store::set_volume_deferral_for_test(Some(true));
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = wide_store(directory.path());
     let checkpoints = || runtime.checkpoints_completed_for_test();
@@ -2036,6 +2141,105 @@ fn a_cursor_pinning_a_table_does_not_make_every_statement_checkpoint() {
         .store()
         .checkpoint_deferred_collections()
         .is_empty());
+}
+
+/// A read of one table that lasts longer than the writers of another need. The
+/// changes of the other make a checkpoint by volume due, and it finds the table
+/// that is read changed too. No writer may wait until the read ends.
+fn writers_end_before_a_long_read(name: &'static str, wal_bytes_max: u64) {
+    const READ: Duration = Duration::from_secs(60);
+    let deadline = Deadline::new(name, Duration::from_secs(300));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let runtime = wide_store(directory.path());
+    let rows = crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS as usize + 4_000;
+    for start in (0..rows).step_by(500) {
+        let values = (start..(start + 500).min(rows))
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!("INSERT INTO other (id, grp) VALUES {values}"))
+            .expect("load");
+    }
+    runtime.checkpoint().expect("baseline of the other table");
+    set_reader_deferral_wal_bytes_max_for_test(wal_bytes_max);
+    let deferrals = || {
+        runtime
+            .db()
+            .store()
+            .checkpoint_deferral_stats()
+            .deferrals_total
+    };
+    let scan = HeldScan::start_on(&runtime, "wide", Some(READ));
+    let started = Instant::now();
+    deadline.step("write beside the read");
+    assert_eq!(
+        runtime
+            .execute_query("UPDATE wide SET grp = 1 WHERE id < 2100")
+            .expect("update")
+            .affected_rows,
+        2_100
+    );
+    let mut longest = Duration::ZERO;
+    let mut changed = 0;
+    while changed < rows && deferrals() == 0 {
+        std::thread::sleep(Duration::from_millis(10));
+        let statement = Instant::now();
+        let end = (changed + 500).min(rows);
+        runtime
+            .execute_query(&format!(
+                "UPDATE other SET grp = 1 WHERE id >= {changed} AND id < {end}"
+            ))
+            .expect("update");
+        changed = end;
+        longest = longest.max(statement.elapsed());
+    }
+    let still_read = !scan.thread.is_finished();
+    eprintln!(
+        "{name}: the writers ended after {:?}, {changed} rows, longest statement {longest:?}, {} deferrals",
+        started.elapsed(),
+        deferrals()
+    );
+    assert!(still_read, "the writers waited until the read ended");
+    assert_eq!(deferrals(), 1, "no checkpoint came due beside the read");
+    assert!(longest < Duration::from_secs(10), "{longest:?}");
+    scan.release();
+    deadline.step("checkpoint after the read");
+    runtime
+        .checkpoint_deferring_read_collections()
+        .map(|deferred| deferred.expect("deferral available"))
+        .expect("checkpoint after the read");
+    set_reader_deferral_wal_bytes_max_for_test(0);
+    let stats = runtime.db().store().checkpoint_deferral_stats();
+    assert_eq!(stats.deferred_collections, 0);
+    assert_eq!(stats.retained_wal_bytes, 0, "the WAL was not cut");
+    drop(runtime);
+    deadline.step("reopen");
+    let reopened = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.path().join("wide.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true),
+    )
+    .expect("reopen");
+    assert_eq!(
+        scalar(&reopened, "SELECT COUNT(*) AS n FROM wide WHERE grp = 1"),
+        2_100
+    );
+    assert_eq!(
+        scalar(&reopened, "SELECT COUNT(*) AS n FROM other WHERE grp = 1"),
+        changed as u64
+    );
+}
+
+#[test]
+fn writers_do_not_wait_for_a_long_read() {
+    writers_end_before_a_long_read("writers_do_not_wait_for_a_long_read", 0);
+}
+
+/// The same with the WAL past the size kept for deferrals.
+#[test]
+fn writers_do_not_wait_for_a_long_read_with_a_long_log() {
+    writers_end_before_a_long_read("writers_do_not_wait_for_a_long_read_with_a_long_log", 1);
 }
 
 /// The checkpoint's own staged copy of a table, gone stale because a writer
@@ -2189,11 +2393,12 @@ fn a_reader_arriving_during_a_copy_does_not_hold_the_writers() {
 }
 
 #[test]
-fn volume_checkpoint_deferral_is_off_unless_turned_on() {
+fn volume_checkpoint_deferral_is_on_unless_turned_off() {
     use crate::storage::unified::store::volume_deferral_setting;
-    assert!(!volume_deferral_setting(None));
+    assert!(volume_deferral_setting(None));
     assert!(!volume_deferral_setting(Some("false")));
-    assert!(!volume_deferral_setting(Some("")));
+    assert!(!volume_deferral_setting(Some(" OFF ")));
+    assert!(volume_deferral_setting(Some("")));
     assert!(volume_deferral_setting(Some("true")));
     assert!(volume_deferral_setting(Some(" ON ")));
 }
@@ -2546,7 +2751,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
             ))
             .expect("create table");
-        // Leave unchanged rows on disk for HeldScan to pin.
+        // Leave unchanged rows on disk for the reader to hold.
         load(&runtime, table, 0, CHANGED * 2);
     }
     runtime.checkpoint().expect("baseline checkpoint");
@@ -2573,7 +2778,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     }
     let scans: Vec<HeldScan> = tables
         .iter()
-        .map(|table| HeldScan::start_on(&runtime, table, None))
+        .map(|table| HeldScan::start_locked(&runtime, table))
         .collect();
     // Three checkpoints that leave the WAL uncut make the next one due. They
     // wait half a second in all for readers; the rest of their time is the
@@ -2608,7 +2813,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     let waits = READER_WAITS.take().unwrap();
     assert!(waits.len() >= TABLES, "{waits:?}");
     let deadline = waits[0].0.until;
-    let total = Duration::from_secs(3);
+    let total = Duration::from_secs(1);
     assert!((started + total..=started + took + total).contains(&deadline));
     let mut remaining = Duration::from_secs(1);
     for (budget, wait) in waits {
@@ -2620,7 +2825,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     assert_eq!(remaining, Duration::ZERO);
     if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
         assert!(
-            took < work + Duration::from_millis(3_800),
+            took < work + Duration::from_millis(1_800),
             "the due checkpoint took {took:?} with {TABLES} held tables, the earlier ones {work:?}"
         );
     }
@@ -2755,4 +2960,279 @@ fn unbounded_deferral() {
     drop(recovered);
     let reopened = open_profile(&path, Profile::Unbounded);
     expect(&reopened, "unbounded, reopened");
+}
+
+/// A read of all of `ratings` as of the moment it starts. It stops on its first
+/// base row until released, then goes on slowly.
+#[cfg(target_os = "linux")]
+struct LongRead {
+    release: mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<Vec<(i64, i64)>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LongRead {
+    fn start(runtime: &RedDBRuntime) -> Self {
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection("ratings")
+            .expect("ratings");
+        assert!(manager.has_backing(), "the table must be read from disk");
+        // Not on a row in memory: see `HeldScan::start_on`.
+        let mut resident = std::collections::HashSet::new();
+        manager.for_each_entity(|entity| {
+            resident.insert(entity.id);
+            true
+        });
+        let (snapshot, retention) = runtime.snapshot_manager().fresh_retained_snapshot();
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // The cleanup keeps every version this read may still need.
+            let _retention = retention;
+            let schema = manager.column_schema();
+            let position = |name: &str| {
+                schema
+                    .as_deref()
+                    .and_then(|columns| columns.iter().position(|column| column == name))
+                    .expect("column")
+            };
+            let (id_at, score_at) = (position("id"), position("score"));
+            let mut rows = Vec::new();
+            let mut stopped = false;
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    if !resident.contains(&entity.id) {
+                        if !stopped {
+                            stopped = true;
+                            entered.send(()).expect("the test waits for the read");
+                            // A cleanup or a save that waits for the read
+                            // would otherwise wait for good.
+                            assert_ne!(
+                                release_rx.recv_timeout(Duration::from_secs(120)),
+                                Err(mpsc::RecvTimeoutError::Timeout),
+                                "something waited for the read"
+                            );
+                        } else if rows.len() % 256 == 0 {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    if snapshot.sees(entity.xmin, entity.xmax) {
+                        let row = entity.data.as_row().expect("table row");
+                        let value = |name: &str, at: usize| {
+                            integer(row.get_field(name).or_else(|| row.columns.get(at)))
+                        };
+                        rows.push((value("id", id_at), value("score", score_at)));
+                    }
+                    true
+                })
+                .expect("long read");
+            rows.sort_unstable();
+            rows
+        });
+        entered_rx.recv().expect("the read began");
+        Self { release, thread }
+    }
+
+    fn release(&self) {
+        self.release.send(()).expect("the read is stopped");
+    }
+
+    fn finish(self) -> Vec<(i64, i64)> {
+        self.thread.join().expect("long read")
+    }
+}
+
+/// The rows of `ratings` as `LongRead` returns them.
+#[cfg(target_os = "linux")]
+fn ratings_of(model: &Model) -> Vec<(i64, i64)> {
+    model["ratings"]
+        .iter()
+        .map(|(id, (score, _))| (*id, *score))
+        .collect()
+}
+
+/// A long read, the cleanup of old row versions and saves, all at once. The
+/// read must return the table as it was when the read began. Then the process
+/// is killed: after the read, or inside a save that runs beside another read.
+#[cfg(target_os = "linux")]
+fn long_read_beside_cleanup_and_saves(directory: &Path, stage: &str, deadline: &Deadline) {
+    const READ_ROWS: i64 = 20_000;
+    let runtime = open(&directory.join("store.rdb"));
+    let mut scenario = Scenario {
+        runtime: &runtime,
+        model: Model::new(),
+    };
+    scenario.create("ratings");
+    scenario.create("side");
+    scenario.sql("CREATE INDEX ratings_score ON ratings (score)");
+    scenario.insert("ratings", 0..READ_ROWS, |id| id % 7);
+    scenario.insert("side", 0..500, |id| id % 5);
+    // Old versions that a save has put into the base ...
+    scenario.add_score("ratings", 8_000..8_200, 100);
+    runtime.checkpoint().expect("baseline checkpoint");
+    // ... and some that are only in memory, all ahead of where the read stops.
+    // Their copies in the base still look like current rows.
+    scenario.add_score("ratings", 12_000..12_400, 100);
+    scenario.delete("ratings", 19_000..19_300);
+
+    let manager = runtime
+        .db()
+        .store()
+        .get_collection("ratings")
+        .expect("ratings");
+    // Runs the cleanup until only `rows` rows are left of the table.
+    let clean_up_to = |rows: usize, what: &str| {
+        let started = Instant::now();
+        while manager.count() > rows && started.elapsed() < Duration::from_secs(60) {
+            runtime.try_reclaim_history_burst_for_test();
+        }
+        assert_eq!(manager.count(), rows, "{what}");
+    };
+
+    deadline.step("the read begins");
+    let at_the_start = ratings_of(&scenario.model);
+    let live = at_the_start.len();
+    assert!(
+        manager.count() > live,
+        "there must be something to clean up"
+    );
+    let read = LongRead::start(&runtime);
+    deadline.step("cleanup beside the stopped read");
+    clean_up_to(live, "versions from before the read");
+    // Changes the read must not see. Their old versions must stay for it.
+    scenario.add_score("ratings", 10_000..10_300, 1_000);
+    scenario.delete("ratings", 5_000..5_200);
+    scenario.insert("ratings", READ_ROWS..READ_ROWS + 100, |_| 3);
+    let with_old_versions = live + 300 + 100;
+    assert_eq!(manager.count(), with_old_versions);
+    for _ in 0..4 {
+        runtime.try_reclaim_history_burst_for_test();
+    }
+    assert_eq!(
+        manager.count(),
+        with_old_versions,
+        "the cleanup took versions the read still needs"
+    );
+    deadline.step("saves beside the stopped read");
+    for round in 0..2 {
+        scenario.add_score("ratings", 15_000..15_050, 1_000);
+        scenario.add_score("side", 0..100, 10 + round);
+        runtime.checkpoint().expect("save beside the read");
+    }
+
+    deadline.step("cleanup and saves beside the running read");
+    read.release();
+    let mut rounds = 0;
+    while rounds == 0 || !read.thread.is_finished() {
+        scenario.add_score("ratings", 17_000..17_020, 1);
+        runtime.try_reclaim_history_burst_for_test();
+        runtime.checkpoint().expect("save beside the running read");
+        rounds += 1;
+    }
+    let answer = read.finish();
+    if answer != at_the_start {
+        let first = answer
+            .iter()
+            .zip(&at_the_start)
+            .position(|(found, expected)| found != expected);
+        panic!(
+            "the read returned {} rows, there were {} when it began; first difference at {first:?}: {:?} vs {:?}",
+            answer.len(),
+            at_the_start.len(),
+            first.map(|index| answer[index]),
+            first.map(|index| at_the_start[index]),
+        );
+    }
+    verify(&runtime, &scenario.model, "after the read");
+
+    deadline.step("the last changes and the kill");
+    let point = match stage {
+        "after" => {
+            // The read is over: nothing keeps the old versions any more.
+            clean_up_to(scenario.model["ratings"].len(), "all old versions");
+            scenario.save(directory);
+            kill_now();
+        }
+        "published" => "published",
+        "cut" => "cut",
+        other => panic!("unknown stage {other}"),
+    };
+    scenario.add_score("ratings", 1_000..1_100, 500);
+    let _second_read = LongRead::start(&runtime);
+    // Everything replaced before the second read goes beside it.
+    clean_up_to(
+        scenario.model["ratings"].len(),
+        "versions from before the second read",
+    );
+    scenario.add_score("ratings", 1_050..1_150, 500);
+    scenario.save(directory);
+    arm_checkpoint_kill(Some(point));
+    runtime.checkpoint().expect("save");
+    panic!("the kill at {point} was not reached");
+}
+
+#[cfg(target_os = "linux")]
+fn long_read_stage(test: &'static str, stage: &str) {
+    const CHILD: &str = "REDDB_TEST_LONG_READ_DIR";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let deadline = Deadline::new("long read child", Duration::from_secs(400));
+        long_read_beside_cleanup_and_saves(Path::new(&directory), stage, &deadline);
+        return;
+    }
+    let deadline = Deadline::new(test, Duration::from_secs(600));
+    let directory = tempfile::tempdir().expect("temporary store");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            &format!("storage::unified::store::checkpoint_delta::reader_deferral_tests::{test}"),
+            "--nocapture",
+        ])
+        .env(CHILD, directory.path())
+        .output()
+        .expect("long read child");
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGKILL),
+        "{stage}: {:?}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let model = load_model(directory.path());
+    let path = directory.path().join("store.rdb");
+    let tables: Vec<String> = model.keys().cloned().collect();
+    for start in ["recovered", "reopened"] {
+        deadline.step(start);
+        let context = format!("killed {stage}, {start}");
+        let runtime = open(&path);
+        let health = runtime.db().health();
+        assert!(health.is_healthy(), "{context}: {:?}", health.issues);
+        verify(&runtime, &model, &context);
+        check_invariants(&runtime, &tables, &context);
+        runtime.checkpoint().expect("checkpoint");
+        verify(&runtime, &model, &format!("{context}, saved"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_read_beside_cleanup_and_saves_then_a_kill() {
+    long_read_stage("a_long_read_beside_cleanup_and_saves_then_a_kill", "after");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kill_once_a_save_beside_a_long_read_is_published() {
+    long_read_stage(
+        "a_kill_once_a_save_beside_a_long_read_is_published",
+        "published",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kill_once_a_save_beside_a_long_read_cut_the_wal() {
+    long_read_stage("a_kill_once_a_save_beside_a_long_read_cut_the_wal", "cut");
 }

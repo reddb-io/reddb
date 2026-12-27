@@ -936,7 +936,6 @@ impl crate::RedDBRuntime {
                 CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
             )
             && self.reader_deferral_available()
-            && store.wal_bytes() < store.reader_deferral_wal_bytes_max()
             && !self.cluster_repair_active()
             && !self.cluster_degraded_or_installing_active();
         if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
