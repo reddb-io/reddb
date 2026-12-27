@@ -146,7 +146,7 @@ impl RedDBRuntime {
                         Some(&snapshot),
                         entity,
                     ) {
-                        // Own candidate payloads, result copies and adjacency keys. Reserve
+                        // Own candidate payloads, ranking copies and adjacency keys. Reserve
                         // from the sampled ledger here; never evict under a storage lock.
                         let bytes = crate::storage::unified::memory_size::entity_bytes(entity)
                             .saturating_mul(3)
@@ -259,8 +259,6 @@ impl RedDBRuntime {
                     })
             })
             .collect();
-        // Match the final score and ID order. Later type or capability filters
-        // must still see lower-scored hits when they exclude a winner.
         if entity_types.is_none() && capabilities.is_none() && hits.len() > limit {
             hits.select_nth_unstable_by(limit, |left, right| {
                 right
@@ -444,7 +442,6 @@ mod tests {
                     assert_eq!(actual.components.final_score, Some(expected.score));
                 }
             }
-            // With only text, the row outranks all the vectors.
             let first = search(None, 1, None, None);
             assert_eq!(first.matches[0].score, 1.0);
             for (types, capabilities) in [

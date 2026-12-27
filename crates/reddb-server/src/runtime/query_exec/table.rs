@@ -1348,8 +1348,6 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
     cols.len() > original_len
 }
 
-/// A filtered scan can keep a narrow row even when a parent node still needs
-/// to test a predicate, sort by a hidden column or rename a value.
 fn filtered_source_columns(
     db: &RedDB,
     query: &TableQuery,
@@ -1386,8 +1384,6 @@ fn filtered_source_columns(
     let Some(contract) = db.collection_contract_arc(table) else {
         return Vec::new();
     };
-    // Keep the whole row for metadata lookups, legacy aliases that can
-    // resolve to other fields, and literal names that look like SQL paths.
     if contract.declared_model != crate::catalog::CollectionModel::TABLE
         || super::helpers::filters_metadata(filter, table)
         || contract.declared_columns.iter().any(|column| {

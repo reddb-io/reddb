@@ -1644,8 +1644,8 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
 const KEPT_SERIES_MAX: usize = 4096;
 
 /// The tags of a stored point, which keeps only the number of its series.
-/// `None` when that series is not known. Scans and conditions share the
-/// answers until the list of series changes.
+/// `None` when that series is not known. A condition is tested row by row, so
+/// the answers are kept until the list of series changes.
 pub(crate) fn kept_series_tags(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,

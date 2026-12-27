@@ -635,8 +635,6 @@ impl UnifiedExecutor {
                 self.extend_matches_on(graph, matches, edge, &pattern.nodes, stats, |_, _| true)?;
         }
 
-        // Retain the extra probe charged before the LIMIT check. Still scan
-        // every edge so late errors and the expansion work budget are unchanged.
         let cap = match filter {
             None => query.limit.map(|n| n.saturating_add(1)),
             Some(_) => None,
@@ -677,8 +675,6 @@ impl UnifiedExecutor {
                 true
             },
         )?;
-        // A simple comparison cannot raise an evaluation error. Preserve its
-        // per-candidate work charges after expansion even when a row was pruned.
         if let Some(check) = self.work_check {
             for _ in 0..rejected {
                 check(1)?;
@@ -695,7 +691,6 @@ impl UnifiedExecutor {
         op: &CompareOp,
         expected: &Value,
     ) -> bool {
-        // WHERE resolves built-ins before stored properties.
         let builtin = Self::node_stored_property_value(node, property);
         let actual = builtin
             .as_ref()
