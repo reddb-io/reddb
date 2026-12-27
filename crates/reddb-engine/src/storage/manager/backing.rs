@@ -2274,6 +2274,7 @@ impl SegmentManager {
         };
 
         let next_chunk = AtomicUsize::new(0);
+        let chunk_bounds = vec![std::sync::OnceLock::new(); total_chunks];
         let stop_all = AtomicBool::new(false);
         let first_err: parking_lot::Mutex<Option<StoreError>> = parking_lot::Mutex::new(None);
 
@@ -2281,6 +2282,7 @@ impl SegmentManager {
         let worker_outputs: Vec<(A, BorrowedDocumentScanMetrics)> = std::thread::scope(|scope| {
             let run_worker = {
                 let next_chunk_ref = &next_chunk;
+                let bounds_ref = &chunk_bounds;
                 let stop_all_ref = &stop_all;
                 let first_err_ref = &first_err;
                 let leaf_ids_ref = leaf_ids.as_slice();
@@ -2300,6 +2302,8 @@ impl SegmentManager {
                         }
                         let start = chunk_idx * morsel_size;
                         let end = (start + morsel_size).min(leaf_ids_ref.len());
+                        let mut low = u64::MAX;
+                        let mut high = u64::MIN;
                         let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
                         let mut leaf_cb = |rec_id: EntityId,
                                            payload: BorrowedRecordPayload<'_>|
@@ -2307,6 +2311,8 @@ impl SegmentManager {
                             if stop_all_ref.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
+                            low = low.min(rec_id.raw());
+                            high = high.max(rec_id.raw());
                             local_metrics.base_rows_seen += 1;
                             if (!overlay_ref.is_empty() && overlay_ref.contains(&rec_id))
                                 || (!backing.removed.is_empty()
@@ -2355,6 +2361,11 @@ impl SegmentManager {
                             &mut leaf_cb,
                         ) {
                             Ok(Some((_, leaf_stats))) => {
+                                if low <= high {
+                                    bounds_ref[chunk_idx]
+                                        .set((low, high))
+                                        .expect("each leaf range has a single owner");
+                                }
                                 local_metrics.leaf_visits += leaf_stats.leaf_visits;
                                 local_metrics.overflow_reads += leaf_stats.overflow_reads;
                             }
@@ -2444,6 +2455,20 @@ impl SegmentManager {
         drop(helpers);
         if let Some(err) = first_err.into_inner() {
             return Err(err);
+        }
+        let mut previous_high = None;
+        for (low, high) in chunk_bounds
+            .into_iter()
+            .filter_map(std::sync::OnceLock::into_inner)
+        {
+            if previous_high.is_some_and(|key| low <= key) {
+                return Err(crate::storage::collection_read::read_error(
+                    crate::storage::btree::BTreeError::Corrupted(
+                        "leaf slice does not advance its key range".into(),
+                    ),
+                ));
+            }
+            previous_high = Some(high);
         }
 
         let mut accs = Vec::with_capacity(worker_outputs.len() + 1);

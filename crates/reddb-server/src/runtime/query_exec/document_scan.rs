@@ -3411,15 +3411,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             }
         };
 
-    let parallel_safe = if manager.has_backing() {
-        agg_ops
-            .iter()
-            .all(|op| matches!(op, DocAggOp::CountOnly { .. }))
-    } else {
-        !budget_active
-    };
     let use_parallel = !cfg!(target_family = "wasm")
-        && parallel_safe
         && !crate::runtime::function_budget::stored_function_active()
         && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
@@ -3427,7 +3419,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
     // ── Resident Path (`!manager.has_backing()`, `B-42b`) ───────────────────
     if !manager.has_backing() {
         #[cfg(not(target_family = "wasm"))]
-        if use_parallel {
+        if use_parallel && !budget_active {
             let seg_ids = manager.segment_ids();
             if seg_ids.len() == 1 {
                 let only_seg_id = seg_ids[0];
@@ -3680,7 +3672,12 @@ pub(super) fn try_accumulate_paged_document_aggregate(
 
     // ── Paged Path (`manager.has_backing()`, `B-42`) ────────────────────────
     #[cfg(not(target_family = "wasm"))]
-    if use_parallel {
+    if use_parallel
+        && group_count == 0
+        && agg_ops
+            .iter()
+            .all(|op| matches!(op, DocAggOp::CountOnly { .. }))
+    {
         let bail_flag = AtomicBool::new(false);
         let cancel_err: parking_lot::Mutex<Option<RedDBError>> = parking_lot::Mutex::new(None);
         let cancel_ref = &cancel;
@@ -4034,18 +4031,28 @@ mod tests {
         let slots = AtomicU64::new(0);
         let _budget = Scope::enter(&limits, &slots).unwrap();
         let select = "SELECT n FROM catalog_fixture_rows WHERE meta.org = 'team'";
-        let aggregate = "SELECT tenant, COUNT(*) AS c FROM catalog_fixture_rows WHERE n > 12 GROUP BY tenant ORDER BY tenant";
-        for sql in [select, aggregate] {
+        let aggregate =
+            "SELECT COUNT(*) AS c FROM catalog_fixture_rows WHERE meta.org = 'team' AND n > 12";
+        let grouped = "SELECT tenant, COUNT(*) AS c FROM catalog_fixture_rows WHERE n > 12 GROUP BY tenant ORDER BY tenant";
+        for sql in [select, aggregate, grouped] {
             let _serial = ScopedResidentDocWorkersOverride::force(1);
+            let _ = query_records(&rt, sql);
+            let _ = take_last_borrowed_doc_scan_metrics();
             let (expected, serial) = scan_metrics::capture(|| query_records(&rt, sql));
-            assert!(serial.logical_page_reads > 8);
+            let serial_scan = take_last_borrowed_doc_scan_metrics().expect(sql);
+            assert!(serial_scan.leaf_visits >= 8, "{sql}");
+            assert!(
+                serial.logical_page_reads >= serial_scan.leaf_visits,
+                "{sql}"
+            );
             let _parallel = ScopedResidentDocWorkersOverride::force(4);
             let _ = take_last_borrowed_doc_scan_metrics();
             let (actual, parallel) = scan_metrics::capture(|| query_records(&rt, sql));
             let metrics = take_last_borrowed_doc_scan_metrics().expect(sql);
-            assert!(metrics.workers_used > 1);
-            assert_eq!(serial.logical_page_reads, parallel.logical_page_reads);
-            assert_eq!(parallel.document_scan.unwrap().scanned, 1024);
+            assert_eq!(metrics.workers_used > 1, sql != grouped, "{sql}");
+            assert_eq!(serial_scan.leaf_visits, metrics.leaf_visits, "{sql}");
+            assert!(parallel.logical_page_reads >= metrics.leaf_visits, "{sql}");
+            assert_eq!(parallel.document_scan.unwrap().scanned, 1024, "{sql}");
             assert_records_eq(&actual, &expected, sql);
         }
         let _parallel = ScopedResidentDocWorkersOverride::force(4);

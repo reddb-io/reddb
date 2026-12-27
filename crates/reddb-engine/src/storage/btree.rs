@@ -1287,11 +1287,12 @@ impl<P: PageStore> BTree<P> {
                     break;
                 }
                 stats.overflow_reads += 1;
-                if let Some(owned) = self.get_with_budget(&key, limit_bytes)? {
-                    if !visit(&key, BorrowedLeafValue::Owned(owned))? {
-                        keep_going = false;
-                        break;
-                    }
+                let owned = self.get_with_budget(&key, limit_bytes)?.ok_or_else(|| {
+                    BTreeError::Corrupted("missing overflow key in immutable leaf range".into())
+                })?;
+                if !visit(&key, BorrowedLeafValue::Owned(owned))? {
+                    keep_going = false;
+                    break;
                 }
             }
             if let Some(high) = leaf_high {
