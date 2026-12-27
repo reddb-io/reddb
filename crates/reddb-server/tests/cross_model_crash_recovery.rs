@@ -1,3 +1,6 @@
+use reddb_server::api::DurabilityMode;
+use reddb_server::json::Value as Json;
+use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::path::{Path, PathBuf};
@@ -5,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TEST: &str = "acknowledged_cross_model_writes_survive_one_process_death";
+const CANCELLATION_TEST: &str = "reservation_delete_and_event_survive_process_death";
 const CHILD_PATH: &str = "REDDB_CROSS_MODEL_CRASH_PATH";
 
 fn options(path: &Path) -> RedDBOptions {
@@ -79,16 +83,19 @@ fn child(path: &Path) {
             rid(&bob)
         ),
     );
-    std::fs::write(path.with_extension("ready"), b"all writes acknowledged")
-        .expect("publish child readiness");
-    loop {
-        std::thread::park();
-    }
+    wait_for_kill(path);
 }
 
-fn spawn_child(path: &Path) -> Child {
+fn wait_for_kill(path: &Path) -> ! {
+    std::fs::write(path.with_extension("ready"), b"all writes acknowledged")
+        .expect("publish child readiness");
+    std::thread::sleep(Duration::from_secs(60));
+    panic!("writer was not stopped by its parent");
+}
+
+fn spawn_child(path: &Path, test: &str) -> Child {
     Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", TEST, "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .env(CHILD_PATH, path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -96,15 +103,18 @@ fn spawn_child(path: &Path) -> Child {
         .expect("writer child")
 }
 
-fn kill_after_ack(path: &Path) {
+fn kill_after_ack(path: &Path, test: &str) {
     let ready = path.with_extension("ready");
-    let mut process = spawn_child(path);
+    let mut process = spawn_child(path, test);
     let deadline = Instant::now() + Duration::from_secs(30);
     while !ready.exists() {
-        assert!(
-            process.try_wait().expect("writer status").is_none(),
-            "writer exited before acknowledging every model"
-        );
+        if let Some(status) = process.try_wait().expect("writer status") {
+            let output = process.wait_with_output().expect("writer output");
+            panic!(
+                "{test} writer exited before acknowledgment ({status}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         if Instant::now() >= deadline {
             process.kill().expect("stop stuck writer");
             let output = process.wait_with_output().expect("writer output");
@@ -226,7 +236,7 @@ fn acknowledged_cross_model_writes_survive_one_process_death() {
     let directory = tempfile::tempdir().expect("isolated cross-model database");
     let path: PathBuf = directory.path().join("cross-model.rdb");
     seed(&path);
-    kill_after_ack(&path);
+    kill_after_ack(&path, TEST);
 
     let snapshot = reddb_file::support_dir_for(&path).join("snapshots/apocalypse_vectors.tv");
     std::fs::create_dir_all(snapshot.parent().expect("snapshot parent"))
@@ -245,5 +255,113 @@ fn acknowledged_cross_model_writes_survive_one_process_death() {
             corrupt_snapshot,
             "authoritative recovery must not rewrite the corrupt derived artifact"
         );
+    }
+}
+
+fn check_reservations(runtime: &RedDBRuntime, reader: u64, cancelled: bool) -> Option<Vec<u8>> {
+    set_current_connection_id(reader);
+    let rows = execute(runtime, "SELECT id, route FROM reservations ORDER BY id")
+        .result
+        .records;
+    let events = execute(runtime, "QUEUE PEEK cancellations 10")
+        .result
+        .records;
+    clear_current_connection_id();
+
+    let initial = [(42, "GIG-LHR"), (43, "LIS-FCO")];
+    let visible = if cancelled {
+        &initial[1..]
+    } else {
+        &initial[..]
+    };
+    assert_eq!(rows.len(), visible.len(), "reader {reader}");
+    for (row, &(id, route)) in rows.iter().zip(visible) {
+        assert_eq!(row.get("id"), Some(&Value::Integer(id)));
+        assert_eq!(row.get("route"), Some(&Value::text(route)));
+    }
+    if !cancelled {
+        assert!(
+            events.is_empty(),
+            "uncommitted cancellation visible to {reader}"
+        );
+        return None;
+    }
+
+    assert_eq!(events.len(), 1, "reader {reader}");
+    let Some(Value::Json(bytes)) = events[0].get("payload") else {
+        panic!("missing cancellation payload");
+    };
+    let event: Json = reddb_server::json::from_slice(bytes).expect("cancellation");
+    assert_eq!(event.get("op").and_then(Json::as_str), Some("delete"));
+    assert_eq!(
+        event.get("collection").and_then(Json::as_str),
+        Some("reservations")
+    );
+    let before = event.get("before").expect("deleted reservation");
+    assert_eq!(before.get("id").and_then(Json::as_u64), Some(42));
+    assert_eq!(before.get("route").and_then(Json::as_str), Some("GIG-LHR"));
+    assert_eq!(event.get("after"), Some(&Json::Null));
+    assert!(event
+        .get("event_id")
+        .and_then(Json::as_str)
+        .is_some_and(|id| !id.is_empty()));
+    Some(bytes.to_vec())
+}
+
+fn cancel_in_child(path: &Path) -> ! {
+    let runtime = RedDBRuntime::with_options(options(path)).expect("reservation writer");
+    execute(&runtime, "SET CONFIG durability.mode = 'strict'");
+    assert_eq!(
+        runtime.db().store().effective_durability_mode(),
+        DurabilityMode::Strict
+    );
+    execute(&runtime, "CREATE QUEUE cancellations");
+    execute(
+        &runtime,
+        "CREATE TABLE reservations (id INT, route TEXT) WITH EVENTS TO cancellations",
+    );
+    execute(
+        &runtime,
+        "INSERT INTO reservations (id, route) VALUES \
+         (42, 'GIG-LHR'), (43, 'LIS-FCO') SUPPRESS EVENTS",
+    );
+    runtime.checkpoint().expect("reservation baseline");
+
+    for (id, end, reader) in [(43, "ROLLBACK", 2), (42, "COMMIT", 4)] {
+        set_current_connection_id(1);
+        execute(&runtime, "BEGIN");
+        let delete = execute(
+            &runtime,
+            &format!("DELETE FROM reservations WHERE id = {id}"),
+        );
+        assert_eq!(delete.affected_rows, 1);
+        assert!(check_reservations(&runtime, reader, false).is_none());
+        set_current_connection_id(1);
+        execute(&runtime, end);
+        clear_current_connection_id();
+        if end == "ROLLBACK" {
+            assert!(check_reservations(&runtime, 3, false).is_none());
+        }
+    }
+    let event = check_reservations(&runtime, 5, true).expect("committed event");
+    std::fs::write(path.with_extension("event"), event).expect("save acknowledged payload");
+    wait_for_kill(path);
+}
+
+#[test]
+fn reservation_delete_and_event_survive_process_death() {
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        cancel_in_child(Path::new(&path));
+    }
+
+    let directory = tempfile::tempdir().expect("isolated reservation database");
+    let path = directory.path().join("reservations.rdb");
+    kill_after_ack(&path, CANCELLATION_TEST);
+    let event = std::fs::read(path.with_extension("event")).expect("acknowledged payload");
+    for reader in [6, 7] {
+        let runtime = RedDBRuntime::with_options(options(&path)).expect("reopen reservations");
+        let recovered = check_reservations(&runtime, reader, true).expect("recovered event");
+        assert_eq!(recovered, event, "cancellation payload changed on recovery");
+        runtime.checkpoint().expect("checkpoint reservations");
     }
 }
