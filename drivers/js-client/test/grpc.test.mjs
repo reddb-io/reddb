@@ -49,6 +49,35 @@ test('connect(grpc://) uses gRPC instead of RedWire framing', async () => {
   }
 })
 
+test('gRPC preserves integer tokens across rows without changing strings, decimals or exponents', async () => {
+  const server = createHttp2Server()
+  server.on('stream', stream => {
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '0' })
+    stream.end(grpcMessage(queryReply({
+      statement: 'select',
+      columns: ['n', 'extra'],
+      result_json: '{"records":[' +
+        '{"n":9007199254740993,"extra":["9007199254740993",1.25,1e21]},' +
+        '{"n":-9223372036854775808,"extra":[9007199254740991,9007199254740992.0,{"id":9223372036854775807}]}]}',
+    })))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address()
+  let db
+  try {
+    db = await connect(`grpc://127.0.0.1:${port}`, { routing: 'single-endpoint' })
+    const result = await db.query('SELECT n, extra FROM samples')
+    assert.deepEqual(result.rows, [
+      { n: 9007199254740993n, extra: ['9007199254740993', 1.25, 1e21] },
+      { n: -9223372036854775808n, extra: [9007199254740991, 9007199254740992.0, { id: 9223372036854775807n }] },
+    ])
+  } finally {
+    await db?.close()
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
 test(
   'connect(grpc://) SELECT and INSERT work against a live server',
   { skip: process.env.RED_SMOKE === '1' ? false : 'set RED_SMOKE=1 to run live gRPC smoke' },
@@ -89,6 +118,12 @@ test(
       assert.equal(many.rows[0].name, 'Ada')
       assert.equal(many.rows[1].id, 2)
       assert.equal(many.rows[1].name, 'Grace')
+
+      for (const value of [-(1n << 63n), 9007199254740993n, (1n << 63n) - 1n]) {
+        const exact = await db.query('SELECT $1 AS value', value)
+        assert.equal(exact.rows[0].value, value)
+      }
+      await assert.rejects(db.query('SELECT $1 AS value', 1n << 63n), { code: 'UNSUPPORTED_PARAM' })
 
       const limits = db.kv('grpc_limits')
       const key = 'quoted "value":9007199254740999'

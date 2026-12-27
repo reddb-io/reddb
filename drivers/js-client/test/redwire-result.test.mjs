@@ -152,8 +152,18 @@ test(
             .where('name = $3', 'Grace')
             .run()
           assert.deepEqual(filtered, [{ id: 2 }], `${scheme}: chained filters`)
-          const exact = await conn.query('SELECT $1 AS value', 9007199254740993n)
-          assert.equal(exact.rows[0].value, 9007199254740993n, `${scheme}: exact integer`)
+          for (const value of [-(1n << 63n), 9007199254740993n, (1n << 63n) - 1n]) {
+            const exact = await conn.query('SELECT $1 AS value', value)
+            assert.equal(exact.rows[0].value, value, `${scheme}: signed integer`)
+          }
+          for (const value of [1n << 63n, (1n << 64n) - 1n]) {
+            if (scheme === 'red') {
+              await assert.rejects(conn.query('SELECT $1 AS value', value), { code: 'UNSUPPORTED_PARAM' })
+            } else {
+              const exact = await conn.query('SELECT $1 AS value', value)
+              assert.equal(exact.rows[0].value, value, `${scheme}: unsigned integer`)
+            }
+          }
 
           const updated = await conn.query(`UPDATE ${table} SET name = 'Hopper' WHERE id = 2`)
           assert.equal(updated.affected, 1, `${scheme}: UPDATE affected`)

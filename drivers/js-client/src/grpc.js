@@ -168,11 +168,21 @@ function readGrpcMessage(body) {
   return body.subarray(5, 5 + len)
 }
 
+function parseQueryJson(text) {
+  if (!/\d{16}/.test(text)) return JSON.parse(text)
+  return JSON.parse(text, (_, value, context) => {
+    if (typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d{16,20}$/.test(context?.source)) {
+      return BigInt(context.source)
+    }
+    return value
+  })
+}
+
 function normalizeQueryReply(reply) {
   let parsed = {}
   if (reply.result_json) {
     try {
-      parsed = JSON.parse(reply.result_json)
+      parsed = parseQueryJson(reply.result_json)
     } catch (err) {
       throw new RedDBError('QUERY_ERROR', `bad gRPC query JSON: ${err.message}`)
     }
