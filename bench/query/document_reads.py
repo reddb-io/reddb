@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Measure warm RedDB document reads over loopback HTTP, including JSON decoding."""
-
 import argparse
 import hashlib
 import json
@@ -96,7 +94,9 @@ def measure(client, phase, count, rounds, expected_checkpoints):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Measure warm RedDB document reads over loopback HTTP, including JSON decoding."
+    )
     parser.add_argument("--binary", type=Path, required=True, help="RedDB server executable")
     parser.add_argument("--documents", type=int, default=4096)
     parser.add_argument("--rounds", type=int, default=5,
