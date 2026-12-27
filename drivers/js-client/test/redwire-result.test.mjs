@@ -147,6 +147,14 @@ test(
           assert.deepEqual(bound.columns, ['id', 'name'], `${scheme}: parameterized columns`)
           assert.deepEqual(bound.rows, [{ id: 2, name: 'Grace' }], `${scheme}: parameterized rows`)
 
+          const filtered = await conn.from(table).select('id')
+            .where('id = $1 OR id = $2', 1, 2)
+            .where('name = $3', 'Grace')
+            .run()
+          assert.deepEqual(filtered, [{ id: 2 }], `${scheme}: chained filters`)
+          const exact = await conn.query('SELECT $1 AS value', 9007199254740993n)
+          assert.equal(exact.rows[0].value, 9007199254740993n, `${scheme}: exact integer`)
+
           const updated = await conn.query(`UPDATE ${table} SET name = 'Hopper' WHERE id = 2`)
           assert.equal(updated.affected, 1, `${scheme}: UPDATE affected`)
           const none = await conn.query(`SELECT id FROM ${table} WHERE id = 99`)

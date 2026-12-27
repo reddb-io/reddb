@@ -57,6 +57,7 @@ export type QueryParam =
   | null
   | boolean
   | number
+  | bigint
   | string
   | Uint8Array
   | Buffer
